@@ -39,6 +39,7 @@ broadcast use group_view_history;
 pub(in crate::pool::banked_lifo) type Generations = ((Option<nat>, Option<nat>), (Option<nat>, Option<nat>));
 
 pub ghost struct HeadMark {
+    pub opening: super::gate_model::Opening,
     pub word: u64,
     pub generation: Option<nat>,
     pub revision: nat,
@@ -50,6 +51,7 @@ pub ghost struct HeadMark {
 
 impl HeadMark {
     pub(in crate::pool::banked_lifo) open spec fn carries_links(self, view: ThreadView) -> bool {
+        &&& super::gate_model::acquired(self.opening, view)
         &&& self.successor.is_some() ==> self.successor.unwrap().seen(view)
         &&& self.cohort_view.is_some() ==> view.contains(self.cohort_view.unwrap())
     }
@@ -58,6 +60,7 @@ impl HeadMark {
         requires self.carries_links(before), after.contains(before),
         ensures self.carries_links(after),
     {
+        super::gate_model::carry_opening(self.opening, before, after);
         if let Some(cohort) = self.cohort_view {
             ThreadView::contains_trans(after, before, cohort);
         }
@@ -165,7 +168,7 @@ pub(in crate::pool::banked_lifo) open spec fn valid(
 }
 
 pub(in crate::pool::banked_lifo) open spec fn initial(word: u64, at: nat, successor: Option<LinkPublication>) -> TagHistory {
-    let mark = HeadMark { word, generation: Some(0), revision: at, publication: None, retirement: None, successor, cohort_view: None };
+    let mark = HeadMark { word, opening: None, generation: Some(0), revision: at, publication: None, retirement: None, successor, cohort_view: None };
     TagHistory {
         marks: Map::empty().insert(at, mark),
         issued: Map::empty().insert(active_key(mark), at),
@@ -534,6 +537,7 @@ impl HeadInit {
         &&& top(self.chain.order) == self.word as u32
         &&& self.chain.top_publication() == self.ledger.value().marks[self.time].successor
         &&& self.ledger.value().marks[self.time].publication.is_none()
+        &&& self.ledger.value().marks[self.time].opening.is_none()
         &&& valid(self.ledger.value(), self.point.hist(), self.time, ((Some(0), None), (None, None)))
     }
 

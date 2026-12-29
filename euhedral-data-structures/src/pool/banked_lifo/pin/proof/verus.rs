@@ -104,6 +104,7 @@ pub(in crate::pool::banked_lifo) open spec fn confirms(stack: &BankedLifo, snap:
         false, seq![(None, Some(terminal))], 0)
     &&& history.valid(count.history_id(), count.loc())
     &&& history.counted(terminal.before.hist())
+    &&& history.funded(count.slot_catalog().1)
     &&& history.windows.len() == failures
 }
 
@@ -137,6 +138,7 @@ pub(in crate::pool::banked_lifo) proof fn interrupted(
             let count = stack.records@[id as int].ref_count();
             &&& history.valid(count.history_id(), count.loc())
             &&& history.counted(step.before.hist())
+            &&& history.funded(count.slot_catalog().1)
             &&& history.windows.len() == failures && failures > 0
             &&& history.losses.last() == step
         }),
@@ -286,6 +288,13 @@ pub(in crate::pool::banked_lifo) open spec fn pop_losses(rows: Seq<TrialRow>, in
     if index < rows.len() && item.is_some() { item.unwrap().3 } else { 0 }
 }
 
+pub(in crate::pool::banked_lifo) open spec fn pop_payment(
+    rows: Seq<TrialRow>, index: nat,
+) -> Option<crate::pool::banked_lifo::trusted::slot_actors::TransferCounts> {
+    let item = rows[index as int].1;
+    if index < rows.len() && item.is_some() { item.unwrap().1.payment } else { None }
+}
+
 pub(in crate::pool::banked_lifo) open spec fn pop_outside(
     stack: &BankedLifo, rows: Seq<TrialRow>, index: nat, event: (bool, nat),
 ) -> bool {
@@ -302,9 +311,12 @@ pub(in crate::pool::banked_lifo) proof fn pop_limit(
     ensures
         outside.is_some() == (exists|e: (bool, nat)| #[trigger] pop_outside(stack, rows, index, e)),
         outside.is_some() ==> pop_outside(stack, rows, index, outside.unwrap()),
+        crate::pool::banked_lifo::trusted::slot_actors::TransferCounts::funds_pin(
+            pop_payment(rows, index), stack.capacity(), pop_losses(rows, index)),
         pop_losses(rows, index) <= (stack.capacity() + 3) * rows.len() || outside.is_some(),
         index >= rows.len() ==> pop_losses(rows, index) == 0 && outside.is_none(),
 {
+    reveal(PinHistory::funded);
     reveal(confirms);
     reveal(all_records);
     let item = rows[index as int].1;

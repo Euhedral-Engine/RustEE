@@ -1631,6 +1631,7 @@ pub(in crate::queues) open spec fn gen_entry_valid_fields<T, S: SlotStorage<T>>(
         &&& life.key == guarded_key(f.key, f.owner, f.share_id)
         &&& life.valid_with_link(e.link_point@)
         &&& (life.loaned_word.is_some() ==> g == consumer_gen)
+        &&& (consumer_gen < g ==> life.consumed == f.key.first)
         &&& forall |p: int| #[trigger] life.marks.contains_key(p) && Some(p) != life.frozen ==> {
             &&& life.marks[p]@.granted.contains(f.key.initial)
             &&& exists |t: nat| #[trigger] tails.positions().contains_key(t)
@@ -2004,6 +2005,7 @@ pub(in crate::queues) open spec fn live_inv<T, S: SlotStorage<T>>(
     &&& consumer_valid(key, state)
     &&& forall |g: nat| #[trigger] state.generations.contains_key(g) ==> gen_entry_valid(key, state, g)
     &&& gen_intervals_valid(state.generations)
+    &&& super::fifo::complete(state.pub_table@, state.consumer_auth@.gen_consumed)
     &&& pub_valid(key, state.generations, state.pub_table@, state.pub_slots_map.value())
     &&& active_gen_valid(key, state)
     &&& tail_views_valid(key, state.tail, state.tails@, state.ledger@, state.generations)
@@ -2498,6 +2500,7 @@ pub(in crate::queues) proof fn start_live_growing<T, S: SlotStorage<T>>(
     assert(gen_entry_valid(key, state, first_gen)) by { reveal(gen_entry_valid_fields); };
     assert(gen_intervals_valid(state.generations)) by { reveal(gen_intervals_valid); };
     assert(pub_valid(key, state.generations, state.pub_table@, state.pub_slots_map.value())) by { reveal(pub_valid); };
+    super::fifo::start::<T>();
     assert(head_carries_vacated(life0, head)) by {
         assert forall |h: nat, i: usize|
             #![trigger head.positions()[h], life0.vacated[i]]
@@ -2745,6 +2748,7 @@ pub(in crate::queues) proof fn start_live_bounded<T, S: SlotStorage<T>>(
     assert(gen_entry_valid(key, state, first_gen)) by { reveal(gen_entry_valid_fields); };
     assert(gen_intervals_valid(state.generations)) by { reveal(gen_intervals_valid); };
     assert(pub_valid(key, state.generations, state.pub_table@, state.pub_slots_map.value())) by { reveal(pub_valid); };
+    super::fifo::start::<T>();
     assert(head_carries_vacated(life0, head)) by {
         assert forall |h: nat, i: usize|
             #![trigger head.positions()[h], life0.vacated[i]]
@@ -3618,6 +3622,19 @@ proof fn pending_excludes_publication<T, S: SlotStorage<T>>(
     ensures
         0 <= granted.0.right().position,
         !state.pub_table@.contains_key(granted.0.right().position),
+        state.consumer_auth@.gen_stamp <= granted.2.1@.0,
+        GenEntry::from_parts(state.generations[granted.2.1@.0]).fixed@.key.first <= granted.0.right().position,
+        granted.0.right().position < gen_end(GenEntry::from_parts(state.generations[granted.2.1@.0])),
+        GenEntry::from_parts(state.generations[granted.2.1@.0]).life matches Some(lp) && {
+            let life = Life::from_parts(lp);
+            let p = granted.0.right().position;
+            &&& life.consumed <= p < life.end
+            &&& (life.frozen matches Some(fr) ==> p < fr)
+        },
+        state.generations.contains_key(granted.2.1@.0),
+        gen_frozen(GenEntry::from_parts(state.generations[granted.2.1@.0])) matches Some(fr)
+            ==> granted.0.right().position < fr,
+        2 * (granted.0.right().position + 1) <= state.tails@.positions()[state.tails@.tip()],
 {
     reveal(live_inv);
     reveal(gen_entry_valid_fields);
@@ -3662,9 +3679,12 @@ proof fn pending_excludes_publication<T, S: SlotStorage<T>>(
     Life::pending_in_parts(lp, inst, right, entry.link_point@);
     assert(life.state(p) is Claimed);
     assert(entry.fixed@.key.first <= p < life.end);
+    assert(life.with_link_word(entry.link_point@).valid());
+    assert(life.consumed <= p);
     if life.frozen.is_some() {
         assert(p < life.frozen.unwrap());
     }
+    live_mark_before_tail(key, *state, g, p);
     if state.pub_table@.contains_key(p) {
         reveal(pub_valid);
         reveal(gen_intervals_valid);
@@ -3683,6 +3703,158 @@ proof fn pending_excludes_publication<T, S: SlotStorage<T>>(
     }
 }
 
+/// A live slot and its publication must come from the same chunk. Reuse can
+/// repeat a slot index or address, but never a logical position.
+#[verifier::spinoff_prover]
+pub(in crate::queues) proof fn retiring_publication<T, S: SlotStorage<T>>(
+    key: LiveKey<T, S>, state: LiveState<T, S>, g: nat, life: LiveSlots<T, S>,
+)
+    requires
+        live_inv(key, state),
+        state.consumer_auth@.gen_stamp == g,
+        state.generations.contains_key(g),
+        GenEntry::from_parts(state.generations[g]).life matches Some(lp) && life == Life::from_parts(lp),
+        life.marks.contains_key(life.consumed),
+        !(life.state(life.consumed) is Claimed),
+        Some(life.consumed) != life.frozen,
+    ensures
+        state.consumer_auth@.gen_consumed == life.consumed,
+        state.pub_table@.contains_key(life.consumed),
+        state.pub_table@[life.consumed].0 == g,
+        state.pub_table@[life.consumed].1 == life.marks[life.consumed].id(),
+        life.reader@.lent matches Some(record) ==> state.pub_table@[life.consumed].2 == S::item(record.0),
+{
+    reveal(live_inv);
+    reveal(pub_valid);
+    reveal(gen_entry_valid_fields);
+    reveal(gen_intervals_valid);
+    let p = life.consumed;
+    let entry = GenEntry::from_parts(state.generations[g]);
+    assert(gen_entry_valid(key, state, g));
+    assert(life.valid_with_link(entry.link_point@));
+    assert(entry.fixed@.key.first <= p);
+    if life.frozen.is_some() {
+        assert(p < life.frozen.unwrap());
+    }
+    assert(state.pub_table@.contains_key(p));
+    let published = state.pub_table@[p].0;
+    assert(state.generations.contains_key(published));
+    let other = GenEntry::from_parts(state.generations[published]);
+    assert(other.fixed@.key.first <= p);
+    if g < published {
+        assert(gen_frozen(entry).unwrap() <= other.fixed@.key.first);
+        assert(false);
+    } else if published < g {
+        assert(gen_frozen(other).unwrap() <= entry.fixed@.key.first);
+        assert(p < gen_frozen(other).unwrap());
+        assert(false);
+    }
+}
+
+/// A chunk can accommodate at most one data window starting at its
+/// first unconsumed ticket. This also holds while a link is being installed
+/// and when the consumer has crossed it before the tail is unfrozen.
+#[verifier::spinoff_prover]
+proof fn live_data_window<T, S: SlotStorage<T>>(
+    key: LiveKey<T, S>, state: LiveState<T, S>, g: nat, q: int,
+)
+    requires
+        live_inv(key, state),
+        !key.words.bounded(),
+        key.words.window() == 2 * (key.slots as int - 1),
+        state.consumer_auth@.gen_stamp <= g,
+        state.generations.contains_key(g),
+        q < gen_end(GenEntry::from_parts(state.generations[g])),
+        gen_frozen(GenEntry::from_parts(state.generations[g])) matches Some(fr) ==> q < fr,
+    ensures
+        2 * (q + 1) <= 2 * state.consumer_auth@.gen_consumed + key.words.window()
+            || 2 * (q + 1) <= 2 * GenEntry::from_parts(state.generations[g]).fixed@.key.first + key.words.window(),
+{
+    reveal(live_inv);
+    reveal(gen_entry_valid_fields);
+    reveal(gen_intervals_valid);
+    let entry = GenEntry::from_parts(state.generations[g]);
+    let life = Life::from_parts(entry.life.unwrap());
+    assert(gen_entry_valid(key, state, g));
+    assert(entry.life.is_some() && entry.retired.is_none());
+    assert(life.with_link_word(entry.link_point@).valid());
+    assert(life.consumed == state.consumer_auth@.gen_consumed || life.consumed == entry.fixed@.key.first);
+    assert(q < life.end);
+    if life.frozen.is_some() {
+        // The last physical slot belongs to LINK.
+        assert(q < life.frozen.unwrap());
+        assert(life.end == life.frozen.unwrap() + 1);
+        assert(life.end - life.consumed <= key.slots);
+    } else {
+        let tip = state.tails@.tip();
+        let active = state.ledger@.generation_at(tip);
+        assert(state.generations.contains_key(active));
+        if g < active {
+            assert(gen_frozen(entry).is_some());
+            assert(false);
+        }
+        assert(g == active);
+        assert(active_gen_valid(key, state));
+        assert(state.tail.hist().value(tip) & RESIZING == 0);
+        assert(state.consumer_auth@.head_pos <= 2 * life.consumed);
+        assert(state.phase_auth@.epoch_reuse_floor == 2 * entry.fixed@.key.first);
+        state.tails@.positions_cover(state.tail);
+        coherence::unfrozen_below_epoch_tip(
+            state.tails@, state.tail, state.epochs@, state.epoch, key.words.window() as int, tip,
+        );
+        active_credit_limit(key, state);
+    }
+}
+
+/// A later ticket outside the current data window must be in a later
+/// generation. Either ticket can still be waiting for its producer.
+#[verifier::spinoff_prover]
+proof fn later_chunk<T, S: SlotStorage<T>>(
+    key: LiveKey<T, S>, state: LiveState<T, S>, g: nat, p: int, h: nat, q: int,
+)
+    requires
+        live_inv(key, state),
+        !key.words.bounded(),
+        key.words.window() == 2 * (key.slots as int - 1),
+        state.consumer_auth@.gen_consumed <= p < q,
+        state.generations.contains_key(g),
+        GenEntry::from_parts(state.generations[g]).fixed@.key.first <= p,
+        state.generations.contains_key(h),
+        q < gen_end(GenEntry::from_parts(state.generations[h])),
+        gen_frozen(GenEntry::from_parts(state.generations[h])) matches Some(fr) ==> q < fr,
+        2 * (q + 1) <= state.tails@.positions()[state.tails@.tip()],
+        2 * p + key.words.window() < 2 * (q + 1),
+    ensures g < h,
+{
+    reveal(live_inv);
+    reveal(gen_entry_valid_fields);
+    reveal(gen_intervals_valid);
+    let later = GenEntry::from_parts(state.generations[h]);
+    let c = state.consumer_auth@;
+    if h < g {
+        assert(gen_frozen(later).unwrap() <= GenEntry::from_parts(state.generations[g]).fixed@.key.first);
+        assert(false);
+    }
+    if h == g {
+        if h < c.gen_stamp {
+            if state.generations.contains_key(c.gen_stamp) {
+                let cur = GenEntry::from_parts(state.generations[c.gen_stamp]);
+                assert(gen_entry_valid(key, state, c.gen_stamp));
+                assert(gen_frozen(later).unwrap() <= cur.fixed@.key.first);
+                assert(cur.fixed@.key.first <= c.gen_consumed);
+            } else {
+                // The successor is staged. No data past the boundary has been reserved yet.
+                assert(RESIZING == 1) by (compute);
+                assert(state.staged_next.is_some());
+                assert(state.tails@.positions()[state.tails@.tip()] == 2 * c.gen_consumed + 1);
+            }
+            assert(false);
+        }
+        live_data_window(key, state, h, q);
+        assert(false);
+    }
+}
+
 /// Publication receipts cannot name the still-pending ticket.
 #[verifier::spinoff_prover]
 pub(in crate::queues) proof fn pending_position<T, S: SlotStorage<T>>(
@@ -3696,14 +3868,33 @@ pub(in crate::queues) proof fn pending_position<T, S: SlotStorage<T>>(
     ensures
         0 <= granted.0.right().position,
         receipt matches Some(r) ==> r.1@.0 != granted.0.right().position,
+        receipt matches Some(r) ==> (
+            !shared.constant().words.bounded()
+            && shared.constant().words.window() == 2 * (shared.constant().slots as int - 1)
+            && granted.0.right().position < r.1@.0
+            && 2 * granted.0.right().position + shared.constant().words.window() < 2 * (r.1@.0 + 1)
+            ==> granted.2.1@.0 < r.1@.1
+        ),
     opens_invariants [shared.namespace()]
 {
     open_atomic_invariant_in_proof!(credit => shared.objective().inner() => parts => {
         reveal(live_inv);
         let tracked state = LiveState::unpack(parts);
         pending_excludes_publication(shared.constant(), &state, granted);
+        super::fifo::pending(state.pub_table@, state.consumer_auth@.gen_consumed, granted.0.right().position);
         if let Some(r) = receipt {
             observations::authenticate_pub(&state.pub_log, &state.pub_log_inst, r, state.pub_table@);
+            if !shared.constant().words.bounded()
+                && shared.constant().words.window() == 2 * (shared.constant().slots as int - 1)
+                && granted.0.right().position < r.1@.0
+                && 2 * granted.0.right().position + shared.constant().words.window() < 2 * (r.1@.0 + 1)
+            {
+                publication_before_tail(shared.constant(), state, r.1@.0);
+                later_chunk(
+                    shared.constant(), state, granted.2.1@.0, granted.0.right().position,
+                    r.1@.1, r.1@.0,
+                );
+            }
         }
         parts = state.pack();
     });
@@ -4045,6 +4236,7 @@ proof fn close_generation_gen_entries<T, S: SlotStorage<T>>(
         life.valid_with_link(link_point),
         life.loaned_word == before.loaned_word,
         life.key == before.key,
+        life.consumed == before.consumed,
         life.instance == before.instance,
         life.frozen == before.frozen,
         life.marks.dom() == before.marks.dom(),
@@ -4224,6 +4416,8 @@ pub(in crate::queues) proof fn close_generation<T, S: SlotStorage<T>>(
     let tracked pos_tok = state.pub_slots_inst.record(position, generation, mark_id, &mut state.pub_slots_map);
     let ghost prior_pub_table = prior.pub_table@;
     let ghost next_pub_table = prior_pub_table.insert(position, (generation, mark_id, item, pub_view));
+    super::fifo::publish(prior_pub_table, prior.consumer_auth@.gen_consumed,
+        position, (generation, mark_id, item, pub_view));
     observations::preserve_pub(state.pub_log, state.pub_log_inst, prior_pub_table, position, generation, mark_id, item, pub_view);
     let tracked pub_receipt = observations::register_pub(
         &mut state.pub_log, &state.pub_log_inst, next_pub_table, position, generation, mark_id, item, pub_view,
@@ -4819,6 +5013,41 @@ pub(in crate::queues) proof fn tail_read_behind_capacity<T, S: SlotStorage<T>>(
     });
 }
 
+/// An issued data-slot grant records a tail update that already
+/// covers its position, even when the producer has yet to publish.
+#[verifier::spinoff_prover]
+proof fn live_mark_before_tail<T, S: SlotStorage<T>>(
+    key: LiveKey<T, S>, state: LiveState<T, S>, g: nat, p: int,
+)
+    requires
+        live_inv(key, state),
+        state.generations.contains_key(g),
+        GenEntry::from_parts(state.generations[g]).life matches Some(lp)
+            && Life::from_parts(lp).marks.contains_key(p) && Some(p) != Life::from_parts(lp).frozen,
+    ensures
+        2 * (p + 1) <= state.tails@.positions()[state.tails@.tip()],
+{
+    reveal(live_inv);
+    reveal(gen_entry_valid_fields);
+    assert(gen_entry_valid(key, state, g));
+    let life = Life::from_parts(GenEntry::from_parts(state.generations[g]).life.unwrap());
+    let tails = state.tails@;
+    tails.positions_cover(state.tail);
+    assert(life.marks.contains_key(p) && Some(p) != life.frozen);
+    let stamp = choose |t: nat| #[trigger] tails.positions().contains_key(t)
+        && 2 * (p + 1) <= tails.positions()[t]
+        && view_covers_tail(
+            tails, state.tail, state.epochs@, state.epoch, key.words.window() as int,
+            life.marks[p]@.granted, t,
+        );
+    assert(tails.positions().contains_key(stamp));
+    assert(state.tail.hist().contains_timestamp(stamp));
+    assert(stamp <= tails.tip());
+    if stamp < tails.tip() {
+        assert(tails.positions()[stamp] < tails.positions()[tails.tip()]);
+    }
+}
+
 /// Every published ticket is covered by a successful earlier reservation.
 /// A retired generation ends before the first position of the current generation.
 #[verifier::spinoff_prover]
@@ -4830,6 +5059,13 @@ proof fn publication_before_tail<T, S: SlotStorage<T>>(
         state.pub_table@.contains_key(pos),
     ensures
         2 * (pos + 1) <= state.tails@.positions()[state.tails@.tip()],
+        ({
+            let g = state.pub_table@[pos].0;
+            let entry = GenEntry::from_parts(state.generations[g]);
+            &&& state.generations.contains_key(g)
+            &&& entry.fixed@.key.first <= pos < gen_end(entry)
+            &&& (gen_frozen(entry) matches Some(fr) ==> pos < fr)
+        }),
 {
     reveal(live_inv);
     reveal(pub_valid);
@@ -4844,12 +5080,8 @@ proof fn publication_before_tail<T, S: SlotStorage<T>>(
     let stamp = if eg.life.is_some() {
         let life = Life::from_parts(eg.life.unwrap());
         assert(life.marks.contains_key(pos) && Some(pos) != life.frozen);
-        choose |t: nat| #[trigger] tails.positions().contains_key(t)
-            && 2 * (pos + 1) <= tails.positions()[t]
-            && view_covers_tail(
-                tails, state.tail, state.epochs@, state.epoch, key.words.window() as int,
-                life.marks[pos]@.granted, t,
-            )
+        live_mark_before_tail(key, state, g, pos);
+        return;
     } else {
         reveal(gen_intervals_valid);
         let current = GenEntry::from_parts(state.generations[active]);
@@ -4906,60 +5138,25 @@ pub(in crate::queues) proof fn publication_budget_bound<T, S: SlotStorage<T>>(
     });
 }
 
-/// A non-frozen tail can only use a window from its current chunk or
-/// a window from an observed head. A later head cannot fund old credit.
+/// A renewed epoch cannot run ahead of the latest head by more than a window.
+/// A resize instead grants the window beginning at the new chunk's first position.
 #[verifier::spinoff_prover]
-proof fn active_window_limit<T, S: SlotStorage<T>>(key: LiveKey<T, S>, state: LiveState<T, S>, last: int)
+proof fn active_credit_limit<T, S: SlotStorage<T>>(key: LiveKey<T, S>, state: LiveState<T, S>)
     requires
         live_inv(key, state),
         !key.words.bounded(),
         key.words.window() == 2 * (key.slots as int - 1),
-        state.tails@.positions()[state.tails@.tip()] == 2 * (last + 1),
-        state.consumer_auth@.head_pos + key.words.window() < 2 * (last + 1),
-        0 <= last,
     ensures
-        ({
-            let active = state.ledger@.generation_at(state.tails@.tip());
-            let first = GenEntry::from_parts(state.generations[active]).fixed@.key.first;
-            &&& state.generations.contains_key(active)
-            &&& first <= last
-            &&& 2 * (last + 1) <= 2 * first + key.words.window()
-        }),
+        state.epochs@.positions()[state.epochs@.tip()] <= state.phase_auth@.epoch_reuse_floor + key.words.window()
+        || state.epochs@.positions()[state.epochs@.tip()] <= state.consumer_auth@.head_pos + key.words.window(),
 {
     reveal(live_inv);
-    assert(RESIZING == 1 && INCREMENT == 2) by (compute);
     reveal(initial_epoch_limit);
-    reveal(gen_entry_valid_fields);
-    let tails = state.tails@;
-    let tip = tails.tip();
-    let active = state.ledger@.generation_at(tip);
-    let meta = GenEntry::from_parts(state.generations[active]).fixed@;
-    assert(state.generations.contains_key(active));
-    assert(gen_entry_valid(key, state, active));
-    tails.positions_cover(state.tail);
-    if state.tail.hist().value(tip) & RESIZING != 0 {
-        assert(state.phase_auth@.frozen_at.unwrap() % 2 == 0);
-        assert(false);
-    }
-    assert(state.phase_auth@.epoch_reuse_floor == 2 * meta.key.first);
-    if active != key.first_gen {
-        let born = meta.born_tail_stamp;
-        assert(tails.positions().contains_key(born));
-        assert(state.tail.hist().contains_timestamp(born));
-        assert(born <= tip);
-        if born < tip {
-            assert(tails.positions()[born] < tails.positions()[tip]);
-        }
-        assert(2 * (meta.key.first + 1) <= 2 * (last + 1));
-    }
     let head = HeadRight::from_parts(state.head);
-    coherence::unfrozen_below_epoch_tip(
-        tails, state.tail, state.epochs@, state.epoch, key.words.window() as int, tip,
-    );
     let e = state.epochs@.tip();
     state.epochs@.positions_cover(state.epoch);
     assert(state.epochs@.positions().contains_key(e));
-    if state.epochs@.positions()[e] > 2 * meta.key.first + key.words.window() {
+    if state.epochs@.positions()[e] > state.phase_auth@.epoch_reuse_floor + key.words.window() {
         assert(epoch_reuse_valid(key, state));
         let h = choose |h: nat| #[trigger] head.positions().contains_key(h)
             && state.epochs@.positions()[e] <= head.positions()[h] + key.words.window()
@@ -4969,7 +5166,7 @@ proof fn active_window_limit<T, S: SlotStorage<T>>(key: LiveKey<T, S>, state: Li
         if h < head.tip() {
             assert(head.positions()[h] <= head.positions()[head.tip()]);
         }
-        assert(false);
+        assert(state.epochs@.positions()[e] <= state.consumer_auth@.head_pos + key.words.window());
     }
 }
 
@@ -5008,27 +5205,58 @@ proof fn publication_generation<T, S: SlotStorage<T>>(
     }
 }
 
+/// While the single consumer holds a published front, a reservation
+/// beyond its chunk window must belong to a later generation. Its owner
+/// can delay publishing across the link without giving up the slot.
+#[verifier::spinoff_prover]
+pub(in crate::queues) proof fn pending_after_front<T, S: SlotStorage<T>>(
+    tracked shared: &LiveShared<T, S>, tracked credit: OpenInvariantCredit,
+    tracked held: &ConsumerHeadTok,
+    tracked front: &PubReceipt<T>, tracked granted: &LiveGrant<T, S>,
+)
+    requires
+        !shared.constant().words.bounded(),
+        shared.constant().words.window() == 2 * (shared.constant().slots as int - 1),
+        held.id() == shared.constant().consumer_id,
+        observations::pub_issued(*front, shared.constant().pub_log),
+        observations::gen_issued(granted.2, shared.constant().gen_log),
+        granted.0.right().ticket.instance_id() == granted.2.1@.1.key.registry,
+        held@.gen_consumed == front.1@.0,
+        2 * front.1@.0 + shared.constant().words.window() < 2 * (granted.0.right().position + 1),
+    ensures front.1@.1 < granted.2.1@.0,
+    opens_invariants [shared.namespace()]
+{
+    open_atomic_invariant_in_proof!(credit => shared.objective().inner() => parts => {
+        reveal(live_inv);
+        let tracked state = LiveState::unpack(parts);
+        state.consumer_auth.agree(held);
+        observations::authenticate_pub(&state.pub_log, &state.pub_log_inst, front, state.pub_table@);
+        pending_excludes_publication(shared.constant(), &state, granted);
+        publication_before_tail(shared.constant(), state, front.1@.0);
+        later_chunk(
+            shared.constant(), state, front.1@.1, front.1@.0,
+            granted.2.1@.0, granted.0.right().position,
+        );
+        parts = state.pack();
+    });
+}
+
 /// A held item and a later publication beyond its window cannot belong to
-/// the same generation. The caller retains all remaining counter credit.
+/// the same generation, even when other producers continue reserving.
 #[verifier::spinoff_prover]
 pub(in crate::queues) proof fn publications_span_chunks<T, S: SlotStorage<T>>(
     tracked shared: &LiveShared<T, S>, tracked credit: OpenInvariantCredit,
-    tracked floor: &CycleFloorTok, tracked budget: &CycleBudgetTok,
     tracked held: &ConsumerHeadTok,
     tracked front: &PubReceipt<T>, tracked last: &PubReceipt<T>,
 )
     requires
         !shared.constant().words.bounded(),
         shared.constant().words.window() == 2 * (shared.constant().slots as int - 1),
-        floor.id() == shared.constant().cycle_floor_id,
-        budget.instance_id() == shared.constant().cycle.id(),
         held.id() == shared.constant().consumer_id,
         observations::pub_issued(*front, shared.constant().pub_log),
         observations::pub_issued(*last, shared.constant().pub_log),
-        held@.head_pos == 2 * front.1@.0,
-        held@.head_pos + shared.constant().words.window() < 2 * (last.1@.0 + 1),
-        floor@ + (TICKET_PERIOD - 1 - shared.constant().words.window() - budget.count() as int)
-            == 2 * (last.1@.0 + 1),
+        held@.gen_consumed == front.1@.0,
+        2 * front.1@.0 + shared.constant().words.window() < 2 * (last.1@.0 + 1),
         0 <= last.1@.0,
     ensures front.1@.1 < last.1@.1,
     opens_invariants [shared.namespace()]
@@ -5036,18 +5264,12 @@ pub(in crate::queues) proof fn publications_span_chunks<T, S: SlotStorage<T>>(
     open_atomic_invariant_in_proof!(credit => shared.objective().inner() => parts => {
         reveal(live_inv);
         let tracked state = LiveState::unpack(parts);
-        state.cycle_floor_auth.agree(floor);
         state.consumer_auth.agree(held);
-        state.cycle_inst.budget_tail_upper_bound(
-            budget.count(), &state.cycle_tail, &state.cycle_floor, budget,
-        );
         observations::authenticate_pub(&state.pub_log, &state.pub_log_inst, front, state.pub_table@);
         observations::authenticate_pub(&state.pub_log, &state.pub_log_inst, last, state.pub_table@);
+        publication_before_tail(shared.constant(), state, front.1@.0);
         publication_before_tail(shared.constant(), state, last.1@.0);
-        assert(state.cycle_tail.value() == 2 * (last.1@.0 + 1));
-        active_window_limit(shared.constant(), state, last.1@.0);
-        publication_generation(shared.constant(), state, front.1@.0);
-        publication_generation(shared.constant(), state, last.1@.0);
+        later_chunk(shared.constant(), state, front.1@.1, front.1@.0, last.1@.1, last.1@.0);
         parts = state.pack();
     });
 }

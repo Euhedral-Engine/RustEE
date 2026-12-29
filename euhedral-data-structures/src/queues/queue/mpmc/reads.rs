@@ -252,7 +252,7 @@ impl<T, S: SlotStorage<T>> MpRead<T, S> {
         Self::project_release(consumer, after, self.published.tracked_unwrap())
     }
 
-    proof fn project_release<C: Role>(
+    pub(in crate::queues) proof fn project_release<C: Role>(
         consumer: &Consumer<T, C, S>, after: ThreadView, tracked release: PubReceipt<T>,
     ) -> (tracked front: MpOfferReceipt<T, S>)
         requires

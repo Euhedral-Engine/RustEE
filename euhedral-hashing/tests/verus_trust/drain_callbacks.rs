@@ -113,7 +113,7 @@ const ROUTES: &[(&str, usize, &str)] = &[
     (
         "queue/mpmc.rs",
         5,
-        "b7218dc9f8915d562a0a24afa3ac6e2eeb59a502b2d343ec39a3cc551b047eb6",
+        "3fb835d3443d6eb33128bd5acec224b466d09218f261329b29e1cfd59d9f8990",
     ),
     (
         "partitioned/targeted.rs",
@@ -128,7 +128,7 @@ const ROUTES: &[(&str, usize, &str)] = &[
     (
         "partitioned/drains.rs",
         10,
-        "bad0ab00e765af2b286f05ee4683e154d92863970aa72c5897f2a76a61661df8",
+        "a28783595526d38e87d03975b3a3753fe77d8d154316fd3f0dcc459547a5fd7b",
     ),
     (
         "partition_traversal.rs",

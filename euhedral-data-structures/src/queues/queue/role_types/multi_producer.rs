@@ -59,6 +59,7 @@ impl<T, S: SlotStorage<T>> Producer<T, Multi, S> {
                     &&& final(budget).remaining() == old(budget).remaining() - 2
                     &&& session.published_offer(&receipt@, item)
                     &&& 0 <= receipt@.slot_position()
+                    &&& observer.floor() <= 2 * receipt@.slot_position()
                     &&& receipt@.item() == Some(item)
                 },
                 Err(back) => {
@@ -145,7 +146,7 @@ impl<T, S: SlotStorage<T>> Producer<T, Multi, S> {
             forall |i: int| 0 <= i < moved ==>
                 #[trigger] session.published_fill_at(&receipt@, i, old(items)@[i]),
             forall |i: int| 0 <= i < moved ==>
-                0 <= #[trigger] receipt@.slot_position(i),
+                0 <= #[trigger] receipt@.slot_position(i) && observer.floor() <= 2 * receipt@.slot_position(i),
             forall |i: int, j: int| 0 <= i < j < moved ==>
                 #[trigger] receipt@.slot_position(i) < #[trigger] receipt@.slot_position(j),
         opens_invariants any

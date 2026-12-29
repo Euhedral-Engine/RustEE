@@ -891,6 +891,10 @@ impl<T, S: SlotStorage<T>> PartitionedConsumer<T, Multi, S> {
         hide(PartitionBatch::observed);
         hide(PartitionBatch::delivered);
         hide(PartitionBatch::tested);
+        // The traversal already proves these facts for the complete visit sequence.
+        hide(drain_visits);
+        hide(visits_select);
+        hide(drain_effects);
         hide(PartitionBatch::reserved);
         proof {
             Multi::permits_shared_ownership();
@@ -976,6 +980,10 @@ impl<T, S: SlotStorage<T>> PartitionedConsumer<T, Multi, S> {
         hide(PartitionBatch::observed);
         hide(PartitionBatch::delivered);
         hide(PartitionBatch::tested);
+        // The traversal already proves these facts for the complete visit sequence.
+        hide(drain_visits);
+        hide(visits_select);
+        hide(drain_effects);
         hide(PartitionBatch::reserved);
         proof {
             Multi::permits_shared_ownership();

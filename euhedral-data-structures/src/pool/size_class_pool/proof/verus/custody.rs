@@ -16,9 +16,8 @@ verus! {
 
 /// The exact published value lease and the link permission of the same index and pool.
 ///
-/// The pool forms a pair after a pop or detach, by joining the payload the class stack carried
-/// for the index with the link owner the stack handed out. The stack itself never holds a pair:
-/// it keeps its own link owner, and a pair holds one too.
+/// Pop and drain use the attachment returned by the stack to withdraw the corresponding
+/// value from the vault. The pair keeps that value with the link for the same slot.
 pub(in crate::pool::size_class_pool) tracked struct SlotPair {
     pub(in crate::pool::size_class_pool) tracked value: PublishedValue,
     pub(in crate::pool::size_class_pool) tracked link: LinkOwner,
@@ -189,144 +188,6 @@ pub(in crate::pool::size_class_pool) proof fn receipts_after_return(
         if k < done {
             assert(before.dom().contains((first + k) as nat));
         }
-    }
-}
-
-/// What the class stack carries for each linked slot: the published value alone, beside the
-/// stack's own link owner. The stack never holds a link owner twice, so the payload has none.
-///
-/// `view` is the view published with the chain: a thread that acquires the chain sees it and so
-/// sees every value write the payloads hold.
-pub(in crate::pool::size_class_pool) tracked struct ValueChain {
-    pub(in crate::pool::size_class_pool) tracked values: Map<nat, PublishedValue>,
-    pub(in crate::pool::size_class_pool) ghost order: Seq<u32>,
-    pub(in crate::pool::size_class_pool) ghost view: ThreadView,
-}
-
-impl ValueChain {
-    /// Each index of `order` has one payload published at `view`. No other payload is present.
-    pub(in crate::pool::size_class_pool) open spec fn valid(self, slots: &ValueSlots) -> bool {
-        let order = self.order;
-        &&& order.no_duplicates()
-        &&& forall|slot: nat| #[trigger] self.values.dom().contains(slot) <==>
-            slot < EMPTY_INDEX && order.contains(slot as u32)
-        &&& forall|at: int| 0 <= at < order.len() ==> {
-            let slot = #[trigger] order[at];
-            &&& slot < EMPTY_INDEX
-            &&& slots.published(slot, self.values[slot as nat])
-            &&& self.view.contains(self.values[slot as nat].view)
-        }
-    }
-
-    pub(in crate::pool::size_class_pool) proof fn empty(slots: &ValueSlots, view: ThreadView) -> (tracked chain: Self)
-        ensures chain.valid(slots), chain.order.len() == 0, chain.view == view,
-    {
-        Self { values: Map::tracked_empty(), order: Seq::empty(), view }
-    }
-
-    /// Insertion of the value just written to `slot`. The pool states that the payload records
-    /// the pushed value; the stack's own link owner for `slot` is what keeps the slot out of the
-    /// chain. `view` covers the previous chain and the new payload.
-    pub(in crate::pool::size_class_pool) proof fn push(
-        tracked self,
-        slots: &ValueSlots,
-        tracked value: PublishedValue,
-        pushed: u64,
-        slot: u32,
-        view: ThreadView,
-    ) -> (tracked updated: Self)
-        requires
-            self.valid(slots),
-            slot < EMPTY_INDEX,
-            !self.order.contains(slot),
-            view.contains(self.view),
-            slots.published(slot, value),
-            view.contains(value.view),
-            value.lease.value_owner().value == pushed,
-        ensures
-            updated.valid(slots),
-            updated.view == view,
-            updated.order == seq![slot] + self.order,
-            updated.values[slot as nat] == value,
-            updated.values[slot as nat].lease.value_owner().value == pushed,
-            forall|other: nat| other != slot && #[trigger] self.values.dom().contains(other)
-                ==> updated.values[other] == self.values[other],
-    {
-        let tracked mut values = self.values;
-        let order = seq![slot] + self.order;
-        relate_head_and_tail(slot, self.order, order);
-        values.tracked_insert(slot as nat, value);
-        assert forall|other: nat| #[trigger] values.dom().contains(other) <==>
-            other < EMPTY_INDEX && order.contains(other as u32) by {
-            if other < EMPTY_INDEX && other as u32 == slot {
-                assert(other == slot as nat);
-            }
-        }
-        assert forall|at: int| 0 <= at < order.len() implies {
-            let node = #[trigger] order[at];
-            &&& node < EMPTY_INDEX
-            &&& slots.published(node, values[node as nat])
-            &&& view.contains(values[node as nat].view)
-        } by {
-            if at > 0 {
-                let node = order[at];
-                assert(order[at] == self.order[at - 1]);
-                assert(node != slot);
-                assert(values[node as nat] == self.values[node as nat]);
-                ThreadView::contains_trans(view, self.view, self.values[node as nat].view);
-            }
-        }
-        Self { values, order, view }
-    }
-
-    /// Removal of the top payload, exactly the one inserted for that index.
-    pub(in crate::pool::size_class_pool) proof fn pop(tracked self, slots: &ValueSlots, view: ThreadView) -> (tracked result: (Self, PublishedValue))
-        requires self.valid(slots), self.order.len() > 0, view.contains(self.view),
-        ensures
-            result.0.valid(slots),
-            result.0.view == self.view,
-            result.0.order == self.order.drop_first(),
-            result.1 == self.values[self.order[0] as nat],
-            slots.published(self.order[0], result.1),
-            view.contains(result.1.view),
-    {
-        let tracked mut values = self.values;
-        let slot = self.order[0];
-        let order = self.order.drop_first();
-        let tracked value = values.tracked_remove(slot as nat);
-        assert(self.order =~= seq![slot] + order);
-        relate_head_and_tail(slot, order, self.order);
-        assert forall|other: nat| #[trigger] values.dom().contains(other) <==>
-            other < EMPTY_INDEX && order.contains(other as u32) by {
-            assert(self.values.dom().contains(other) <==> other < EMPTY_INDEX && self.order.contains(other as u32));
-            if other < EMPTY_INDEX && other as u32 == slot {
-                assert(other == slot as nat);
-            }
-        }
-        assert forall|at: int| 0 <= at < order.len() implies {
-            let node = #[trigger] order[at];
-            &&& node < EMPTY_INDEX
-            &&& slots.published(node, values[node as nat])
-            &&& self.view.contains(values[node as nat].view)
-        } by {
-            assert(order[at] == self.order[at + 1]);
-        }
-        ThreadView::contains_trans(view, self.view, value.view);
-        (Self { values, order, view: self.view }, value)
-    }
-
-    /// A detach moves every payload of the stack, in order, to the detached chain and leaves the
-    /// stack empty.
-    pub(in crate::pool::size_class_pool) proof fn detach(tracked self, slots: &ValueSlots) -> (tracked result: (Self, Self))
-        requires self.valid(slots),
-        ensures
-            result.0 == self,
-            result.1.valid(slots),
-            result.1.order.len() == 0,
-            result.1.view == self.view,
-    {
-        let tracked emptied = Self::empty(slots, self.view);
-        (self, emptied)
     }
 }
 

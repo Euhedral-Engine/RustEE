@@ -90,6 +90,26 @@ impl<'a> RetainedPop<'a> {
         &&& selected.unwrap().reset_at == reset.cursor.last
     }
 
+    /// A read, an unsuccessful pin or a different epoch leaves
+    /// this member and its direct accounting unchanged.
+    pub(super) proof fn after_read(
+        self, next: Self, lifo: &BankedLifo, head: &LifoHead,
+        epoch: usize, before: ThreadView, after: ThreadView,
+    )
+        requires
+            self.valid(lifo, head, epoch, before), after.contains(before),
+            next.lifetime == self.lifetime, next.pop == self.pop, next.actors.0 == self.actors.0,
+            next.floor == self.floor, next.epoch_cell == self.epoch_cell, next.direct == self.direct,
+            next.actors.1.instance_id() == lifo.slot_actor_id(), next.actors.1.key() == self.actors.0.key(),
+            next.actors.1.value().is_none(),
+        ensures next.valid(lifo, head, epoch, after),
+    {
+        self.lifetime.forward(before, after);
+        if epoch == FIRST_EPOCH {
+            lifo.detached_epoch(head, epoch).forward_initial(before, after);
+        }
+    }
+
     pub(super) open spec fn cursor_visible(self, view: ThreadView) -> bool {
         let reset = self.lifetime.reset();
         &&& reset.cursor.point.get_timestamp(view).is_some()

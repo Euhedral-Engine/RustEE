@@ -2,6 +2,8 @@
 //! Hand the exact slot between the tagged head and its caller, retaining custody on rollover.
 
 #[cfg(verus_keep_ghost)]
+use super::banks::{selectors, turns};
+#[cfg(verus_keep_ghost)]
 pub(in crate::pool) use super::cohort_detach::returning_actors;
 #[cfg(verus_keep_ghost)]
 use super::tagged::tag;
@@ -122,10 +124,29 @@ pub(in crate::pool) proof fn project_delays(
 {
 }
 
+impl LifoHead {
+    pub(in crate::pool) closed spec fn read_rank(self, step: TaggedStep, log: super::banks::counts::ReaderHistory) -> bool {
+        let mark = if step.0.is_some() { step.0.unwrap().published.element().1 }
+            else if step.1.is_some() { step.1.unwrap().stamp.element().1 }
+            else { step.2.unwrap().element().1 };
+        &&& selectors::authentic(mark, self.fast.tagged.loc())
+        &&& log.attempts.len() + log.entries.0.len() + log.ledger.closed <= turns::rank(mark)
+    }
+
+    pub(in crate::pool) closed spec fn routed(self, step: TaggedStep, route: turns::Trace, start: ThreadView, end: ThreadView) -> bool {
+        let mark = if step.0.is_some() { step.0.unwrap().published.element().1 }
+            else if step.1.is_some() { step.1.unwrap().stamp.element().1 }
+            else { step.2.unwrap().element().1 };
+        &&& selectors::authentic(mark, self.fast.tagged.loc())
+        &&& self.fast.path(route, start, end, turns::rank(mark))
+    }
+}
+
 pub(in crate::pool) closed spec fn witnessed_push(
     receipt: Pushed, lifo: &BankedLifo, head: &LifoHead, slot: u32, input: SlotCustody,
     invoked: ThreadView, returned: ThreadView,
 ) -> bool {
+    &&& head.routed(receipt.tagged, receipt.route, invoked, receipt.checked)
     &&& receipt.checked.contains(invoked) && returned.contains(receipt.checked)
     &&& lifo.holds_slot(slot, input, ActorPhase::Reserved(slot), invoked)
     &&& input.0.attached_to(lifo.attachment(), slot as nat, head.actor_ordinal(), invoked)
@@ -184,6 +205,7 @@ pub(in crate::pool) closed spec fn witnessed_pop(
     receipt: Popped, lifo: &BankedLifo, head: &LifoHead, result: Option<u32>,
     custody: Option<SlotCustody>, invoked: ThreadView, returned: ThreadView,
 ) -> bool {
+    &&& head.read_rank(receipt.tagged, receipt.readers)
     &&& head.fast.retained(receipt.readers, invoked, receipt.checked, receipt.fallback.is_none())
     &&& custody.is_some() == result.is_some()
     &&& returned.contains(receipt.checked) && receipt.checked.contains(invoked)
@@ -222,6 +244,7 @@ pub(in crate::pool) closed spec fn witnessed_detach(
     chain: Option<OwnedChain>, actors: Option<Map<nat, (SlotActor, RawActorRight)>>,
     invoked: ThreadView, returned: ThreadView,
 ) -> bool {
+    &&& head.routed(receipt.tagged, receipt.route, invoked, receipt.checked)
     &&& chain.is_some() == (first != END)
     &&& actors.is_some() == (first != END)
     &&& returned.contains(receipt.checked) && receipt.checked.contains(invoked)
@@ -410,9 +433,10 @@ impl BankedLifo {
     #[verus_spec(result =>
         with Tracked(view): Tracked<&mut ViewSeen>, Ghost(link_ns): Ghost<int>, Ghost(initial): Ghost<ThreadView>,
             Tracked(ready): Tracked<&BankedReady>, Tracked(roster): Tracked<&RosterInvariant>,
-            Tracked(access): Tracked<&mut RosterAccess>
+            Tracked(access): Tracked<&mut RosterAccess>, Tracked(counter): Tracked<progress::RecordCounter>
             -> receipt: Tracked<(Option<SlotCustody>, Ghost<Popped>)>
         requires
+            counter.valid(self.slot_actor_id()), counter.used() == 0, counter.visits() == 0, counter.fresh_gate(),
             head.uses(self, link_ns), head.record_operations_ready(self, *ready), head.census_ready(self, *roster),
             old(access).valid(), old(access).id() == self.slot_actor_id(),
             self.storage_ready(*ready), head.inline_visible(initial), old(view)@.contains(initial),
@@ -433,17 +457,18 @@ impl BankedLifo {
                 &&& receipt@.0.unwrap().0.attached_to(
                     self.attachment(), result.unwrap() as nat, head.actor_ordinal(), final(view)@)
             },
-            result.is_none() ==> {
-                &&& *final(access) == *old(access)
-                &&& old(access).private() ==> old(access).count(head.actor_ordinal()) == 0
-            },
+            result.is_none() ==> old(access).after_empty(*final(access), head.actor_ordinal()),
             old(access).private() && result.is_none() ==> quiet_pop(receipt@.1@),
             witnessed_pop(receipt@.1@, self, head, result, receipt@.0, old(view)@, final(view)@),
     )]
     pub(in crate::pool) fn pop(&self, head: &LifoHead) -> Option<u32> {
         proof_decl! { let tracked selected; }
+        proof_decl! {
+            let tracked mut counter = counter;
+            let tracked ticket = counter.take_gate(self.slot_actor_id());
+        }
         let selection = {
-            proof_with! { Tracked(&mut *view), Ghost(link_ns), Tracked(roster), Tracked(&mut *access) => Tracked(selected) }
+            proof_with! { Tracked(&mut *view), Ghost(link_ns), Tracked(roster), Tracked(&mut *access), Tracked(ticket) => Tracked(selected) }
             self.pop_tagged(head)
         };
         proof_decl! { let ghost readers = selected.2@; }
@@ -473,7 +498,7 @@ impl BankedLifo {
             let tracked outcome;
         }
         let result = {
-            proof_with! { Tracked(&mut *view), Tracked(ready), Tracked(&active), Tracked(step.2.tracked_borrow()),
+            proof_with! { Tracked(counter), Tracked(&mut *view), Tracked(ready), Tracked(&active), Tracked(step.2.tracked_borrow()),
             Tracked(roster), Ghost(link_ns), Tracked(&mut *access) => Tracked(outcome) }
             self.pop_cohort(head)
         };
@@ -500,9 +525,10 @@ impl BankedLifo {
     #[verus_spec(
         with Tracked(view): Tracked<&mut ViewSeen>, Ghost(link_ns): Ghost<int>, Ghost(initial): Ghost<ThreadView>,
             Tracked(ready): Tracked<&BankedReady>, Tracked(roster): Tracked<&RosterInvariant>, Tracked(input): Tracked<SlotCustody>,
-            Tracked(access): Tracked<&mut RosterAccess>
-            -> result: Ghost<Pushed<'a>>
+            Tracked(access): Tracked<&mut RosterAccess>, Tracked(counter): Tracked<progress::RecordCounter>
+            -> result: Tracked<(Ghost<Pushed<'a>>, super::trusted::tags::MarkObservation)>
         requires
+            counter.valid(self.slot_actor_id()), counter.used() == 0, counter.visits() == 0, counter.fresh_gate(),
             head.uses(self, link_ns), head.record_operations_ready(self, *ready), head.census_ready(self, *roster),
             old(access).valid(), old(access).id() == self.slot_actor_id(),
             self.storage_ready(*ready), head.inline_visible(initial), old(view)@.contains(initial),
@@ -512,7 +538,8 @@ impl BankedLifo {
             final(view)@.contains(old(view)@),
             old(access).advanced(*final(access), head.actor_ordinal(), 1int),
             old(access).installed(*final(access), head.actor_ordinal(), slot),
-            witnessed_push(result@, self, head, slot, input, old(view)@, final(view)@), installed_slot(result@) == slot,
+            witnessed_push(result@.0@, self, head, slot, input, old(view)@, final(view)@),
+            installed_slot(result@.0@) == slot, head.progress_mark(result@.0@, result@.1),
     )]
     #[allow(
         clippy::unused_unit,
@@ -521,14 +548,18 @@ impl BankedLifo {
     )]
     pub(in crate::pool) fn push<'a>(&'a self, head: &LifoHead, slot: u32) {
         proof_decl! { let ghost original = input; let ghost invoked = view@; let tracked selected; }
+        proof_decl! {
+            let tracked mut counter = counter;
+            let tracked ticket = counter.take_gate(self.slot_actor_id());
+        }
         let selection = {
-            proof_with! { Tracked(&mut *view), Ghost(link_ns), Tracked(roster), Tracked(input), Tracked(&mut *access) => Tracked(selected) }
+            proof_with! { Tracked(&mut *view), Ghost(link_ns), Tracked(roster), Tracked(input), Tracked(&mut *access), Tracked(ticket) => Tracked(selected) }
             self.push_tagged(head, slot)
         };
-        proof_decl! { let ghost checked = view@; }
+        proof_decl! { let ghost checked = view@; let ghost route = selected.2@; }
         if let Err(cohort) = selection {
             proof_decl! { let tracked prepared; }
-            proof_with! { Tracked(&mut *view), Ghost(link_ns), Tracked(selected), Ghost(Some(slot)) => Tracked(prepared) }
+            proof_with! { Tracked(&mut *view), Ghost(link_ns), Tracked((selected.0, selected.1)), Ghost(Some(slot)) => Tracked(prepared) }
             self.start_cohort(head, cohort);
             proof_decl! {
                 head.project_selector_identity();
@@ -540,7 +571,7 @@ impl BankedLifo {
                 let tracked held = reservation.tracked_unwrap();
                 let tracked pushed;
             }
-            proof_with! { Tracked(&mut *view), Tracked(ready), Tracked(&active), Tracked(tagged.2.tracked_borrow()),
+            proof_with! { Tracked(counter), Tracked(&mut *view), Tracked(ready), Tracked(&active), Tracked(tagged.2.tracked_borrow()),
             Tracked(roster), Tracked(held), Ghost(link_ns), Tracked(access) => Tracked(pushed) }
             self.push_cohort(head, slot);
             return {
@@ -550,24 +581,34 @@ impl BankedLifo {
                         retries: pushed.0@, before: pushed.1@, held: pushed.2@, installed: pushed.3,
                     };
                 }
-                proof_decl! { let ghost result = Pushed { tagged, checked, fallback: Some(path) }; }
-                proof! { project_installation(result, self, head, slot, original, invoked, view@); }
-                proof_with! { |= Ghost(result) }
+                proof_decl! { let ghost result = Pushed { route, tagged, checked, fallback: Some(path) }; }
+                proof_decl! {
+                    project_installation(result, self, head, slot, original, invoked, view@);
+                    let tracked mark = tagged.2.tracked_unwrap();
+                    head.identify_mark(result, mark, invoked);
+                }
+                proof_with! { |= Tracked((Ghost(result), mark)) }
                 ()
             };
         }
-        proof_decl! { let ghost result = Pushed { tagged: selected.0, checked, fallback: None }; }
-        proof! { project_installation(result, self, head, slot, original, invoked, view@); }
-        proof_with! { |= Ghost(result) }
+        proof_decl! { let ghost result = Pushed { route, tagged: selected.0, checked, fallback: None }; }
+        proof_decl! {
+            project_installation(result, self, head, slot, original, invoked, view@);
+            let tracked mark = selected.0.0.tracked_unwrap().published;
+            head.identify_mark(result, mark, invoked);
+        }
+        proof_with! { |= Tracked((Ghost(result), mark)) }
         ()
     }
 
     #[verus_spec(first =>
         with Tracked(view): Tracked<&mut ViewSeen>, Ghost(link_ns): Ghost<int>, Ghost(initial): Ghost<ThreadView>,
             Tracked(ready): Tracked<&BankedReady>, Tracked(roster): Tracked<&RosterInvariant>,
-            Tracked(access): Tracked<&mut RosterAccess>
+            Tracked(access): Tracked<&mut RosterAccess>,
+            Tracked(ticket): Tracked<super::trusted::slot_actors::GateCursor>
             -> receipt: Tracked<(Option<OwnedChain>, Option<Map<nat, (SlotActor, RawActorRight)>>, Ghost<Detached>)>
         requires
+            ticket.instance_id() == self.slot_actor_id(), ticket.value() == 0,
             head.uses(self, link_ns), head.record_operations_ready(self, *ready), head.census_ready(self, *roster),
             old(access).valid(), old(access).id() == self.slot_actor_id(),
             self.storage_ready(*ready), head.inline_visible(initial), old(view)@.contains(initial),
@@ -576,8 +617,7 @@ impl BankedLifo {
             receipt@.0.is_some() == (first != END),
             receipt@.1.is_some() == (first != END),
             if first == END {
-                &&& *final(access) == *old(access)
-                &&& old(access).private() ==> old(access).count(head.actor_ordinal()) == 0
+                old(access).after_empty(*final(access), head.actor_ordinal())
             } else {
                 let chain = receipt@.0.unwrap();
                 &&& old(access).private() ==> old(access).order(head.actor_ordinal()) == chain.order
@@ -600,16 +640,18 @@ impl BankedLifo {
             head.project_cohort_namespace();
             head.project_links(self, link_ns);
             self.record_allocation_range(*ready);
+            let tracked mut counter = turns::Counter::new(ticket);
             let tracked issued;
         }
         let selection = {
-            proof_with! { Tracked(&mut *view), Tracked(roster), Tracked(&mut *access) => Tracked(issued) }
+            proof_with! { Tracked(&mut *view), Tracked(roster), Tracked(&mut *access), Tracked(&mut counter) => Tracked(issued) }
             head.fast.detach_tagged()
         };
+        proof_decl! { let ghost route = issued.5@; }
         let cohort = match selection {
             Ok(slot) => {
                 proof_decl! {
-                    let tracked (chain_opt, empty_opt, mark_opt, mut_opt, actors_opt) = issued;
+                    let tracked (chain_opt, empty_opt, mark_opt, mut_opt, actors_opt, _) = issued;
                     let tracked (chain_out, actors_out) = if chain_opt.is_some() {
                         let tracked chain = chain_opt.tracked_unwrap();
                         let tracked raw_actors = actors_opt.tracked_unwrap();
@@ -625,7 +667,7 @@ impl BankedLifo {
                         (None, None)
                     };
                     let ghost step: TaggedStep = (mut_opt, empty_opt, mark_opt);
-                    let ghost detached = Detached { tagged: step, checked: view@, fallback: None };
+                    let ghost detached = Detached { route, tagged: step, checked: view@, fallback: None };
                     progress::account_drain(*self, *head, detached, slot, chain_out, actors_out, invoked, view@);
                     let tracked receipt = (chain_out, actors_out, Ghost(detached));
                 }
@@ -657,7 +699,7 @@ impl BankedLifo {
         };
         proof_decl! {
             let ghost fallback = CohortDetachFallback { word: cohort, ready: active, entered, outcome };
-            let ghost detached = Detached { tagged: step, checked, fallback: Some(fallback) };
+            let ghost detached = Detached { route, tagged: step, checked, fallback: Some(fallback) };
             progress::account_drain(*self, *head, detached, first, outcome.chain, outcome.actors, invoked, view@);
             let tracked receipt = (outcome.chain, outcome.actors, Ghost(detached));
         }
@@ -716,9 +758,11 @@ impl BankedLifo {
     #[verus_spec(out =>
         with Tracked(view): Tracked<&mut ViewSeen>, Ghost(link_ns): Ghost<int>,
             Tracked(authority): Tracked<&RosterInvariant>, Tracked(input): Tracked<SlotCustody>,
-            Tracked(access): Tracked<&mut RosterAccess>
-            -> receipt: Tracked<(TaggedStep, Option<SlotCustody>)>
+            Tracked(access): Tracked<&mut RosterAccess>,
+            Tracked(ticket): Tracked<super::trusted::slot_actors::GateCursor>
+            -> receipt: Tracked<(TaggedStep, Option<SlotCustody>, Ghost<turns::Trace>)>
         requires
+            ticket.instance_id() == self.slot_actor_id(), ticket.value() == 0,
             head.uses(self, link_ns), self.holds_slot(slot, input, ActorPhase::Reserved(slot), old(view)@),
             input.0.attached_to(self.attachment(), slot as nat, head.actor_ordinal(), old(view)@),
             old(access).valid(), old(access).id() == self.slot_actor_id(),
@@ -726,6 +770,7 @@ impl BankedLifo {
         ensures
             final(view)@.contains(old(view)@),
             receipt@.1.is_some() == out.is_err(),
+            head.routed(receipt@.0, receipt@.2@, old(view)@, final(view)@),
             match out {
                 Ok(()) => {
                     &&& old(access).advanced(*final(access), head.actor_ordinal(), 1int)
@@ -751,11 +796,12 @@ impl BankedLifo {
             head.project_link(self, slot, link_ns);
             head.project_cohort_namespace();
             let tracked (owner, actor, idle) = input;
+            let tracked mut counter = turns::Counter::new(ticket);
             let tracked issued;
         }
         let node = &self.links[slot as usize];
         let result = {
-            proof_with! { Tracked(view), Tracked(owner), Tracked(authority), Tracked((actor, idle)), Tracked(access) => Tracked(issued) }
+            proof_with! { Tracked(view), Tracked(owner), Tracked(authority), Tracked((actor, idle)), Tracked(access), Tracked(&mut counter) => Tracked(issued) }
             head.fast.push_tagged(node, slot)
         };
         proof_decl! {
@@ -763,7 +809,7 @@ impl BankedLifo {
                 let tracked (actor, idle) = issued.3.tracked_unwrap();
                 Some((issued.0.tracked_unwrap(), actor, idle))
             } else { None };
-            let tracked receipt = ((issued.2, None, issued.1), retained);
+            let tracked receipt = ((issued.2, None, issued.1), retained, issued.4);
         }
         proof_with! { |= Tracked(receipt) }
         result
@@ -772,13 +818,16 @@ impl BankedLifo {
     #[inline]
     #[verus_spec(out =>
         with Tracked(view): Tracked<&mut ViewSeen>, Ghost(link_ns): Ghost<int>, Tracked(authority): Tracked<&RosterInvariant>,
-            Tracked(access): Tracked<&mut RosterAccess>
+            Tracked(access): Tracked<&mut RosterAccess>,
+            Tracked(ticket): Tracked<super::trusted::slot_actors::GateCursor>
             -> receipt: Tracked<(TaggedStep, Option<SlotCustody>, Ghost<super::banks::counts::ReaderHistory>)>
         requires
+            ticket.instance_id() == self.slot_actor_id(), ticket.value() == 0,
             head.uses(self, link_ns),
             old(access).valid(), old(access).id() == self.slot_actor_id(),
             authority.constant() == (self.slot_actor_id(), self.capacity()), authority.namespace() != head.cohort_namespace(),
         ensures
+            head.read_rank(receipt@.0, receipt@.2@),
             captured_readers(head, receipt@.2@, old(view)@, final(view)@, out.is_ok()),
             final(view)@.contains(old(view)@),
             receipt@.1.is_some() == (out.is_ok() && out.unwrap().is_some()),
@@ -795,10 +844,7 @@ impl BankedLifo {
                         &&& owner.attached_to(self.attachment(), slot as nat, head.actor_ordinal(), final(view)@)
                         &&& head.installed_successor(receipt@.0, owner)
                     }
-                    &&& index.is_none() ==> {
-                        &&& *final(access) == *old(access)
-                        &&& old(access).private() ==> old(access).count(head.actor_ordinal()) == 0
-                    }
+                    &&& index.is_none() ==> old(access).after_empty(*final(access), head.actor_ordinal())
                 },
                 Err(word) => *final(access) == *old(access) && head.rolled_over(word, receipt@.0, final(view)@),
             },
@@ -811,10 +857,11 @@ impl BankedLifo {
             head.project_links(self, link_ns);
             head.project_cohort_namespace();
             let tracked mut ledger = super::banks::counts::Ledger::new();
+            let tracked mut counter = turns::Counter::new(ticket);
             let tracked issued;
         }
         let result = {
-            proof_with! { Tracked(view), Ghost(link_ns), Tracked(authority), Tracked(access), Tracked(&mut ledger) => Tracked(issued) }
+            proof_with! { Tracked(view), Ghost(link_ns), Tracked(authority), Tracked(access), Tracked(&mut ledger), Tracked(&mut counter) => Tracked(issued) }
             head.fast.pop_tagged(self.links.as_slice())
         };
         proof_decl! {

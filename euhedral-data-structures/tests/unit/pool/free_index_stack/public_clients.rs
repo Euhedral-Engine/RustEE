@@ -1,10 +1,99 @@
 // verus: proven
 #![cfg(verus_keep_ghost)]
-//! Checked public clients for FreeIndexStack starting strictly from public constructors.
+//! Checked public clients for fresh and externally shared FreeIndexStack instances.
 
-use crate::pool::free_index_stack::{FreeIndexPush, FreeIndexStack, InterveningCheckout, WordOp};
+use crate::pool::free_index_stack::{
+    FreeIndexAccess, FreeIndexPush, FreeIndexStack, FreeIndexStackInitial, InterveningCheckout,
+    TransferCounts, WordOp,
+};
 use euhedral_weak_memory::thread_view::{ThreadView, ViewSeen};
 use vstd::prelude::*;
+
+/// Other rights can be in use during either operation. Each bound
+/// uses the catalog read at its own last failed comparison.
+#[verus_verify]
+#[verus_spec(out =>
+    with Ghost(namespace): Ghost<int>, Tracked(initial): Tracked<ViewSeen>,
+        Tracked(startup): Tracked<&FreeIndexStackInitial>, Tracked(permission): Tracked<FreeIndexAccess>,
+        Ghost(row): Ghost<nat>, Ghost(bank): Ghost<int>
+    requires
+        stack.wf(namespace), stack.slots() == 70,
+        stack.push_ready(namespace, *startup, initial@),
+        permission.valid(), permission.id() == startup.access_id(), !permission.private(),
+        0 <= bank < 2,
+)]
+pub(super) fn shared_pin_and_reader_interference(
+    stack: &FreeIndexStack,
+    idx: u32,
+) -> (bool, Option<u32>) {
+    proof_decl! {
+        let tracked mut view = initial;
+        let tracked mut access = permission;
+        let ghost before = view@;
+        let tracked accepted;
+    }
+    let published = {
+        proof_with! { Ghost(namespace), Tracked(&mut view), Tracked(&mut access), Tracked(startup) => Tracked(accepted) }
+        stack.push(idx)
+    };
+    proof! {
+        if published {
+            stack.account_pin(namespace, idx, before, view@, accepted, row);
+            let (_, losses) = stack.pin_losses(accepted, row);
+            if losses > 0 {
+                let payment = stack.pin_read(accepted, row);
+                assert(payment.is_some());
+                let calls = payment.unwrap();
+                assert(losses <= TransferCounts::pin_bound(70, calls.entered));
+                assert(TransferCounts::pin_bound(70, 5) == 5826260) by (compute);
+                if calls.unfinished <= 2 && losses > 5826260 {
+                    calls.pin_returns(70, 2, 3);
+                    assert(calls.returned > 3);
+                }
+            }
+        }
+    }
+    proof_decl! {
+        let ghost entered = view@;
+        let tracked checkout;
+    }
+    let popped = {
+        proof_with! { Ghost(namespace), Tracked(&mut view), Tracked(&mut access), Tracked(startup) => Tracked(checkout) }
+        stack.pop()
+    };
+    proof! {
+        stack.account_pop_pin(namespace, popped, entered, view@, checkout, row);
+        let (_, comparisons) = stack.pop_pin_losses(checkout, row);
+        if comparisons > 0 {
+            let payment = stack.pop_pin_read(checkout, row);
+            assert(payment.is_some());
+            assert(comparisons <= TransferCounts::pin_bound(70, payment.unwrap().entered));
+        }
+        stack.account_gate(namespace, popped, entered, view@, checkout, 0);
+        let (failed, payment) = stack.gate_read(checkout, 0);
+        let (lost, _) = stack.reader_delays(checkout);
+        assert(failed == lost);
+        let event = stack.account_reader_delays(namespace, popped, entered, view@, checkout);
+        if lost > 2 {
+            assert(event.is_some());
+            assert(stack.reader_interference(checkout, event.unwrap().0, event.unwrap().1));
+        }
+        assert(TransferCounts::gate_bound(70, 5) == 6041) by (compute);
+        if failed > 6041 {
+            assert(payment.is_some());
+            let calls = payment.unwrap();
+            if calls.unfinished <= 2 {
+                calls.gate_returns(70, 2, 3);
+                assert(calls.returned > 3);
+            }
+        }
+        stack.account_gate(namespace, popped, entered, view@, checkout, bank);
+        let (refusals, payment) = stack.gate_read(checkout, bank);
+        assert(refusals > 0 ==> payment.is_some()
+            && refusals <= TransferCounts::gate_bound(70, payment.unwrap().entered));
+    }
+    (published, popped)
+}
 
 /// Returns across bitmap words preserve LIFO order through reuse and duplicate refusal.
 #[verus_verify]
@@ -44,16 +133,21 @@ pub(super) fn private_empty_word_boundary_reuse()
         assert(no_pin.is_none() && stack.pop_pin_losses(pop_empty_receipt, 0) == (0nat, 0nat));
         let event = stack.account_reader_delays(namespace, first_pop, entered, view@, pop_empty_receipt);
         let (lost, outside) = stack.reader_delays(pop_empty_receipt);
+        stack.account_gate(namespace, first_pop, entered, view@, pop_empty_receipt, 0);
+        assert(stack.gate_read(pop_empty_receipt, 0).0 == lost);
         let (visits, retries, tagged) = stack.reader_visits(pop_empty_receipt);
+        let gap = stack.count_reader(first_pop, entered, view@, pop_empty_receipt);
+        let (switches, closed, changes) = stack.reader_rank(pop_empty_receipt);
+        assert(switches + closed + retries <= changes);
+        assert(changes <= 3 || gap.is_some());
+        if gap.is_some() {
+            assert(stack.missing_reader_edit(pop_empty_receipt, gap.unwrap()));
+        }
         assert(visits == retries + if tagged { 1nat } else { 0nat });
         if event.is_some() && event.unwrap().0.is_none() {
             assert(event.unwrap().1 < retries);
         }
         assert(event.is_some() == outside);
-        if lost > 2 {
-            assert(event.is_some());
-            assert(stack.reader_interference(pop_empty_receipt, event.unwrap().0, event.unwrap().1));
-        }
     }
     proof_decl! {
         let ghost after = view@;
@@ -79,6 +173,23 @@ pub(super) fn private_empty_word_boundary_reuse()
     proof! {
         assert(bottom);
         stack.account_selector_change(3, prior, view@, accepted);
+        let omitted = stack.count_selector(3, prior, view@, accepted);
+        let ghost sample = accepted.head().unwrap();
+        assert(sample.edits() > 0 && sample.invocation < sample.calls.entered);
+        assert(sample.selector.loc() == stack.identity().0 && sample.root.loc() == stack.cohort_location());
+        sample.force_returns(70, sample.calls.unfinished, sample.calls.returned);
+        assert(sample.edits() + sample.root_edits() <= 632 + 8 * (sample.calls.unfinished + sample.calls.returned));
+        assert(sample.edits() + sample.root_edits()
+            <= 72 + 8 * (sample.calls.startup + sample.calls.unfinished + sample.calls.returned));
+        let (switches, losses, total) = stack.selector_retries(accepted);
+        assert(sample.retries == (switches, losses, total));
+        assert(switches + losses <= total <= sample.edits());
+        assert(total > 0);
+        assert(switches + losses <= total);
+        assert(total <= 3 || omitted.is_some());
+        if omitted.is_some() {
+            assert(stack.missing_selector(accepted, omitted.unwrap()));
+        }
         let gain = stack.account_pin(namespace, 3, prior, view@, accepted, 0);
         let (proposals, losses) = stack.pin_losses(accepted, 0);
         assert(proposals == if stack.selector_change(accepted).5 { accepted.publication_delays().0 + 1 } else { 0nat });
@@ -93,9 +204,47 @@ pub(super) fn private_empty_word_boundary_reuse()
         assert(after.hist().value(at) != after.hist().value(at + 1));
         stack.account_birth(3, prior, view@, accepted);
         if switched {
+            assert(stack.retry_read(accepted).is_some());
+            let counts = stack.retry_read(accepted).unwrap();
+            let (_, edits, held, claims) = accepted.publication_delays();
+            assert(edits <= 351 + 4 * (counts.unfinished + counts.returned));
+            assert(proposals <= 352 + 4 * (counts.unfinished + counts.returned) + held + 2 * claims);
+            let entries = counts.unfinished + counts.returned;
+            assert(proposals <= 352 + 4 * entries + 2 * entries * (353 + 4 * entries));
+            assert(proposals <= TransferCounts::attempt_bound(70, counts.entered));
+            assert(TransferCounts::attempt_bound(70, 5) == 4102) by (compute);
+            if counts.unfinished <= 2 && proposals > 4102 {
+                counts.retry_returns(70, 2, 3);
+                assert(counts.returned > 3);
+            }
             assert(stack.matched_birth(accepted).is_some());
             let (published, birth, row, matched) = stack.matched_birth(accepted).unwrap();
             assert(matched && row + 1 == proposals);
+            stack.account_epoch(namespace, 3, prior, view@, accepted, row);
+            let (empty, candidate, epoch) = stack.epoch_attempt(accepted, row);
+            assert(candidate && epoch.is_some() == empty);
+            if empty {
+                let (at, installed, misses, sample) = epoch.unwrap();
+                assert(at > 0 && installed);
+                if misses > 0 {
+                    assert(sample.is_some());
+                    let calls = sample.unwrap();
+                    let n = calls.unfinished + calls.returned;
+                    assert(misses <= 2 * n * (353 + 4 * n));
+                    if calls.unfinished <= 2 && misses > 3730 {
+                        assert(calls.returned > 3) by (nonlinear_arith)
+                            requires calls.unfinished <= 2, misses > 3730, misses <= 2 * n * (353 + 4 * n),
+                                n == calls.unfinished + calls.returned;
+                    }
+                }
+            }
+            if row > 0 {
+                stack.account_epoch(namespace, 3, prior, view@, accepted, 0);
+                let (started_empty, published_candidate, reserved) = stack.epoch_attempt(accepted, 0);
+                if started_empty && published_candidate {
+                    assert(reserved.is_some() && !reserved.unwrap().1 && reserved.unwrap().0 > 0);
+                }
+            }
             assert(published.hist().is_max_timestamp(birth) && published.hist().value(birth) > 0);
             assert(view@.contains(step.store_message_view));
         } else {
@@ -123,6 +272,7 @@ pub(super) fn private_empty_word_boundary_reuse()
         assert(second_pop.is_some());
         let popped_idx = second_pop.unwrap();
         assert(popped_idx == 65);
+        stack.account_gate(namespace, second_pop, pop_start, view@, pop_hit_receipt, 1);
         let gain = stack.account_pop_pin(namespace, second_pop, pop_start, view@, pop_hit_receipt, 1);
         let (proposals, comparisons) = stack.pop_pin_losses(pop_hit_receipt, 1);
         assert(proposals == 0 <==> stack.reader_visits(pop_hit_receipt).2);
@@ -305,6 +455,10 @@ pub(super) fn checkout_between_accepted_returns(
         let (steps, limit, outside) = stack.publication_checkout_progress(first_receipt, first_out, checkout);
         assert(limit == 1_500);
         assert(steps <= limit || outside);
+        let (record, epoch) = stack.bitmap_revisions(first_receipt, first_out);
+        assert((record > 0) == stack.selector_change(first_receipt).5);
+        assert(record == 0 ==> epoch == 0);
+        assert(outside || (record <= 52 && epoch <= 52));
         let growth = stack.account_pins(namespace, idx, first_in, first_out, first_receipt,
             popped, checkout_in, view@, checkout);
         let (n, failures) = stack.pin_totals(first_receipt, first_out, checkout);
@@ -409,6 +563,9 @@ pub(super) fn shared_intervening_checkout_from_two_returns(
         let tracked (mut view, startup, _, permission) = state;
         let tracked start = startup.tracked_unwrap();
         let tracked (mut first_access, second_access_init) = permission.tracked_unwrap().share();
+        // Start a competing return and stop it before its first bitmap operation.
+        let tracked (standby, second_access_init) = second_access_init.share();
+        let tracked pending = stack.begin_return(idx, namespace, &standby, &start, view@);
         let tracked mut second_access = second_access_init;
         let ghost first_in = view@;
         let tracked mut first_receipt;
@@ -418,6 +575,13 @@ pub(super) fn shared_intervening_checkout_from_two_returns(
         stack.push(idx)
     };
     proof_decl! {
+        let ghost counts = stack.during_return(&pending, idx, left, &first_receipt);
+        assert(counts.entered >= 2 && counts.unfinished >= 1 && counts.returned >= 1);
+        assert(counts.published + counts.withdrawn
+            <= 2 * (counts.startup + counts.unfinished + counts.returned));
+        assert(counts.published + counts.withdrawn
+            <= 2 * (stack.startup_limit() + counts.unfinished + counts.returned));
+        assert(first_receipt.done.value().banked == left);
         let ghost first_out = view@;
         let tracked checkout;
     }

@@ -55,6 +55,27 @@ intact. The two polls authenticate their respective generation and
 position as the signed head moves from `i64::MAX - 1` to `i64::MIN`
 and then `i64::MIN + 2`. A final poll finds the next position empty.
 
+## A peer between fill reservations
+
+A [checked schedule](../../tests/unit/queues/core/pending.rs) keeps the
+first producer's input vector open. A two-slot chunk grants one item per
+reservation. If the input contains at least two items, a second producer
+can win the next reservation after the consumer polls the first item.
+For an input of 11 and 44, an offer of 22 gives the order 11, 22, 44.
+A fill of 22 and 33 gives 11, 22, 33, 44. Equal values still occupy
+distinct positions.
+
+The first producer uses the reservation and publication steps inside a
+growing fill. The second calls the public offer or fill. In the two-item
+case the producer publishes both items before either is polled. The consumer
+polls each item before the first producer resumes. The observer advances
+after both polls for the pair and after each individual poll otherwise.
+Each fill reservation starts at or beyond that observer's lower bound.
+The checks cover arbitrary first input lengths, including a signed
+crossing and the recurrence of zero when reached. The public
+[fill contract](multi-producer-resize.md) accounts for concurrent calls
+separately.
+
 ## Observed head distance
 
 For an epoch renewal that succeeds, let `E` be the logical position of

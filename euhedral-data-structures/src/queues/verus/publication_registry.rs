@@ -325,6 +325,16 @@ pub(in crate::queues) open spec fn stored_matches_item<R, V>(
 }
 
 impl<R, V> EnqueuedPublication<R, V> {
+    /// The producer and the consumer share the same immutable publication.
+    pub(in crate::queues) proof fn observe(tracked &self) -> (tracked out: RetainedPublication<R, V>)
+        ensures out.record() == self.record(), out.registry() == self.registry(),
+    {
+        use_type_invariant(self);
+        RetainedPublication {
+            instance: self.instance.clone(), ticket: self.ticket, receipt: None, fixed: self.fixed,
+        }
+    }
+
     pub(in crate::queues) closed spec fn record(&self) -> Publication<R, V> { self.snapshot@ }
     pub(in crate::queues) closed spec fn registry(&self) -> InstanceId { self.ticket.instance_id() }
 
@@ -679,33 +689,52 @@ pub(in crate::queues) proof fn unclaim_publication<R, V>(
     (ticket, (snapshot, companion))
 }
 
-// A free flag may be read many times, but each release stamp has only one parking mark
-// and one SPSC reader progress snapshot `(published, held_peek, front_ready)`.
+// An SPSC reader returns its parking mark and (published, held_peek, front_ready).
+// A single writer returns its next unpublished ticket on the other role flag.
+pub type ReleaseEntry = (Option<ParkingMark>, Option<(int, bool, bool)>, Option<int>);
+
+// Acquisitions reading the same free flag write must recover the same progress.
 tokenized_state_machine! { release_marks {
     fields {
         #[sharding(constant)]
         pub monotonic: bool,
 
         #[sharding(variable)]
-        pub latest: (nat, Ghost<(Option<ParkingMark>, Option<(int, bool, bool)>)>),
+        pub latest: (nat, Ghost<ReleaseEntry>),
 
         #[sharding(persistent_set)]
-        pub observed: Set<(nat, Ghost<(Option<ParkingMark>, Option<(int, bool, bool)>)>)>,
+        pub observed: Set<(nat, Ghost<ReleaseEntry>)>,
 
         #[sharding(variable)]
         pub recorded_views: Map<nat, ThreadView>,
 
         #[sharding(persistent_set)]
         pub view_tokens: Set<(nat, ThreadView)>,
+
+        // Only a releasing reader can advance the shared head. Each
+        // position below it leaves the queue at most once.
+        #[sharding(set)]
+        pub passed: Set<int>,
+
+        // The initial cursor and the Release store that passed each
+        // position stay in this machine. A drain can span many stores.
+        #[sharding(not_tokenized)]
+        pub origin: int,
+
+        #[sharding(not_tokenized)]
+        pub released_at: Map<int, nat>,
     }
 
     init! {
         initialize(stamp: nat) {
             init monotonic = false;
-            init latest = (stamp, Ghost((None, None)));
+            init origin = 0;
+            init released_at = Map::empty();
+            init latest = (stamp, Ghost((None, None, None)));
             init observed = Set::empty();
             init recorded_views = Map::empty();
             init view_tokens = Set::empty();
+            init passed = Set::empty();
         }
     }
 
@@ -713,20 +742,25 @@ tokenized_state_machine! { release_marks {
         initialize_with(
             monotonic: bool,
             stamp: nat,
-            payload: Ghost<(Option<ParkingMark>, Option<(int, bool, bool)>)>,
+            payload: Ghost<ReleaseEntry>,
         ) {
+            require monotonic ==> payload@.1.is_some();
             init monotonic = monotonic;
+            init origin = if monotonic { payload@.1.unwrap().0 } else { 0int };
+            init released_at = Map::empty();
             init latest = (stamp, payload);
             init observed = Set::empty();
             init recorded_views = Map::empty();
             init view_tokens = Set::empty();
+            init passed = Set::empty();
         }
     }
 
     transition! {
         publish(
-            entry: (nat, Ghost<(Option<ParkingMark>, Option<(int, bool, bool)>)>),
+            entry: (nat, Ghost<ReleaseEntry>),
             msg_view: ThreadView,
+            positions: Set<int>,
         ) {
             require entry.0 > pre.latest.0;
             require pre.monotonic && pre.latest.1@.1.is_some() ==> entry.1@.1.is_some();
@@ -735,15 +769,24 @@ tokenized_state_machine! { release_marks {
                     entry.1@.1 matches Some((p1, _, _)) ==> p0 <= p1
                 )
             );
+            require forall |p: int| #[trigger] positions.contains(p) <==> {
+                &&& pre.monotonic
+                &&& (if let Some((start, _, _)) = pre.latest.1@.1 { start <= p } else { 0 <= p })
+                &&& entry.1@.1 matches Some((end, _, _)) && p < end
+            };
             update latest = entry;
             add observed (union)= set { entry };
             update recorded_views = pre.recorded_views.insert(entry.0, msg_view);
             add view_tokens (union)= set { (entry.0, msg_view) };
+            add passed += (positions);
+            update released_at = pre.released_at.union_prefer_right(
+                Map::new(positions, |_p: int| entry.0),
+            );
         }
     }
 
     transition! {
-        acquire(entry: (nat, Ghost<(Option<ParkingMark>, Option<(int, bool, bool)>)>)) {
+        acquire(entry: (nat, Ghost<ReleaseEntry>)) {
             require entry == pre.latest;
             add observed (union)= set { entry };
         }
@@ -751,8 +794,8 @@ tokenized_state_machine! { release_marks {
 
     property! {
         agrees(
-            a: (nat, Ghost<(Option<ParkingMark>, Option<(int, bool, bool)>)>),
-            b: (nat, Ghost<(Option<ParkingMark>, Option<(int, bool, bool)>)>),
+            a: (nat, Ghost<ReleaseEntry>),
+            b: (nat, Ghost<ReleaseEntry>),
         ) {
             have observed >= set { a };
             have observed >= set { b };
@@ -762,8 +805,8 @@ tokenized_state_machine! { release_marks {
 
     property! {
         ordered(
-            a: (nat, Ghost<(Option<ParkingMark>, Option<(int, bool, bool)>)>),
-            b: (nat, Ghost<(Option<ParkingMark>, Option<(int, bool, bool)>)>),
+            a: (nat, Ghost<ReleaseEntry>),
+            b: (nat, Ghost<ReleaseEntry>),
         ) {
             have observed >= set { a };
             have observed >= set { b };
@@ -785,15 +828,35 @@ tokenized_state_machine! { release_marks {
 
     #[invariant]
     pub fn current(&self) -> bool {
-        forall |entry: (nat, Ghost<(Option<ParkingMark>, Option<(int, bool, bool)>)>)|
+        forall |entry: (nat, Ghost<ReleaseEntry>)|
             #[trigger] self.observed.contains(entry)
             ==> entry.0 < self.latest.0 || entry == self.latest
     }
 
     #[invariant]
+    pub fn released_positions(&self) -> bool {
+        &&& self.monotonic ==> (self.latest.1@.1 matches Some((end, _, _)) && self.origin <= end)
+        &&& self.released_at.dom() == self.passed
+        &&& forall |p: int| #[trigger] self.passed.contains(p) <==> {
+            &&& self.monotonic
+            &&& self.latest.1@.1 matches Some((end, _, _)) && self.origin <= p < end
+        }
+        &&& forall |p: int| #[trigger] self.passed.contains(p) ==>
+            self.released_at[p] <= self.latest.0
+    }
+
+    // A later item can leave in the same batch as an earlier one, or
+    // in a later batch. It can never leave in an earlier batch.
+    #[invariant]
+    pub fn fifo_releases(&self) -> bool {
+        forall |p: int, q: int| p < q && #[trigger] self.passed.contains(p)
+            && #[trigger] self.passed.contains(q) ==> self.released_at[p] <= self.released_at[q]
+    }
+
+    #[invariant]
     pub fn unique_mark(&self) -> bool {
-        forall |a: (nat, Ghost<(Option<ParkingMark>, Option<(int, bool, bool)>)>),
-                b: (nat, Ghost<(Option<ParkingMark>, Option<(int, bool, bool)>)>)|
+        forall |a: (nat, Ghost<ReleaseEntry>),
+                b: (nat, Ghost<ReleaseEntry>)|
             #![trigger self.observed.contains(a), self.observed.contains(b)]
             self.observed.contains(a) && self.observed.contains(b) && a.0 == b.0 ==> a == b
     }
@@ -801,13 +864,13 @@ tokenized_state_machine! { release_marks {
     #[invariant]
     pub fn monotone_some(&self) -> bool {
         self.monotonic && self.latest.1@.1.is_none() ==>
-            forall |a: (nat, Ghost<(Option<ParkingMark>, Option<(int, bool, bool)>)>)|
+            forall |a: (nat, Ghost<ReleaseEntry>)|
                 #[trigger] self.observed.contains(a) ==> a.1@.1.is_none()
     }
 
     #[invariant]
     pub fn monotone_latest(&self) -> bool {
-        self.monotonic ==> forall |a: (nat, Ghost<(Option<ParkingMark>, Option<(int, bool, bool)>)>)|
+        self.monotonic ==> forall |a: (nat, Ghost<ReleaseEntry>)|
             #[trigger] self.observed.contains(a) ==> (
                 a.1@.1 matches Some((pa, _, _)) ==> (
                     self.latest.1@.1 matches Some((pl, _, _)) ==> pa <= pl
@@ -817,8 +880,8 @@ tokenized_state_machine! { release_marks {
 
     #[invariant]
     pub fn monotone_observed(&self) -> bool {
-        self.monotonic ==> forall |a: (nat, Ghost<(Option<ParkingMark>, Option<(int, bool, bool)>)>),
-                b: (nat, Ghost<(Option<ParkingMark>, Option<(int, bool, bool)>)>)|
+        self.monotonic ==> forall |a: (nat, Ghost<ReleaseEntry>),
+                b: (nat, Ghost<ReleaseEntry>)|
             #![trigger self.observed.contains(a), self.observed.contains(b)]
             self.observed.contains(a) && self.observed.contains(b) && a.0 <= b.0 ==> (
                 a.1@.1 matches Some((pa, _, _)) ==> (
@@ -846,16 +909,30 @@ tokenized_state_machine! { release_marks {
         post: Self,
         monotonic: bool,
         stamp: nat,
-        payload: Ghost<(Option<ParkingMark>, Option<(int, bool, bool)>)>,
+        payload: Ghost<ReleaseEntry>,
     ) {}
 
     #[inductive(publish)]
     fn publish_inductive(
         pre: Self,
         post: Self,
-        entry: (nat, Ghost<(Option<ParkingMark>, Option<(int, bool, bool)>)>),
+        entry: (nat, Ghost<ReleaseEntry>),
         msg_view: ThreadView,
+        positions: Set<int>,
     ) {
+        assert(post.released_at.dom() =~= post.passed);
+        assert forall |p: int, q: int| p < q && #[trigger] post.passed.contains(p)
+            && #[trigger] post.passed.contains(q) implies post.released_at[p] <= post.released_at[q] by {
+            if positions.contains(p) {
+                assert(positions.contains(q));
+            } else {
+                assert(pre.passed.contains(p));
+                if !positions.contains(q) {
+                    assert(pre.passed.contains(q));
+                    assert(pre.released_at[p] <= pre.released_at[q]);
+                }
+            }
+        }
         assert forall |e: (nat, ThreadView)| #[trigger] post.view_tokens.contains(e) implies
             post.recorded_views.contains_key(e.0) && post.recorded_views[e.0] == e.1 by {
             if e != (entry.0, msg_view) {
@@ -865,7 +942,7 @@ tokenized_state_machine! { release_marks {
             }
         };
         if post.monotonic {
-            assert forall |a: (nat, Ghost<(Option<ParkingMark>, Option<(int, bool, bool)>)>)|
+            assert forall |a: (nat, Ghost<ReleaseEntry>)|
                 #[trigger] post.observed.contains(a) implies (
                     a.1@.1 matches Some((pa, _, _)) ==> (
                         post.latest.1@.1 matches Some((pl, _, _)) ==> pa <= pl
@@ -876,8 +953,8 @@ tokenized_state_machine! { release_marks {
                     assert(pre.latest.1@.1.is_some());
                 }
             };
-            assert forall |a: (nat, Ghost<(Option<ParkingMark>, Option<(int, bool, bool)>)>),
-                    b: (nat, Ghost<(Option<ParkingMark>, Option<(int, bool, bool)>)>)|
+            assert forall |a: (nat, Ghost<ReleaseEntry>),
+                    b: (nat, Ghost<ReleaseEntry>)|
                 #[trigger] post.observed.contains(a) && #[trigger] post.observed.contains(b) && a.0 <= b.0 implies (
                     a.1@.1 matches Some((pa, _, _)) ==> (
                         b.1@.1 matches Some((pb, _, _)) ==> pa <= pb
@@ -898,11 +975,11 @@ tokenized_state_machine! { release_marks {
 
     #[inductive(acquire)]
     fn acquire_inductive(
-        pre: Self, post: Self, entry: (nat, Ghost<(Option<ParkingMark>, Option<(int, bool, bool)>)>),
+        pre: Self, post: Self, entry: (nat, Ghost<ReleaseEntry>),
     ) {
         if post.monotonic {
-            assert forall |a: (nat, Ghost<(Option<ParkingMark>, Option<(int, bool, bool)>)>),
-                    b: (nat, Ghost<(Option<ParkingMark>, Option<(int, bool, bool)>)>)|
+            assert forall |a: (nat, Ghost<ReleaseEntry>),
+                    b: (nat, Ghost<ReleaseEntry>)|
                 #[trigger] post.observed.contains(a) && #[trigger] post.observed.contains(b) && a.0 <= b.0 implies (
                     a.1@.1 matches Some((pa, _, _)) ==> (
                         b.1@.1 matches Some((pb, _, _)) ==> pa <= pb

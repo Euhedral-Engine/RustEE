@@ -45,7 +45,9 @@ broadcast use {group_view_history, group_thread_view_axioms};
 impl BankedLifo {
     #[inline(always)]
     #[verus_spec(id =>
-        with Tracked(view): Tracked<&mut ViewSeen>, Tracked(ready): Tracked<&BankedReady>,
+        with Tracked(rise): Tracked<crate::pool::banked_lifo::trusted::slot_actors::RiseGrant>,
+            Tracked(grant): Tracked<&mut crate::pool::banked_lifo::trusted::slot_actors::RecordGrant>,
+            Tracked(view): Tracked<&mut ViewSeen>, Tracked(ready): Tracked<&BankedReady>,
             Tracked(mark): Tracked<&MarkObservation>, Tracked(observed): Tracked<&CohortRoots::messages>,
             Tracked(source): Tracked<&RecordSupport>, Tracked(count): Tracked<Option<&ReferenceCount>>,
             Tracked(origin): Tracked<&RetainOrigin>,
@@ -54,6 +56,8 @@ impl BankedLifo {
             Ghost(link_ns): Ghost<int>
         -> receipt: Tracked<(Ghost<RecordAllocation>, Option<(CandidateLoan, RootProposal, &'a ReferenceCount)>, Option<SlotActor>, Ghost<ThreadView>, Option<Map<nat, WordObservation>>)>
         requires
+            rise.instance_id() == self.slot_actor_id(), rise.count() == 1,
+            old(grant).instance_id() == self.slot_actor_id(), old(grant).count() == 1,
             head.uses(self, link_ns), self.record_allocation_shape(), self.epoch_storage_started(*ready),
             self.free_records.started(ready.record_registration().0),
             self.free_records.inventory_namespace() != self.backing_namespace(),
@@ -100,6 +104,8 @@ impl BankedLifo {
                 &&& origin.record_namespace().unwrap() != self.free_epochs.inventory_namespace()
             },
         ensures
+            final(grant).instance_id() == self.slot_actor_id(),
+            final(grant).count() == if id.is_none() { 1nat } else { 0nat },
             final(view)@.contains(receipt@.3@) && receipt@.3@.contains(old(view)@),
             node.current_write_seen(*final(owner), final(view)@),
             final(owner).payload == old(owner).payload,
@@ -177,7 +183,7 @@ impl BankedLifo {
             let tracked attempt;
         }
         let proposed = {
-            proof_with! { Tracked(&mut *view), Tracked(records), Tracked(floor), Tracked(actor) => Tracked(attempt) }
+            proof_with! { Tracked(&mut *grant), Tracked(&mut *view), Tracked(records), Tracked(floor), Tracked(actor) => Tracked(attempt) }
             self.try_allocate_record(following)
         };
         proof_decl! {
@@ -252,7 +258,7 @@ impl BankedLifo {
             let ghost wrote = view@;
         }
         // The candidate may be pinned speculatively, but only the winning root can pay its debt.
-        proof_with! { Tracked(view), Tracked(claim.vacancy), Tracked(records), Tracked(claim.bit),
+        proof_with! { Tracked(rise), Tracked(view), Tracked(claim.vacancy), Tracked(records), Tracked(claim.bit),
         Tracked(origin), Tracked(Some(epochs)) => Tracked(published) }
         self.write_record(proposed, slot, epoch, following, previous);
         proof_decl! {

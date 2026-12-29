@@ -56,3 +56,42 @@ fn the_head_encoding_preserves_the_largest_logical_capacity() {
     let empty = capacity as usize * 2;
     assert_eq!(encoding.unpack(encoding.pack(0, empty)), (0, empty));
 }
+
+// Stop after the real count change, before the first attempt to remove a link.
+// The stale removal fails after the push. The retry keeps the original
+// epoch and does not reserve a second item.
+impl BankedLifo {
+    pub(in crate::pool) fn stage_open_cohort(&self, head: &LifoHead) {
+        let slot = head.fast.tagged.load() as u32;
+        stage(head, cursor(slot, COHORT));
+        self.prepare_cohort(head, head.fast.tagged.load());
+    }
+
+    pub(in crate::pool) fn pop_across_push(&self, head: &LifoHead, push: impl FnOnce()) -> u32 {
+        let expected = head.fast.tagged.current();
+        let (available, predecessor) = self.encoding.unpack(expected);
+        assert_eq!(available, 2);
+        let admitted = self.encoding.pack(1, predecessor);
+        assert!(self.claim_pop(head, expected, admitted));
+        let epoch = self.record_epoch(predecessor);
+
+        push();
+        assert_eq!(
+            self.remove_pinned(head, admitted, 1, predecessor, epoch),
+            None
+        );
+        self.retain_epoch_from_record(predecessor, epoch);
+        self.release_record(predecessor, 1);
+
+        let current = head.fast.tagged.current();
+        let (available, id) = self.encoding.unpack(current);
+        assert_eq!(available, 2);
+        assert!(self.pin(head, current, id));
+        assert_eq!(self.record_epoch(id), epoch);
+        let slot = self
+            .remove_pinned(head, current, available, id, epoch)
+            .unwrap();
+        self.release_epoch(epoch);
+        slot
+    }
+}

@@ -123,12 +123,16 @@ requires the Release for the same prior cursor, boundary slot, successor
 pointer, and entry activation. The LINK Release consumes the staged right
 and issues separate producer and consumer receipts. The producer writes
 the successor cursor with Relaxed before granting the new epoch with
-Relaxed. On growing SPSC queues, `Growing::sp_grow` in
-[single_producer.rs](../../src/queues/core/assembly/single_producer.rs) and
-`Core::sc_advance_chunk_spsc` in
-[growing_handoff.rs](../../src/queues/core/assembly/growing_handoff.rs) carry
-the successor loan, `LINK` receipt, entry marker handoff, and predecessor
-recycling end-to-end inside Verus.
+Relaxed. On a growing single-producer queue, the
+[producer](../../src/queues/core/assembly/single_producer.rs) publishes
+the link to the successor. The [slot selection](../../src/queues/core/assembly/slot_selection.rs)
+and [consumer loops](../../src/queues/core/assembly/single_consumer.rs)
+follow that link through
+[`sc_advance_chunk_unified`](../../src/queues/core/assembly/growing_handoff.rs).
+The single-producer path transfers the successor loan and entry marker,
+resets the old link and returns the vacant predecessor to the recycler.
+A full recycler may discard that chunk. Following the link alone leaves
+the logical head unchanged.
 
 Both native slot layouts dispatch through the checked
 [tag operations](../../src/queues/chunk/slot_link.rs) and unified SPSC slot

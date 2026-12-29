@@ -25,6 +25,8 @@ use crate::queues::consumer_reader::PhysicalReader;
 #[cfg(verus_keep_ghost)]
 use crate::queues::queue_utils::RESIZING;
 #[cfg(verus_keep_ghost)]
+use crate::queues::sp_access::verus::multi_producer::fifo;
+#[cfg(verus_keep_ghost)]
 use crate::queues::sp_access::verus::multi_producer::live::{
     ConsumerCursor, ConsumerHeadState, ConsumerHeadTok, FrozenLinkHandoff, GenEntry, LiveKey,
     LiveMpOpt, LiveShared, LiveSlots, LiveState, LiveStateParts, StagedNext, StagedNextParts,
@@ -1961,6 +1963,7 @@ impl<T, S: SlotStorage<T>> UnifiedConsumerWindow<T, S> for Chunk<T, S> {
             key, prior_state, &mut state, &mut cursor.head_tok,
             g, before_life, after_life, after,
         );
+        fifo::delivered(key, prior_state, &state, &receipt, _item);
         assert forall |i: usize| i < key.slots
             && #[trigger] cursor.head_tok@.gen_vacated.contains_key(i) implies
             (after.contains(cursor.head_tok@.gen_vacated[i].seen)
@@ -2408,6 +2411,7 @@ pub(in crate::queues) proof fn retire_mp_transfer<T, S: SlotStorage<T>>(
             key, prior_state, &mut state, &mut cursor.head_tok,
             g, before_life, after_life, view,
         );
+        fifo::delivered(key, prior_state, &state, &receipt, taken.meta.item);
         let ghost slot_idx = before_life.key.index(consumed);
         assert forall |i: usize| i < key.slots
             && #[trigger] cursor.head_tok@.gen_vacated.contains_key(i) implies

@@ -468,6 +468,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                     let er = out.2@.unwrap();
                     &&& pointer == chunk && start == tail
                     &&& 0 < count <= wanted && count % 2 == 0
+                    &&& count <= shared.constant().words.window()
                     &&& !SINGLE ==> count <= sample.epoch.1@.1 - sample.tail.1@.1
                     &&& (SINGLE ==> count == INCREMENT)
                     &&& budget_count(*final(budget)) == budget_count(*old(budget)) - count as nat
@@ -559,6 +560,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                     &&& out.0@.is_some() && out.1@.is_some() && out.2@.is_some()
                     &&& out.3@.is_none()
                     &&& 0 < count <= wanted && count % 2 == 0
+                    &&& count <= shared.constant().words.window()
                     &&& (SINGLE ==> count == INCREMENT)
                     &&& budget_count(*final(budget)) == budget_count(*old(budget)) - count as nat
                     &&& shared.constant().batch_ok(
@@ -566,6 +568,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                     )
                     &&& represents(tail, b.0.interval().2)
                     &&& (after_tail matches Some(pr) ==> pr.1@.1 <= b.0.interval().2)
+                    &&& obs_floor(obs.token) <= b.0.interval().2
                     &&& (window matches Some(held) ==> {
                         &&& fill_lower(after_tail, obs_floor(obs.token)) <= b.0.interval().2
                         &&& b.0.interval().3 <= held.limit
@@ -789,6 +792,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                     &&& published_on_tail(sent, shared.constant().words.tail())
                     &&& published_item(sent, item)
                     &&& 0 <= p
+                    &&& obs_floor(obs.token) <= 2 * p
                     &&& observations::pub_issued(sent.auth.0, shared.constant().pub_log)
                     &&& sent.auth.0.1@.0 == p
                     &&& sent.auth.0.1@.3 == item
@@ -909,6 +913,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                 &&& published_on_tail(sent, shared.constant().words.tail())
                 &&& published_item(sent, old(items)@[i])
                 &&& 0 <= p
+                &&& obs_floor(obs.token) <= 2 * p
                 &&& observations::pub_issued(sent.auth.0, shared.constant().pub_log)
                 &&& sent.auth.0.1@.0 == p
                 &&& sent.auth.0.1@.3 == old(items)@[i]
@@ -1014,6 +1019,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                     &&& published_on_tail(sent, shared.constant().words.tail())
                     &&& published_item(sent, incoming[i])
                     &&& 0 <= p
+                    &&& obs_floor(obs.token) <= 2 * p
                     &&& observations::pub_issued(sent.auth.0, shared.constant().pub_log)
                     &&& sent.auth.0.1@.0 == p
                     &&& sent.auth.0.1@.3 == incoming[i]
@@ -1131,6 +1137,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                             &&& published_on_tail(sent, shared.constant().words.tail())
                             &&& published_item(sent, incoming[i])
                             &&& 0 <= p
+                            &&& obs_floor(obs.token) <= 2 * p
                             &&& observations::pub_issued(sent.auth.0, shared.constant().pub_log)
                             &&& sent.auth.0.1@.0 == p
                             &&& sent.auth.0.1@.3 == incoming[i]

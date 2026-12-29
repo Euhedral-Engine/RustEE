@@ -62,13 +62,13 @@ const CALLBACK_INVOCATIONS: &str =
     "euhedral-data-structures/src/queues/plain_queue/callbacks/invocation.rs";
 
 // The method returns the same accumulator that it extends after every failed epoch scan.
-const EPOCH_RETRY_SHA256: &str = "7ddb6553d1406ebfc755b97059b496a85c56849b8c8e617eb0da8da5e9053c97";
+const EPOCH_RETRY_SHA256: &str = "b5852efeb7881ec5a0c067011d066e577bbade0a8454462e22f4330d498c2fb2";
 
 // Preserve the complete retry history and the exact successful attempt on return.
-const PUSH_RETRY_SHA256: &str = "f74ab07936c527f3bc4f321ba3057b6f4848173f8a0401ec24d9dca6a9f449b6";
+const PUSH_RETRY_SHA256: &str = "297780d03d6dab01c545001707e18a1c14c92081731c5c6e8eb7d3a8b048dea8";
 
 // Preserve admission, retry, and detached fallback custody across the cohort pop loops.
-const POP_RETRY_SHA256: &str = "c124dee09d63b32fbeb82e5b5da310f4c255239bbba220dc79dd7dc2e98eb37b";
+const POP_RETRY_SHA256: &str = "12a8934298130072f63c631c561dd1277aa322b3da85a49ce0ea2054e350cb40";
 
 // Preserve cohort detach retry custody and empty/chain return handling.
 const DETACH_RETRY_SHA256: &str =
@@ -115,7 +115,7 @@ const SIZE_CLASS_ARRAY_SOURCES: [(&str, Label, &str); 2] = [
     (
         SIZE_CLASS_CONSTRUCTION,
         Label::Proven,
-        "93803461b59cea5194ddf1b1bd2634af85de88b2b062816946ea52a59a0c98b0",
+        "4ec9b1148e2d989a5fddf12ffdb136313c5683e404e3c24fe30dc1e6524f7568",
     ),
     (
         SIZE_CLASS_ARRAY_ADAPTER,

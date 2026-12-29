@@ -385,6 +385,16 @@ pub(in crate::pool) use slot_actors::{
 pub(super) type SlotActorCatalog = ();
 
 #[cfg(verus_keep_ghost)]
+pub(super) use slot_actors::RiseGrant;
+#[cfg(not(verus_keep_ghost))]
+pub(super) type RiseGrant = ();
+
+#[cfg(verus_keep_ghost)]
+pub(super) use slot_actors::GateGrant;
+#[cfg(not(verus_keep_ghost))]
+pub(super) type GateGrant = ();
+
+#[cfg(verus_keep_ghost)]
 pub(super) type ActorPermitMap = vstd::tokens::MapToken<vstd::prelude::nat, ActorPhase, SlotActor>;
 
 #[cfg(verus_keep_ghost)]

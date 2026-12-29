@@ -5,8 +5,10 @@ use crate::pool::banked_lifo::BankedLifo;
 use crate::pool::banked_lifo::free_ids::{FreeIds, ceil_words};
 use crate::pool::banked_lifo::trusted::epoch_charges::epoch_charges;
 use crate::pool::banked_lifo::trusted::inventory::{Revision, WordObservation, bitmap_inventory};
+use crate::pool::banked_lifo::trusted::slot_actors::{TransferCounts, claim_limit};
 use crate::pool::banked_lifo::trusted::startup::{BankedReady, EpochAllocation};
 use euhedral_weak_memory::thread_view::{ThreadView, group_thread_view_axioms};
+use vstd::invariant::OpenInvariantCredit;
 use vstd::prelude::*;
 
 verus! {
@@ -14,6 +16,42 @@ verus! {
 broadcast use group_thread_view_axioms;
 
 impl BankedLifo {
+    pub(in crate::pool::banked_lifo) open spec fn epoch_paid(
+        &self, misses: nat, counts: Option<TransferCounts>,
+    ) -> bool {
+        &&& counts.is_some() == (misses > 0)
+        &&& counts.is_some() ==> {
+            let observed = counts.unwrap();
+            &&& observed.bounded()
+            &&& misses <= 2 * observed.entered * claim_limit(self.capacity(), observed.entered)
+        }
+    }
+
+    /// Each miss spans a fresh physical revision. The first push retains
+    /// the same unspent grant through all scans until its epoch claim wins.
+    pub(in crate::pool::banked_lifo) proof fn epoch_retry_bound(
+        tracked &self, ready: BankedReady, misses: Seq<(WordObservation, WordObservation)>,
+        entered: ThreadView, returned: ThreadView, tracked last: &bitmap_inventory::samples,
+        tracked credit: OpenInvariantCredit,
+    ) -> (counts: TransferCounts)
+        requires
+            self.epoch_storage_started(ready),
+            self.epoch_retries(misses, entered, returned), misses.len() > 0,
+            last.instance_id() == self.free_epochs.inventory_id(), *last == misses.last().1.snapshot,
+        ensures self.epoch_paid(misses.len(), Some(counts)),
+        opens_invariants [self.free_epochs.inventory_namespace()]
+    {
+        reveal(BankedLifo::ordered_epoch_misses);
+        assert(0 < misses.len() <= last.key());
+        self.epoch_allocation_range(ready);
+        self.epoch_catalog(ready);
+        let tracked catalog = self.slot_actor_catalog();
+        let tracked observed = catalog.inspect().1.get();
+        let tracked (Ghost(latest), _) = self.free_epochs.inventory().funded_sample(credit, last, catalog, &observed);
+        latest.rank(self.capacity(), misses.len());
+        latest
+    }
+
     #[verifier::opaque]
     pub(in crate::pool::banked_lifo) open spec fn epoch_miss_progress(
         &self, observed: (WordObservation, WordObservation), entered: ThreadView, returned: ThreadView,

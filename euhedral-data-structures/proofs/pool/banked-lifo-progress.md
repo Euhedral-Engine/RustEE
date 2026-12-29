@@ -196,9 +196,26 @@ edit inside the call. A cohort push identifies the switch to
 permanent fallback seen on handoff. That switch may predate the
 call. The checked interval for this client is just the identified
 step. Its history contains one change and no unreported active edit.
-The general bound uses the supplied history and rows. Applying it
-to all retries also requires linking their observations to that
-history in order.
+
+The [retry count](../../src/pool/banked_lifo/banks/proof/verus/turns.rs)
+starts at construction. Each changed word records its physical
+history up to the new mark. A read or a same-word sample preserves
+that mark. A later word with the same bits after intervening changes
+has a different mark and a higher count. Each attempt carries its
+previous observation into the next acquire. A failed comparison, a
+changed empty confirmation and a switch attempt each spend at least
+one change. A pop also spends one change for a closed gate or a
+reader that fails validation. The pending prefix is checked on the
+next attempt, before the caller needs to finish. This charges the
+inner and outer loops against the same history.
+
+The returned count for an accepted push is positive. The single-call
+bounds for push and pop use just the caller's edit and report any
+unmatched active edit by position. For a complete execution prefix
+with width `W` and `d` returns, every such pending count is at most
+`2 * (W + d) + 1`. Applying this bound requires an invocation row
+for each active edit, including edits by paused callers. Repeated
+help alone cannot pay for infinitely many retries.
 
 ## Reader traffic after a stable selector observation
 
@@ -222,6 +239,16 @@ cannot predate `p`. The initial selector load may be historical. A
 count comparison that still sees an older message can spend a
 position in the prefix before `p`. On a closed bank only existing
 readers can decrement the count until another physical reopening.
+
+A [closed read](../../src/pool/banked_lifo/gate.rs) names the physical
+gate and its exact message time. An active bank was either open at
+construction or reopened after every such closed message. Entry and
+departure preserve this fact. The selector publishes the opening
+with the active generation. Even a historical acquire of that mark
+orders the gate read after that opening. If this read finds the bank
+closed, the next current selector sample must therefore have moved
+on. A caller paused after closing a bank cannot leave peers retrying
+a closed read on the same selector mark.
 
 Take a proposed selector cutoff timestamp `c`. The
 [reader entries](../../src/pool/banked_lifo/banks/proof/verus/readers.rs)
@@ -272,6 +299,51 @@ Excluding omissions in the general argument requires covering all
 entrants, including suspended ones.
 The count bound does not establish that a selector eventually stops
 changing.
+
+## Reader retries across selector changes
+
+The [dispatch cursor](../../src/pool/banked_lifo/verus/slot_actors.rs)
+also bounds reader interference without an assumed stable suffix.
+For a pool of capacity `C`, let `N` include every call entered in
+the same catalog by the relevant read. At each tagged attempt the
+[head guard](../../src/pool/banked_lifo/tagged.rs) compares the
+observed selector rank with its current transfer count. At most
+`C + N` publications and as many removals can have occurred. The
+selector's rank is at most twice their sum plus one. A worker
+can begin one attempt before any change. The cursor therefore
+advances at most `4*(C + N) + 2` times per dispatch.
+
+A visit can try to open up to two banks or try to enter one bank.
+Repeated count failures within a visit keep the same permission.
+A successful opening or increment spends it, even if the worker
+then loses a selector comparison or pauses. Each gate retains
+the payment through every later closure, departure and reopening.
+From construction onward, the number of physical updates plus
+the remaining readers plus one if open is at most one plus twice
+the gate's payments. Closing or leaving uses a unit already held
+there. The initial unit allows the first bank to start open.
+
+The [ordered comparisons](../../src/pool/banked_lifo/banks/proof/verus/counts.rs)
+of one checkout each require a different update of that gate.
+A failed comparison may read an older value. Its timestamp still
+fits the physical prefix at that gate's catalog read. Through each
+failure the checkout's failed comparisons on this gate are at most
+
+```
+1 + 4*N*(4*(C + N) + 2)
+```
+
+For example, with capacity 70 and at most two unfinished calls at
+the read, a prefix above 6,041 failures requires at least four
+cumulative responses. Both banks use this bound independently.
+Their observations need not describe the same moment.
+
+The [shared caller](../../tests/unit/pool/free_index_stack/public_clients.rs)
+uses an externally supplied stack with permission for other workers to
+run. It checks the implications for either bank and for a selected pin
+attempt on both operations. The physical comparison branches establish
+the bounds even if the caller never gets this far. The example does
+not require a schedule that forces a particular number of failures.
 
 ## Record pins across proposals
 
@@ -343,6 +415,84 @@ summed theorem counts the comparisons actually recorded in its
 input rows. The caller must supply the full trace at the selected
 cutoff.
 
+There is also a bound for each pin loop that needs no supplied rows.
+Let `N` be all calls entered in the same catalog by the read at that
+loop's last failed comparison. The physical cohort bound below gives
+at most
+
+```
+V(C, N) = 1 + (5*C + 2 + 4*N + 2*N*(5*C + 3 + 4*N))
+```
+
+visits per dispatched invocation. The extra visit allows an immediate
+pop before retained attempts. A missing bitmap candidate can refund
+a reservation. The visit that tried to obtain it still counts, so a
+pin acquired before that miss remains covered.
+
+[Each visit](../../src/pool/banked_lifo/verus/slot_actors.rs) permits
+one count publication and one successful pin. The physical count
+[retains those payments](../../src/pool/banked_lifo/verus/refs_history.rs)
+through retirement and reuse. At every update, the number of changes
+from a positive predecessor plus the current count is at most the
+accumulated payments times `2*C + 2`. A successful increment adds two
+to this sum. A decrement consumes at least one count unit and adds
+one change. A zero confirmation in a historical gap adds nothing.
+
+Each failed comparison in one loop needs a distinct change. The
+catalog can have issued at most `2*N*V(C,N)` payments, so a single
+loop has at most `2*N*V(C,N)*(2*C + 2)` failures. This holds at
+each repeated attempt, even if its owner never returns. Different
+workers can lose to the same change. For instance, at capacity 70
+with at most two unfinished invocations at the read, more than
+5,826,260 failures in one loop require at least four recorded
+responses. Those responses can include older calls and other heads
+in that catalog.
+
+## Bitmap word retries
+
+A call to [claim_word](../../src/pool/banked_lifo/free_ids/proof/verus/progress.rs)
+first reads a bitmap word. It retries in two cases. A strong comparison
+fails and returns different bits, or a current sample finds an available
+bit that the preceding read missed. Each comparison uses the preceding
+read as its expected word. Ordered reads of a single location place the
+two observations in the same physical history, with at least one bit
+change between them. The next retry starts at the new observation.
+Those intervals can include stale reads, but cannot spend the same bit
+change twice.
+
+Each word counts the value changes through its physical timestamp.
+A claim or a release advances that count and the inventory revision.
+A zero-mask RMW advances only the timestamp. At each retry the count
+is at most the revision sampled under the word permission. A terminal
+miss still covers the retries. A winning claim strictly exceeds their
+count because it includes the winning edit.
+
+Both bitmaps check the actual sampled revision against the grants
+held by that inventory on each of the two retry paths.
+Let `N` count all invocations entered in the same catalog by the
+read at the last checked loss, and let `C` be capacity. One scan
+can retry that word at most `2*N*(5*C + 3 + 4*N)` times through
+that loss, including when the call never returns. The count and
+its catalog totals travel with the last physical conflict through
+the rest of that word's scan. This bound needs no history supplied
+by the caller.
+
+Apply the [invocation bound](../../src/pool/banked_lifo/cohort_admission/proof/verus/execution.rs)
+to each prefix with `n = W + d`. Even a worker waiting inside a scan can
+spend at most `2*R` retries on that word unless there is an unmatched
+event in the supplied rows or a birth in the sampled inventory with no
+matching reservation. The sample may include a birth newer than all
+the finished claims in the rows. Include reservations held by paused
+workers through the cutoff. A returned push and checkout project the
+record and epoch revisions of the publication. With two entries a
+clear omission flag bounds both revisions by 52. An unused inventory
+has revision zero in this projection.
+
+There are finitely many words per sweep. With complete histories and
+a fixed return count the cohort bounds give finitely many attempts
+and sweeps, so this per-word bound also limits their total retries.
+The per-word counts are separate from `L(n)`.
+
 ## Other retry paths
 
 The remaining loops have local bounds or interference witnesses.
@@ -363,12 +513,12 @@ interference ends.
   change or hand off to the cohort. A missed comparison reads a
   different word. An empty observation is confirmed by a current
   sample. A changed confirmation identifies a later write in the
-  same history. The selector bound counts
-  changes across freezes and activations. Its use for all retries
-  still needs coverage of the corresponding observation intervals.
+  same history. The selector bound counts changes across freezes
+  and activations using the active edits in the supplied prefix.
   A suspended reader can prevent reuse of a bank. The fallback
-  does not wait for that reader. The reader count bound applies
-  during a continuous opening when the selector stays stable.
+  does not wait for that reader. Stable-selector traffic gives
+  a tighter bound within a continuous opening. The gate's physical
+  payments also bound losses across changes and stale observations.
 * [Pinning](../../src/pool/banked_lifo/pin.rs) retries a failed
   `try_pin_record` comparison. Each failure consumes a strictly later
   count observation. Once the count stops changing, only finitely many
@@ -377,29 +527,317 @@ interference ends.
   [root validation](banked-lifo-records.md) proves that the latest
   selector conflicts with the sampled occupation and publication.
   Otherwise its live structural reference would exclude that zero.
-* The finite-prefix argument
-  for [claim_word](../../src/pool/banked_lifo/free_ids/proof/verus/progress.rs)
-  charges failed bitmap operations to actual value changes.
 * The [cohort push](../../src/pool/banked_lifo/cohort_push/retry.rs),
   [pop](../../src/pool/banked_lifo/cohort_remove/retry.rs),
   [detach](../../src/pool/banked_lifo/cohort_detach/retry.rs) and
   [new_epoch](../../src/pool/banked_lifo/epoch_allocate.rs) loops use
   the cumulative bound. The detached cursor consumes a finite pending
   prefix. A last departure assigns a finite suffix to the drain.
-* At the [size-class entry](size-class-pool.md), `reserve_with_progress`
-  and `claim_from_word` charge strong comparison failures to strictly
-  later count and word observations. `scan_after_miss` uses current
-  samples of all words. The words are sampled
-  at separate instants. If their initial values match a single legal
-  state with the reservation, one initial word was nonzero and its
-  failed claim must have seen a later zero. Otherwise no such state
-  matches. For example, a free bit can move between words during a
-  sweep so every sample reads zero. A stable bitmap rules out both
-  explanations for a complete miss.
+* At the [size-class entry](size-class-pool.md), the three retry loops
+  have per-call or per-word bounds. These include mixed sweeps where
+  each current sample reads zero at a different instant.
 
-This last composition is an execution argument using the local
-proofs. It presumes that the execution continues taking stack steps
-and that the underlying atomic operations complete. It gives no
-fairness, time bound, guarantee of successful input acceptance when
-full, or termination of arbitrary callbacks. Initialization can fail
-before an instance is available. A paused caller need never run again.
+## Public invocations
+
+For the initialized [free-index stack](../../src/pool/free_index_stack.rs)
+and [size-class pool](../../src/pool/size_class_pool/dispatch.rs), each
+public invocation can reach at most one banked push, pop or detach.
+A size-class push attempts at most one reservation. The
+[execution projection](../../src/pool/banked_lifo/cohort_admission/proof/verus/execution.rs)
+assigns each inner invocation its distinct public entry. Invocations
+that stop before the inner call can retain their public slots.
+Those that stop after the inner call can retain them too.
+
+In particular a detach can complete while its drain is still running.
+The [walk](../../src/pool/size_class_pool/settle.rs) restores each
+slot before entering its callback. The checked handoff allows another
+public entry on a second execution slot while the drain remains open.
+A completed nested push frees only its own slot. No return by the
+drain or completion of its callback is needed for another worker to
+progress. A nested call counts against the width like any other call.
+
+The [actor catalog](../../src/pool/banked_lifo/verus/slot_actors.rs)
+also counts transfers directly at the public operations. Entry gives
+each caller its own ordinal. A response records the item count and
+closes that ordinal. A new observation can include work after an
+earlier response. At that observation, `entered = unfinished + returned`.
+A drain still inside a callback is unfinished even if a nested call
+has already returned.
+
+A push holds the slot's actor outside the head from the bitmap claim
+through the start of publication. If it stops in that interval, it
+keeps both the actor and its unfinished entry. Authorizing a push
+consumes that entry's dispatch right and reserves its actor. A refused
+push never reaches this step. A successful publication spends one
+reserved actor. The full free-index stack can also spend one startup
+credit per initial slot. Binding each head spends its unique unbound
+right, so the startup allowance `S` is at most the fixed head count
+times the slot capacity.
+
+Two workers can overlap after the first has taken its slot. In the
+[checked interleaving](../../tests/unit/pool/size_class_pool/admission.rs)
+the second completes a public push. Its response clock strictly
+exceeds its own ordinal, which is later than the first worker's.
+The subsequent catalog read finds the first worker still holding
+its original slot and records at least one publication. The first
+worker resumes with that same checkout and installs above the
+second. The two public pops take those installations in reverse
+order, distinguishing the slots and stamps even for equal values.
+
+Charge one withdrawal per actor leaving the available roster, including
+each member of a detached batch. Publications equal withdrawals plus
+the number of actors still parked. Publications are at most
+`S + unfinished + returned`. With at most `W` pending calls, more than
+`2 * (S + W + d)` transfers therefore imply more than `d` responses.
+This bound needs no list of caller receipts. In the cohort it charges
+the admission that reserves a quantity. The later tip removal is a
+separate physical update. An intervening push can change which item
+the successful pop removes.
+
+## Physical changes on one head
+
+At a read under the [head guard](../../src/pool/banked_lifo/tagged.rs),
+let `T` be this head's publications plus withdrawals and `C` its
+capacity. The head keeps its own transfer count beside its roster.
+The catalog checks that `T` does not exceed its aggregate transfers.
+The two physical histories count changes of value. A same-word
+update still extends the history but spends no change allowance.
+
+The selector changes at most `2 * T + 1` times. Each installation,
+pop or positive detach pays for its own change. If the change
+freezes the selector, one unit remains for reopening the bank.
+A switch to permanent cohort mode can spend one extra unit.
+A worker paused at the freeze does not need to run again.
+
+The cohort word changes at most `C + 1 + 2 * T` times. Starting the
+cohort spends at most one change and carries at most `C` physical
+links. A push can pay for both a changed root and a new link.
+An admission or drain can pay for a changed count and a closure.
+Each successful physical removal spends a link. Clearing a root
+spends a closure. Moving a detached chain out of the root preserves
+the bound. The payment for admission does not identify a later tip.
+
+Both [free-index](../../src/pool/free_index_stack.rs) and
+[size-class](../../src/pool/size_class_pool/dispatch.rs) publications
+carry the selector stamp through the guarded read. The read
+recognizes the installing update or the switch observed on the way
+to the cohort. It can include subsequent changes by peers while the
+caller is still unfinished. The free-index receipt keeps the push
+evidence and relates it to the selector retries. The size-class
+receipt keeps the sample, including the rank and history. Its
+`stamp()` identifies the value publication. A successful size-class
+push separately reads the catalog after recording its response.
+
+With at most `W` pending calls, more than
+`C + 2 + 8 * (S + W + d)` changes across the two words of this head
+imply more than `d` responses in the catalog. This implication uses
+the histories at the guard and the actual catalog entries. Several
+workers can lose to one change. They cannot independently count it
+as several physical updates. This bound applies to one head at one
+guarded read. Summing across heads or cumulative snapshots can
+count the same work more than once.
+
+Only the index stack can start full. Its constructor gives the initial
+publication rights to head zero. Size classes all start empty. The
+catalog permits one initial binding per head and bounds `S` by `C`.
+Thus more than `9 * C + 2 + 8 * (W + d)` changes force more than `d`
+responses without a separate startup parameter.
+
+## Cohort losses in one invocation
+
+A successful cohort root comparison for push, admission, drain, removal
+or clear changes the encoded pair of available count and record index.
+An empty drain and a pop returning an item from a detached chain can
+finish without changing this word. A separate publication identity
+distinguishes reuse of an index. An observation that writes the same
+word preserves the root identity and publication.
+The [loss count](../../src/pool/banked_lifo/tagged/cohort/sample/proof/verus/mod.rs)
+checks the point history against the published messages at each
+timestamp. This includes reuse of a record position. An interval
+that starts and ends at the same word with different publications
+must contain a physical change.
+
+The admission loops check their disjoint intervals after each loss.
+The retained pop checks each retry prefix. The push checks its prefix
+before each attempt. With `W` pending invocations and `d` recorded responses
+at that read, each such prefix has at most `5 * C + 1 + 4 * (W + d)`
+losses charged to the cohort word. A newly failed push can pause
+before the next prefix check. The completed push includes all losses
+in the prefix checked before its final attempt.
+
+## Record and epoch reservations
+
+[Dispatch](../../src/pool/banked_lifo/verus/slot_actors.rs) assigns one
+allocation position to each invocation entering the stack. The position
+starts at zero and can advance once per attempted reservation. A retained
+pop can already have spent one position immediately after its admission.
+A bitmap miss inside a retry loop returns the grant before the
+next attempt. Every retry that retains a charge must account for a distinct
+cohort change. A pending or final attempt needs one more position.
+
+At each catalog read, `N` is the sum of unfinished calls and
+recorded responses. With width at most `W` and at most `d`
+responses, `N <= W + d`. Each dispatched invocation can use at
+most `5*C + 3 + 4*N` positions. Each [successful record claim](../../src/pool/banked_lifo/free_ids/verus/inventory/proposal_operations.rs)
+moves one grant into the inventory. A worker paused before its comparison
+can hold a grant without yet adding a claim. A miss can return that grant,
+but a successful claim leaves it with the inventory even after rejection,
+removal and reuse. The inventory starts empty. Its revision plus the
+number of occupied positions equals twice the number of claims. Hence
+the revision is at most `2*N*(5*C + 3 + 4*N)`.
+
+The [prefix check](../../src/pool/banked_lifo/cohort_admission/proof/verus/progress.rs)
+reads the roster under the cohort guard. If earlier retries include
+bitmap misses, it checks their final sample against the current inventory
+and reads the roster again there. The earlier entry and startup counts
+cannot exceed the corresponding later counts. Both the root losses
+and the disjoint scan intervals therefore fit the bound at that last
+read. No caller-supplied record history is required.
+
+A [free-index push](../../src/pool/free_index_stack.rs) that uses
+the cohort exposes those totals before its successful attempt. Its
+attempt count is at most `5*C + 2 + 4*N + 2*N*(5*C + 3 + 4*N)`.
+For example, at capacity 70, with at most two pending calls, more
+than 4,102 attempts imply more than three responses by the read.
+The retained pop checks the same bound before each retry attempt.
+Its earlier admission loop has a separate root-loss bound. These
+bounds apply to one dispatched invocation at a time. Several calls
+can all lose to a single successful comparison. A thread can make
+many calls, including nested ones. The response thresholds here
+and in the epoch example include earlier or unrelated responses in
+the same catalog. They do not require four new completions during
+the push.
+
+A push that reads the empty encoding and reserves a record also
+[claims an epoch](../../src/pool/banked_lifo/epoch_allocate.rs).
+Its position supplies one grant for each inventory. If the record
+scan misses, the worker can refund both grants. After claiming the
+record it carries the epoch grant through every failed scan and
+spends it once at the successful bitmap comparison. A push into a
+nonempty cohort and a pop never spend their epoch grants. If a
+second push wins the head comparison, the losing proposal still
+counts in both inventories. A stalled worker can hold an unused
+grant or leave an occupied position behind.
+
+The epoch inventory therefore satisfies the same revision bound
+as the record inventory. Consecutive failed scans cover disjoint
+revision intervals, so one epoch loop can miss at most
+`2*N*(5*C + 3 + 4*N)` times by its last checked loss. This prefix
+bound holds before the push installs a head or returns. In the
+[free-index client](../../tests/unit/pool/free_index_stack/public_clients.rs)
+a completed push exposes each attempt's empty observation and
+candidate publication. When both occurred, its receipt identifies
+the epoch claim and whether that candidate won. At capacity 70,
+more than 3,730 failed scans in one such attempt with at most two
+outstanding calls require at least four responses at the last scan
+check. The client checks this implication without requiring rollover
+or contention on a fresh stack. The epoch observation and the
+earlier record observation are separate. Never add measurements
+from different reads or different heads.
+
+## From changing words to completed operations
+
+Consider ordinary control flow after successful construction. Let
+`C` be capacity and `W` a finite limit on simultaneous public calls,
+including nested calls. A worker may pause permanently. It keeps
+one place until its call returns. Reentry uses another place even
+on the same thread. Suppose at most `D` public calls have returned
+since construction. Set `N = W + D`.
+
+Each public mutation enters its catalog once and dispatches at most
+once. Invalid inputs, unsuccessful checkouts and empty calls can use
+fewer resources. Every catalog read sees at most `N` entries. The
+[credit reads](size-class-pool.md) also see at most `N` decisions.
+A returning call may already have recorded its answer, yet still be
+paused before the caller receives it. It still occupies a place in
+`W` and counts only once in the entry bound. No synchronized read
+across heads, words or catalogs is required.
+
+### Checked ranks
+
+Use the same upper bounds for every read in this prefix. For one
+execution of a retry loop the [common allowance](../../src/pool/banked_lifo/verus/slot_actors.rs)
+is
+
+```
+A = 5*C + 2 + 4*N + 2*N*(5*C + 3 + 4*N)
+G = 1 + 4*N*(4*(C + N) + 2)
+P = 2*N*(1 + A)*(2*C + 2)
+M = A + G + P
+```
+
+These are upper bounds. No measured changes from different observations
+are added. Verus checks at a charged ordinal `i` that `i <= M` and, if
+positive, `M - i < M - (i - 1)`. The bound is conditional on the entry
+or decision count at that read fitting `W + D`. It applies to these
+actual steps.
+
+* Selecting a tagged bank spends a passage before trying an opening
+  or a reader entry. The cursor increases across visits, including
+  lost validations and outer retries. It can spend at most
+  `4*(C + N) + 2 <= A` passages. Each lost strong entry comparison
+  also advances the checkout's failure count for that bank, bounded
+  by `G`. A stale initial read remains legal.
+* A lost admission for a pop or detach advances the observed cohort
+  loss count. A push or retained pop charges its next attempt using
+  the combined prefix of cohort losses and missed reservations.
+  Both ordinals fit `A`. A caller that pauses immediately after a
+  loss spends no further attempt until it checks this prefix.
+* A missed epoch scan or a failed bitmap word iteration advances
+  the local ordinal bounded by that inventory's funded revision,
+  at most `A`. A lost pin comparison advances the current pin
+  loop's count, at most `P`.
+* A lost class credit comparison, lost slot comparison or failed
+  fallback sweep advances its local count by one. The upper bound
+  `2*N` fits `A`, including confirmed full decisions and pending
+  reservations.
+
+### Finite nesting
+
+The remaining step is a control-flow argument for ordinary returns. Verus checks the local
+ranks and the loops with explicit decreases. It does not execute a
+scheduler or prove a temporal property over all interleavings.
+
+In one class push, at most one credit reservation precedes the read-only
+scan and fallback. A fallback sweep visits finitely many preallocated
+words. Each word claim can take at most `M` retries and a final attempt.
+There are at most `M` failed sweeps before a last sweep or suspension.
+The public operation can dispatch at most one banked mutation.
+
+In a tagged mutation, a bank switch or retried tagged comparison
+requires another passage before another attempt. A non-tagged
+observation ends that path. A dispatch can enter the cohort at most
+once. One admission loop and one candidate loop suffice, with at
+most one immediate removal between them. Each proposal can try one
+pin and one record allocation. A push against an empty encoding can
+also try one epoch allocation, even if it later loses installation.
+Each allocation scan visits finitely many words. Each word visit,
+epoch scan sequence and pin attempt has its own decreasing rank.
+A paused proposal needs no future release to keep these bounds.
+
+A detached chain has at most `C` members. Returning the slots and
+credits does not add another mutation to that dispatch. Any reentry
+is a separate public invocation. Callback code can block forever.
+It keeps the drain's place in `W` until that call returns. Code
+running only in the callback contributes no pool steps. A particular
+drain needs normal callback returns to finish normally. The separate
+[unwind handoff](size-class-pool.md) remains outside this claim.
+Construction can fail before the instance exists. Subsequent stack
+operations use preallocated storage.
+
+Consequently finitely many invocations can take only finitely many
+pool steps under the fixed cap when the atomic primitives complete.
+If continued pool execution with bounded overlap had only finitely
+many returns, all its prefixes would have one common finite `M`.
+The finite nesting above excludes that execution. This gives
+system-wide progress. It gives no per-thread fairness, successful
+acceptance on a full pool, deadline or guarantee that any particular
+callback finishes.
+
+### Separate aggregate bound
+
+With complete histories, the four cohort loops also have the
+cumulative bound `L(W+D)` above. That projection needs every relevant
+public and inner entry, its owner, return clock and physical receipts
+through the cutoff, including unfinished attempts. The per-loop ranks
+use actual reads at the charged steps and require no supplied history.

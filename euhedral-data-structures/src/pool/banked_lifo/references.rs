@@ -36,8 +36,8 @@ use super::trusted::create_open_invariant_credit;
 use super::trusted::id_model::IdLease;
 #[cfg(verus_keep_ghost)]
 use super::trusted::refs_history::{
-    CountObservation, PinHistory, PinUpdate, apply_ref_update, history_bounded, initial_ref_region,
-    preserve_history_bound, publish_region,
+    CountObservation, PinHistory, PinUpdate, advance_traffic, apply_ref_update, history_bounded,
+    initial_ref_region, initial_traffic, preserve_history_bound, publish_region, traffic,
 };
 #[cfg(verus_keep_ghost)]
 use super::trusted::refs_model::DebtDraft;
@@ -67,7 +67,7 @@ verus! {
 broadcast use {group_view_history, group_thread_view_axioms, group_multiset_axioms};
 
 pub(super) type Key = (MetadataKey, InstanceId, InstanceId, (InstanceId, u32), InstanceId);
-pub(super) type State = (AtomicPointsTo<u64>, (RefModel::state, (CountWrites, (Option<RejectedRow>, Option<AccountRight>))));
+pub(super) type State = (AtomicPointsTo<u64>, (RefModel::state, (CountWrites, (Option<RejectedRow>, (Option<AccountRight>, Option<super::trusted::RiseGrant>)))));
 pub(super) type Inv = ObjectiveInvariant<Key, State, RefPred>;
 
 pub(super) struct ReferenceCount {
@@ -130,8 +130,9 @@ pub(super) open spec fn reference_state(key: Key, state: (AtomicPointsTo<u64>, (
 
 pub(super) open spec fn rejected_state(key: Key, state: State) -> bool {
     let (record, backing, _, catalog, _) = key;
-    let (_, (model, (_, (rejected, account)))) = state;
+    let (point, (model, (_, (rejected, (account, paid))))) = state;
     let phase = model.value().region;
+    &&& traffic(point, phase.last, catalog, paid)
     &&& account.is_some() == (model.value().count > 0)
     &&& account.is_some() ==> {
         &&& account.unwrap().instance_id() == backing
@@ -305,7 +306,7 @@ impl ReferenceCount {
             final(backing).1.1.1.1.0.value().plans[created.0.key()].allocation.available == available,
             final(backing).1.1.1.1.0.value().plans[created.0.key()].head == head,
     {
-        let tracked right = reference.1.1.1.1.tracked_borrow();
+        let tracked right = reference.1.1.1.1.0.tracked_borrow();
         BackingPred::project_rejected_census(*backing);
         let tracked (Tracked(receipt), Tracked(front)) = backing.0.identify_account(right.key(), right.value(), head, available,
             super::trusted::root_records::has_predecessor(held.publication.value()),
@@ -486,7 +487,7 @@ impl ReferenceCount {
             final(backing).1.1.1.0.instance_id() == catalog.id(),
             final(backing).1.1.1.0.value() == old(backing).1.1.1.0.value().remove(held.raw_actor().unwrap()),
     {
-        let tracked (point, (mut current, (writes, (rejected, account)))) = reference;
+        let tracked (point, (mut current, (writes, (rejected, (account, paid))))) = reference;
         let tracked ledger = &mut current;
         let old = ledger.value();
         let tracked model = self.model.borrow();
@@ -541,7 +542,7 @@ impl ReferenceCount {
         assert(next.1.remove(actor) =~= census.1.remove(actor));
         update_rejected_lanes(census, next, key, Some(actor));
         BackingPred::seal_rejected_census(*backing);
-        (held, ready, (point, (current, (writes, (rejected, next_account)))))
+        (held, ready, (point, (current, (writes, (rejected, (next_account, paid))))))
     }
 
 }
@@ -569,11 +570,12 @@ impl ReferenceCount {
             let tracked (Tracked(log), Tracked(writes), _) = CountLog::initialize(at, view@, 0u64);
             proof {
                 initial_ref_region(point, at, view@);
+                initial_traffic(point, at, view@, catalog);
                 assert(point.hist().0 =~= writes.value());
                 let tracked receipt = zero.tracked_unwrap();
                 created = (ZeroReferenceCount::from_count(receipt, point, None), view);
             }
-            let tracked invariant = Inv::new((MetadataKey { refs: (atomic.loc(), model.id()), writer, registry, index, is_epoch: false, budget }, backing, log.id(), catalog, epoch_ids), (point, (state, (writes, (None, None)))), ns);
+            let tracked invariant = Inv::new((MetadataKey { refs: (atomic.loc(), model.id()), writer, registry, index, is_epoch: false, budget }, backing, log.id(), catalog, epoch_ids), (point, (state, (writes, (None, (None, None))))), ns);
             Self { atomic, model: Tracked(model), log: Tracked(log), invariant: Tracked(invariant) }
         }};
         proof_with! { |= Tracked(created) }
@@ -582,9 +584,11 @@ impl ReferenceCount {
 
     #[inline]
     #[verus_spec(
-        with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(zero): Tracked<ZeroReferenceCount>,
+        with Tracked(rise): Tracked<crate::pool::banked_lifo::trusted::slot_actors::RiseGrant>,
+            Tracked(vs): Tracked<&mut ViewSeen>, Tracked(zero): Tracked<ZeroReferenceCount>,
             Tracked(lease): Tracked<RecordLease>, Tracked(backing): Tracked<&BackingInvariant> -> published: Tracked<(RootBudget, RootPublication, DebtDraft)>
         requires
+            rise.instance_id() == self.slot_catalog().0, rise.count() == 1,
             self.wf(), zero.ready(self, old(vs)@), zero.bitmap_ready(), 0 < count <= self.slot_catalog().1 as u64 + 1,
             lease.key() == self.key(), lease.writer_matches(), lease.registered(),
             lease.publication(old(vs)@).initial_references() == count,
@@ -619,7 +623,7 @@ impl ReferenceCount {
         verus_exec_expr! {{
             open_atomic_invariant!(backing.inner() => registered => {
                 open_atomic_invariant!(self.invariant.borrow().inner() => contents => {
-                    let tracked (mut point, (mut state, (mut writes, (rejected, _old_account)))) = contents;
+                    let tracked (mut point, (mut state, (mut writes, (rejected, (_old_account, prior_payments))))) = contents;
                     let ghost old = point;
                     let ghost before = vs@;
                     let Ghost(event) = self.atomic.store(count, Ordering::Release, Tracked(vs), Tracked(&mut point));
@@ -634,6 +638,8 @@ impl ReferenceCount {
                         }
                         zero.point.get_timestamp_loc(old, before);
                         publish_region(old, point, state.value().region, count, event.timestamp, before, event.message_view);
+                        let tracked paid = advance_traffic(old, point, state.value().region.last, event.timestamp,
+                            event.timestamp, count, event.message_view, self.slot_catalog(), prior_payments, Some(rise));
                         preserve_history_bound(old, point, event.timestamp, count, event.message_view, pin_limit(self.slot_catalog().1));
                         self.log.borrow().append(event.timestamp, count, event.message_view, &mut writes);
                         lease.fields().forward(before, event.message_view);
@@ -701,7 +707,7 @@ impl ReferenceCount {
                         prior_raw.updated(BackingPred::lane_accounts(registered), account.unwrap().key());
                         BackingPred::restore_raw(registered);
                         BackingPred::seal_rejected_census(registered);
-                        contents = (point, (state, (writes, (rejected, account))));
+                        contents = (point, (state, (writes, (rejected, (account, paid)))));
                     }
                 });
             });
@@ -790,7 +796,7 @@ impl ReferenceCount {
             let tracked root_credit = create_open_invariant_credit();
             let tracked backing_credit = create_open_invariant_credit();
             open_atomic_invariant!(self.invariant.borrow().inner() => contents => {
-                let tracked (mut point, (mut state, (mut writes, (rejected, account)))) = contents;
+                let tracked (mut point, (mut state, (mut writes, (rejected, (account, prior_payments))))) = contents;
                 let ghost before = point;
                 let ghost entered = vs@;
                 let (word, Ghost(event)) = self.atomic.fetch_or(0, Ordering::Relaxed, Tracked(vs), Tracked(&mut point));
@@ -806,6 +812,8 @@ impl ReferenceCount {
                     } else { None };
                     let old_region = state.value().region;
                     let region = apply_ref_update(before, point, old_region, word, word, event);
+                    let tracked paid = advance_traffic(before, point, old_region.last, region.last,
+                        event.load_timestamp + 1, word, event.store_message_view, self.slot_catalog(), prior_payments, None);
                     preserve_history_bound(before, point, event.load_timestamp + 1, word, event.store_message_view,
                         pin_limit(self.slot_catalog().1));
                     self.log.borrow().append(event.load_timestamp + 1, word, event.store_message_view, &mut writes);
@@ -823,7 +831,7 @@ impl ReferenceCount {
                     let tracked observation = self.observe_count(
                         &writes, point, event.load_timestamp + 1, word, event.store_message_view, vs@);
                     sampled = (Ghost((before, point, event)), observation, progress);
-                    contents = (point, (state, (writes, (rejected, account))));
+                    contents = (point, (state, (writes, (rejected, (account, paid)))));
                 }
             });
             value
@@ -834,13 +842,16 @@ impl ReferenceCount {
 
     #[inline]
     #[verus_spec(result =>
-        with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(catalog): Tracked<&SlotActorCatalog>,
+        with Tracked(rise): Tracked<&mut crate::pool::banked_lifo::trusted::slot_actors::RiseGrant>,
+            Tracked(vs): Tracked<&mut ViewSeen>, Tracked(catalog): Tracked<&SlotActorCatalog>,
              Tracked(actor): Tracked<&SlotActor>, Tracked(raw): Tracked<RawActorRight>,
              Tracked(backing): Tracked<&BackingInvariant>, Tracked(previous): Tracked<&CountObservation>,
              Tracked(history): Tracked<&mut PinHistory>
             -> observed: Tracked<(Option<ReferenceUnits>, Ghost<(AtomicPointsTo<u64>, AtomicPointsTo<u64>, UpdateData)>,
                 CountObservation, Option<RawActorRight>)>
         requires
+            old(rise).instance_id() == self.slot_catalog().0, old(rise).count() == 1,
+            old(history).funded(self.slot_catalog().1),
             old(history).valid(self.history_id(), self.loc()), old(vs)@.contains(previous.view),
             super::banks::intervals::upper(old(history).windows) <= previous.at(),
             previous.witnessed(self.history_id(), self.loc()), previous.count() == expected,
@@ -851,6 +862,8 @@ impl ReferenceCount {
             actor.instance_id() == catalog.id(), actor.value().can_pin(),
             raw.instance_id() == catalog.id(), raw.key() == actor.key(), raw.value().is_none(),
         ensures
+            final(rise).instance_id() == self.slot_catalog().0, final(rise).count() == if result.is_ok() { 0nat } else { 1nat },
+            final(history).funded(self.slot_catalog().1),
             final(history).valid(self.history_id(), self.loc()),
             final(history).counted(observed@.1@.0.hist()),
             result.is_ok() ==> *final(history) == *old(history),
@@ -908,7 +921,7 @@ impl ReferenceCount {
             let result;
             open_atomic_invariant!(backing.inner() => registered => {
             open_atomic_invariant!(self.invariant.borrow().inner() => contents => {
-                let tracked (mut point, (mut state, (mut writes, (mut rejected, mut account)))) = contents;
+                let tracked (mut point, (mut state, (mut writes, (mut rejected, (mut account, mut paid))))) = contents;
                 let ghost before = point;
                 let ghost entered = vs@;
                 let (out, Ghost(event)) = self.atomic.compare_exchange(
@@ -967,6 +980,8 @@ impl ReferenceCount {
                         update_rejected_lanes(census, next_census, key, Some(id));
                         BackingPred::seal_rejected_census(registered);
                         model.bounded_count(&state);
+                        paid = advance_traffic(before, point, old_region.last, region.last, event.load_timestamp + 1,
+                            next, event.store_message_view, self.slot_catalog(), paid, Some(rise.split(1)));
                         preserve_history_bound(before, point, event.load_timestamp + 1, next, event.store_message_view,
                             pin_limit(self.slot_catalog().1));
                         self.log.borrow().append(event.load_timestamp + 1, next, event.store_message_view, &mut writes);
@@ -1014,9 +1029,10 @@ impl ReferenceCount {
                         let loss = PinUpdate { before, after: point, event, entered, returned: vs@ };
                         history.lost(self.history_id(), self.loc(), prior, &observation, loss);
                         history.confirm(self.log.borrow(), &writes, before, state.value().region);
+                        history.account(before, state.value().region.last, self.history_id(), catalog, &paid);
                     }
                     evidence = (before, point, event);
-                    contents = (point, (state, (writes, (rejected, account))));
+                    contents = (point, (state, (writes, (rejected, (account, paid)))));
                 }
             });
             });

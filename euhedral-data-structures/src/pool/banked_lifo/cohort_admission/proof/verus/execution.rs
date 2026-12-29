@@ -3,8 +3,9 @@
 
 use super::progress::{Candidate, Flights, covers, recorded_losses, retries};
 use super::system::{
-    Admissions, CallRow, EpochLoop, Success, Successes, clock, enter, exit, issued, measured_steps,
-    outstanding, productive, project_admission, project_attempts, reports_attempts, reports_claims,
+    Admissions, CallRow, EpochLoop, Success, Successes, bound_inventory, clock, complete_row,
+    count_invocations, enter, exit, issued, measured_steps, outstanding, productive,
+    project_admission, project_attempts, record_limit, reports_attempts, reports_claims,
     reports_edits, reserved, retry_limit, successful, system_progress, through, wrote,
 };
 use crate::pool::banked_lifo::cohort_admission::AdmissionLoss;
@@ -177,6 +178,11 @@ impl Call {
         ensures
             reports_attempts(stack, self.attempts_row(empty), self.admission_row(empty),
                 self.epochs(empty), rows, wins),
+            self.current.is_some() ==> {
+                let (record, epoch, _, _) = self.current.unwrap();
+                reports_claims(rows, record, false)
+                    && (epoch.is_some() ==> reports_claims(rows, epoch.unwrap(), true))
+            },
             forall|i: int| 0 <= i < self.epochs(empty).len() ==> {
                 let candidate = #[trigger] reserved(self.attempts_row(empty), i as nat);
                 candidate.is_some() ==> {
@@ -252,6 +258,8 @@ impl Call {
                 account_births(rows, last, true);
             }
         }
+        assert(reserved(row, 1) == self.current);
+        assert(stack.epoch_retries(epochs[1].0, epochs[1].1, epochs[1].2));
         assert forall|i: int| 0 <= i < epochs.len() implies {
             let candidate = #[trigger] reserved(self.attempts_row(empty), i as nat);
             candidate.is_some() ==> {
@@ -343,12 +351,164 @@ pub(in crate::pool::banked_lifo) proof fn account_execution(
     system_progress(stack, attempts, admissions, epochs, successful, owners, returned, width, completed);
 }
 
+/// Give each banked invocation its actual public host. Even a completed
+/// detach can still belong to an open drain, for example in a callback.
+/// The execution supplies the complete public and banked prefixes.
+pub(in crate::pool::banked_lifo) proof fn public_progress(
+    stack: BankedLifo, calls: Seq<Call>, bank_owners: Seq<nat>, bank_returns: Map<nat, nat>,
+    bank_width: nat, hosts: Seq<nat>, owners: Seq<nat>, returned: Map<nat, nat>, width: nat, completed: nat,
+)
+    requires
+        supplied(stack, calls, bank_owners, bank_returns, bank_width),
+        outstanding(owners, returned, width), hosts.len() == calls.len(),
+        super::system::distinct_entries(hosts, owners.len()),
+        forall|i: int| 0 <= i < calls.len() && returned.dom().contains(#[trigger] hosts[i])
+            ==> calls[i].returned,
+    ensures
+        calls.len() <= width + returned.len(),
+        !omitted(stack, calls) ==> steps(stack, calls) <= retry_limit(calls.len()),
+        !omitted(stack, calls) ==> steps(stack, calls) <= retry_limit(width + returned.len()),
+        !omitted(stack, calls) && steps(stack, calls) > retry_limit(width + completed)
+            ==> returned.len() > completed,
+{
+    super::system::count_entries(hosts, owners, returned, width);
+    account_execution(stack, calls, bank_owners, bank_returns, bank_width, completed);
+    super::system::monotone_limit(calls.len(), width + returned.len());
+    if returned.len() <= completed {
+        super::system::monotone_limit(width + returned.len(), width + completed);
+    }
+}
+
+pub(in crate::pool::banked_lifo) proof fn detached(stack: BankedLifo, call: Call)
+    requires call.valid(stack), call.returned,
+    ensures !omitted(stack, seq![call]) ==> steps(stack, seq![call]) <= retry_limit(1),
+{
+    let owners = seq![0nat];
+    let open = Map::<nat,nat>::empty();
+    let inner = open.insert(0, 1);
+    let calls = seq![call];
+    assert forall|i: int| 0 <= i < calls.len() implies (#[trigger] calls[i]).valid(stack)
+        && calls[i].returned == inner.dom().contains(i as nat) by {
+        assert(i == 0);
+    }
+    public_progress(stack, calls, owners, inner, 1, owners, owners, open, 1, 0);
+}
+
+pub(in crate::pool::banked_lifo) open spec fn supplied(
+    stack: BankedLifo, calls: Seq<Call>, owners: Seq<nat>, returned: Map<nat, nat>, width: nat,
+) -> bool {
+    &&& calls.len() == owners.len() && outstanding(owners, returned, width)
+    &&& forall|i: int| 0 <= i < calls.len() ==> (#[trigger] calls[i]).valid(stack)
+        && calls[i].returned == returned.dom().contains(i as nat)
+}
+
+pub(in crate::pool::banked_lifo) open spec fn bitmap_limit(calls: nat) -> nat {
+    2 * record_limit(calls)
+}
+
+proof fn monotone_bitmap(before: nat, after: nat)
+    requires before <= after,
+    ensures bitmap_limit(before) <= bitmap_limit(after),
+{
+    assert(before * (4 * before + 5) <= after * (4 * after + 5)) by (nonlinear_arith)
+        requires 0 <= before <= after;
+}
+
+/// A scan may still be waiting for a bit. Its own sample can be newer
+/// than any candidate in the supplied rows. An omitted claim therefore
+/// names a real bit transition in that sample or in an invocation row.
+proof fn account_word(
+    sample: Samples, epoch: bool, stack: BankedLifo, calls: Seq<Call>,
+    owners: Seq<nat>, returned: Map<nat, nat>, width: nat,
+)
+    requires
+        sample.value().counted(), sample.key() == sample.value().revision,
+        supplied(stack, calls, owners, returned, width), !omitted(stack, calls),
+        forall|at: nat| !(#[trigger] missing_birth(rows(calls, vacancy(stack)), sample, epoch, at)),
+    ensures sample.key() <= bitmap_limit(width + returned.len()),
+{
+    let empty = vacancy(stack);
+    let attempts = rows(calls, empty);
+    let successful = wins(calls);
+    account_births(attempts, sample, epoch);
+    assert forall|i: int| 0 <= i < attempts.len() implies complete_row(#[trigger] attempts[i], successful) by {
+        calls[i].account(stack, empty, attempts, successful);
+    }
+    bound_inventory(attempts, successful, sample, epoch);
+    count_invocations(owners, returned, width);
+    monotone_bitmap(calls.len(), width + returned.len());
+}
+
+#[verifier::opaque]
+pub(in crate::pool::banked_lifo) open spec fn bounded_word(sample: Samples, epoch: bool, retries: nat) -> bool {
+    forall|stack: BankedLifo, calls: Seq<Call>, owners: Seq<nat>, returned: Map<nat, nat>, width: nat|
+        #[trigger] supplied(stack, calls, owners, returned, width) ==>
+            retries <= bitmap_limit(width + returned.len()) || omitted(stack, calls)
+            || exists|at: nat| #[trigger] missing_birth(rows(calls, vacancy(stack)), sample, epoch, at)
+}
+
+pub(in crate::pool::banked_lifo) proof fn pending_word(sample: Samples, epoch: bool, retries: nat)
+    requires sample.value().counted(), sample.key() == sample.value().revision, retries <= sample.key(),
+    ensures bounded_word(sample, epoch, retries),
+{
+    reveal(bounded_word);
+    assert forall|stack: BankedLifo, calls: Seq<Call>, owners: Seq<nat>, returned: Map<nat, nat>, width: nat|
+        #[trigger] supplied(stack, calls, owners, returned, width) implies
+            retries <= bitmap_limit(width + returned.len()) || omitted(stack, calls)
+            || exists|at: nat| #[trigger] missing_birth(rows(calls, vacancy(stack)), sample, epoch, at) by {
+        if !omitted(stack, calls) &&
+            !(exists|at: nat| #[trigger] missing_birth(rows(calls, vacancy(stack)), sample, epoch, at)) {
+            account_word(sample, epoch, stack, calls, owners, returned, width);
+        }
+    }
+}
+
+impl Call {
+    /// Revisions at the winning claims, or zero for an unused inventory.
+    /// Each claim includes one additional physical edit after all retries.
+    pub(in crate::pool::banked_lifo) open spec fn revisions(self) -> (nat, nat) {
+        if self.current.is_none() { (0, 0) }
+        else {
+            let (record, epoch, _, _) = self.current.unwrap();
+            (record.key(), if epoch.is_some() { epoch.unwrap().key() } else { 0nat })
+        }
+    }
+}
+
+proof fn first_revisions(stack: BankedLifo, calls: Seq<Call>)
+    requires
+        calls.len() > 0, !omitted(stack, calls),
+        forall|i: int| 0 <= i < calls.len() ==> (#[trigger] calls[i]).valid(stack),
+    ensures
+        calls[0].revisions().0 <= bitmap_limit(calls.len()),
+        calls[0].revisions().1 <= bitmap_limit(calls.len()),
+{
+    if calls[0].current.is_none() { return; }
+    let empty = vacancy(stack);
+    let attempts = rows(calls, empty);
+    let successful = wins(calls);
+    assert forall|i: int| 0 <= i < attempts.len() implies complete_row(#[trigger] attempts[i], successful) by {
+        calls[i].account(stack, empty, attempts, successful);
+    }
+    let first = calls[0];
+    first.account(stack, empty, attempts, successful);
+    let (record, epoch, _, _) = first.current.unwrap();
+    assert(reports_claims(attempts, record, false));
+    bound_inventory(attempts, successful, record, false);
+    if epoch.is_some() {
+        assert(reports_claims(attempts, epoch.unwrap(), true));
+        bound_inventory(attempts, successful, epoch.unwrap(), true);
+    }
+}
+
 /// Reserve distinct slots through both returns. The bound depends only
 /// on the two entries and remains valid if their lifetimes overlap.
 pub(in crate::pool::banked_lifo) proof fn completed_pair(stack: BankedLifo, first: Call, second: Call)
     requires first.valid(stack), second.valid(stack), first.returned, second.returned,
     ensures
         retry_limit(2) == 1_500,
+        (first.revisions().0 > 0) == first.current.is_some(),
+        !omitted(stack, seq![first, second]) ==> first.revisions().0 <= 52 && first.revisions().1 <= 52,
         !omitted(stack, seq![first, second]) ==> steps(stack, seq![first, second]) <= retry_limit(2),
 {
     let owners = Seq::<nat>::empty();
@@ -367,7 +527,14 @@ pub(in crate::pool::banked_lifo) proof fn completed_pair(stack: BankedLifo, firs
         && calls[i].returned == complete.dom().contains(i as nat) by {
         assert(i == 0 || i == 1);
     }
-    account_execution(stack, calls, two, complete, 2, 1);
+    if first.current.is_some() {
+        reveal(BankedLifo::reserved_candidate);
+    }
+    if !omitted(stack, calls) {
+        first_revisions(stack, calls);
+        assert(bitmap_limit(2) == 52) by (compute_only);
+    }
+    public_progress(stack, calls, two, complete, 2, two, two, complete, 2, 1);
 }
 
 impl Call {
@@ -465,6 +632,8 @@ impl Call {
             pending.trials.len() == retries(pending.attempts.0),
             pending.epochs(vacancy(stack))[1] == scans,
             !omitted(stack, seq![pending]) ==> steps(stack, seq![pending]) <= retry_limit(1),
+            !omitted(stack, seq![pending]) ==> pending.revisions().0 <= bitmap_limit(1)
+                && pending.revisions().1 <= bitmap_limit(1),
     {
         reveal(BankedLifo::reserved_candidate);
         let proposal = (self.current.unwrap().0, epoch, self.current.unwrap().2, Some(scans));
@@ -477,6 +646,9 @@ impl Call {
         assert forall|i: int| 0 <= i < calls.len() implies (#[trigger] calls[i]).valid(stack)
             && calls[i].returned == returned.dom().contains(i as nat) by {
             assert(i == 0);
+        }
+        if !omitted(stack, calls) {
+            first_revisions(stack, calls);
         }
         account_execution(stack, calls, owners.push(0), returned, 1, 0);
         current

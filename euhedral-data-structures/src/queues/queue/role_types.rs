@@ -21,11 +21,11 @@ pub(in crate::queues) use multi_producer::MpSinkAttachment;
 #[cfg(verus_keep_ghost)]
 pub(in crate::queues) use multi_producer::session::MpSinkAttachment as RawMpSinkAttachment;
 #[cfg(verus_keep_ghost)]
-pub(in crate::queues) use multi_producer::session::wrap_mp_dequeue_map;
-#[cfg(verus_keep_ghost)]
 pub(in crate::queues::queue) use multi_producer::session::{
     append_mp_dequeue_map, head_bound_order_in_core,
 };
+#[cfg(verus_keep_ghost)]
+pub(in crate::queues) use multi_producer::session::{wrap_mp_batch, wrap_mp_dequeue_map};
 #[cfg(verus_keep_ghost)]
 pub use multi_producer::{
     MP_TICKET_PERIOD, MpConsumerHead, MpCycleBudget, MpCycleObserver, MpDequeue, MpFillReceipt,
@@ -315,6 +315,7 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
     )
         requires self.issued_consumer(first), self.issued_consumer(other),
         ensures
+            C::MULTI ==> first.same_handle_as(other),
             forall |extra: Option<&Checkout>|
                 #![trigger first.permits_shared(extra)]
                 #![trigger other.permits_shared(extra)]
@@ -1044,6 +1045,31 @@ impl<T, P: Role, S: SlotStorage<T>> Producer<T, P, S> {
         queue.producer_origin(other);
         queue.producer_binding_fact(self);
         queue.producer_binding_fact(other);
+    }
+
+    /// The checkout carries the observation that transferred this writer.
+    pub closed spec fn writer_at_checkout(&self) -> bool {
+        self.carried() matches Some(right) &&
+            right.resumed_writer(&self.arc().role_fields().producer_flag(), self.carried_writer())
+    }
+
+    /// The successful comparison read this exact release of the producer role.
+    pub closed spec fn acquired_writer_from(&self, release: &FlagReleased) -> bool {
+        &&& release.history() == self.arc().role_fields().producer_flag().release_history()
+        &&& self.carried() matches Some(right) && right.stamp() == release.store().timestamp + 1
+    }
+
+    /// A direct successor starts at the released tail, including when the prior writer was idle.
+    pub proof fn writer_handoff(tracked &self, tracked release: &FlagReleased)
+        requires self.writer_at_checkout(), release.writer_end().is_some(),
+        ensures self.acquired_writer_from(release) ==> self.spsc_ticket() == release.writer_end().unwrap(),
+    {
+        if self.acquired_writer_from(release) {
+            self.bind_custody();
+            self.custody.borrow().tracked_borrow().received_writer_release(
+                &self.arc().role_fields().producer_flag(), self.carried_writer(), release,
+            );
+        }
     }
 
     /// True when this producer handle carries an active enrolled SPSC writer ready at `view`.
@@ -2247,6 +2273,7 @@ impl<T, C: Role, S: SlotStorage<T>> Consumer<T, C, S> {
         ensures
             head.id() == self.arc().mp_live_shared().constant().consumer_id,
             head@.head_pos == 2 * self.mp_consumed(),
+            head@.gen_consumed == self.mp_consumed(),
             view.contains(head@.head_view),
             0 <= head@.head_pos,
     {

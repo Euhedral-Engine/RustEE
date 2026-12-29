@@ -18,12 +18,35 @@ use super::super::tagged::tag;
 use super::super::word::{CLOSED, COHORT, MAX_READERS};
 use super::lemma_multiset_empty_len;
 use super::refs_history::CountObservation;
-use super::tags::{FrozenObservation, TaggedMutation, covers_updates};
+use super::tags::{FrozenObservation, MarkObservation, TaggedMutation, covers_updates};
 use euhedral_weak_memory::atomic_weak::AtomicHistory;
 
 verus! {
 
+/// Generation zero starts open at construction. A later opening
+/// carries the actual write that cleared the closed bit.
+pub type Opening = Option<(AtomicPointsTo<u64>, nat)>;
+
+pub open spec fn acquired(opening: Opening, view: ThreadView) -> bool {
+    opening.is_some() ==> {
+        let (point, at) = opening.unwrap();
+        &&& point.get_timestamp(view).is_some()
+        &&& at <= point.get_timestamp(view).unwrap()
+    }
+}
+
+pub proof fn carry_opening(opening: Opening, before: ThreadView, after: ThreadView)
+    requires acquired(opening, before), after.contains(before),
+    ensures acquired(opening, after),
+{
+    if let Some((point, _)) = opening {
+        point.get_timestamp_monotonic(after, before);
+    }
+}
+
 pub ghost struct GateState {
+    pub opening: Opening,
+    pub last: nat,
     pub pristine: bool,
     pub closed: bool,
     pub generation: nat,
@@ -59,12 +82,16 @@ pub(in crate::pool::banked_lifo) proof fn carries_floor(
 tokenized_state_machine! {
 gate_model {
     fields {
+        #[sharding(constant)]
+        pub counter: CellId,
         #[sharding(variable)]
         pub state: GateState,
         #[sharding(multiset)]
         pub readers: Multiset<(nat, Option<nat>)>,
         #[sharding(option)]
-        pub activation: Option<(nat, bool)>,
+        pub activation: Option<(nat, bool, Opening)>,
+        #[sharding(persistent_set)]
+        pub sealed: Set<(nat, CellId)>,
         #[sharding(persistent_set)]
         pub published: Set<nat>,
         #[sharding(variable)]
@@ -96,6 +123,15 @@ gate_model {
     pub fn one_open_incarnation(&self) -> bool {
         &&& self.activation.is_none() == self.state.closed
         &&& self.activation.is_some() ==> self.activation.unwrap().0 == self.state.generation
+        &&& self.activation.is_some() ==> self.activation.unwrap().2 == self.state.opening
+    }
+
+    #[invariant]
+    pub fn closed_reads_before_opening(&self) -> bool {
+        &&& self.state.opening.is_some() ==> self.state.opening.unwrap().0.loc() == self.counter
+        &&& forall|read: (nat, CellId)| #[trigger] self.sealed.contains(read) ==>
+            read.1 == self.counter && read.0 <= self.state.last
+            && (self.state.closed || (self.state.opening.is_some() && read.0 < self.state.opening.unwrap().1))
     }
 
     #[invariant]
@@ -127,11 +163,13 @@ gate_model {
     }
 
     init! {
-        initialize(closed: bool, reserve: bool) {
+        initialize(closed: bool, reserve: bool, first: nat, counter: CellId) {
             init startup = reserve;
-            init state = GateState { pristine: reserve, closed, generation: 0, count: 0, floor: None, retired: None, previous_retirement: None, sealed_point: None };
+            init counter = counter;
+            init sealed = Set::empty();
+            init state = GateState { opening: None, last: first, pristine: reserve, closed, generation: 0, count: 0, floor: None, retired: None, previous_retirement: None, sealed_point: None };
             init readers = Multiset::empty();
-            init activation = if closed { None } else { Some((0nat, false)) };
+            init activation = if closed { None } else { Some((0nat, false, None)) };
             init published = Set::empty();
         }
     }
@@ -156,7 +194,7 @@ gate_model {
             require(!pre.state.closed && pre.state.count < MAX_READERS);
             require(admission == (pre.state.generation, pre.state.previous_retirement));
             add readers += { admission };
-            update state = GateState { count: pre.state.count + 1, ..pre.state };
+            update state = GateState { last: pre.state.last + 1, count: pre.state.count + 1, ..pre.state };
         }
     }
 
@@ -164,15 +202,16 @@ gate_model {
         leave(admission: (nat, Option<nat>)) {
             remove readers -= { admission };
             assert(pre.state.count > 0 && pre.state.generation == admission.0);
-            update state = GateState { count: (pre.state.count - 1) as nat, ..pre.state };
+            update state = GateState { last: pre.state.last + 1, count: (pre.state.count - 1) as nat, ..pre.state };
         }
     }
 
     transition! {
-        close(permit: (nat, bool), floor: ThreadView, sealed_point: Option<AtomicPointsTo<u64>>) {
+        close(permit: (nat, bool, Opening), floor: ThreadView, sealed_point: Option<AtomicPointsTo<u64>>) {
             require(sealed_point.is_some() == permit.1);
             remove activation -= Some(permit);
             update state = GateState {
+                last: pre.state.last + 1,
                 closed: true,
                 floor: Some(floor),
                 retired: if permit.1 { Some(permit.0) } else { pre.state.retired },
@@ -183,11 +222,14 @@ gate_model {
     }
 
     transition! {
-        reopen(generation: nat) {
+        reopen(generation: nat, point: AtomicPointsTo<u64>) {
+            require(point.loc() == pre.counter);
             require(generation == pre.state.generation);
             require(pre.state.closed && pre.state.count == 0);
-            add activation += Some((generation + 1, false));
+            add activation += Some((generation + 1, false, Some((point, pre.state.last + 1))));
             update state = GateState {
+                last: pre.state.last + 1,
+                opening: Some((point, pre.state.last + 1)),
                 pristine: pre.state.pristine,
                 closed: false,
                 generation: pre.state.generation + 1,
@@ -201,17 +243,17 @@ gate_model {
     }
 
     transition! {
-        publish(generation: nat) {
-            remove activation -= Some((generation, false));
-            add activation += Some((generation, true));
+        publish(generation: nat, start: Opening) {
+            remove activation -= Some((generation, false, start));
+            add activation += Some((generation, true, start));
             add published (union)= set { generation };
         }
     }
 
     property! {
-        after_published(prior: nat, opening: nat) {
+        after_published(prior: nat, opening: nat, start: Opening) {
             have published >= set { prior };
-            have activation >= Some((opening, false));
+            have activation >= Some((opening, false, start));
             assert(prior < opening);
         }
     }
@@ -249,29 +291,41 @@ gate_model {
     }
 
     property! {
-        closing_permit(permit: (nat, bool)) {
+        closing_permit(permit: (nat, bool, Opening)) {
             have activation >= Some(permit);
             assert(!pre.state.closed && pre.state.generation == permit.0);
         }
     }
 
-    property! {
-        active_permit(generation: nat) {
-            have activation >= Some((generation, true));
-            assert(!pre.state.closed && pre.state.generation == generation);
+    transition! {
+        observe_closed(at: nat) {
+            require(at <= pre.state.last);
+            require(pre.state.closed || (pre.state.opening.is_some() && at < pre.state.opening.unwrap().1));
+            add sealed (union)= set { (at, pre.counter) };
         }
     }
 
     property! {
-        reader_incarnation(admission: (nat, Option<nat>), generation: nat) {
+        active_after(permit: (nat, bool, Opening), read: (nat, CellId)) {
+            have activation >= Some(permit);
+            have sealed >= set { read };
+            assert(permit.2.is_some() && read.0 < permit.2.unwrap().1 && read.1 == permit.2.unwrap().0.loc());
+        }
+    }
+
+    #[inductive(observe_closed)]
+    fn observe_closed_inductive(pre: Self, post: Self, at: nat) {}
+
+    property! {
+        reader_incarnation(admission: (nat, Option<nat>), generation: nat, start: Opening) {
             have readers >= { admission };
-            have activation >= Some((generation, true));
+            have activation >= Some((generation, true, start));
             assert(admission.0 == generation);
         }
     }
 
     #[inductive(initialize)]
-    fn initialize_inductive(post: Self, closed: bool, reserve: bool) {
+    fn initialize_inductive(post: Self, closed: bool, reserve: bool, first: nat, counter: CellId) {
         broadcast use group_multiset_axioms;
     }
 
@@ -290,13 +344,13 @@ gate_model {
     }
 
     #[inductive(close)]
-    fn close_inductive(pre: Self, post: Self, permit: (nat, bool), floor: ThreadView, sealed_point: Option<AtomicPointsTo<u64>>) {}
+    fn close_inductive(pre: Self, post: Self, permit: (nat, bool, Opening), floor: ThreadView, sealed_point: Option<AtomicPointsTo<u64>>) {}
 
     #[inductive(publish)]
-    fn publish_inductive(pre: Self, post: Self, generation: nat) {}
+    fn publish_inductive(pre: Self, post: Self, generation: nat, start: Opening) {}
 
     #[inductive(reopen)]
-    fn reopen_inductive(pre: Self, post: Self, generation: nat) {
+    fn reopen_inductive(pre: Self, post: Self, generation: nat, point: AtomicPointsTo<u64>) {
         lemma_multiset_empty_len(pre.readers);
         assert forall|p: nat| #[trigger] post.published.contains(p) && p < post.state.generation
             implies post.state.previous_retirement.is_some()
@@ -316,11 +370,13 @@ euhedral_weak_memory::objective_tokens!(gate_model {
     startup,
     state,
     activation,
+    sealed,
     published
 });
 
 verus! {
 
+pub(in crate::pool::banked_lifo) type Sealed = gate_model::sealed;
 pub(in crate::pool::banked_lifo) type ReaderLease = gate_model::readers;
 pub(in crate::pool::banked_lifo) type Activation = gate_model::activation;
 pub(in crate::pool::banked_lifo) type Published = gate_model::published;
@@ -450,6 +506,7 @@ impl Closure {
 
 /// The word a refused entry or reopen read from the gate's history.
 pub(in crate::pool::banked_lifo) tracked struct GateRefusal {
+    pub ghost payment: Option<super::slot_actors::TransferCounts>,
     pub ghost word: u64,
     pub ghost before: AtomicPointsTo<u64>,
     pub ghost event: UpdateData,
@@ -481,7 +538,7 @@ impl GateRefusal {
 }
 
 /// The head word another thread had already replaced when a compare-and-swap lost.
-pub(in crate::pool::banked_lifo) tracked struct HeadLoss {
+pub(in crate::pool) tracked struct HeadLoss {
     pub ghost actual: u64,
     pub ghost before: AtomicPointsTo<u64>,
     pub ghost after: AtomicPointsTo<u64>,
@@ -529,6 +586,7 @@ impl HeadLoss {
 
 /// What one attempt to move the frozen head word to the next bank, or to the fallback, did.
 pub(in crate::pool::banked_lifo) tracked struct BankSwitch {
+    pub tracked reached: Option<MarkObservation>,
     pub ghost won: Option<TaggedMutation>,
     pub ghost lost: Option<HeadLoss>,
     pub ghost closed: Option<Closure>,
@@ -733,12 +791,12 @@ impl BankSwitch {
 
 /// One call of `change_bank` (or, when `direct`, of `use_fallback`) on the head word `from`, with the views
 /// around it.
-pub(in crate::pool::banked_lifo) ghost struct SwitchAttempt {
+pub(in crate::pool) ghost struct SwitchAttempt {
     pub from: u64,
     pub direct: bool,
     pub invoked: ThreadView,
     pub returned: ThreadView,
-    pub switch: BankSwitch,
+    pub(in crate::pool::banked_lifo) switch: BankSwitch,
 }
 
 impl SwitchAttempt {
@@ -820,16 +878,16 @@ pub(in crate::pool::banked_lifo) proof fn publish_bank(
         prior.is_some() ==> prior.unwrap().instance_id() == model.id(),
     ensures
         result.0.instance_id() == model.id(),
-        result.0.value() == (opening.value().0, true),
+        result.0.value() == (opening.value().0, true, opening.value().2),
         result.1.instance_id() == model.id(),
         result.1.element() == result.0.value().0,
         prior.is_some() ==> prior.unwrap().element() < result.1.element(),
 {
     let generation = opening.value().0;
     if let Some(previous) = prior {
-        model.after_published(previous.element(), generation, &opening, previous);
+        model.after_published(previous.element(), generation, opening.value().2, &opening, previous);
     }
-    let tracked (Tracked(active), Tracked(published)) = model.publish(generation, opening);
+    let tracked (Tracked(active), Tracked(published)) = model.publish(generation, opening.value().2, opening);
     (active, published)
 }
 

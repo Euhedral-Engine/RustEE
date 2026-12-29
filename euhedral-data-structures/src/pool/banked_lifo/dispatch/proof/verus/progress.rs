@@ -3,12 +3,16 @@
 
 use super::{Detached, Popped, Pushed, SlotCustody};
 use crate::pool::banked_lifo::banks::readers::{changed, missing, recorded, turnover};
-use crate::pool::banked_lifo::banks::selectors;
+pub use crate::pool::banked_lifo::banks::turns::HeadChanges;
+use crate::pool::banked_lifo::banks::{selectors, turns};
 use crate::pool::banked_lifo::cohort_admission::progress::no_delays;
 use crate::pool::banked_lifo::cohort_admission::proof::verus::execution::{
-    Call, completed_pair, identify_event, omitted, outside_event, steps, vacancy,
+    Call, completed_pair, detached, identify_event, omitted, outside_event, steps, vacancy,
 };
 use crate::pool::banked_lifo::cohort_admission::proof::verus::system::retry_limit;
+pub(in crate::pool) use crate::pool::banked_lifo::cohort_admission::proof::verus::system::{
+    count_entries, distinct_entries, outstanding, slots,
+};
 use crate::pool::banked_lifo::cohort_push::PushAttempt;
 use crate::pool::banked_lifo::dispatch::{
     quiet_pop, witnessed_detach, witnessed_pop, witnessed_push,
@@ -18,7 +22,12 @@ use crate::pool::banked_lifo::gate::traffic::rises;
 use crate::pool::banked_lifo::pin::growth::{self, aggregate};
 use crate::pool::banked_lifo::trusted::chain::OwnedChain;
 use crate::pool::banked_lifo::trusted::root_records::CohortPin;
-use crate::pool::banked_lifo::trusted::tags::HeadMark;
+pub use crate::pool::banked_lifo::trusted::slot_actors::TransferCounts;
+pub(in crate::pool) use crate::pool::banked_lifo::trusted::slot_actors::{
+    Invocation, Operation, RecordCounter, slot_actors::invocations as InvocationRight,
+    slot_actors::observations as TransferSample,
+};
+use crate::pool::banked_lifo::trusted::tags::{HeadMark, MarkObservation};
 use crate::pool::banked_lifo::trusted::{RawActorRight, SlotActor};
 use crate::pool::banked_lifo::word::CLOSED;
 use crate::pool::banked_lifo::{BankedLifo, LifoHead};
@@ -32,6 +41,59 @@ use vstd::prelude::*;
 verus! {
 
 broadcast use group_view_history;
+
+impl LifoHead {
+    pub(in crate::pool) closed spec fn progress_mark(self, pushed: Pushed, stamp: MarkObservation) -> bool {
+        let (switches, losses, rank) = selector_retries(pushed);
+        &&& stamp.instance_id() == self.selector_identity().1
+        &&& stamp.element().1 == selected(pushed)
+        &&& rank > 0 && switches + losses <= rank
+    }
+
+    pub(in crate::pool::banked_lifo::dispatch) proof fn identify_mark(
+        self, pushed: Pushed, stamp: MarkObservation, entered: ThreadView,
+    )
+        requires
+            self.routed(pushed.tagged, pushed.route, entered, pushed.checked),
+            stamp.instance_id() == self.fast.tagged.history_id(),
+            stamp == if pushed.fallback.is_some() { pushed.tagged.2.unwrap() } else { pushed.tagged.0.unwrap().published },
+            pushed.tagged.0.is_some() == pushed.fallback.is_none(),
+            pushed.tagged.1.is_none(),
+            stamp.element().1.publication.is_some() || crate::pool::banked_lifo::tagged::tag(stamp.element().1.word)
+                == crate::pool::banked_lifo::word::COHORT,
+        ensures self.progress_mark(pushed, stamp),
+    {
+        self.project_selector_identity();
+        reveal(crate::pool::banked_lifo::fast::FastHead::path);
+        reveal(selectors::authentic);
+        turns::positive(stamp.element().1, self.fast.tagged.loc());
+    }
+
+    /// Read both physical histories under their shared guard before
+    /// the public caller closes its invocation in the actor catalog.
+    pub(in crate::pool) proof fn progress(
+        tracked &self, lifo: &BankedLifo, ns: int,
+        pushed: Pushed, tracked mark: &MarkObservation,
+        tracked active: &InvocationRight, tracked credit: vstd::invariant::OpenInvariantCredit,
+    ) -> (sample: HeadChanges)
+        requires
+            self.uses(lifo, ns), self.progress_mark(pushed, *mark),
+            active.instance_id() == lifo.slot_actor_id(), active.value().result.is_none(),
+        ensures
+            sample.selector.loc() == self.selector_identity().0, sample.root.loc() == self.cohort_location(),
+            sample.catalog == lifo.slot_actor_id(), sample.ordinal == self.actor_ordinal(),
+            sample.charged(lifo.capacity() as nat), sample.invocation == active.key(),
+            sample.retries == selector_retries(pushed),
+        opens_invariants [self.cohort_namespace()]
+    {
+        self.project_cohort(lifo, ns);
+        self.project_cohort_namespace();
+        self.project_selector_identity();
+        self.project_cohort_location();
+        self.project_actor_ordinal();
+        self.fast.tagged.progress(mark, selector_retries(pushed), active, credit)
+    }
+}
 
 spec fn selected(pushed: Pushed) -> HeadMark {
     if pushed.fallback.is_some() {
@@ -50,6 +112,88 @@ pub(in crate::pool) closed spec fn selector_step(
     (prior, next, step, entered, exited, pushed.fallback.is_some(), n, outside)
 }
 
+pub(in crate::pool) closed spec fn selector_retries(pushed: Pushed) -> (nat, nat, nat) {
+    (pushed.route.0.len(), pushed.route.1.len(), turns::rank(selected(pushed)))
+}
+
+pub(in crate::pool) closed spec fn missing_selector(
+    head: LifoHead, pushed: Pushed, at: nat,
+) -> bool {
+    turns::missing(head.selector_identity(), selected(pushed), seq![pushed.tagged.0], at)
+}
+
+pub(in crate::pool) proof fn count_selector(
+    lifo: BankedLifo, head: LifoHead, pushed: Pushed, idx: u32, input: SlotCustody,
+    invoked: ThreadView, returned: ThreadView,
+) -> (unreported: Option<nat>)
+    requires witnessed_push(pushed, &lifo, &head, idx, input, invoked, returned),
+    ensures ({
+        let (switches, losses, rank) = selector_retries(pushed);
+        &&& switches + losses <= rank
+        &&& rank <= 3 || unreported.is_some()
+        &&& unreported.is_some() ==> missing_selector(head, pushed, unreported.unwrap())
+        &&& unreported.is_none() ==> forall|at: nat| !(#[trigger] missing_selector(head, pushed, at))
+    }),
+{
+    head.project_selector_identity();
+    let mark = selected(pushed);
+    let id = head.selector_identity();
+    reveal(crate::pool::banked_lifo::fast::FastHead::path);
+    assert(crate::pool::banked_lifo::cohort_admission::proof::verus::system::outstanding(
+        seq![0nat], Map::empty(), 1));
+    let gap = turns::account(id, mark, seq![pushed.tagged.0], seq![0nat], Map::empty(), 1);
+    if gap.is_none() {
+        assert forall|at: nat| !(#[trigger] missing_selector(head, pushed, at)) by {
+            assert(!turns::missing(id, mark, seq![pushed.tagged.0], at));
+        }
+    }
+    gap
+}
+
+spec fn last_read(popped: Popped) -> HeadMark {
+    let step = popped.tagged;
+    if step.0.is_some() { step.0.unwrap().published.element().1 }
+    else if step.1.is_some() { step.1.unwrap().stamp.element().1 }
+    else { step.2.unwrap().element().1 }
+}
+
+pub(in crate::pool) closed spec fn reader_rank(popped: Popped) -> (nat, nat, nat) {
+    (popped.readers.attempts.len(), popped.readers.ledger.closed, turns::rank(last_read(popped)))
+}
+
+pub(in crate::pool) closed spec fn missing_reader(
+    head: LifoHead, popped: Popped, at: nat,
+) -> bool {
+    turns::missing(head.selector_identity(), last_read(popped), seq![popped.tagged.0], at)
+}
+
+pub(in crate::pool) proof fn count_reader(
+    lifo: BankedLifo, head: LifoHead, popped: Popped, result: Option<u32>, custody: Option<SlotCustody>,
+    invoked: ThreadView, returned: ThreadView,
+) -> (unreported: Option<nat>)
+    requires witnessed_pop(popped, &lifo, &head, result, custody, invoked, returned),
+    ensures ({
+        let (switches, closed, rank) = reader_rank(popped);
+        &&& switches + closed + visits(popped).1 <= rank
+        &&& rank <= 3 || unreported.is_some()
+        &&& unreported.is_some() ==> missing_reader(head, popped, unreported.unwrap())
+        &&& unreported.is_none() ==> forall|at: nat| !(#[trigger] missing_reader(head, popped, at))
+    }),
+{
+    head.project_selector_identity();
+    let mark = last_read(popped);
+    let id = head.selector_identity();
+    assert(crate::pool::banked_lifo::cohort_admission::proof::verus::system::outstanding(
+        seq![0nat], Map::empty(), 1));
+    let gap = turns::account(id, mark, seq![popped.tagged.0], seq![0nat], Map::empty(), 1);
+    if gap.is_none() {
+        assert forall|at: nat| !(#[trigger] missing_reader(head, popped, at)) by {
+            assert(!turns::missing(id, mark, seq![popped.tagged.0], at));
+        }
+    }
+    gap
+}
+
 pub(in crate::pool) proof fn account_selector(
     lifo: BankedLifo, head: LifoHead, pushed: Pushed, idx: u32, input: SlotCustody,
     invoked: ThreadView, returned: ThreadView,
@@ -59,7 +203,7 @@ pub(in crate::pool) proof fn account_selector(
         let (before, after, step, entered, exited, fallback, changes, outside) = selector_step(head, pushed);
         let old = before.hist().value(step.load_timestamp);
         let new = after.hist().value(step.load_timestamp + 1);
-        &&& changes == 1 && !outside
+        &&& changes == 1 && !outside && selector_retries(pushed).2 > 0
         &&& before.loc() == head.selector_identity().0 && after.loc() == head.selector_identity().0
         &&& step.weak == Some(false) && step.success_order == Ordering::AcqRel
         &&& step.failure_order == Some(Ordering::Acquire)
@@ -86,6 +230,7 @@ pub(in crate::pool) proof fn account_selector(
     let (_, prior, next, step, entered, exited) = mark.publication.unwrap();
     assert(next.hist().value(step.load_timestamp + 1) == mark.word);
     assert(prior.hist().contains_timestamp(step.load_timestamp));
+    turns::positive(mark, identity.0);
     if pushed.fallback.is_some() {
         ThreadView::contains_trans(returned, pushed.checked, step.store_message_view);
     }
@@ -127,6 +272,12 @@ pub(in crate::pool) closed spec fn pin_losses(pushed: Pushed, index: nat) -> (na
     (attempts.len(), if index < attempts.len() && pin.is_some() { pin.unwrap().failures } else { 0 })
 }
 
+pub(in crate::pool) closed spec fn pin_payment(pushed: Pushed, index: nat) -> Option<TransferCounts> {
+    let attempts = push_attempts(pushed);
+    let pin = attempts[index as int].record_pin();
+    if index < attempts.len() && pin.is_some() { pin.unwrap().history.payment } else { None }
+}
+
 pub(in crate::pool) closed spec fn outside_growth(pushed: Pushed, index: nat, event: (bool, nat)) -> bool {
     let attempts = push_attempts(pushed);
     let pin = attempts[index as int].record_pin();
@@ -160,6 +311,72 @@ proof fn pin_ordinal(
     }
 }
 
+/// The empty encoding and candidate birth are independent inputs to
+/// this projection. An epoch can be claimed before another root wins.
+pub(in crate::pool) closed spec fn epoch_attempt(
+    stack: BankedLifo, pushed: Pushed, index: nat,
+) -> (bool, bool, Option<(nat, bool, nat, Option<TransferCounts>)>) {
+    let attempts = push_attempts(pushed);
+    if index >= attempts.len() { (false, false, None) } else {
+        let step = attempts[index as int];
+        let empty = step.pair.1 == stack.encoding.empty_id();
+        let birth = step.trial().0.is_some();
+        let first = step.first.unwrap();
+        let epoch = if step.first.is_some() && first.epoch_revision.is_some() {
+            Some((first.epoch_revision.unwrap().key(), first.settlement.unwrap().comparison.roots.is_some(),
+                first.retries.len(), first.epoch_counts))
+        } else { None };
+        (empty, birth, epoch)
+    }
+}
+
+pub(in crate::pool) proof fn account_epoch(
+    stack: BankedLifo, head: LifoHead, pushed: Pushed, index: nat,
+    slot: u32, input: SlotCustody, invoked: ThreadView, returned: ThreadView,
+)
+    requires witnessed_push(pushed, &stack, &head, slot, input, invoked, returned),
+    ensures ({
+        let attempts = pin_losses(pushed, 0).0;
+        let (empty, birth, epoch) = epoch_attempt(stack, pushed, index);
+        &&& epoch.is_some() == (empty && birth)
+        &&& index + 1 == attempts ==> birth
+        &&& index >= attempts ==> !empty && !birth
+        &&& epoch.is_some() ==> {
+            let (at, installed, misses, counts) = epoch.unwrap();
+            &&& at > 0 && installed == (index + 1 == attempts)
+            &&& counts.is_some() == (misses > 0)
+            &&& counts.is_some() ==> {
+                let observed = counts.unwrap();
+                let n = observed.entered;
+                &&& observed.bounded()
+                &&& misses <= 2 * n * (5 * stack.capacity() + 3 + 4 * n)
+            }
+        }
+    }),
+{
+    if index < push_attempts(pushed).len() {
+        let path = pushed.fallback.unwrap();
+        let step = push_attempts(pushed)[index as int];
+        if index < path.retries.len() {
+            assert(step == path.retries[index as int].2);
+        } else {
+            assert(step == path.installed);
+        }
+        reveal(BankedLifo::first_push_result);
+        reveal(BankedLifo::extended_push_result);
+        assert(step.first.is_some() == (step.pair.1 == stack.encoding.empty_id()));
+        if step.first.is_some() {
+            let first = step.first.unwrap();
+            assert(first.epoch_revision.is_some() == first.settlement.is_some());
+            assert(first.epoch_revision.is_some() ==> first.epoch_revision.unwrap().key() > 0);
+        }
+    }
+}
+
+pub(in crate::pool) closed spec fn retry_read(pushed: Pushed) -> Option<TransferCounts> {
+    if pushed.fallback.is_some() { Some(pushed.fallback.unwrap().installed.counts) } else { None }
+}
+
 pub(in crate::pool) proof fn bound_pin(
     stack: BankedLifo, head: LifoHead, pushed: Pushed, index: nat,
     slot: u32, input: SlotCustody, invoked: ThreadView, returned: ThreadView,
@@ -171,6 +388,16 @@ pub(in crate::pool) proof fn bound_pin(
         &&& outside.is_some() ==> outside_growth(pushed, index, outside.unwrap())
         &&& failures <= (stack.capacity() + 3) * attempts || outside.is_some()
         &&& index >= attempts ==> failures == 0 && outside.is_none()
+        &&& TransferCounts::funds_pin(pin_payment(pushed, index), stack.capacity(), failures)
+        &&& retry_read(pushed).is_some() == selector_step(head, pushed).5
+        &&& retry_read(pushed).is_some() ==> {
+            let counts = retry_read(pushed).unwrap();
+            let (_, edits, initial, claims) = crate::pool::banked_lifo::dispatch::publication_delays(pushed);
+            &&& counts.bounded()
+            &&& edits <= 5 * stack.capacity() + 1 + 4 * counts.entered
+            &&& attempts <= edits + initial + 2 * claims + 1
+            &&& attempts <= TransferCounts::attempt_bound(stack.capacity() as nat, counts.entered)
+        }
         &&& attempts == if selector_step(head, pushed).5 { crate::pool::banked_lifo::dispatch::publication_delays(pushed).0 + 1 } else { 0nat }
     }),
 {
@@ -200,6 +427,7 @@ proof fn bound_trial(stack: BankedLifo, pushed: Pushed, index: nat) -> (outside:
         &&& outside.is_some() ==> outside_growth(pushed, index, outside.unwrap())
         &&& failures <= (stack.capacity() + 3) * attempts || outside.is_some()
         &&& index >= attempts ==> failures == 0 && outside.is_none()
+        &&& TransferCounts::funds_pin(pin_payment(pushed, index), stack.capacity(), failures)
     }),
 {
     let attempts = push_attempts(pushed);
@@ -209,6 +437,8 @@ proof fn bound_trial(stack: BankedLifo, pushed: Pushed, index: nat) -> (outside:
         assert forall|e: (bool, nat)| !(#[trigger] outside_growth(pushed, index, e)) by {}
         return None;
     }
+    reveal(crate::pool::banked_lifo::trusted::refs_history::PinHistory::funded);
+    reveal(crate::pool::banked_lifo::trusted::refs_history::PinHistory::valid);
     let raw = step.record_pin().unwrap();
     let event = growth::bound(raw, proposals(pushed));
     if event.is_some() {
@@ -231,6 +461,10 @@ pub(in crate::pool) closed spec fn removal_losses(popped: Popped, index: nat) ->
     (pop_rows(popped).len(), growth::pop_losses(pop_rows(popped), index))
 }
 
+pub(in crate::pool) closed spec fn removal_payment(popped: Popped, index: nat) -> Option<TransferCounts> {
+    growth::pop_payment(pop_rows(popped), index)
+}
+
 pub(in crate::pool) closed spec fn missing_removal(
     stack: BankedLifo, popped: Popped, index: nat, e: (bool, nat),
 ) -> bool {
@@ -248,6 +482,7 @@ pub(in crate::pool) proof fn bound_removal_pin(
         &&& n == 0 <==> result.is_none() || visits(popped).2
         &&& outside.is_some() == (exists|e: (bool, nat)| #[trigger] missing_removal(stack, popped, index, e))
         &&& outside.is_some() ==> missing_removal(stack, popped, index, outside.unwrap())
+        &&& TransferCounts::funds_pin(removal_payment(popped, index), stack.capacity(), losses)
         &&& losses <= (stack.capacity() + 3) * n || outside.is_some()
         &&& index >= n ==> losses == 0 && outside.is_none()
     }),
@@ -301,6 +536,20 @@ pub(in crate::pool::banked_lifo) closed spec fn publication(
     }
 }
 
+proof fn account_push_trials(
+    stack: BankedLifo, head: LifoHead, pushed: Pushed,
+    slot: u32, input: SlotCustody, invoked: ThreadView, returned: ThreadView,
+)
+    requires
+        witnessed_push(pushed, &stack, &head, slot, input, invoked, returned),
+        pushed.fallback.is_some(),
+    ensures publication(head, pushed, returned).covers_trials(stack),
+{
+    let path = pushed.fallback.unwrap();
+    path.installed.check_row(&stack, &head, slot, path.held, path.before, returned, true);
+    growth::append_pending(&stack, growth::pending(path.retries), path.installed.row());
+}
+
 pub(in crate::pool::banked_lifo::dispatch) proof fn account_push(
     stack: BankedLifo, head: LifoHead, pushed: Pushed,
     slot: u32, input: SlotCustody, invoked: ThreadView, returned: ThreadView,
@@ -315,9 +564,7 @@ pub(in crate::pool::banked_lifo::dispatch) proof fn account_push(
 
 {
     if pushed.fallback.is_some() {
-        let path = pushed.fallback.unwrap();
-        path.installed.check_row(&stack, &head, slot, path.held, path.before, returned, true);
-        growth::append_pending(&stack, growth::pending(path.retries), path.installed.row());
+        account_push_trials(stack, head, pushed, slot, input, invoked, returned);
         if pushed.fallback.unwrap().installed.first.is_some() {
             account_first(stack, head, pushed, slot, input, invoked, returned);
         } else {
@@ -471,12 +718,22 @@ pub(in crate::pool::banked_lifo::dispatch) proof fn account_drain(
         drain(head, receipt).valid(stack), drain(head, receipt).returned,
         drain(head, receipt).covers_trials(stack),
         drain(head, receipt).admission.3.is_some() == (receipt.fallback.is_some() && chain.is_some()),
+        !omitted(stack, seq![drain(head, receipt)]) ==> steps(stack, seq![drain(head, receipt)]) <= retry_limit(1),
 {
+    let call = drain(head, receipt);
+    assert(call.valid(stack));
+    detached(stack, call);
 }
 
 spec fn pair(stack: BankedLifo, first: Call, second: Call) -> (nat, nat, bool) {
     let calls = seq![first, second];
     (steps(stack, calls), retry_limit(2), omitted(stack, calls))
+}
+
+pub(in crate::pool) closed spec fn bitmap_revisions(
+    head: LifoHead, pushed: Pushed, published: ThreadView,
+) -> (nat, nat) {
+    publication(head, pushed, published).revisions()
 }
 
 pub(in crate::pool) closed spec fn publish_then_checkout(
@@ -552,6 +809,20 @@ pub(in crate::pool) proof fn identify_unmatched(
     identify_event(stack, seq![publication(head, pushed, published), removal(head, popped)])
 }
 
+proof fn charged_pair(stack: BankedLifo, first: Call, second: Call)
+    requires first.valid(stack), second.valid(stack), first.returned, second.returned,
+    ensures ({
+        let (count, limit, outside) = pair(stack, first, second);
+        let (record, epoch) = first.revisions();
+        &&& (record > 0) == first.current.is_some()
+        &&& !first.current.is_some() ==> epoch == 0
+        &&& limit == 1_500 && (count <= limit || outside)
+        &&& !outside ==> record <= 52 && epoch <= 52
+    }),
+{
+    completed_pair(stack, first, second);
+}
+
 pub(in crate::pool) proof fn account_publication_pair(
     stack: BankedLifo, head: LifoHead, pushed: Pushed, slot: u32, input: SlotCustody,
     invoked: ThreadView, published: ThreadView, popped: Popped, result: Option<u32>,
@@ -562,12 +833,17 @@ pub(in crate::pool) proof fn account_publication_pair(
         witnessed_pop(popped, &stack, &head, result, custody, entered, removed),
     ensures ({
         let (count, limit, outside) = publish_then_checkout(stack, head, pushed, published, popped);
-        limit == 1_500 && (count <= limit || outside)
+        let (record, epoch) = bitmap_revisions(head, pushed, published);
+        &&& (record > 0) == selector_step(head, pushed).5
+        &&& !selector_step(head, pushed).5 ==> epoch == 0
+        &&& limit == 1_500 && (count <= limit || outside)
+        &&& !outside ==> record <= 52 && epoch <= 52
     }),
 {
     account_push(stack, head, pushed, slot, input, invoked, published);
     account_pop(stack, head, popped, result, custody, entered, removed);
-    completed_pair(stack, publication(head, pushed, published), removal(head, popped));
+    assert(selector_step(head, pushed).5 == pushed.fallback.is_some()) by {}
+    charged_pair(stack, publication(head, pushed, published), removal(head, popped));
 }
 
 pub(in crate::pool) closed spec fn checkouts(
@@ -701,6 +977,30 @@ proof fn one_reader(head: LifoHead, popped: Popped)
         head.fast.order_readers(row);
         head.fast.bound_counts(0, log, log.len()-1, None, popped.readers, 0, seq![row], seq![0nat], Map::empty(), 1, 0);
     }
+}
+
+pub(in crate::pool) closed spec fn gate_read(popped: Popped, bank: int) -> (nat, Option<TransferCounts>) {
+    let row = popped.readers.losses[bank];
+    (row.len(), if row.len() > 0 { row.last().2.payment } else { None })
+}
+
+pub(in crate::pool) proof fn account_gate(
+    stack: BankedLifo, head: LifoHead, ns: int, popped: Popped, result: Option<u32>,
+    custody: Option<SlotCustody>, invoked: ThreadView, returned: ThreadView, bank: int,
+)
+    requires head.uses(&stack, ns), witnessed_pop(popped, &stack, &head, result, custody, invoked, returned),
+        0 <= bank < 2,
+    ensures ({
+        let (losses, payment) = gate_read(popped, bank);
+        &&& bank == 0 ==> losses == initial_losses(head, popped).0
+        &&& payment.is_some() == (losses > 0)
+        &&& payment.is_some() ==> payment.unwrap().bounded()
+            && losses <= TransferCounts::gate_bound(stack.capacity(), payment.unwrap().entered)
+    }),
+{
+    head.project_links(&stack, ns);
+    reveal(crate::pool::banked_lifo::banks::counts::matched);
+    head.fast.budget(bank, popped.readers.losses);
 }
 
 pub(in crate::pool) proof fn account_reader(

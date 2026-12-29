@@ -9,7 +9,9 @@ use crate::pool::banked_lifo::trusted::backings::{
     BackingInvariant, BackingPred, CountDebit, DebitToken, UnitRow,
 };
 #[cfg(verus_keep_ghost)]
-use crate::pool::banked_lifo::trusted::refs_history::{apply_ref_update, preserve_history_bound};
+use crate::pool::banked_lifo::trusted::refs_history::{
+    advance_traffic, apply_ref_update, preserve_history_bound,
+};
 #[cfg(verus_keep_ghost)]
 use crate::pool::banked_lifo::trusted::refs_model::{
     CleanBirth, EscrowRight, RawRetainer, RecordDecrement, RecordLease, ReferenceUnits,
@@ -208,7 +210,7 @@ impl ReferenceCount {
             let value;
             open_atomic_invariant!(backing.inner() => registered => {
                 open_atomic_invariant!(self.invariant.borrow().inner() => contents => {
-                    let tracked (mut point, (mut state, (mut writes, (mut rejected, account)))) = contents;
+                    let tracked (mut point, (mut state, (mut writes, (mut rejected, (account, prior_payments))))) = contents;
                     let ghost before = point;
                     let ghost caller = vs@;
                     let (word, Ghost(event)) = self.atomic.fetch_sub_wrapping(amount, Ordering::AcqRel, Tracked(vs), Tracked(&mut point));
@@ -236,6 +238,8 @@ impl ReferenceCount {
                         let next = wrapping_sub(word, amount);
                         assert(next == word - amount) by (bit_vector) requires word >= amount, next == (word - amount) as u64,;
                         let region = apply_ref_update(before, point, old_region, word, next, event);
+                        let tracked paid = advance_traffic(before, point, old_region.last, region.last, event.load_timestamp + 1,
+                            next, event.store_message_view, self.slot_catalog(), prior_payments, None);
                         preserve_history_bound(before, point, event.load_timestamp + 1, next, event.store_message_view,
                             pin_limit(self.slot_catalog().1));
                         self.log.borrow().append(event.load_timestamp + 1, next, event.store_message_view, &mut writes);
@@ -417,7 +421,7 @@ impl ReferenceCount {
                             BackingPred::restore_raw(registered);
                         }
                         BackingPred::seal_rejected_census(registered);
-                        contents = (point, (state, (writes, (rejected, account))));
+                        contents = (point, (state, (writes, (rejected, (account, paid)))));
                     }
                 });
             });

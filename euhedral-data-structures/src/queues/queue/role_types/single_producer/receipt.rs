@@ -1,6 +1,8 @@
 // verus: proven
 //! Proof receipt type and batch wrapping for public single-producer `offer` and `fill`.
 
+use super::super::single_consumer::writer_bounds_observation;
+use super::{Producer, Single};
 use crate::queues::chunk::SlotStorage;
 use crate::queues::chunk::spsc_ops_types::SpscEnqueued;
 use euhedral_weak_memory::thread_view::ThreadView;
@@ -33,6 +35,21 @@ impl<T, S: SlotStorage<T>> SpscEnqueue<T, S> {
     /// Release publication `ThreadView` established by the slot store for this ticket.
     pub closed spec fn published_view(&self) -> ThreadView {
         self.inner@.record().message.message
+    }
+
+    /// Every publication precedes the next ticket, even after a different producer takes the role.
+    pub proof fn before_writer(
+        tracked &self, tracked producer: &Producer<T, Single, S>,
+        tracked credit: vstd::invariant::OpenInvariantCredit, view: ThreadView,
+    )
+        requires
+            producer.spsc_attached_at(view),
+            self.registry() == producer.spsc_registry(),
+        ensures 0 <= self.ticket() < producer.spsc_ticket(),
+        opens_invariants [producer.spsc_slot_namespace()]
+    {
+        let tracked publication = self.borrow_inner().observe();
+        writer_bounds_observation(producer, &publication, credit, view);
     }
 
     /// Duplicates this immutable publication witness.

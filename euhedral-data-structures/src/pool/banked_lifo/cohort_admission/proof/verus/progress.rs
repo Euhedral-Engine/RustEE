@@ -5,6 +5,9 @@ use super::system::EpochLoop;
 use crate::pool::banked_lifo::trusted::CohortRoots;
 use crate::pool::banked_lifo::trusted::inventory::bitmap_inventory;
 use crate::pool::banked_lifo::trusted::root_records::{CohortCas, CohortMessage, CohortSample};
+use crate::pool::banked_lifo::trusted::slot_actors::{
+    RecordCounter, RiseGrant, TransferCounts, claim_limit, slot_actors,
+};
 use crate::pool::banked_lifo::{BankedLifo, LifoHead};
 use core::sync::atomic::Ordering::Acquire;
 use euhedral_weak_memory::atomic_weak::{
@@ -178,8 +181,15 @@ impl LifoHead {
             if i != n { assert(old(losses).dom().contains(i)); }
         }
         assert(self.awaiting_admission(*losses, after));
-        let observed = self.fast.tagged.record_losses(losses, credit);
+        let tracked read = self.fast.tagged.record_losses(losses, credit);
+        let (observed, high, counts) = read.0@;
         count_interval(*losses, observed, n);
+        assert(losses.dom().contains(n));
+        assert(observed.get(loss.1.key()) == Some(loss.1.value()));
+        assert(observed.dom().contains(loss.1.key()));
+        count_edits(observed, loss.1.key(), high);
+        assert(losses.len() <= 5 * self.fast.tagged.capacity() + 1 + 4 * (counts.unfinished + counts.returned));
+        counts.rank(self.fast.tagged.capacity(), losses.len());
         observed
     }
 }
@@ -273,6 +283,12 @@ pub(in crate::pool::banked_lifo) open spec fn no_delays() -> (Flights, Map<nat, 
     ((Map::empty(), None), Map::empty())
 }
 
+/// Root losses and scan misses for one prefix. Multiple workers may
+/// count the same intervening change in their separate prefixes.
+pub(in crate::pool::banked_lifo) open spec fn attempt_limit(capacity: u32, entered: nat) -> nat {
+    (5 * capacity + 1 + 4 * entered + 2 * entered * claim_limit(capacity, entered)) as nat
+}
+
 pub(in crate::pool::banked_lifo) open spec fn retries(prefix: Flights) -> nat {
     prefix.0.len() + if prefix.1.is_some() { prefix.1.unwrap().2@ } else { 0 }
 }
@@ -326,6 +342,7 @@ impl BankedLifo {
         requires self.ordered_prefix(head, prefix), self.charged(head, prefix, delay),
         ensures
             self.ordered_prefix(head, next), retries(next) == retries(prefix) + 1,
+            next.0.len() == prefix.0.len() + if delay.0.is_some() { 1nat } else { 0nat },
             delay.0.is_some() ==> next.0 == prefix.0.insert(prefix.0.len(), delay.0.unwrap())
                 && next.1 == prefix.1,
             delay.1.is_some() ==> next.1.is_some() && next.1.unwrap().1 == delay.1.unwrap().1
@@ -398,15 +415,156 @@ impl BankedLifo {
             self.bounds_delays(head, (*prefix, log), retries(*prefix)),
         opens_invariants [head.fast.tagged.namespace()]
     {
-        let log = head.fast.tagged.record_losses(&prefix.0, credit);
+        let tracked pair = self.sample_delays(head, prefix, credit);
+        pair.0@.0
+    }
+
+    /// One admission attempt may precede the attempts counted by the
+    /// two disjoint delay histories. One visit pays for either path.
+    pub(in crate::pool::banked_lifo) proof fn visit_prefix(
+        tracked &self, tracked cursor: &mut RecordCounter, tracked prefix: &Flights,
+        tracked observed: &slot_actors::observations,
+    ) -> (tracked grants: (RiseGrant, RiseGrant))
+        requires
+            old(cursor).valid(self.slot_actor_id()), observed.instance_id() == self.slot_actor_id(),
+            old(cursor).visits() <= retries(*prefix) + 1,
+            retries(*prefix) <= attempt_limit(self.slot_actor_capacity(), observed.element().0.len()),
+        ensures
+            final(cursor).valid(self.slot_actor_id()), final(cursor).index() == old(cursor).index(),
+            final(cursor).used() == old(cursor).used(), final(cursor).visits() == old(cursor).visits() + 1,
+            grants.0.instance_id() == self.slot_actor_id(), grants.0.count() == 1,
+            grants.1.instance_id() == self.slot_actor_id(), grants.1.count() == 1,
+    {
+        cursor.visit(self.slot_actor_catalog(), observed)
+    }
+
+    /// Fund the pin for this retry from the actual delay history. The same
+    /// roster sample covers one proposal if revalidation finds work.
+    pub(in crate::pool::banked_lifo) proof fn retained_visit(
+        tracked &self, tracked head: &LifoHead, tracked cursor: &mut RecordCounter,
+        tracked prefix: &Flights, tracked credit: OpenInvariantCredit, tracked inventory_credit: OpenInvariantCredit,
+    ) -> (tracked grant: (slot_actors::observations, RiseGrant, RiseGrant))
+        requires
+            self.record_allocation_shape(), head.fast.tagged.wf(), self.ordered_prefix(head, *prefix),
+            head.fast.tagged.actor_registration().0 == self.slot_actor_id(),
+            head.fast.tagged.capacity() == self.slot_actor_capacity(),
+            old(cursor).valid(self.slot_actor_id()), old(cursor).used() <= prefix.0.len() + 1,
+            old(cursor).visits() <= retries(*prefix) + 1,
+        ensures
+            grant.0.instance_id() == self.slot_actor_id(),
+            final(cursor).valid(self.slot_actor_id()), final(cursor).index() == old(cursor).index(),
+            final(cursor).used() == old(cursor).used(), final(cursor).visits() == old(cursor).visits() + 1,
+            final(cursor).used() < claim_limit(self.slot_actor_capacity(), grant.0.element().0.len()),
+            grant.1.instance_id() == self.slot_actor_id(), grant.1.count() == 1,
+            grant.2.instance_id() == self.slot_actor_id(), grant.2.count() == 1,
+        opens_invariants [head.fast.tagged.namespace(), self.free_records.inventory_namespace()]
+    {
+        let tracked sample = self.retained_prefix(head, prefix, credit, inventory_credit);
+        let tracked (pin, birth) = self.visit_prefix(cursor, prefix, &sample.1);
+        (sample.1, pin, birth)
+    }
+
+    pub(in crate::pool::banked_lifo) proof fn retained_prefix(
+        tracked &self, tracked head: &LifoHead, tracked prefix: &Flights,
+        tracked credit: OpenInvariantCredit, tracked inventory_credit: OpenInvariantCredit,
+    ) -> (tracked sample: (Ghost<TransferCounts>, slot_actors::observations))
+        requires
+            self.record_allocation_shape(), head.fast.tagged.wf(), self.ordered_prefix(head, *prefix),
+            head.fast.tagged.actor_registration().0 == self.slot_actor_id(),
+            head.fast.tagged.capacity() == self.slot_actor_capacity(),
+        ensures
+            sample.1.instance_id() == self.slot_actor_id(),
+            prefix.0.len() <= 5 * self.slot_actor_capacity() + 1 + 4 * sample.1.element().0.len(),
+            sample.1.element().0.len() == sample.0@.entered,
+            sample.0@.bounded(), retries(*prefix) <= attempt_limit(self.slot_actor_capacity(), sample.0@.entered),
+        opens_invariants [head.fast.tagged.namespace(), self.free_records.inventory_namespace()]
+    {
+        let tracked paid = self.funded_delays(head, prefix, credit, inventory_credit);
+        (Ghost(paid.0@.1), paid.1)
+    }
+
+    /// Observe the roster again under the record inventory guard if a
+    /// scan failed. The later entry count bounds both disjoint prefixes.
+    pub(in crate::pool::banked_lifo) proof fn funded_delays(
+        tracked &self, tracked head: &LifoHead, tracked prefix: &Flights,
+        tracked credit: OpenInvariantCredit, tracked inventory_credit: OpenInvariantCredit,
+    ) -> (tracked pair: (Ghost<(Map<nat, CohortMessage>, TransferCounts)>, slot_actors::observations))
+        requires
+            self.record_allocation_shape(), head.fast.tagged.wf(), self.ordered_prefix(head, *prefix),
+            head.fast.tagged.actor_registration().0 == self.slot_actor_id(),
+            head.fast.tagged.capacity() == self.slot_actor_capacity(),
+        ensures
+            self.bounds_delays(head, (*prefix, pair.0@.0), retries(*prefix)),
+            charged_roots(prefix.0, pair.0@.0, pair.0@.1, head.fast.tagged.capacity() as nat),
+            pair.1.instance_id() == self.slot_actor_id(),
+            prefix.0.len() <= 5 * self.slot_actor_capacity() + 1 + 4 * pair.1.element().0.len(),
+            pair.1.element().0.len() == pair.0@.1.entered,
+            retries(*prefix) <= attempt_limit(self.slot_actor_capacity(), pair.0@.1.entered),
+        opens_invariants [head.fast.tagged.namespace(), self.free_records.inventory_namespace()]
+    {
+        let tracked sample = self.sample_delays(head, prefix, credit);
+        let (log, counts) = sample.0@;
+        assert(prefix.0.len() <= 5 * self.slot_actor_capacity() + 1 + 4 * counts.entered);
+        if prefix.1.is_some() {
+            let tracked interval = prefix.1.tracked_borrow();
+            let tracked (Ghost(latest), observation) = self.free_records.inventory().funded_sample(
+                inventory_credit, &interval.1, self.slot_actor_catalog(), &sample.1,
+            );
+            assert(charged_roots(prefix.0, log, latest, head.fast.tagged.capacity() as nat));
+            assert(retries(*prefix) <= attempt_limit(self.slot_actor_capacity(), latest.entered));
+            latest.rank(self.slot_actor_capacity(), retries(*prefix) + 1);
+            (Ghost((log, latest)), observation)
+        } else {
+            counts.rank(self.slot_actor_capacity(), retries(*prefix) + 1);
+            sample
+        }
+    }
+
+    pub(in crate::pool::banked_lifo) proof fn sample_delays(
+        tracked &self, tracked head: &LifoHead, tracked prefix: &Flights, tracked credit: OpenInvariantCredit,
+    ) -> (tracked pair: (Ghost<(Map<nat, CohortMessage>, TransferCounts)>, slot_actors::observations))
+        requires
+            self.free_records.wf(), head.fast.tagged.wf(), self.ordered_prefix(head, *prefix),
+        ensures
+            self.bounds_delays(head, (*prefix, pair.0@.0), retries(*prefix)),
+            charged_roots(prefix.0, pair.0@.0, pair.0@.1, head.fast.tagged.capacity() as nat),
+            pair.1.instance_id() == head.fast.tagged.actor_registration().0,
+            pair.1.element().0.len() == pair.0@.1.entered,
+            pair.1.element().3 * (head.fast.tagged.capacity() as nat) == pair.0@.1.startup,
+            prefix.0.len() <= 5 * head.fast.tagged.capacity() + 1 + 4 * pair.1.element().0.len(),
+        opens_invariants [head.fast.tagged.namespace()]
+    {
+        let tracked read = head.fast.tagged.record_losses(&prefix.0, credit);
+        let (log, high, counts) = read.0@;
         if prefix.0.len() > 0 {
-            count_interval(prefix.0, log, (prefix.0.len() - 1) as nat);
+            let i = (prefix.0.len() - 1) as nat;
+            count_interval(prefix.0, log, i);
+            let last = prefix.0[i].1.key();
+            assert(prefix.0.dom().contains(i));
+            assert(log.get(last) == Some(prefix.0[i].1.value()));
+            assert(log.dom().contains(last));
+            count_edits(log, last, high);
         }
         if prefix.1.is_some() {
             let tracked pair = prefix.1.tracked_borrow();
             self.free_records.inventory().count_changes(&pair.0, &pair.1);
         }
-        log
+        (Ghost((log, counts)), read.1)
+    }
+}
+
+/// A worker can lose repeatedly, but its ordered loss intervals cannot
+/// charge the same physical change twice.
+pub(in crate::pool::banked_lifo) open spec fn charged_roots(
+    losses: Map<nat, AdmissionLoss>, log: Map<nat, CohortMessage>, counts: TransferCounts, capacity: nat,
+) -> bool {
+    let n = losses.len();
+    &&& counts.bounded() && counts.startup <= capacity
+    &&& n > 0 ==> {
+        let last = losses[(n-1) as nat].1.key();
+        let first = losses[0nat].0.key();
+        &&& n + edits_to(log, first) <= edits_to(log, last)
+        &&& edits_to(log, last) <= capacity + 1 + 4 * (counts.startup + counts.entered)
     }
 }
 

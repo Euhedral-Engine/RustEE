@@ -79,12 +79,14 @@ impl BankedLifo {
 #[verus_verify]
 impl BankedLifo {
     #[verus_spec(
-        with Tracked(view): Tracked<&mut ViewSeen>, Tracked(ready): Tracked<&BankedReady>,
+        with Tracked(counter): Tracked<super::super::trusted::slot_actors::RecordCounter>,
+            Tracked(view): Tracked<&mut ViewSeen>, Tracked(ready): Tracked<&BankedReady>,
             Tracked(cohort): Tracked<&CohortReady>, Tracked(mark): Tracked<&MarkObservation>,
             Tracked(roster): Tracked<&RosterInvariant>, Tracked(input): Tracked<SlotCustody>, Ghost(link_ns): Ghost<int>,
             Tracked(access): Tracked<&mut RosterAccess>
             -> result: Tracked<(Ghost<PushHistory<'a>>, Ghost<ThreadView>, Ghost<SlotCustody>, PushAttempt<'a>)>
         requires
+            counter.valid(self.slot_actor_id()), counter.used() == 0, counter.visits() == 0,
             head.uses(self, link_ns), head.record_operations_ready(self, *ready), head.census_ready(self, *roster),
             old(access).valid(), old(access).id() == self.slot_actor_id(),
             self.storage_ready(*ready), self.quota_layout(self.capacity()),
@@ -112,6 +114,7 @@ impl BankedLifo {
     #[cfg_attr(verus_keep_ghost, verifier::exec_allows_no_decreases_clause)]
     pub(in crate::pool::banked_lifo) fn push_cohort<'a>(&'a self, head: &LifoHead, slot: u32) {
         proof_decl! {
+            let tracked mut cursor = counter;
             head.project_inline_backing(self, link_ns);
             let ghost entered = view@;
             let ghost original = input;
@@ -135,6 +138,8 @@ impl BankedLifo {
                 held.0.attached_to(self.attachment(), slot as nat, head.actor_ordinal(), view@),
                 held.1 == original.1,
                 self.ordered_prefix(head, prefix), count_retries(prefix) == retries.len(),
+                cursor.valid(self.slot_actor_id()), cursor.index() == counter.index(), cursor.used() <= prefix.0.len(),
+                cursor.visits() <= retries.len(),
                 self.push_retries(head, slot, original, entered, retries, held, view@),
         ))]
         loop {
@@ -144,7 +149,7 @@ impl BankedLifo {
                 let tracked attempt;
             }
             let pushed = {
-                proof_with! { Tracked(&mut *view), Tracked(ready), Tracked(cohort), Tracked(mark),
+                proof_with! { Tracked(&mut cursor), Tracked(&mut *view), Tracked(ready), Tracked(cohort), Tracked(mark),
                 Tracked(roster), Tracked(held), Ghost(link_ns), Tracked(&mut *access), Tracked(&prefix), Ghost(retries) => Tracked(attempt) }
                 self.try_push_cohort(head, node, slot)
             };

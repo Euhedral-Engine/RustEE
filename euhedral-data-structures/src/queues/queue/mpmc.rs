@@ -13,12 +13,12 @@ use vstd::prelude::*;
 
 #[cfg(verus_keep_ghost)]
 use super::role_types::single_consumer::{
-    SpscDequeue, SpscEmptyFront, SpscRollback, append_dequeue_map_increasing, wrap_dequeue_map,
+    SpscDequeue, SpscEmptyFront, SpscRollback, append_dequeue_map_increasing, wrap_spsc_batch,
 };
 #[cfg(verus_keep_ghost)]
 use super::role_types::{
     MpDequeue, MpHeadObservation, MpOfferReceipt, append_mp_dequeue_map, head_bound_order_in_core,
-    wrap_mp_dequeue_map,
+    wrap_mp_batch,
 };
 #[cfg(verus_keep_ghost)]
 use crate::queues::chunk::spsc_ops_types::SpscClaimed;
@@ -40,6 +40,8 @@ use crate::queues::sp_access::verus::multi_producer::live::{
 use crate::queues::sp_access::verus::multi_producer::observations::{self, StartBound};
 #[cfg(verus_keep_ghost)]
 use crate::queues::verus::growing_spsc::ConsumerMode;
+#[cfg(verus_keep_ghost)]
+use crate::queues::verus::publication_registry::release_marks::passed_set as Passes;
 #[cfg(verus_keep_ghost)]
 use crate::queues::verus::sp_credit::represents;
 #[cfg(verus_keep_ghost)]
@@ -93,6 +95,8 @@ spec fn mp_batch_head_inv<T, S: SlotStorage<T>>(
 /// Join one claim's deliveries to earlier claims, retaining ticket and payload identity.
 #[cfg(verus_keep_ghost)]
 proof fn append_spsc_batch<T, S: SlotStorage<T>>(
+    consumer: &Consumer<T, Multi, S>,
+    tracked passed: Passes,
     tracked prior: &mut Map<int, SpscDequeue<T, S>>,
     tracked raw: Map<int, SpscClaimed<S>>,
     reg: InstanceId,
@@ -101,6 +105,8 @@ proof fn append_spsc_batch<T, S: SlotStorage<T>>(
     items: Seq<T>,
 )
     requires
+        passed.instance_id() == consumer.arc().claim_history(),
+        forall |p: int| base <= p < base + items.len() ==> #[trigger] passed.contains(p),
         0 <= base,
         0 <= first,
         forall |i: int| #[trigger] old(prior).contains_key(i) <==> 0 <= i < first,
@@ -125,6 +131,7 @@ proof fn append_spsc_batch<T, S: SlotStorage<T>>(
         forall |i: int| 0 <= i < items.len() ==> final(prior)[first + i].item() == items[i],
         forall |i: int| first <= i < first + items.len() ==> {
             let added = #[trigger] final(prior)[i];
+            &&& added.removed_by(consumer)
             &&& added.ticket() == base + i - first
             &&& added.published_view() == raw[i - first].record().message.message
         },
@@ -137,10 +144,11 @@ proof fn append_spsc_batch<T, S: SlotStorage<T>>(
             (#[trigger] final(prior)[i]).ticket() < (#[trigger] final(prior)[j]).ticket(),
         first + items.len() > 0 ==> final(prior)[first + items.len() - 1].ticket() < base + items.len(),
 {
-    let tracked wrapped = wrap_dequeue_map(raw, items.len() as int, reg, base);
+    let tracked wrapped = wrap_spsc_batch(Some(consumer), raw, items.len() as int, reg, base, Some(passed));
     append_dequeue_map_increasing(prior, first, wrapped, items.len() as int, reg, base);
     assert forall |i: int| first <= i < first + items.len() implies {
         let added = #[trigger] prior[i];
+        &&& added.removed_by(consumer)
         &&& added.ticket() == base + i - first
         &&& added.published_view() == raw[i - first].record().message.message
     } by {
@@ -310,6 +318,7 @@ trait McDrainBatch<T, S: SlotStorage<T>> {
                 &&& (forall |i: int| 0 <= i < *old(total) as int ==> {
                     let d = #[trigger] old(spsc_deqs)[i];
                     &&& d.registry() == consumer.spsc_registry()
+                    &&& d.removed_by(consumer)
                     &&& 0 <= d.ticket()
                     &&& old(view)@.contains(d.published_view())
                 })
@@ -321,6 +330,8 @@ trait McDrainBatch<T, S: SlotStorage<T>> {
                 &&& (forall |i: int| #[trigger] old(mp_deqs).contains_key(i) <==> 0 <= i < *old(total) as int)
                 &&& (forall |i: int| 0 <= i < *old(total) as int ==>
                     (#[trigger] old(mp_deqs)[i]).matches_consumer(consumer))
+                &&& (forall |i: int| 0 <= i < *old(total) as int ==>
+                    (#[trigger] old(mp_deqs)[i]).removed_by(consumer))
                 &&& (forall |i: int| 0 <= i < *old(total) as int ==>
                     old(view)@.contains((#[trigger] old(mp_deqs)[i]).published_view()))
                 &&& (forall |i: int, j: int| 0 <= i < j < *old(total) as int ==>
@@ -411,6 +422,7 @@ trait McDrainBatch<T, S: SlotStorage<T>> {
                 &&& (forall |i: int| 0 <= i < *final(total) as int ==> {
                     let d = #[trigger] final(spsc_deqs)[i];
                     &&& d.registry() == consumer.spsc_registry()
+                    &&& d.removed_by(consumer)
                     &&& 0 <= d.ticket()
                     &&& final(view)@.contains(d.published_view())
                 })
@@ -425,6 +437,8 @@ trait McDrainBatch<T, S: SlotStorage<T>> {
                     final(mp_deqs)[*old(total) as int + i].item() == out.1@[i])
                 &&& (forall |i: int| 0 <= i < *final(total) as int ==>
                     (#[trigger] final(mp_deqs)[i]).matches_consumer(consumer))
+                &&& (forall |i: int| 0 <= i < *final(total) as int ==>
+                    (#[trigger] final(mp_deqs)[i]).removed_by(consumer))
                 &&& (forall |i: int| 0 <= i < *final(total) as int ==>
                     final(view)@.contains((#[trigger] final(mp_deqs)[i]).published_view()))
                 &&& (forall |i: int, j: int| 0 <= i < j < *final(total) as int ==>
@@ -579,6 +593,7 @@ impl<T, S: SlotStorage<T>> Consumer<T, Multi, S> {
             result matches Some(v) ==> {
                 &&& (self.spsc_ready() ==> {
                     &&& out.0@ matches Some(deq)
+                    &&& deq.removed_by(self)
                     &&& deq.registry() == self.spsc_registry()
                     &&& 0 <= deq.ticket()
                     &&& out.4@.position() == Some(deq.ticket())
@@ -588,6 +603,7 @@ impl<T, S: SlotStorage<T>> Consumer<T, Multi, S> {
                 })
                 &&& (self.mp_ready() ==> {
                     &&& out.1@ matches Some(deq)
+                    &&& deq.removed_by(self)
                     &&& deq.matches_consumer(self)
                     &&& 0 <= deq.position()
                     &&& out.4@.position() == Some(deq.position())
@@ -714,6 +730,13 @@ impl<T, S: SlotStorage<T>> Consumer<T, Multi, S> {
                 consumer_lock::finish_consumer_lock_with_right(lock);
             }
             proof_decl! {
+                assert(claim@.5 == Some(orig_head));
+                let tracked (_released, mut positions) = _released.split_passed(
+                    orig_head, if item.is_some() { 1int } else { 0int },
+                );
+                assert(_released.spsc_progress().unwrap().0 == orig_head + (if item.is_some() { 1int } else { 0int }));
+                assert forall |p: int| #[trigger] positions.contains(p) implies
+                    item.is_some() && p == orig_head by {};
                 if exclusive.is_some() {
                     next = Some(McIdle::after_release(exclusive.tracked_unwrap(), *view, _released));
                     assert(self.reserved_consumption(next.unwrap()));
@@ -732,10 +755,14 @@ impl<T, S: SlotStorage<T>> Consumer<T, Multi, S> {
                 ThreadView::contains_trans(view@, after_poll, after_lock);
                 ThreadView::contains_trans(view@, after_lock, orig_view);
                 if raw_claim.is_some() {
-                    out_spsc = Some(SpscDequeue::wrap(raw_claim.tracked_unwrap()));
+                    let tracked mut taken = SpscDequeue::wrap(raw_claim.tracked_unwrap());
+                    taken.record_removal(self, positions.remove(orig_head));
+                    out_spsc = Some(taken);
                 }
                 if raw_mp.is_some() {
-                    out_mp = Some(MpDequeue::from_pub_receipt(self, raw_mp.tracked_unwrap()));
+                    let tracked mut taken = MpDequeue::from_pub_receipt(self, raw_mp.tracked_unwrap());
+                    taken.record_removal(self, positions.remove(orig_head));
+                    out_mp = Some(taken);
                 }
                 if raw_head.is_some() {
                     let tracked (hr, hb) = raw_head.tracked_unwrap();
@@ -914,6 +941,10 @@ impl<T, S: SlotStorage<T>> Consumer<T, Multi, S> {
                 consumer_lock::finish_consumer_lock_with_right(lock);
             }
             proof_decl! {
+                assert(claim@.5 == Some(orig_head));
+                let tracked (_released, positions) = _released.split_passed(orig_head, 0);
+                assert(_released.spsc_progress().unwrap().0 == orig_head);
+                assert forall |p: int| !(#[trigger] positions.contains(p)) by {};
                 if exclusive.is_some() {
                     next = Some(McIdle::after_release(exclusive.tracked_unwrap(), *view, _released));
                     assert(self.reserved_consumption(next.unwrap()));
@@ -1065,6 +1096,7 @@ impl<T, S: SlotStorage<T>> Consumer<T, Multi, S> {
                 &&& (forall |i: int| #[trigger] out.0@.contains_key(i) <==> 0 <= i < total as int)
                 &&& (forall |i: int| 0 <= i < total as int ==> {
                     let d = #[trigger] out.0@[i];
+                    &&& d.removed_by(self)
                     &&& d.registry() == self.spsc_registry()
                     &&& 0 <= d.ticket()
                     &&& final(view)@.contains(d.published_view())
@@ -1078,6 +1110,7 @@ impl<T, S: SlotStorage<T>> Consumer<T, Multi, S> {
                 &&& (forall |i: int| #[trigger] out.1@.contains_key(i) <==> 0 <= i < total as int)
                 &&& (forall |i: int| 0 <= i < total as int ==> {
                     let d = #[trigger] out.1@[i];
+                    &&& d.removed_by(self)
                     &&& d.matches_consumer(self)
                     &&& final(view)@.contains(d.published_view())
                     &&& d.item() == out.3@[i]
@@ -1165,6 +1198,7 @@ impl<T, S: SlotStorage<T>> Consumer<T, Multi, S> {
                 &&& (forall |i: int| #[trigger] out.0@.contains_key(i) <==> 0 <= i < total as int)
                 &&& (forall |i: int| 0 <= i < total as int ==> {
                     let d = #[trigger] out.0@[i];
+                    &&& d.removed_by(self)
                     &&& d.registry() == self.spsc_registry()
                     &&& 0 <= d.ticket()
                     &&& final(view)@.contains(d.published_view())
@@ -1178,6 +1212,7 @@ impl<T, S: SlotStorage<T>> Consumer<T, Multi, S> {
                 &&& (forall |i: int| #[trigger] out.1@.contains_key(i) <==> 0 <= i < total as int)
                 &&& (forall |i: int| 0 <= i < total as int ==> {
                     let d = #[trigger] out.1@[i];
+                    &&& d.removed_by(self)
                     &&& d.matches_consumer(self)
                     &&& final(view)@.contains(d.published_view())
                     &&& d.item() == out.3@[i]
@@ -1292,6 +1327,7 @@ impl<T, S: SlotStorage<T>> Consumer<T, Multi, S> {
                 &&& (forall |i: int| #[trigger] out.0@.contains_key(i) <==> 0 <= i < total as int)
                 &&& (forall |i: int| 0 <= i < total as int ==> {
                     let d = #[trigger] out.0@[i];
+                    &&& d.removed_by(self)
                     &&& d.registry() == self.spsc_registry()
                     &&& 0 <= d.ticket()
                     &&& final(view)@.contains(d.published_view())
@@ -1305,6 +1341,7 @@ impl<T, S: SlotStorage<T>> Consumer<T, Multi, S> {
                 &&& (forall |i: int| #[trigger] out.1@.contains_key(i) <==> 0 <= i < total as int)
                 &&& (forall |i: int| 0 <= i < total as int ==> {
                     let d = #[trigger] out.1@[i];
+                    &&& d.removed_by(self)
                     &&& d.matches_consumer(self)
                     &&& final(view)@.contains(d.published_view())
                     &&& d.item() == out.3@[i]
@@ -1428,6 +1465,7 @@ impl<T, S: SlotStorage<T>> Consumer<T, Multi, S> {
                 &&& (forall |i: int| #[trigger] out.0@.contains_key(i) <==> 0 <= i < total as int)
                 &&& (forall |i: int| 0 <= i < total as int ==> {
                     let d = #[trigger] out.0@[i];
+                    &&& d.removed_by(self)
                     &&& d.registry() == self.spsc_registry()
                     &&& 0 <= d.ticket()
                     &&& final(view)@.contains(d.published_view())
@@ -1441,6 +1479,7 @@ impl<T, S: SlotStorage<T>> Consumer<T, Multi, S> {
                 &&& (forall |i: int| #[trigger] out.1@.contains_key(i) <==> 0 <= i < total as int)
                 &&& (forall |i: int| 0 <= i < total as int ==> {
                     let d = #[trigger] out.1@[i];
+                    &&& d.removed_by(self)
                     &&& d.matches_consumer(self)
                     &&& final(view)@.contains(d.published_view())
                     &&& d.item() == out.3@[i]
@@ -1565,6 +1604,7 @@ impl<T, S: SlotStorage<T>> Consumer<T, Multi, S> {
                         &&& (forall |i: int| #[trigger] spsc_deqs.contains_key(i) <==> 0 <= i < total as int)
                         &&& (forall |i: int| 0 <= i < total as int ==> {
                             let d = #[trigger] spsc_deqs[i];
+                            &&& d.removed_by(self)
                             &&& d.registry() == self.spsc_registry()
                             &&& 0 <= d.ticket()
                             &&& view@.contains(d.published_view())
@@ -1578,6 +1618,7 @@ impl<T, S: SlotStorage<T>> Consumer<T, Multi, S> {
                         &&& (forall |i: int| #[trigger] mp_deqs.contains_key(i) <==> 0 <= i < total as int)
                         &&& (forall |i: int| 0 <= i < total as int ==> {
                             let d = #[trigger] mp_deqs[i];
+                            &&& d.removed_by(self)
                             &&& d.matches_consumer(self)
                             &&& view@.contains(d.published_view())
                             &&& d.item() == items[i]
@@ -1737,6 +1778,7 @@ impl<T, S: SlotStorage<T>> McDrainBatch<T, S> for Consumer<T, Multi, S> {
                 None => None,
             };
             let ghost old_spsc_deqs = *spsc_deqs;
+            let ghost old_mp_deqs = *mp_deqs;
             Multi::permits_shared_ownership();
             consumer.bind_arc();
             consumer.expose_mc_protocol();
@@ -1930,6 +1972,9 @@ impl<T, S: SlotStorage<T>> McDrainBatch<T, S> for Consumer<T, Multi, S> {
                     read.expose_stop(consumer, orig_view, orig_view, view@);
                 }
             }
+            assert(claim@.5 == Some(batch_base));
+            assert(rel.spsc_progress().unwrap().0 == batch_base + drained as int);
+            let tracked (rel, positions) = rel.split_passed(batch_base, drained as int);
             if exclusive.is_some() {
                 state.idle = Some(McIdle::after_release(exclusive.tracked_unwrap(), *view, rel));
                 assert(consumer.reserved_consumption(state.idle.unwrap()));
@@ -1963,7 +2008,7 @@ impl<T, S: SlotStorage<T>> McDrainBatch<T, S> for Consumer<T, Multi, S> {
                     S::item((#[trigger] batch_claims[i]).record().payload) == batch_items[i] by {
                     assert(batch_items[i] == drain_trace.deliveries[i].1);
                 };
-                append_spsc_batch(spsc_deqs, batch_claims, reg, prev_total as int, batch_base, batch_items);
+                append_spsc_batch(consumer, positions, spsc_deqs, batch_claims, reg, prev_total as int, batch_base, batch_items);
                 assert(rel.spsc_progress().unwrap().0 == batch_base + drained as int);
                 if idle.is_some() {
                     let ghost token = idle.unwrap();
@@ -1974,8 +2019,9 @@ impl<T, S: SlotStorage<T>> McDrainBatch<T, S> for Consumer<T, Multi, S> {
                     };
                 }
                 assert forall |i: int| 0 <= i < *total as int implies
-                    view@.contains((#[trigger] spsc_deqs[i]).published_view()) by {
+                    (#[trigger] spsc_deqs[i]).removed_by(consumer) && view@.contains(spsc_deqs[i].published_view()) by {
                     if i < prev_total as int {
+                        assert(spsc_deqs[i] == old_spsc_deqs[i]);
                         ThreadView::contains_trans(view@, start_view, old_spsc_deqs[i].published_view());
                     } else {
                         let j = i - prev_total as int;
@@ -1983,11 +2029,10 @@ impl<T, S: SlotStorage<T>> McDrainBatch<T, S> for Consumer<T, Multi, S> {
                         ThreadView::contains_trans(view@, after_drain, batch_claims[j].record().message.message);
                     }
                 };
-            }
-            if consumer.mp_ready() {
+            } else if consumer.mp_ready() {
                 consumer.bind_mp_ready();
                 let tracked (hr, hb) = batch_mp_head.tracked_unwrap();
-                let tracked wrapped = wrap_mp_dequeue_map(consumer, batch_mp_rcpts, drained as int, batch_base);
+                let tracked wrapped = wrap_mp_batch(consumer, batch_mp_rcpts, drained as int, batch_base, Some(positions));
                 assert forall |i: int| 0 <= i < drained as int implies
                     (#[trigger] wrapped[i]).item() == batch_items[i] by {
                     assert(drain_trace.deliveries[i].1 == batch_items[i]);
@@ -1998,8 +2043,9 @@ impl<T, S: SlotStorage<T>> McDrainBatch<T, S> for Consumer<T, Multi, S> {
                     prev_total, *total, wrapped, batch_base, hr, hb, orig_view, start_view, view@, batch_items,
                 );
                 assert forall |i: int| 0 <= i < *total as int implies
-                    view@.contains((#[trigger] mp_deqs[i]).published_view()) by {
+                    (#[trigger] mp_deqs[i]).removed_by(consumer) && view@.contains(mp_deqs[i].published_view()) by {
                     if i < prev_total as int {
+                        assert(mp_deqs[i] == old_mp_deqs[i]);
                         ThreadView::contains_trans(view@, start_view, mp_deqs[i].published_view());
                     } else {
                         let j = i - prev_total as int;

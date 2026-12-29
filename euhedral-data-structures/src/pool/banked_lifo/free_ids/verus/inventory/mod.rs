@@ -3,6 +3,10 @@
 
 use core::sync::atomic::Ordering;
 
+use crate::pool::banked_lifo::trusted::lemma_len_subset;
+use crate::pool::banked_lifo::trusted::slot_actors::{
+    EpochGrant, RecordGrant, SlotActorCatalog, TransferCounts, claim_limit, slot_actors,
+};
 use euhedral_weak_memory::atomic_weak::{
     AtomicPointsTo, UpdateData, group_view_history, update_success,
 };
@@ -48,7 +52,9 @@ verus! {
 
 broadcast use group_view_history;
 
-pub type WordValue = (Option<CellId>, u64, nat);
+/// Location, bits, physical timestamp and number of bit changes.
+/// A same-word observation advances only the timestamp.
+pub type WordValue = (Option<CellId>, u64, nat, nat);
 
 pub ghost struct InventoryChange {
     pub word: nat,
@@ -236,7 +242,7 @@ impl InventorySnapshot {
 }
 
 pub open spec fn initial_words(capacity: nat) -> Map<nat, WordValue> {
-    Map::new(Set::<nat>::range(0, ceil_words(capacity)), |word: nat| (None, prefix_mask(capacity, word), 0nat))
+    Map::new(Set::<nat>::range(0, ceil_words(capacity)), |word: nat| (None, prefix_mask(capacity, word), 0nat, 0nat))
 }
 
 pub open spec fn occupied_in_word(
@@ -313,6 +319,11 @@ tokenized_state_machine! {
         }
 
         #[invariant]
+        pub fn word_progress(&self) -> bool {
+            forall|i: nat| #[trigger] self.words.dom().contains(i) ==> self.words[i].3 <= self.current.revision
+        }
+
+        #[invariant]
         pub fn current_valid(&self) -> bool {
             self.current.valid() && self.current.counted()
         }
@@ -373,16 +384,16 @@ tokenized_state_machine! {
 
         transition! {
             bind(word: nat, bits: u64, location: CellId, first: nat) {
-                remove words -= [word => (None, bits, 0nat)];
-                add words += [word => (Some(location), bits, first)];
+                remove words -= [word => (None, bits, 0nat, 0nat)];
+                add words += [word => (Some(location), bits, first, 0nat)];
             }
         }
 
         transition! {
-            reserve(change: InventoryChange) {
+            reserve(change: InventoryChange, count: nat) {
                 require(change.valid() && !change.available && change.index() < pre.capacity);
-                remove words -= [change.word => (Some(change.before.loc()), change.prior, change.event.load_timestamp)];
-                add words += [change.word => (Some(change.after.loc()), change.next_bits(), change.event.load_timestamp + 1)];
+                remove words -= [change.word => (Some(change.before.loc()), change.prior, change.event.load_timestamp, count)];
+                add words += [change.word => (Some(change.after.loc()), change.next_bits(), change.event.load_timestamp + 1, count + 1)];
                 assert(!pre.current.occupied.contains(change.index())) by {
                     prefix_mask_bits(pre.capacity, change.word, change.bit);
                     assert(occupied_in_word(pre.current.occupied, pre.capacity, change.word, change.prior));
@@ -400,22 +411,22 @@ tokenized_state_machine! {
         }
 
         transition! {
-            retire(change: InventoryChange, birth: nat) {
+            retire(change: InventoryChange, birth: nat, count: nat) {
                 require(change.valid() && change.available && change.index() < pre.capacity);
                 remove occupations -= [change.index() => birth];
                 remove census -= [change.index() => birth];
-                remove words -= [change.word => (Some(change.before.loc()), change.prior, change.event.load_timestamp)];
-                add words += [change.word => (Some(change.after.loc()), change.next_bits(), change.event.load_timestamp + 1)];
+                remove words -= [change.word => (Some(change.before.loc()), change.prior, change.event.load_timestamp, count)];
+                add words += [change.word => (Some(change.after.loc()), change.next_bits(), change.event.load_timestamp + 1, count + 1)];
                 update current = pre.current.updated(change);
                 add samples (union)= [pre.current.revision + 1 => pre.current.updated(change)];
             }
         }
 
         transition! {
-            observe(word: nat, sample: InventorySample) {
+            observe(word: nat, sample: InventorySample, count: nat) {
                 require(sample.valid());
-                remove words -= [word => (Some(sample.before.loc()), sample.bits, sample.event.load_timestamp)];
-                add words += [word => (Some(sample.after.loc()), sample.bits, sample.event.load_timestamp + 1)];
+                remove words -= [word => (Some(sample.before.loc()), sample.bits, sample.event.load_timestamp, count)];
+                add words += [word => (Some(sample.after.loc()), sample.bits, sample.event.load_timestamp + 1, count)];
                 add samples (union)= [pre.current.revision => pre.current];
             }
         }
@@ -431,6 +442,7 @@ tokenized_state_machine! {
             word_agrees(word: nat, bits: WordValue) {
                 have words >= [word => bits];
                 assert(occupied_in_word(pre.current.occupied, pre.capacity, word, bits.1));
+                assert(bits.3 <= pre.current.revision && pre.current.counted());
                 assert(pre.current.valid());
             }
         }
@@ -497,7 +509,7 @@ tokenized_state_machine! {
         }
 
         #[inductive(reserve)]
-        fn reserve_inductive(pre: Self, post: Self, change: InventoryChange) {
+        fn reserve_inductive(pre: Self, post: Self, change: InventoryChange, count: nat) {
             pre.current.advance_claims(change);
             pre.current.count_change(change);
             assert forall|revision: nat| #[trigger] post.samples.dom().contains(revision)
@@ -520,7 +532,7 @@ tokenized_state_machine! {
         }
 
         #[inductive(retire)]
-        fn retire_inductive(pre: Self, post: Self, change: InventoryChange, birth: nat) {
+        fn retire_inductive(pre: Self, post: Self, change: InventoryChange, birth: nat, count: nat) {
             pre.current.advance_claims(change);
             pre.current.count_change(change);
             assert forall|revision: nat| #[trigger] post.samples.dom().contains(revision)
@@ -547,7 +559,7 @@ tokenized_state_machine! {
         fn sample_current_inductive(pre: Self, post: Self) {}
 
         #[inductive(observe)]
-        fn observe_inductive(pre: Self, post: Self, word: nat, sample: InventorySample) {
+        fn observe_inductive(pre: Self, post: Self, word: nat, sample: InventorySample, count: nat) {
             assert(post.words.dom() =~= pre.words.dom());
         }
     }
@@ -557,10 +569,10 @@ verus! {
 
 type AnchorBudget = (InstanceId, int, InstanceId);
 type ProposalRegistry = (InstanceId, InstanceId, InstanceId);
-type InventoryKey = (InstanceId, nat, Seq<CellId>, Option<AnchorBudget>, Option<ProposalRegistry>);
+type InventoryKey = (InstanceId, nat, Seq<CellId>, Option<AnchorBudget>, Option<ProposalRegistry>, InstanceId);
 type InventoryState = (
     bitmap_inventory::current,
-    ((Option<EpochAnchors>, Option<ProposalState>), Map<nat, RejectedHandoff>),
+    ((Option<EpochAnchors>, Option<ProposalState>), (Map<nat, RejectedHandoff>, (Option<RecordGrant>, Option<EpochGrant>))),
 );
 
 /// The reverse direction matters at a missed scan. No occupied generation
@@ -595,16 +607,24 @@ impl InvariantPredicate<InventoryKey, InventoryState> for InventoryPred {
         &&& proposals.is_some() ==> {
             let ledger = proposals.unwrap();
             let registration = key.4.unwrap();
+            &&& if state.1.1.1.0.is_some() {
+                &&& state.1.1.1.0.unwrap().instance_id() == registration.0
+                &&& state.1.1.1.0.unwrap().count() == current.value().births.len()
+            } else { current.value().births.len() == 0 }
             &&& ProposalCustody::wf(ledger)
             &&& ProposalCustody::registry(ledger) == (key.0, registration.0, registration.1)
             &&& ProposalCustody::id(ledger) == registration.2
             &&& ProposalCustody::installed_live(ledger, current.value())
-            &&& covered(ledger, state.1.1, current.value())
+            &&& covered(ledger, state.1.1.0, current.value())
         }
         &&& anchors.is_some() == key.3.is_some()
         &&& anchors.is_some() ==> {
             let ledger = anchors.unwrap();
             let budget = key.3.unwrap();
+            &&& if state.1.1.1.1.is_some() {
+                &&& state.1.1.1.1.unwrap().instance_id() == key.5
+                &&& state.1.1.1.1.unwrap().count() == current.value().births.len()
+            } else { current.value().births.len() == 0 }
             &&& ledger.0.inventory() == key.0
             &&& ledger.0.budget() == budget.0 && ledger.0.limit() == budget.1
             &&& ledger.0.id() == budget.2 && ledger.1.instance_id() == budget.2
@@ -785,6 +805,8 @@ impl Inventory {
 
     pub closed spec fn proposal_registry(&self) -> Option<ProposalRegistry> { self.invariant.constant().4 }
 
+    pub closed spec fn claim_catalog(&self) -> InstanceId { self.invariant.constant().5 }
+
     pub open spec fn accepts_charge(&self, charge: Option<epoch_charges::slots>) -> bool {
         &&& charge.is_some() == self.anchor_budget().is_some()
         &&& charge.is_some() ==> {
@@ -810,7 +832,8 @@ impl Inventory {
     }
 
     pub closed spec fn valid(&self) -> bool {
-        &&& self.invariant.constant() == (self.id(), self.capacity(), self.locations(), self.anchor_budget(), self.proposal_registry())
+        &&& self.invariant.constant() == (self.id(), self.capacity(), self.locations(), self.anchor_budget(), self.proposal_registry(), self.claim_catalog())
+        &&& self.proposal_registry().is_some() ==> self.proposal_registry().unwrap().0 == self.claim_catalog()
         &&& self.anchor_budget().is_some() != self.proposal_registry().is_some()
         &&& self.genesis.instance_id() == self.id()
         &&& self.genesis.key() == 0 && self.genesis.value() == InventorySnapshot::initial()
@@ -839,7 +862,7 @@ impl Inventory {
                 let token = result.3[word];
                 &&& token.instance_id() == result.0.id()
                 &&& token.key() == word
-                &&& token.value() == (None, prefix_mask(capacity, word), 0nat)
+                &&& token.value() == (None, prefix_mask(capacity, word), 0nat, 0nat)
             },
     {
         let tracked (Tracked(machine), Tracked(words), _, _, Tracked(current), Tracked(samples), _) =
@@ -851,7 +874,7 @@ impl Inventory {
     pub proof fn new(
         tracked machine: bitmap_inventory::Instance, tracked current: bitmap_inventory::current,
         tracked genesis: bitmap_inventory::samples, locations: Seq<CellId>, namespace: int,
-        anchor_budget: Option<(InstanceId, int)>, sponsors: Option<(InstanceId, InstanceId)>,
+        anchor_budget: Option<(InstanceId, int, InstanceId)>, sponsors: Option<(InstanceId, InstanceId)>,
     ) -> (tracked inventory: Self)
         requires
             current.instance_id() == machine.id(), current.value() == InventorySnapshot::initial(),
@@ -864,23 +887,25 @@ impl Inventory {
             inventory.namespace() == namespace, inventory.locations() == locations,
             inventory.anchor_budget().is_some() == anchor_budget.is_some(),
             inventory.proposal_registry().is_some() == sponsors.is_some(),
+            inventory.claim_catalog() == if sponsors.is_some() { sponsors.unwrap().0 } else { anchor_budget.unwrap().2 },
             sponsors.is_some() ==> {
                 let registration = inventory.proposal_registry().unwrap();
                 (registration.0, registration.1) == sponsors.unwrap()
             },
             anchor_budget.is_some() ==> {
                 let registered = inventory.anchor_budget().unwrap();
-                (registered.0, registered.1) == anchor_budget.unwrap()
+                (registered.0, registered.1) == (anchor_budget.unwrap().0, anchor_budget.unwrap().1)
             },
     {
         let tracked anchors = if anchor_budget.is_some() {
-            let (budget, limit) = anchor_budget.unwrap();
+            let (budget, limit, _) = anchor_budget.unwrap();
             let tracked (Tracked(model), Tracked(anchors), _, _) = epoch_anchors::epoch_anchors::Instance::new(
                 machine.id(), budget, limit, Map::tracked_empty());
             assert(current.value().occupations =~= anchors.value().map_values(|anchor: EpochAnchor| anchor.birth));
             assert(anchors_match(anchors.value(), current.value()));
             Some((model, anchors))
         } else { None };
+        let catalog = if sponsors.is_some() { sponsors.unwrap().0 } else { anchor_budget.unwrap().2 };
         let anchor_budget = if anchors.is_some() {
             let model = anchors.unwrap().0;
             Some((model.budget(), model.limit(), model.id()))
@@ -894,9 +919,54 @@ impl Inventory {
             Some((catalog, backing, ProposalCustody::id(proposals.unwrap())))
         } else { None };
         let tracked invariant = ObjectiveInvariant::new(
-            (machine.id(), machine.capacity(), locations, anchor_budget, sponsor_registry),
-            (current, ((anchors, proposals), Map::tracked_empty())), namespace);
+            (machine.id(), machine.capacity(), locations, anchor_budget, sponsor_registry, catalog),
+            (current, ((anchors, proposals), (Map::tracked_empty(), (None, None)))), namespace);
         Self { machine, invariant, genesis }
+    }
+
+    /// Each physical claim moves one grant into this inventory, including
+    /// claims whose proposals are stalled, rejected, or already retired.
+    pub(in crate::pool::banked_lifo) proof fn funded_sample(
+        tracked &self, tracked credit: OpenInvariantCredit, tracked sample: &bitmap_inventory::samples,
+        tracked catalog: &SlotActorCatalog, tracked prior: &slot_actors::observations,
+    ) -> (tracked result: (Ghost<TransferCounts>, slot_actors::observations))
+        requires
+            self.valid(), sample.instance_id() == self.id(), sample.key() > 0,
+            prior.instance_id() == catalog.id(),
+            self.claim_catalog() == catalog.id(),
+        ensures
+            result.1.instance_id() == catalog.id(), result.1.element().0.len() == result.0@.entered,
+            prior.element().0.len() <= result.0@.entered,
+            prior.element().3 * (catalog.capacity() as nat) <= result.0@.startup <= catalog.capacity() as nat,
+            result.0@.bounded(), sample.value().counted(), sample.value().revision == sample.key(),
+            sample.value().births.len() <= result.0@.entered * claim_limit(catalog.capacity(), result.0@.entered),
+            sample.key() <= 2 * result.0@.entered * claim_limit(catalog.capacity(), result.0@.entered),
+        opens_invariants [self.namespace()]
+    {
+        let tracked receipt;
+        let ghost totals;
+        open_atomic_invariant_in_proof!(credit => self.invariant.inner() => state => {
+            self.machine.earlier_sample(sample.key(), sample.value(), &state.0, sample);
+            let now = state.0.value();
+            assert(sample.value().births.dom().subset_of(now.births.dom())) by {
+                assert forall|id: nat| #[trigger] sample.value().births.dom().contains(id) implies
+                    now.births.dom().contains(id) by {
+                    assert(now.births.get(id) == sample.value().births.get(id));
+                }
+            }
+            lemma_len_subset(sample.value().births.dom(), now.births.dom());
+            assert(now.births.len() > 0);
+            receipt = if self.anchor_budget().is_some() {
+                catalog.funded_epochs(state.1.1.1.1.tracked_borrow(), prior)
+            } else {
+                catalog.funded(state.1.1.1.0.tracked_borrow(), prior)
+            };
+            totals = receipt.totals(*catalog);
+            assert(sample.value().births.len() <= totals.entered * claim_limit(catalog.capacity(), totals.entered));
+        });
+        assert(2 * (totals.entered * claim_limit(catalog.capacity(), totals.entered))
+            == 2 * totals.entered * claim_limit(catalog.capacity(), totals.entered)) by (nonlinear_arith);
+        (Ghost(totals), receipt)
     }
 
     pub(in crate::pool::banked_lifo) proof fn checked_interval(
@@ -956,6 +1026,25 @@ impl Inventory {
         sample
     }
 
+    /// The failed comparison made no change to this word. Connect
+    /// its upper bound to the revision still holding the same shard.
+    pub(in crate::pool::banked_lifo) proof fn conflict(
+        tracked &self, tracked credit: OpenInvariantCredit, tracked word: &bitmap_inventory::words,
+    ) -> (tracked sample: bitmap_inventory::samples)
+        requires self.valid(), word.instance_id() == self.id(),
+        ensures
+            sample.instance_id() == self.id(), sample.key() == sample.value().revision, sample.value().counted(),
+            word.value().3 <= sample.key(),
+        opens_invariants [self.namespace()]
+    {
+        let tracked sample;
+        open_atomic_invariant_in_proof!(credit => self.invariant.inner() => state => {
+            self.machine.word_agrees(word.key(), word.value(), word, &state.0);
+            sample = self.machine.sample_current(&state.0);
+        });
+        sample
+    }
+
     pub proof fn observe(
         tracked &self, tracked credit: OpenInvariantCredit, tracked word: bitmap_inventory::words,
         sample: InventorySample, tracked prior: Option<&bitmap_inventory::samples>,
@@ -964,11 +1053,12 @@ impl Inventory {
         Ghost<Option<ChargeSample>>, Option<epoch_charges::slots>))
         requires
             self.valid(), word.instance_id() == self.id(), sample.valid(), self.accepts_charge(requester),
-            word.value() == (Some(sample.before.loc()), sample.bits, sample.event.load_timestamp),
+            word.value() == (Some(sample.before.loc()), sample.bits, sample.event.load_timestamp, word.value().3),
             prior.is_some() ==> prior.unwrap().instance_id() == self.id(),
         ensures
             result.0.instance_id() == self.id(), result.0.key() == word.key(),
-            result.0.value() == (Some(sample.after.loc()), sample.bits, sample.event.load_timestamp + 1),
+            result.0.value() == (Some(sample.after.loc()), sample.bits, sample.event.load_timestamp + 1, word.value().3),
+            result.1.value().counted(), word.value().3 <= result.1.key(),
             result.1.instance_id() == self.id(), result.1.value().valid(),
             result.1.key() == result.1.value().revision,
             result.3 == requester, result.2@.is_some() == requester.is_some(),
@@ -992,7 +1082,7 @@ impl Inventory {
                 let tracked previous = prior.tracked_unwrap();
                 self.machine.earlier_sample(previous.key(), previous.value(), &state.0, previous);
             }
-            let tracked (Tracked(word), Tracked(observed)) = self.machine.observe(word.key(), sample, word, &state.0);
+            let tracked (Tracked(word), Tracked(observed)) = self.machine.observe(word.key(), sample, word.value().3, word, &state.0);
             let tracked (charges, requester) = if requester.is_some() {
                 let tracked mut direct = requester.tracked_unwrap();
                 let tracked anchors = state.1.0.0.tracked_borrow();

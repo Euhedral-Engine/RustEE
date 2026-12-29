@@ -38,6 +38,20 @@ It relies on review for Rust name resolution and macro expansion and on
 the existing weak-memory primitive for the atomic operation. It does not
 prove partition traversal or automatic destructor dispatch.
 
+Each [writer release](../../src/queues/queue/role_types/role_drop/release.rs)
+records the next unpublished ticket with that flag write. A successful
+[checkout](../../src/queues/queue/role_types/handle_assembly.rs) that
+reads that release resumes at exactly that ticket. If the incoming view
+covers a free release, a [failed checkout](../../src/queues/consumer_claim.rs)
+must have read a later held write. A competitor can win first.
+
+The [single-writer clients](../../tests/unit/queues/spsc_producer.rs)
+keep earlier publications through the handoff. Every successfully
+reissued writer starts beyond those publications, even when another
+producer held the role in between. In a direct handoff, two equal items
+from the earlier writer retain their order ahead of the next writer's
+item. A transfer that refuses the second item leaves it at the front.
+
 The outer queue has a separate erased permission for consumer checkout.
 Shared attempts borrow it. Exclusive access to the queue lets a caller
 take that permission while both handles still own their Arcs. The
@@ -123,7 +137,7 @@ and `PointerSlot<T>`). Constructor-rooted clients in
 `offer`, `fill`, chunk growth, refusal with the original item unchanged, bounded
 partial suffix preservation, cycle-budget replenishment from consumer head
 observations, `Sink<T>` transfer into `Producer<T, Multi, S>`, `release_claim`,
-and re-checkout through `try_producer`.
+and the returned handle when `try_producer` succeeds.
 
 [Owned state](../sync/owned.md) expresses the transfer requirement as local
 `ViewSeen` evidence covering the previous owner's view. The proof of a moved

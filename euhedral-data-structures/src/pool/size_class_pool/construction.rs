@@ -377,6 +377,15 @@ impl<const CLASSES: usize> SizeClassPool<CLASSES> {
         &&& self.lifo.storage_ready(startup.banked)
     }
 
+    pub(super) proof fn credit_issuer<'a>(
+        tracked &self, base: int, tracked startup: &'a SizeClassPoolInitial,
+    ) -> (tracked issuer: &'a Issuer)
+        requires self.can_issue_credit(base, *startup),
+        ensures issuer.instance_id() == self.credit_id(), issuer.value() == startup.credit_calls(),
+    {
+        &startup.issuer
+    }
+
     /// Issues a distinct affine right before an operation is dispatched.
     pub proof fn issue_credit(
         tracked &self, base: int, tracked startup: &mut SizeClassPoolInitial, request: CreditRequest,
@@ -393,6 +402,28 @@ impl<const CLASSES: usize> SizeClassPool<CLASSES> {
             call.value() == request,
     {
         self.slots.issue(&mut startup.issuer, request, startup_bitmap_namespace(base))
+    }
+
+    /// Current credit traffic since construction. The four values are
+    /// the initial timestamp, subsequent credit updates, grant or refusal
+    /// decisions, and changing bitmap edits. A release cannot fund a
+    /// second edit without a fresh grant. The event anchors the sample.
+    pub proof fn admission_counts(
+        tracked &self, base: int, tracked startup: &SizeClassPoolInitial, tracked event: &CreditReceipt,
+    ) -> (counts: (nat, nat, nat, nat))
+        requires
+            self.can_issue_credit(base, *startup),
+            event.instance_id() == self.credit_id(), event.element().2.returned_slot.is_none(),
+        ensures ({
+            let (first, credits, admissions, edits) = counts;
+            &&& first < event.element().1 <= first + credits
+            &&& 1 <= admissions <= startup.credit_calls()
+            &&& credits <= startup.credit_calls()
+            &&& credits <= 2 * admissions
+            &&& edits <= 2 * admissions
+        }),
+    {
+        self.slots.admission_counts(startup_bitmap_namespace(base), &startup.issuer, event)
     }
 
     /// A full refusal requires strictly more issued credit calls than pool capacity.
@@ -444,6 +475,9 @@ impl<const CLASSES: usize> SizeClassPool<CLASSES> {
             event.element().2.completed_returns.contains(returned.element().1),
     {
         self.slots.return_recorded(startup_bitmap_namespace(base), returned, event);
+        if event.element().2.returned_slot.is_none() {
+            super::available_slots::traffic::nested(*returned, *event);
+        }
     }
 
     /// Two credit events with distinct call identifiers occur at distinct timestamps.
@@ -666,6 +700,7 @@ impl<const CLASSES: usize> SizeClassPool<CLASSES> {
             self.slots() == max_entries,
             self.slots.well_formed(startup_bitmap_namespace(base)),
             self.slots.identity() == self.credit_id(),
+            self.can_issue_credit(base, startup),
             self.slots.value_locations().len() == self.slots(),
             self.lifo.capacity() == max_entries,
             self.lifo.slot_actor_id() == self.slot_actor_id(),

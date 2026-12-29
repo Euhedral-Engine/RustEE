@@ -275,6 +275,7 @@ impl<const CLASSES: usize> SizeClassPool<CLASSES> {
         ensures
             *final(next) == EMPTY_INDEX,
             out@.2 == chain_values(chain),
+            chain.order.len() == 0 ==> out@.1 == rights && out@.0.dom().is_empty(),
             out@.1.valid_for(self.credit_id()),
             out@.1.next_id() == rights.next_id() + chain.order.len(),
             out@.1.end_id() == rights.end_id(),
@@ -288,6 +289,7 @@ impl<const CLASSES: usize> SizeClassPool<CLASSES> {
         proof_decl! {
             let tracked mut chain = chain;
             let tracked mut actors = actors;
+            let ghost issued = rights;
             let tracked mut rights = rights;
             let ghost order0 = chain.order;
             let ghost first = rights.next_id();
@@ -312,6 +314,7 @@ impl<const CLASSES: usize> SizeClassPool<CLASSES> {
                 rights.valid_for(self.credit_id()),
                 rights.end_id() == end0,
                 first <= rights.next_id(),
+                first == rights.next_id() ==> rights == issued && receipts.dom().is_empty(),
                 rights.next_id() - first + chain.order.len() == order0.len(),
                 rights.next_id() + chain.order.len() <= rights.end_id(),
                 chain.order == order0.skip(rights.next_id() - first),
@@ -348,6 +351,7 @@ impl<const CLASSES: usize> SizeClassPool<CLASSES> {
                 chain = rest;
                 actors = rest_actors;
                 rights = spent;
+                super::available_slots::traffic::before_delivery(returned.receipt);
                 receipts.tracked_insert(rights_before.next_id(), returned);
                 receipts_after_return(
                     order0, first, rights_before.next_id() - first, receipts_before, returned,

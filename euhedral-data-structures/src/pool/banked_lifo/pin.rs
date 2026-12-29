@@ -36,10 +36,12 @@ broadcast use group_view_history;
 impl BankedLifo {
     #[inline]
     #[verus_spec(pinned =>
-        with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(actor): Tracked<&SlotActor>,
+        with Tracked(rise): Tracked<crate::pool::banked_lifo::trusted::slot_actors::RiseGrant>,
+            Tracked(vs): Tracked<&mut ViewSeen>, Tracked(actor): Tracked<&SlotActor>,
             Tracked(raw): Tracked<RawActorRight>, Tracked(source): Tracked<&RootPinSource>
                 -> result: Tracked<(RawRecordPin<'a>, Option<RawActorRight>, Option<RootZeroProgress>)>
         requires
+            rise.instance_id() == self.slot_actor_id(), rise.count() == 1,
             self.record_at(id), source.ready(self.records@[id as int].ref_count(), old(vs)@),
             actor.instance_id() == self.slot_actor_id(), actor.value().can_pin(),
             raw.instance_id() == self.slot_actor_id(), raw.key() == actor.key(), raw.value().is_none(),
@@ -72,6 +74,8 @@ impl BankedLifo {
             let ghost invoked = vs@;
             let ghost original = raw;
             let tracked mut right = raw;
+            reveal(PinHistory::funded);
+            let tracked mut fee = rise;
             let tracked loaded;
         }
         let refs = self.records[id].count();
@@ -91,6 +95,7 @@ impl BankedLifo {
                 self.record_at(id), id < self.records@.len(), refs == self.records@[id as int].ref_count(), refs.wf(),
                 refs.key().index == id && refs.key().registry == self.free_records.start_id(),
                 (catalog.id(), catalog.capacity()) == refs.slot_catalog(),
+                fee.instance_id() == catalog.id(), fee.count() == 1,
                 backing.namespace() != refs.namespace(),
                 backing.constant() == (refs.key().budget.0, refs.backing_id(), catalog.id()),
                 refs.epoch_ids() == self.free_epochs.start_id(),
@@ -107,6 +112,7 @@ impl BankedLifo {
                 count <= pin_limit(refs.slot_catalog().1),
                 initial.event.timestamp + failures <= observed.at(), vs@.contains(observed.view),
                 history.valid(refs.history_id(), refs.loc()), history.windows.len() == failures,
+                history.funded(refs.slot_catalog().1),
                 history.losses == comparisons,
                 intervals::upper(history.windows) <= observed.at(),
         ))]
@@ -143,7 +149,7 @@ impl BankedLifo {
             }
             proof_decl! { let ghost entered = vs@; let tracked attempted; }
             let result = {
-                proof_with! { Tracked(&mut *vs), Tracked(catalog), Tracked(actor), Tracked(right), Tracked(backing), Tracked(&observed), Tracked(&mut history) => Tracked(attempted) }
+                proof_with! { Tracked(&mut fee), Tracked(&mut *vs), Tracked(catalog), Tracked(actor), Tracked(right), Tracked(backing), Tracked(&observed), Tracked(&mut history) => Tracked(attempted) }
                 refs.try_pin(count)
             };
             match result {

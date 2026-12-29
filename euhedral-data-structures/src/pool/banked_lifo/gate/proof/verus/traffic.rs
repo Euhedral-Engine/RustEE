@@ -1,6 +1,9 @@
 // verus: proven
 //! Gate transitions and actual increments made by reader acquisitions.
 
+use crate::pool::banked_lifo::trusted::slot_actors::{
+    GateGrant, SlotActorCatalog, TransferCounts, passage_limit,
+};
 use crate::pool::banked_lifo::word::CLOSED;
 use crate::pool::trusted::history::contiguous;
 use core::sync::atomic::Ordering;
@@ -15,6 +18,51 @@ use vstd::prelude::*;
 verus! {
 
 broadcast use group_view_history;
+
+pub(in crate::pool::banked_lifo) open spec fn budget(supply: Option<GateGrant>) -> nat {
+    if supply.is_some() { supply.unwrap().count() } else { 0 }
+}
+
+/// Hold the payment through closure and every reader departure. It
+/// remains in the same counter across all later generations.
+pub(in crate::pool::banked_lifo) proof fn collect(
+    tracked held: Option<GateGrant>, tracked next: GateGrant,
+) -> (tracked result: Option<GateGrant>)
+    requires held.is_some() ==> held.unwrap().instance_id() == next.instance_id(), next.count() == 1,
+    ensures result.is_some(), result.unwrap().instance_id() == next.instance_id(),
+        budget(result) == budget(held) + 1,
+{
+    if held.is_some() {
+        let tracked mut grant = held.tracked_unwrap();
+        grant.join(next);
+        Some(grant)
+    } else {
+        Some(next)
+    }
+}
+
+/// A lost comparison may read an older count. The entire physical
+/// prefix is bounded at the later catalog read under that gate.
+pub(in crate::pool::banked_lifo) proof fn account(
+    tracked catalog: &SlotActorCatalog, tracked held: &Option<GateGrant>,
+    first: nat, last: nat, at: nat,
+) -> (counts: TransferCounts)
+    requires
+        held.is_some() ==> held.unwrap().instance_id() == catalog.id(),
+        at <= last, last <= first + 1 + 2 * budget(*held),
+    ensures
+        counts.bounded(), at <= first + TransferCounts::gate_bound(catalog.capacity(), counts.entered),
+{
+    if held.is_some() {
+        let counts = catalog.gate_payment(held.tracked_borrow());
+        let n = counts.entered;
+        let visits = passage_limit(catalog.capacity(), n);
+        assert(2 * (2 * (n * visits)) == 4 * n * visits) by(nonlinear_arith);
+        counts
+    } else {
+        catalog.census()
+    }
+}
 
 pub(in crate::pool::banked_lifo) type Entry = (
     AtomicPointsTo<u64>, AtomicPointsTo<u64>, UpdateData, ThreadView, ThreadView,

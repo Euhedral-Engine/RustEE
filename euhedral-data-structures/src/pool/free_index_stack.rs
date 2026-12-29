@@ -12,6 +12,10 @@ use vstd::open_atomic_invariant;
 use vstd::prelude::*;
 
 #[cfg(verus_keep_ghost)]
+pub use crate::pool::banked_lifo::dispatch::progress::TransferCounts;
+#[cfg(verus_keep_ghost)]
+use crate::pool::banked_lifo::dispatch::progress::{InvocationRight, Operation};
+#[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::atomic_weak::{
     AtomicHistory, AtomicPointsTo, UpdateData, group_view_history, update_success,
 };
@@ -259,6 +263,11 @@ impl FreeIndexStack {
         progress::pin_losses(receipt.publication.unwrap().1, index)
     }
 
+    /// The same catalog at the indexed attempt's last failed comparison.
+    pub closed spec fn pin_read(&self, receipt: FreeIndexPush<'_>, index: nat) -> Option<TransferCounts> {
+        progress::pin_payment(receipt.publication.unwrap().1, index)
+    }
+
     /// The fallback proposal's count publication, its timestamp, the
     /// matching proposal ordinal and the checked match against that row.
     pub closed spec fn matched_birth(&self, receipt: FreeIndexPush<'_>)
@@ -293,6 +302,49 @@ impl FreeIndexStack {
         progress::outside_growth(receipt.publication.unwrap().1, index, event)
     }
 
+    /// Whether the indexed attempt sampled an empty root and published
+    /// a candidate. When both hold, report the epoch revision, installation
+    /// outcome, failed scans and catalog totals after the last such scan.
+    pub closed spec fn epoch_attempt(
+        &self, receipt: FreeIndexPush<'_>, index: nat,
+    ) -> (bool, bool, Option<(nat, bool, nat, Option<TransferCounts>)>) {
+        progress::epoch_attempt(self.lifo, receipt.publication.unwrap().1, index)
+    }
+
+    pub proof fn account_epoch(
+        &self, namespace: int, idx: u32, invoked: ThreadView, returned: ThreadView,
+        receipt: FreeIndexPush<'_>, index: nat,
+    )
+        requires self.wf(namespace), self.pushed(idx, true, invoked, returned, receipt),
+        ensures ({
+            let attempts = self.pin_losses(receipt, 0).0;
+            let (empty, birth, epoch) = self.epoch_attempt(receipt, index);
+            &&& epoch.is_some() == (empty && birth)
+            &&& index + 1 == attempts ==> birth
+            &&& index >= attempts ==> !empty && !birth
+            &&& epoch.is_some() ==> {
+                let (at, installed, misses, counts) = epoch.unwrap();
+                &&& at > 0 && installed == (index + 1 == attempts)
+                &&& counts.is_some() == (misses > 0)
+                &&& counts.is_some() ==> {
+                    let observed = counts.unwrap();
+                    let n = observed.entered;
+                    &&& observed.bounded()
+                    &&& misses <= 2 * n * (5 * self.slots() + 3 + 4 * n)
+                }
+            }
+        }),
+    {
+        let (input, pushed) = receipt.publication.unwrap();
+        progress::account_epoch(self.lifo, padded_inner(self.head), pushed, index, idx,
+            input, receipt.checked, returned);
+    }
+
+    /// The catalog read just before the successful cohort attempt.
+    pub closed spec fn retry_read(&self, receipt: FreeIndexPush<'_>) -> Option<TransferCounts> {
+        progress::retry_read(receipt.publication.unwrap().1)
+    }
+
     pub proof fn account_pin(
         &self, namespace: int, idx: u32, invoked: ThreadView, returned: ThreadView,
         receipt: FreeIndexPush<'_>, index: nat,
@@ -300,9 +352,19 @@ impl FreeIndexStack {
         requires self.wf(namespace), self.pushed(idx, true, invoked, returned, receipt),
         ensures ({
             let (attempts, failures) = self.pin_losses(receipt, index);
+            &&& self.retry_read(receipt).is_some() == self.selector_change(receipt).5
+            &&& self.retry_read(receipt).is_some() ==> {
+                let counts = self.retry_read(receipt).unwrap();
+                let (_, edits, initial, claims) = receipt.publication_delays();
+                &&& counts.bounded()
+                &&& edits <= 5 * self.slots() + 1 + 4 * counts.entered
+                &&& attempts <= edits + initial + 2 * claims + 1
+                &&& attempts <= TransferCounts::attempt_bound(self.slots() as nat, counts.entered)
+            }
             &&& attempts == if self.selector_change(receipt).5 { receipt.publication_delays().0 + 1 } else { 0nat }
             &&& outside.is_some() == (exists|event: (bool, nat)| #[trigger] self.outside_growth(receipt, index, event))
             &&& outside.is_some() ==> self.outside_growth(receipt, index, outside.unwrap())
+            &&& TransferCounts::funds_pin(self.pin_read(receipt, index), self.slots(), failures)
             &&& failures <= (self.slots() + 3) * attempts || outside.is_some()
             &&& index >= attempts ==> failures == 0 && outside.is_none()
         }),
@@ -330,6 +392,10 @@ impl FreeIndexStack {
         progress::removal_losses(checkout.popped, index)
     }
 
+    pub closed spec fn pop_pin_read(&self, checkout: FreeIndexPop, index: nat) -> Option<TransferCounts> {
+        progress::removal_payment(checkout.popped, index)
+    }
+
     pub closed spec fn outside_pop_growth(&self, checkout: FreeIndexPop, index: nat, e: (bool, nat)) -> bool {
         progress::missing_removal(self.lifo, checkout.popped, index, e)
     }
@@ -344,6 +410,7 @@ impl FreeIndexStack {
             &&& n == 0 <==> result.is_none() || self.reader_visits(checkout).2
             &&& outside.is_some() == (exists|e: (bool, nat)| #[trigger] self.outside_pop_growth(checkout, index, e))
             &&& outside.is_some() ==> self.outside_pop_growth(checkout, index, outside.unwrap())
+            &&& TransferCounts::funds_pin(self.pop_pin_read(checkout, index), self.slots(), losses)
             &&& losses <= (self.slots() + 3) * n || outside.is_some()
             &&& index >= n ==> losses == 0 && outside.is_none()
         }),
@@ -358,6 +425,70 @@ impl FreeIndexStack {
             }
         }
         event
+    }
+
+    /// Bank switches, failed selector comparisons and total physical
+    /// changes through the mark returned to this publisher.
+    pub closed spec fn selector_retries(&self, receipt: FreeIndexPush<'_>) -> (nat, nat, nat) {
+        progress::selector_retries(receipt.publication.unwrap().1)
+    }
+
+    pub closed spec fn missing_selector(&self, receipt: FreeIndexPush<'_>, at: nat) -> bool {
+        progress::missing_selector(padded_inner(self.head), receipt.publication.unwrap().1, at)
+    }
+
+    pub proof fn count_selector(
+        &self, idx: u32, invoked: ThreadView, returned: ThreadView, receipt: FreeIndexPush<'_>,
+    ) -> (gap: Option<nat>)
+        requires self.pushed(idx, true, invoked, returned, receipt),
+        ensures ({
+            let (switches, losses, total) = self.selector_retries(receipt);
+            &&& switches + losses <= total
+            &&& total <= 3 || gap.is_some()
+            &&& gap.is_some() ==> self.missing_selector(receipt, gap.unwrap())
+            &&& gap.is_none() ==> forall|at: nat| !(#[trigger] self.missing_selector(receipt, at))
+        }),
+    {
+        let (input, pushed) = receipt.publication.unwrap();
+        let outside = progress::count_selector(self.lifo, padded_inner(self.head), pushed, idx, input, receipt.checked, returned);
+        if outside.is_none() {
+            assert forall|at: nat| !(#[trigger] self.missing_selector(receipt, at)) by {
+                assert(!progress::missing_selector(padded_inner(self.head), pushed, at));
+            }
+        }
+        outside
+    }
+
+    /// Help attempts, closed gate refreshes and physical changes through the checkout's
+    /// final selector read, tagged removal or rollover.
+    pub closed spec fn reader_rank(&self, receipt: FreeIndexPop) -> (nat, nat, nat) {
+        progress::reader_rank(receipt.popped)
+    }
+
+    pub closed spec fn missing_reader_edit(&self, receipt: FreeIndexPop, at: nat) -> bool {
+        progress::missing_reader(padded_inner(self.head), receipt.popped, at)
+    }
+
+    pub proof fn count_reader(
+        &self, result: Option<u32>, invoked: ThreadView, returned: ThreadView, receipt: FreeIndexPop,
+    ) -> (gap: Option<nat>)
+        requires self.popped(result, invoked, returned, receipt),
+        ensures ({
+            let (switches, closed, total) = self.reader_rank(receipt);
+            &&& switches + closed + self.reader_visits(receipt).1 <= total
+            &&& total <= 3 || gap.is_some()
+            &&& gap.is_some() ==> self.missing_reader_edit(receipt, gap.unwrap())
+            &&& gap.is_none() ==> forall|at: nat| !(#[trigger] self.missing_reader_edit(receipt, at))
+        }),
+    {
+        let outside = progress::count_reader(self.lifo, padded_inner(self.head), receipt.popped,
+            result, receipt.custody, invoked, receipt.removed_at);
+        if outside.is_none() {
+            assert forall|at: nat| !(#[trigger] self.missing_reader_edit(receipt, at)) by {
+                assert(!progress::missing_reader(padded_inner(self.head), receipt.popped, at));
+            }
+        }
+        outside
     }
 
     /// The installed tagged edit, or the switch that made fallback
@@ -377,7 +508,7 @@ impl FreeIndexStack {
             let (before, after, step, entered, exited, fallback, changes, outside) = self.selector_change(receipt);
             let old = before.hist().value(step.load_timestamp);
             let new = after.hist().value(step.load_timestamp + 1);
-            &&& changes == 1 && !outside
+            &&& changes == 1 && !outside && self.selector_retries(receipt).2 > 0
             &&& before.loc() == self.identity().0 && after.loc() == self.identity().0
             &&& step.weak == Some(false) && step.success_order == Ordering::AcqRel
             &&& step.failure_order == Some(Ordering::Acquire)
@@ -407,6 +538,15 @@ impl FreeIndexStack {
     ) -> (nat, nat, bool) {
         progress::publish_then_checkout(self.lifo, padded_inner(self.head),
             pushed.publication.unwrap().1, published, checkout.popped)
+    }
+
+    /// Inventory revisions of the record and epoch reserved for
+    /// publication. Zero denotes an unused inventory. A positive
+    /// revision strictly exceeds the retries on that winning word.
+    pub closed spec fn bitmap_revisions(
+        &self, pushed: FreeIndexPush<'_>, published: ThreadView,
+    ) -> (nat, nat) {
+        progress::bitmap_revisions(padded_inner(self.head), pushed.publication.unwrap().1, published)
     }
 
     /// Proposal rows and failed pin comparisons across a push and pop.
@@ -472,6 +612,10 @@ impl FreeIndexStack {
             self.popped(result, entered, returned, checkout),
         ensures ({
             let (count, limit, outside) = self.publication_checkout_progress(pushed, published, checkout);
+            let (record, epoch) = self.bitmap_revisions(pushed, published);
+            &&& (record > 0) == self.selector_change(pushed).5
+            &&& !self.selector_change(pushed).5 ==> epoch == 0
+            &&& !outside ==> record <= 52 && epoch <= 52
             &&& limit == 1_500
             &&& count <= limit || outside
             &&& event.is_some() == outside
@@ -506,6 +650,28 @@ impl FreeIndexStack {
     /// and whether a last reader served the checkout on the tagged head.
     pub closed spec fn reader_visits(&self, checkout: FreeIndexPop) -> (nat, nat, bool) {
         progress::visits(checkout.popped)
+    }
+
+    /// One bank's failed comparisons and the catalog sampled at the
+    /// last failure. Each bank has its own observation.
+    pub closed spec fn gate_read(&self, checkout: FreeIndexPop, bank: int) -> (nat, Option<TransferCounts>) {
+        progress::gate_read(checkout.popped, bank)
+    }
+
+    pub proof fn account_gate(
+        &self, namespace: int, result: Option<u32>, invoked: ThreadView, returned: ThreadView, checkout: FreeIndexPop, bank: int,
+    )
+        requires self.wf(namespace), self.popped(result, invoked, returned, checkout), 0 <= bank < 2,
+        ensures ({
+            let (losses, payment) = self.gate_read(checkout, bank);
+            &&& bank == 0 ==> losses == self.reader_delays(checkout).0
+            &&& payment.is_some() == (losses > 0)
+            &&& payment.is_some() ==> payment.unwrap().bounded()
+                && losses <= TransferCounts::gate_bound(self.slots(), payment.unwrap().entered)
+        }),
+    {
+        progress::account_gate(self.lifo, padded_inner(self.head), constructor_namespaces(namespace).links,
+            checkout.popped, result, checkout.custody, invoked, checkout.removed_at, bank);
     }
 
     /// Failed bank-zero comparisons in this checkout and whether the
@@ -1135,6 +1301,60 @@ impl FreeIndexStack {
     /// The physical count observed when the selector uses the cohort.
     pub closed spec fn cohort_location(&self) -> CellId {
         padded_inner(self.head).cohort_location()
+    }
+
+    pub closed spec fn completed_pop(&self, result: Option<u32>, receipt: FreeIndexPop) -> bool {
+        &&& receipt.done.instance_id() == self.slot_actor_id()
+        &&& receipt.done.value().operation == Operation::IndexPop
+        &&& receipt.done.value().banked
+        &&& receipt.done.value().result.is_some()
+        &&& receipt.done.value().result.unwrap().0 == if result.is_some() { 1nat } else { 0nat }
+    }
+
+    pub closed spec fn completed_push(&self, idx: u32, accepted: bool, receipt: FreeIndexPush) -> bool {
+        &&& receipt.done.instance_id() == self.slot_actor_id()
+        &&& receipt.done.value().operation == Operation::IndexPush(idx)
+        &&& receipt.done.value().banked == accepted
+        &&& receipt.done.value().result.is_some()
+        &&& receipt.done.value().result.unwrap().0 == if accepted { 1nat } else { 0nat }
+    }
+
+    /// A fixed upper bound on initialization credits for this catalog.
+    pub closed spec fn startup_limit(&self) -> nat {
+        self.lifo.slot_head_count() * (self.lifo.slot_actor_capacity() as nat)
+    }
+
+    /// Read the catalog now. Other callers may have advanced it since
+    /// a particular result was returned.
+    pub proof fn transfer_counts(tracked &self) -> (counts: TransferCounts)
+        ensures counts.bounded(), counts.startup <= self.startup_limit(),
+    {
+        self.lifo.slot_actor_catalog().census()
+    }
+
+    pub(super) proof fn begin_return(
+        tracked &self, idx: u32, namespace: int, tracked access: &FreeIndexAccess,
+        tracked start: &FreeIndexStackInitial, entered: ThreadView,
+    ) -> (tracked opened: InvocationRight)
+        requires self.push_ready(namespace, *start, entered), access.valid(), access.id() == start.access_id(),
+        ensures opened.instance_id() == self.slot_actor_id(),
+            opened.value().result.is_none(), !opened.value().banked,
+            opened.value().operation == Operation::IndexPush(idx),
+    {
+        self.lifo.slot_actor_catalog().public_call(Operation::IndexPush(idx))
+    }
+
+    pub(super) proof fn during_return(
+        tracked &self, tracked pending: &InvocationRight, idx: u32, accepted: bool, tracked receipt: &FreeIndexPush<'_>,
+    ) -> (counts: TransferCounts)
+        requires
+            pending.instance_id() == self.slot_actor_id(), pending.value().result.is_none(),
+            self.completed_push(idx, accepted, *receipt),
+        ensures counts.bounded(), counts.unfinished > 0, counts.returned > 0,
+            counts.startup <= self.startup_limit(),
+            pending.key() != receipt.done.key(), receipt.done.value().banked == accepted,
+    {
+        pending.while_active(self.lifo.slot_actor_catalog(), &receipt.done)
     }
 
     /// The actor catalog allocated for this stack.
@@ -1785,7 +2005,7 @@ impl Word {
             returned_bit == evidence@.0.is_some(),
             returned_bit ==> {
                 &&& slot_custody(evidence@.0.unwrap(), self.directory(), self.catalog(), index(self.word(), bit),
-                    ActorPhase::Reserved(index(self.word(), bit) as u32), final(view)@)
+                    ActorPhase::Outside(index(self.word(), bit) as u32), final(view)@)
                 &&& evidence@.0.unwrap().0.payload.is_none()
                 &&& owns_write(self.directory(), index(self.word(), bit), evidence@.0.unwrap().0,
                     evidence@.2@.event.load_message_view)
@@ -1819,7 +2039,6 @@ impl Word {
                         self.catalog(), self.word(), self.width(), bit, old_bits, event.load_message_view, event.store_message_view, view@);
                     returned = if set_bit(old_bits, bit) {
                         let tracked (link, actor, raw) = outside.tracked_unwrap();
-                        let tracked actor = catalog.reserve(actor.key(), index(self.word(), bit) as u32, actor);
                         Some((link, actor, raw))
                     } else {
                         None
@@ -1863,11 +2082,7 @@ pub(super) struct Bitmap {
 
 impl Bitmap {
     closed spec fn registers_handles(&self, handles: WordHandles) -> bool {
-        forall|i: nat| i < self.words@.len() ==> {
-            &&& #[trigger] handles.dom().contains(i)
-            &&& handles[i].0@ == self.words@[i as int].invariant@@
-            &&& handles[i].1 == self.words@[i as int].owners@
-        }
+        registered_prefix(self.words@, handles)
     }
 
     closed spec fn registered(&self, id: InstanceId) -> bool {
@@ -1896,6 +2111,14 @@ impl Bitmap {
 
 spec fn bitmap_wf(words: Seq<Word>, capacity: nat, namespace: int, directory: LinkDirectory, catalog: InstanceId) -> bool {
     words.len() == word_count(capacity) && shaped_words(words, capacity, namespace, directory, catalog)
+}
+
+spec fn registered_prefix(words: Seq<Word>, handles: WordHandles) -> bool {
+    forall|i: nat| i < words.len() ==> {
+        &&& #[trigger] handles.dom().contains(i)
+        &&& handles[i].0@ == words[i as int].invariant@@
+        &&& handles[i].1 == words[i as int].owners@
+    }
 }
 
 spec fn initialized_prefix(
@@ -1991,11 +2214,7 @@ impl Bitmap {
                     private.is_some(), private.unwrap().instance_id() == instance.id(),
                     private.unwrap().value() == bitmap::access::initial_words(len as nat, full),
                     tokens.instance_id() == instance.id(),
-                    forall|i: nat| i < word ==> {
-                        &&& #[trigger] handles.dom().contains(i)
-                        &&& handles[i].0@ == in_use@[i as int].invariant@@
-                        &&& handles[i].1 == in_use@[i as int].owners@
-                    },
+                    registered_prefix(in_use@, handles),
                     forall|i: nat| word <= i < words ==> #[trigger] tokens.dom().contains(i),
                     forall|i: nat| word <= i < words ==> #[trigger] tokens[i] == initial_value(word_width(len as nat, i), full),
                     forall|i: int| 0 <= i < word ==> #[trigger] in_use@[i].initial().access == instance.id(),
@@ -2029,7 +2248,7 @@ impl Bitmap {
                 in_use.push(cell);
                 proof {
                     view = updated;
-                    assert forall|i: nat| i <= word implies {
+                    assert forall|i: nat| i < in_use@.len() implies {
                         &&& #[trigger] handles.dom().contains(i)
                         &&& handles[i].0@ == in_use@[i as int].invariant@@
                         &&& handles[i].1 == in_use@[i as int].owners@
@@ -2039,9 +2258,11 @@ impl Bitmap {
                             assert(handles[i] == prior[i]);
                             assert(in_use@[i as int] == before[i as int]);
                         } else {
+                            assert(i == word);
                             assert(in_use@[i as int] == cell);
                         }
                     }
+                    assert(registered_prefix(in_use@, handles));
                     assert forall|i: int| 0 <= i < in_use@.len() implies {
                         let entry = #[trigger] in_use@[i];
                         &&& entry.wf() && entry.word() == i && entry.width() == word_width(len as nat, i as nat)
@@ -2113,6 +2334,7 @@ impl FreeIndexStack {
             final(view)@.contains(old(view)@),
             self.push_ready(namespace, *start, final(view)@),
             self.popped(result, old(view)@, final(view)@, receipt@),
+            self.completed_pop(result, receipt@),
             old(access).private() && result.is_none() ==> receipt@.quiet(),
             result.is_some() ==> {
                 let idx = result.unwrap();
@@ -2137,6 +2359,9 @@ impl FreeIndexStack {
     pub fn pop(&self) -> Option<u32> {
         let head = padded_get(&self.head);
         proof_decl! {
+            let tracked calls = self.lifo.slot_actor_catalog();
+            let tracked invocation = calls.public_call(Operation::IndexPop);
+            let tracked (launched, counter) = invocation.launch(calls);
             access.project_valid();
             start.project_receipt();
             let ghost initial_access = *access;
@@ -2145,7 +2370,7 @@ impl FreeIndexStack {
         }
         let removed = {
             proof_with! { Tracked(&mut *view), Ghost(constructor_namespaces(namespace).links), Ghost(start.headed),
-            Tracked(&start.lifo), Tracked(&start.actor_census), Tracked(&mut roster_access) => Tracked(popped_receipt) }
+            Tracked(&start.lifo), Tracked(&start.actor_census), Tracked(&mut roster_access), Tracked(counter) => Tracked(popped_receipt) }
             self.lifo.pop(head)
         };
         proof_decl! {
@@ -2176,7 +2401,9 @@ impl FreeIndexStack {
                 access.eq_from_parts(initial_access);
                 assert(*access == initial_access);
             }
+            let tracked done = launched.close(calls, if out.is_some() { 1 } else { 0 });
             let tracked receipt = FreeIndexPop {
+                done,
                 popped, custody, removed_at, index: out, bitmap, step: step_opt,
             };
             receipt.project();
@@ -2285,6 +2512,16 @@ impl FreeIndexStack {
         ensures
             final(view)@.contains(old(view)@), self.push_ready(namespace, *start, final(view)@),
             self.pushed(idx, accepted, old(view)@, final(view)@, receipt@),
+            self.completed_push(idx, accepted, receipt@),
+            receipt@.head().is_some() == accepted,
+            accepted ==> {
+                let sample = receipt@.head().unwrap();
+                &&& sample.catalog == self.slot_actor_id() && sample.ordinal == 0
+                &&& sample.selector.loc() == self.identity().0 && sample.root.loc() == self.cohort_location()
+                &&& sample.charged(self.slots() as nat)
+                &&& sample.invocation == receipt@.entry()
+                &&& sample.retries == self.selector_retries(receipt@)
+            },
             old(access).after_return(*final(access), idx, self.slots(), accepted),
             accepted ==> idx < self.slots(),
             receipt@.checked_out() == if idx < self.slots() { Some(accepted) } else { None },
@@ -2302,6 +2539,8 @@ impl FreeIndexStack {
     )]
     pub fn push<'a>(&'a self, idx: u32) -> bool {
         proof_decl! {
+            let tracked calls = self.lifo.slot_actor_catalog();
+            let tracked invocation = self.begin_return(idx, namespace, access, start, view@);
             access.project_valid();
             start.project_receipt();
             let ghost initial_access = *access;
@@ -2320,7 +2559,8 @@ impl FreeIndexStack {
             return {
                 proof_decl! {
                     initial_access.rebalance_after_return(mid_access, *access, idx, false);
-                    let tracked failed = FreeIndexPush { bitmap, step: step_opt, checked, publication: None };
+                    let tracked done = invocation.close(calls, 0);
+                    let tracked failed = FreeIndexPush { progress: None, done, bitmap, step: step_opt, checked, publication: None };
                 }
                 proof! { failed.project(); }
                 proof_with! { |= Tracked(failed) }
@@ -2329,15 +2569,20 @@ impl FreeIndexStack {
         }
         let head = padded_get(&self.head);
         proof_decl! {
-            let tracked held = held_opt.tracked_unwrap();
+            let tracked (link, actor, raw) = held_opt.tracked_unwrap();
+            let tracked (launched, reserved_actor, counter) = invocation.authorize_push(calls, actor, idx);
+            let tracked held = (link, reserved_actor, raw);
             let ghost input = held;
             let tracked mut roster_access = access.take_roster();
-            let ghost publication;
+            let tracked pushed;
         }
         proof_with! { Tracked(view), Ghost(constructor_namespaces(namespace).links), Ghost(start.headed),
-        Tracked(&start.lifo), Tracked(&start.actor_census), Tracked(held), Tracked(&mut roster_access) => Ghost(publication) }
+        Tracked(&start.lifo), Tracked(&start.actor_census), Tracked(held), Tracked(&mut roster_access), Tracked(counter) => Tracked(pushed) }
         self.lifo.push(head, idx);
         proof_decl! {
+            let ghost sample = head.progress(
+                &self.lifo, constructor_namespaces(namespace).links, pushed.0@, &pushed.1, &launched, create_open_invariant_credit(),
+            );
             access.put_roster(roster_access);
             if initial_access.private() {
                 access.project_bitmap();
@@ -2346,7 +2591,9 @@ impl FreeIndexStack {
                     create_open_invariant_credit(), create_open_invariant_credit(), create_open_invariant_credit());
             }
             initial_access.rebalance_after_return(mid_access, *access, idx, true);
-            let tracked result = FreeIndexPush { bitmap, step: step_opt, checked, publication: Some((input, publication)) };
+            let tracked done = launched.close(calls, 1);
+            let ghost publication = pushed.0@;
+            let tracked result = FreeIndexPush { progress: Some(sample), done, bitmap, step: step_opt, checked, publication: Some((input, publication)) };
         }
         proof! { result.project(); }
         proof_with! { |= Tracked(result) }
@@ -2372,10 +2619,10 @@ impl FreeIndexStack {
                 &&& step.matches_history(mutation.after.hist())
             },
             returned_bit ==> {
-                &&& self.lifo.holds_slot(idx, evidence@.0.unwrap(), ActorPhase::Reserved(idx), final(view)@)
+                &&& self.lifo.holds_slot(idx, evidence@.0.unwrap(), ActorPhase::Outside(idx), final(view)@)
                 &&& evidence@.0.unwrap().0.payload.is_none()
                 &&& slot_custody(evidence@.0.unwrap(), self.link_directory(), self.slot_actor_id(), idx as nat,
-                    ActorPhase::Reserved(idx), final(view)@)
+                    ActorPhase::Outside(idx), final(view)@)
                 &&& owns_write(self.link_directory(), idx as nat, evidence@.0.unwrap().0,
                     evidence@.2@.unwrap().event.load_message_view)
             },

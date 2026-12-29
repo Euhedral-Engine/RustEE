@@ -64,7 +64,7 @@ impl RosterGroup {
         ensures
             group.valid(), group.active() == 0, group.id() == source.id(),
             group.head_count() == source.head_count(),
-            group.observation() == (OrderObservation { edits: 0, revision: 0, checked: 0, orders: source.orders(), prior: source.orders(), author: 0 }),
+            group.observation() == (OrderObservation { edits: 0, revision: 0, checked: 0, reserved_prefix: 0, orders: source.orders(), prior: source.orders(), author: 0 }),
             forall|head: nat| head < source.head_count() ==> #[trigger] group.balance()(head) == source.count(head),
     {
         let tracked RosterAccess { instance, private, orders, .. } = source;
@@ -186,6 +186,36 @@ impl RosterAccess {
         &&& self.shared.is_some() ==> self.shared.unwrap().instance_id() == self.id()
     }
 
+    pub(in crate::pool) proof fn sample_worker(
+        tracked &self, head: nat, tracked done: &slot_actors::invocations,
+        tracked pending: &slot_actors::invocations, tracked catalog: &SlotActorCatalog,
+    ) -> (tracked sample: slot_actors::observations)
+        requires
+            self.valid(), self.scoped(), self.id() == catalog.id(),
+            done.instance_id() == self.id(), pending.instance_id() == self.id(),
+            done.value().result.is_some(), pending.value().result.is_none(),
+        ensures
+            sample.instance_id() == self.id(),
+            sample.element().0.get(done.key()) == Some(done.value()),
+            sample.element().0.get(pending.key()) == Some(pending.value()),
+            ({
+                let counts = sample.totals(*catalog);
+                &&& counts.bounded() && counts.unfinished > 0 && counts.returned > 0
+                &&& counts.published >= self.changes()(head)
+            }),
+    {
+        done.with_pending(catalog, pending, head, self.worker.tracked_borrow())
+    }
+
+    pub(in crate::pool) proof fn occupied(
+        tracked &self, head: nat,
+    ) -> (counts: super::slot_actors::TransferCounts)
+        requires self.valid(), self.private(), head < self.head_count(),
+        ensures counts.bounded(), counts.withdrawn + self.count(head) <= counts.published,
+    {
+        self.instance.occupied(head, self.private.tracked_borrow())
+    }
+
     pub(in crate::pool) closed spec fn counts(self) -> Map<nat, nat> {
         self.private.unwrap().value()
     }
@@ -211,6 +241,33 @@ impl RosterAccess {
         ensures self.orders().dom().contains(head), self.order(head) == stored.value(),
     {
         self.instance.order_agrees(head, self.orders(), stored.value(), stored, self.orders.tracked_borrow());
+    }
+
+    pub(in crate::pool) open spec fn after_empty(self, next: Self, head: nat) -> bool {
+        &&& self.same_mode(next)
+        &&& !self.scoped() ==> next == self
+        &&& self.private() ==> self.count(head) == 0
+        &&& self.scoped() ==> {
+            &&& self.changes() == next.changes()
+            &&& self.observation().observed_empty(next.observation(), head)
+        }
+    }
+
+    pub(in crate::pool::banked_lifo) proof fn sample_empty(
+        tracked &mut self, head: nat, tracked stored: &slot_actors::orders,
+    )
+        requires
+            old(self).valid(), old(self).scoped(),
+            stored.instance_id() == old(self).id(), stored.key() == head, stored.value().len() == 0,
+        ensures old(self).after_empty(*final(self), head),
+    {
+        let tracked mut taken = None;
+        tracked_swap(&mut taken, &mut self.seen);
+        let tracked seen = taken.tracked_unwrap();
+        let tracked (_, _, Tracked(next), _) = self.instance.sample_empty(
+            head, stored.value(), seen.key(), seen.value(), stored, seen,
+        );
+        self.seen = Some(next);
     }
 
     pub(in crate::pool::banked_lifo) proof fn inspect_order(
@@ -239,7 +296,7 @@ impl RosterAccess {
     }
 
     pub(in crate::pool::banked_lifo) proof fn record_order(
-        tracked &mut self, head: nat, tracked stored: slot_actors::orders, order: Seq<u32>,
+        tracked &mut self, head: nat, tracked stored: slot_actors::orders, order: Seq<u32>, reserved_prefix: nat,
     ) -> (tracked next: slot_actors::orders)
         requires
             old(self).valid(), stored.instance_id() == old(self).id(), stored.key() == head,
@@ -256,6 +313,7 @@ impl RosterAccess {
                 &&& observed.author == old(self).participant()
                 &&& observed.prior.dom().contains(head)
                 &&& observed.prior[head] == stored.value()
+                &&& observed.reserved_prefix == reserved_prefix
                 &&& observed.orders == observed.prior.insert(head, order)
                 &&& prior.revision + 1 == observed.revision ==> observed.prior == prior.orders
             },
@@ -281,7 +339,7 @@ impl RosterAccess {
             tracked_swap(&mut taken, &mut self.seen);
             let tracked seen = taken.tracked_unwrap();
             let tracked (_, _, Tracked(next), _, Tracked(seen), _) = self.instance.edit_order_scoped(
-                head, stored.value(), order, worker.key(), worker.value(), seen.value(), worker, stored, seen,
+                head, stored.value(), order, reserved_prefix, worker.key(), worker.value(), seen.value(), worker, stored, seen,
             );
             self.seen = Some(seen);
             next
@@ -460,7 +518,7 @@ pub(in crate::pool::banked_lifo) open spec fn registered_roster(
     catalog: SlotActorCatalog, head: nat, selector: InstanceId, roster: HeadActors, right: HeadRoster,
 ) -> bool {
     &&& right.instance_id() == catalog.id() && right.key() == head
-    &&& right.value() == HeadRosterValue::bound(selector, roster.dom())
+    &&& right.value() == HeadRosterValue::bound(right.value().transfers, selector, roster.dom())
     &&& available_actors(catalog, head, roster)
 }
 
@@ -549,15 +607,17 @@ impl slot_actors::Instance {
     }
 
     pub(in crate::pool::banked_lifo) proof fn park_initial_actors(
-        tracked &self, head: nat, selector: InstanceId, tracked mut actors: Map<nat, SlotActor>,
+        tracked &self, tracked mut seeds: slot_actors::seeds,
+        head: nat, selector: InstanceId, tracked mut actors: Map<nat, SlotActor>,
         tracked mut rights: Map<nat, RawActorRight>, tracked ticket: HeadRoster, tracked census: &mut ParkedActors,
         tracked access: &mut RosterAccess,
     ) -> (tracked parked: (HeadActors, HeadRoster))
         requires
+            seeds.instance_id() == self.id(), seeds.count() == actors.dom().len(),
             old(census).instance_id() == self.id(),
             old(access).valid(), old(access).private(), old(access).id() == self.id(),
             ticket.instance_id() == self.id() && ticket.key() == head,
-            ticket.value() == HeadRosterValue::bound(selector, Set::empty()),
+            ticket.value() == HeadRosterValue::bound(0, selector, Set::empty()),
             old(access).private() ==> old(access).counts().dom().contains(head) && old(access).count(head) == 0,
             actors.dom() == rights.dom(),
             forall|id: nat| #[trigger] actors.dom().contains(id) ==> {
@@ -596,9 +656,9 @@ impl slot_actors::Instance {
             &&& actors[other] == initial.0[other]
             &&& rights[other] == initial.1[other]
         } by {}
-        let tracked (mut parked, ticket) = self.park_initial_actors(head, selector, actors, rights, ticket, census, access);
+        let tracked (mut parked, ticket) = self.park_initial_actors(seeds.split(actors.dom().len()), head, selector, actors, rights, ticket, census, access);
         let ghost before_park = census.value();
-        let tracked reserved = self.reserve(id, id as u32, actor);
+        let tracked reserved = self.reserve(id, id as u32, actor, seeds);
         let tracked ticket = self.park_actor(head, selector, id as u32, reserved, idle, &mut parked, ticket, census, access);
         assert(parked.dom() =~= initial.0.dom());
         if access.private() {
@@ -625,6 +685,7 @@ impl slot_actors::Instance {
         ensures
             roster_matches(*self, head, *final(parked), *final(census)),
             registered_roster(*self, head, selector, *final(parked), next),
+            next.value().transfers == ticket.value().transfers + 1,
             old(access).accounted(*final(access), head, 1int),
             old(access).private() ==> old(access).count(head) == old(parked).dom().len(),
             final(census).value() == old(census).value().insert(actor.key(), head),
@@ -645,7 +706,7 @@ impl slot_actors::Instance {
             tracked_swap(&mut taken, &mut access.private);
             let tracked counts = taken.tracked_unwrap();
             let tracked (Tracked(published), Tracked(next), Tracked(updated)) =
-                self.publish_private(id, slot, head, selector, parked.dom(), counts.value(), actor, &idle, census, ticket, counts);
+                self.publish_private(ticket.value().transfers, id, slot, head, selector, parked.dom(), counts.value(), actor, &idle, census, ticket, counts);
             assert(updated.value().dom() =~= counts.value().dom());
             access.private = Some(updated);
             (published, next)
@@ -654,12 +715,12 @@ impl slot_actors::Instance {
             tracked_swap(&mut taken, &mut access.worker);
             let tracked worker = taken.tracked_unwrap();
             let tracked (Tracked(published), Tracked(next), Tracked(updated)) =
-                self.publish_scoped(id, slot, head, selector, parked.dom(), worker.key(), worker.value(), actor, &idle, census, ticket, worker);
+                self.publish_scoped(ticket.value().transfers, id, slot, head, selector, parked.dom(), worker.key(), worker.value(), actor, &idle, census, ticket, worker);
             access.worker = Some(updated);
             (published, next)
         } else {
             let tracked (Tracked(published), Tracked(next)) =
-                self.publish_shared(id, slot, head, selector, parked.dom(), actor, &idle, census, ticket, access.shared.tracked_borrow());
+                self.publish_shared(ticket.value().transfers, id, slot, head, selector, parked.dom(), actor, &idle, census, ticket, access.shared.tracked_borrow());
             (published, next)
         };
         parked.tracked_insert(id, (published, idle));
@@ -708,6 +769,7 @@ impl slot_actors::Instance {
         ensures
             roster_matches(*self, head, *final(parked), *final(census)),
             registered_roster(*self, head, selector, *final(parked), result.2),
+            result.2.value().transfers == ticket.value().transfers + 1,
             old(access).private() ==> old(access).count(head) == old(parked).dom().len() && old(access).count(head) > 0,
             old(access).accounted(*final(access), head, -1int),
             final(census).value() == old(census).value().remove(result.0.key()),
@@ -735,7 +797,7 @@ impl slot_actors::Instance {
             tracked_swap(&mut taken, &mut access.private);
             let tracked counts = taken.tracked_unwrap();
             let tracked (Tracked(granted), Tracked(direct), Tracked(next), Tracked(updated)) =
-                self.grant_pop_private(actor.key(), head, selector, members, member, counts.value(), actor, census, enrolled, ticket, counts);
+                self.grant_pop_private(ticket.value().transfers, actor.key(), head, selector, members, member, counts.value(), actor, census, enrolled, ticket, counts);
             assert(updated.value().dom() =~= counts.value().dom());
             access.private = Some(updated);
             (granted, direct, next)
@@ -744,12 +806,12 @@ impl slot_actors::Instance {
             tracked_swap(&mut taken, &mut access.worker);
             let tracked worker = taken.tracked_unwrap();
             let tracked (Tracked(granted), Tracked(direct), Tracked(next), Tracked(updated)) =
-                self.grant_pop_scoped(actor.key(), head, selector, members, member, worker.key(), worker.value(), actor, census, enrolled, ticket, worker);
+                self.grant_pop_scoped(ticket.value().transfers, actor.key(), head, selector, members, member, worker.key(), worker.value(), actor, census, enrolled, ticket, worker);
             access.worker = Some(updated);
             (granted, direct, next)
         } else {
             let tracked (Tracked(granted), Tracked(direct), Tracked(next)) =
-                self.grant_pop_shared(actor.key(), head, selector, members, member, actor, census, enrolled, ticket, access.shared.tracked_borrow());
+                self.grant_pop_shared(ticket.value().transfers, actor.key(), head, selector, members, member, actor, census, enrolled, ticket, access.shared.tracked_borrow());
             (granted, direct, next)
         };
         self.project_roster(head, selector, *parked, &next, census);
@@ -768,6 +830,7 @@ impl slot_actors::Instance {
         ensures
             roster_matches(*self, head, *final(parked), *final(census)),
             registered_roster(*self, head, selector, *final(parked), result.2),
+            result.2.value().transfers == ticket.value().transfers + 1,
             old(access).private() ==> old(access).count(head) == old(parked).dom().len() && old(access).count(head) > 0,
             old(access).accounted(*final(access), head, -1int),
             final(census).value() == old(census).value().remove(result.0.key()),
@@ -787,7 +850,7 @@ impl slot_actors::Instance {
             tracked_swap(&mut taken, &mut access.private);
             let tracked counts = taken.tracked_unwrap();
             let tracked (Tracked(returning), Tracked(next), Tracked(updated)) =
-                self.remove_ready_private(actor.key(), head, selector, members, slot, counts.value(), actor, census, ticket, counts);
+                self.remove_ready_private(ticket.value().transfers, actor.key(), head, selector, members, slot, counts.value(), actor, census, ticket, counts);
             assert(updated.value().dom() =~= counts.value().dom());
             access.private = Some(updated);
             (returning, next)
@@ -796,12 +859,12 @@ impl slot_actors::Instance {
             tracked_swap(&mut taken, &mut access.worker);
             let tracked worker = taken.tracked_unwrap();
             let tracked (Tracked(returning), Tracked(next), Tracked(updated)) =
-                self.remove_ready_scoped(actor.key(), head, selector, members, slot, worker.key(), worker.value(), actor, census, ticket, worker);
+                self.remove_ready_scoped(ticket.value().transfers, actor.key(), head, selector, members, slot, worker.key(), worker.value(), actor, census, ticket, worker);
             access.worker = Some(updated);
             (returning, next)
         } else {
             let tracked (Tracked(returning), Tracked(next)) =
-                self.remove_ready_shared(actor.key(), head, selector, members, slot, actor, census, ticket, access.shared.tracked_borrow());
+                self.remove_ready_shared(ticket.value().transfers, actor.key(), head, selector, members, slot, actor, census, ticket, access.shared.tracked_borrow());
             (returning, next)
         };
         self.project_roster(head, selector, *parked, &next, census);
@@ -826,7 +889,7 @@ impl slot_actors::Instance {
             parked.dom().disjoint(old(enrolled).value().dom()),
             drained.0.dom() == parked.dom(),
             drained.1.instance_id() == self.id() && drained.1.key() == head,
-            drained.1.value() == HeadRosterValue::bound(selector, Set::empty()),
+            drained.1.value() == HeadRosterValue::bound(ticket.value().transfers + parked.dom().len(), selector, Set::empty()),
             final(census).instance_id() == self.id(),
             final(census).value() == old(census).value().remove_keys(parked.dom()),
             forall|id: nat| #[trigger] parked.dom().contains(id) ==> drained.0[id].1 == parked[id].1,
@@ -845,7 +908,7 @@ impl slot_actors::Instance {
             tracked_swap(&mut taken, &mut access.private);
             let tracked counts = taken.tracked_unwrap();
             let tracked (Tracked(granted), Tracked(next), Tracked(updated)) =
-                self.grant_drain_batch_private(head, selector, ids, member, counts.value(), actors, census, enrolled, ticket, counts);
+                self.grant_drain_batch_private(ticket.value().transfers, head, selector, ids, member, counts.value(), actors, census, enrolled, ticket, counts);
             assert(updated.value().dom() =~= counts.value().dom());
             access.private = Some(updated);
             (granted, next)
@@ -854,12 +917,12 @@ impl slot_actors::Instance {
             tracked_swap(&mut taken, &mut access.worker);
             let tracked worker = taken.tracked_unwrap();
             let tracked (Tracked(granted), Tracked(next), Tracked(updated)) =
-                self.grant_drain_batch_scoped(head, selector, ids, member, worker.key(), worker.value(), actors, census, enrolled, ticket, worker);
+                self.grant_drain_batch_scoped(ticket.value().transfers, head, selector, ids, member, worker.key(), worker.value(), actors, census, enrolled, ticket, worker);
             access.worker = Some(updated);
             (granted, next)
         } else {
             let tracked (Tracked(granted), Tracked(next)) =
-                self.grant_drain_batch_shared(head, selector, ids, member, actors, census, enrolled, ticket, access.shared.tracked_borrow());
+                self.grant_drain_batch_shared(ticket.value().transfers, head, selector, ids, member, actors, census, enrolled, ticket, access.shared.tracked_borrow());
             (granted, next)
         };
         let tracked drained = combine_roster(granted.into_map(), rights);
@@ -883,7 +946,7 @@ impl slot_actors::Instance {
             old(access).accounted(*final(access), head, -(parked.dom().len() as int)),
             drained.0.dom() == parked.dom(),
             drained.1.instance_id() == self.id() && drained.1.key() == head,
-            drained.1.value() == HeadRosterValue::bound(selector, Set::empty()),
+            drained.1.value() == HeadRosterValue::bound(ticket.value().transfers + parked.dom().len(), selector, Set::empty()),
             final(census).instance_id() == self.id(),
             final(census).value() == old(census).value().remove_keys(parked.dom()),
             forall|id: nat| #[trigger] parked.dom().contains(id) ==> drained.0[id].1 == parked[id].1,
@@ -901,7 +964,7 @@ impl slot_actors::Instance {
             tracked_swap(&mut taken, &mut access.private);
             let tracked counts = taken.tracked_unwrap();
             let tracked (Tracked(granted), Tracked(next), Tracked(updated)) =
-                self.grant_batch_private(head, selector, ids, phase, counts.value(), actors, census, ticket, counts);
+                self.grant_batch_private(ticket.value().transfers, head, selector, ids, phase, counts.value(), actors, census, ticket, counts);
             assert(updated.value().dom() =~= counts.value().dom());
             access.private = Some(updated);
             (granted, next)
@@ -910,12 +973,12 @@ impl slot_actors::Instance {
             tracked_swap(&mut taken, &mut access.worker);
             let tracked worker = taken.tracked_unwrap();
             let tracked (Tracked(granted), Tracked(next), Tracked(updated)) =
-                self.grant_batch_scoped(head, selector, ids, phase, worker.key(), worker.value(), actors, census, ticket, worker);
+                self.grant_batch_scoped(ticket.value().transfers, head, selector, ids, phase, worker.key(), worker.value(), actors, census, ticket, worker);
             access.worker = Some(updated);
             (granted, next)
         } else {
             let tracked (Tracked(granted), Tracked(next)) =
-                self.grant_batch_shared(head, selector, ids, phase, actors, census, ticket, access.shared.tracked_borrow());
+                self.grant_batch_shared(ticket.value().transfers, head, selector, ids, phase, actors, census, ticket, access.shared.tracked_borrow());
             (granted, next)
         };
         let tracked drained = combine_roster(granted.into_map(), rights);

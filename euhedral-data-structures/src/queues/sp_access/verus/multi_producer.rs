@@ -4,6 +4,7 @@
 pub(in crate::queues) mod coherence;
 pub(in crate::queues) mod custody;
 pub(in crate::queues) mod cycle_budget;
+pub(in crate::queues) mod fifo;
 mod head_boundary;
 pub(in crate::queues) mod head_cover;
 pub(in crate::queues) mod live;

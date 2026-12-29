@@ -55,24 +55,86 @@ is held. This handoff works even before the count reflects the return.
 The [bit operations](../../src/pool/size_class_pool/available_slots/bits.rs)
 exclude the unused tail bits from the initial bitmap.
 
-A read-only sweep can miss a word. A fallback sweep samples each word at its
-actual latest RMW point. Verus checks the visited range and the contradiction
-between a stable missed sweep and the reservation's free-bit obligation.
-Per-location observation receipts tie failed strong CAS results to strictly
-later observations, even when a failed CAS may read a historical entry. A
-miss requires a zero observation on the same word. When the initial sample
-was nonzero, the zero receipt follows the sample in modification order.
-The three retry loops use the [audited partial-correctness exceptions](../../../docs/verus/trust-checks.md).
-The progress argument uses those observations and the scheduling condition
-that an executing operation takes steps. In a stable interval a word retry
-cannot keep failing and a complete fallback sweep finds a free slot. Each
-failed strong comparison witnesses a later count or bit observation.
-For a missed fallback sweep the proof is conditional. If its initial
-samples match one legal reserved state, some nonzero sample was followed
-by a zero on that word. Under interference the samples can all be zero
-even while every state has a free bit. In that case no reserved state
-matches the samples. Applying the local evidence to a complete execution
-uses the [banked stack progress argument](banked-lifo-progress.md).
+## Admission progress
+
+For each snapshot, let `g` count granted pushes, `f` count confirmed full
+refusals and `r` count completed credit returns. The timestamp starts at
+the atomic's actual initial store. Every later credit update advances
+the timestamp once, including a successful zero-to-zero comparison.
+There are `g + f + r` updates. Returning a credit consumes the pending
+right for a previously granted slot. Hence `r <= g`. A worker stopped
+between the bitmap release and the credit update has already changed
+the bitmap but has not advanced `r`.
+
+The number of bitmap edits plus the number of held slots plus twice
+the unclaimed reservations is exactly `2*g`. A claim clears one bit.
+A release sets one bit. A current sample uses a zero-mask RMW and
+leaves this count unchanged. Each failed strong comparison consumes
+a later observation of a different value. The
+[physical read histories](../../src/pool/size_class_pool/available_slots/credits/verus/history.rs)
+allow a stale observation. A single worker cannot spend a change twice
+in the same retry sequence. Multiple workers may lose to the same edit.
+
+An initial read-only scan can miss a free bit. The fallback scan holds
+a reservation and samples each word at a current RMW. If every sample
+comes from one unchanged bitmap, the reservation guarantees a nonzero
+word. A failed claim on such a word must reach a later zero, spending
+at least one bit change. During interference a bit can move between
+words and every initial sample can be zero. The ordered snapshots
+then cannot all have the same edit count. In either case the edit
+count at the end of the failed sweep strictly exceeds the count at
+its first current sample. A new sweep opens at or after its predecessor's
+last snapshot. The count therefore bounds the whole prefix, including a
+caller that has yet to claim a slot.
+
+Each grant or confirmed refusal opens one pending decision in the
+[credit history](../../src/pool/size_class_pool/available_slots/credits/verus/model.rs).
+A valid push records its answer only after closing the matching
+invocation with the actual result. Doing so consumes the decision's
+unique right. A caller that pauses before the comparison has no
+decision yet. Once it wins the comparison it counts exactly once,
+even if it stops before claiming a slot or publishing. An invalid
+class does not reach the credit counter.
+
+At every lost credit or word comparison and every failed sweep,
+the [prefix proof](../../src/pool/size_class_pool/available_slots/credits/proof/verus/mod.rs)
+counts decisions as pending plus answered. Let `W` bound unanswered
+credit decisions at the measured read and let `d` count all answers
+recorded in this credit history by then. A push can close its actor
+entry first and still owe the credit answer. Counting only unfinished
+actor entries would miss that interval. A bound on all outstanding
+public calls including reentry also bounds unanswered decisions.
+A push can record an answer and pause before its public return.
+
+Each of these three loops can retry at most `2*(W+d)` times in one
+execution of that loop. A further failure requires either a larger
+pending population or another recorded answer. Earlier pushes on any
+class can contribute to `d`. No external receipt list is needed.
+The separate check against supplied calls still identifies the
+physical decision missing from an incomplete list.
+
+The [two workers](../../tests/unit/pool/size_class_pool/admission.rs)
+hold separate rights. One pauses after claiming a slot. The other
+publishes and returns. The credit history at a later read while the
+first worker still holds its right has exactly two decisions, one
+pending and one answered. The publication also carries the earlier
+credit counts sampled when that worker recorded its answer. These
+reads and the head transfer sample need not be simultaneous.
+
+The public admission counts project the state when sampled, which
+can include activity since the named credit event. A fresh default
+pool's first valid push forces one decision and one credit update.
+The public one-slot client records a returned slot before its next
+admission after the drain. At each real callback handoff that slot
+has already been returned. A reentrant push can therefore use the
+same credit ordering while the drain still occupies its execution
+slot. The execution supplies the overlap. The two receipts establish
+the physical order without identifying the callback's return time.
+
+The three retry loops use the
+[audited partial-correctness exceptions](../../../docs/verus/trust-checks.md).
+The [banked stack argument](banked-lifo-progress.md) relates these
+finite prefixes to system progress.
 
 ## Construction
 
@@ -127,45 +189,29 @@ and its idle right. The release switches the actor to outside and parks
 the custody at the free bit. Its message covers the last writes, including
 when draining a detached slot without reading its value during unwinding.
 
-The [physical value operations](../../src/pool/size_class_pool/value_slots.rs)
-are shared by push, pop, and drain. The remaining
-[class stack](banked-lifo.md) obligation is to move the exact published
-value lease together with the link for its index. Push takes both at
-insertion. Pop returns both once with a view covering their writes. Detach
-transfers each pair to the detached chain exactly once. The drain guard
-holds each pair until it is returned, including if the callback unwinds.
-These obligations also apply when the head changes representation while
-an operation is delayed.
+## Pairing values with detached links
 
-## Paired custody
+A [push](../../src/pool/size_class_pool/dispatch.rs) deposits the
+published value in the vault before installing its slot on the class
+stack. The stack carries the slot's link and an attachment for that
+class. A pop uses the attachment it removes to withdraw the value.
+At this point the view acquired from the stack covers both writes.
+The [pair](../../src/pool/size_class_pool/proof/verus/custody.rs)
+holds the matching link permission and value lease until the slot
+is returned.
 
-The [custody model](../../src/pool/size_class_pool/proof/verus/custody.rs)
-has two sides. The class stack carries the published value of each index
-as an opaque payload beside its own link owner; the payload holds no link
-owner, because the stack already holds that one. Pushing a payload requires
-that it records the value just written and that the index is not already in
-the chain; it becomes the new top. Popping gives back exactly the top
-payload, seen at the popper's view. Detaching moves the whole chain, in
-order, and leaves the stack empty. After a pop or detach the pool joins each
-payload with the link owner handed out for the same index, which forms a
-pair: the value lease and the link permission of one index, both held at the
-chain's view, with the link's successor naming the next index. The pool
-holds pairs, one for each index of a detached chain, and the stack never
-does. No step splits a pair or yields it twice. The chain-level join (a
-whole payload chain with the stack's whole link chain) is not modeled; the
-pool's proofs start from the joined chain.
+A drain claims every available slot at its successful head update.
+In cohort mode, closing the head assigns the leading links to pending
+pops. The drain gets the remaining suffix. With 20 above 10 and one
+pop admitted, closing the head leaves 20 for that pop and gives the
+drain 10.
 
-The [pop and drain proofs](../../src/pool/size_class_pool/settle.rs) take the
-joined pair and its returning actor, which the pool forms from the class
-stack's payload and link owner. A pop reads the value
-recorded in the pair's lease, then returns the slot with the next preissued
-right. One drain step takes the top pair of the detached chain, reads its
-value, loads its successor through the pair's link permission, and returns
-the slot, in that order. The callback runs after the step, so the cursor
-already names the next pair when the callback runs. Each step returns the
-receipt for the slot it popped, and the remaining chain keeps its other pairs.
-Plain pop and drain call these proofs in place of the same operations in the
-same order.
+For a nonempty chain, the [vault proof](../../src/pool/size_class_pool/proof/verus/vault.rs)
+withdraws the first slot's value and proves the same step for the
+remaining links. Each link names the next slot or the end of the chain.
+The resulting pairs keep the detached order and cover exactly those
+slots. Each withdrawal identifies a distinct publication, including
+when two slots hold equal values. An empty detach needs no withdrawals.
 
 The [drain walk](../../src/pool/size_class_pool/settle.rs) returns one
 slot per iteration. It advances the cursor before delivering that slot's
@@ -183,17 +229,13 @@ requires a single invocation inside the helper, one delivery immediately
 after each slot return, and forwarding of the original closure to the
 walk. The callback must accept every value.
 
-The unwind walk, in the same file, is what the drain guard runs when the
-callback unwinds. It starts at the first pair not yet returned and returns
-each remaining pair once, in chain order: load the successor through the
-pair's link, then return the slot with the next right. It reads no value
-and runs no callback. The guard's `Drop` is one call to it. Two steps of
-this are not proven and rest on plain code: the handoff from an unwinding
-drain walk to the guard (the walk consumes the chain, the actors and the
-rights and states no postcondition for an unwind, so the guard's cursor
-`next` and its continued custody are not tied to the walk), and the start of
-the guard's walk in `Drop`, which reads the guard's cursor as the first pair
-not yet returned.
+If a callback unwinds, the guard starts at the next slot. Given the
+remaining pairs, actors and return rights, its cleanup loop follows
+the links and returns each remaining slot once, without reading values
+or calling the callback. Verus checks that loop on those inputs.
+The transfer of the cursor and ownership into the guard during unwind
+and the call from [Drop](../../src/pool/size_class_pool/drain_guard.rs)
+remain native obligations.
 
 A refused push holds no slot. The [slot admission](../../src/pool/size_class_pool/value_slots.rs)
 states that an error returns the pushed value itself. A class out of range
@@ -235,10 +277,10 @@ withdrawal history (`value_history`):
   `PublishedValue` for `(slot, class)` from the vault together with an
   exclusive linear `WithdrawnEntry` for that stamp, reads the value through
   the published lease, and recycles the slot with one preissued return right.
-- `drain_class` detaches the full chain from `heads[class]`, withdraws
-  every detached slot's `PublishedValue` and `WithdrawnEntry` in chain order
-  to form a `PairChain`, and runs `drain_walk` so every detached value is
-  read, recycled, and passed to the callback `f` in chain order.
+- `drain_class` detaches the available slots from `heads[class]` and
+  withdraws each slot's `PublishedValue` and `WithdrawnEntry` in chain
+  order. On normal return, `drain_walk` has read every detached value,
+  recycled its slot and passed the value to the callback in that order.
 - Each `WithdrawnEntry` is backed by a unique stamp token in `value_history`,
   so two distinct withdrawals (`pop` or `drain_class`) have distinct stamps
   (`WithdrawnEntry::distinct_from`) and every withdrawal matches its
@@ -270,9 +312,8 @@ erased field. A verified owner can take it once with
 `take_default_startup`. The pool's storage, ledger and initial view stay
 bound to that permission.
 
-[External public clients](../../tests/unit/pool/size_class_pool/public_clients.rs)
-start strictly from public constructors (`with_max_entries`, `new`, `default`)
-with only public imports from `crate::pool::size_class_pool` and prove
+The [constructor clients](../../tests/unit/pool/size_class_pool/public_clients.rs)
+call `with_max_entries`, `new` or `default` and prove
 capacity-limit rejection (`0`, `usize::MAX`, `req > MAX_ENTRIES`),
 private round-trip across two classes (`0u64` and `u64::MAX`), invalid-class
 refusal, full-capacity refusal (`max_entries == 1`), zero-class behavior
@@ -300,7 +341,7 @@ also records one unit per exact slot, publication stamp, class and value.
 Each count equals the owner's balance plus all outstanding changes. A
 successful push adds one, a successful pop subtracts one and a drain
 subtracts every detached occurrence. A refusal or empty result leaves
-the permission unchanged.
+the signed changes and edit count unchanged.
 
 These two counts can differ during a call. A writer deposits before the
 head update. A reader acquires the head before taking its payload. The
@@ -315,7 +356,10 @@ The constructor clients use different worker permissions to publish
 equal values, then join before checking two positive pops and a positive
 drain. A separate writer, reader and drainer account for one publication
 across their public calls and a final idle drain. Their combined removal
-count is exactly one, with the same stamp and value.
+count is exactly one, with the same stamp and value. The idle drain
+can take the entry only if both the pop and the earlier drain saw
+revision zero. If the drainer follows the writer's publication, one of
+those two operations takes the entry and the idle drain is empty.
 
 ## Order within a class
 
@@ -342,7 +386,15 @@ that its slot was absent from the previous available order and that this
 order remains a suffix. If the slot is still available immediately after
 the push, it must be first.
 
-For a scoped pop the tagged update identifies the previous first slot.
+When a scoped pop or drain finds a valid class empty, the worker records
+the current revision and the empty available order at its atomic check.
+The tagged path confirms the candidate empty selector. The cohort path
+samples zero available entries, even if a pending pop still owns a
+reservation. Both checks use a read-modify-write. A peer can publish
+again before the call returns. An invalid class leaves the permission
+unchanged.
+
+For a successful scoped pop the tagged update identifies the previous first slot.
 A cohort pop checks the head again while it owns the removed link. The
 check records the revision in `checked` and adds no edit. A link owner is
 exclusive, so the available suffix at that check cannot contain the
@@ -353,12 +405,12 @@ the suffix that admission left available. Every check is bounded by the
 current revision. Once all workers return, the latest joined edit has
 that revision, so its check cannot have seen a later edit.
 
-For example, a sole worker can pop once from a known pair and rejoin.
-On success the check and admission both have revision one. The older
-slot remains on top, so the pop took the newer slot and its stamp.
-If the worker pops twice before joining, the first check precedes the
-second edit. On two successes the checks saw revisions one and two.
-Conservation gives the older slot to the second pop. These results hold
+For example, a sole worker can pop once or twice from a known pair
+before joining. The first pop must succeed. A miss would require an
+empty order at revision zero, when both slots were available. The first
+check sees revision one with the older slot still available, so the
+second pop must also succeed. Conservation gives the newer stamp to the
+first pop and the older stamp to the second. These results hold
 even when the payloads agree. During overlapping operations a later
 check revision leaves room for a push to overtake an admitted pop.
 
@@ -381,6 +433,22 @@ order. Both pops succeed with the expected slots, stamps and values.
 The client places no bound on earlier calls and uses the same contract
 for a class that has already switched to cohort mode.
 
+With no other writers or readers, two independent pops on a known
+class order remove the first two available occurrences. Either worker
+can own the first one. A singleton gives one success, and an empty
+class gives none. The next pop after both workers return takes the
+third occurrence if present. The [competing pops](../../tests/unit/pool/size_class_pool/public_clients.rs)
+check the slot and publication stamp as well as the value.
+
+When a pop competes with one drain and no other operations, the pop
+either takes the top occurrence or misses. On normal return, the
+drain has delivered all other occurrences in order and the class is
+empty. For any input that fits a fresh default class, pushing the
+values in sequence and then combining the optional pop with the
+drain callbacks gives the reverse of that input. This describes
+which values each worker gets. The callback may run before the pop
+returns.
+
 The [system bound](banked-lifo-progress.md) relates cohort retries to
 returned banked operations given complete execution prefixes. The runtime unwind
 handoff into `DrainGuard::drop` remains outside the current Verus model.
@@ -389,7 +457,7 @@ handoff into `DrainGuard::drop` remains outside the current Verus model.
 
 The caller uses the startup issuer to preissue a batch of independent
 return rights. The batch holds one right for each call ID between its
-cursor and its end. An empty path can return the whole batch unchanged.
+cursor and its end. An empty drain returns the whole batch unchanged.
 A single-slot caller can use its existing return call as a one-entry batch.
 [Return rights](../../src/pool/size_class_pool/proof/verus/mod.rs)
 

@@ -420,11 +420,13 @@ impl Record {
 
     #[inline]
     #[verus_spec(
-        with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(vacant): Tracked<VacantRecord>, Tracked(ready): Tracked<&IdStart::ready>,
+        with Tracked(rise): Tracked<crate::pool::banked_lifo::trusted::slot_actors::RiseGrant>,
+            Tracked(vs): Tracked<&mut ViewSeen>, Tracked(vacant): Tracked<VacantRecord>, Tracked(ready): Tracked<&IdStart::ready>,
             Tracked(bit): Tracked<IdLease>, Ghost(ids): Ghost<&FreeIds>, Ghost(id): Ghost<usize>,
             Tracked(lifetime): Tracked<EpochLifetime>, Tracked(inline_charge): Tracked<Option<epoch_charges::slots>>, Tracked(backing): Tracked<&BackingInvariant>
             -> published: Tracked<(RootBudget, Ghost<(FieldWrites, FieldState)>, RootPublication, DebtDraft)>
         requires
+            rise.instance_id() == self.ref_count().slot_catalog().0, rise.count() == 1,
             self.wf(), available <= self.ref_count().slot_catalog().1,
             ids.wf(), ids.started(*ready), vacant.fields_ready(self.key(), old(vs)@), vacant.charge.is_none(),
             vacant.zero.bitmap_ready(),
@@ -550,7 +552,7 @@ impl Record {
             lifetime.forward(initial, vs@);
             let tracked lease = RecordLease::from_claim(ids, id, bit, writer, ready.clone(), lifetime, vs@, inline_charge);
         }
-        proof_with! { Tracked(&mut *vs), Tracked(zero), Tracked(lease), Tracked(backing) => Tracked(units) }
+        proof_with! { Tracked(rise), Tracked(&mut *vs), Tracked(zero), Tracked(lease), Tracked(backing) => Tracked(units) }
         self.refs.publish(available as u64 + 1);
         proof_decl! {
             let ghost writes = FieldWrites { debt: (debt_write.0, debt_write.1), slot: (slot_write.0, slot_write.1), birth: (birth_write.0, birth_write.1), epoch: (epoch_write.0, epoch_write.1) };

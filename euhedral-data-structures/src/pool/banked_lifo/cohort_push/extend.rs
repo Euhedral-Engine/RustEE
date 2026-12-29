@@ -190,13 +190,17 @@ impl BankedLifo {
 impl BankedLifo {
     #[inline(always)]
     #[verus_spec(pushed =>
-        with Tracked(view): Tracked<&mut ViewSeen>, Tracked(ready): Tracked<&BankedReady>,
+        with Tracked(rise): Tracked<crate::pool::banked_lifo::trusted::slot_actors::RiseGrant>,
+            Tracked(grant): Tracked<&mut crate::pool::banked_lifo::trusted::slot_actors::RecordGrant>,
+            Tracked(view): Tracked<&mut ViewSeen>, Tracked(ready): Tracked<&BankedReady>,
             Tracked(mark): Tracked<&MarkObservation>, Tracked(authority): Tracked<&RosterInvariant>,
             Tracked(pin): Tracked<CohortPin<'a>>, Tracked(owner): Tracked<LinkOwner>, Tracked(actor): Tracked<SlotActor>,
             Tracked(floor): Tracked<&bitmap_inventory::samples>, Ghost(link_ns): Ghost<int>,
             Tracked(access): Tracked<&mut RosterAccess>
             -> receipt: Tracked<ExtendedPush>
         requires
+            rise.instance_id() == self.slot_actor_id(), rise.count() == 1,
+            old(grant).instance_id() == self.slot_actor_id(), old(grant).count() == 1,
             head.uses(self, link_ns), head.record_operations_ready(self, *ready), head.census_ready(self, *authority),
             old(access).valid(), old(access).id() == self.slot_actor_id(),
             self.quota_layout(self.capacity()),
@@ -220,6 +224,8 @@ impl BankedLifo {
                 }
             }),
         ensures
+            final(grant).instance_id() == self.slot_actor_id(),
+            final(grant).count() == if receipt@.miss.is_some() { 1nat } else { 0nat },
             final(view)@.contains(old(view)@),
             if pushed {
                 &&& old(access).advanced(*final(access), head.fast.tagged.actor_registration().1, 1int)
@@ -315,7 +321,7 @@ impl BankedLifo {
             let tracked attempt;
         }
         let proposed = {
-            proof_with! { Tracked(&mut *view), Tracked(ready), Tracked(mark), Tracked(&paid.observed.message),
+            proof_with! { Tracked(rise), Tracked(&mut *grant), Tracked(&mut *view), Tracked(ready), Tracked(mark), Tracked(&paid.observed.message),
             Tracked(&paid.support), Tracked(paid.count), Tracked(&origin), Tracked(&mut current),
             Tracked(snapshot.2), Tracked(Some(current_floor)), Ghost(link_ns) => Tracked(attempt) }
             self.propose_extension(head, node, slot, available, id)

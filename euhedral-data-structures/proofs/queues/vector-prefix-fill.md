@@ -18,9 +18,21 @@ and [fill loop](../../src/queues/core/assembly/single_producer.rs) prove
 exact prefix consumption and an enqueue receipt for every accepted item.
 [Producer credit](single-producer-credit.md) bounds the batch.
 
+In the [single-producer caller](../../tests/unit/spsc_consumer_client.rs),
+an unbounded queue takes one item and then an arbitrary vector. After the
+consumer acquires the producer's publications, peek leaves the first item
+at the front and poll removes it. A transfer into an empty vector returns
+the entire original sequence. The next poll finds no additional item.
+Matching tickets distinguish repeated values across chunk boundaries.
+
 The [multi-producer entry](../../src/queues/queue/role_types/multi_producer.rs)
 and [reservation and fill loops](../../src/queues/core/assembly/mp_reserve.rs)
 prove a publication receipt for each original item in the accepted prefix.
+The live proof starts with two units of counter credit per input item.
+For a bounded queue with the consumer held, credit need only cover
+the distance to the fixed limit. The runtime checks available space
+for each reservation. See [counter limits](counter-limits.md).
+
 The slot positions increase strictly with the input index. Other producers
 may claim positions between batches. An ordinary reservation takes the
 smaller of the requested count and the observed room. A

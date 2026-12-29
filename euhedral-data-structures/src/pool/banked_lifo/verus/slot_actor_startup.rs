@@ -149,9 +149,10 @@ impl RosterStartup {
     }
 
     pub(in crate::pool::banked_lifo) proof fn bind(
-        tracked &mut self, tracked catalog: &SlotActorCatalog, ordinal: nat, selector: InstanceId,
-    ) -> (tracked result: (HeadRoster, slot_actors::orders, slot_actors::closures))
+        tracked &mut self, tracked catalog: &SlotActorCatalog, ordinal: nat, selector: InstanceId, full: bool,
+    ) -> (tracked result: (HeadRoster, slot_actors::orders, slot_actors::closures, slot_actors::seeds))
         requires old(self).unbound(), old(self).catalog() == catalog.id(), old(self).pending().contains(ordinal),
+            full ==> ordinal == 0,
         ensures
             final(self).unbound(), final(self).catalog() == old(self).catalog(),
             final(self).pending() == old(self).pending().remove(ordinal), final(self).parked() == old(self).parked(),
@@ -160,11 +161,12 @@ impl RosterStartup {
             result.1.instance_id() == catalog.id() && result.1.key() == ordinal,
             result.1.value().len() == 0,
             result.2.instance_id() == catalog.id(), result.2.key() == ordinal, result.2.value().is_none(),
-            result.0.value() == HeadRosterValue::bound(selector, Set::empty()),
+            result.0.value() == HeadRosterValue::bound(0, selector, Set::empty()),
+            result.3.instance_id() == catalog.id(), result.3.count() == if full { catalog.capacity() as nat } else { 0nat },
     {
         let tracked right = self.heads.remove(ordinal);
-        let tracked (Tracked(head), Tracked(closure)) = catalog.bind_head(ordinal, selector, right);
-        (head, self.orders.tracked_remove(ordinal), closure)
+        let tracked (Tracked(head), Tracked(closure), Tracked(seeds)) = catalog.bind_head(ordinal, selector, full, right);
+        (head, self.orders.tracked_remove(ordinal), closure, seeds)
     }
 
     pub(in crate::pool::banked_lifo) proof fn install(
@@ -174,6 +176,7 @@ impl RosterStartup {
         requires
             old(self).unbound(), old(self).catalog() == catalog.id(), old(self).pending().contains(ordinal),
             permits.is_some() ==> fresh_permits(*catalog, permits.unwrap()),
+            permits.is_some() ==> ordinal == 0,
             initial.len() == if permits.is_some() { catalog.capacity() as nat } else { 0nat },
         ensures
             final(self).unbound(), final(self).catalog() == old(self).catalog(),
@@ -187,14 +190,15 @@ impl RosterStartup {
             parked.0.dom() == if permits.is_some() { Set::<nat>::range(0, catalog.capacity() as nat) }
                 else { Set::<nat>::empty() },
     {
-        let tracked (ticket, order, closure) = self.bind(catalog, ordinal, selector);
-        let tracked recorded = self.access.record_order(ordinal, order, initial);
+        let tracked (ticket, order, closure, seeds) = self.bind(catalog, ordinal, selector, permits.is_some());
+        let tracked recorded = self.access.record_order(ordinal, order, initial, 0);
         if initial.len() == 1 {
             assert(initial.drop_first() =~= order.value());
         }
         if permits.is_some() {
             let tracked (actors, rights) = permits.tracked_unwrap();
-            let tracked res = catalog.park_initial_actors(ordinal, selector, actors.into_map(), rights.into_map(), ticket, &mut self.census, &mut self.access);
+            vstd::set_lib::range_set_properties(0nat, catalog.capacity() as nat);
+            let tracked res = catalog.park_initial_actors(seeds, ordinal, selector, actors.into_map(), rights.into_map(), ticket, &mut self.census, &mut self.access);
             vstd::set_lib::range_set_properties(0nat, catalog.capacity() as nat);
             (res.0, res.1, recorded, closure)
         } else {

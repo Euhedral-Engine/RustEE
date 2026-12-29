@@ -143,6 +143,8 @@ pub(in crate::pool::banked_lifo) proof fn apply_tagged_actors(
     ensures
         final(ledger).0 == old(ledger).0 && final(ledger).1.instance_id() == old(ledger).1.instance_id(),
         applied.0.0 == actors.0, records_order(applied.0, ordinal, order),
+        applied.0.2.value().transfers == actors.2.value().transfers
+            + if matches!(edit, ChainEdit::Detach) { prior.len() } else { 1nat },
         registered_roster(applied.0.0, ordinal, selector, applied.0.1, applied.0.2),
         matches!(edit, ChainEdit::Push(_)) ==> access.installed(applied.1.access.unwrap(), ordinal, next),
         applied.1.describes(edit, actors.0.id(), actors.0.capacity(), ordinal, selector, revision, current, prior, Some(access)),
@@ -155,7 +157,7 @@ pub(in crate::pool::banked_lifo) proof fn apply_tagged_actors(
 {
     let tracked (catalog, mut parked, ticket, ordered) = actors;
     let tracked mut access = access;
-    let tracked recorded = access.record_order(ordinal, ordered, order);
+    let tracked recorded = access.record_order(ordinal, ordered, order, 0);
     if matches!(edit, ChainEdit::Push(_)) {
         assert(order.drop_first() =~= prior);
     }

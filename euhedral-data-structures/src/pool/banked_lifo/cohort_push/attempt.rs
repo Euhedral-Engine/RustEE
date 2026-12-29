@@ -47,13 +47,16 @@ broadcast use {group_view_history, group_thread_view_axioms};
 impl BankedLifo {
     #[inline(always)]
     #[verus_spec(pushed =>
-        with Tracked(view): Tracked<&mut ViewSeen>, Tracked(ready): Tracked<&BankedReady>,
+        with Tracked(cursor): Tracked<&mut super::super::trusted::slot_actors::RecordCounter>,
+            Tracked(view): Tracked<&mut ViewSeen>, Tracked(ready): Tracked<&BankedReady>,
             Tracked(cohort): Tracked<&CohortReady>, Tracked(mark): Tracked<&MarkObservation>,
             Tracked(roster): Tracked<&RosterInvariant>, Tracked(input): Tracked<SlotCustody>, Ghost(link_ns): Ghost<int>,
             Tracked(access): Tracked<&mut RosterAccess>, Tracked(prefix): Tracked<&Flights>,
             Ghost(attempts): Ghost<PushHistory<'a>>
             -> receipt: Tracked<PushAttempt<'a>>
         requires
+            old(cursor).valid(self.slot_actor_id()), old(cursor).used() <= prefix.0.len(),
+            old(cursor).visits() <= retries(*prefix),
             self.ordered_prefix(head, *prefix),
             attempts.len() == retries(*prefix),
             super::super::pin::growth::records(self, super::super::pin::growth::pending(attempts)),
@@ -67,6 +70,9 @@ impl BankedLifo {
             input.0.attached_to(self.attachment(), slot as nat, head.actor_ordinal(), old(view)@),
             slot < self.links@.len(), *node == self.links@[slot as int],
         ensures
+            final(cursor).visits() == old(cursor).visits() + 1,
+            final(cursor).valid(self.slot_actor_id()), final(cursor).index() == old(cursor).index(),
+            !pushed ==> final(cursor).used() <= old(cursor).used() + if receipt@.delay.unwrap().0.is_some() { 1nat } else { 0nat },
             final(view)@.contains(old(view)@),
             if pushed {
                 &&& old(access).advanced(*final(access), head.fast.tagged.actor_registration().1, 1int)
@@ -100,7 +106,10 @@ impl BankedLifo {
             reveal(BankedLifo::reserved_candidate);
             let ghost entered = view@;
             let tracked initial;
-            let ghost log = self.count_delays(head, prefix, super::super::trusted::create_open_invariant_credit());
+            let tracked accounting = self.funded_delays(head, prefix, super::super::trusted::create_open_invariant_credit(),
+                super::super::trusted::create_open_invariant_credit());
+            let tracked (pin_grant, birth) = self.visit_prefix(cursor, prefix, &accounting.1);
+            let ghost (log, counts) = accounting.0@;
             let ghost history = (*prefix, log);
         }
         let (expected, available, id) = {
@@ -118,16 +127,19 @@ impl BankedLifo {
         }
         if expected == self.empty() {
             proof_decl! {
+                let tracked calls = self.slot_actor_catalog();
+                let tracked (mut grant, mut epoch) = cursor.pay(calls, &accounting.1);
                 let ghost active = super::super::cohort_admission::proof::verus::execution::start_push(
                     *self, *head, history, entered, super::super::pin::growth::pending(attempts));
                 let tracked result;
             }
             let pushed = {
-                proof_with! { Tracked(&mut *view), Tracked(ready), Tracked(roster), Tracked(input),
+                proof_with! { Tracked(birth), Tracked(&mut epoch), Tracked(&mut grant), Tracked(&mut *view), Tracked(ready), Tracked(roster), Tracked(input),
                 Tracked(&initial.stored), Tracked(Some(floor)), Ghost(link_ns), Tracked(access),
                 Ghost(active) => Tracked(result) }
                 self.try_first_push(head, node, slot, expected)
             };
+            proof! { cursor.settle(calls, grant, epoch); }
             proof_decl! {
                 let tracked delay = if pushed {
                     None
@@ -148,7 +160,7 @@ impl BankedLifo {
                     }
                 };
                 let tracked attempt = PushAttempt {
-                    initial, history, delay, sampled, pair, pin: None, checked: sampled, first: Some(result),
+                    initial, history, counts, delay, sampled, pair, pin: None, checked: sampled, first: Some(result),
                     clear: None, extension: None, retry: result.retry,
                 };
             }
@@ -164,19 +176,19 @@ impl BankedLifo {
             let tracked validated;
         }
         let pinned = {
-            proof_with! { Tracked(&mut *view), Tracked(ready), Tracked(cohort), Tracked(&initial), Tracked(&actor),
+            proof_with! { Tracked(pin_grant), Tracked(&mut *view), Tracked(ready), Tracked(cohort), Tracked(&initial), Tracked(&actor),
             Tracked(raw), Tracked(mark), Ghost(slot), Ghost(available), Ghost(link_ns) => Tracked(validated) }
             self.pin_for_push(head, expected, id)
         };
         proof_decl! {
             let ghost checked = view@;
             let ghost pin = Some(validated);
+            validated.selector_read(self, initial, pair, actor, sampled, checked);
             owner.point.get_timestamp_monotonic(checked, sampled);
             owner.preserve_attachment(self.attachment(), slot as nat, head.actor_ordinal(), sampled, checked);
         }
         if !pinned {
             proof_decl! {
-                reveal(CohortPin::push_validation);
                 let tracked delay = if validated.zero.is_some() {
                     let tracked zero = validated.zero.tracked_borrow();
                     self.selector_delay(head, *prefix, &initial.stored, &zero.later, zero.root)
@@ -186,7 +198,7 @@ impl BankedLifo {
                     self.compare_delay(head, *prefix, &initial, &read.message, read.before, sampled, entered, returned, None)
                 };
                 let tracked attempt = PushAttempt {
-                    initial, history, delay: Some(delay), sampled, pair, pin, checked, first: None, clear: None, extension: None,
+                    initial, history, counts, delay: Some(delay), sampled, pair, pin, checked, first: None, clear: None, extension: None,
                     retry: Some((owner, actor, validated.idle.tracked_unwrap())),
                 };
             }
@@ -219,7 +231,7 @@ impl BankedLifo {
                         root.cas.before, sampled, root.entered, root.compared, None)
                 };
                 let tracked attempt = PushAttempt {
-                    initial, history, delay: Some(delay), sampled, pair, pin, checked, first: None, clear: Some(cleared), extension: None,
+                    initial, history, counts, delay: Some(delay), sampled, pair, pin, checked, first: None, clear: Some(cleared), extension: None,
                     retry: Some((owner, cleared.actors.0, cleared.actors.1)),
                 };
             }
@@ -229,20 +241,20 @@ impl BankedLifo {
             };
         }
         proof_decl! {
+            let tracked calls = self.slot_actor_catalog();
+            let tracked (mut grant, epoch) = cursor.pay(calls, &accounting.1);
             let tracked result;
-            reveal(CohortPin::push_validation);
             let tracked observed = validated.sample.tracked_borrow().message.clone();
             let ghost read = validated.sample.unwrap();
-            let ghost pin_entered = validated.sampled.unwrap().0;
-            initial.after.get_timestamp_monotonic(pin_entered, sampled);
-            initial.after.get_timestamp_loc(read.before, pin_entered);
-            assert(initial.stored.key() <= observed.key());
+            let ghost (entered_pin, returned_pin) = validated.sampled.unwrap();
+            initial.before_validation(read.before, sampled, entered_pin, returned_pin, observed.key());
         }
         let pushed = {
-            proof_with! { Tracked(&mut *view), Tracked(ready), Tracked(mark), Tracked(roster), Tracked(validated),
+            proof_with! { Tracked(birth), Tracked(&mut grant), Tracked(&mut *view), Tracked(ready), Tracked(mark), Tracked(roster), Tracked(validated),
             Tracked(owner), Tracked(actor), Tracked(floor), Ghost(link_ns), Tracked(access) => Tracked(result) }
             self.try_extend_push(head, node, slot, expected, available, id)
         };
+        proof! { cursor.settle(calls, grant, epoch); }
         proof_decl! {
             let tracked delay = if pushed {
                 None
@@ -262,7 +274,7 @@ impl BankedLifo {
                 }
             };
             let tracked attempt = PushAttempt {
-                initial, history, delay, sampled, pair, pin, checked, first: None, clear: None, extension: Some(result), retry: result.retry,
+                initial, history, counts, delay, sampled, pair, pin, checked, first: None, clear: None, extension: Some(result), retry: result.retry,
             };
         }
         proof_with! { |= Tracked(attempt) }
@@ -271,12 +283,14 @@ impl BankedLifo {
 
     #[inline(always)]
     #[verus_spec(pinned =>
-        with Tracked(view): Tracked<&mut ViewSeen>, Tracked(ready): Tracked<&BankedReady>,
+        with Tracked(rise): Tracked<crate::pool::banked_lifo::trusted::slot_actors::RiseGrant>,
+            Tracked(view): Tracked<&mut ViewSeen>, Tracked(ready): Tracked<&BankedReady>,
             Tracked(cohort): Tracked<&CohortReady>, Tracked(initial): Tracked<&CohortSample>,
             Tracked(actor): Tracked<&SlotActor>, Tracked(raw): Tracked<RawActorRight>,
             Tracked(mark): Tracked<&MarkObservation>, Ghost(slot): Ghost<u32>, Ghost(available): Ghost<u32>, Ghost(link_ns): Ghost<int>
             -> outcome: Tracked<CohortPin<'a>>
         requires
+            rise.instance_id() == self.slot_actor_id(), rise.count() == 1,
             head.uses(self, link_ns), head.record_operations_ready(self, *ready), self.storage_ready(*ready),
             cohort.instance_id() == head.fast.tagged.history_id(),
             tag(mark.element().1.word) == COHORT, head.fast.tagged.observes(mark.element().1.word, *mark, old(view)@),
@@ -340,7 +354,7 @@ impl BankedLifo {
         }
         proof_decl! { let tracked mut recorded = super::super::pin::growth::PopJournal::new(self); }
         let pinned = {
-            proof_with! { Tracked(&mut *view), Tracked(ready), Tracked(cohort), Tracked(initial), Tracked(None), Tracked(actor),
+            proof_with! { Tracked(rise), Tracked(&mut *view), Tracked(ready), Tracked(cohort), Tracked(initial), Tracked(None), Tracked(actor),
             Tracked(raw), Ghost(link_ns), Ghost(available), Tracked(&mut recorded) => Tracked(validated) }
             self.pin(head, expected, id)
         };

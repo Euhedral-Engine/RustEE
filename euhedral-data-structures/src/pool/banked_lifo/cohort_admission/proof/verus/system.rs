@@ -19,7 +19,7 @@ verus! {
 /// Calls are numbered at entry to the banked primitive. An owner is a
 /// nonoverlapping execution slot, independent of any cloneable handle.
 /// A suspended call keeps its slot. A nested call uses another slot.
-pub(in crate::pool::banked_lifo) open spec fn outstanding(
+pub(in crate::pool) open spec fn outstanding(
     owners: Seq<nat>, returned: Map<nat, nat>, width: nat,
 ) -> bool {
     &&& returned.dom().subset_of(Set::<nat>::range(0, owners.len()))
@@ -31,7 +31,7 @@ pub(in crate::pool::banked_lifo) open spec fn outstanding(
         && #[trigger] owners[i as int] == #[trigger] owners[j as int] ==> returned.dom().contains(i) && returned[i] <= j
 }
 
-proof fn slots<K>(events: Set<K>, charged: Map<K, nat>, capacity: nat)
+pub(in crate::pool) proof fn slots<K>(events: Set<K>, charged: Map<K, nat>, capacity: nat)
     requires
         events.subset_of(charged.dom()),
         forall|a: K| #[trigger] events.contains(a) ==> charged[a] < capacity,
@@ -53,7 +53,7 @@ proof fn slots<K>(events: Set<K>, charged: Map<K, nat>, capacity: nat)
     assert(positions.filter(occupied) =~= assignment.values());
 }
 
-pub(in crate::pool::banked_lifo) proof fn count_invocations(
+pub(in crate::pool) proof fn count_invocations(
     owners: Seq<nat>, returned: Map<nat, nat>, width: nat,
 )
     requires outstanding(owners, returned, width),
@@ -69,6 +69,30 @@ pub(in crate::pool::banked_lifo) proof fn count_invocations(
     }
     slots(pending, charged, width);
     crate::pool::banked_lifo::trusted::quota::count_remaining(entered, returned.dom());
+}
+
+/// Each inner invocation comes from one public call, in any order.
+/// A caller may stall before entering, or after the inner call returns.
+pub(in crate::pool) open spec fn distinct_entries(hosts: Seq<nat>, total: nat) -> bool {
+    &&& forall|i: int| 0 <= i < hosts.len() ==> #[trigger] hosts[i] < total
+    &&& forall|i: int, j: int| 0 <= i < j < hosts.len() ==> #[trigger] hosts[i] != #[trigger] hosts[j]
+}
+
+pub(in crate::pool) proof fn count_entries(
+    hosts: Seq<nat>, owners: Seq<nat>, returned: Map<nat, nat>, width: nat,
+)
+    requires outstanding(owners, returned, width), distinct_entries(hosts, owners.len()),
+    ensures hosts.len() <= owners.len(), hosts.len() <= width + returned.len(),
+{
+    let events = Set::<nat>::range(0, hosts.len());
+    vstd::set_lib::range_set_properties(0nat, hosts.len());
+    let charged = Map::new(events, |i: nat| hosts[i as int]);
+    assert forall|i: nat, j: nat| #[trigger] events.contains(i) && #[trigger] events.contains(j)
+        && charged[i] == charged[j] implies i == j by {
+        assert(hosts[i as int] == hosts[j as int]);
+    }
+    slots(events, charged, owners.len());
+    count_invocations(owners, returned, width);
 }
 
 /// The clock of the single installation or a successful non-clear
@@ -584,7 +608,7 @@ proof fn product(a: nat, b: nat, x: nat, y: nat)
     assert(a * b <= x * y) by(nonlinear_arith) requires 0 <= a <= x, 0 <= b <= y;
 }
 
-proof fn monotone_limit(small: nat, large: nat)
+pub(in crate::pool::banked_lifo) proof fn monotone_limit(small: nat, large: nat)
     requires small <= large,
     ensures retry_limit(small) <= retry_limit(large),
 {

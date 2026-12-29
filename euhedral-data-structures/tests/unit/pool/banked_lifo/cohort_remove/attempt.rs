@@ -32,7 +32,9 @@ broadcast use group_thread_view_axioms;
 
 #[verus_verify]
 #[verus_spec(slot =>
-    with Tracked(view): Tracked<&mut ViewSeen>, Tracked(ready): Tracked<&BankedReady>,
+    with Tracked(birth): Tracked<crate::pool::banked_lifo::trusted::slot_actors::RiseGrant>,
+        Tracked(grant): Tracked<&mut crate::pool::banked_lifo::trusted::slot_actors::RecordGrant>,
+        Tracked(view): Tracked<&mut ViewSeen>, Tracked(ready): Tracked<&BankedReady>,
         Tracked(roster): Tracked<&RosterInvariant>,
         Tracked(mark): Tracked<&MarkObservation>, Tracked(observed): Tracked<&CohortRoots::messages>,
         Tracked(member): Tracked<BackedPop>, Tracked(raw): Tracked<Option<ReferenceUnits>>,
@@ -40,6 +42,8 @@ broadcast use group_thread_view_axioms;
         Ghost(actor): Ghost<Option<nat>>, Tracked(sponsor): Tracked<SlotActor>, Ghost(link_ns): Ghost<int>
         -> owner: Tracked<Option<LinkOwner>>
     requires
+        birth.instance_id() == pool.slot_actor_id(), birth.count() == 1,
+        old(grant).instance_id() == pool.slot_actor_id(), old(grant).count() == 1,
         head.uses(pool, link_ns), pool.record_allocation_shape(), pool.owns_debt_registry(),
         pool.epoch_storage_started(*ready), pool.free_records.started(ready.record_registration().0),
         available > 0 && pool.encoding.valid(available, id),
@@ -136,7 +140,7 @@ pub(in crate::pool::banked_lifo) fn retry_inline_removal(
         let tracked removal;
     }
     let result = {
-        proof_with! { Tracked(view), Tracked(ready), Tracked(mark), Tracked(observed), Tracked((ticket, handle)), Tracked(None),
+        proof_with! { Tracked(birth), Tracked(grant), Tracked(view), Tracked(ready), Tracked(mark), Tracked(observed), Tracked((ticket, handle)), Tracked(None),
         Tracked(None), Tracked(commit), Ghost(None), Tracked(direct), Tracked(roster), Ghost(link_ns), Tracked(None), Tracked(&mut journal) => Tracked(removal) }
         pool.remove_pinned(head, expected, available, id, epoch)
     };
@@ -148,7 +152,9 @@ pub(in crate::pool::banked_lifo) fn retry_inline_removal(
 /// The first loop of a counted Pop that has not pinned: a winning removal lets the enrolled actor reach its slot.
 #[verus_verify]
 #[verus_spec(slot =>
-    with Tracked(view): Tracked<&mut ViewSeen>, Tracked(ready): Tracked<&BankedReady>,
+    with Tracked(birth): Tracked<crate::pool::banked_lifo::trusted::slot_actors::RiseGrant>,
+        Tracked(grant): Tracked<&mut crate::pool::banked_lifo::trusted::slot_actors::RecordGrant>,
+        Tracked(view): Tracked<&mut ViewSeen>, Tracked(ready): Tracked<&BankedReady>,
         Tracked(roster): Tracked<&RosterInvariant>,
         Tracked(mark): Tracked<&MarkObservation>, Tracked(observed): Tracked<&CohortRoots::messages>,
         Tracked(member): Tracked<BackedPop>, Tracked(raw): Tracked<Option<ReferenceUnits>>,
@@ -157,6 +163,8 @@ pub(in crate::pool::banked_lifo) fn retry_inline_removal(
         Tracked(direct): Tracked<DirectRight>, Ghost(link_ns): Ghost<int>
         -> returning: Tracked<(Option<SlotActor>, Option<LinkOwner>)>
     requires
+        birth.instance_id() == pool.slot_actor_id(), birth.count() == 1,
+        old(grant).instance_id() == pool.slot_actor_id(), old(grant).count() == 1,
         direct.instance_id() == sponsor.instance_id() && direct.element() == sponsor.key(),
         head.uses(pool, link_ns), pool.record_allocation_shape(), pool.owns_debt_registry(),
         pool.epoch_storage_started(*ready), pool.free_records.started(ready.record_registration().0),
@@ -242,7 +250,7 @@ pub(in crate::pool::banked_lifo) fn first_loop_removal(
         let tracked removal;
     }
     let result = {
-        proof_with! { Tracked(view), Tracked(ready), Tracked(mark), Tracked(observed), Tracked(member), Tracked(raw),
+        proof_with! { Tracked(birth), Tracked(grant), Tracked(view), Tracked(ready), Tracked(mark), Tracked(observed), Tracked(member), Tracked(raw),
         Tracked(counter), Tracked(commit), Ghost(actor), Tracked(sponsor), Tracked(roster), Ghost(link_ns), Tracked(None), Tracked(&mut journal) => Tracked(removal) }
         pool.remove_pinned(head, expected, available, id, epoch)
     };
@@ -270,13 +278,19 @@ pub(in crate::pool::banked_lifo) fn first_loop_removal(
 /// One counted retry, from an enrolled member through a freshly revalidated head.
 #[verus_verify]
 #[verus_spec(slot =>
-    with Tracked(view): Tracked<&mut ViewSeen>, Tracked(ready): Tracked<&BankedReady>,
+    with Tracked(pin_grant): Tracked<crate::pool::banked_lifo::trusted::slot_actors::RiseGrant>,
+        Tracked(birth): Tracked<crate::pool::banked_lifo::trusted::slot_actors::RiseGrant>,
+        Tracked(grant): Tracked<&mut crate::pool::banked_lifo::trusted::slot_actors::RecordGrant>,
+        Tracked(view): Tracked<&mut ViewSeen>, Tracked(ready): Tracked<&BankedReady>,
         Tracked(roster): Tracked<&RosterInvariant>,
         Tracked(mark): Tracked<&MarkObservation>, Tracked(cohort): Tracked<&CohortReady>,
         Tracked(member): Tracked<BackedPop>, Tracked(sponsor): Tracked<SlotActor>,
         Tracked(idle): Tracked<RawActorRight>, Tracked(reserved): Tracked<DirectRight>,
         Ghost(link_ns): Ghost<int> -> attempt: Tracked<Option<CohortRemoval>>
     requires
+        pin_grant.instance_id() == pool.slot_actor_id(), pin_grant.count() == 1,
+        birth.instance_id() == pool.slot_actor_id(), birth.count() == 1,
+        old(grant).instance_id() == pool.slot_actor_id(), old(grant).count() == 1,
         head.uses(pool, link_ns), head.record_operations_ready(pool, *ready), head.census_ready(pool, *roster),
         pool.epoch_storage_started(*ready), pool.owns_debt_registry(),
         ready.record_registration().1.1 != ready.epoch_registration().1.1,
@@ -358,7 +372,7 @@ pub(in crate::pool::banked_lifo) fn retry_counted_removal(
         let tracked initial;
     }
     let expected = {
-        proof_with! { Tracked(&mut *view), Tracked(cohort), Tracked(None), Tracked(None), Ghost((0, 0)), Tracked(None), Tracked(None), Tracked(None) => Tracked(initial) }
+        proof_with! { Tracked(&mut *view), Tracked(cohort), Tracked(None), Tracked(None), Ghost((0, 0)), Tracked(None), Tracked(&mut None), Tracked(None) => Tracked(initial) }
         head.fast.tagged.current()
     };
     let (available, id) = pool.encoding.unpack(expected);
@@ -376,7 +390,7 @@ pub(in crate::pool::banked_lifo) fn retry_counted_removal(
         let tracked confirmed;
     }
     let pinned = {
-        proof_with! { Tracked(&mut *view), Tracked(ready), Tracked(cohort), Tracked(&initial), Tracked(None), Tracked(&direct),
+        proof_with! { Tracked(pin_grant), Tracked(&mut *view), Tracked(ready), Tracked(cohort), Tracked(&initial), Tracked(None), Tracked(&direct),
         Tracked(idle), Ghost(link_ns), Ghost(available), Tracked(&mut journal) => Tracked(confirmed) }
         pool.pin(head, expected, id)
     };
@@ -436,7 +450,7 @@ pub(in crate::pool::banked_lifo) fn retry_counted_removal(
         let tracked removal;
     }
     let result = {
-        proof_with! { Tracked(view), Tracked(ready), Tracked(mark), Tracked(&observed), Tracked((ticket, handle)), Tracked(Some(raw)),
+        proof_with! { Tracked(birth), Tracked(grant), Tracked(view), Tracked(ready), Tracked(mark), Tracked(&observed), Tracked((ticket, handle)), Tracked(Some(raw)),
         Tracked(Some(pin.count)), Tracked(commit), Ghost(Some(sponsor.key())), Tracked(direct), Tracked(roster), Ghost(link_ns), Tracked(None), Tracked(&mut journal) => Tracked(removal) }
         pool.remove_pinned(head, expected, available, id, epoch)
     };
