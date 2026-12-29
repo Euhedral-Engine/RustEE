@@ -6,8 +6,24 @@ use crate::impls::DefaultExecutor;
 use crate::ingest::OutcomeSlot;
 use crate::ingest::pipeline_runner::reusable_slot;
 use euhedral_data_structures::pool::SinglePool;
+use std::cell::RefCell;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+
+thread_local! {
+    static POINTER_PUBLICATION_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+}
+
+/// Runs `hook` at the next compact pointer publication on this thread. The hook must return normally.
+pub(crate) fn before_pointer_publication(hook: impl FnOnce() + 'static) {
+    POINTER_PUBLICATION_HOOK.with(|slot| slot.replace(Some(Box::new(hook))));
+}
+
+pub(crate) fn run_pointer_publication_hook() {
+    if let Some(hook) = POINTER_PUBLICATION_HOOK.with(|slot| slot.take()) {
+        hook();
+    }
+}
 
 /// A slot `chain` publishes its outcome to.
 pub(crate) fn outcome_of<I: Send + 'static, C: Chain<Input = I>>(

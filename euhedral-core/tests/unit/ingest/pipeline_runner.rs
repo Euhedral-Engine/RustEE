@@ -419,6 +419,68 @@ fn completing_cancels_queued_chains_and_held_ones_when_they_return() {
 }
 
 #[test]
+fn cancellation_returns_before_front_publication_and_discards_both_chains_once() {
+    struct Input {
+        id: usize,
+        dropped: Arc<Mutex<Vec<usize>>>,
+    }
+
+    impl Drop for Input {
+        fn drop(&mut self) {
+            self.dropped.lock().unwrap().push(self.id);
+        }
+    }
+
+    let dropped = values();
+    let input = |id| Input {
+        id,
+        dropped: dropped.clone(),
+    };
+    let mut runner = PipelineRunner::new(
+        &PipelineFrame::<Input>::builder(),
+        |_| panic!("a cancelled chain ran"),
+        true,
+    );
+    let control = runner.control();
+    let queued = runner.submit(input(0)).ok().unwrap();
+    let pending = input(1);
+    let (reserved, reserved_rx) = std::sync::mpsc::channel();
+    let (release, release_rx) = std::sync::mpsc::channel();
+    let (cancelled, cancelled_rx) = std::sync::mpsc::channel();
+    let (runner, late) = thread::scope(|scope| {
+        let release = release;
+        let publisher = scope.spawn(move || {
+            crate::frames::testing::before_pointer_publication(move || {
+                if reserved.send(()).is_ok() {
+                    let _ = release_rx.recv();
+                }
+            });
+            let late = runner.submit(pending).ok().unwrap();
+            (runner, late)
+        });
+        reserved_rx
+            .recv_timeout(PATIENCE)
+            .expect("the publisher did not reserve its queue slot");
+        scope.spawn(move || {
+            control.complete();
+            let _ = cancelled.send(());
+        });
+        cancelled_rx
+            .recv_timeout(PATIENCE)
+            .expect("cancellation did not return before the reserved slot was published");
+        assert_eq!(*dropped.lock().unwrap(), [0]);
+        assert_eq!(queued.take().unwrap().status(), Status::Cancelled);
+        release.send(()).unwrap();
+        publisher.join().unwrap()
+    });
+
+    assert_eq!(late.take().unwrap().status(), Status::Cancelled);
+    assert_eq!(*dropped.lock().unwrap(), [0, 1]);
+    assert_eq!(runner.size(), 0);
+    assert!(runner.is_complete());
+}
+
+#[test]
 fn a_plainly_dropped_chain_reports_cancelled_and_decrements_admission() {
     let mut runner = PipelineRunner::new(&PipelineFrame::<i32>::builder(), drop, true);
     let source = recorded(&runner);

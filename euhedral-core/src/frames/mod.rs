@@ -708,6 +708,8 @@ unsafe impl Send for FrameBox {}
 unsafe impl CompactPointer for FrameBox {
     #[inline]
     fn into_raw(self) -> *mut u8 {
+        #[cfg(test)]
+        testing::run_pointer_publication_hook();
         let this = ManuallyDrop::new(self);
         this.ptr.as_ptr().cast::<u8>()
     }

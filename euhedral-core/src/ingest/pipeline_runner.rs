@@ -237,7 +237,8 @@ impl Shared {
     }
 
     fn cancel_queued(&self, source: &QueueSource) {
-        if self.kill_switch.load(Ordering::SeqCst) {
+        // Closed publishers signal a drain that has already passed their slot.
+        if self.kill_switch.load(Ordering::SeqCst) && source.is_complete() {
             source.discard_queued(drop);
         }
     }

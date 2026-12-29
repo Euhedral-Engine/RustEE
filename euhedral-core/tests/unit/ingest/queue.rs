@@ -664,6 +664,57 @@ fn a_discard_from_the_tail_of_a_pull_during_a_kill_serves_no_request() {
 }
 
 #[test]
+fn a_frame_published_behind_a_held_cancellation_drain_is_discarded_once() {
+    let counts = Arc::new(LifecycleCounts::default());
+    let dropped = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let source = QueueSource::new(NonZeroUsize::new(2).unwrap(), 64, Ending::Gracefully);
+    let owner: Arc<dyn Owner> = Arc::new(Discarding);
+    source.set_owner(Arc::downgrade(&owner));
+    let frame = |id| LifecycleFrame::with_dropped_ids(id, &counts, &dropped);
+
+    assert!(source.offer_to(1, frame(1)).is_ok());
+    thread::scope(|scope| {
+        let guard = std::time::Duration::from_secs(10);
+        let (admitted, admitted_rx) = std::sync::mpsc::channel();
+        let (resume, resume_rx) = std::sync::mpsc::channel();
+        let (published, published_rx) = std::sync::mpsc::channel();
+        let pending = frame(0);
+        let queue = &source;
+        let publisher = scope.spawn(move || {
+            queue
+                .publish(pending, |producer, pending| {
+                    admitted.send(()).unwrap();
+                    resume_rx
+                        .recv_timeout(guard)
+                        .expect("the cancellation drain did not reach the second partition");
+                    producer.offer_to(0, pending)
+                })
+                .unwrap();
+            let _ = published.send(());
+        });
+        let mut resume = Some(resume);
+        admitted_rx
+            .recv_timeout(guard)
+            .expect("the publisher did not enter before close");
+        source.close();
+        source.discard_queued(|frame| {
+            if frame.header().id_hash() == 1 {
+                // Partition zero has already been drained when this offer publishes.
+                resume.take().unwrap().send(()).unwrap();
+                published_rx
+                    .recv_timeout(guard)
+                    .expect("the publisher did not return while the drain held the queue");
+            }
+            drop(frame);
+        });
+        publisher.join().unwrap();
+    });
+    assert_eq!(*dropped.lock().unwrap(), [1, 0]);
+    counts.assert_plainly_dropped(2);
+    assert_eq!(source.size(), 0);
+}
+
+#[test]
 fn a_publish_after_close_is_discarded_by_someone() {
     const PUBLISHERS: u64 = 4;
     const EACH: u64 = if cfg!(miri) { 5 } else { 500 };

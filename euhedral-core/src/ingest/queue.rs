@@ -67,6 +67,8 @@ pub(crate) struct QueueSource {
     request_pending: AtomicBool,
     /// A `clear` waiting for whoever holds the queue.
     clear_requested: AtomicBool,
+    /// A publication while closed may have missed the consumer claim.
+    published_after_close: AtomicBool,
     finish: AtomicBool,
     /// Offers entered and frames still queued; its sign says whether publication has closed.
     entries: ClosableCount,
@@ -87,6 +89,7 @@ impl QueueSource {
             queue,
             request_pending: AtomicBool::new(false),
             clear_requested: AtomicBool::new(false),
+            published_after_close: AtomicBool::new(false),
             finish: AtomicBool::new(false),
             entries: ClosableCount::new(),
             ending,
@@ -133,6 +136,7 @@ impl QueueSource {
         if self.entries.is_closed()
             && let Some(owner) = self.owner()
         {
+            self.published_after_close.store(true, Ordering::SeqCst);
             owner.drain_finished(self);
         }
         Ok(())
@@ -269,11 +273,11 @@ impl QueueSource {
             let Some(mut consumer) = self.try_hold() else {
                 break;
             };
+            self.published_after_close.swap(false, Ordering::SeqCst);
             self.drain_catching(&mut consumer, &mut consume, &mut panicked);
-            // The release is ordered before the emptiness check, so a frame published behind the
-            // drain is seen here, or its publisher takes the claim.
+            // A racing publisher either takes the released claim or signals another drain.
             consumer.release_seq_cst();
-            if self.queue.is_empty() {
+            if !self.published_after_close.load(Ordering::SeqCst) {
                 break;
             }
         }
