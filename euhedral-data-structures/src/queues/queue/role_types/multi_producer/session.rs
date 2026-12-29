@@ -2199,6 +2199,7 @@ impl<T, S: SlotStorage<T>> MpLiveSession<T, S> {
             result.is_ok() ==> {
                 &&& self.published_offer(&receipt, item)
                 &&& receipt.slot_position() == published_pos(event.unwrap())
+                &&& receipt.generation() == event.unwrap().auth.0.1@.1
                 &&& 0 <= receipt.slot_position()
                 &&& receipt.item() == Some(item)
             },
@@ -2929,6 +2930,7 @@ impl<T, S: SlotStorage<T>> MpOfferReceipt<T, S> {
                 &&& observations::pub_issued(pr, consumer.arc().mp_live_shared().constant().pub_log)
                 &&& pr.1@.0 == self.slot_position()
                 &&& self.item() == Some(pr.1@.3)
+                &&& self.generation() == pr.1@.1
                 &&& view.contains(pr.1@.4)
             },
     {}

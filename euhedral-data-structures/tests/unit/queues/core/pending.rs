@@ -242,6 +242,7 @@ fn an_unpublished_first_ticket_stops_reads_until_its_owner_publishes() {
 /// published. Following the link cannot consume either ticket early.
 #[verus_verify(spinoff_prover)]
 fn a_delayed_successor_preserves_the_head_across_a_link() {
+    use crate::queues::sp_access::verus::multi_producer::live::authenticate_pub_unique;
     use crate::queues::{MpscQueue, Single};
 
     proof_decl! {
@@ -355,7 +356,9 @@ fn a_delayed_successor_preserves_the_head_across_a_link() {
             create_open_invariant_credit(), &consumer, entered, &head, &budget,
             &front, 7u64, batch.4.tracked_borrow(1),
         );
-        assert(front.generation() < batch.4[1].2.1@.0);
+        let ghost successor = batch.4[1].2.1@.0;
+        assert(batch.1@ == successor);
+        assert(front.generation() < successor);
         let ghost reserved_at = writer@;
         ThreadView::contains_trans(reserved_at, entered, posted);
         session.observer_ready_monotonic(&obs, entered, reserved_at);
@@ -485,11 +488,12 @@ fn a_delayed_successor_preserves_the_head_across_a_link() {
         if obs.inner.anchor.is_some() {
             ThreadView::contains_trans(writer@, reserved_at, obs.inner.anchor.unwrap().1@.0.observation().seen);
         }
+        assert(event.auth.0.1@.1 == successor);
         let tracked earlier = session.close_offer_call(
             &obs, &first_budget, entered, writer@, Some(event), bound, tail_read, None, posted, 11u64,
         );
         assert(session.published_offer(&earlier, 11u64));
-        assert(earlier.slot_position() == 1);
+        assert(earlier.slot_position() == 1 && earlier.generation() == successor);
         ThreadView::join_contains(after_drain, writer@);
         view = view.join(writer);
         ThreadView::contains_trans(view@, after_drain, sent);
@@ -514,6 +518,13 @@ fn a_delayed_successor_preserves_the_head_across_a_link() {
         ThreadView::contains_trans(view@, joined, writer@);
         session.visible_offer(&consumer, &earlier, 11u64, view@);
         session.visible_offer(&consumer, &second, 22u64, view@);
+        session.expose_consumer_publications(&consumer);
+        earlier.expose_visible(&consumer, view@);
+        let tracked borrowed = consumer.borrow_mp_held_receipt(view@);
+        authenticate_pub_unique(
+            shared, create_open_invariant_credit(), borrowed, earlier.pub_receipt.tracked_borrow(),
+        );
+        assert(borrowed.1@.1 == successor && borrowed.1@.3 == 11u64);
         let tracked mut pubs = MpPublications::empty();
         pubs.include(create_open_invariant_credit(), &consumer, &earlier, view@);
         pubs.include(create_open_invariant_credit(), &consumer, &second, view@);
@@ -546,6 +557,7 @@ fn a_delayed_successor_preserves_the_head_across_a_link() {
         session.dequeued_matches_offer(create_open_invariant_credit(), a, &earlier, 11u64);
         session.dequeued_matches_offer(create_open_invariant_credit(), b, &second, 22u64);
         assert(a.position() == 1 && b.position() == 2);
+        assert(a.generation() == successor && front.generation() < a.generation());
         assert(trace.deliveries[0].1 == 11u64 && trace.deliveries[1].1 == 22u64);
     }
 }
