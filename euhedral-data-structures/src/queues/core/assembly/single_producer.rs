@@ -22,6 +22,8 @@ use super::growing_protocol::GrowingSpscProtocol;
 #[cfg(verus_keep_ghost)]
 use super::growing_protocol::cursor::{ProducerCursor, park_cursor, unpark_cursor};
 #[cfg(verus_keep_ghost)]
+use crate::collections::vec_support::allocated_capacity;
+#[cfg(verus_keep_ghost)]
 use crate::queues::chunk::spsc_ops::{spsc_link_ready, spsc_publish_done, spsc_publish_ready};
 #[cfg(verus_keep_ghost)]
 use crate::queues::chunk::spsc_ops_types::{SpscEnqueued, SpscShared, SpscWriter, SpscWriterToken};
@@ -1448,6 +1450,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             final(view)@.contains(role.required_view()),
             taken <= old(items)@.len(),
             final(items)@ == old(items)@.skip(taken as int),
+            allocated_capacity(*final(items)) == allocated_capacity(*old(items)),
             self.bounded_capacity().is_none() ==> taken == old(items)@.len(),
             out.0@.writer()@.end == state.writer()@.end + taken as int,
             forall |i: int| #[trigger] out.2@.contains_key(i) <==> 0 <= i < taken as int,

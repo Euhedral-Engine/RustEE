@@ -992,6 +992,175 @@ fn a_full_destination_returns_the_refused_occurrence_to_the_source(partial: bool
     }
 }
 
+/// A publication after the size sample cannot extend the current visit.
+/// The following visit can consume it even after the first visit stops.
+#[verus_verify(spinoff_prover)]
+fn a_sampled_visit_spends_only_its_original_budget() {
+    proof_decl! {
+        Single::requires_exclusive_ownership();
+        Multi::permits_shared_ownership();
+        assert(pow2(0) == 1) by { reveal(vstd::arithmetic::power::pow); }
+        lemma_pow2_unfold(1);
+        rounded_power_of_two(2, 1);
+        let tracked start;
+        let tracked cv;
+    }
+    let (queue, producer, mut consumer) = {
+        proof_with! { Ghost(false) => (_, Tracked(cv), Tracked(start), _) }
+        MpscQueue::<u64>::new_with_handles(2)
+    };
+    proof_decl! {
+        let tracked (session, mut budget, obs, head, mut view) = queue.start_live_mp_growing(0, start);
+        session.bind_producer(&queue, &producer);
+        session.bind_consumer(&queue, &consumer);
+        let ghost fresh = view@;
+        let tracked first;
+        let tracked second;
+    }
+    let a = {
+        proof_with! { Tracked(&session), Tracked(&obs), Tracked(&mut budget), Tracked(&mut view) => Tracked(first) }
+        producer.offer(11)
+    };
+    let b = {
+        proof_with! { Tracked(&session), Tracked(&obs), Tracked(&mut budget), Tracked(&mut view) => Tracked(second) }
+        producer.offer(22)
+    };
+    proof_decl! {
+        assert(a.is_ok() && b.is_ok());
+        ThreadView::contains_refl(first.completed_at());
+        session.fifo_order_offer_offer(create_open_invariant_credit(), &first, 11u64, &second, 22u64);
+        ThreadView::contains_trans(view@, first.completed_at(), fresh);
+        session.consumer_head_ready_monotonic(&head, fresh, view@);
+        session.offer_position_budget_bound(create_open_invariant_credit(), &head, &budget, &second, 22u64, view@);
+        assert(first.slot_position() == 0 && second.slot_position() == 1);
+        let ghost published = view@;
+        ThreadView::join_contains(cv@, published);
+        view = cv.join(view);
+        consumer.mp_attached_later(cv@, view@);
+        session.consumer_head_ready_monotonic(&head, published, view@);
+        let ghost before = view@;
+        let tracked available = session.size_after_offer(&consumer, &head, &budget, &second, 22u64, view@);
+        let ghost sample;
+    }
+    let mut visit = {
+        proof_with! { Tracked(&mut view), Tracked(Some(&available)) => Ghost(sample) }
+        QueuedBatch::of(&consumer)
+    };
+    proof_decl! {
+        assert(consumer.sampled_size(sample, before, view@));
+        assert(sample.positions(available) && sample.in_range(available.count()));
+        assert(visit.remaining() == 2);
+        ThreadView::contains_trans(view@, before, published);
+        ThreadView::contains_trans(view@, published, first.completed_at());
+        session.visible_offer(&consumer, &first, 11u64, view@);
+        let ghost begun = view@;
+        let ghost c0 = consumer;
+    }
+    let item = {
+        proof_with! { Tracked(&mut view), Tracked(Some(&first)) => (_, _, _, _) }
+        visit.next(&mut consumer)
+    };
+    proof_decl! {
+        assert(item == Some(11u64) && visit.remaining() == 1);
+        session.bind_same_consumer(&c0, &consumer);
+        ThreadView::contains_trans(view@, begun, published);
+        session.observer_ready_monotonic(&obs, published, view@);
+        session.consumer_head_ready_monotonic(&head, published, view@);
+        let ghost in_visit = view@;
+        let tracked third;
+    }
+    let c = {
+        proof_with! { Tracked(&session), Tracked(&obs), Tracked(&mut budget), Tracked(&mut view) => Tracked(third) }
+        producer.offer(33)
+    };
+    proof_decl! {
+        assert(c.is_ok());
+        session.fifo_order_offer_offer(create_open_invariant_credit(), &second, 22u64, &third, 33u64);
+        session.consumer_head_ready_monotonic(&head, in_visit, view@);
+        session.offer_position_budget_bound(create_open_invariant_credit(), &head, &budget, &third, 33u64, view@);
+        assert(third.slot_position() == 2);
+        consumer.mp_attached_later(in_visit, view@);
+        ThreadView::contains_trans(view@, in_visit, published);
+        session.visible_offer(&consumer, &second, 22u64, view@);
+        let ghost appended = view@;
+        let ghost c1 = consumer;
+    }
+    let item = {
+        proof_with! { Tracked(&mut view), Tracked(Some(&second)) => (_, _, _, _) }
+        visit.next(&mut consumer)
+    };
+    proof_decl! {
+        assert(item == Some(22u64) && visit.remaining() == 0);
+        session.bind_same_consumer(&c1, &consumer);
+        session.visible_offer(&consumer, &third, 33u64, view@);
+        let ghost exhausted = view@;
+        let ghost c2 = consumer;
+    }
+    let stopped = {
+        proof_with! { Tracked(&mut view), Tracked(Some(&third)) => (_, _, _, _) }
+        visit.next(&mut consumer)
+    };
+    proof_decl! {
+        assert(stopped.is_none() && consumer.mp_consumed() == 2);
+        session.bind_same_consumer(&c2, &consumer);
+        ThreadView::contains_trans(view@, exhausted, appended);
+        session.consumer_head_ready_monotonic(&head, appended, view@);
+        let ghost again = view@;
+        let tracked last = session.size_after_offer(&consumer, &head, &budget, &third, 33u64, view@);
+    }
+    let mut following = {
+        proof_with! { Tracked(&mut view), Tracked(Some(&last)) => _ }
+        QueuedBatch::of(&consumer)
+    };
+    proof_decl! {
+        assert(following.remaining() == 1);
+        ThreadView::contains_trans(view@, again, appended);
+        session.visible_offer(&consumer, &third, 33u64, view@);
+        let ghost c3 = consumer;
+        let ghost resumed = view@;
+    }
+    let item = {
+        proof_with! { Tracked(&mut view), Tracked(Some(&third)) => (_, _, _, _) }
+        following.next(&mut consumer)
+    };
+    proof_decl! {
+        assert(item == Some(33u64) && following.remaining() == 0);
+        session.bind_same_consumer(&c3, &consumer);
+        ThreadView::contains_trans(view@, resumed, appended);
+        session.consumer_head_ready_monotonic(&head, appended, view@);
+        let ghost drained = view@;
+        let tracked empty = session.size_after_offer(&consumer, &head, &budget, &third, 33u64, view@);
+    }
+    let mut zero = {
+        proof_with! { Tracked(&mut view), Tracked(Some(&empty)) => _ }
+        QueuedBatch::of(&consumer)
+    };
+    proof_decl! {
+        assert(zero.remaining() == 0);
+        ThreadView::contains_trans(view@, drained, appended);
+        session.observer_ready_monotonic(&obs, appended, view@);
+        let ghost before_late = view@;
+        let tracked late;
+    }
+    let d = {
+        proof_with! { Tracked(&session), Tracked(&obs), Tracked(&mut budget), Tracked(&mut view) => Tracked(late) }
+        producer.offer(44)
+    };
+    proof_decl! {
+        assert(d.is_ok());
+        consumer.mp_attached_later(before_late, view@);
+        ThreadView::contains_refl(view@);
+        session.visible_offer(&consumer, &late, 44u64, view@);
+    }
+    let still_empty = {
+        proof_with! { Tracked(&mut view), Tracked(Some(&late)) => (_, _, _, _) }
+        zero.next(&mut consumer)
+    };
+    proof! {
+        assert(still_empty.is_none() && consumer.mp_consumed() == 3 && zero.remaining() == 0);
+    }
+}
+
 #[verus_verify(spinoff_prover)]
 fn bounded_size_counts_a_publication_before_the_first_consumer_operation() {
     proof_decl! {
@@ -3810,11 +3979,11 @@ fn mpsc_single_consumer_and_verified_mp_sink_transfer<T: CompactPointer>(p0: T, 
     // QueuedBatch::{of, next} on MpscQueue consumer.
     proof_decl! { let ghost c_before_qb = src_cons; }
     let mut qb = {
-        proof_with! { Tracked(&mut view) }
+        proof_with! { Tracked(&mut view), Tracked(None) => _ }
         QueuedBatch::of(&src_cons)
     };
     let _qb_item = {
-        proof_with! { Tracked(&mut view) => (_, _, _, _) }
+        proof_with! { Tracked(&mut view), Tracked(None) => (_, _, _, _) }
         qb.next(&mut src_cons)
     };
     proof! { sess.bind_same_consumer(&c_before_qb, &src_cons); }

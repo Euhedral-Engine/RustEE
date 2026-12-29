@@ -5,7 +5,9 @@ use super::{Consumer, Producer, Queue, Role, Single, SlotStorage};
 use vstd::prelude::*;
 
 #[cfg(verus_keep_ghost)]
-use super::role_types::{MpDequeue, MpHeadObservation, SpscDequeue, SpscEmptyFront};
+use super::role_types::{
+    MpDequeue, MpHeadObservation, MpOfferReceipt, SpscDequeue, SpscEmptyFront,
+};
 #[cfg(verus_keep_ghost)]
 use crate::queues::{IdleSize, SizeObservation};
 #[cfg(verus_keep_ghost)]
@@ -282,28 +284,40 @@ impl QueuedBatch {
 impl QueuedBatch {
     /// Samples the consumer's size estimate as the budget for this visit.
     #[verus_spec(batch =>
-        with Tracked(view): Tracked<&mut ViewSeen>
+        with Tracked(view): Tracked<&mut ViewSeen>, Tracked(idle): Tracked<Option<&IdleSize>>
+            -> sampled: Ghost<SizeObservation>
         requires
+            idle matches Some(bound) ==> consumer.size_ready(*bound, old(view)@),
             consumer.spsc_attached_at(old(view)@) || consumer.mp_attached_at(old(view)@),
         ensures
             final(view)@.contains(old(view)@),
             consumer.spsc_attached_at(old(view)@) ==> consumer.spsc_attached_at(final(view)@),
             consumer.mp_attached_at(old(view)@) ==> consumer.mp_attached_at(final(view)@),
+            consumer.sampled_size(sampled@, old(view)@, final(view)@),
+            sampled@.is_bounded() == consumer.requested_bounded_capacity().is_some(),
+            consumer.requested_bounded_capacity() matches Some(cap) ==> sampled@.window() == 2 * cap as int,
+            idle matches Some(bound) ==> sampled@.positions(*bound),
+            idle matches Some(bound) ==> sampled@.is_bounded() ==> sampled@.in_range(bound.count()),
             batch.remaining() < (1u64 << 63),
+            batch.remaining() == sampled@.count(),
+            idle matches Some(bound) ==> sampled@.in_range(bound.count()) ==> batch.remaining() == bound.count(),
         opens_invariants any
         no_unwind
     )]
     pub fn of<T, S: SlotStorage<T>>(consumer: &Consumer<T, Single, S>) -> Self {
+        proof_decl! { let ghost sample; }
         let left = {
-            proof_with! { Tracked(view), Tracked(None) => _ }
+            proof_with! { Tracked(view), Tracked(idle) => Ghost(sample) }
             consumer.size_long()
         };
+        proof_with! { |= Ghost(sample) }
         Self { left }
     }
 
     /// Takes the next item within the budget. An unavailable front item spends the rest of the batch.
     #[verus_spec(result =>
-        with Tracked(view): Tracked<&mut ViewSeen>
+        with Tracked(view): Tracked<&mut ViewSeen>,
+            Tracked(front): Tracked<Option<&MpOfferReceipt<T, S>>>
             -> out: (
                 Tracked<Option<SpscDequeue<T, S>>>,
                 Tracked<Option<SpscEmptyFront>>,
@@ -312,7 +326,12 @@ impl QueuedBatch {
             )
         requires
             old(consumer).spsc_attached_at(old(view)@) || old(consumer).mp_attached_at(old(view)@),
+            front matches Some(offer) ==> old(consumer).mp_attached_at(old(view)@)
+                && offer.visible_to(old(consumer), old(view)@),
         ensures
+            front matches Some(offer) ==> old(self).remaining() > 0
+                && offer.slot_position() == old(consumer).mp_consumed() ==>
+                result.is_some() && result == offer.item(),
             final(consumer).same_handle_as(old(consumer)),
             final(consumer).requested_bounded_capacity() == old(consumer).requested_bounded_capacity(),
             final(consumer).droppable(final(view)@),
@@ -427,7 +446,7 @@ impl QueuedBatch {
             }
             let item = {
                 proof_with! {
-                    Tracked(view), Tracked(None) => (
+                    Tracked(view), Tracked(front) => (
                         Tracked(poll_receipt),
                         Tracked(poll_empty),
                         Tracked(poll_mp_deq),

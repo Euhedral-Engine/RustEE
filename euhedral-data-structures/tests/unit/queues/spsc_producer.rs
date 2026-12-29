@@ -3,7 +3,7 @@
 
 use super::queue::role_types::single_requires_exclusive_ownership;
 use super::queue_utils::MAX_SIZE;
-use super::{CompactPointer, PointerSpscQueue, SpscQueue};
+use super::{CompactPointer, PointerSpscQueue, Producer, Single, SpscQueue, TaggedSlot};
 use euhedral_weak_memory::thread_view::{ThreadView, ViewSeen};
 use vstd::invariant::create_open_invariant_credit;
 use vstd::prelude::*;
@@ -61,7 +61,10 @@ fn growing_spsc_handles_offer_and_fill_across_chunk_growth() {
     batch.push(42);
     batch.push(42);
     batch.push(99);
-    proof_decl! { let tracked fill_receipts; }
+    proof_decl! {
+        let ghost input = batch;
+        let tracked fill_receipts;
+    }
     let taken = {
         proof_with! { Tracked(&mut p_view) => Tracked(fill_receipts) }
         producer.fill(&mut batch)
@@ -69,6 +72,7 @@ fn growing_spsc_handles_offer_and_fill_across_chunk_growth() {
     proof! {
         assert(taken == 4);
         assert(batch@.len() == 0);
+        assert(Producer::<u64, Single, TaggedSlot<u64>>::preserves_capacity(input, batch));
         assert(producer.spsc_ticket() == 7);
         assert(fill_receipts.contains_key(0) && fill_receipts[0].ticket() == 3 && fill_receipts[0].item() == 10u64);
         assert(fill_receipts.contains_key(1) && fill_receipts[1].ticket() == 4 && fill_receipts[1].item() == 42u64);
@@ -252,6 +256,7 @@ fn bounded_spsc_handles_preserve_order_refusal_and_suffix(a: u64, b: u64, c: u64
         let ghost first = producer;
         let ghost before_fill = p_view@;
         let ghost original = vec@;
+        let ghost input = vec;
         let tracked fill_receipts;
     }
     let taken = {
@@ -265,6 +270,7 @@ fn bounded_spsc_handles_preserve_order_refusal_and_suffix(a: u64, b: u64, c: u64
         assert(producer.full_observation() == Some((6int, 0int)));
         assert(producer.observed_full(before_fill, p_view@));
         assert(vec@ == original.skip(taken as int));
+        assert(Producer::<u64, Single, TaggedSlot<u64>>::preserves_capacity(input, vec));
         assert(producer.spsc_ticket() == before_fill_ticket + taken as int);
         assert forall |i: int| 0 <= i < taken as int implies {
             &&& #[trigger] fill_receipts.contains_key(i)

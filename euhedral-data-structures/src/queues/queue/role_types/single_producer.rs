@@ -11,6 +11,8 @@ use super::{Producer, Single, SlotStorage};
 use vstd::prelude::*;
 
 #[cfg(verus_keep_ghost)]
+use crate::collections::vec_support::allocated_capacity;
+#[cfg(verus_keep_ghost)]
 use crate::queues::WriterLease;
 #[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::thread_view::{ThreadView, ViewSeen, group_thread_view_axioms};
@@ -22,6 +24,11 @@ verus! {
 broadcast use group_thread_view_axioms;
 
 impl<T, S: SlotStorage<T>> Producer<T, Single, S> {
+    /// A fill preserves the input vector's allocated capacity even on a short return.
+    pub closed spec fn preserves_capacity(before: Vec<T>, after: Vec<T>) -> bool {
+        allocated_capacity(after) == allocated_capacity(before)
+    }
+
     /// The logical tail and acquired head in counter units when the last call refused an item.
     pub closed spec fn full_observation(&self) -> Option<(int, int)> {
         match self.carried_writer() {
@@ -190,6 +197,7 @@ impl<T, S: SlotStorage<T>> Producer<T, Single, S> {
             final(view)@.contains(old(view)@),
             taken <= old(items)@.len(),
             final(items)@ == old(items)@.skip(taken as int),
+            Self::preserves_capacity(*old(items), *final(items)),
             old(self).requested_bounded_capacity().is_none() ==> taken == old(items)@.len(),
             final(self).spsc_ticket() == old(self).spsc_ticket() + taken as int,
             forall |t: int| !(old(self).spsc_ticket() <= t < old(self).spsc_ticket() + taken as int) ==>
