@@ -12,6 +12,16 @@ requires each observation to stay within one cycle until the CAS that
 uses it. It also bounds the distance between the observed head and the
 other counters. These conditions have no runtime checks.
 
+The live proof uses a shared counter window to establish these limits.
+It requires two units of available credit at entry to an offer. For a
+fill it normally requires twice the input length, even for a bounded
+queue. A bounded fill can instead hold the consumer and cover only the
+area up to its fixed limit. This is a restriction of the current proof.
+The queue takes the next reservation based on the space it observes.
+A long fill can satisfy every individual observation limit while a
+consumer frees space between reservations and the counters complete
+a cycle. The shared window alone does not cover that call.
+
 The checked [ticket receipt](../../src/queues/sp_access/verus/history.rs)
 identifies the physical atomic word and the exact write stamp. The
 [arithmetic lemma](../../src/queues/verus/ticket_period.rs) proves that equal
@@ -182,55 +192,48 @@ ticket wraps, and chunk resizes.
   tail write `t_unfrozen` recorded in
   [boundary.rs](../../src/queues/core/storage/boundary.rs) and
   [growing_handoff.rs](../../src/queues/core/assembly/growing_handoff.rs).
-  `QueueWord::mp_publish_head_shared` (`live_ops.rs`) executes the checked
-  Release head store directly against `LiveShared<T, S>`. Sole-consumer slot
-  consumption and frozen-`LINK` generation crossing run through
-  [chunk/slot_link/mp_consume.rs](../../src/queues/chunk/slot_link/mp_consume.rs),
-  [core/assembly/mp_consume.rs](../../src/queues/core/assembly/mp_consume.rs),
-  and crate-internal `Consumer::mp_consume_and_publish_head`
-  (`multi_producer.rs`), advancing `head_pos > 0` and retiring consumed slots
-  without external producer `TailRead` scaffolding. In parallel, the stationary
-  bounded multi-producer proof (`src/queues/verus/bounded_mp/`,
-  `src/queues/core/{mp_reserve,sc_consume}.rs`,
-  `src/queues/queue/role_types/{mpmc_ops,spsc_drain}.rs`, discharging
-  `src/pool/queue_boundary.rs`) closes the pool-facing bounded multi-producer
-  consumer and producer bridge under the per-observation bounds in the
-  [trusted wrappers](../../src/queues/sp_access/native/counter_limits.rs).
-  Public operations use the
-  live protocol to follow LINK and retire the old generation. The
-  [consumer proof](concurrent-consumers.md) distinguishes a busy consumer,
-  an observed vacancy, and a publication at the current position. Returning
-  the old chunk for [reuse](chunk-reuse.md) remains best effort.
-- **Renewable sliding-floor cycle budget and crate-root session lifecycle.** The
-  [cycle budget machine](../../src/queues/sp_access/verus/multi_producer/cycle_budget.rs)
-  is a proven `tokenized_state_machine!` with no `axiom fn`s and no lifetime
-  operation cap. It maintains a sliding logical floor below the tail and below
-  every active observer's recorded head floor, granting reusable
-  `CountToken` budget (`CycleBudgetTok`) whenever active observers advance
-  (`advance_observer_with_head`) and the floor slides forward
-  (`slide_cycle_floor_sole`, `slide_cycle_floor_pair`). Through the crate-root
-  session types (`MpLiveSession`, `MpCycleBudget`, `MpCycleObserver`,
-  `MpObserverShare`, `MpHeadObservation`, `MpConsumerHead`), external callers
-  can sample heads (`observe_head_from_consumer`, `Producer::mp_observe_head`),
-  advance observers, slide the floor with sole or pair quorum to mint positive
-  replenished budget (`MpCycleBudget::join` / `join_for`), enter peers at any
-  floor `>= 0` (`enter_peer_observer`, `enter_peer_observer_at_head`), and
-  retire/reclaim peer observer shares (`leave_observer`,
-  `reclaim_observer_share`) with zero runtime overhead.
-- **Authenticated publication log and cross-call FIFO ordering.** `LiveShared<T, S>`
-  maintains an append-only authenticated publication log (`PubLog<T>`) mapping
-  each published logical slot position to `(pos, gen, mark_id, item, pub_view)`
-  alongside linear per-position uniqueness tokens (`pub_slots`
-  `UniqueElementToken`) and call-start tail lower bounds (`StartBound`) minted
-  at each winning `commit_claim` / `commit_freeze`. `MpOfferReceipt` and
-  `MpFillReceipt` carry these authenticated proofs without exposing internal
-  `Published` custody and without adding call-site arguments to
-  `Producer::{offer, fill}`. `MpLiveSession` exposes cross-call FIFO ordering
-  (`fifo_order_offer_offer`, `fifo_order_offer_fill`, `fifo_order_fill_offer`,
-  `fifo_order_fill_fill`), concurrent position distinctness
-  (`distinct_offer_positions`), per-position payload agreement
-  (`published_item_unique`), and budget/backlog upper bounds
-  (`offer_position_budget_bound`).
+  The [core caller](../../tests/unit/queues/core/mp_live.rs) takes a
+  published item, crosses a link and publishes the new head through
+  [the slot operation](../../src/queues/chunk/slot_link/mp_consume.rs),
+  [the consumer assembly](../../src/queues/core/assembly/mp_consume.rs)
+  and the release store in `QueueWord::mp_publish_head_shared`.
+  The public [single-consumer](../../src/queues/queue/spsc.rs)
+  and [multi-consumer](../../src/queues/queue/mpmc.rs) operations use the
+  [consumer loop](../../src/queues/core/assembly/single_consumer.rs).
+  An unpublished front prevents access to later items. Following a
+  link may retire a chunk even when the next slot is empty. Peek leaves
+  the logical head unchanged. Poll advances it by one on success. A
+  drain releases each batch after the callbacks for that batch. See
+  [consumer claims](concurrent-consumers.md) and
+  [best-effort recycling](chunk-reuse.md).
+- **Renewing the counter window.** The
+  [counter budget](../../src/queues/sp_access/verus/multi_producer/cycle_budget.rs)
+  keeps a shared floor below the tail and each producer's observed
+  head. The floor can advance after a single observer or a pair
+  accounting for all observer shares acquires the new head. The
+  advance restores that many units of credit. A producer can bring
+  in a peer at the new floor, retire its share and recover the share
+  when they rejoin. The [session](../../src/queues/queue/role_types/multi_producer/session.rs)
+  accepts a head observation returned by a successful public poll.
+  Reading the head directly on a producer is internal to the crate.
+- **FIFO across calls.** A successful reservation assigns a contiguous
+  interval of positions. An offer uses one position. An accepted fill
+  prefix can span several intervals, with other producers between
+  them. At publication the queue records the generation, position,
+  item and publication view. Two equal items at different positions
+  remain distinct. The item at one position cannot change.
+  If the second call starts with the first call's completion visible,
+  all positions accepted by the first precede every position accepted
+  by the second. This holds for any two offers, two fills, or one of
+  each in either order. Independent calls get disjoint positions and
+  can interleave. A later position may be published first.
+- **Removal order.** A successful consumer claim starts at the
+  released head. Two consumers cannot remove the same occurrence.
+  Each shared drain visits increasing positions. Another consumer
+  can take items between its batches. A failed claim can report busy.
+  A consumer holding the exclusive claim across batches and observing
+  the entire published prefix drains it in position order up to the
+  requested limit. An observed gap ends the current drain.
 - **Chunk retention and pre-reopen resize split.** `LiveShared<T, S>` retains
   every prior generation in its generation map (`generations`) alongside the
   [generation ledger](../../src/queues/sp_access/verus/multi_producer/custody.rs),
@@ -270,8 +273,8 @@ ticket wraps, and chunk resizes.
     termination measure (`decreases incoming.len() - drain.cursor()`), consume
     contiguous prefixes through
     [vec_prefix.rs](../../src/queues/vec_prefix.rs) and
-    [mp_batch.rs](../../src/queues/core/storage/mp_batch.rs), prove strict
-    global FIFO ordering across batches and resizes
+    [mp_batch.rs](../../src/queues/core/storage/mp_batch.rs), prove that the
+    positions of the accepted input increase across batches and resizes
     (`slot_position(i) < slot_position(j)` for `i < j`), drain the entire
     input vector on normal return of an unbounded queue, and restore the exact
     unconsumed suffix with unchanged capacity on bounded refusal.
@@ -287,8 +290,8 @@ ticket wraps, and chunk resizes.
     the head observation. Another consumer can free space before the call
     returns. A short fill records the same pair of observations after its
     accepted prefix. An empty input produces no refusal receipt.
-  - With concurrent consumers, the proof reserves enough credit for the
-    whole input. A bounded caller can instead borrow the single consumer
+  - For a growing queue or a bounded queue with concurrent consumption,
+    the proof reserves enough credit for the whole input. A bounded caller can instead borrow the single consumer
     or hold its exclusive checkout for the entire fill. The published
     head then stays at counter position H. Every observed epoch, including
     a renewal, is at most H plus the requested capacity in counter units.
@@ -331,13 +334,16 @@ ticket wraps, and chunk resizes.
   - [mp_custody.rs](../../tests/unit/queues/core/mp_custody.rs) retains the
     single-generation custody, multi-entry batch, signed wrap, and serial
     resize checks.
-  - [queue_checkout.rs](../../tests/unit/queue_checkout.rs) imports only the
-    crate-root `crate::queues::*` surface and verifies `offer`, `fill`,
-    cross-call FIFO ordering (`offer->offer`, `offer->fill`, `fill->offer`,
-    `fill->fill`), concurrent position distinctness, payload uniqueness,
-    positive budget replenishment via sole and pair quorum, post-slide peer
-    observer entry, and observer share reclamation on both `MpmcQueue<u64>`
-    and `PointerMpmcQueue<T>`.
+  - The [handle callers](../../tests/unit/queue_checkout.rs) use two
+    producers and a reserved consumer. On tagged slots, successive
+    polls remove two equal values at distinct positions. A sole
+    observer and then a pair recover exactly two counter units each.
+    On compact slots a poll takes the first offer. Two fills with a
+    third offer between them follow the second offer. The next drain
+    delivers that second offer, both items of the first fill, the
+    intervening offer and both items of the last fill. The released
+    head is at position seven. Both callers check all four ordered
+    pairs of producer operations.
 
 ## Status of producer and consumer obligations
 
@@ -346,8 +352,8 @@ ticket wraps, and chunk resizes.
 | `producer_state` and `LiveShared` startup | `Core::start_mp` (`activation.rs`), `start_live_growing` / `start_live_bounded` (`live.rs`), `Queue::start_live_mp_*` (`session.rs`) | verified for growing and bounded construction and handle issuance |
 | Window bounds (`0 < window <= 2 * (MAX_SIZE - 1)`, even) and `slots == ring_slots()` | `Config::valid_credit_window` (`core_config.rs`), `slots_are_power_of_two` (`queue_utils.rs`), `live_mp_ready` (`mp_reserve.rs`) | verified on `Core::{mp_reserve, mp_offer, mp_fill}` and `Producer<T, Multi, S>::{offer, fill}` |
 | Generation ledger, active generation, and retained prior generations across loops and resizes | `LiveShared<T, S>` (`live.rs`, `live_transitions.rs`) | verified across arbitrary claims, renewals, and chunk resizes |
-| Per-observation no-wrap bounds and positive replenishment across sole/pair quorum | Renewable sliding-floor `cycle_budget.rs`, `MpCycleObserver`, `MpCycleBudget::{join, join_for}`, `slide_cycle_floor_{sole,pair}` | verified across unbounded and bounded loops, including post-slide peer entry and share reclamation |
+| Counter observations and renewal | [Counter budget](../../src/queues/sp_access/verus/multi_producer/cycle_budget.rs) and [handle callers](../../tests/unit/queue_checkout.rs) | A sole observer or a pair can recover credit. The live proof normally requires credit for the whole input. A held bounded head limits the required amount. |
 | Allocation, pre-reopen successor split, LINK publication, resizer first-slot claim, and recycler `take` restoration | `Growing::mp_resize` (`mp_resize.rs`), `mp_freeze_shared` / `mp_install_shared` / `mp_finish_shared` (`live_ops.rs`) | verified end-to-end inside `Core::mp_reserve` |
-| Exact within-call and cross-call FIFO ordering, concurrent position distinctness, payload uniqueness, unbounded acceptance, bounded `Err(item)` and suffix/capacity preservation | `Core::{mp_offer, mp_fill}` (`mp_reserve.rs`), `Producer<T, Multi, S>::{offer, fill}` (`multi_producer.rs`), `PubLog` / `StartBound` (`live.rs`, `session.rs`) | verified for both `TaggedSlot<T>` and `PointerSlot<T>`, including external crate-root callers (`queue_checkout.rs`) |
-| `head_append_keeps`, `mp_publish_head_shared`, sole-consumer slot consumption, frozen-`LINK` crossing, and second-round bounded ring wrap | `head_cover.rs`, `live_ops.rs`, `chunk/slot_link/mp_consume.rs`, `core/assembly/mp_consume.rs`, `Consumer::mp_consume_and_publish_head` | verified in `mp_live.rs` and `queue_checkout.rs`. [Public consumer clients](../../tests/unit/mpmc_consumer_client.rs) also check reads and ordered drains across LINK |
+| Producer results on normal return | [Reservation loop](../../src/queues/core/assembly/mp_reserve.rs) and [session](../../src/queues/queue/role_types/multi_producer/session.rs) | Positions increase within each fill. Handoffs order calls. Independent calls can interleave. Growing queues accept all input. A bounded refusal preserves the item or exact suffix and vector capacity. |
+| Consumer order | [Public callers](../../tests/unit/mpmc_consumer_client.rs) and [core caller](../../tests/unit/queues/core/mp_live.rs) | Each occurrence can be removed once. A shared drain may have gaps between batches. A reserved drain with the next prefix visible delivers it in order up to its limit. The core caller also crosses a link and reuses a fixed ring. |
 | `std::hint::spin_loop` changes no ghost state | trusted specification, `sp_access/verus/specifications.rs` | trusted |
