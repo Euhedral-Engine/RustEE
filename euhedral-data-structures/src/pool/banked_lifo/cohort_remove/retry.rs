@@ -62,6 +62,8 @@ impl BankedLifo {
     pub(in crate::pool::banked_lifo) fn pop_cohort(&self, head: &LifoHead) -> Option<u32> {
         proof_decl! {
             let ghost entered = view@;
+            let tracked mut pins = super::super::pin::growth::PopJournal::new(self);
+            let ghost mut captured = Seq::empty();
             let tracked mut losses = Map::tracked_empty();
             let ghost mut observed = Map::empty();
             let ghost mut admissions = (losses, observed, view@, None);
@@ -73,15 +75,18 @@ impl BankedLifo {
             invariant
                 entered == old(view)@,
                 head.awaiting_admission(losses, view@),
+                pins.matches(self, captured),
                 old(access).private() && old(access).count(head.fast.tagged.actor_registration().1) == 0
                     ==> losses.len() == 0,
                 super::super::cohort_admission::recorded_losses(losses, observed),
                 view@.contains(entered),
                 self.cohort_pop_ready(head, *ready, *cohort, *mark, *roster, link_ns, view@),
             invariant_except_break
+                captured.len() == 0,
                 *access == *old(access),
                 access.valid(), access.id() == self.slot_actor_id(),
             ensures
+                pins.matches(self, captured), captured.len() == 1,
                 head.has_admission(admissions, true),
                 immediate.is_some() ==> self.reserved_candidate(immediate.unwrap()),
                 retained_opt.is_some() && retained_opt.unwrap().valid(self, head, epoch_id, view@),
@@ -95,7 +100,7 @@ impl BankedLifo {
             }
             let step = {
                 proof_with! { Tracked(&mut *view), Tracked(ready), Tracked(cohort), Tracked(mark),
-                Tracked(roster), Ghost(link_ns), Tracked(&mut *access) => Tracked(attempt) }
+                Tracked(roster), Ghost(link_ns), Tracked(&mut *access), Tracked(&mut pins) => Tracked(attempt) }
                 self.try_admit_pop(head)
             };
             match step {
@@ -104,7 +109,9 @@ impl BankedLifo {
                         proof_decl! {
                             head.project_cohort(self, link_ns);
                             head.project_cohort_location();
+                            let ghost trials = pins.report(self, captured);
                             let tracked outcome = CohortPop {
+                                trials,
                                 admissions: (losses, observed, before, None), immediate: None, installed: None,
                                 attempts: super::super::cohort_admission::progress::no_delays(),
                                 empty: attempt.empty, custody: None, update: None,
@@ -125,7 +132,9 @@ impl BankedLifo {
                 AdmitStep::Removed(top) => {
                     return {
                         proof_decl! {
+                            let ghost trials = pins.report(self, captured.push(attempt.trial));
                             let tracked outcome = CohortPop {
+                                trials,
                                 admissions: (losses, observed, before, attempt.admission_cas), immediate: None,
                                 installed: attempt.candidate, attempts: super::super::cohort_admission::progress::no_delays(),
                                 empty: None, custody: attempt.removed, update: attempt.update,
@@ -141,6 +150,7 @@ impl BankedLifo {
                         head.preserve_losses(losses, before, view@);
                         admissions = (losses, observed, before, attempt.admission_cas);
                         immediate = attempt.candidate;
+                        captured = captured.push(attempt.trial);
                         retained_opt = attempt.retained;
                     }
                     epoch_id = id;
@@ -167,10 +177,12 @@ impl BankedLifo {
                 old(access).private() ==> old(access).count(head.fast.tagged.actor_registration().1) > 0,
                 old(access).advanced(*access, head.fast.tagged.actor_registration().1, -1int),
             invariant_except_break
+                pins.matches(self, captured), captured.len() == attempts + 1,
                 state.valid(self, head, epoch_id, view@),
                 self.ordered_prefix(head, prefix),
                 super::super::cohort_admission::progress::retries(prefix) == attempts,
             ensures
+                pins.matches(self, captured), captured.len() == attempts + 2,
                 detached_opt.is_some()
                     && detached_opt.unwrap().valid(self, head, epoch_id, view@)
                     && detached_opt.unwrap().cursor_visible(view@),
@@ -182,9 +194,10 @@ impl BankedLifo {
             }
             let step = {
                 proof_with! { Tracked(&mut *view), Tracked(ready), Tracked(cohort), Tracked(mark),
-                Tracked(roster), Tracked(state), Ghost(link_ns), Tracked(&prefix) => Tracked(attempt) }
+                Tracked(roster), Tracked(state), Ghost(link_ns), Tracked(&prefix), Tracked(&mut pins) => Tracked(attempt) }
                 self.try_retry_pop(head, epoch_id)
             };
+            proof! { captured = captured.push(attempt.trial); }
             match step {
                 RetryStep::Retry => {
                     proof! {
@@ -209,7 +222,9 @@ impl BankedLifo {
                 RetryStep::Removed(top) => {
                     return {
                         proof_decl! {
+                            let ghost trials = pins.report(self, captured);
                             let tracked outcome = CohortPop {
+                                trials,
                                 admissions, immediate, attempts: history, installed: attempt.candidate,
                                 empty: None, custody: attempt.removed, update: attempt.update,
                             };
@@ -233,7 +248,9 @@ impl BankedLifo {
         proof_decl! {
             let tracked custody = (finished.owner, finished.actors.0, finished.actors.1);
             let ghost update = PopUpdate::Cursor(epoch_id, finished.cursor, finished.before_word, finished.after_word);
+            let ghost trials = pins.report(self, captured);
             let tracked outcome = CohortPop {
+                trials,
                 admissions, immediate, attempts: history, installed: None,
                 empty: None, custody: Some(custody), update: Some(update),
             };

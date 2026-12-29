@@ -5,21 +5,99 @@ use super::candidate_install::project_compared_root;
 use super::departure::follows_root;
 use super::{
     CohortHeld, Key, advance_cohort, chain_at_pair, cohort_encoding, cohort_valid,
-    project_unreserved,
+    project_unreserved, recover_chain,
 };
 use crate::pool::banked_lifo::tagged::{Contents, TagPred};
 use crate::pool::banked_lifo::trusted::root_records::{
-    CohortCas, CohortRecords, exact_debt, registered_epoch, registered_publication,
+    CohortAction, CohortCas, CohortRecords, RootProposal, exact_debt, registered_epoch,
+    registered_publication,
 };
 use crate::pool::banked_lifo::trusted::slot_actors::{records_order, registered_roster};
 use crate::pool::banked_lifo::trusted::{CohortRoots, EpochRegistration};
 use crate::pool::banked_lifo::word::UNINITIALIZED;
-use crate::pool::trusted::history::last_of;
+use crate::pool::trusted::history::{advance, last_of};
+use euhedral_weak_memory::atomic_weak::update_success;
 use euhedral_weak_memory::atomic_weak::{AtomicPointsTo, UpdateData, store_insert_history};
+use euhedral_weak_memory::thread_view::ThreadView;
 use vstd::invariant::InvariantPredicate;
 use vstd::prelude::*;
 
 verus! {
+
+/// A winning CAS read the latest cohort message. Decode its chain,
+/// budget and record against one timestamp before transferring ownership.
+pub(in crate::pool::banked_lifo::tagged::cohort) proof fn recover_previous(
+    key: Key, before: AtomicPointsTo<u64>, after: AtomicPointsTo<u64>, preceding: CohortHeld,
+    previous: (u32, usize), expected: u64, new: u64, step: UpdateData, caller: ThreadView, result: ThreadView,
+)
+    requires
+        cohort_valid(key, (before, preceding)), expected != UNINITIALIZED,
+        cohort_encoding(key.2).valid(previous.0, previous.1),
+        cohort_encoding(key.2).word(previous.0, previous.1) == expected,
+        update_success(before, after, caller, result, expected, new, core::sync::atomic::Ordering::AcqRel, step),
+    ensures
+        step.load_timestamp == last_of(before, key.8), result == step.store_message_view,
+        before.hist().is_max_timestamp(step.load_timestamp), after.hist().is_max_timestamp(step.load_timestamp + 1),
+        before.loc() == after.loc(), after.hist().value(step.load_timestamp + 1) == new,
+        crate::pool::trusted::history::contiguous(after.hist(), key.8, step.load_timestamp + 1),
+        result.contains(step.load_message_view), result.contains(caller),
+        result.contains(step.intermediate_thread_view),
+        {
+            let chain = preceding.0.0.value().unwrap();
+            let records = preceding.1.value();
+            let encoding = cohort_encoding(key.2);
+            &&& records.matches(encoding, key.10.0, previous.1)
+            &&& records.budget_matches_pair(encoding, previous, step.load_message_view)
+            &&& chain_at_pair(key, chain, records, previous, step.load_message_view)
+            &&& chain.unreserved() == previous.0
+        },
+{
+    let last = last_of(before, key.8);
+    advance(before, after, key.8, last, expected, new, step);
+    let chain = preceding.0.0.value().unwrap();
+    let records = preceding.1.value();
+    let encoding = cohort_encoding(key.2);
+    records.recover_match(encoding, key.10.0, expected, previous);
+    records.recover_budget(encoding, expected, previous, step.load_message_view);
+    recover_chain(key, chain, records, expected, previous, step.load_message_view);
+    project_unreserved(key, chain, records, previous, step.load_message_view);
+    ThreadView::contains_strict_contains(step.store_message_view, step.load_message_view);
+    ThreadView::contains_strict_contains(result, step.intermediate_thread_view);
+    ThreadView::contains_trans(result, step.intermediate_thread_view, caller);
+    if result != step.store_message_view { ThreadView::contains_anti_sym(result, step.store_message_view); }
+}
+
+/// A pushed candidate must identify its actual predecessor at the
+/// same physical comparison, including inline roots with no record.
+pub(in crate::pool::banked_lifo::tagged::cohort) proof fn recover_predecessor(
+    key: Key, prior: CohortRecords, previous: (u32, usize), next: (u32, usize), proposal: Option<RootProposal>,
+    install: crate::pool::banked_lifo::trusted::debt_calls::DebtInstall,
+)
+    requires
+        install.encoding == cohort_encoding(key.2),
+        install.available == previous.0, install.previous == previous.1,
+        install.previous_origin == if prior.root.is_some() {
+            Some((prior.root.unwrap(), prior.publication().unwrap()))
+        } else { None },
+        install.encoding.wf(), install.encoding.valid(previous.0, previous.1),
+        install.encoding.valid(next.0, next.1), previous.1 != install.encoding.empty_id(),
+        prior.matches(install.encoding, key.10.0, previous.1),
+        prior.seen(install.event.load_message_view),
+        CohortRecords::proposed_root(install.encoding, previous, next, key.10.0, CohortAction::Push,
+            proposal, install.entered, key.13),
+        proposal.is_some(), install.finished.contains(install.entered),
+        install.event.success_order == core::sync::atomic::Ordering::AcqRel,
+        install.event.failure_order == Some(core::sync::atomic::Ordering::Acquire),
+        install.event.weak == Some(false), install.before.loc() == install.after.loc(),
+        install.before.hist().is_max_timestamp(install.event.load_timestamp),
+        install.after.hist().is_max_timestamp(install.event.load_timestamp + 1),
+        update_success(install.before, install.after, install.entered, install.finished,
+            install.encoding.word(previous.0, previous.1), install.encoding.word(next.0, next.1),
+            core::sync::atomic::Ordering::AcqRel, install.event),
+    ensures install.witnessed(proposal.unwrap().0.value()),
+{
+    ThreadView::contains_trans(install.finished, install.entered, proposal.unwrap().0.value().view);
+}
 
 /// A cohort exchange retains the selector and replaces only the cohort state and roster.
 pub(in crate::pool::banked_lifo::tagged::cohort) proof fn preserve_selector(

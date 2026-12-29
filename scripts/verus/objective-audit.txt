@@ -159,6 +159,8 @@ euhedral-data-structures/src/pool/banked_lifo/verus/record.rs FieldState objecti
 euhedral-data-structures/src/pool/banked_lifo/verus/record.rs FieldWrites objective
 euhedral-data-structures/src/pool/banked_lifo/verus/record.rs VacantRecord objective
 euhedral-data-structures/src/pool/banked_lifo/verus/refs_history.rs CountObservation objective
+euhedral-data-structures/src/pool/banked_lifo/pin/proof/verus.rs PopJournal objective
+euhedral-data-structures/src/pool/banked_lifo/verus/refs_history.rs PinHistory objective
 euhedral-data-structures/src/pool/banked_lifo/verus/refs_history.rs PinLoad objective
 euhedral-data-structures/src/pool/banked_lifo/verus/refs_history.rs PinUpdate objective
 euhedral-data-structures/src/pool/banked_lifo/verus/refs_history.rs RawRecordPin objective

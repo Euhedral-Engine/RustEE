@@ -7,6 +7,7 @@ use super::super::cohort_detached::CursorStep;
 use super::super::dispatch::SlotCustody;
 use super::super::encoding::FIRST_EPOCH;
 use super::super::epoch::Epoch;
+use super::super::pin::growth::{self, TrialRow};
 use super::super::trusted::backings::{MemberId, MemberKey, MemberMode};
 use super::super::trusted::epoch_refs::EpochLifetime;
 use super::super::trusted::epoch_word::EpochAccess;
@@ -191,6 +192,7 @@ impl PopUpdate {
 }
 
 pub(super) tracked struct AdmitOutcome<'a> {
+    pub ghost trial: TrialRow,
     pub ghost admission_cas: Option<Success>,
     pub ghost candidate: Option<Candidate>,
     pub tracked loss: Option<super::super::cohort_admission::AdmissionLoss>,
@@ -201,6 +203,7 @@ pub(super) tracked struct AdmitOutcome<'a> {
 }
 
 pub(super) tracked struct RetryOutcome<'a> {
+    pub ghost trial: TrialRow,
     pub ghost candidate: Option<Candidate>,
     pub tracked delay: Option<crate::pool::banked_lifo::cohort_admission::progress::Delay>,
     pub tracked removed: Option<SlotCustody>,
@@ -209,6 +212,7 @@ pub(super) tracked struct RetryOutcome<'a> {
 }
 
 pub(in crate::pool::banked_lifo) tracked struct CohortPop {
+    pub ghost trials: Seq<TrialRow>,
     pub ghost admissions: Admissions,
     pub ghost immediate: Option<Candidate>,
     pub ghost installed: Option<Candidate>,
@@ -221,6 +225,13 @@ pub(in crate::pool::banked_lifo) tracked struct CohortPop {
 impl CohortPop {
     pub(in crate::pool::banked_lifo) open spec fn progress(self, lifo: &BankedLifo, head: &LifoHead) -> bool {
         let won = self.update.is_some() && self.update.unwrap().comparison().is_some();
+        let retries = super::super::cohort_admission::progress::retries(self.attempts.0);
+        &&& growth::records(lifo, self.trials)
+        &&& if self.update.is_none() {
+            self.trials.len() == 0
+        } else {
+            retries + 1 <= self.trials.len() <= retries + 2
+        }
         &&& head.has_admission(self.admissions, self.update.is_some())
         &&& self.immediate.is_some() ==> lifo.reserved_candidate(self.immediate.unwrap())
         &&& self.installed.is_some() == won

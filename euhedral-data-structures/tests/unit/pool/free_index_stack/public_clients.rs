@@ -40,6 +40,8 @@ pub(super) fn private_empty_word_boundary_reuse()
     proof! {
         assert(first_pop.is_none());
         assert(pop_empty_receipt.removed().is_none());
+        let no_pin = stack.account_pop_pin(namespace, first_pop, entered, view@, pop_empty_receipt, 0);
+        assert(no_pin.is_none() && stack.pop_pin_losses(pop_empty_receipt, 0) == (0nat, 0nat));
         let event = stack.account_reader_delays(namespace, first_pop, entered, view@, pop_empty_receipt);
         let (lost, outside) = stack.reader_delays(pop_empty_receipt);
         let (visits, retries, tagged) = stack.reader_visits(pop_empty_receipt);
@@ -77,12 +79,24 @@ pub(super) fn private_empty_word_boundary_reuse()
     proof! {
         assert(bottom);
         stack.account_selector_change(3, prior, view@, accepted);
+        let gain = stack.account_pin(namespace, 3, prior, view@, accepted, 0);
+        let (proposals, losses) = stack.pin_losses(accepted, 0);
+        assert(proposals == if stack.selector_change(accepted).5 { accepted.publication_delays().0 + 1 } else { 0nat });
+        assert(losses <= 73 * proposals || gain.is_some());
+        if gain.is_some() {
+            assert(stack.outside_growth(accepted, 0, gain.unwrap()));
+        }
         let (before, after, step, entered, exited, switched, n, outside) = stack.selector_change(accepted);
         assert(n == 1 && !outside);
         assert(before.loc() == stack.identity().0 && after.loc() == stack.identity().0);
         let at = step.load_timestamp;
         assert(after.hist().value(at) != after.hist().value(at + 1));
+        stack.account_birth(3, prior, view@, accepted);
         if switched {
+            assert(stack.matched_birth(accepted).is_some());
+            let (published, birth, row, matched) = stack.matched_birth(accepted).unwrap();
+            assert(matched && row + 1 == proposals);
+            assert(published.hist().is_max_timestamp(birth) && published.hist().value(birth) > 0);
             assert(view@.contains(step.store_message_view));
         } else {
             assert(entered.contains(prior) && view@.contains(exited));
@@ -100,7 +114,7 @@ pub(super) fn private_empty_word_boundary_reuse()
         assert(!access.checked_out(65));
         assert(!access.all_checked_out(70));
     }
-    proof_decl! { let tracked pop_hit_receipt; }
+    proof_decl! { let tracked pop_hit_receipt; let ghost pop_start = view@; }
     let second_pop = {
         proof_with! { Ghost(namespace), Tracked(&mut view), Tracked(&mut access), Tracked(&start) => Tracked(pop_hit_receipt) }
         stack.pop()
@@ -109,6 +123,11 @@ pub(super) fn private_empty_word_boundary_reuse()
         assert(second_pop.is_some());
         let popped_idx = second_pop.unwrap();
         assert(popped_idx == 65);
+        let gain = stack.account_pop_pin(namespace, second_pop, pop_start, view@, pop_hit_receipt, 1);
+        let (proposals, comparisons) = stack.pop_pin_losses(pop_hit_receipt, 1);
+        assert(proposals == 0 <==> stack.reader_visits(pop_hit_receipt).2);
+        assert(comparisons <= 73 * proposals || gain.is_some());
+        if gain.is_some() { assert(stack.outside_pop_growth(pop_hit_receipt, 1, gain.unwrap())); }
         assert(access.checked_out(65));
         assert(pop_hit_receipt.checked_out_before() == Some(false));
         assert(pop_hit_receipt.word_location() == Some(stack.bitmap_word_location(65)));
@@ -286,6 +305,16 @@ pub(super) fn checkout_between_accepted_returns(
         let (steps, limit, outside) = stack.publication_checkout_progress(first_receipt, first_out, checkout);
         assert(limit == 1_500);
         assert(steps <= limit || outside);
+        let growth = stack.account_pins(namespace, idx, first_in, first_out, first_receipt,
+            popped, checkout_in, view@, checkout);
+        let (n, failures) = stack.pin_totals(first_receipt, first_out, checkout);
+        assert(n == stack.pin_losses(first_receipt, 0).0 + stack.pop_pin_losses(checkout, 0).0);
+        assert(n <= steps + 4 && (n <= 1_504 || outside));
+        assert(failures <= (stack.slots() + 3) * n * n || growth.is_some());
+        if growth.is_some() {
+            assert(growth.unwrap().0 < n);
+            assert(stack.unmatched_growth(first_receipt, first_out, checkout, growth.unwrap()));
+        }
         if outside {
             assert(event.is_some());
             let (inventory, at) = event.unwrap();

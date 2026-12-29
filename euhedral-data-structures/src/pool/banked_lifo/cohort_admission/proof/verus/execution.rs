@@ -8,6 +8,7 @@ use super::system::{
     reports_edits, reserved, retry_limit, successful, system_progress, through, wrote,
 };
 use crate::pool::banked_lifo::cohort_admission::AdmissionLoss;
+use crate::pool::banked_lifo::pin::growth::{self, TrialRow};
 use crate::pool::banked_lifo::trusted::inventory::bitmap_inventory;
 use crate::pool::banked_lifo::trusted::root_records::CohortMessage;
 use crate::pool::banked_lifo::{BankedLifo, LifoHead};
@@ -20,6 +21,7 @@ verus! {
 /// A receipt keeps that reservation even if its slot has been reused.
 pub(in crate::pool::banked_lifo) ghost struct Call {
     pub head: LifoHead,
+    pub trials: Seq<TrialRow>,
     pub admission: Admissions,
     pub attempts: (Flights, Map<nat, CohortMessage>),
     pub immediate: Option<Candidate>,
@@ -105,6 +107,11 @@ proof fn account_births(rows: Seq<CallRow>, sample: Samples, epoch: bool)
 }
 
 impl Call {
+    pub(in crate::pool::banked_lifo) open spec fn covers_trials(self, stack: BankedLifo) -> bool {
+        &&& growth::records(&stack, self.trials)
+        &&& self.trials.len() <= retries(self.attempts.0) + 2
+    }
+
     pub(in crate::pool::banked_lifo) open spec fn valid(self, stack: BankedLifo) -> bool {
         &&& self.head.has_admission(self.admission, self.admission.3.is_some())
         &&& stack.bounds_delays(&self.head, self.attempts, retries(self.attempts.0))
@@ -387,13 +394,14 @@ impl Call {
 /// selector and bitmap loss from this invocation.
 pub(in crate::pool::banked_lifo) proof fn start_push(
     stack: BankedLifo, head: LifoHead, attempts: (Flights, Map<nat, CohortMessage>),
-    entered: euhedral_weak_memory::thread_view::ThreadView,
+    entered: euhedral_weak_memory::thread_view::ThreadView, trials: Seq<TrialRow>,
 ) -> (active: Call)
     requires stack.bounds_delays(&head, attempts, retries(attempts.0)),
-    ensures active.starting(stack, head), active.attempts == attempts,
+        trials.len() == retries(attempts.0), growth::records(&stack, trials),
+    ensures active.starting(stack, head), active.attempts == attempts, active.trials == trials, active.covers_trials(stack),
 {
     Call {
-        head, admission: (Map::empty(), Map::empty(), entered, None), attempts,
+        head, admission: (Map::empty(), Map::empty(), entered, None), attempts, trials,
         immediate: None, current: None, installation: None, returned: false,
     }
 }

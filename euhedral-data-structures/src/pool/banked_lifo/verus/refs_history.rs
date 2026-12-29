@@ -1,6 +1,7 @@
 // verus: proven
 //! History regions for private reference counts that can be reused.
 
+use super::super::banks::intervals;
 use super::super::references::ReferenceCount;
 use super::super::references::pin_limit;
 use super::metadata::MetadataKey;
@@ -14,6 +15,7 @@ use euhedral_weak_memory::atomic_weak::group_view_history;
 use euhedral_weak_memory::atomic_weak::load_relaxed;
 use euhedral_weak_memory::atomic_weak::load_timestamp_in_view;
 use euhedral_weak_memory::atomic_weak::store_insert_history;
+use euhedral_weak_memory::atomic_weak::update_fail;
 use euhedral_weak_memory::atomic_weak::update_success;
 use euhedral_weak_memory::thread_view::ThreadView;
 use verus_state_machines_macros::tokenized_state_machine;
@@ -202,7 +204,135 @@ impl PinUpdate {
     }
 }
 
+/// Each refusal retains both count-log observations until the terminal
+/// comparison or zero sample rechecks them against the physical history.
+pub(in crate::pool::banked_lifo) tracked struct PinHistory {
+    pub tracked observations: Map<nat, (CountObservation, CountObservation)>,
+    pub ghost windows: intervals::Windows,
+    pub ghost losses: Seq<PinUpdate>,
+}
+
+impl PinHistory {
+    pub(in crate::pool::banked_lifo) proof fn new(log: InstanceId, loc: CellId) -> (tracked history: Self)
+        ensures history.valid(log, loc), history.windows.len() == 0, history.losses == Seq::empty(),
+    {
+        reveal(PinHistory::valid);
+        intervals::fresh();
+        let tracked history = PinHistory { observations: Map::tracked_empty(), windows: Seq::empty(), losses: Seq::empty() };
+        assert(history.observations.dom() =~= Set::<nat>::range(0, 0));
+        history
+    }
+
+    #[verifier::opaque]
+    pub(in crate::pool::banked_lifo) open spec fn valid(self, log: InstanceId, loc: CellId) -> bool {
+        &&& intervals::ordered(self.windows) && self.losses.len() == self.windows.len()
+        &&& self.observations.dom() == Set::<nat>::range(0, self.windows.len())
+        &&& forall|i: nat| i < self.windows.len() ==> {
+            let (prior, next) = #[trigger] self.observations[i];
+            let loss = self.losses[i as int];
+            &&& prior.witnessed(log, loc) && next.witnessed(log, loc)
+            &&& self.windows[i as int] == ((prior.at(), prior.count()), (next.at(), next.count()))
+            &&& loss.failed(prior, next, loc)
+        }
+    }
+
+    pub(in crate::pool::banked_lifo) proof fn lost(
+        tracked &mut self, log: InstanceId, loc: CellId,
+        tracked prior: CountObservation, tracked next: &CountObservation, step: PinUpdate,
+    )
+        requires
+            old(self).valid(log, loc), prior.witnessed(log, loc), next.witnessed(log, loc),
+            intervals::upper(old(self).windows) <= prior.at(), step.failed(prior, *next, loc),
+        ensures
+            final(self).valid(log, loc), final(self).windows.len() == old(self).windows.len() + 1,
+            intervals::upper(final(self).windows) == next.at(), final(self).losses == old(self).losses.push(step),
+    {
+        reveal(PinHistory::valid);
+        let entry = ((prior.at(), prior.count()), (next.at(), next.count()));
+        let tracked kept = CountObservation { receipt: next.receipt.clone(), point: next.point, view: next.view };
+        let i = self.windows.len();
+        intervals::append(self.windows, entry.0, entry.1);
+        self.observations.tracked_insert(i, (prior, kept));
+        self.windows = self.windows.push(entry);
+        self.losses = self.losses.push(step);
+        assert(self.observations.dom() =~= Set::<nat>::range(0, i + 1));
+        assert forall|j: nat| j < self.windows.len() implies {
+            let (left, right) = #[trigger] self.observations[j];
+            let loss = self.losses[j as int];
+            &&& left.witnessed(log, loc) && right.witnessed(log, loc)
+            &&& self.windows[j as int] == ((left.at(), left.count()), (right.at(), right.count()))
+            &&& loss.failed(left, right, loc)
+        } by {
+            if j < i {
+                assert(self.observations[j] == old(self).observations[j]);
+                assert(self.windows[j as int] == old(self).windows[j as int]);
+                assert(self.losses[j as int] == old(self).losses[j as int]);
+            }
+        }
+    }
+
+    #[verifier::opaque]
+    pub(in crate::pool::banked_lifo) open spec fn counted(self, h: AtomicHistory<u64>) -> bool {
+        let last = choose|t: nat| h.is_max_timestamp(t);
+        &&& h.is_max_timestamp(last)
+        &&& self.losses.len() <= intervals::changes(h, 0, last, true).len()
+        &&& forall|i: nat| !(#[trigger] intervals::mismatch(h, 0, last, self.windows, i))
+    }
+
+    pub(in crate::pool::banked_lifo) proof fn confirm(
+        tracked &self, tracked log: &count_log::Instance, tracked writes: &count_log::writes,
+        point: AtomicPointsTo<u64>, region: RefRegion,
+    )
+        requires
+            self.valid(log.id(), point.loc()), writes.instance_id() == log.id(),
+            writes.value() == point.hist().0, region.covers(point.hist()),
+        ensures self.counted(point.hist()),
+    {
+        reveal(PinHistory::valid);
+        reveal(PinHistory::counted);
+        let h = point.hist();
+        let last = choose|t: nat| h.is_max_timestamp(t);
+        assert(h.contains_timestamp(region.last));
+        assert(h.contains_timestamp(last));
+        assert(last == region.last);
+        assert(intervals::adjacent(h, 0, last, true));
+        if exists|i: nat| #[trigger] intervals::mismatch(h, 0, last, self.windows, i) {
+            let i = choose|i: nat| #[trigger] intervals::mismatch(h, 0, last, self.windows, i);
+            if i < self.windows.len() {
+                assert(self.observations.dom().contains(i));
+                let tracked pair = self.observations.tracked_borrow(i);
+                log.recall(pair.0.receipt.element(), writes, &pair.0.receipt);
+                log.recall(pair.1.receipt.element(), writes, &pair.1.receipt);
+                assert(h.contains_timestamp(pair.0.at()));
+                assert(h.contains_timestamp(pair.1.at()));
+                assert(false);
+            }
+        }
+        assert forall|i: int| 0 <= i < self.windows.len() implies (#[trigger] self.windows[i]).0.1 > 0 by {
+            assert(self.observations[i as nat].0.count() > 0);
+        }
+        intervals::account(h, 0, last, self.windows, true);
+    }
+}
+
+impl PinUpdate {
+    pub(in crate::pool::banked_lifo) open spec fn failed(
+        self, prior: CountObservation, next: CountObservation, loc: CellId,
+    ) -> bool {
+        &&& self.before == self.after && self.before == next.point && self.before.loc() == loc
+        &&& self.event.weak == Some(false) && self.event.success_order == Ordering::AcqRel
+        &&& self.event.failure_order == Some(Ordering::Relaxed)
+        &&& self.entered.contains(prior.view) && self.returned == next.view
+        &&& self.event.load_timestamp == next.at() && self.event.load_message_view == next.message()
+        &&& prior.count() > 0 && prior.count() != next.count() && prior.at() < next.at()
+        &&& self.before.hist().get(prior.at()) == Some((prior.count(), prior.message()))
+        &&& update_fail(self.before, self.after, self.entered, self.returned, next.count(), Ordering::Relaxed, self.event)
+    }
+}
+
 pub tracked struct RawRecordPin<'a> {
+    pub ghost history: PinHistory,
+    pub ghost failures: nat,
     pub tracked count: &'a ReferenceCount,
     pub ghost key: MetadataKey,
     pub ghost initial: PinLoad,
@@ -219,6 +349,9 @@ impl<'a> RawRecordPin<'a> {
         let first = self.initial;
         let observed = self.read.count();
         let limit = pin_limit(count.slot_catalog().1);
+        &&& self.history.valid(count.history_id(), count.loc())
+        &&& self.history.counted(step.before.hist())
+        &&& self.history.windows.len() == self.failures
         &&& count.wf()
         &&& self.count == count && self.key == count.key() && first.point.loc() == count.loc()
         &&& first.event.order == Ordering::Relaxed
@@ -310,12 +443,18 @@ pub proof fn publish_region(
         before.get_timestamp(view).is_some(),
         old.first <= before.get_timestamp(view).unwrap() < at,
         store_insert_history(before, after, count, at, message),
-    ensures new.covers(after.hist()), new.first == at, new.last == at,
+    ensures
+        new.covers(after.hist()), new.first == at, new.last == at, at > old.last,
+        after.hist().contains_timestamp((at - 1) as nat) ==> after.hist().value((at - 1) as nat) == 0,
 {
     if at <= old.last {
         assert(before.hist().contains_timestamp(at));
     }
     assert(at > old.last);
+    if after.hist().contains_timestamp((at - 1) as nat) {
+        assert(before.hist().contains_timestamp((at - 1) as nat));
+        assert(at == old.last + 1);
+    }
     assert forall|time: nat| #[trigger] after.hist().contains_timestamp(time) implies time <= at by {
         if time != at {
             assert(before.hist().contains_timestamp(time));

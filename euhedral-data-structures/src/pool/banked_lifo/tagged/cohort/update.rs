@@ -47,7 +47,9 @@ use super::verus::candidate_install::settle_compared_actors;
 #[cfg(verus_keep_ghost)]
 use super::verus::chain_edits::apply_comparison_chain;
 #[cfg(verus_keep_ghost)]
-use super::verus::comparison_history::{preserve_selector, publish_comparison};
+use super::verus::comparison_history::{
+    preserve_selector, publish_comparison, recover_predecessor, recover_previous,
+};
 #[cfg(verus_keep_ghost)]
 use super::verus::departure::follows_root;
 #[cfg(verus_keep_ghost)]
@@ -55,9 +57,9 @@ use super::verus::predecessor_debt::settle_predecessor;
 #[cfg(verus_keep_ghost)]
 use super::verus::reference_support::validate_previous_root;
 #[cfg(verus_keep_ghost)]
-use super::verus::{chain_at_pair, observed_message, recover_chain};
+use super::verus::{chain_at_pair, observed_message};
 #[cfg(verus_keep_ghost)]
-use crate::pool::trusted::history::{advance, last_of};
+use crate::pool::trusted::history::last_of;
 use core::sync::atomic::Ordering;
 #[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::atomic_weak::{update_fail, update_success};
@@ -65,9 +67,6 @@ use euhedral_weak_memory::atomic_weak::{update_fail, update_success};
 use euhedral_weak_memory::thread_view::{ThreadView, ViewSeen};
 use vstd::open_atomic_invariant;
 use vstd::prelude::*;
-
-#[cfg(verus_keep_ghost)]
-use super::verus::project_unreserved;
 
 impl TaggedHead {
     #[inline]
@@ -425,19 +424,8 @@ impl TaggedHead {
                         let encoding = cohort_encoding(self.capacity());
                         let registry = self.record_registry();
                         let key = self.invariant@.constant();
-                        let last = last_of(before, key.8);
-                        advance(before, point, key.8, last, expected, new, step);
                         let ghost preceding = ((chain, started), records);
-                        records.value().recover_match(encoding, registry, expected, previous);
-                        ThreadView::contains_strict_contains(step.store_message_view, step.load_message_view);
-                        ThreadView::contains_strict_contains(vs@, step.intermediate_thread_view);
-                        ThreadView::contains_trans(vs@, step.intermediate_thread_view, caller);
-                        assert(vs@ == step.store_message_view) by {
-                            if vs@ != step.store_message_view {
-                                ThreadView::contains_anti_sym(vs@, step.store_message_view);
-                            }
-                        }
-                        records.value().recover_budget(encoding, expected, previous, step.load_message_view);
+                        recover_previous(key, before, point, preceding, previous, expected, new, step, caller, vs@);
                         if proposal.is_some() {
                             let (right, budget, _) = proposal.unwrap();
                             budget.forward(right.value(), right.key(), key.13, next.0, caller, step.store_message_view);
@@ -448,8 +436,6 @@ impl TaggedHead {
                                 previous.0, step.load_message_view, caller, vs@);
                         }
                         let ghost previous_chain = chain.value().unwrap();
-                        recover_chain(key, previous_chain, records.value(), expected, previous, step.load_message_view);
-                        project_unreserved(key, previous_chain, records.value(), previous, step.load_message_view);
                         let tracked current_chain = self.rooted_chain.borrow().take(previous_chain, &mut chain);
                         if action == CohortAction::Clear {
                             let epoch = root_epoch(key.9, records.value().publication());
@@ -472,7 +458,7 @@ impl TaggedHead {
                         let tracked mut successor = None;
                         let tracked mut ready_actor = None;
                         if action == CohortAction::Push && previous.1 != encoding.empty_id() {
-                            let tracked proposal = draft.tracked_unwrap();
+                            let tracked predecessor_draft = draft.tracked_unwrap();
                             let prior = preceding.1.value();
                             let ghost previous_origin = if prior.root.is_some() {
                                 Some((prior.root.unwrap(), prior.publication().unwrap()))
@@ -481,9 +467,10 @@ impl TaggedHead {
                                 encoding, available: previous.0, previous: previous.1, previous_origin,
                                 before, after: point, event: step, entered: caller, finished: vs@,
                             };
+                            recover_predecessor(key, prior, previous, next, proposal, install);
                             let tracked (receipt, idle, _link) = settle_predecessor(
                                 debts, self.record_roots.borrow(), &mut records, &mut registered,
-                                proposal, retired, push_pin, escrow, catalog, install, debt_credit, escrow_credit,
+                                predecessor_draft, retired, push_pin, escrow, catalog, install, debt_credit, escrow_credit,
                             );
                             ready_actor = idle;
                             retired = None;

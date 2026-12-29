@@ -137,7 +137,9 @@ impl CohortPin<'_> {
         &&& pin.raw.is_some() == (id != FIRST_EPOCH)
         &&& pin.raw.is_some() ==> {
             let raw = pin.raw.unwrap();
+            &&& lifo.record_at(id)
             &&& raw.witnessed(lifo.records@[id as int].ref_count(), sampled, raw.terminal.returned)
+            &&& raw.count.slot_catalog().1 == lifo.capacity()
             &&& checked.contains(raw.terminal.returned)
             &&& raw.units.is_some() ==> {
                 let units = raw.units.unwrap();

@@ -5,9 +5,13 @@ use core::sync::atomic::Ordering::Relaxed;
 
 use super::BankedLifo;
 #[cfg(verus_keep_ghost)]
+mod proof;
+#[cfg(verus_keep_ghost)]
+use super::banks::intervals;
+#[cfg(verus_keep_ghost)]
 use super::references::pin_limit;
 #[cfg(verus_keep_ghost)]
-use super::trusted::refs_history::{PinLoad, PinUpdate, RawRecordPin};
+use super::trusted::refs_history::{PinHistory, PinLoad, PinUpdate, RawRecordPin};
 #[cfg(verus_keep_ghost)]
 use super::trusted::refs_model::carries_raw;
 #[cfg(verus_keep_ghost)]
@@ -18,6 +22,8 @@ use super::trusted::{RawActorRight, SlotActor, UniqueKeyValueToken};
 use euhedral_weak_memory::atomic_weak::{group_view_history, load_relaxed};
 #[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::thread_view::ViewSeen;
+#[cfg(verus_keep_ghost)]
+pub(super) use proof::verus as growth;
 use vstd::prelude::*;
 
 verus! {
@@ -77,10 +83,12 @@ impl BankedLifo {
             let ghost initial = PinLoad { point: loaded.0@.0, event: loaded.0@.1, count, returned: vs@ };
             let tracked mut observed = loaded.1;
             let ghost mut failures = 0nat;
+            let ghost mut comparisons = Seq::empty();
+            let tracked mut history = PinHistory::new(refs.history_id(), refs.loc());
         }
         #[cfg_attr(verus_keep_ghost, verus_spec(
             invariant
-                id < self.records@.len(), refs == self.records@[id as int].ref_count(), refs.wf(),
+                self.record_at(id), id < self.records@.len(), refs == self.records@[id as int].ref_count(), refs.wf(),
                 refs.key().index == id && refs.key().registry == self.free_records.start_id(),
                 (catalog.id(), catalog.capacity()) == refs.slot_catalog(),
                 backing.namespace() != refs.namespace(),
@@ -98,6 +106,9 @@ impl BankedLifo {
                 observed.witnessed(refs.history_id(), refs.loc()), observed.count() == count,
                 count <= pin_limit(refs.slot_catalog().1),
                 initial.event.timestamp + failures <= observed.at(), vs@.contains(observed.view),
+                history.valid(refs.history_id(), refs.loc()), history.windows.len() == failures,
+                history.losses == comparisons,
+                intervals::upper(history.windows) <= observed.at(),
         ))]
         loop {
             // A read-only zero can be stale. Confirm zero in modification order.
@@ -108,7 +119,7 @@ impl BankedLifo {
                     let tracked sampled;
                 }
                 count = {
-                    proof_with! { Tracked(&mut *vs), Tracked(source) => Tracked(sampled) }
+                    proof_with! { Tracked(&mut *vs), Tracked(source), Tracked(&history) => Tracked(sampled) }
                     refs.sample()
                 };
                 proof_decl! {
@@ -121,7 +132,7 @@ impl BankedLifo {
                     return {
                         proof_decl! {
                             let tracked receipt = RawRecordPin {
-                                count: refs, key: refs.key(), initial, terminal: step, read: observed, units: None,
+                                count: refs, key: refs.key(), initial, history, failures, terminal: step, read: observed, units: None,
                             };
                             let tracked result = (receipt, Some(right), sampled.2);
                         }
@@ -132,7 +143,7 @@ impl BankedLifo {
             }
             proof_decl! { let ghost entered = vs@; let tracked attempted; }
             let result = {
-                proof_with! { Tracked(&mut *vs), Tracked(catalog), Tracked(actor), Tracked(right), Tracked(backing), Tracked(&observed) => Tracked(attempted) }
+                proof_with! { Tracked(&mut *vs), Tracked(catalog), Tracked(actor), Tracked(right), Tracked(backing), Tracked(&observed), Tracked(&mut history) => Tracked(attempted) }
                 refs.try_pin(count)
             };
             match result {
@@ -144,8 +155,9 @@ impl BankedLifo {
                             observed.point.get_timestamp_loc(before, entered);
                             let ghost terminal = PinUpdate { before, after, event, entered, returned: vs@ };
                             let tracked receipt = RawRecordPin {
-                                count: refs, key: refs.key(), initial, terminal, read: attempted.2, units: attempted.0,
+                                count: refs, key: refs.key(), initial, history, failures, terminal, read: attempted.2, units: attempted.0,
                             };
+                            growth::incremented(receipt, invoked);
                             let tracked result = (receipt, attempted.3, None);
                         }
                         proof_with! { |= Tracked(result) }
@@ -156,7 +168,14 @@ impl BankedLifo {
                     proof! {
                         refs.observe_count_change(&observed, &attempted.2, entered);
                         attempted.2.count_retry_bound(observed, initial.event.timestamp, failures);
+                        assert(history.counted(attempted.1@.0.hist()));
+                        let (before, after, event) = attempted.1@;
+                        let loss = PinUpdate { before, after, event, entered, returned: vs@ };
+                        comparisons = comparisons.push(loss);
                         failures = failures + 1;
+                        let row = growth::interrupted(self, id, history, loss, failures);
+                        assert(row.1.unwrap().1.losses == comparisons);
+                        growth::aggregate::at_cutoff(*self, row);
                         observed = attempted.2;
                         right = attempted.3.tracked_unwrap();
                     }
