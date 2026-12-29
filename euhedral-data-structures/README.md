@@ -219,7 +219,14 @@ The padded atomics follow Java's access modes: `get`/`set` are sequentially cons
 
 ## Proofs
 
-See the [proof index](proofs/README.md) for the crate's verified guarantees, trusted dependencies, and runtime coverage. Every user of this crate depends on `vstd` at the pinned version; a plain build needs no unstable feature.
+Verus checks specific guarantees for this crate, including ownership transfer
+through the mailbox and when a bounded queue's front item can be read and its
+slot reused. These guarantees apply to the operations and conditions in the
+[proof index](proofs/README.md). They depend on trusted Rust code for work
+such as raw pointer conversion, standard lock operations and unwinding.
+
+Every user of this crate depends on `vstd` at the pinned version. A plain
+build needs no unstable feature.
 
 ## Build and test
 
