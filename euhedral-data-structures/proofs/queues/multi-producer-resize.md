@@ -244,7 +244,15 @@ ticket wraps, and chunk resizes.
   each in either order. Independent calls get disjoint positions and
   can interleave. A later position may be published first.
 - **Removal order.** A successful consumer claim starts at the
-  released head. Two consumers cannot remove the same occurrence.
+  released head. The [retired prefix](../../src/queues/sp_access/verus/multi_producer/fifo.rs)
+  contains the original publication for every position before the
+  consumer cursor. Publishing a delayed item leaves that prefix intact.
+  [Taking an item](../../src/queues/chunk/slot_link/mp_consumer_window.rs)
+  extends it by one position and matches the value, generation and
+  reservation mark at the old cursor. Crossing a link and restoring
+  a refused transfer both keep the prefix unchanged. A clear retires
+  items too. The order applies to removals within one queue. Calls
+  can finish in a different order.
   Each shared drain visits increasing positions. Another consumer
   can take items between its batches. A failed claim can report busy.
   A reserved consumer has exclusive permission to consume across
