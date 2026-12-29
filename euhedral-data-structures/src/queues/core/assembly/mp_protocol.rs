@@ -882,6 +882,7 @@ impl<T, S: SlotStorage<T>> MpStartBundle<T, S> {
     ) -> bool {
         let key = proto.shared@.constant();
         &&& self.shared@ == proto.shared@
+        &&& (key.words.bounded() ==> key.fixed_storage())
         &&& match (&self.ring, &proto.ring) {
             (Some(a), Some(b)) => a@ == b@,
             (None, None) => true,

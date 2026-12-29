@@ -1355,6 +1355,7 @@ fn a_bounded_queue_preserves_the_unaccepted_suffix_and_delivers_each_publication
             queue.start_live_mp_bounded_with_handles(2, start, &consumer);
         session.bind_producer(&queue, &producer);
         session.bind_consumer(&queue, &consumer);
+        assert(session.uses_fixed_storage());
         let tracked mut view = startup;
         let ghost initial = view@;
         let tracked zero;
@@ -1383,6 +1384,8 @@ fn a_bounded_queue_preserves_the_unaccepted_suffix_and_delivers_each_publication
         assert(sent.is_ok());
         session.offer_position_budget_bound(create_open_invariant_credit(), &head, &budget, &offer, 11u64, view@);
         assert(offer.slot_position() == 0);
+        session.bounded_offer_storage(create_open_invariant_credit(), &offer, 11u64);
+        assert(session.uses_fixed_storage() && offer.generation() == session.initial_generation());
         let ghost published = view@;
         ThreadView::join_contains(cv@, view@);
         view = cv.join(view);
@@ -1438,6 +1441,8 @@ fn a_bounded_queue_preserves_the_unaccepted_suffix_and_delivers_each_publication
         assert(batch@ == input.skip(1));
         assert(fill.full_observation() == Some((4int, 0int)));
         session.fill_publication(&fill, 0, input[0]);
+        session.bounded_fill_storage(create_open_invariant_credit(), &fill, 0, input[0]);
+        assert(fill.generation_at(0) == offer.generation());
         assert(fill.publication_at(0).contains(held));
         let ghost filled = view@;
         session.fill_window_later(&producer, &room, held, view@);
@@ -1473,6 +1478,7 @@ fn a_bounded_queue_preserves_the_unaccepted_suffix_and_delivers_each_publication
             assert(false);
         }
         assert(back == Err(33u64));
+        assert(session.uses_fixed_storage());
         session.consumer_head_ready_monotonic(&head, filled, view@);
         session.offer_refusal_bound(create_open_invariant_credit(), &head, &budget, &refused, &obs, view@);
         assert(refused.full_observation() == Some((4int, 0int)));
@@ -1514,6 +1520,8 @@ fn a_bounded_queue_preserves_the_unaccepted_suffix_and_delivers_each_publication
             session.bind_dequeue(&consumer, second);
             session.dequeued_matches_offer(create_open_invariant_credit(), first, &offer, 11u64);
             session.dequeued_matches_fill_at(create_open_invariant_credit(), second, &fill, 0, input[0]);
+            assert(first.generation() == session.initial_generation());
+            assert(second.generation() == session.initial_generation());
             assert(first.position() == 0 && first.item() == 11u64);
             assert(second.position() == 1 && second.item() == input[0]);
             assert(view@.contains(first.published_view()) && view@.contains(second.published_view()));
@@ -1549,6 +1557,7 @@ fn a_bounded_queue_preserves_the_unaccepted_suffix_and_delivers_each_publication
         let tracked last = receipts.tracked_borrow(0);
         session.bind_dequeue(&consumer, last);
         session.dequeued_matches_fill_at(create_open_invariant_credit(), last, &fill, 0, input[0]);
+        assert(last.generation() == session.initial_generation());
         assert(last.position() == 1 && trace.deliveries[0].1 == input[0]);
         assert(view@.contains(last.published_view()) && last.published_view() == fill.publication_at(0));
     }

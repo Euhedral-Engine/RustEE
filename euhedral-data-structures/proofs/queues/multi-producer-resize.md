@@ -275,6 +275,13 @@ ticket wraps, and chunk resizes.
     (`slot_position(i) < slot_position(j)` for `i < j`), drain the entire
     input vector on normal return of an unbounded queue, and restore the exact
     unconsumed suffix with unchanged capacity on bounded refusal.
+  - A bounded queue keeps the original chunk pointer and slot array.
+    The [shared state](../../src/queues/sp_access/verus/multi_producer/live.rs)
+    ties each accepted offer and each accepted fill item to that initial
+    generation, including on later turns of the ring. The
+    [session](../../src/queues/queue/role_types/multi_producer/session.rs)
+    checks the generation again when the consumer takes the item.
+    The ring can include padding beyond the requested capacity.
   - On a bounded refusal the sampled tail exceeds the sampled head by
     exactly twice the requested capacity. The tail observation precedes
     the head observation. Another consumer can free space before the call

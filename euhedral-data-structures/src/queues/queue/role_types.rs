@@ -1054,6 +1054,24 @@ impl<T, P: Role, S: SlotStorage<T>> Producer<T, P, S> {
         &&& self.carries_enrolled_writer()
     }
 
+    /// Both snapshots use the same bounded allocation and its original slots.
+    pub closed spec fn same_bounded_storage(&self, previous: &Self) -> bool {
+        &&& self.arc().fixed_writer_ring()
+        &&& previous.arc().fixed_writer_ring()
+        &&& self.arc().bounded_lease() == previous.arc().bounded_lease()
+    }
+
+    /// A single writer keeps its physical ring through success or refusal.
+    pub proof fn bounded_writer_storage(&self, previous: &Self, view: ThreadView)
+        requires
+            self.same_handle_as(previous),
+            self.spsc_attached_at(view),
+            self.requested_bounded_capacity().is_some(),
+        ensures self.same_bounded_storage(previous),
+    {
+        self.arc().establish_fixed_writer_ring();
+    }
+
     /// Publication registry identity of this SPSC producer's queue.
     pub closed spec fn spsc_registry(&self) -> vstd::tokens::InstanceId {
         self.arc().spsc_registry_id()

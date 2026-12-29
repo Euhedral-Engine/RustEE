@@ -16,8 +16,8 @@ use crate::queues::sp_access::verus::multi_producer::cycle_budget::{
 };
 use crate::queues::sp_access::verus::multi_producer::live::{
     CycleFloorTok, CycleObserver, FullSample, HeadRead, LiveShared, ObserverShare,
-    advance_observer_with_head, authenticate_pub_unique, clone_head_read, clone_publication,
-    distinct_pub_positions, enter_peer_observer as live_enter_peer_observer,
+    advance_observer_with_head, authenticate_pub_unique, bounded_publication, clone_head_read,
+    clone_publication, distinct_pub_positions, enter_peer_observer as live_enter_peer_observer,
     enter_peer_observer_at_head as live_enter_peer_observer_at_head, fifo_order_positions,
     head_bound_after_observer as live_head_bound_after_observer,
     head_bound_order as live_head_bound_order, head_read_budget_upper_bound,
@@ -297,6 +297,42 @@ impl<T, S: SlotStorage<T>> MpLiveSession<T, S> {
     /// Whether the underlying queue is bounded.
     pub closed spec fn is_bounded(&self) -> bool {
         self.shared@.constant().words.bounded()
+    }
+
+    /// Generation of the chunk installed at construction.
+    pub closed spec fn initial_generation(&self) -> nat { self.shared@.constant().first_gen }
+
+    /// One pointer write names the original allocation and the same physical cells.
+    pub closed spec fn uses_fixed_storage(&self) -> bool { self.shared@.constant().fixed_storage() }
+
+    /// Every accepted bounded offer uses the initial allocation.
+    pub proof fn bounded_offer_storage(
+        tracked &self, tracked credit: OpenInvariantCredit,
+        tracked offer: &MpOfferReceipt<T, S>, item: T,
+    )
+        requires self.is_bounded(), self.published_offer(offer, item),
+        ensures
+            self.uses_fixed_storage(),
+            offer.accepted(),
+            offer.generation() == self.initial_generation(),
+        opens_invariants [self.namespace()]
+    {
+        bounded_publication(self.shared.borrow(), credit, offer.pub_receipt.tracked_borrow());
+    }
+
+    /// Check the physical generation of any accepted input, including a short fill.
+    pub proof fn bounded_fill_storage(
+        tracked &self, tracked credit: OpenInvariantCredit,
+        tracked fill: &MpFillReceipt<T, S>, idx: int, item: T,
+    )
+        requires self.is_bounded(), self.published_fill_at(fill, idx, item),
+        ensures
+            self.uses_fixed_storage(),
+            fill.has_index(idx),
+            fill.generation_at(idx) == self.initial_generation(),
+        opens_invariants [self.namespace()]
+    {
+        bounded_publication(self.shared.borrow(), credit, fill.pub_receipts.tracked_borrow(idx));
     }
 
     /// Physical words in one generation, including space for its link.
@@ -1143,6 +1179,9 @@ impl<T, S: SlotStorage<T>> MpLiveSession<T, S> {
         ensures
             self.projects_fill(&front, fill, idx, item),
             front.item() == Some(item),
+            front.accepted(),
+            fill.has_index(idx),
+            front.generation() == fill.generation_at(idx),
             front.slot_position() == fill.slot_position(idx),
             front.started_at() == fill.started_at(),
             front.completed_at() == fill.publication_at(idx),
@@ -1312,6 +1351,8 @@ impl<T, S: SlotStorage<T>> MpLiveSession<T, S> {
             self.published_fill_at(fill, idx, filled),
             deq.position() == fill.slot_position(idx),
         ensures
+            fill.has_index(idx),
+            deq.generation() == fill.generation_at(idx),
             deq.published_view() == fill.publication_at(idx),
             deq.item() == filled,
             deq.published_view().contains(fill.started_at()),
@@ -2726,6 +2767,13 @@ impl<T, S: SlotStorage<T>> MpFillReceipt<T, S> {
         self.count
     }
 
+    /// Allocation generation of this input's published slot.
+    pub closed spec fn generation_at(&self, idx: int) -> nat
+        recommends self.has_index(idx),
+    {
+        self.pub_receipts[idx].1@.1
+    }
+
     /// Logical slot position published for input index `idx`.
     pub closed spec fn slot_position(&self, idx: int) -> int {
         self.entries[idx].0
@@ -2834,6 +2882,7 @@ impl<T, C: Role, S: SlotStorage<T>> Queue<T, Multi, C, S> {
         ensures
             out.0.matches_queue(self),
             out.0.is_bounded(),
+            out.0.uses_fixed_storage(),
             out.0.namespace() == MP_LIVE_NAMESPACE,
             out.0.window() == 2 * capacity as int,
             out.0.owns_budget(&out.1),
@@ -2888,6 +2937,7 @@ impl<T, C: Role, S: SlotStorage<T>> Queue<T, Multi, C, S> {
         ensures
             out.0.matches_queue(self),
             out.0.is_bounded(),
+            out.0.uses_fixed_storage(),
             out.0.namespace() == MP_LIVE_NAMESPACE,
             out.0.window() == 2 * capacity as int,
             out.0.owns_budget(&out.1),
