@@ -485,6 +485,16 @@ credit per initial slot. Binding each head spends its unique unbound
 right, so the startup allowance `S` is at most the fixed head count
 times the slot capacity.
 
+Two workers can overlap after the first has taken its slot. In the
+[checked interleaving](../../tests/unit/pool/size_class_pool/admission.rs)
+the second completes a public push. Its response clock strictly
+exceeds its own ordinal, which is later than the first worker's.
+The subsequent catalog read finds the first worker still holding
+its original slot and records at least one publication. The first
+worker resumes with that same checkout and installs above the
+second. The two public pops take those installations in reverse
+order, distinguishing the slots and stamps even for equal values.
+
 Charge one withdrawal per actor leaving the available roster, including
 each member of a detached batch. Publications equal withdrawals plus
 the number of actors still parked. Publications are at most

@@ -186,6 +186,27 @@ impl RosterAccess {
         &&& self.shared.is_some() ==> self.shared.unwrap().instance_id() == self.id()
     }
 
+    pub(in crate::pool) proof fn sample_worker(
+        tracked &self, head: nat, tracked done: &slot_actors::invocations,
+        tracked pending: &slot_actors::invocations, tracked catalog: &SlotActorCatalog,
+    ) -> (tracked sample: slot_actors::observations)
+        requires
+            self.valid(), self.scoped(), self.id() == catalog.id(),
+            done.instance_id() == self.id(), pending.instance_id() == self.id(),
+            done.value().result.is_some(), pending.value().result.is_none(),
+        ensures
+            sample.instance_id() == self.id(),
+            sample.element().0.get(done.key()) == Some(done.value()),
+            sample.element().0.get(pending.key()) == Some(pending.value()),
+            ({
+                let counts = sample.totals(*catalog);
+                &&& counts.bounded() && counts.unfinished > 0 && counts.returned > 0
+                &&& counts.published >= self.changes()(head)
+            }),
+    {
+        done.with_pending(catalog, pending, head, self.worker.tracked_borrow())
+    }
+
     pub(in crate::pool) proof fn occupied(
         tracked &self, head: nat,
     ) -> (counts: super::slot_actors::TransferCounts)

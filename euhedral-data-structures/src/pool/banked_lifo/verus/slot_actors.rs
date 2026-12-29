@@ -52,6 +52,7 @@ pub ghost enum Operation {
 pub ghost struct Invocation {
     pub operation: Operation,
     pub banked: bool,
+    pub slot: Option<u32>,
     /// The first component counts returned items or accepted inputs.
     /// The second records the number of public entries at return.
     pub result: Option<(nat, nat)>,
@@ -59,11 +60,15 @@ pub ghost struct Invocation {
 
 impl Invocation {
     pub open spec fn start(operation: Operation) -> Self {
-        Self { operation, banked: false, result: None }
+        Self { operation, banked: false, slot: None, result: None }
     }
 
     pub open spec fn dispatched(self) -> Self {
         Self { banked: true, ..self }
+    }
+
+    pub open spec fn authorized(self, slot: u32) -> Self {
+        Self { slot: Some(slot), ..self.dispatched() }
     }
 
     pub open spec fn completed(self, count: nat, clock: nat) -> Self {
@@ -570,6 +575,14 @@ tokenized_state_machine! {
             &&& self.group.is_some() ==> !self.shared_access.dom().contains(())
         }
 
+        // A scoped worker starts at zero. Only publication can
+        // increase its signed balance on any class.
+        #[invariant]
+        pub fn positive_balance(&self) -> bool {
+            forall|worker: nat, head: nat| #[trigger] self.workers.dom().contains(worker)
+                ==> #[trigger] self.workers[worker](head) <= self.publications
+        }
+
         #[invariant]
         pub fn scoped_counts(&self) -> bool {
             if self.group.is_some() {
@@ -634,6 +647,15 @@ tokenized_state_machine! {
         }
 
         transition! {
+            invoke_after(operation: Operation, delayed: nat, waiting: Invocation) {
+                have invocations >= [delayed => waiting];
+                birds_eye let ordinal = pre.invocations.len();
+                assert delayed < ordinal;
+                add invocations += [ordinal => Invocation::start(operation)];
+            }
+        }
+
+        transition! {
             dispatch(id: nat, call: Invocation) {
                 require !call.banked && call.result.is_none();
                 remove invocations -= [id => call];
@@ -647,7 +669,7 @@ tokenized_state_machine! {
                 require (call.operation is Push) || (call.operation is IndexPush);
                 update funded = pre.funded.insert(id);
                 remove invocations -= [id => call];
-                add invocations += [id => call.dispatched()];
+                add invocations += [id => call.authorized(slot)];
                 remove actors -= [actor => ActorPhase::Outside(slot)];
                 add actors += [actor => ActorPhase::Reserved(slot)];
                 update ready_to_publish = pre.ready_to_publish.insert(actor);
@@ -736,8 +758,39 @@ tokenized_state_machine! {
             }
         }
 
+        transition! {
+            observe_worker(id: nat, call: Invocation, other: nat, peer: Invocation,
+                worker: nat, head: nat, balance: Balance<nat>) {
+                have workers >= [worker => balance];
+                have invocations >= [id => call];
+                have invocations >= [other => peer];
+                birds_eye let rows = pre.invocations;
+                assert rows.dom().contains(other) && rows[other] == peer;
+                assert numbered(rows) && rows.dom().contains(id) && rows[id] == call;
+                birds_eye let added = pre.publications;
+                birds_eye let removed = pre.removals;
+                birds_eye let starts = pre.seeded.len();
+                assert removed <= added && balance(head) <= added;
+                assert added <= starts * (pre.capacity as nat) + rows.len() by {
+                    lemma_len_subset(pre.funded, rows.dom());
+                };
+                assert starts <= pre.head_count by {
+                    lemma_len_subset(pre.seeded, pre.heads.dom());
+                    range_set_properties(0nat, pre.head_count);
+                };
+                add observations (union)= set { (rows, added, removed, starts) };
+            }
+        }
+
         #[inductive(invoke)]
         fn invoke_inductive(pre: Self, post: Self, operation: Operation) {
+            assert(!pre.invocations.dom().contains(pre.invocations.len()));
+            assert(post.invocations.len() == pre.invocations.len() + 1);
+            assert(numbered(post.invocations));
+        }
+
+        #[inductive(invoke_after)]
+        fn invoke_after_inductive(pre: Self, post: Self, operation: Operation, delayed: nat, waiting: Invocation) {
             assert(!pre.invocations.dom().contains(pre.invocations.len()));
             assert(post.invocations.len() == pre.invocations.len() + 1);
             assert(numbered(post.invocations));
@@ -755,6 +808,9 @@ tokenized_state_machine! {
 
         #[inductive(observe)]
         fn observe_inductive(pre: Self, post: Self, id: nat, call: Invocation, other: nat, peer: Invocation) {}
+
+        #[inductive(observe_worker)]
+        fn observe_worker_inductive(pre: Self, post: Self, id: nat, call: Invocation, other: nat, peer: Invocation, worker: nat, head: nat, balance: Balance<nat>) {}
 
         #[inductive(inspect)]
         fn inspect_inductive(pre: Self, post: Self) {}
@@ -2181,6 +2237,35 @@ impl slot_actors::invocations {
         observed.totals(*catalog)
     }
 
+    pub(in crate::pool::banked_lifo) proof fn with_pending(
+        tracked &self, tracked catalog: &SlotActorCatalog, tracked peer: &Self,
+        head: nat, tracked worker: &slot_actors::workers,
+    ) -> (tracked observed: slot_actors::observations)
+        requires
+            self.instance_id() == catalog.id(), peer.instance_id() == catalog.id(),
+            worker.instance_id() == catalog.id(),
+            self.value().result.is_some(), peer.value().result.is_none(),
+        ensures
+            observed.instance_id() == catalog.id(),
+            observed.element().0.get(self.key()) == Some(self.value()),
+            observed.element().0.get(peer.key()) == Some(peer.value()),
+            ({
+                let counts = observed.totals(*catalog);
+                &&& counts.bounded() && counts.unfinished > 0 && counts.returned > 0
+                &&& counts.published >= worker.value()(head)
+            }),
+    {
+        let tracked observed = catalog.observe_worker(
+            self.key(), self.value(), peer.key(), peer.value(), worker.key(), head, worker.value(),
+            worker, self, peer,
+        ).1.get();
+        let rows = observed.element().0;
+        invocation_counts(rows);
+        assert(live(rows).contains(peer.key()));
+        assert(finished(rows).contains(self.key()));
+        observed
+    }
+
     /// Only a push with the actual outside actor can authorize its
     /// publication. Waiting after the bitmap transfer keeps this actor
     /// out of circulation, even before the call spends its right.
@@ -2193,7 +2278,7 @@ impl slot_actors::invocations {
             actor.instance_id() == catalog.id(), actor.value() == ActorPhase::Outside(slot),
         ensures
             paid.0.instance_id() == catalog.id(), paid.0.key() == self.key(),
-            paid.0.value() == self.value().dispatched(),
+            paid.0.value() == self.value().authorized(slot),
             paid.1.instance_id() == catalog.id(), paid.1.key() == actor.key(),
             paid.1.value() == ActorPhase::Reserved(slot),
     {
@@ -2221,8 +2306,10 @@ impl slot_actors::invocations {
         ensures
             done.instance_id() == catalog.id(), done.key() == self.key(),
             done.value().result.is_some(), done.value().result.unwrap().0 == count,
+            done.key() < done.value().result.unwrap().1,
             done.value().operation == self.value().operation,
             done.value().banked == self.value().banked,
+            done.value().slot == self.value().slot,
     {
         let tracked done = catalog.complete(self.key(), self.value(), count, self).1.get();
         let tracked observed = done.snapshot(catalog);
@@ -2232,6 +2319,16 @@ impl slot_actors::invocations {
 }
 
 impl slot_actors::Instance {
+    pub(in crate::pool) proof fn after_entry(
+        tracked &self, operation: Operation, tracked earlier: &slot_actors::invocations,
+    ) -> (tracked opened: slot_actors::invocations)
+        requires earlier.instance_id() == self.id(),
+        ensures opened.instance_id() == self.id(), opened.value() == Invocation::start(operation),
+            earlier.key() < opened.key(),
+    {
+        self.invoke_after(operation, earlier.key(), earlier.value(), earlier).1.get()
+    }
+
     pub(in crate::pool) proof fn public_call(
         tracked &self, operation: Operation,
     ) -> (tracked opened: slot_actors::invocations)
