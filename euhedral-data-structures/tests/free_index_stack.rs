@@ -5,6 +5,14 @@
 use euhedral_data_structures::pool::FreeIndexStack;
 
 #[test]
+fn a_zero_capacity_empty_stack_is_usable() {
+    let stack = FreeIndexStack::new_empty(0).unwrap();
+    assert_eq!(stack.capacity(), 0);
+    assert!(stack.is_empty());
+    assert_eq!(stack.pop(), None);
+}
+
+#[test]
 fn new_full_pops_ascending_across_word_boundaries() {
     for capacity in [0u32, 1, 64, 65, 200] {
         let stack = FreeIndexStack::new_full(capacity).unwrap();

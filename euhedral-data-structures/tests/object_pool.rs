@@ -9,6 +9,33 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use euhedral_data_structures::pool::{MAX_BATCH, Pooled, SharedPool, SinglePool};
 
+#[test]
+fn pool_handles_preserve_their_thread_traits() {
+    use euhedral_data_structures::pool::{FreeIndexStack, PoolRecycler, SizeClassPool};
+    use std::cell::Cell;
+    use std::sync::Arc;
+
+    fn send<T: Send>() {}
+    fn shared<T: Send + Sync>() {}
+
+    fn movable<T: Send>() {
+        send::<Pooled<T>>();
+        send::<SinglePool<T>>();
+        shared::<SharedPool<T>>();
+        shared::<PoolRecycler<T>>();
+    }
+
+    fn shareable<T: Send + Sync>() {
+        shared::<Pooled<T>>();
+        shared::<Arc<Pooled<T>>>();
+    }
+
+    movable::<Cell<u64>>();
+    shareable::<u64>();
+    shared::<FreeIndexStack>();
+    shared::<SizeClassPool<4>>();
+}
+
 fn panic_message(payload: Box<dyn Any + Send>) -> String {
     if let Some(msg) = payload.downcast_ref::<&'static str>() {
         (*msg).to_owned()

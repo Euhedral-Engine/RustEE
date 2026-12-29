@@ -14,6 +14,22 @@ impl Node {
 }
 
 #[test]
+fn iteration_stops_at_a_detached_link_in_another_store() {
+    let mut original = vec![Node::new(), Node::new()];
+    let other = vec![Node::new(), Node::new()];
+    let mut list = ListHead::new();
+    assert!(list.push_back(&mut original, 0, |node| &mut node.primary));
+    assert!(list.push_back(&mut original, 1, |node| &mut node.primary));
+
+    let mut forward = list.iter(&other, |node| &node.primary);
+    let mut reverse = list.iter(&other, |node| &node.primary).rev();
+    assert_eq!(forward.next(), Some(0));
+    assert_eq!(forward.next(), None);
+    assert_eq!(reverse.next(), Some(1));
+    assert_eq!(reverse.next(), None);
+}
+
+#[test]
 fn push_pop_unlink_and_double_ended_iter_over_slab() {
     let mut slab = Slab::with_capacity(8);
     let a = slab.insert(Node::new()).ok().expect("reserved slot");

@@ -22,6 +22,12 @@ impl<C: Role> Feed for Queue<u64, Multi, C> {
     }
 }
 
+#[test]
+#[should_panic(expected = "max consume batch must be positive")]
+fn a_zero_batch_is_rejected() {
+    MpmcQueue::<u64>::new(4).with_max_consume_batch(0);
+}
+
 macro_rules! multi_consumer_tests {
     ($module:ident, $queue:ident) => {
         mod $module {

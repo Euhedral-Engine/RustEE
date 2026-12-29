@@ -198,22 +198,26 @@ fn hot_scope_count_lifecycle_locks_counts_only_current_thread_and_restores_hook(
     let watched = thread::scope(|scope| {
         let peer_go_t = Arc::clone(&peer_go);
         let peer_done_t = Arc::clone(&peer_done);
-        scope.spawn(move || {
+        let peer = scope.spawn(move || {
             let other_lock = LifecycleMutex::new(0u32);
             wait_until("watcher inside count_lifecycle_locks", || {
                 peer_go_t.load(Ordering::Acquire)
             });
+            let was_hot = HotScope::active();
             let _hot = HotScope::enter();
             let _g = other_lock.lock();
             peer_done_t.store(true, Ordering::Release);
+            was_hot
         });
 
-        HotScope::count_lifecycle_locks(|| {
+        let watched = HotScope::count_lifecycle_locks(|| {
             peer_go.store(true, Ordering::Release);
             wait_until("peer thread to trigger violation", || {
                 peer_done.load(Ordering::Acquire)
             });
-        })
+        });
+        assert!(!peer.join().unwrap());
+        watched
     });
     assert_eq!(watched, 0);
     assert_eq!(OUTER_HITS.load(Ordering::SeqCst), 1);
@@ -368,12 +372,13 @@ fn owned_drops_its_value_once_after_a_callback_unwinds() {
 
 mod consumer_auto_traits {
     use euhedral_data_structures::queues::{
-        CompactPointer, Consumer, PartitionedConsumer, PartitionedPointerSpscQueue,
-        PartitionedSpscQueue, PointerSlot, PointerSpscQueue, Single, SlotStorage, SpscQueue,
-        TaggedSlot,
+        CompactPointer, Consumer, Multi, PartitionedConsumer, PartitionedPointerSpscQueue,
+        PartitionedProducer, PartitionedSpscQueue, PointerSlot, PointerSpscQueue, Producer, Single,
+        SlotStorage, SpscQueue, TaggedSlot,
     };
 
     fn send<T: Send>() {}
+    fn share<T: Clone + Send + Sync>() {}
     fn sync<T: Sync>() {}
     fn unpin<T: Unpin>() {}
 
@@ -382,6 +387,12 @@ mod consumer_auto_traits {
         sync::<Consumer<T, Single, S>>();
         send::<PartitionedConsumer<T, Single, S>>();
         sync::<PartitionedConsumer<T, Single, S>>();
+        send::<Producer<T, Single, S>>();
+        send::<PartitionedProducer<T, Single, S>>();
+        share::<Producer<T, Multi, S>>();
+        share::<Consumer<T, Multi, S>>();
+        share::<PartitionedProducer<T, Multi, S>>();
+        share::<PartitionedConsumer<T, Multi, S>>();
     }
 
     fn generic_unpin<T, S: SlotStorage<T>>() {

@@ -11,6 +11,12 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, Mutex};
 
 #[test]
+#[should_panic(expected = "partitions must be positive")]
+fn zero_partitions_are_rejected() {
+    PartitionedSpscQueue::<u64>::with_pool(0, 4, 0);
+}
+
+#[test]
 fn partitioned_queues_operate_across_all_role_combinations() {
     let (spsc, mut sp, mut sc) = PartitionedSpscQueue::with_partitions_and_handles(3, 4);
     for p in 0..3 {

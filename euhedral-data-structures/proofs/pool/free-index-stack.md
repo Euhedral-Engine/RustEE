@@ -152,6 +152,8 @@ prefixes or retained inventory snapshots. Other interference can go
 unflagged. Two private empty pops establish the bound with the flag
 clear. An individual producer can lose every race.
 
-The existing native integration tests exercise construction, word
-boundaries, duplicate and invalid returns, LIFO order, and concurrent
-index reuse.
+The [native stack checks](../../tests/free_index_stack.rs) exercise both
+zero-capacity constructors, ascending removal across word boundaries and
+LIFO reuse. A [reader rollover check](../../tests/unit/pool/banked_lifo.rs)
+holds a reader on each bank and checks that the cohort path can still
+return all four indices in order.
