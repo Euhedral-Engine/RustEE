@@ -112,6 +112,20 @@ fn control_error(error: GpuError) -> ControlError {
     }
 }
 
+#[cfg(feature = "test-hooks")]
+std::thread_local! {
+    static FAIL_NEXT_SUBMIT_ENTRY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(feature = "test-hooks")]
+impl CudaQueue {
+    /// Injects a context entry failure in the next plain shared submission on this thread.
+    #[doc(hidden)]
+    pub fn fail_next_submit_entry_for_tests() {
+        FAIL_NEXT_SUBMIT_ENTRY.set(true);
+    }
+}
+
 impl Lane for CudaQueue {
     type Gpu = CudaGpu;
     type Enqueue<'a> = CudaLaneEnqueue<'a>;
@@ -127,6 +141,14 @@ impl Lane for CudaQueue {
     ) -> Result<R, GpuError> {
         self.check_shared_submission()?;
         self.gpu.poison.check()?;
+        #[cfg(feature = "test-hooks")]
+        if FAIL_NEXT_SUBMIT_ENTRY.replace(false) {
+            return Err(GpuError::Call {
+                call: "cuCtxPushCurrent",
+                code: 201,
+                name: "CUDA_ERROR_INVALID_CONTEXT".into(),
+            });
+        }
         let _c = self.gpu.device().enter().map_err(from_cuda)?;
         f(&mut CudaLaneEnqueue::new(self, None))
     }

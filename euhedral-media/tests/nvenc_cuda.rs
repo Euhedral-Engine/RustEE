@@ -26,9 +26,9 @@ use euhedral_core::config::LatticeConfig;
 use euhedral_core::control_plane::ControlPlaneLattice;
 use euhedral_core::generics::LatticeSource;
 use euhedral_core::impls::DefaultExecutor;
-use euhedral_gpu::cuda::CudaGpu;
+use euhedral_gpu::cuda::{CudaGpu, CudaQueue};
 use euhedral_gpu::{StreamOptions, open_shared_lanes};
-use euhedral_graph::LaneId;
+use euhedral_graph::{LaneId, LanePool, Timeline};
 use euhedral_media::nvenc::{NvencConfig, NvencEncoder, NvencSurfaceRegistration};
 use euhedral_media::{
     AccessUnit, ColorInfo, CompletionClock, CompletionClockConfig, EncodeConfig, EncodeInput,
@@ -38,11 +38,9 @@ use euhedral_media::{
 };
 
 #[cfg(feature = "nvdec")]
-use euhedral_gpu::cuda::CudaQueue;
-#[cfg(feature = "nvdec")]
 use euhedral_gpu::{Lane, LaneEnqueue};
 #[cfg(feature = "nvdec")]
-use euhedral_graph::{Clock, LanePool, Marker};
+use euhedral_graph::{Clock, Marker};
 #[cfg(feature = "nvdec")]
 use euhedral_media::bitstream::{BitReader, unescape_rbsp};
 #[cfg(feature = "nvdec")]
@@ -623,6 +621,313 @@ fn nvenc_refusal_contract_and_staged_configure_preserve_working_session() {
         .lock_bitstream(0, &mut out)
         .expect("HighQuality P7 lock must succeed");
     assert!(has_annex_b_start_code(&out));
+}
+
+fn open_test_nvenc(gpu: &Arc<CudaGpu>, lanes: &Arc<LanePool<CudaQueue>>) -> Option<NvencEncoder> {
+    match NvencEncoder::new(
+        Arc::clone(gpu),
+        Arc::clone(lanes),
+        LaneId(0),
+        NvencConfig {
+            host_staging_slots: 3,
+            ..NvencConfig::default()
+        },
+    ) {
+        Ok(encoder) => Some(encoder),
+        Err(MediaError::BackendUnavailable(reason) | MediaError::Unsupported(reason)) => {
+            skip(format_args!("NVENC unavailable: {reason}"));
+            None
+        }
+        Err(err) => panic!("unexpected NvencEncoder::new error: {err}"),
+    }
+}
+
+fn immediate_host_input() -> EncodeInput {
+    EncodeInput::Host {
+        width: TEST_WIDTH,
+        height: TEST_HEIGHT,
+        stride: TEST_WIDTH,
+        pixel_format: PixelFormat::Nv12,
+        data: MediaBuf::from_vec(solid_nv12_frame(TEST_WIDTH, TEST_HEIGHT, 150, 128, 128)),
+    }
+}
+
+fn submit_immediate_input(encoder: &mut NvencEncoder, buffer: usize, tag: u64) {
+    let status = encoder
+        .submit(
+            immediate_host_input(),
+            EncodeMeta {
+                tag,
+                pts: Timestamp(42_000),
+                force_idr: buffer == 0,
+            },
+            buffer,
+        )
+        .expect("submit immediate input");
+    assert_eq!(status, EncodeStatus::Queued);
+}
+
+#[test]
+fn immediate_inputs_retire_only_after_their_own_bitstream_is_locked() {
+    let Some(gpu) = open_gpu() else { return };
+    let lanes = open_shared_lanes(&gpu, &[("nvenc-lock", StreamOptions::default())])
+        .expect("open shared CUDA lane");
+    let Some(mut encoder) = open_test_nvenc(&gpu, &lanes.pool) else {
+        return;
+    };
+    encoder
+        .configure(&encode_config_test(VideoCodec::H264, 2))
+        .unwrap();
+    for buffer in 0..2 {
+        submit_immediate_input(&mut encoder, buffer, buffer as u64);
+    }
+    let lane = lanes.pool.lane(LaneId(0)).unwrap();
+    let marker = lane.issued();
+    wait_for("CUDA markers retired before NVENC bitstream locks", || {
+        lane.completed() == marker
+    });
+    let mut consumed = Vec::new();
+    assert_eq!(encoder.poll_input_consumed(&mut consumed), 0);
+    assert_eq!(encoder.driver_stats().unmap_input.count, 0);
+
+    let locker = encoder.locker();
+    for buffer in 0..2 {
+        locker
+            .lock_bitstream(buffer, &mut Vec::new())
+            .expect("lock immediate bitstream");
+        assert_eq!(encoder.poll_input_consumed(&mut consumed), 1);
+        assert_eq!(consumed[buffer].0, buffer as u64);
+        assert_eq!(encoder.driver_stats().unmap_input.count, buffer as u64 + 1);
+    }
+}
+
+#[test]
+fn accepted_input_stays_mapped_until_lock_when_marker_recording_fails() {
+    let Some(gpu) = open_gpu() else { return };
+    let lanes = open_shared_lanes(&gpu, &[("nvenc-marker", StreamOptions::default())])
+        .expect("open shared CUDA lane");
+    let Some(mut encoder) = open_test_nvenc(&gpu, &lanes.pool) else {
+        return;
+    };
+    encoder
+        .configure(&encode_config_test(VideoCodec::H264, 2))
+        .unwrap();
+    let lane = lanes.pool.lane(LaneId(0)).unwrap();
+    let issued = lane.issued();
+    CudaQueue::fail_next_marker_record_for_tests();
+    submit_immediate_input(&mut encoder, 0, 19);
+    assert_eq!(lane.issued(), issued);
+    let mut consumed = Vec::new();
+    assert_eq!(encoder.poll_input_consumed(&mut consumed), 0);
+    assert_eq!(encoder.driver_stats().unmap_input.count, 0);
+
+    let locker = encoder.locker();
+    let mut bitstream = Vec::new();
+    locker
+        .lock_bitstream(0, &mut bitstream)
+        .expect("lock the accepted picture");
+    assert!(has_annex_b_start_code(&bitstream));
+    assert_eq!(encoder.poll_input_consumed(&mut consumed), 1);
+    assert_eq!(consumed[0].0, 19);
+    assert_eq!(encoder.driver_stats().unmap_input.count, 1);
+}
+
+fn verify_input_cleanup_retries(b_frames: u8) {
+    let Some(gpu) = open_gpu() else { return };
+    let lanes = open_shared_lanes(&gpu, &[("nvenc-cleanup", StreamOptions::default())])
+        .expect("open shared CUDA lane");
+    let Some(mut encoder) = open_test_nvenc(&gpu, &lanes.pool) else {
+        return;
+    };
+    let config = EncodeConfig {
+        b_frames,
+        ..encode_config_test(VideoCodec::H264, 4)
+    };
+    match encoder.configure(&config) {
+        Ok(_) => {}
+        Err(MediaError::Unsupported(reason)) if b_frames > 0 => {
+            skip(format_args!("B-frames unavailable: {reason}"));
+            return;
+        }
+        Err(err) => panic!("configure for cleanup test: {err}"),
+    }
+    let pts = Timestamp(123);
+    encoder
+        .submit(
+            immediate_host_input(),
+            EncodeMeta {
+                tag: 23,
+                pts,
+                force_idr: true,
+            },
+            0,
+        )
+        .expect("accept input for cleanup test");
+    encoder.drain().expect("drain before locking");
+    let mut bitstream = Vec::new();
+    encoder
+        .locker()
+        .lock_bitstream(0, &mut bitstream)
+        .expect("lock completed input");
+    if b_frames > 0 {
+        encoder.frame_locked(pts);
+    }
+    let lane = lanes.pool.lane(LaneId(0)).unwrap();
+    let issued = lane.issued();
+    wait_for("cleanup input marker completes", || {
+        lane.completed() == issued
+    });
+
+    let mut consumed = Vec::new();
+    CudaQueue::fail_next_submit_entry_for_tests();
+    assert!(matches!(
+        encoder.try_poll_input_consumed(&mut consumed),
+        Err(MediaError::Gpu(euhedral_gpu::GpuError::Call {
+            call: "cuCtxPushCurrent",
+            ..
+        }))
+    ));
+    assert!(consumed.is_empty());
+    assert_eq!(encoder.pending_input_count(), 1);
+
+    NvencEncoder::fail_unmap_after_for_tests(0);
+    assert!(matches!(
+        encoder.try_poll_input_consumed(&mut consumed),
+        Err(MediaError::Driver {
+            call: "nvEncUnmapInputResource",
+            ..
+        })
+    ));
+    assert!(consumed.is_empty());
+    assert_eq!(encoder.pending_input_count(), 1);
+    assert_eq!(encoder.driver_stats().unmap_input.count, 0);
+
+    assert_eq!(encoder.try_poll_input_consumed(&mut consumed).unwrap(), 1);
+    assert_eq!(consumed[0].0, 23);
+    assert_eq!(encoder.try_poll_input_consumed(&mut consumed).unwrap(), 0);
+    assert_eq!(encoder.driver_stats().unmap_input.count, 1);
+}
+
+#[test]
+fn immediate_input_remains_owned_until_failed_cleanup_retries() {
+    verify_input_cleanup_retries(0);
+}
+
+#[test]
+fn reordered_input_remains_owned_until_failed_cleanup_retries() {
+    verify_input_cleanup_retries(2);
+}
+
+#[test]
+fn cleanup_error_preserves_consumption_reported_before_the_failure() {
+    let Some(gpu) = open_gpu() else { return };
+    let lanes = open_shared_lanes(&gpu, &[("nvenc-partial", StreamOptions::default())])
+        .expect("open shared CUDA lane");
+    let Some(mut encoder) = open_test_nvenc(&gpu, &lanes.pool) else {
+        return;
+    };
+    encoder
+        .configure(&encode_config_test(VideoCodec::H264, 2))
+        .unwrap();
+    for buffer in 0..2 {
+        submit_immediate_input(&mut encoder, buffer, buffer as u64);
+    }
+    let locker = encoder.locker();
+    for buffer in 0..2 {
+        locker
+            .lock_bitstream(buffer, &mut Vec::new())
+            .expect("lock accepted frame");
+    }
+    let lane = lanes.pool.lane(LaneId(0)).unwrap();
+    let issued = lane.issued();
+    wait_for("both input markers complete", || lane.completed() == issued);
+
+    NvencEncoder::fail_unmap_after_for_tests(1);
+    let mut consumed = Vec::new();
+    assert!(matches!(
+        encoder.try_poll_input_consumed(&mut consumed),
+        Err(MediaError::Driver {
+            call: "nvEncUnmapInputResource",
+            ..
+        })
+    ));
+    assert_eq!(consumed.len(), 1);
+    assert_eq!(consumed[0].0, 0);
+    assert_eq!(encoder.driver_stats().unmap_input.count, 1);
+
+    assert_eq!(encoder.poll_input_consumed(&mut consumed), 1);
+    assert_eq!(consumed.len(), 2);
+    assert_eq!(consumed[1].0, 1);
+    assert_eq!(encoder.driver_stats().unmap_input.count, 2);
+    assert_eq!(encoder.poll_input_consumed(&mut consumed), 0);
+}
+
+#[test]
+fn failed_flush_cleanup_can_retry_without_releasing_its_input_twice() {
+    let Some(gpu) = open_gpu() else { return };
+    let lanes = open_shared_lanes(&gpu, &[("nvenc-flush", StreamOptions::default())])
+        .expect("open shared CUDA lane");
+    let Some(mut encoder) = open_test_nvenc(&gpu, &lanes.pool) else {
+        return;
+    };
+    encoder
+        .configure(&encode_config_test(VideoCodec::H264, 2))
+        .unwrap();
+    submit_immediate_input(&mut encoder, 0, 28);
+
+    NvencEncoder::fail_unmap_after_for_tests(0);
+    assert!(matches!(
+        encoder.flush(),
+        Err(MediaError::Driver {
+            call: "nvEncUnmapInputResource",
+            ..
+        })
+    ));
+    assert_eq!(encoder.pending_input_count(), 1);
+    assert_eq!(encoder.driver_stats().unmap_input.count, 0);
+    assert!(matches!(
+        encoder.submit(
+            immediate_host_input(),
+            EncodeMeta {
+                tag: 29,
+                pts: Timestamp(42_000),
+                force_idr: false
+            },
+            1,
+        ),
+        Err((_, MediaError::EndOfStream))
+    ));
+
+    encoder.flush().expect("retry cleanup after confirmed EOS");
+    assert_eq!(encoder.pending_input_count(), 0);
+    assert_eq!(encoder.driver_stats().unmap_input.count, 1);
+}
+
+#[test]
+fn second_h264_encoder_stays_usable_after_the_first_is_destroyed() {
+    let Some(gpu) = open_gpu() else { return };
+    let lanes = open_shared_lanes(&gpu, &[("nvenc-sessions", StreamOptions::default())])
+        .expect("open shared CUDA lane");
+    let Some(mut first) = open_test_nvenc(&gpu, &lanes.pool) else {
+        return;
+    };
+    let mut second = open_test_nvenc(&gpu, &lanes.pool).expect("open second H.264 encoder");
+    let config = encode_config_test(VideoCodec::H264, 2);
+    first
+        .configure(&config)
+        .expect("configure first H.264 encoder");
+    second
+        .configure(&config)
+        .expect("configure second H.264 encoder");
+    drop(first);
+
+    submit_immediate_input(&mut second, 0, 41);
+    let mut bitstream = Vec::new();
+    second
+        .locker()
+        .lock_bitstream(0, &mut bitstream)
+        .expect("lock on second H.264 encoder");
+    assert!(has_annex_b_start_code(&bitstream));
 }
 
 #[test]

@@ -11,6 +11,7 @@ use std::fmt;
 use std::mem::ManuallyDrop;
 use std::ptr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use euhedral_data_structures::queues::{Multi, Producer};
@@ -286,6 +287,19 @@ unsafe impl Send for HostStagingSlot {}
 // and ordered behind the slot's retirement marker.
 unsafe impl Sync for HostStagingSlot {}
 
+/// Buffer generations let an immediate-mode lock identify its input even when PTS values repeat.
+#[derive(Default)]
+pub(crate) struct BitstreamInput {
+    pub(crate) submitted: AtomicU64,
+    pub(crate) locked: AtomicU64,
+}
+
+#[derive(Default)]
+struct RetiredResources {
+    registrations: Vec<*mut c_void>,
+    mappings: Vec<*mut c_void>,
+}
+
 /// Opened NVENC session state shared via `Arc` between [`NvencEncoder`](super::NvencEncoder) and
 /// [`NvencBitstreamLocker`].
 pub(crate) struct NvencSessionInner {
@@ -298,10 +312,11 @@ pub(crate) struct NvencSessionInner {
     pub(crate) lane_stream: Box<CuStream>,
     pub(crate) encoder: *mut c_void,
     pub(crate) bitstreams: Vec<*mut c_void>,
+    pub(crate) immediate_inputs: Vec<BitstreamInput>,
     pub(crate) host_staging: Vec<HostStagingSlot>,
     pinned_host: Option<ManuallyDrop<PinnedHost>>,
     // Cold-only list of detached external NVENC registrations unregistered on final session drop.
-    retired_registrations: LifecycleMutex<Vec<*mut c_void>>,
+    retired: LifecycleMutex<RetiredResources>,
     lock_timings: Producer<BitstreamCallSample, Multi>,
     pub(crate) codec: VideoCodec,
     pub(crate) width: u32,
@@ -319,7 +334,7 @@ pub(crate) struct NvencSessionInner {
 unsafe impl Send for NvencSessionInner {}
 #[allow(unsafe_code)]
 // SAFETY: as above; `bitstreams` and `host_staging` are immutable after construction, and
-// `retired_registrations` is guarded by `LifecycleMutex` on cold paths only.
+// `retired` is guarded by `LifecycleMutex` on cold paths only.
 unsafe impl Sync for NvencSessionInner {}
 
 impl fmt::Debug for NvencSessionInner {
@@ -359,7 +374,12 @@ impl NvencSessionInner {
             return;
         }
         let _cold = HotScope::leave();
-        self.retired_registrations.lock().push(registered);
+        self.retired.lock().registrations.push(registered);
+    }
+
+    pub(crate) fn retire_mappings(&self, mappings: impl Iterator<Item = *mut c_void>) {
+        let _cold = HotScope::leave();
+        self.retired.lock().mappings.extend(mappings);
     }
 
     /// Opens and fully initializes a new NVENC session, allocates bitstream buffers and optional
@@ -432,9 +452,16 @@ impl NvencSessionInner {
             lane_stream,
             encoder,
             bitstreams: Vec::with_capacity(config.bitstream_buffers),
+            immediate_inputs: if config.b_frames == 0 && config.lookahead_depth == 0 {
+                (0..config.bitstream_buffers)
+                    .map(|_| BitstreamInput::default())
+                    .collect()
+            } else {
+                Vec::new()
+            },
             host_staging: Vec::with_capacity(backend_cfg.host_staging_slots),
             pinned_host: None,
-            retired_registrations: LifecycleMutex::new(Vec::new()),
+            retired: LifecycleMutex::new(RetiredResources::default()),
             lock_timings,
             codec: config.codec,
             width: config.width,
@@ -763,6 +790,7 @@ impl Drop for NvencSessionInner {
             return;
         }
         if let Ok(_ctx) = self.gpu.device().enter() {
+            let mut eos_confirmed = false;
             if self.initialized {
                 let mut eos = Box::new(NvencPicParams {
                     version: NV_ENC_PIC_PARAMS_VER,
@@ -772,9 +800,8 @@ impl Drop for NvencSessionInner {
                 #[allow(unsafe_code)]
                 // SAFETY: exclusive teardown in final `Drop` on an initialized session; context is
                 // current.
-                unsafe {
-                    (self.nvenc.fns.encode_picture)(self.encoder, &mut *eos);
-                }
+                let status = unsafe { (self.nvenc.fns.encode_picture)(self.encoder, &mut *eos) };
+                eos_confirmed = status == NV_ENC_SUCCESS;
             }
 
             #[allow(unsafe_code)]
@@ -783,49 +810,66 @@ impl Drop for NvencSessionInner {
             // or freeing staging memory.
             let sync_code =
                 unsafe { (self.gpu.device().driver.fns.stream_synchronize)(*self.lane_stream) };
-            if is_fault(sync_code) {
-                self.gpu.device().failure_domain().declare_dead();
+            if sync_code != 0 {
+                if is_fault(sync_code) {
+                    self.gpu.device().failure_domain().declare_dead();
+                }
                 self.encoder = ptr::null_mut();
                 return;
             }
 
-            for reg in self.retired_registrations.get_mut().drain(..) {
-                if !reg.is_null() {
+            let retired = self.retired.get_mut();
+            if eos_confirmed {
+                retired.mappings.retain(|mapped| {
                     #[allow(unsafe_code)]
-                    // SAFETY: `reg` was registered on `self.encoder` and detached for teardown.
-                    unsafe {
-                        (self.nvenc.fns.unregister_resource)(self.encoder, reg);
-                    }
-                }
+                    // SAFETY: synchronous EOS confirmed that the driver finished reading this
+                    // session's inputs. The CUDA context is current.
+                    let status =
+                        unsafe { (self.nvenc.fns.unmap_input_resource)(self.encoder, *mapped) };
+                    status != NV_ENC_SUCCESS
+                });
             }
 
-            for slot in &mut self.host_staging {
-                if !slot.registered.is_null() {
-                    #[allow(unsafe_code)]
-                    // SAFETY: `slot.registered` was registered on `self.encoder` and is unregistered
-                    // before its CUDA allocation is freed below.
-                    unsafe {
-                        (self.nvenc.fns.unregister_resource)(self.encoder, slot.registered);
+            if retired.mappings.is_empty() {
+                for reg in retired.registrations.drain(..) {
+                    if !reg.is_null() {
+                        #[allow(unsafe_code)]
+                        // SAFETY: `reg` was registered on `self.encoder` and detached for teardown.
+                        unsafe {
+                            (self.nvenc.fns.unregister_resource)(self.encoder, reg);
+                        }
                     }
-                    slot.registered = ptr::null_mut();
                 }
-            }
 
-            for &bitstream in &self.bitstreams {
-                if !bitstream.is_null() {
-                    #[allow(unsafe_code)]
-                    // SAFETY: `bitstream` came from `nvEncCreateBitstreamBuffer` on `self.encoder`.
-                    unsafe {
-                        (self.nvenc.fns.destroy_bitstream_buffer)(self.encoder, bitstream);
+                for slot in &mut self.host_staging {
+                    if !slot.registered.is_null() {
+                        #[allow(unsafe_code)]
+                        // SAFETY: `slot.registered` was registered on `self.encoder` and is unregistered
+                        // before its CUDA allocation is freed below.
+                        unsafe {
+                            (self.nvenc.fns.unregister_resource)(self.encoder, slot.registered);
+                        }
+                        slot.registered = ptr::null_mut();
+                    }
+                }
+
+                for &bitstream in &self.bitstreams {
+                    if !bitstream.is_null() {
+                        #[allow(unsafe_code)]
+                        // SAFETY: `bitstream` came from `nvEncCreateBitstreamBuffer` on `self.encoder`.
+                        unsafe {
+                            (self.nvenc.fns.destroy_bitstream_buffer)(self.encoder, bitstream);
+                        }
                     }
                 }
             }
 
             #[allow(unsafe_code)]
-            // SAFETY: all registered resources and bitstream buffers on `self.encoder` have been
-            // released, and `self._lane` remains alive until after this call returns.
-            unsafe {
-                (self.nvenc.fns.destroy_encoder)(self.encoder);
+            // SAFETY: the session has no remaining caller, its context is current and its CUDA
+            // stream stays live through destruction.
+            let destroyed = unsafe { (self.nvenc.fns.destroy_encoder)(self.encoder) };
+            if destroyed != NV_ENC_SUCCESS && !retired.mappings.is_empty() {
+                return;
             }
 
             let pinned_host = self.pinned_host.take();
@@ -1001,6 +1045,11 @@ impl BitstreamLocker for NvencBitstreamLocker {
                 unlock_ns: None,
             });
             return Err(err);
+        }
+
+        if let Some(input) = session.immediate_inputs.get(buffer_index) {
+            let generation = input.submitted.load(Ordering::Acquire);
+            input.locked.store(generation, Ordering::Release);
         }
 
         let guard = BitstreamUnlockGuard {

@@ -171,6 +171,11 @@ unsafe impl Send for CudaQueue {}
 // SAFETY: as above.
 unsafe impl Sync for CudaQueue {}
 
+#[cfg(feature = "test-hooks")]
+std::thread_local! {
+    static FAIL_NEXT_RECORD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 impl CudaQueue {
     pub(crate) fn check_shared_submission(&self) -> Result<(), GpuError> {
         if self.shared_submission {
@@ -180,6 +185,13 @@ impl CudaQueue {
                 "owned CUDA stream queue supports queries only".into(),
             ))
         }
+    }
+
+    /// Injects a failure after the next marked submission has run on this thread.
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn fail_next_marker_record_for_tests() {
+        FAIL_NEXT_RECORD.set(true);
     }
 
     /// The lane's own driver stream (test hook).
@@ -251,6 +263,14 @@ impl CudaQueue {
         let ring = &self.ring;
         let f = &self.gpu.device().driver.fns;
         let value = claim.record(|slot| {
+            #[cfg(feature = "test-hooks")]
+            if FAIL_NEXT_RECORD.replace(false) {
+                return Err(GpuError::Call {
+                    call: "cuEventRecord",
+                    code: 400,
+                    name: "CUDA_ERROR_INVALID_HANDLE".into(),
+                });
+            }
             // SAFETY: the slot's event and this stream; the slot is exclusively owned by `claim`
             // until published (`EventPool::reserve`); the context is current.
             self.gpu.check("cuEventRecord", unsafe {
