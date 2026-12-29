@@ -35,8 +35,10 @@ reads exactly the stamp the producer sampled.
 The epoch history is nondecreasing, with each write recorded at its actual
 stamp. A renewal and a resize install can grant the same logical epoch.
 The epoch CAS returns the actual read event and the successful write event.
-A matching read within the bound denotes the sampled logical epoch, even
-if its write stamp differs.
+The recurrence bound identifies the sampled and matched logical epochs
+even when their write stamps differ. The [live renewal proof](counter-limits.md#observed-head-distance)
+uses the position of the matched write directly. It proves the new grant
+advances beyond that position.
 
 ## A renewal racing a resize
 

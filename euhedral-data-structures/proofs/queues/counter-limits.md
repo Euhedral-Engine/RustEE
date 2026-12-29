@@ -55,6 +55,20 @@ intact. The two polls authenticate their respective generation and
 position as the signed head moves from `i64::MAX - 1` to `i64::MIN`
 and then `i64::MIN + 2`. A final poll finds the next position empty.
 
+## Filling through a full cycle
+
+A second [caller](../../tests/unit/mpmc_consumer_client.rs) starts with an
+empty two-slot growing queue. For each position `n` it fills the queue
+with `n` and polls that same value. Each published head returns the credit
+for the next reservation. The induction crosses the sign change and
+reaches head ticket zero again after `2^63` removals.
+
+The producer leaves value `2^63` at the front, fills with 5 and 8, then
+offers 13. It holds the remaining credit, so no other producer can take
+an intervening position. The poll returns `2^63`, even though the head
+has the same bits it had for value zero. The drain calls its callback
+with 5, 8 and 13 in order and publishes head ticket 8.
+
 ## A peer between fill reservations
 
 A [checked schedule](../../tests/unit/queues/core/pending.rs) keeps the
@@ -78,31 +92,30 @@ separately.
 
 ## Observed head distance
 
-For an epoch renewal that succeeds, let `E` be the logical position of
-the epoch write read by the CAS, and `H` the logical position of the actual
-head write the producer observed. The unsigned check needs
-`0 <= E - H < 2^64` counter units. By the epoch recurrence bound, `E`
-equals the sampled logical epoch. The producer's earlier tail sample can
-have the same bits in another cycle. Subtracting the observed head from
-those bits yields `E - H` under this condition. If the result is below the
-window, the CAS grants `H + window`, strictly above `E`. If the physical
-history permits only a failed CAS, there is no new grant and the head
-distance condition is unnecessary.
+For a successful renewal, let `E` be the logical epoch of the write the CAS
+matched and `H` the logical head the producer observed. The
+[live renewal proof](../../src/queues/sp_access/verus/multi_producer/head_cover.rs)
+uses the matched write's position. The head publication covers a tail
+reservation whose epoch the CAS must respect, so `H <= E`. The observation
+bound gives `E - H < 2^64`. The matched bits equal the bits the producer
+used for its unsigned subtraction. Its result is exactly `E - H`.
 
-## Observed head distance at a resize
+Only a result below the window leads to renewal. The grant `H + window`
+therefore advances past the matched write, even when the producer sampled
+a different write with the same bits. A failed CAS adds no grant.
 
-A resize installs an epoch at the frozen logical tail plus the window. The
-same condition applies to it: the installed epoch position must be at or
-ahead of the head write the producer observed by less than one full cycle,
-`L + W - H < P` for the frozen tail `L`, the window `W` and the observed
-head `H`. The proof states it in the form the renewal uses
-(`head_no_wrap`, evaluated on the history that holds the installed epoch
-as its latest write) and `install_won` takes it as the premise on the
-position it installs. It is not a new bound. The producer observed `H`
-before it froze the tail, and the covering tail write of that head lies at
-or below `L + 1`, so the premise asks only that the consumer progress
-this producer has yet to observe, together with the frozen tail's lead,
-stay under the cycle.
+## Installing the next chunk's epoch
+
+A resize freezes the logical tail at `L` and installs an epoch at `L + W`,
+where `W` is the window. The [live installation](../../src/queues/sp_access/native/live_ops.rs)
+proves that the previous epoch has reached at most `L + W`. The new
+[epoch write](../../src/queues/sp_access/verus/history/epoch.rs) becomes the
+latest, even when a concurrent renewal granted the same amount. This step
+uses the frozen tail and needs no additional head sample.
+
+The separate [producer state lemma](../../src/queues/sp_access/verus/multi_producer/producer_state.rs)
+`install_won` preserves a distance bound relative to an earlier head
+observation `H`. It takes `L + W - H < P` as a premise for that result.
 
 ## Bounded refusal
 
