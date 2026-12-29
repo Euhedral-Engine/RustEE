@@ -1471,6 +1471,223 @@ pub(super) fn pop_returns_the_last_successful_push(
     pop_installed_pair(&pool)
 }
 
+verus! {
+
+pub(super) type Occurrence = (nat, nat, u64);
+
+pub(super) open spec fn occurrence_at(
+    access: SizeClassPoolAccess, class: nat, position: int,
+) -> Option<Occurrence> {
+    if 0 <= position < access.order(class).len() {
+        let slot = access.order(class)[position] as nat;
+        let entry = access.live_entries()[slot];
+        Some((slot, entry.0, entry.2))
+    } else {
+        None
+    }
+}
+
+pub(super) open spec fn returned_value(entry: Option<Occurrence>) -> Option<u64> {
+    if entry.is_some() { Some(entry.unwrap().2) } else { None }
+}
+
+// A slot missing from the suffix must have been in the withdrawn prefix.
+proof fn removed_from_prefix(
+    before: SizeClassPoolAccess, after: SizeClassPoolAccess, class: nat,
+    count: int, entry: Option<Occurrence>,
+)
+    requires
+        before.private(), before.ordered(class), after.private(), after.ordered(class),
+        0 <= count <= before.order(class).len(), count <= 2,
+        after.order(class) == before.order(class).skip(count),
+        entry.is_some(),
+        tally(before.live_entries(), (class, entry)) == 1,
+        tally(after.live_entries(), (class, entry)) == 0,
+        forall|slot: nat| #[trigger] after.live_entries().dom().contains(slot) ==>
+            before.live_entries().contains_pair(slot, after.live_entries()[slot]),
+    ensures
+        entry == occurrence_at(before, class, 0)
+            || (count == 2 && entry == occurrence_at(before, class, 1)),
+{
+    let slot = entry.unwrap().0;
+    let order = before.order(class);
+    assert(before.class_slots(class).contains(slot));
+    assert(!after.class_slots(class).contains(slot));
+    assert(order.contains(slot as u32));
+    let i = choose|i: int| 0 <= i < order.len() && order[i] == slot as u32;
+    if i >= count {
+        assert(after.order(class)[i - count] == slot as u32);
+        assert(after.order(class).contains(slot as u32));
+    }
+    assert(i == 0 || i == 1);
+}
+
+} // verus!
+
+/// Independent pops take the first two available entries in either order.
+/// A third pop after the join checks the new top.
+#[verus_verify(spinoff_prover)]
+#[verus_spec(out =>
+    with Ghost(cap): Ghost<usize>, Ghost(base): Ghost<int>, Tracked(current): Tracked<ViewSeen>,
+        Tracked(start): Tracked<SizeClassPoolInitial>, Tracked(held): Tracked<SizeClassPoolAccess>
+        -> facts: Ghost<(SizeClassPoolAccess, Option<Occurrence>, Option<Occurrence>, Option<Occurrence>)>
+    requires
+        pool.ready(cap, base, current@, start), pool.can_issue_credit(base, start),
+        held.valid(), held.private(), held.vault_id() == pool.vault_id(),
+        held.roster_id() == pool.slot_actor_id(), held.classes() == CLASSES as nat,
+        held.capacity() == pool.slots(), pool.slots() <= u32::MAX,
+        class < CLASSES, held.ordered(class as nat),
+    ensures
+        out == (returned_value(facts@.1), returned_value(facts@.2), returned_value(facts@.3)),
+        {
+            let c = class as nat;
+            let (remaining, left, right, next) = facts@;
+            let order = held.order(c);
+            let first = occurrence_at(held, c, 0);
+            let second = occurrence_at(held, c, 1);
+            &&& (left == first && right == second) || (right == first && left == second)
+            &&& left.is_some() && right.is_some() ==>
+                left.unwrap().0 != right.unwrap().0 && left.unwrap().1 != right.unwrap().1
+            &&& next == occurrence_at(held, c, 2)
+            &&& remaining.private() && remaining.ordered(c)
+            &&& remaining.order(c) == order.skip(if order.len() < 2 { order.len() as int } else { 2int })
+            &&& forall|slot: nat| #[trigger] remaining.live_entries().dom().contains(slot) ==>
+                held.live_entries().contains_pair(slot, remaining.live_entries()[slot])
+        },
+)]
+pub(super) fn competing_pops_take_the_available_prefix<const CLASSES: usize>(
+    pool: &SizeClassPool<CLASSES>,
+    class: usize,
+) -> (Option<u64>, Option<u64>, Option<u64>) {
+    proof_decl! {
+        let ghost c = class as nat;
+        let ghost order = held.order(c);
+        let ghost initial = held.live_entries();
+        let tracked mut startup = start;
+        let tracked mut view = current;
+        let tracked mut peer = current;
+        let ghost before = startup;
+        let tracked left_rights = pool.issue_return_rights(base, &mut startup, 1);
+        pool.ready_after_update(cap, base, view@, before, startup);
+        let ghost before = startup;
+        let tracked right_rights = pool.issue_return_rights(base, &mut startup, 1);
+        pool.ready_after_update(cap, base, view@, before, startup);
+        let tracked (group, mut left) = held.start_scope().fork();
+        let tracked (group, mut right) = group.fork();
+        let tracked left_receipt;
+        let tracked right_receipt;
+    }
+    let left_value = {
+        proof_with! { Ghost(cap), Ghost(base), Tracked(&mut view), Tracked(&startup), Tracked(&mut left), Tracked(left_rights) => Tracked(left_receipt) }
+        pool.pop(class)
+    };
+    let right_value = {
+        proof_with! { Ghost(cap), Ghost(base), Tracked(&mut peer), Tracked(&startup), Tracked(&mut right), Tracked(right_rights) => Tracked(right_receipt) }
+        pool.pop(class)
+    };
+    proof_decl! {
+        let ghost a = if left_value.is_some() {
+            let e = left_receipt.entry.unwrap();
+            Some((e.slot() as nat, e.stamp(), left_value.unwrap()))
+        } else { None };
+        let ghost b = if right_value.is_some() {
+            let e = right_receipt.entry.unwrap();
+            Some((e.slot() as nat, e.stamp(), right_value.unwrap()))
+        } else { None };
+        if a.is_some() && b.is_some() {
+            let tracked mut first = left_receipt.entry.tracked_unwrap();
+            let tracked second = right_receipt.entry.tracked_unwrap();
+            first.distinct_from(&second);
+            assert(a.unwrap().1 != b.unwrap().1);
+        }
+        let ghost after_left = view@;
+        ThreadView::join_contains(view@, peer@);
+        view = view.join(peer);
+        pool.carry_ready(cap, base, after_left, view@, startup);
+        let ghost l = left.observation();
+        let ghost r = right.observation();
+        let tracked joined = group.join(right);
+        let tracked both = joined.join(left);
+        let tracked mut access = both.finish();
+        let ghost remaining = access;
+        let ghost live = remaining.live_entries();
+        let ghost count = both.observation().revision as int;
+        assert(count == (a.is_some() as int) + (b.is_some() as int));
+        assert(remaining.class_count(c) + count == order.len());
+        assert(joined.observation() == r);
+        assert(r.compatible(l));
+        if count == 2 {
+            assert(l.revision != r.revision);
+            let earlier = if l.revision == 1 { l } else { r };
+            let later = if l.revision == 2 { l } else { r };
+            assert(earlier.orders[c] == order.drop_first());
+            assert(later.orders[c] == earlier.orders[c].drop_first());
+            assert(remaining.order(c) == later.orders[c]);
+        } else {
+            // A miss can only observe an empty order, before or after its peer.
+            let miss = if a.is_none() { l } else { r };
+            assert(miss.orders[c].len() == 0);
+            if miss.revision == 0 {
+                assert(order.len() == 0);
+            }
+            assert(remaining.order(c).len() == 0);
+            assert(order.len() == count);
+        }
+        assert(remaining.order(c) =~= order.skip(count));
+        assert forall|key: LedgerKey| key.1.is_some() implies
+            #[trigger] tally(live, key) == tally(initial, key)
+                - (if key == (c, a) { 1int } else { 0int })
+                - (if key == (c, b) { 1int } else { 0int }) by {
+            assert(tally(live, key) == both.balance()(key));
+            assert(both.balance()(key) == joined.balance()(key) + left.changes()(key));
+            assert(joined.balance()(key) == group.balance()(key) + right.changes()(key));
+        }
+        assert forall|slot: nat| #[trigger] live.dom().contains(slot)
+            implies initial.contains_pair(slot, live[slot]) by {
+            let e = live[slot];
+            let key = (e.1, Some((slot, e.0, e.2)));
+            assert(tally(live, key) == 1);
+            assert(tally(initial, key) == 1);
+        }
+        let ghost before = startup;
+        let tracked rights = pool.issue_return_rights(base, &mut startup, 1);
+        pool.ready_after_update(cap, base, view@, before, startup);
+        let tracked receipt;
+    }
+    let next_value = {
+        proof_with! { Ghost(cap), Ghost(base), Tracked(&mut view), Tracked(&startup), Tracked(&mut access), Tracked(rights) => Tracked(receipt) }
+        pool.pop(class)
+    };
+    proof_decl! {
+        let ghost next = if next_value.is_some() {
+            let e = receipt.entry.unwrap();
+            Some((e.slot() as nat, e.stamp(), next_value.unwrap()))
+        } else { None };
+        if next.is_some() {
+            let slot = next.unwrap().0;
+            assert(remaining.order(c)[0] == slot as u32);
+            assert(order[2] == slot as u32);
+            assert(initial.contains_pair(slot, live[slot]));
+        } else {
+            assert(remaining.order(c) =~= Seq::<u32>::empty());
+            assert(remaining.class_slots(c).is_empty());
+        }
+        assert(remaining.ordered(c));
+        assert(next == occurrence_at(held, c, 2));
+        if a.is_some() {
+            assert(tally(live, (c, a)) == 0);
+            removed_from_prefix(held, remaining, c, count, a);
+        }
+        if b.is_some() {
+            assert(tally(live, (c, b)) == 0);
+            removed_from_prefix(held, remaining, c, count, b);
+        }
+        let ghost result = (remaining, a, b, next);
+    }
+    proof_with! { |= Ghost(result) }
+    (left_value, right_value, next_value)
+}
+
 /// Start at any installed pair, including a class that has already switched
 /// to cohort mode. Prior operation count and selector state are unrestricted.
 #[verus_verify]
