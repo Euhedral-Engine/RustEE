@@ -99,6 +99,7 @@ impl<'a> IdleSize<'a> {
         &&& self.ready.contains(key.base)
         &&& self.cycle matches Some((floor, budget))
         &&& floor.id() == key.cycle_floor_id
+        &&& 0 <= floor@
         &&& budget_id(*budget) == key.cycle.id()
         &&& 2 * self.end == floor@ + TICKET_PERIOD - 1 - key.words.window() - budget_count(*budget) as int
         &&& match self.last {

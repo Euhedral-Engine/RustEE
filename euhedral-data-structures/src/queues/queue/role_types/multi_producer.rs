@@ -54,6 +54,10 @@ impl<T, S: SlotStorage<T>> Producer<T, Multi, S> {
             receipt@.accepted() == result.is_ok(),
             receipt@.full_observation().is_some() == result.is_err(),
             result.is_err() ==> session.refused_offer(&receipt@, observer),
+            result.is_err() ==> (receipt@.full_observation() matches Some((tail, front)) && {
+                &&& observer.floor() <= front
+                &&& tail - front == session.window()
+            }),
             match result {
                 Ok(()) => {
                     &&& final(budget).remaining() == old(budget).remaining() - 2
@@ -114,16 +118,18 @@ impl<T, S: SlotStorage<T>> Producer<T, Multi, S> {
             Tracked(observer): Tracked<&MpCycleObserver>,
             Tracked(budget): Tracked<&mut MpCycleBudget>,
             Tracked(view): Tracked<&mut ViewSeen>,
-            Tracked(window): Tracked<Option<&crate::queues::MpFillWindow>>
+            Tracked(window): Tracked<Option<&crate::queues::MpFillWindow>>,
+            Tracked(local): Tracked<Option<&MpConsumerHead<T, S>>>
             -> receipt: Tracked<MpFillReceipt<T, S>>
         requires
             session.matches_producer(self),
             session.owns_budget(old(budget)),
             session.observer_ready(observer, old(view)@),
+            local matches Some(head) ==> session.per_reservation(head) && window.is_none(),
             match window {
                 Some(held) => session.can_limit_fill(self, held, old(view)@)
                     && held.needed(observer.floor()) <= old(budget).remaining(),
-                None => old(budget).remaining() >= (2 * old(items)@.len()) as nat,
+                None => local.is_some() || old(budget).remaining() >= (2 * old(items)@.len()) as nat,
             },
         ensures
             final(view)@.contains(old(view)@),
@@ -132,6 +138,10 @@ impl<T, S: SlotStorage<T>> Producer<T, Multi, S> {
             receipt@.count() == moved as nat,
             receipt@.full_observation().is_some() == (moved < old(items)@.len()),
             moved < old(items)@.len() ==> session.refused_fill(&receipt@, observer),
+            moved < old(items)@.len() ==> (receipt@.full_observation() matches Some((tail, front)) && {
+                &&& observer.floor() <= front
+                &&& tail - front == session.window()
+            }),
             session.observer_ready(observer, final(view)@),
             session.owns_budget(final(budget)),
             0 <= moved <= old(items)@.len(),
@@ -140,7 +150,11 @@ impl<T, S: SlotStorage<T>> Producer<T, Multi, S> {
             !session.is_bounded() ==> moved == old(items)@.len(),
             final(items)@ == old(items)@.skip(moved as int),
             MpFillReceipt::<T, S>::preserves_capacity(*old(items), *final(items)),
-            final(budget).remaining() == old(budget).remaining() - (2 * moved) as nat,
+            final(budget).remaining() == if local.is_some() {
+                old(budget).remaining() as int
+            } else {
+                old(budget).remaining() - (2 * moved) as nat
+            },
             session.published_fill(&receipt@, moved as nat),
             forall |i: int| #[trigger] receipt@.has_index(i) <==> 0 <= i < moved,
             forall |i: int| 0 <= i < moved ==>
@@ -161,6 +175,10 @@ impl<T, S: SlotStorage<T>> Producer<T, Multi, S> {
                 session.open_fill_window(self, held, observer, view@);
                 held.expose();
             }
+            let tracked limits = match local {
+                Some(head) => Some(session.open_reservation_limits(head)),
+                None => None,
+            };
             let ghost before_items = *items;
             let tracked ring = match &session.ring {
                 Some(r) => Some(r.borrow()),
@@ -175,7 +193,7 @@ impl<T, S: SlotStorage<T>> Producer<T, Multi, S> {
         // SAFETY: as for `offer`.
         let moved = unsafe {
             proof_with! { Tracked(session.shared.borrow()), Tracked(ring), Tracked(&observer.inner), Tracked(window),
-            Tracked(&mut budget.inner), Tracked(&mut witness), Tracked(&mut *view)
+            Tracked(limits), Tracked(&mut budget.inner), Tracked(&mut witness), Tracked(&mut *view)
             => (Tracked(events), Tracked(start_bound), Tracked(end_read), Tracked(refusal)) }
             self.core.mp_fill(items)
         };
@@ -224,8 +242,8 @@ impl<T, S: SlotStorage<T>> Producer<T, Multi, S> {
             let tracked head_read;
         }
         let ticket = {
-            proof_with! { Tracked(session.shared.borrow()), Tracked(&observer.inner), Tracked(&witness), Tracked(&mut *view)
-            => Tracked(head_read) }
+            proof_with! { Tracked(session.shared.borrow()), Tracked(&observer.inner), Tracked(&witness), Tracked(&mut *view), Tracked(None)
+            => (Tracked(head_read), _) }
             self.core.head_word().mp_read_head::<T, S>()
         };
         proof_decl! {

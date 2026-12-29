@@ -1495,7 +1495,12 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
         for (name, body) in [
             (
                 "claim_tail_word",
-                "($word:expr, $current:expr, $next:expr, $view:expr, $point:expr) => {
+                "($word:expr, $current:expr, $next:expr, $view:expr, $point:expr, $limit:expr) => {
+                    verus_exec_expr! {
+                        super::counter_limits::compare_in_window($word, $current, $next, Tracked($view), Tracked($point), Tracked($limit))
+                    }
+                };
+                ($word:expr, $current:expr, $next:expr, $view:expr, $point:expr) => {
                     verus_exec_expr! {
                         ($word).0.compare_exchange($current, $next, Ordering::AcqRel, Ordering::Relaxed, Tracked($view), Tracked($point))
                     }
@@ -1533,7 +1538,7 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
         "queues/sp_access/native/shared_claim.rs" => &[(
             "mp_claim_shared",
             "claim_tail_word",
-            "let (status, _event) = claim_tail_word!(self, current, next, &mut *view, &mut tail); result = status;",
+            "let (status, _event) = claim_tail_word!(self, current, next, &mut *view, &mut tail, limit); result = status;",
         )],
         "queues/sp_access/native/single_producer.rs" => &[(
             "refresh",
@@ -3270,8 +3275,12 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
             .unwrap_or(&[]),
             &[(
                 "drain_while_batch",
-                "let acquired = { consumer.core.try_acquire_consumer_lock_at() };
+                r#"let acquired = { consumer.core.try_acquire_consumer_lock_at() };
                  if !acquired {
+                     if has_next_partition {
+                         #[allow(clippy::disallowed_methods, reason = "Space out contended partition claims")]
+                         std::hint::spin_loop();
+                     }
                      return (
                          false,
                          verus_exec_expr! { Ghost(Seq::empty()) },
@@ -3288,7 +3297,7 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
                      done,
                      verus_exec_expr! { Ghost(batch_items) },
                      verus_exec_expr! { Ghost(batch_stopped) },
-                 )",
+                 )"#,
             )],
             "queue consumer lock scope",
         ));

@@ -10,7 +10,9 @@ use vstd::prelude::*;
 
 use super::{TicketEvidence, no_ticket_gaps, same_ticket};
 use crate::queues::verus::sp_credit::{TICKET_PERIOD, represents};
-use crate::queues::verus::ticket_period::same_ticket_before_recurrence;
+use crate::queues::verus::ticket_period::{
+    same_position_before_recurrence, same_ticket_before_recurrence,
+};
 
 verus! {
 
@@ -127,6 +129,31 @@ impl MpTailHistory {
             }
         };
         same_ticket_before_recurrence(receipt, point, seen, positions);
+    }
+
+    /// The comparison and the sample identify the same write even when
+    /// adding to the ticket has already crossed the signed boundary.
+    pub(in crate::queues) proof fn match_tail_read(
+        tracked &self, point: AtomicPointsTo<i64>, sample: TicketEvidence,
+        view: ThreadView, matched: nat,
+    )
+        requires
+            self.valid(point), sample.recorded(point, view),
+            point.hist().get_value(matched) == Some(sample.observation().ticket),
+            point.get_timestamp(view) matches Some(floor) && floor <= matched,
+            self.positions()[matched] - self.positions()[sample.observation().stamp] < TICKET_PERIOD,
+        ensures matched == sample.observation().stamp,
+    {
+        let saved = sample.observation();
+        assert(point.hist().contains_timestamp(matched));
+        assert(point.hist().contains_timestamp(saved.stamp));
+        assert(saved.stamp <= matched);
+        if saved.stamp < matched {
+            assert(self.positions()[saved.stamp] < self.positions()[matched]);
+            same_position_before_recurrence(
+                saved.ticket, self.positions()[saved.stamp], self.positions()[matched],
+            );
+        }
     }
 
     pub(in crate::queues) proof fn update_is_current(

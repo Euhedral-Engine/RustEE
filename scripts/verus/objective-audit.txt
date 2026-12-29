@@ -352,6 +352,9 @@ euhedral-data-structures/src/queues/role_access.rs RoleRight objective
 euhedral-data-structures/src/queues/sp_access/native/counter_limits.rs LiveEpochObs objective
 euhedral-data-structures/src/queues/sp_access/native/counter_limits.rs LiveHeadObs objective
 euhedral-data-structures/src/queues/sp_access/native/counter_limits.rs LiveTailObs objective
+euhedral-data-structures/src/queues/sp_access/native/shared_sample.rs ReadPermit objective
+euhedral-data-structures/src/queues/sp_access/native/shared_sample.rs RefusalLimit objective
+euhedral-data-structures/src/queues/sp_access/native/shared_sample.rs ReservationLimit objective
 euhedral-data-structures/src/queues/sp_access/verus/consumer.rs BoundaryHead objective
 euhedral-data-structures/src/queues/sp_access/verus/consumer.rs ConsumerPosition objective
 euhedral-data-structures/src/queues/sp_access/verus/consumer.rs HeadCursor objective

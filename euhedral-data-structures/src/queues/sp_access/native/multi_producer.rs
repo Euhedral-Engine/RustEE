@@ -235,6 +235,12 @@ impl QueueWord {
             let ghost evidence = if result.is_ok() {
                 assert(old(epoch).hist().get_value(event.load_timestamp) == Some(current));
                 exact_observed_head_distance(current, head, positions.0, positions.1);
+                progress.positions_cover(*old(epoch));
+                assert(old(epoch).hist().contains_timestamp(event.load_timestamp));
+                assert(progress.positions().contains_key(event.load_timestamp));
+                super::super::verus::multi_producer::coherence::epoch_value_fixes_position_from(
+                    *progress, *old(epoch), current, epoch_read.observation().stamp, event.load_timestamp,
+                );
                 progress.record_renewal(*old(epoch), *epoch, old(view)@, epoch_read, next, event, positions.1 + window);
                 let entry = TicketEvidence { observation: TicketObservation {
                     word: self.loc(), ticket: next, stamp: event.load_timestamp + 1,
@@ -327,8 +333,14 @@ impl QueueWord {
         let next = current.wrapping_add(count);
         let (result, _operation) = claim_tail_word!(self, current, next, &mut *view, &mut *tail);
         proof_decl! {
-            let tracked grant = Self::record_claim::<SINGLE>(before, *tail, *epoch, progress, *epoch_history,
-                start, view@, tail_read, epoch_credit, words, positions, wanted, current, count, result, _operation@);
+            if result.is_ok() {
+                assert(before.hist().contains_timestamp(_operation@.load_timestamp));
+                progress.update_is_current(before, *tail, next, _operation@);
+            }
+            let tracked grant = Self::record_claim::<SINGLE>(
+                before, *tail, *epoch, progress, *epoch_history, start, view@,
+                tail_read, epoch_credit, words, positions, wanted, current, count, result, _operation@,
+            );
         }
         proof_with! { |= (Tracked(grant), _operation) }
         result
@@ -352,7 +364,8 @@ impl QueueWord {
             epoch_history.valid(epoch),
             epoch_history.positions()[epoch_credit.observation().stamp] == positions.1,
             current == tail_read.observation().ticket, current & RESIZING == 0,
-            old(progress).before_recurrence(tail_read.observation().stamp),
+            result.is_ok() ==>
+                old(progress).positions()[event.load_timestamp] - positions.0 < TICKET_PERIOD,
             old(progress).positions()[tail_read.observation().stamp] == positions.0,
             0 < words.window(),
             represents(current, positions.0), represents(epoch_credit.observation().ticket, positions.1),
@@ -406,9 +419,9 @@ impl QueueWord {
                 },
             },
     {
-        progress.observed_before_recurrence(before, tail_read, start);
         broadcast use tail_reservation;
         if result.is_ok() {
+            progress.match_tail_read(before, tail_read, start, event.load_timestamp);
             assert(before.hist().get_value(event.load_timestamp) == Some(current));
             assert(before.hist().contains_timestamp(event.load_timestamp));
             progress.update_is_current(before, after, wrapping_add(current, count), event);

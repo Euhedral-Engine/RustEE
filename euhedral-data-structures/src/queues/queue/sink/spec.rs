@@ -45,6 +45,7 @@ impl<'a, T, S: SlotStorage<T>> TransferBound<'a, T, S> {
             &&& core.mp_attached()
             &&& self.cycle matches Some((head, budget))
             &&& head.id() == key.cycle_floor_id
+            &&& 0 <= head@
             &&& budget_id(*budget) == key.cycle.id()
             &&& self.end == (head@ + TICKET_PERIOD - 1 - key.words.window() - budget_count(*budget) as int) / 2
         }

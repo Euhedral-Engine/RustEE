@@ -5,7 +5,7 @@
 //! - Every `allow(clippy::disallowed_types)` or `allow(clippy::disallowed_methods)` in the library
 //!   sources begins its reason with `LIFECYCLE(<id>)` (a row of the audit) or, for a call,
 //!   `JAVA-BACKOFF` or `EXECUTOR-LIFECYCLE` (only in executor and internal frame files); or it is a
-//!   test-only `cfg_attr`, or a file-level allow of a file on [`EXEMPT_FILES`].
+//!   test-only `cfg_attr`, a file-level allow on [`EXEMPT_FILES`], or the busy partition hint.
 //! - No library source calls the `lock!` macro (which names no lock type, so the lint cannot see it).
 //! - A type alias may not name a lock type: the lint reports the alias, not its uses, so an alias
 //!   would hide the lock from every site that uses it.
@@ -464,6 +464,25 @@ fn is_inner_attribute(before: &str) -> bool {
     false
 }
 
+/// Only the failed claim before another partition may issue this single hint.
+fn busy_partition_hint(path: &str, text: &str, start: usize) -> bool {
+    const GUARD: &str = "consumer.core.try_acquire_consumer_lock_at()
+        };
+        if !acquired {
+            if has_next_partition {
+                #[";
+    const HINT: &str = r#"allow(
+                    clippy::disallowed_methods,
+                    reason = "Space out contended partition claims"
+                )]
+                std::hint::spin_loop();
+            }"#;
+    path == "euhedral-data-structures/src/queues/queue/mpmc.rs"
+        && text[..start].ends_with(GUARD)
+        && text[start..].starts_with(HINT)
+        && text.matches(HINT).count() == 1
+}
+
 /// The problems in one library source: an `allow` or `expect` of a disallowed type or call (by name or by a group
 /// that holds the lint) with no explanation, and a type alias of a lock type.
 fn problems(path: &str, text: &str, audit: &str) -> Vec<String> {
@@ -485,6 +504,9 @@ fn problems(path: &str, text: &str, audit: &str) -> Vec<String> {
         let test_only = before.ends_with("test,") && before.contains("cfg_attr(");
         let line = text[..start].matches('\n').count() + 1;
         if test_only || (file_level && EXEMPT_FILES.contains(&path)) {
+            continue;
+        }
+        if busy_partition_hint(path, text, start) {
             continue;
         }
         let problem = match reason_of(body) {

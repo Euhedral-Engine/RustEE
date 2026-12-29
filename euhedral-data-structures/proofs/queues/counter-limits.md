@@ -1,11 +1,11 @@
 # Counter limits for multi-producer queues
 
-A queue can run through many counter cycles. A single reservation attempt
-has a tighter limit. For each tail or epoch observation, count the advances
-from the write the producer actually read until the compare-and-exchange
-that depends on it. Each counter must advance less than one full cycle
-over its own interval. After renewing the epoch, a producer can use the
-new write as the starting point for its next reservation.
+A queue and a single fill can each span many counter cycles. A successful
+reservation or resize freeze must match a tail less than one cycle past
+the tail the producer read. A successful epoch renewal must match an
+epoch less than one cycle ahead of the observed head. Bounded refusal
+has a separate [distance limit](#bounded-refusal). A failed comparison
+requires no such bound.
 
 Tail and epoch use signed 64-bit counters that advance by two per item
 position. The tail's low bit marks resize. Starting from zero, the sign
@@ -23,11 +23,19 @@ observed write instead of timing the pause.
 
 The [live reservation protocol](multi-producer-resize.md) uses
 [shared samples](../../src/queues/sp_access/native/shared_sample.rs) and
-[atomic updates](../../src/queues/sp_access/native/live_ops.rs). Its
-[cycle budget](../../src/queues/sp_access/verus/multi_producer/cycle_budget.rs)
-limits the distance between the tail and the oldest active observer.
-The proof accounts for the window as well as outstanding reservations.
-Advancing the observation floor returns credit.
+[atomic updates](../../src/queues/sp_access/native/live_ops.rs). The
+[trusted operations](../../src/queues/sp_access/native/counter_limits.rs)
+apply these assumptions to the actual comparison or refusal. Each
+consumes proof of the relevant loads. The proof checks the queue,
+the order of the loads, and the write selected by a successful CAS.
+It does not assume the producer read the latest head.
+
+A [session](../../src/queues/queue/role_types/multi_producer/session.rs)
+can keep an aggregate tail bound to prove facts such as the absence of
+an intervening reservation. Its [counter budget](../../src/queues/sp_access/verus/multi_producer/cycle_budget.rs)
+then establishes the distance limits. Giving up this bound permanently
+switches the session to per-reservation limits, including for its other
+producers. They can share that proof permission while the consumer runs.
 
 The separate [stationary bounded protocol](../../src/queues/sp_access/native/bounded_mp.rs)
 uses six [trusted wrappers](../../src/queues/sp_access/native/counter_limits.rs).
@@ -55,6 +63,20 @@ intact. The two polls authenticate their respective generation and
 position as the signed head moves from `i64::MAX - 1` to `i64::MIN`
 and then `i64::MIN + 2`. A final poll finds the next position empty.
 
+## Filling through a full cycle
+
+A second [caller](../../tests/unit/mpmc_consumer_client.rs) starts with an
+empty two-slot growing queue. For each position `n` it fills the queue
+with `n` and polls that same value. Each published head returns the credit
+for the next reservation. The induction crosses the sign change and
+reaches head ticket zero again after `2^63` removals.
+
+The producer leaves value `2^63` at the front, fills with 5 and 8, then
+offers 13. It holds the remaining credit, so no other producer can take
+an intervening position. The poll returns `2^63`, even though the head
+has the same bits it had for value zero. The drain calls its callback
+with 5, 8 and 13 in order and publishes head ticket 8.
+
 ## A peer between fill reservations
 
 A [checked schedule](../../tests/unit/queues/core/pending.rs) keeps the
@@ -78,31 +100,30 @@ separately.
 
 ## Observed head distance
 
-For an epoch renewal that succeeds, let `E` be the logical position of
-the epoch write read by the CAS, and `H` the logical position of the actual
-head write the producer observed. The unsigned check needs
-`0 <= E - H < 2^64` counter units. By the epoch recurrence bound, `E`
-equals the sampled logical epoch. The producer's earlier tail sample can
-have the same bits in another cycle. Subtracting the observed head from
-those bits yields `E - H` under this condition. If the result is below the
-window, the CAS grants `H + window`, strictly above `E`. If the physical
-history permits only a failed CAS, there is no new grant and the head
-distance condition is unnecessary.
+For a successful renewal, let `E` be the logical epoch of the write the CAS
+matched and `H` the logical head the producer observed. The
+[live renewal proof](../../src/queues/sp_access/verus/multi_producer/head_cover.rs)
+uses the matched write's position. The head publication covers a tail
+reservation whose epoch the CAS must respect, so `H <= E`. The observation
+bound gives `E - H < 2^64`. The matched bits equal the bits the producer
+used for its unsigned subtraction. Its result is exactly `E - H`.
 
-## Observed head distance at a resize
+Only a result below the window leads to renewal. The grant `H + window`
+therefore advances past the matched write, even when the producer sampled
+a different write with the same bits. A failed CAS adds no grant.
 
-A resize installs an epoch at the frozen logical tail plus the window. The
-same condition applies to it: the installed epoch position must be at or
-ahead of the head write the producer observed by less than one full cycle,
-`L + W - H < P` for the frozen tail `L`, the window `W` and the observed
-head `H`. The proof states it in the form the renewal uses
-(`head_no_wrap`, evaluated on the history that holds the installed epoch
-as its latest write) and `install_won` takes it as the premise on the
-position it installs. It is not a new bound. The producer observed `H`
-before it froze the tail, and the covering tail write of that head lies at
-or below `L + 1`, so the premise asks only that the consumer progress
-this producer has yet to observe, together with the frozen tail's lead,
-stay under the cycle.
+## Installing the next chunk's epoch
+
+A resize freezes the logical tail at `L` and installs an epoch at `L + W`,
+where `W` is the window. The [live installation](../../src/queues/sp_access/native/live_ops.rs)
+proves that the previous epoch has reached at most `L + W`. The new
+[epoch write](../../src/queues/sp_access/verus/history/epoch.rs) becomes the
+latest, even when a concurrent renewal granted the same amount. This step
+uses the frozen tail and needs no additional head sample.
+
+The separate [producer state lemma](../../src/queues/sp_access/verus/multi_producer/producer_state.rs)
+`install_won` preserves a distance bound relative to an earlier head
+observation `H`. It takes `L + W - H < P` as a premise for that result.
 
 ## Bounded refusal
 
@@ -113,14 +134,11 @@ that has advanced almost a full cycle past the sampled tail, the check
 requires `H - T < P - W`, where `P = 2^64` counter units. The condition
 uses the tail write even when the epoch sample has the same bits.
 
-The checked comparison establishes `T - H >= W` and a residue of `W`
-modulo `P`. If the backward distance is below `P`, then `T - H = W`.
-An observed distance above `W` retries. Refusal performs no CAS, so the
-two CAS recurrence bounds cannot establish this read-distance condition.
-The [live queue protocol](../../src/queues/sp_access/verus/multi_producer/live.rs)
-uses the observer's lower bound on the sampled head and its limit on
-tail advances. These bounds exclude a backward distance of a full
-period. The [refusal path](../../src/queues/core/assembly/mp_reserve.rs)
+The sampled tail cannot exceed the observed head by more than the
+window. The cached epoch grants at most that much room. Together with
+the refusal limit, this makes `T - H = W` the only possible distance with
+the observed bits. A distance above `W` in the unsigned check retries.
+The [refusal path](../../src/queues/core/assembly/mp_reserve.rs)
 keeps both sampled writes and their views. The
 [public receipts](../../src/queues/queue/role_types/multi_producer/session.rs)
 therefore give the exact distance `W` on a bounded offer refusal or the

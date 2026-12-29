@@ -281,6 +281,7 @@ trait McDrainBatch<T, S: SlotStorage<T>> {
         stop: &mut G,
         total: &mut u64,
         limit: u64,
+        has_next_partition: bool,
         Tracked(view): Tracked<&mut ViewSeen>,
         Tracked(spsc_deqs): Tracked<&mut ErasedSpscDequeueMap<T, S>>,
         Tracked(mp_deqs): Tracked<&mut ErasedMpDequeueMap<T, S>>,
@@ -1384,7 +1385,7 @@ impl<T, S: SlotStorage<T>> Consumer<T, Multi, S> {
                 Tracked(view), Tracked(extra), Tracked(idle), Tracked(prefix)
                     => (Tracked(spsc_deqs), Tracked(mp_deqs), Tracked(out_head), Ghost(items), Ghost(stopped_item), Tracked(next), Tracked(miss), Tracked(stopped))
             }
-            self.drain_while_mut(&mut consume, &mut stop, limit)
+            self.drain_while_mut(&mut consume, &mut stop, limit, false)
         };
         proof_with! { |= (Tracked(spsc_deqs), Tracked(mp_deqs), Tracked(out_head), Ghost(items), Ghost(stopped_item), Tracked(next), Tracked(miss), Tracked(stopped)) }
         total
@@ -1506,6 +1507,7 @@ impl<T, S: SlotStorage<T>> Consumer<T, Multi, S> {
         consume: &mut F,
         stop: &mut G,
         limit: u64,
+        has_next_partition: bool,
     ) -> u64 {
         proof_decl! {
             let ghost orig_view = view@;
@@ -1647,7 +1649,7 @@ impl<T, S: SlotStorage<T>> Consumer<T, Multi, S> {
                 let ghost prev_consume = *consume;
                 let ghost prev_stop = *stop;
                 let (completed, _batch_items, _batch_stopped) = Self::drain_while_batch(
-                    self, consume, stop, &mut total, limit,
+                    self, consume, stop, &mut total, limit, has_next_partition,
                     Tracked(&mut *view),
                     Tracked(&mut spsc_deqs),
                     Tracked(&mut mp_deqs),
@@ -1750,6 +1752,7 @@ impl<T, S: SlotStorage<T>> McDrainBatch<T, S> for Consumer<T, Multi, S> {
         stop: &mut G,
         total: &mut u64,
         limit: u64,
+        has_next_partition: bool,
         _view: Tracked<&mut ViewSeen>,
         _spsc_deqs: Tracked<&mut ErasedSpscDequeueMap<T, S>>,
         _mp_deqs: Tracked<&mut ErasedMpDequeueMap<T, S>>,
@@ -1797,6 +1800,13 @@ impl<T, S: SlotStorage<T>> McDrainBatch<T, S> for Consumer<T, Multi, S> {
             consumer.core.try_acquire_consumer_lock_at()
         };
         if !acquired {
+            if has_next_partition {
+                #[allow(
+                    clippy::disallowed_methods,
+                    reason = "Space out contended partition claims"
+                )]
+                std::hint::spin_loop();
+            }
             proof_decl! {
                 if let Some(rel) = &state.last_rel {
                     ThreadView::contains_trans(view@, start_view, rel.store().message_view);

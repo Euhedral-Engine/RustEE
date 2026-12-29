@@ -245,6 +245,40 @@ pub(in crate::queues) open spec fn exact_unread<T, S: FinalSlot<T>>(
     }
 }
 
+/// A chunk older than the consumer's chunk ends before any unread
+/// position. This only depends on the live reservation history.
+#[verifier::spinoff_prover]
+proof fn unread_generation<T, S: FinalSlot<T>>(
+    key: LiveKey<T, S>, state: LiveState<T, S>, p: int,
+)
+    requires
+        live_inv(key, state), state.pub_table@.contains_key(p),
+        state.generations.contains_key(state.consumer_auth@.gen_stamp),
+        state.consumer_auth@.gen_consumed <= p,
+    ensures
+        state.generations.contains_key(state.pub_table@[p].0),
+        state.consumer_auth@.gen_stamp <= state.pub_table@[p].0,
+{
+    reveal(live_inv);
+    reveal(gen_entry_valid_fields);
+    reveal(gen_intervals_valid);
+    reveal(pub_valid);
+    let c = state.consumer_auth@;
+    let owner = state.pub_table@[p].0;
+    assert(state.generations.contains_key(owner));
+    if owner < c.gen_stamp {
+        let ce = entry(state, c.gen_stamp);
+        let front = Life::from_parts(ce.life.unwrap()).with_link_word(ce.link_point@);
+        assert(state.generations.contains_key(c.gen_stamp));
+        assert(gen_entry_valid(key, state, c.gen_stamp));
+        assert(front.valid());
+        assert(ce.fixed@.key.first <= c.gen_consumed);
+        assert(gen_frozen(entry(state, owner)) matches Some(fr) && fr <= ce.fixed@.key.first);
+        assert(p < gen_frozen(entry(state, owner)).unwrap());
+        assert(false);
+    }
+}
+
 #[verifier::spinoff_prover]
 proof fn cover_unread<T, S: FinalSlot<T>>(
     key: LiveKey<T, S>, state: LiveState<T, S>, suffix: Suffix<T, S>, seen: ThreadView,
@@ -255,10 +289,6 @@ proof fn cover_unread<T, S: FinalSlot<T>>(
     ensures exact_unread(state, suffix),
 {
     reveal(complete_entry);
-    reveal(live_inv);
-    reveal(gen_entry_valid_fields);
-    reveal(gen_intervals_valid);
-    reveal(pub_valid);
     let c = state.consumer_auth@;
     let packets = suffix.1;
     let end = suffix.3@;
@@ -267,18 +297,7 @@ proof fn cover_unread<T, S: FinalSlot<T>>(
         exists |i: int| 0 <= i < end && #[trigger] S::items(packets[i].0).contains_key(p)
     } by {
         let owner = state.pub_table@[p].0;
-        assert(state.generations.contains_key(owner));
-        if owner < c.gen_stamp {
-            let ce = entry(state, c.gen_stamp);
-            let front = Life::from_parts(ce.life.unwrap()).with_link_word(ce.link_point@);
-            assert(state.generations.contains_key(c.gen_stamp));
-            assert(gen_entry_valid(key, state, c.gen_stamp));
-            assert(front.valid());
-            assert(ce.fixed@.key.first <= c.gen_consumed);
-            assert(gen_frozen(entry(state, owner)) matches Some(fr) && fr <= ce.fixed@.key.first);
-            assert(p < gen_frozen(entry(state, owner)).unwrap());
-            assert(false);
-        }
+        unread_generation(key, state, p);
         let i = choose |i: int| 0 <= i < end && #[trigger] suffix.2@[i] == owner;
         ticket_owner(key, state, owner, packets[i].0, p, seen);
         assert(S::items(packets[i].0).contains_key(p));

@@ -15,8 +15,8 @@ The [source audit](../../../euhedral-hashing/tests/verus_trust/rules.rs)
 forbids plain duplicates in `core.rs` and `queue/spsc.rs`, enforces the
 `Growing` receiver on `sp_grow`, and audits the single-producer word effects in
 [spsc_words.rs](../../src/queues/sp_access/native/spsc_words.rs). The
-[stalled consumer test](../../tests/spsc_queue.rs) exercises repeated growth
-before entry and credit reuse afterward.
+[producer proofs](../../tests/unit/queues/spsc_producer.rs) follow offers and
+fills across chunk growth.
 
 ## Verified guarantees
 
@@ -173,5 +173,8 @@ exact native Acquire receipt for its sampled head message, and SPSC
 constructors supply the initial allocation and slot histories into the shared
 invariant automatically.
 
-The [FIFO tests](../../tests/spsc_queue.rs) exercise stalled consumers,
-fill and offer, producer handoff, and chunk reuse.
+A [growing FIFO caller](../../tests/unit/spsc_consumer_client.rs) takes the
+first offered value followed by the entire fill in order. The
+[producer replacement proof](../../tests/unit/queues/spsc_producer.rs) keeps
+the original front through handoff and repeated refusals. The
+[native tests](../../tests/spsc_queue.rs) exercise growth and chunk reuse.
