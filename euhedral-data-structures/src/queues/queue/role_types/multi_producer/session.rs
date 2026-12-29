@@ -1564,8 +1564,8 @@ impl<T, S: SlotStorage<T>> MpLiveSession<T, S> {
         (MpCycleObserver { inner: o1 }, MpCycleObserver { inner: o2 }, MpCycleBudget { inner: extra })
     }
 
-    /// Separate publications by the credit window while the consumer
-    /// holds the first item and the caller accounts for the last claim.
+    /// Publications outside the held front's window are in later chunks.
+    /// Other producers may keep reserving while the front stays held.
     pub proof fn cross_chunk_order(
         tracked &self, tracked credit: OpenInvariantCredit,
         tracked consumer: &Consumer<T, Single, S>, view: ThreadView,
@@ -1582,8 +1582,6 @@ impl<T, S: SlotStorage<T>> MpLiveSession<T, S> {
             self.published_offer(first, first_item), self.published_offer(last, last_item),
             first.slot_position() == consumer.mp_consumed(),
             2 * first.slot_position() + self.window() < 2 * (last.slot_position() + 1),
-            head.cycle_floor() + (MP_TICKET_PERIOD - 1 - self.window() - budget.remaining() as int)
-                == 2 * (last.slot_position() + 1),
         ensures
             first.accepted(), last.accepted(),
             first.generation() < last.generation(),
@@ -1591,7 +1589,7 @@ impl<T, S: SlotStorage<T>> MpLiveSession<T, S> {
     {
         let tracked held = consumer.held_mp_head(view);
         publications_span_chunks(
-            self.shared.borrow(), credit, &head.floor, &budget.inner, held,
+            self.shared.borrow(), credit, held,
             first.pub_receipt.tracked_borrow(), last.pub_receipt.tracked_borrow(),
         );
     }
@@ -1600,7 +1598,6 @@ impl<T, S: SlotStorage<T>> MpLiveSession<T, S> {
     pub(in crate::queues) proof fn pending_chunk_order(
         tracked &self, tracked credit: OpenInvariantCredit,
         tracked consumer: &Consumer<T, Single, S>, view: ThreadView,
-        tracked head: &MpConsumerHead<T, S>, tracked budget: &MpCycleBudget,
         tracked first: &MpOfferReceipt<T, S>, first_item: T,
         tracked granted: &LiveGrant<T, S>,
     )
@@ -1609,20 +1606,17 @@ impl<T, S: SlotStorage<T>> MpLiveSession<T, S> {
             self.window() == 2 * (self.chunk_slots() as int - 1),
             self.matches_consumer(consumer),
             consumer.mp_attached_at(view), consumer.mp_held_item().is_some(),
-            self.consumer_head_ready(head, view), self.owns_budget(budget),
             self.published_offer(first, first_item),
             first.slot_position() == consumer.mp_consumed(),
             observations::gen_issued(granted.2, self.shared@.constant().gen_log),
             granted.0.right().ticket.instance_id() == granted.2.1@.1.key.registry,
             2 * first.slot_position() + self.window() < 2 * (granted.0.right().position + 1),
-            head.cycle_floor() + (MP_TICKET_PERIOD - 1 - self.window() - budget.remaining() as int)
-                == 2 * (granted.0.right().position + 1),
         ensures first.generation() < granted.2.1@.0,
         opens_invariants [self.namespace()]
     {
         let tracked held = consumer.held_mp_head(view);
         pending_after_front(
-            self.shared.borrow(), credit, &head.floor, &budget.inner, held,
+            self.shared.borrow(), credit, held,
             first.pub_receipt.tracked_borrow(), granted,
         );
     }
@@ -2108,6 +2102,7 @@ impl<T, S: SlotStorage<T>> MpLiveSession<T, S> {
             budget_count(budget.inner) == budget.remaining(),
             self.shared@.constant().words.bounded() == self.is_bounded(),
             self.shared@.constant().words.window() == self.window(),
+            self.shared@.constant().slots == self.chunk_slots(),
             obs_floor(observer.inner.token) == observer.floor(),
     {}
 
