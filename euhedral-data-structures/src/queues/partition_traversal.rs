@@ -119,7 +119,7 @@ pub(crate) trait PartitionDrain {
     spec fn recorded(&self, visits: Seq<(usize, PartitionEvent<Self::Partition>)>) -> bool;
 
     fn take_partition(
-        &mut self, partition: usize, limit: u64,
+        &mut self, partition: usize, limit: u64, has_next_partition: bool,
         Ghost(prior): Ghost<Seq<(usize, PartitionEvent<Self::Partition>)>>,
         Tracked(history): Tracked<&mut DispatchHistory<Self::Partition, Self::Item>>,
         Tracked(callbacks): Tracked<&mut CallbackHistory<Self::Callbacks>>,
@@ -245,7 +245,8 @@ pub(crate) fn drain_partitions<D: PartitionDrain>(
         let remaining = limit - total;
         proof { next_partition_is_new(visits, partitions, start, index, limit, total); }
         let (count, Ghost(observation)) = drain.take_partition(
-            index, remaining, Ghost(visits), Tracked(&mut *history), Tracked(&mut *callbacks),
+            index, remaining, visited + 1 < partitions,
+            Ghost(visits), Tracked(&mut *history), Tracked(&mut *callbacks),
         );
         proof {
             let prior_visits = visits;
@@ -349,7 +350,8 @@ pub(crate) fn drain_partitions_from_zero<D: PartitionDrain>(
             next_partition_is_new(visits, partitions, 0, index, limit, total);
         }
         let (count, Ghost(observation)) = drain.take_partition(
-            index, remaining, Ghost(visits), Tracked(&mut *history), Tracked(&mut *callbacks),
+            index, remaining, index + 1 < partitions,
+            Ghost(visits), Tracked(&mut *history), Tracked(&mut *callbacks),
         );
         proof {
             let prior_visits = visits;

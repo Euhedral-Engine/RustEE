@@ -331,6 +331,7 @@ trait PartitionOps {
         consume: &mut C,
         stop: &mut Option<F>,
         limit: u64,
+        has_next_partition: bool,
         Tracked(view): Tracked<&mut ViewSeen>,
         Tracked(extra): Tracked<Option<&Checkout>>,
         Tracked(idle): Tracked<Option<McIdle>>,
@@ -707,6 +708,7 @@ pub(super) fn drain_multi<T, S: SlotStorage<T>, C: FnMut(T), F: FnMut(&T) -> boo
     consume: &mut C,
     stop: &mut Option<F>,
     limit: u64,
+    has_next_partition: bool,
     Tracked(view): Tracked<&mut ViewSeen>,
     Tracked(extra): Tracked<Option<&Checkout>>,
     Tracked(idle): Tracked<Option<McIdle>>,
@@ -757,7 +759,8 @@ pub(super) fn drain_multi<T, S: SlotStorage<T>, C: FnMut(T), F: FnMut(&T) -> boo
         limit == 0 || callbacks_ready::<T, C, F>(*final(consume), *final(stop)),
 {
     PartitionBridge::drain_multi_op(
-        consumer, consume, stop, limit, Tracked(view), Tracked(extra), Tracked(idle), Tracked(prefix), Tracked(history), Tracked(callbacks),
+        consumer, consume, stop, limit, has_next_partition,
+        Tracked(view), Tracked(extra), Tracked(idle), Tracked(prefix), Tracked(history), Tracked(callbacks),
     )
 }
 
@@ -1177,6 +1180,7 @@ impl PartitionOps for PartitionBridge {
         consume: &mut C,
         stop: &mut Option<F>,
         limit: u64,
+        has_next_partition: bool,
         _view: Tracked<&mut ViewSeen>,
         _extra: Tracked<Option<&Checkout>>,
         _idle: Tracked<Option<McIdle>>,
@@ -1203,7 +1207,7 @@ impl PartitionOps for PartitionBridge {
                 proof_with! {
                     Tracked(&mut *view), _extra, _idle, _prefix => (Tracked(_spsc_deqs), Tracked(_mp_deqs), Tracked(_mp_head), Ghost(_items), Ghost(_stopped), Tracked(returned), Tracked(miss), Tracked(rejected))
                 }
-                consumer.drain_while_mut(consume, predicate, limit)
+                consumer.drain_while_mut(consume, predicate, limit, has_next_partition)
             }
             None => {
                 let mut never_stop =
@@ -1212,7 +1216,7 @@ impl PartitionOps for PartitionBridge {
                     proof_with! {
                         Tracked(&mut *view), _extra, _idle, _prefix => (Tracked(_spsc_deqs), Tracked(_mp_deqs), Tracked(_mp_head), Ghost(_items), Ghost(_stopped), Tracked(returned), Tracked(miss), Tracked(rejected))
                     }
-                    consumer.drain_while_mut(consume, &mut never_stop, limit)
+                    consumer.drain_while_mut(consume, &mut never_stop, limit, has_next_partition)
                 };
                 proof! {
                     if _stopped.is_some() {

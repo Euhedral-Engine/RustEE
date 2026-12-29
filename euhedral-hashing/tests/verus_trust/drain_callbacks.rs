@@ -113,27 +113,27 @@ const ROUTES: &[(&str, usize, &str)] = &[
     (
         "queue/mpmc.rs",
         5,
-        "3fb835d3443d6eb33128bd5acec224b466d09218f261329b29e1cfd59d9f8990",
+        "a99b94e0a2fa185199e20488da1d9567a02d7749942c88839f97aae2c1d98128",
     ),
     (
         "partitioned/targeted.rs",
         4,
-        "a2caea2370d814a6332f5f988724d7507610e8c81ff574e975903639099699dd",
+        "755ec287029498498a9c8467539842455e10839f877739d95bca8519f56a6374",
     ),
     (
         "partitioned/trusted.rs",
         4,
-        "8adef5e4947cc685190334abeabc1d7bd50f61ed64ac5dd808b3ae985c533217",
+        "5d3703d998ecac497287b6112c19d2f55a8f72c46796c5afa0f6d6cc3c3fab26",
     ),
     (
         "partitioned/drains.rs",
         10,
-        "a28783595526d38e87d03975b3a3753fe77d8d154316fd3f0dcc459547a5fd7b",
+        "025c0da1b70f74a2dc7c04aa355dde725fd6e2fe9d82a206a874c4039111b0d4",
     ),
     (
         "partition_traversal.rs",
         2,
-        "bea79075fcca48f458bb4e9a53581a3b5e4d13af5db195f7b3c5f2736e85790d",
+        "1a8a6e12da89244e8870350f318b81519d1de3e7930b1f5939b098342ece7c84",
     ),
 ];
 
@@ -224,6 +224,11 @@ fn each_drain_route_preserves_its_actual_callback_invocations() {
             "partitioned/trusted.rs",
             "consumer.drain_while_mut(consume, predicate, limit)",
             "consumer.drain_while_mut(consume, &mut never_stop, limit)",
+        ),
+        (
+            "partitioned/trusted.rs",
+            "consumer.drain_while_mut(consume, predicate, limit, has_next_partition)",
+            "consumer.drain_while_mut(consume, predicate, limit, false)",
         ),
         (
             "partitioned/targeted.rs",
