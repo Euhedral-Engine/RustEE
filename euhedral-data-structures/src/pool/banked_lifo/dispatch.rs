@@ -607,8 +607,7 @@ impl BankedLifo {
             receipt@.0.is_some() == (first != END),
             receipt@.1.is_some() == (first != END),
             if first == END {
-                &&& *final(access) == *old(access)
-                &&& old(access).private() ==> old(access).count(head.actor_ordinal()) == 0
+                old(access).after_empty(*final(access), head.actor_ordinal())
             } else {
                 let chain = receipt@.0.unwrap();
                 &&& old(access).private() ==> old(access).order(head.actor_ordinal()) == chain.order

@@ -681,6 +681,8 @@ impl<const CLASSES: usize> SizeClassPool<CLASSES> {
             class >= CLASSES ==> {
                 &&& receipt@.order.len() == 0
                 &&& *final(access) == *old(access)
+            },
+            receipt@.order.len() == 0 ==> {
                 &&& receipt@.rights == rights
                 &&& receipt@.entries.dom().is_empty()
                 &&& receipt@.returns.dom().is_empty()
@@ -757,8 +759,8 @@ impl<const CLASSES: usize> SizeClassPool<CLASSES> {
             let tracked (pairs, actors, entries) = if guard.next == EMPTY_INDEX {
                 access.put_roster(roster_access);
                 SizeClassPoolAccess::same_vault_parts_trans(*access, mid_access, initial_access);
-                access.eq_from_parts(initial_access);
-                initial_access.drain_empty(class as nat);
+                initial_access.empty_order(*access, class as nat);
+                initial_access.drain_empty(*access, class as nat);
                 if initial_access.private() {
                     initial_access.class_count_zero_iff_empty(class as nat);
                     assert(initial_access.order(class as nat) =~= Seq::<u32>::empty());

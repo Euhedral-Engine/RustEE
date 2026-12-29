@@ -890,10 +890,10 @@ pub(super) fn equal_values_survive_two_pops_and_a_drain(
     (first, second, empty, isolated, last)
 }
 
-/// A return, a pop and a drain may belong to three different callers.
+/// If the drainer has seen the writer, either the pop or the drain must take the entry.
 #[verus_verify]
 #[verus_spec(out =>
-    with Ghost(base): Ghost<int>, Tracked(initial): Tracked<ViewSeen>
+    with Ghost(base): Ghost<int>, Tracked(initial): Tracked<ViewSeen>, Ghost(observes_push): Ghost<bool>
     ensures out.is_some() ==> out == Some(value),
 )]
 pub(super) fn every_publication_survives_until_one_withdrawal(value: u64) -> Option<u64> {
@@ -952,7 +952,11 @@ pub(super) fn every_publication_survives_until_one_withdrawal(value: u64) -> Opt
             assert(popped.tips().is_none());
             assert(popped.removed_stamp().is_none());
         }
+        if observes_push {
+            drainer.follow(&writer);
+        }
         let tracked rights = pool.issue_return_rights(base, &mut startup, cap as nat);
+        let ghost issued = rights;
         pool.ready_after_update(cap, base, view@, before, startup);
         let tracked batch;
     }
@@ -985,10 +989,13 @@ pub(super) fn every_publication_survives_until_one_withdrawal(value: u64) -> Opt
             assert(drain.prior[0] == batch.order);
             assert(drain.orders[0].len() == 0);
         } else {
-            assert(drain.edits == 0 && drain.revision == 0);
+            assert(drain.edits == 0 && drain.checked == drain.revision);
+            assert(drain.orders.dom().contains(0) && drain.orders[0].len() == 0);
+            assert(batch.rights == issued && batch.returns.dom().is_empty());
             assert(batch.edit.is_none());
         }
-        let tracked group = group.join(drainer).join(reader).join(writer);
+        let tracked readers = group.join(drainer).join(reader);
+        let tracked group = readers.join(writer);
         assert(group.observation().edits == 1 + read.edits + drain.edits);
         let tracked mut access = group.finish();
         let ghost live = access.live_entries();
@@ -1014,10 +1021,16 @@ pub(super) fn every_publication_survives_until_one_withdrawal(value: u64) -> Opt
                 assert(batch.delivered =~= seq![value]);
             }
         } else {
+            assert(writer.observation().revision == 1);
+            assert(writer.observation().orders[0].len() > 0);
+            assert(readers.observation().orders[0].len() == 0);
+            assert(read.revision == 0 && drain.revision == 0);
+            assert(!observes_push);
             assert(!batch.entries.dom().contains(slot));
             assert(tally(live, key) == 1);
             assert(live[slot] == (stamp, 0nat, value));
         }
+        assert(observes_push ==> from_pop + batch.delivered.len() == 1);
         let ghost before = startup;
         let tracked rights = pool.issue_return_rights(base, &mut startup, 1);
         pool.ready_after_update(cap, base, view@, before, startup);
@@ -1030,6 +1043,7 @@ pub(super) fn every_publication_survives_until_one_withdrawal(value: u64) -> Opt
     }
     proof! {
         assert(from_pop + batch.delivered.len() + idle.delivered.len() == 1);
+        assert(observes_push ==> idle.order.len() == 0);
         if idle.order.len() > 0 {
             let s = idle.order[0] as nat;
             assert(live.dom().contains(s));

@@ -987,8 +987,7 @@ impl FastHead {
                     &&& outcome@.1.is_some() ==> {
                         let empty = outcome@.1.unwrap();
                         let word = empty.stamp.element().1.word;
-                        &&& *final(access) == *old(access)
-                        &&& old(access).private() ==> old(access).count(self.tagged.actor_registration().1) == 0
+                        &&& old(access).after_empty(*final(access), self.tagged.actor_registration().1)
                         &&& word as u32 == END
                         &&& tag(word) < FROZEN
                         &&& selectors::authentic(empty.stamp.element().1, self.tagged.loc())
@@ -1054,14 +1053,14 @@ impl FastHead {
             if slot == END {
                 proof_decl! {
                     let ghost before = vs@;
-                    let tracked mut probe = if access.private() { Some(access.take_out()) } else { None };
+                    let tracked mut probe = Some(access.take_out());
                     let tracked sample;
                 }
                 let confirmed = {
                     proof_with! { Tracked(&mut *vs), Tracked(Some(&receipt)), Tracked(&mut probe), Tracked(None) => Tracked(sample) }
                     self.tagged.sample()
                 };
-                proof! { if probe.is_some() { access.put_back(probe.tracked_unwrap()); } }
+                proof! { access.put_back(probe.tracked_unwrap()); }
                 if confirmed == word {
                     proof! {
                         self.finish_path(route, initial, selecting, vs@, receipt.element().1, sample.stamp.element().1);
