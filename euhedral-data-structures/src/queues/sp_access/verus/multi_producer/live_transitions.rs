@@ -303,6 +303,7 @@ proof fn commit_claim_gen_entries<T, S: SlotStorage<T>>(
         life.loaned_word == old_life.loaned_word,
         life.key == old_life.key,
         life.instance == old_life.instance,
+        life.consumed == old_life.consumed,
         life.end == end_pos / 2,
         end_pos % 2 == 0,
         life.frozen.is_none(),
@@ -1137,6 +1138,7 @@ proof fn commit_freeze_gen_entries<T, S: SlotStorage<T>>(
         life.loaned_word == old_life.loaned_word,
         life.key == old_life.key,
         life.instance == old_life.instance,
+        life.consumed == old_life.consumed,
         life.frozen == Some(l / 2),
         GenEntry::from_parts(state.generations[g_old]).fixed@.key.first < l / 2,
         forall |p: int| #[trigger] life.marks.contains_key(p) && p != l / 2 ==>

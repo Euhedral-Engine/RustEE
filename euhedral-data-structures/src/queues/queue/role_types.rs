@@ -2248,6 +2248,7 @@ impl<T, C: Role, S: SlotStorage<T>> Consumer<T, C, S> {
         ensures
             head.id() == self.arc().mp_live_shared().constant().consumer_id,
             head@.head_pos == 2 * self.mp_consumed(),
+            head@.gen_consumed == self.mp_consumed(),
             view.contains(head@.head_view),
             0 <= head@.head_pos,
     {

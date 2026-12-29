@@ -1915,9 +1915,20 @@ proof fn cross_link_retire_gen_entries<T, S: SlotStorage<T>>(
         forall |gx: nat| #[trigger] state.generations.contains_key(gx) ==> gen_entry_valid(key, state, gx),
 {
     reveal(live_inv);
-    assert forall |gx: nat| #[trigger] state.generations.contains_key(gx) implies gen_entry_valid(key, state, gx) by {
+    assert(gen_entry_valid(key, state, g)) by {
         reveal(gen_entry_valid_fields);
+        assert(gen_entry_valid(key, prior, g));
+        assert(g < state.consumer_auth@.gen_stamp);
+    };
+    if state.generations.contains_key(g_next) {
+        assert(gen_entry_valid(key, state, g_next)) by {
+            reveal(gen_entry_valid_fields);
+            assert(gen_entry_valid(key, prior, g_next));
+        };
+    }
+    assert forall |gx: nat| #[trigger] state.generations.contains_key(gx) implies gen_entry_valid(key, state, gx) by {
         if gx != g_next && gx != g {
+            reveal(gen_entry_valid_fields);
             assert(prior.generations.contains_key(gx));
             assert(state.generations[gx] == prior.generations[gx]);
             assert(gen_entry_valid(key, prior, gx));
@@ -1946,11 +1957,6 @@ proof fn cross_link_retire_gen_entries<T, S: SlotStorage<T>>(
                         == GenEntry::from_parts(prior.generations[lh_gx.next_gen]).consumer_start);
                 }
             }
-        } else if gx == g {
-            assert(gen_entry_valid(key, prior, g));
-            assert(g < state.consumer_auth@.gen_stamp);
-        } else {
-            assert(gen_entry_valid(key, prior, g_next));
         }
     };
 }

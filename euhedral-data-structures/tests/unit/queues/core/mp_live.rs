@@ -1015,7 +1015,7 @@ fn growing_live_frozen_link_crossing_and_positive_floor_slide<
     if finish_after_offers {
         proof_decl! {
             publications_span_chunks(
-                &shared, create_open_invariant_credit(), &floor_tok, &budget, &cursor.head_tok,
+                &shared, create_open_invariant_credit(), &cursor.head_tok,
                 &ev0.auth.0, &ev1.auth.0,
             );
             let tracked last;

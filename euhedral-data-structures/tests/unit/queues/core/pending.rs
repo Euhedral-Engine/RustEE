@@ -78,6 +78,8 @@ fn an_unpublished_first_ticket_stops_reads_until_its_owner_publishes() {
             create_open_invariant_credit(), &head, &budget, tail_read.tracked_borrow(), entered,
         );
         assert(p == 0);
+        let ghost predecessor = batch.4[0].2.1@.0;
+        assert(batch.1@ == predecessor);
         let ghost reserved_at = writer@;
         let tracked second;
     }
@@ -100,6 +102,8 @@ fn an_unpublished_first_ticket_stops_reads_until_its_owner_publishes() {
             create_open_invariant_credit(), &head, &budget, &second, 22u64, view@,
         );
         assert(second.slot_position() == 1);
+        assert(shared.constant().slots == 2 && shared.constant().words.window() == 2);
+        assert(predecessor < second.generation());
         let ghost sent = view@;
         let tracked free = idle.tracked_borrow().borrow_view();
         ThreadView::join_contains(view@, free@);
@@ -201,6 +205,7 @@ fn an_unpublished_first_ticket_stops_reads_until_its_owner_publishes() {
         );
         assert(session.published_offer(&earlier, 11u64));
         assert(earlier.slot_position() == 0);
+        assert(earlier.generation() == predecessor);
         ThreadView::join_contains(after_drain, writer@);
         view = view.join(writer);
         ThreadView::contains_trans(view@, after_drain, before_peek);
@@ -234,6 +239,8 @@ fn an_unpublished_first_ticket_stops_reads_until_its_owner_publishes() {
         session.bind_dequeue(&consumer, b);
         session.dequeued_matches_offer(create_open_invariant_credit(), a, &earlier, 11u64);
         session.dequeued_matches_offer(create_open_invariant_credit(), b, &second, 22u64);
+        assert(a.position() == 0 && b.position() == 1);
+        assert(a.generation() == predecessor && a.generation() < b.generation());
         assert(delivered =~= seq![11u64, 22u64]);
     }
 }
@@ -352,13 +359,8 @@ fn a_delayed_successor_preserves_the_head_across_a_link(drain_first: bool) {
             create_open_invariant_credit(), &head, &budget, tail_read.tracked_borrow(), entered,
         );
         assert(p == 1);
-        session.pending_chunk_order(
-            create_open_invariant_credit(), &consumer, entered, &head, &budget,
-            &front, 7u64, batch.4.tracked_borrow(1),
-        );
         let ghost successor = batch.4[1].2.1@.0;
         assert(batch.1@ == successor);
-        assert(front.generation() < successor);
         let ghost reserved_at = writer@;
         ThreadView::contains_trans(reserved_at, entered, posted);
         session.observer_ready_monotonic(&obs, entered, reserved_at);
@@ -387,8 +389,16 @@ fn a_delayed_successor_preserves_the_head_across_a_link(drain_first: bool) {
             create_open_invariant_credit(), &head, &budget, &second, 22u64, view@,
         );
         assert(second.slot_position() == 2);
+        assert(shared.constant().slots == 2 && shared.constant().words.window() == 2);
+        assert(successor < second.generation());
         let ghost sent = view@;
         consumer.mp_attached_later(reserved_at, sent);
+        // The peer has already reserved and filled the position after this ticket.
+        session.pending_chunk_order(
+            create_open_invariant_credit(), &consumer, sent,
+            &front, 7u64, batch.4.tracked_borrow(1),
+        );
+        assert(front.generation() < successor);
         ThreadView::contains_trans(sent, reserved_at, posted);
         session.visible_offer(&consumer, &front, 7u64, sent);
         let ghost held = consumer;
@@ -596,6 +606,7 @@ fn a_delayed_successor_preserves_the_head_across_a_link(drain_first: bool) {
         session.dequeued_matches_offer(create_open_invariant_credit(), b, &second, 22u64);
         assert(a.position() == 1 && b.position() == 2);
         assert(a.generation() == successor && front.generation() < a.generation());
+        assert(a.generation() < b.generation());
         assert(trace.deliveries[0].1 == 11u64 && trace.deliveries[1].1 == 22u64);
     }
 }
