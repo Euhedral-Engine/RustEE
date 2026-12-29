@@ -1747,3 +1747,168 @@ pub(super) fn scoped_pop_returns_the_last_successful_push(
     }
     (first, second)
 }
+
+/// Two workers start from a class with two entries. Given a pop admission
+/// followed by a push, the pop takes the item on top at physical removal.
+/// The next pop takes whichever of the two newer items remains.
+#[verus_verify(spinoff_prover)]
+#[verus_spec(out =>
+    with Ghost(cap): Ghost<usize>, Ghost(base): Ghost<int>, Tracked(current): Tracked<ViewSeen>,
+        Tracked(start): Tracked<SizeClassPoolInitial>, Tracked(held): Tracked<SizeClassPoolAccess>,
+        Ghost(bottom): Ghost<(nat, nat, u64)>, Ghost(top): Ghost<(nat, nat, u64)>
+        -> install: Ghost<(nat, nat)>
+    requires
+        pool.ready(cap, base, current@, start), pool.can_issue_credit(base, start),
+        held.valid(), held.private(), held.vault_id() == pool.vault_id(),
+        held.roster_id() == pool.slot_actor_id(), held.classes() == 2, held.capacity() == pool.slots(),
+        held.ordered(0),
+        bottom.0 < pool.slots(), top.0 < pool.slots(), pool.slots() <= u32::MAX,
+        held.order(0) == seq![top.0 as u32, bottom.0 as u32],
+        held.live_entries().contains_pair(bottom.0, (bottom.1, 0nat, bottom.2)),
+        held.live_entries().contains_pair(top.0, (top.1, 0nat, top.2)),
+    ensures
+        out.0.is_ok() == (install@.0 > 0),
+        install@.0 <= 2,
+        install@.0 == 2 ==> out.1 == if install@.1 > 0 {
+            (Some(incoming), Some(top.2), Some(bottom.2))
+        } else {
+            (Some(top.2), Some(incoming), Some(bottom.2))
+        },
+)]
+pub(super) fn a_push_can_overtake_an_admitted_pop(
+    pool: &SizeClassPool<2>,
+    incoming: u64,
+) -> (Result<(), u64>, (Option<u64>, Option<u64>, Option<u64>)) {
+    proof_decl! {
+        let tracked mut startup = start;
+        let tracked mut view = current;
+        let tracked mut peer = current;
+        let ghost before = startup;
+        let tracked rights = pool.issue_return_rights(base, &mut startup, 1);
+        pool.ready_after_update(cap, base, view@, before, startup);
+        let ghost before = startup;
+        let tracked call = pool.issue_credit(base, &mut startup, CreditRequest::Reserve);
+        pool.ready_after_update(cap, base, view@, before, startup);
+        let ghost initial = held.live_entries();
+        assert(held.order(0).contains(top.0 as u32) && held.order(0).contains(bottom.0 as u32));
+        assert(held.class_slots(0).contains(top.0) && held.class_slots(0).contains(bottom.0));
+        assert(top.0 != bottom.0);
+        let tracked (group, mut writer) = held.start_scope().fork();
+        let tracked (group, mut taker) = group.fork();
+        assert(top.1 < group.first_stamp());
+        let tracked removed;
+        let tracked pushed;
+    }
+    let first = {
+        proof_with! { Ghost(cap), Ghost(base), Tracked(&mut view), Tracked(&startup), Tracked(&mut taker), Tracked(rights) => Tracked(removed) }
+        pool.pop(0)
+    };
+    let accepted = {
+        proof_with! { Ghost(cap), Ghost(base), Tracked(&mut peer), Tracked(&startup), Tracked(&mut writer), Tracked(call) => Tracked(pushed) }
+        pool.push(0, incoming)
+    };
+    proof_decl! {
+        let ghost taken = taker.observation();
+        let ghost installed = writer.observation();
+        let ghost after_pop = view@;
+        ThreadView::join_contains(view@, peer@);
+        view = view.join(peer);
+        pool.carry_ready(cap, base, after_pop, view@, startup);
+        let tracked joined = group.join(taker);
+        let tracked both = joined.join(writer);
+        let tracked mut access = both.finish();
+        let ghost remaining = access;
+        let ghost live = remaining.live_entries();
+        let ghost slot = if accepted.is_ok() { pushed.slot.unwrap() } else { 0u32 };
+        let ghost fresh = if accepted.is_ok() {
+            (slot as nat, pushed.publication.unwrap().stamp(), incoming)
+        } else { (0nat, 0nat, 0u64) };
+        let ghost actual = if first.is_some() {
+            (removed.entry.unwrap().slot() as nat, removed.entry.unwrap().stamp(), first.unwrap())
+        } else { (0nat, 0nat, 0u64) };
+        assert(accepted.is_ok() == (installed.revision > 0));
+        assert(installed.revision <= 2);
+        if installed.revision == 2 {
+            assert(first.is_some() && taken.revision == 1);
+            assert(taken.prior[0] =~= seq![top.0 as u32, bottom.0 as u32]);
+            assert(installed.prior[0] =~= seq![bottom.0 as u32]);
+            assert(installed.orders[0].len() == 2);
+            assert(installed.orders[0].drop_first() == installed.prior[0]);
+            assert(installed.orders[0].drop_first()[0] == bottom.0 as u32);
+            assert(installed.orders[0][1] == bottom.0 as u32);
+            assert(installed.prior[0].contains(bottom.0 as u32));
+            assert(slot != bottom.0 as u32);
+            assert(remaining.order(0) == installed.orders[0]);
+            assert(remaining.class_count(0) == 2);
+            assert forall |entry: (nat, nat, u64)|
+                #[trigger] tally(live, (0, Some(entry))) == tally(initial, (0, Some(entry)))
+                    + (if entry == fresh { 1int } else { 0int })
+                    - (if entry == actual { 1int } else { 0int }) by {
+                let key = (0nat, Some(entry));
+                assert(tally(live, key) == both.balance()(key));
+                assert(both.balance()(key) == joined.balance()(key) + writer.changes()(key));
+            }
+        }
+        let ghost before = startup;
+        let tracked rights = pool.issue_return_rights(base, &mut startup, 2);
+        pool.ready_after_update(cap, base, view@, before, startup);
+        let tracked second_receipt;
+    }
+    let second = {
+        proof_with! { Ghost(cap), Ghost(base), Tracked(&mut view), Tracked(&startup), Tracked(&mut access), Tracked(rights) => Tracked(second_receipt) }
+        pool.pop(0)
+    };
+    proof_decl! {
+        if installed.revision == 2 {
+            assert(second.is_some());
+            assert(remaining.ordered(0));
+            if installed.reserved_prefix > 0 {
+                assert(installed.orders[0][0] != slot);
+                assert(!installed.orders[0].contains(slot));
+                assert(!remaining.class_slots(0).contains(slot as nat));
+                assert(tally(live, (0, Some(fresh))) == 0);
+                assert(actual == fresh);
+                assert(tally(live, (0, Some(top))) == 1);
+                assert(remaining.class_slots(0).contains(top.0));
+                assert(remaining.order(0).contains(top.0 as u32));
+                assert(remaining.order(0)[0] == top.0 as u32);
+                assert(second_receipt.entry.unwrap().stamp() == top.1);
+                assert(second == Some(top.2));
+            } else {
+                assert(installed.orders[0][0] == slot);
+                if actual != top {
+                    assert(tally(live, (0, Some(top))) == 1);
+                    assert(remaining.class_slots(0).contains(top.0));
+                    assert(remaining.order(0).contains(top.0 as u32));
+                    assert(top.0 == slot as nat);
+                    // Recycling the same physical slot cannot keep the older stamp.
+                    assert(writer.changes()((0, Some(fresh))) == 1);
+                    assert(top.1 < joined.first_stamp());
+                    assert(both.balance()((0, Some(top))) == 0);
+                    assert(false);
+                }
+                assert(tally(live, (0, Some(fresh))) == 1);
+                assert(second_receipt.entry.unwrap().stamp() == fresh.1);
+                assert(second == Some(incoming));
+            }
+            assert(removed.entry.unwrap().stamp() == if installed.reserved_prefix > 0 { fresh.1 } else { top.1 });
+            assert(tally(live, (0, Some(bottom))) == 1);
+            assert(access.order(0) =~= seq![bottom.0 as u32]);
+        }
+        let tracked last_receipt;
+    }
+    let last = {
+        proof_with! { Ghost(cap), Ghost(base), Tracked(&mut view), Tracked(&startup), Tracked(&mut access), Tracked(second_receipt.rights) => Tracked(last_receipt) }
+        pool.pop(0)
+    };
+    proof! {
+        if installed.revision == 2 {
+            assert(last == Some(bottom.2));
+            assert(last_receipt.entry.unwrap().stamp() == bottom.1);
+            assert(access.order(0).len() == 0);
+        }
+    }
+    proof_decl! { let ghost edit = (installed.revision, installed.reserved_prefix); }
+    proof_with! { |= Ghost(edit) }
+    (accepted, (first, second, last))
+}

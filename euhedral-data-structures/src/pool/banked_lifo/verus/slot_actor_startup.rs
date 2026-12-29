@@ -191,7 +191,7 @@ impl RosterStartup {
                 else { Set::<nat>::empty() },
     {
         let tracked (ticket, order, closure, seeds) = self.bind(catalog, ordinal, selector, permits.is_some());
-        let tracked recorded = self.access.record_order(ordinal, order, initial);
+        let tracked recorded = self.access.record_order(ordinal, order, initial, 0);
         if initial.len() == 1 {
             assert(initial.drop_first() =~= order.value());
         }

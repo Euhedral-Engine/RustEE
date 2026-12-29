@@ -60,7 +60,7 @@ tokenized_state_machine! {
             #[sharding(persistent_map)]
             pub shared_mode: Map<(), ()>,
             #[sharding(option)]
-            pub group: Option<(nat, Ledger)>,
+            pub group: Option<(nat, Ledger, nat)>,
             #[sharding(map)]
             pub workers: Map<nat, Ledger>,
         }
@@ -74,12 +74,28 @@ tokenized_state_machine! {
         #[invariant]
         pub fn scoped_tallies(&self) -> bool {
             if self.group.is_some() {
-                let (n, base) = self.group.unwrap();
+                let (n, base, _) = self.group.unwrap();
                 &&& self.workers.dom() == Set::<nat>::range(0, n)
                 &&& forall|key: LedgerKey|
                     base(key) + total(self.workers, n, key) == #[trigger] tally(self.live, key)
             } else {
                 self.workers.dom().is_empty()
+            }
+        }
+
+        // A worker can write only into a vacant slot. A publication that
+        // predates the group cannot still occupy a slot the worker reused.
+        #[invariant]
+        pub fn reuse_replaces_earlier_entries(&self) -> bool {
+            self.group.is_some() ==> {
+                let first = self.group.unwrap().2;
+                &&& first <= self.next_stamp
+                &&& forall|i: nat, key: LedgerKey|
+                    self.workers.dom().contains(i) && key.1.is_some()
+                    && #[trigger] (self.workers[i])(key) > 0 ==> {
+                        let slot = key.1.unwrap().0;
+                        self.live.dom().contains(slot) ==> first <= self.live[slot].0
+                    }
             }
         }
 
@@ -148,29 +164,36 @@ tokenized_state_machine! {
         transition! {
             start_scope(known: LiveEntries) {
                 remove private_live -= Some(known);
-                add group += Some((0nat, |key: LedgerKey| tally(known, key)));
+                birds_eye let first = pre.next_stamp;
+                assert(forall|slot: nat| #[trigger] known.dom().contains(slot) ==> known[slot].0 < first);
+                add group += Some((0nat, |key: LedgerKey| tally(known, key), first));
             }
         }
 
         transition! {
-            fork_scope(n: nat, base: Ledger) {
-                remove group -= Some((n, base));
-                add group += Some((n + 1, base));
+            fork_scope(n: nat, base: Ledger, first: nat) {
+                remove group -= Some((n, base, first));
+                add group += Some((n + 1, base, first));
                 add workers += [n => |_key: LedgerKey| 0int];
             }
         }
 
         transition! {
-            join_scope(n: nat, base: Ledger, delta: Ledger) {
-                remove group -= Some((n + 1, base));
+            join_scope(n: nat, base: Ledger, delta: Ledger, first: nat) {
+                remove group -= Some((n + 1, base, first));
                 remove workers -= [n => delta];
-                add group += Some((n, add(base, delta)));
+                assert(n == 0 ==> replacements(first, delta, add(base, delta))) by {
+                    if n == 0 {
+                        last_worker_replacements(pre, base, delta, first);
+                    }
+                };
+                add group += Some((n, add(base, delta), first));
             }
         }
 
         transition! {
-            finish_scope(base: Ledger) {
-                remove group -= Some((0nat, base));
+            finish_scope(base: Ledger, first: nat) {
+                remove group -= Some((0nat, base, first));
                 let known = recovered(base);
                 assert(matches_ledger(known, base) && forall|slot: nat| #[trigger] known.dom().contains(slot) ==>
                     slot < pre.capacity && known[slot].1 < pre.classes) by {
@@ -196,7 +219,7 @@ tokenized_state_machine! {
         }
 
         #[inductive(fork_scope)]
-        fn fork_scope_inductive(pre: Self, post: Self, n: nat, base: Ledger) {
+        fn fork_scope_inductive(pre: Self, post: Self, n: nat, base: Ledger, first: nat) {
             assert(post.workers.dom() =~= Set::<nat>::range(0, n + 1));
             assert forall|key: LedgerKey|
                 base(key) + total(post.workers, n + 1, key) == #[trigger] tally(post.live, key) by {
@@ -205,7 +228,7 @@ tokenized_state_machine! {
         }
 
         #[inductive(join_scope)]
-        fn join_scope_inductive(pre: Self, post: Self, n: nat, base: Ledger, delta: Ledger) {
+        fn join_scope_inductive(pre: Self, post: Self, n: nat, base: Ledger, delta: Ledger, first: nat) {
             assert(post.workers.dom() =~= Set::<nat>::range(0, n));
             assert forall|key: LedgerKey|
                 add(base, delta)(key) + total(post.workers, n, key) == #[trigger] tally(post.live, key) by {
@@ -214,7 +237,7 @@ tokenized_state_machine! {
         }
 
         #[inductive(finish_scope)]
-        fn finish_scope_inductive(pre: Self, post: Self, base: Ledger) {
+        fn finish_scope_inductive(pre: Self, post: Self, base: Ledger, first: nat) {
             recover_live(pre, base);
             assert(post.workers =~= Map::empty());
         }
@@ -416,8 +439,38 @@ pub open spec fn record_change(
     adjust(adjust(before, (class, None), amount), (class, Some((slot, stamp, value))), amount)
 }
 
+/// On the final join, no older occurrence can remain in a slot where
+/// this worker has a positive publication balance.
+pub open spec fn replacements(first: nat, delta: Ledger, result: Ledger) -> bool {
+    forall|new: LedgerKey, old: LedgerKey| #![trigger delta(new), result(old)]
+        new.1.is_some() && old.1.is_some() && delta(new) > 0
+            && new.1.unwrap().0 == old.1.unwrap().0 && old.1.unwrap().1 < first
+            ==> result(old) == 0
+}
+
+proof fn last_worker_replacements(pre: value_history::State, base: Ledger, delta: Ledger, first: nat)
+    requires
+        pre.scoped_tallies(), pre.reuse_replaces_earlier_entries(),
+        pre.group == Some((1nat, base, first)),
+        pre.workers.dom().contains(0), pre.workers[0] == delta,
+    ensures replacements(first, delta, add(base, delta)),
+{
+    reveal_with_fuel(total, 2);
+    let result = add(base, delta);
+    assert forall|new: LedgerKey, old: LedgerKey| #![trigger delta(new), result(old)]
+        new.1.is_some() && old.1.is_some() && delta(new) > 0
+            && new.1.unwrap().0 == old.1.unwrap().0 && old.1.unwrap().1 < first
+            implies result(old) == 0 by {
+        let slot = new.1.unwrap().0;
+        assert((pre.workers[0])(new) > 0);
+        assert(pre.live.dom().contains(slot) ==> first <= pre.live[slot].0);
+        assert(total(pre.workers, 1, old) == delta(old));
+        assert(tally(pre.live, old) == result(old));
+    }
+}
+
 proof fn recover_live(pre: value_history::State, base: Ledger)
-    requires pre.scoped_tallies(), pre.group == Some((0nat, base)),
+    requires pre.scoped_tallies(), pre.group.is_some(), pre.group.unwrap().0 == 0, pre.group.unwrap().1 == base,
     ensures recovered(base) == pre.live, matches_ledger(pre.live, base),
 {
     assert forall|key: LedgerKey| #[trigger] tally(pre.live, key) == base(key) by {
@@ -455,7 +508,7 @@ proof fn certify_tally_change(
         },
     ensures post.scoped_tallies(),
 {
-    let (n, base) = pre.group.unwrap();
+    let (n, base, _) = pre.group.unwrap();
     let next = record_change(pre.workers[worker], slot, stamp, class, value, amount);
     assert(post.workers.dom() =~= pre.workers.dom());
     assert forall|key: LedgerKey|
@@ -900,6 +953,8 @@ impl SizeClassPoolGroup {
 
     pub closed spec fn balance(self) -> Ledger { self.token.value().1 }
 
+    pub closed spec fn first_stamp(self) -> nat { self.token.value().2 }
+
     pub closed spec fn valid(self) -> bool {
         &&& self.token.instance_id() == self.vault_id()
         &&& self.roster.valid()
@@ -922,7 +977,7 @@ impl SizeClassPoolGroup {
         requires self.valid(),
         ensures
             self.same_pool(pair.0), pair.0.active() == self.active() + 1,
-            pair.0.balance() == self.balance(),
+            pair.0.balance() == self.balance(), pair.0.first_stamp() == self.first_stamp(),
             pair.1.valid(), pair.1.scoped(), !pair.1.private(),
             pair.1.vault_id() == self.vault_id(), pair.1.roster_id() == self.roster_id(),
             pair.1.classes() == self.classes(), pair.1.capacity() == self.capacity(),
@@ -934,7 +989,7 @@ impl SizeClassPoolGroup {
         let tracked Self { history, token, roster } = self;
         let tracked (roster, participant) = roster.fork();
         let tracked (Tracked(token), Tracked(worker)) =
-            history.fork_scope(token.value().0, token.value().1, token);
+            history.fork_scope(token.value().0, token.value().1, token.value().2, token);
         let tracked access = SizeClassPoolAccess {
             waiting: None,
             history: history.clone(), private: None, shared: None, worker: Some(worker), roster: participant,
@@ -956,6 +1011,8 @@ impl SizeClassPoolGroup {
         ensures
             self.same_pool(next), next.active() + 1 == self.active(),
             next.balance() == add(self.balance(), participant.changes()),
+            next.first_stamp() == self.first_stamp(),
+            self.active() == 1 ==> replacements(self.first_stamp(), participant.changes(), next.balance()),
             next.observation() == self.observation().join(participant.observation()),
             self.observation().compatible(participant.observation()),
             forall|key: LedgerKey| #[trigger] next.balance()(key) == self.balance()(key) + participant.changes()(key),
@@ -963,7 +1020,7 @@ impl SizeClassPoolGroup {
         let tracked Self { history, token, roster } = self;
         let tracked roster = roster.join(participant.roster);
         let tracked worker = participant.worker.tracked_unwrap();
-        let tracked token = history.join_scope(worker.key(), token.value().1, worker.value(), token, worker);
+        let tracked token = history.join_scope(worker.key(), token.value().1, worker.value(), token.value().2, token, worker);
         let tracked next = Self { history, token, roster };
         assert forall|c: nat| c < next.classes() implies
             next.roster.balance()(c) == #[trigger] next.balance()((c, None)) by {
@@ -989,7 +1046,7 @@ impl SizeClassPoolGroup {
     {
         let tracked Self { history, token, roster } = self;
         let tracked counts = roster.finish();
-        let tracked live = history.finish_scope(token.value().1, token);
+        let tracked live = history.finish_scope(token.value().1, token.value().2, token);
         assert forall|c: nat| c < self.classes() implies
             counts.count(c) == #[trigger] class_slots_of(live.value(), c).len()
             && self.balance()((c, None)) == class_slots_of(live.value(), c).len() by {
@@ -1311,6 +1368,7 @@ impl SizeClassPoolAccess {
         requires self.valid(), self.private(),
         ensures
             group.valid(), group.active() == 0,
+            forall|slot: nat| #[trigger] self.live_entries().dom().contains(slot) ==> self.live_entries()[slot].0 < group.first_stamp(),
             group.observation().edits == 0, group.observation().revision == 0,
             forall|class: nat| #[trigger] group.observation().orders[class] == self.order(class),
             group.vault_id() == self.vault_id(), group.roster_id() == self.roster_id(),
@@ -1321,7 +1379,7 @@ impl SizeClassPoolAccess {
     {
         let tracked Self { history, private, roster, .. } = self;
         let tracked live = private.tracked_unwrap();
-        let tracked token = history.start_scope(live.value(), live);
+        let tracked (_, Tracked(token)) = history.start_scope(live.value(), live);
         if live.value().dom().is_empty() {
             assert forall|key: LedgerKey| #[trigger] tally(live.value(), key) == 0 by {
                 assert(class_slots_of(live.value(), key.0) =~= Set::empty());

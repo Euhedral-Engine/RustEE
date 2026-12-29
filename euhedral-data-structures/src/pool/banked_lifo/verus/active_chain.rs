@@ -139,6 +139,8 @@ impl RootChain {
                 &&& !suffix.contains(after.tip().0)
                 &&& available.len() == suffix.len() + 1
                 &&& available.drop_first() == suffix
+                &&& suffix.len() <= before.len()
+                &&& (available[0] == after.tip().0) == (suffix.len() == before.len())
                 &&& before == suffix ==> available == next
             },
             CohortAction::Admit => {
@@ -184,6 +186,13 @@ impl RootChain {
         match action {
             CohortAction::Push => {
                 assert(after.available_order().drop_first() =~= self.available_order());
+                // A push extends the physical chain without changing how many links
+                // are promised to earlier pops. Those pops can now take the new tip.
+                let skipped = self.order().len() - self.unreserved();
+                assert(after.available_order()[0] == after.order()[skipped]);
+                if skipped > 0 {
+                    assert(after.order()[skipped] != after.order()[0]);
+                }
                 if self.available_order().contains(after.tip().0) {
                     let i = choose|i: int| 0 <= i < self.available_order().len()
                         && self.available_order()[i] == after.tip().0;
