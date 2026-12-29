@@ -177,19 +177,33 @@ impl fmt::Debug for ScratchArena {
 }
 
 impl ScratchArena {
+    /// Creates an arena with metadata for every piece it can hold.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the arena's return metadata cannot be reserved.
     pub fn new(base: u64, bytes: u64, claim: Claim) -> Arc<Self> {
+        let entries = usize::try_from((bytes / SCRATCH_MIN).max(1))
+            .expect("scratch arena entry count does not fit in usize");
+        let classes = SizeClassPool::with_max_entries(entries).unwrap_or_else(|error| {
+            panic!("cannot construct scratch arena return storage: {error}")
+        });
         Arc::new(ScratchArena {
             base,
             bytes,
             top: AtomicU64::new(0),
             in_use: AtomicU64::new(0),
-            classes: SizeClassPool::new(),
+            classes,
             _claim: claim,
         })
     }
 
+    /// Rounds up to a scratch class, or returns `u64::MAX` if rounding would overflow.
     pub fn class_of(bytes: u64) -> u64 {
-        bytes.max(SCRATCH_MIN).next_power_of_two()
+        bytes
+            .max(SCRATCH_MIN)
+            .checked_next_power_of_two()
+            .unwrap_or(u64::MAX)
     }
 
     fn index(class: u64) -> usize {
@@ -198,7 +212,7 @@ impl ScratchArena {
 
     /// A piece of at least `bytes`, or `None` when the block is used up (the plan undersized it: a bug to report).
     pub fn alloc(self: &Arc<Self>, bytes: u64) -> Option<ScratchLease> {
-        let class = Self::class_of(bytes);
+        let class = bytes.max(SCRATCH_MIN).checked_next_power_of_two()?;
         let i = Self::index(class);
         if i >= SCRATCH_CLASSES {
             return None;
@@ -208,13 +222,14 @@ impl ScratchArena {
             None => {
                 let mut top = self.top.load(Ordering::Acquire);
                 loop {
-                    let at = top.next_multiple_of(class.min(1 << 16));
-                    if at + class > self.bytes {
+                    let at = top.checked_next_multiple_of(class.min(1 << 16))?;
+                    let end = at.checked_add(class)?;
+                    if end > self.bytes {
                         return None;
                     }
                     match self.top.compare_exchange_weak(
                         top,
-                        at + class,
+                        end,
                         Ordering::AcqRel,
                         Ordering::Acquire,
                     ) {
@@ -274,9 +289,13 @@ impl ScratchLease {
 impl Drop for ScratchLease {
     fn drop(&mut self) {
         self.arena.in_use.fetch_sub(self.class, Ordering::AcqRel);
-        let _ = self
+        let returned = self
             .arena
             .classes
             .push(ScratchArena::index(self.class), self.offset);
+        debug_assert!(
+            returned.is_ok(),
+            "a scratch offset must fit in return storage"
+        );
     }
 }

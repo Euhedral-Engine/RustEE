@@ -1086,3 +1086,45 @@ fn give_backs_downstream_slot_completion_and_second_attach_contract() {
     assert_eq!(late.upstreams.load(Ordering::Acquire), 0);
     assert!(late.errors.lock().unwrap().is_empty());
 }
+
+#[test]
+fn scratch_reuses_every_returned_offset_beyond_the_default_cache_capacity() {
+    use euhedral_memory::ScratchArena;
+
+    const PIECES: u64 = 65_537;
+    const PIECE_BYTES: u64 = 256;
+    const BYTES: u64 = PIECES * PIECE_BYTES;
+    let planner = two_locations();
+    let device = planner
+        .location(LocationKind::Device { ordinal: 0 })
+        .unwrap();
+    let owner = planner.open_owner(OwnerSpec::new("scratch", Priority(100), Scope::Plan(1)));
+    let claim = planner.claim(owner, device, BYTES, "scratch").unwrap();
+    let arena = ScratchArena::new(0, BYTES, claim);
+
+    for _ in 0..2 {
+        let leases: Vec<_> = (0..PIECES)
+            .map(|_| arena.alloc(PIECE_BYTES).expect("every piece fits"))
+            .collect();
+        let mut offsets: Vec<_> = leases.iter().map(|lease| lease.offset()).collect();
+        offsets.sort_unstable();
+        assert!(offsets.into_iter().eq((0..PIECES).map(|i| i * PIECE_BYTES)));
+        assert!(arena.alloc(PIECE_BYTES).is_none());
+    }
+}
+
+#[test]
+fn scratch_refuses_a_size_that_cannot_round_up() {
+    use euhedral_memory::ScratchArena;
+
+    let planner = two_locations();
+    let device = planner
+        .location(LocationKind::Device { ordinal: 0 })
+        .unwrap();
+    let owner = planner.open_owner(OwnerSpec::new("scratch", Priority(100), Scope::Plan(1)));
+    let claim = planner.claim(owner, device, 256, "scratch").unwrap();
+    let arena = ScratchArena::new(0, 256, claim);
+
+    assert!(arena.alloc(u64::MAX).is_none());
+    assert_eq!(arena.alloc(256).unwrap().offset(), 0);
+}
