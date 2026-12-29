@@ -23,7 +23,8 @@ use crate::pool::banked_lifo::trusted::chain::OwnedChain;
 use crate::pool::banked_lifo::trusted::root_records::CohortPin;
 pub use crate::pool::banked_lifo::trusted::slot_actors::TransferCounts;
 pub(in crate::pool) use crate::pool::banked_lifo::trusted::slot_actors::{
-    Operation, slot_actors::invocations as InvocationRight,
+    Invocation, Operation, slot_actors::invocations as InvocationRight,
+    slot_actors::observations as TransferSample,
 };
 use crate::pool::banked_lifo::trusted::tags::HeadMark;
 use crate::pool::banked_lifo::trusted::{RawActorRight, SlotActor};

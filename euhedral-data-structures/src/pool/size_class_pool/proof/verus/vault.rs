@@ -18,10 +18,14 @@ use super::super::super::EMPTY_INDEX;
 use super::super::super::value_slots::{PublishedValue, ValueSlots};
 use super::custody::{PairChain, SlotPair, chain_values, successor};
 use super::vault_storage::vault_storage;
+use crate::pool::banked_lifo::dispatch::progress::{
+    Invocation, InvocationRight, Operation, TransferCounts, TransferSample,
+};
 use crate::pool::banked_lifo::dispatch::{
     Balance, OrderObservation, OwnedChain, RosterAccess, RosterGroup, SlotAttachment, add, adjust,
     slot_attachment, successor as chain_successor, total, total_changed, total_prefix,
 };
+use crate::pool::banked_lifo::trusted::SlotActorCatalog;
 use crate::pool::banked_lifo::{BankedLifo, LifoHead};
 
 euhedral_weak_memory::objective_tokens!(value_history {
@@ -665,11 +669,57 @@ proof fn seq_u32_to_nat_set_len(order: Seq<u32>, dom: Set<nat>)
 
 /// Persistent publication witness minted for each successful `SizeClassPool::push`.
 pub tracked struct ValuePublication {
+    tracked response: Option<(SlotActorCatalog, Ghost<nat>, TransferSample)>,
     tracked instance: value_history::Instance,
     tracked record: value_history::records,
 }
 
 impl ValuePublication {
+    /// The ordinal and response clock describe this publication's
+    /// caller. The transfer counts are from a subsequent read.
+    pub closed spec fn counts(self) -> (nat, nat, TransferCounts) {
+        let (catalog, ordinal, sample) = self.response.unwrap();
+        let id = ordinal@;
+        (id, sample.element().0[id].result.unwrap().1, sample.totals(catalog))
+    }
+
+    pub closed spec fn witnessed(
+        self, catalog: InstanceId, request: nat, prior: Option<nat>, held: Option<u32>, balance: int,
+    ) -> bool {
+        let (actor, ordinal, sample) = self.response.unwrap();
+        let id = ordinal@;
+        let rows = sample.element().0;
+        let counts = sample.totals(actor);
+        &&& self.response.is_some() && actor.id() == catalog && sample.instance_id() == catalog
+        &&& rows.dom().contains(id)
+        &&& rows[id].operation == Operation::Push(self.class(), request)
+        &&& rows[id].slot == Some(self.slot())
+        &&& rows[id].result.is_some() && rows[id].result.unwrap().0 == 1
+        &&& id < rows[id].result.unwrap().1
+        &&& counts.bounded() && counts.returned > 0
+        &&& prior.is_some() ==> {
+            &&& prior.unwrap() < id && rows.dom().contains(prior.unwrap())
+            &&& rows[prior.unwrap()].result.is_none() && rows[prior.unwrap()].banked
+            &&& rows[prior.unwrap()].slot == held
+            &&& counts.published >= balance && counts.unfinished > 0
+        }
+    }
+
+    pub closed spec fn pending_slot(self, prior: nat) -> Option<u32> {
+        self.response.unwrap().2.element().0[prior].slot
+    }
+
+    pub proof fn overlap(self, catalog: InstanceId, request: nat, prior: nat, held: Option<u32>, balance: int)
+        requires self.witnessed(catalog, request, Some(prior), held, balance),
+        ensures ({
+            let (id, clock, counts) = self.counts();
+            &&& prior < id < clock
+            &&& self.pending_slot(prior) == held
+            &&& counts.bounded() && counts.returned > 0 && counts.unfinished > 0
+            &&& counts.published >= balance
+        }),
+    {}
+
     pub closed spec fn pool_id(self) -> InstanceId { self.instance.id() }
 
     pub closed spec fn stamp(self) -> nat { self.record.element().0 }
@@ -690,7 +740,11 @@ impl ValuePublication {
     pub proof fn duplicate(tracked &self) -> (tracked copy: Self)
         ensures copy == *self,
     {
-        Self { instance: self.instance.clone(), record: self.record.clone() }
+        let tracked response = if self.response.is_some() {
+            let tracked observed = self.response.tracked_borrow();
+            Some((observed.0.clone(), observed.1, observed.2.clone()))
+        } else { None };
+        Self { response, instance: self.instance.clone(), record: self.record.clone() }
     }
 
     /// Two publication witnesses on the same pool with equal stamps agree on slot, class, and value.
@@ -771,7 +825,7 @@ impl WithdrawnEntry {
             pub_rec.class() == self.class(),
             pub_rec.value() == self.value(),
     {
-        ValuePublication { instance: self.instance.clone(), record: self.record.clone() }
+        ValuePublication { response: None, instance: self.instance.clone(), record: self.record.clone() }
     }
 }
 
@@ -858,7 +912,7 @@ impl SizeClassPoolGroup {
             pair.1.classes() == self.classes(), pair.1.capacity() == self.capacity(),
             pair.1.participant() == self.active(),
             pair.0.observation() == self.observation(),
-            pair.1.observation() == self.observation().fork(),
+            pair.1.observation() == self.observation().fork(), pair.1.predecessor().is_none(),
             forall|key: LedgerKey| #[trigger] pair.1.changes()(key) == 0,
     {
         let tracked Self { history, token, roster } = self;
@@ -866,6 +920,7 @@ impl SizeClassPoolGroup {
         let tracked (Tracked(token), Tracked(worker)) =
             history.fork_scope(token.value().0, token.value().1, token);
         let tracked access = SizeClassPoolAccess {
+            waiting: None,
             history: history.clone(), private: None, shared: None, worker: Some(worker), roster: participant,
         };
         let tracked next = Self { history, token, roster };
@@ -924,7 +979,7 @@ impl SizeClassPoolGroup {
             && self.balance()((c, None)) == class_slots_of(live.value(), c).len() by {
             assert(tally(live.value(), (c, None)) == self.balance()((c, None)));
         }
-        SizeClassPoolAccess { history, private: Some(live), shared: None, worker: None, roster: counts }
+        SizeClassPoolAccess { waiting: None, history, private: Some(live), shared: None, worker: None, roster: counts }
     }
 
     pub open spec fn accepts(self, i: nat, worker: SizeClassPoolAccess) -> bool {
@@ -1052,6 +1107,7 @@ impl SizeClassPoolGroup {
 
 /// Private-to-shared access permission for `SizeClassPool`.
 pub tracked struct SizeClassPoolAccess {
+    tracked waiting: Option<InvocationRight>,
     tracked history: value_history::Instance,
     tracked private: Option<value_history::private_live>,
     tracked shared: Option<value_history::shared_mode>,
@@ -1060,6 +1116,119 @@ pub tracked struct SizeClassPoolAccess {
 }
 
 impl SizeClassPoolAccess {
+    pub closed spec fn pending(self) -> Option<InvocationRight> { self.waiting }
+
+    pub(in crate::pool::size_class_pool) proof fn same_predecessor(self, other: Self)
+        requires self.pending() == other.pending(),
+        ensures self.predecessor() == other.predecessor(), self.held_slot() == other.held_slot(),
+    {}
+
+    pub closed spec fn held_slot(self) -> Option<u32> {
+        if self.waiting.is_some() { self.waiting.unwrap().value().slot } else { None }
+    }
+
+    pub closed spec fn predecessor(self) -> Option<nat> {
+        if self.waiting.is_some() { Some(self.waiting.unwrap().key()) } else { None }
+    }
+
+    proof fn same_worker_after_pause(self, other: Self)
+        requires
+            self.valid(), self.scoped(), self.roster == other.roster,
+            self.private == other.private, self.worker == other.worker,
+            self.history == other.history, self.shared == other.shared,
+            other.vault_valid(),
+        ensures self.same_pool(other),
+    {
+        assert forall|c: nat| c < other.classes() implies
+            other.roster.changes()(c) == #[trigger] other.changes()((c, None)) by {
+            assert(self.roster.changes()(c) == self.changes()((c, None)));
+        }
+        assert(other.valid());
+    }
+
+    /// Hold an already authorized push while a different scoped worker
+    /// proceeds. The pending caller retains its actual claimed slot.
+    pub(in crate::pool::size_class_pool) proof fn pause(
+        tracked &mut self, tracked active: InvocationRight,
+    )
+        requires
+            old(self).valid(), old(self).scoped(), old(self).predecessor().is_none(),
+            active.instance_id() == old(self).roster_id(), active.value().result.is_none(),
+            active.value().banked,
+        ensures
+            old(self).same_pool(*final(self)), final(self).changes() == old(self).changes(),
+            final(self).observation() == old(self).observation(),
+            final(self).pending() == Some(active), final(self).predecessor() == Some(active.key()),
+            final(self).held_slot() == active.value().slot,
+    {
+        self.waiting = Some(active);
+        old(self).same_worker_after_pause(*self);
+    }
+
+    pub(in crate::pool::size_class_pool) proof fn resume(
+        tracked &mut self,
+    ) -> (tracked active: InvocationRight)
+        requires old(self).valid(), old(self).pending().is_some(),
+        ensures
+            old(self).same_pool(*final(self)), final(self).changes() == old(self).changes(),
+            final(self).observation() == old(self).observation(),
+            final(self).pending().is_none(), active == old(self).pending().unwrap(),
+    {
+        let tracked mut held = None;
+        tracked_swap(&mut held, &mut self.waiting);
+        old(self).same_worker_after_pause(*self);
+        held.tracked_unwrap()
+    }
+
+    pub(in crate::pool::size_class_pool) proof fn open_push(
+        tracked &self, tracked catalog: &SlotActorCatalog, class: usize, request: nat,
+    ) -> (tracked right: InvocationRight)
+        requires self.valid(), self.roster_id() == catalog.id(),
+        ensures right.instance_id() == catalog.id(),
+            right.value() == Invocation::start(Operation::Push(class, request)),
+            self.predecessor().is_some() ==> self.predecessor().unwrap() < right.key(),
+    {
+        let operation = Operation::Push(class, request);
+        if self.waiting.is_some() {
+            catalog.after_entry(operation, self.waiting.tracked_borrow())
+        } else {
+            catalog.public_call(operation)
+        }
+    }
+
+    pub(in crate::pool::size_class_pool) proof fn record_response(
+        tracked &self, tracked catalog: &SlotActorCatalog, request: nat, tracked done: InvocationRight,
+        tracked publication: ValuePublication,
+    ) -> (tracked posted: ValuePublication)
+        requires
+            self.valid(), self.roster_id() == catalog.id(), publication.valid(),
+            publication.class() < self.classes(), done.instance_id() == catalog.id(),
+            done.value().operation == Operation::Push(publication.class(), request),
+            done.value().slot == Some(publication.slot()),
+            done.value().result.is_some(), done.value().result.unwrap().0 == 1,
+            done.key() < done.value().result.unwrap().1,
+            self.predecessor().is_some() ==> self.predecessor().unwrap() < done.key(),
+        ensures
+            posted.valid(), posted.slot() == publication.slot(), posted.stamp() == publication.stamp(),
+            posted.class() == publication.class(), posted.value() == publication.value(),
+            posted.pool_id() == publication.pool_id(),
+            posted.counts().0 == done.key(), posted.counts().1 == done.value().result.unwrap().1,
+            posted.witnessed(self.roster_id(), request, self.predecessor(), self.held_slot(),
+                self.changes()((publication.class() as nat, None))),
+    {
+        let c = publication.class() as nat;
+        let tracked sample = if self.waiting.is_some() {
+            assert(self.scoped());
+            assert(self.roster.changes()(c) == self.changes()((c, None)));
+            self.roster.sample_worker(c, &done, self.waiting.tracked_borrow(), catalog)
+        } else { done.snapshot(catalog) };
+        let tracked ValuePublication { instance, record, .. } = publication;
+        ValuePublication {
+            response: Some((catalog.clone(), Ghost(done.key()), sample)),
+            instance, record,
+        }
+    }
+
     /// A read under private access witnesses the occupied part of
     /// this class within the whole catalog's transfer counts.
     pub proof fn class_transfer_counts(
@@ -1089,6 +1258,7 @@ impl SizeClassPoolAccess {
         ensures
             old(self).same_pool(*final(self)), old(self).changes() == final(self).changes(),
             final(self).observation() == old(self).observation().after(other.observation()),
+            final(self).predecessor() == old(self).predecessor(),
     {
         self.roster.follow(&other.roster);
         assert forall|c: nat| c < self.classes() implies
@@ -1179,6 +1349,11 @@ impl SizeClassPoolAccess {
     }
 
     pub(in crate::pool::size_class_pool) closed spec fn vault_valid(self) -> bool {
+        &&& self.waiting.is_some() ==> {
+            let active = self.waiting.unwrap();
+            &&& self.worker.is_some() && active.instance_id() == self.roster_id()
+            &&& active.value().result.is_none() && active.value().banked
+        }
         &&& self.private.is_some() == (self.shared.is_none() && self.worker.is_none())
         &&& self.worker.is_some() ==> self.shared.is_none() && self.worker.unwrap().instance_id() == self.vault_id()
         &&& self.roster.head_count() == self.history.classes()
@@ -1392,6 +1567,7 @@ impl SizeClassPoolAccess {
         };
         let tracked (left_roster, right_roster) = roster.share();
         let tracked right = Self {
+            waiting: None,
             history: history.clone(),
             private: None,
             worker: None,
@@ -1399,6 +1575,7 @@ impl SizeClassPoolAccess {
             roster: right_roster,
         };
         let tracked left = Self {
+            waiting: None,
             history,
             private: None,
             worker: None,
@@ -1415,7 +1592,7 @@ impl SizeClassPoolAccess {
     {
         let tracked right = self.shared.tracked_borrow().clone();
         let tracked roster = self.roster.clone_shared();
-        Self { history: self.history.clone(), private: None, shared: Some(right), worker: None, roster }
+        Self { waiting: None, history: self.history.clone(), private: None, shared: Some(right), worker: None, roster }
     }
 
     /// A private access handle cannot coexist with a shared access handle for the same pool.
@@ -1473,6 +1650,7 @@ impl SizeClassPoolAccess {
     }
 
     pub(in crate::pool::size_class_pool) closed spec fn same_vault_parts(self, other: Self) -> bool {
+        &&& self.waiting == other.waiting
         &&& self.history == other.history
         &&& self.private == other.private
         &&& self.shared == other.shared
@@ -1493,7 +1671,7 @@ impl SizeClassPoolAccess {
             out.id() == old(self).roster_id(),
             out.private() == old(self).private(),
             out.head_count() == old(self).classes(),
-            final(self).same_vault_parts(*old(self)),
+            final(self).same_vault_parts(*old(self)), final(self).pending() == old(self).pending(),
             old(self).same_worker(*final(self)), final(self).changes() == old(self).changes(),
             final(self).vault_valid(),
             final(self).vault_id() == old(self).vault_id(),
@@ -1518,7 +1696,7 @@ impl SizeClassPoolAccess {
             roster.head_count() == old(self).classes(),
             roster.private() == old(self).private(),
         ensures
-            final(self).same_vault_parts(*old(self)),
+            final(self).same_vault_parts(*old(self)), final(self).pending() == old(self).pending(),
             old(self).same_worker(*final(self)), final(self).changes() == old(self).changes(),
             final(self).vault_valid(),
             final(self).roster_state() == roster,
@@ -1901,6 +2079,7 @@ impl ValueVault {
             namespace,
         );
         let tracked access = SizeClassPoolAccess {
+            waiting: None,
             history: hist_inst,
             private: priv_live,
             shared: None,
@@ -1951,6 +2130,7 @@ impl ValueVault {
             final(access).capacity() == old(access).capacity(),
             final(access).classes() == old(access).classes(),
             final(access).private() == old(access).private(),
+            final(access).pending() == old(access).pending(),
             final(access).roster_state() == old(access).roster_state(),
             old(access).private() ==> {
                 &&& !old(access).live_entries().dom().contains(slot as nat)
@@ -1995,7 +2175,7 @@ impl ValueVault {
             };
             ticket = att_inst.attach(slot as nat, stamp, class as nat, published.view, &mut attached);
             store_inst.deposit_value(slot as nat, published, &mut resident, published);
-            pub_rec = ValuePublication { instance: hist_inst.clone(), record };
+            pub_rec = ValuePublication { response: None, instance: hist_inst.clone(), record };
             state = ((att_inst, attached), ((hist_inst, (next_stamp, live)), (store_inst, resident)));
         });
         (ticket, pub_rec)

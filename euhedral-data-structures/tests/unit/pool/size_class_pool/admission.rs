@@ -2,9 +2,9 @@
 #![cfg(verus_keep_ghost)]
 //! A checked-out slot consumes capacity even before the class head publishes it.
 
-use super::super::available_slots::SlotCheckout;
 use super::super::construction::startup_bitmap_namespace;
-use super::super::value_slots::{CreditRequest, SlotActors};
+use super::super::tally;
+use super::super::value_slots::CreditRequest;
 use super::SizeClassPool;
 use crate::pool::banked_lifo::dispatch::progress::Operation;
 use euhedral_weak_memory::thread_view::{ThreadView, ViewSeen};
@@ -154,9 +154,9 @@ pub(super) fn equal_payload_writes<const CLASSES: usize>(
     }
     let idx_a = a.unwrap();
     proof_decl! {
-        let tracked SlotCheckout { lease, link, actors } = first.checkout.tracked_unwrap();
-        let tracked (_, actor) = first_push.authorize_push(calls, actors.actor, idx_a);
-        let tracked first_checkout = SlotCheckout { lease, link, actors: SlotActors { actor, raw: actors.raw } };
+        let tracked (_, first_checkout) = pool.authorize_checkout(
+            idx_a, view@, first_push, first.checkout.tracked_unwrap(), first_class, first_call.key(),
+        );
         let tracked written_a;
     }
     {
@@ -181,9 +181,9 @@ pub(super) fn equal_payload_writes<const CLASSES: usize>(
     let idx_b = b.unwrap();
     proof_decl! {
         let ghost after_b_acquire = view@;
-        let tracked SlotCheckout { lease, link, actors } = second.checkout.tracked_unwrap();
-        let tracked (_, actor) = second_push.authorize_push(calls, actors.actor, idx_b);
-        let tracked second_checkout = SlotCheckout { lease, link, actors: SlotActors { actor, raw: actors.raw } };
+        let tracked (_, second_checkout) = pool.authorize_checkout(
+            idx_b, view@, second_push, second.checkout.tracked_unwrap(), second_class, second_call.key(),
+        );
         let tracked written_b;
     }
     {
@@ -279,9 +279,9 @@ pub(super) fn refusal_after_invalid_and_grant<const CLASSES: usize>(
     let idx_b = b.unwrap();
     proof_decl! {
         let tracked second_receipt = second.receipt.tracked_unwrap();
-        let tracked SlotCheckout { lease, link, actors } = second.checkout.tracked_unwrap();
-        let tracked (_, actor) = second_push.authorize_push(calls, actors.actor, idx_b);
-        let tracked second_checkout = SlotCheckout { lease, link, actors: SlotActors { actor, raw: actors.raw } };
+        let tracked (_, second_checkout) = pool.authorize_checkout(
+            idx_b, view@, second_push, second.checkout.tracked_unwrap(), valid_class, second_call.key(),
+        );
         let tracked written_b;
     }
     {
@@ -301,9 +301,9 @@ pub(super) fn refusal_after_invalid_and_grant<const CLASSES: usize>(
     if let Ok(idx_c) = c {
         proof_decl! {
             let tracked third_receipt = third.receipt.tracked_unwrap();
-            let tracked SlotCheckout { lease, link, actors } = third.checkout.tracked_unwrap();
-            let tracked (_, actor) = third_push.authorize_push(calls, actors.actor, idx_c);
-            let tracked third_checkout = SlotCheckout { lease, link, actors: SlotActors { actor, raw: actors.raw } };
+            let tracked (_, third_checkout) = pool.authorize_checkout(
+                idx_c, view@, third_push, third.checkout.tracked_unwrap(), valid_class, third_call.key(),
+            );
             let tracked written_c;
         }
         {
@@ -325,4 +325,163 @@ pub(super) fn refusal_after_invalid_and_grant<const CLASSES: usize>(
         }
     }
     Some((a, b, c))
+}
+
+/// The first invocation keeps its physical checkout while the second
+/// completes. Its later installation must win the first pop, even when
+/// both callers submitted the same payload.
+#[verus_verify]
+#[verus_spec(out =>
+    with Ghost(base): Ghost<int>, Tracked(initial): Tracked<ViewSeen>
+    ensures out == (Some(first), Some(second)),
+)]
+pub(super) fn paused_checkout_publishes_above_the_intervening_push(
+    first: u64,
+    second: u64,
+) -> (Option<u64>, Option<u64>) {
+    proof_decl! { let tracked created; }
+    let pool = {
+        proof_with! { Ghost(base), Tracked(initial) => Tracked(created) }
+        SizeClassPool::<2>::new()
+    };
+    proof_decl! {
+        let ghost cap = SizeClassPool::<2>::DEFAULT_MAX_ENTRIES;
+        let tracked (mut view, mut startup) = created;
+        pool.project_started(cap, base, view@, startup);
+        let ghost before_take = startup;
+        let tracked access = startup.take_access();
+        let tracked group = access.start_scope();
+        let tracked (group, mut left) = group.fork();
+        let tracked (group, mut right) = group.fork();
+        pool.ready_after_take_access(cap, base, view@, before_take, startup);
+        let ghost before = startup;
+        let tracked call = pool.issue_credit(base, &mut startup, CreditRequest::Reserve);
+        pool.ready_after_update(cap, base, view@, before, startup);
+        let ghost start = view@;
+        pool.project_ready_base(cap, base, start, startup);
+        let tracked calls = pool.lifo.slot_actor_catalog();
+        let tracked opened = left.open_push(calls, 0, call.key());
+        let tracked admission;
+    }
+    let claimed = {
+        proof_with! { Tracked(&mut view), Ghost(startup_bitmap_namespace(base)), Tracked(call) => Tracked(admission) }
+        pool.slots.acquire::<2>(0, first)
+    };
+    proof! {
+        if claimed.is_err() {
+            pool.refusal_bound(base, &startup, admission.receipt.tracked_borrow());
+            assert(false);
+        }
+    }
+    let idx = claimed.unwrap();
+    proof_decl! {
+        let ghost parked = view@;
+        pool.carry_ready(cap, base, start, parked, startup);
+        let tracked (active, checkout) = pool.authorize_checkout(
+            idx, parked, opened, admission.checkout.tracked_unwrap(), 0, call.key(),
+        );
+        let ghost prior = active.key();
+        right.pause(active);
+        let ghost before = startup;
+        let tracked peer = pool.issue_credit(base, &mut startup, CreditRequest::Reserve);
+        pool.ready_after_update(cap, base, view@, before, startup);
+        let tracked receipt;
+    }
+    let accepted = {
+        proof_with! { Ghost(cap), Ghost(base), Tracked(&mut view), Tracked(&startup), Tracked(&mut right), Tracked(peer) => Tracked(receipt) }
+        pool.push(0, second)
+    };
+    proof_decl! {
+        if accepted.is_err() {
+            pool.refusal_bound(base, &startup, receipt.credit.tracked_borrow());
+            assert(false);
+        }
+        assert(accepted == Ok(()));
+        let ghost completed = receipt.publication.unwrap();
+        assert(right.changes()((0, None)) == 1);
+        completed.overlap(pool.slot_actor_id(), peer.key(), prior, Some(idx), 1);
+        let ghost (id, clock, counts) = completed.counts();
+        assert(prior < id < clock);
+        assert(counts.bounded() && counts.unfinished > 0 && counts.returned > 0 && counts.published >= 1);
+        assert(completed.pending_slot(prior) == Some(idx));
+        let tracked resumed = right.resume();
+        assert(resumed == active);
+        let ghost earlier = right.observation();
+        left.follow(&right);
+        checkout.lease.value_owner().seen_after(parked, view@);
+        ThreadView::contains_trans(view@, parked, checkout.lease.released_view());
+        checkout.link.point.get_timestamp_monotonic(view@, parked);
+        assert(pool.slots.checked_out(idx, checkout, view@));
+        let tracked posted;
+    }
+    {
+        proof_with! {
+            Ghost(cap), Ghost(base), Tracked(&mut view), Tracked(&startup),
+            Tracked(&mut left), Tracked(checkout) => Tracked(posted)
+        }
+        pool.publish(0, idx, first);
+    }
+    proof_decl! {
+        let tracked done = resumed.close(calls, 1);
+        let tracked latest = left.record_response(calls, call.key(), done, posted);
+        assert(latest.counts().0 == prior);
+        let ghost later = left.observation();
+        assert(later.revision > earlier.revision);
+        let tracked group = group.join(right).join(left);
+        let tracked mut access = group.finish();
+        assert(later.revision == 2 && earlier.revision == 1);
+        let ghost installed = access.order(0);
+        assert(installed == later.orders[0]);
+        assert(installed.drop_first() == earlier.orders[0]);
+        assert(!earlier.orders[0].contains(idx));
+        let ghost live = access.live_entries();
+        assert(tally(live, (0, Some((idx as nat, latest.stamp(), first)))) == 1);
+        assert(tally(live, (0, Some((completed.slot() as nat, completed.stamp(), second)))) == 1);
+        assert(access.class_count(0) == 2);
+        let ghost before = startup;
+        let tracked rights = pool.issue_return_rights(base, &mut startup, 1);
+        pool.ready_after_update(cap, base, view@, before, startup);
+        let ghost before_pop = access;
+        let tracked popped;
+    }
+    let a = {
+        proof_with! { Ghost(cap), Ghost(base), Tracked(&mut view), Tracked(&startup), Tracked(&mut access), Tracked(rights) => Tracked(popped) }
+        pool.pop(0)
+    };
+    proof_decl! {
+        assert(a.is_some());
+        assert(before_pop.ordered(0));
+        assert(installed.len() == 2);
+        assert(idx != completed.slot());
+        assert(before_pop.class_slots(0).contains(idx as nat));
+        assert(installed.contains(idx));
+        if installed[0] != idx {
+            assert(installed[1] == idx);
+            assert(earlier.orders[0][0] == idx);
+            assert(earlier.orders[0].contains(idx));
+        }
+        assert(a == Some(first));
+        assert(popped.entry.unwrap().slot() == idx);
+        assert(popped.entry.unwrap().stamp() == latest.stamp());
+        assert(access.class_count(0) == 1);
+        assert(before_pop.class_slots(0).contains(completed.slot() as nat));
+        assert(installed.contains(completed.slot()));
+        assert(installed[1] == completed.slot());
+        assert(access.order(0)[0] == completed.slot());
+        let ghost before = startup;
+        let tracked rights = pool.issue_return_rights(base, &mut startup, 1);
+        pool.ready_after_update(cap, base, view@, before, startup);
+        let tracked popped;
+    }
+    let b = {
+        proof_with! { Ghost(cap), Ghost(base), Tracked(&mut view), Tracked(&startup), Tracked(&mut access), Tracked(rights) => Tracked(popped) }
+        pool.pop(0)
+    };
+    proof! {
+        assert(b == Some(second));
+        assert(popped.entry.unwrap().slot() == completed.slot());
+        assert(popped.entry.unwrap().stamp() == completed.stamp());
+        assert(access.class_count(0) == 0);
+    }
+    (a, b)
 }
