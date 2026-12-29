@@ -87,6 +87,40 @@ fn open_encoder(nvenc: &NvencLib, gpu: &CudaGpu) -> Result<*mut c_void, MediaErr
     Ok(encoder)
 }
 
+fn encoder_preset(
+    nvenc: &NvencLib,
+    gpu: &CudaGpu,
+    encoder: *mut c_void,
+    codec_guid: NvencGuid,
+    preset_guid: NvencGuid,
+    tuning: u32,
+) -> Result<Box<NvencConfigRaw>, MediaError> {
+    let mut preset_config = Box::new(NvencPresetConfig {
+        version: NV_ENC_PRESET_CONFIG_VER,
+        preset_cfg: NvencConfigRaw {
+            version: NV_ENC_CONFIG_VER,
+            ..NvencConfigRaw::default()
+        },
+        ..NvencPresetConfig::default()
+    });
+    #[allow(unsafe_code)]
+    // SAFETY: `encoder` is live, `preset_config` is versioned, and context is current.
+    let status = unsafe {
+        (nvenc.fns.get_encode_preset_config_ex)(
+            encoder,
+            codec_guid,
+            preset_guid,
+            tuning,
+            &mut *preset_config,
+        )
+    };
+    check_nvenc(nvenc, gpu, encoder, "nvEncGetEncodePresetConfigEx", status)?;
+
+    let mut config = Box::new(preset_config.preset_cfg);
+    config.version = NV_ENC_CONFIG_VER;
+    Ok(config)
+}
+
 struct KeepaliveSession {
     encoder: *mut c_void,
     nvenc: Arc<NvencLib>,
@@ -110,10 +144,21 @@ impl KeepaliveSession {
             nvenc: Arc::clone(nvenc),
             gpu: Arc::clone(gpu),
         };
+        let preset_guid = preset_to_guid(EncodePreset::P1);
+        let tuning = tuning_to_nvenc(EncodeTuning::LowLatency);
+        // The AV1 driver reads the codec configuration during initialization.
+        let mut codec_config = encoder_preset(
+            nvenc,
+            gpu,
+            session.encoder,
+            encode_guid,
+            preset_guid,
+            tuning,
+        )?;
         let mut params = Box::new(NvencInitializeParams {
             version: NV_ENC_INITIALIZE_PARAMS_VER,
             encode_guid,
-            preset_guid: preset_to_guid(EncodePreset::P1),
+            preset_guid,
             encode_width: 256,
             encode_height: 256,
             dar_width: 256,
@@ -123,7 +168,8 @@ impl KeepaliveSession {
             enable_ptd: 1,
             max_encode_width: 256,
             max_encode_height: 256,
-            tuning_info: tuning_to_nvenc(EncodeTuning::LowLatency),
+            tuning_info: tuning,
+            encode_config: &mut *codec_config,
             buffer_format: NV_ENC_BUFFER_FORMAT_NV12,
             ..NvencInitializeParams::default()
         });
@@ -448,35 +494,14 @@ impl NvencSessionInner {
 
         let preset_guid = preset_to_guid(config.preset);
         let tuning = tuning_to_nvenc(config.tuning);
-        let mut preset_config = Box::new(NvencPresetConfig {
-            version: NV_ENC_PRESET_CONFIG_VER,
-            preset_cfg: NvencConfigRaw {
-                version: NV_ENC_CONFIG_VER,
-                ..NvencConfigRaw::default()
-            },
-            ..NvencPresetConfig::default()
-        });
-        #[allow(unsafe_code)]
-        // SAFETY: `session.encoder` is live, `preset_config` is versioned, and context is current.
-        let status = unsafe {
-            (session.nvenc.fns.get_encode_preset_config_ex)(
-                session.encoder,
-                codec_guid,
-                preset_guid,
-                tuning,
-                &mut *preset_config,
-            )
-        };
-        check_nvenc(
+        let mut codec_config = encoder_preset(
             &session.nvenc,
             &session.gpu,
             session.encoder,
-            "nvEncGetEncodePresetConfigEx",
-            status,
+            codec_guid,
+            preset_guid,
+            tuning,
         )?;
-
-        let mut codec_config = Box::new(preset_config.preset_cfg);
-        codec_config.version = NV_ENC_CONFIG_VER;
         let gop = if config.gop_length == 0 {
             NVENC_INFINITE_GOPLENGTH
         } else {
