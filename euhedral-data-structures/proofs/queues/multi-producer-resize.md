@@ -151,7 +151,7 @@ It keeps the same item position and records the tail write immediately
 before the freeze. The successor can still be staged. The
 [consumer handoff](../../src/queues/core/assembly/growing_handoff.rs)
 clears the old link and successor pointer, writes the successor cursor,
-releases the boundary head and publishes entry into the successor.
+releases the boundary head and checks the successor's already-set entry marker.
 The [separate traversal check](../../tests/unit/queues/chunk/multi_producer_head/traversal.rs)
 illustrates the matching Acquire and the order of the boundary writes.
 A single

@@ -1,6 +1,6 @@
 // verus: proven
 #![cfg(verus_keep_ghost)]
-//! Checked external-style public clients for SizeClassPool starting strictly from public constructors.
+//! Public `SizeClassPool` clients start from construction or an existing ordered class.
 
 use crate::pool::size_class_pool::{
     CreditRequest, LedgerKey, SizeClassPool, SizeClassPoolAccess, SizeClassPoolCapacityError,
