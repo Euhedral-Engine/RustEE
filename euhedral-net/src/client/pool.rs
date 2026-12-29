@@ -36,11 +36,13 @@ use crate::piece::Piece;
 /// into a different pool.
 static NEXT_POOL_ID: AtomicU64 = AtomicU64::new(1);
 
-fn next_pool_id() -> u64 {
-    // Relaxed: pool IDs only need uniqueness across instances, not inter-thread synchronization.
-    let id = NEXT_POOL_ID.fetch_add(1, Ordering::Relaxed);
-    assert!(id != 0, "ConnectionPool identity counter exhausted");
-    id
+fn next_pool_id(counter: &AtomicU64) -> u64 {
+    // Relaxed: issuer identity is independent of other pool state.
+    counter
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| {
+            (id != 0).then(|| id.wrapping_add(1))
+        })
+        .expect("ConnectionPool identity counter exhausted")
 }
 
 /// Caller-assigned identity for a TLS configuration profile (trust store, client certificate,
@@ -715,6 +717,7 @@ pub enum MuxAcquireOutcome {
 /// [`ConnectionPool::cancel_waiter`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct WaiterId {
+    pool_id: u64,
     origin_id: usize,
     origin_gen: u64,
     seq: u64,
@@ -880,7 +883,7 @@ impl<T, W> ConnectionPool<T, W> {
                 .map_err(|_| PoolConfigError::StorageCapacity(limit))?;
         }
         Ok(Self {
-            pool_id: next_pool_id(),
+            pool_id: next_pool_id(&NEXT_POOL_ID),
             config,
             origin_index,
             origins,
@@ -1669,6 +1672,7 @@ impl<T, W> ConnectionPool<T, W> {
         origin.waiters.push_back((seq, waiter));
         self.waiter_count += 1;
         Ok(WaiterId {
+            pool_id: self.pool_id,
             origin_id,
             origin_gen: origin.generation,
             seq,
@@ -1739,8 +1743,11 @@ impl<T, W> ConnectionPool<T, W> {
     }
 
     /// Removes and returns a specific queued waiter identified by `waiter_id`, or `None` if already
-    /// popped or canceled.
+    /// popped, canceled, or issued by another pool.
     pub fn cancel_waiter(&mut self, waiter_id: WaiterId) -> Option<W> {
+        if waiter_id.pool_id != self.pool_id {
+            return None;
+        }
         let origin = self.origins.get_mut(waiter_id.origin_id)?;
         if origin.generation != waiter_id.origin_gen {
             return None;

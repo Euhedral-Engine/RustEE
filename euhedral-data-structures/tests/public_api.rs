@@ -825,3 +825,14 @@ fn tagged_slot_auto_traits_and_layout_match_unsafe_cell() {
 fn round_chunk_size_rejects_zero() {
     euhedral_data_structures::queues::queue_utils::round_chunk_size(0);
 }
+
+#[test]
+fn hot_and_cold_guards_are_unwind_safe() {
+    use euhedral_data_structures::sync::{ColdGuard, HotGuard};
+    use std::panic::{RefUnwindSafe, UnwindSafe};
+
+    fn requires_unwind_safety<T: RefUnwindSafe + UnwindSafe>() {}
+
+    requires_unwind_safety::<HotGuard>();
+    requires_unwind_safety::<ColdGuard>();
+}

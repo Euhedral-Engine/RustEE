@@ -223,7 +223,17 @@ impl Gpu for CudaGpu {
         names: &[&str],
         options: &[StreamOptions],
     ) -> Result<Vec<CudaStream>, GpuError> {
-        CudaStream::open(self, first, names, options)
+        CudaStream::open(self, first, names, options, false)
+    }
+
+    fn open_shared_lanes_at(
+        self: &Arc<Self>,
+        first: LaneId,
+        names: &[&str],
+        options: &[StreamOptions],
+    ) -> Result<Vec<Arc<CudaQueue>>, GpuError> {
+        let streams = CudaStream::open(self, first, names, options, true)?;
+        Ok(streams.iter().map(|stream| stream.queue.clone()).collect())
     }
 
     fn attributes(&self) -> DeviceAttributes {

@@ -1002,3 +1002,91 @@ fn h1_abort_conn_calls_derives_receive_stage_from_head_delivered() {
         stop_source.complete();
     }
 }
+
+#[test]
+fn a_clean_h1_release_reaches_the_coordinator_before_terminal_delivery() {
+    struct FollowUpProbe {
+        coordinator: Arc<ClientCoordinator<NoRetryPolicy>>,
+        delivered: Arc<AtomicBool>,
+    }
+
+    impl ResponseDelivery for FollowUpProbe {
+        fn deliver(&mut self, event: ClientResponseEvent, _: &crate::station::ReadyQueue) {
+            if matches!(event, ClientResponseEvent::Complete { .. }) {
+                let next = self.coordinator.station().take_pending_test_event();
+                assert!(matches!(
+                    next,
+                    Some(CoordEvent::H1CallDone {
+                        call_id: 41,
+                        release: H1ReleaseKind::CleanIdle { .. },
+                        ..
+                    })
+                ));
+                self.delivered.store(true, Ordering::Relaxed);
+            }
+        }
+    }
+
+    let stop = ClientStopSource::new();
+    let config = Arc::new(ClientConfig::default());
+    let clock = Clock::wall();
+    let coord = ClientCoordinator::<NoRetryPolicy>::new(
+        Arc::clone(&config),
+        Arc::new(ClientCounters::new()),
+        Weak::new(),
+        Weak::new(),
+        clock.clone(),
+        None,
+        None,
+        ConnectionPool::new(config.pool).unwrap(),
+        Arc::clone(&stop),
+        Timeouts::new(),
+    );
+    let conn = ClientConnSource::new(
+        7,
+        Arc::clone(&config),
+        Arc::new(ClientCounters::new()),
+        Weak::new(),
+        clock,
+        Arc::downgrade(&coord),
+        Arc::clone(&stop),
+        Arc::new(AtomicBool::new(false)),
+        Timeouts::with_capacity(1).unwrap(),
+    );
+    let delivered = Arc::new(AtomicBool::new(false));
+    let mut call = make_post_call(41, Arc::new(AtomicUsize::new(0)));
+    call.request = call
+        .request
+        .with_authority(crate::message::Authority::parse_static("localhost").unwrap());
+    call.delivery = Box::new(FollowUpProbe {
+        coordinator: Arc::clone(&coord),
+        delivered: Arc::clone(&delivered),
+    });
+    let mut h1 = H1ClientConn::new(config.h1).unwrap();
+    h1.start_request_fixed(
+        &call.request,
+        call.body.clone(),
+        ConnectionMode::KeepAlive,
+        &mut PieceChain::empty(),
+    )
+    .unwrap();
+    {
+        let mut state = conn.state.enter();
+        state.proto = TcpProto::Http1(Box::new(h1));
+        state.h1_call = Some(ActiveH1Call {
+            call,
+            request_body_done: true,
+            response_keep_alive: true,
+            is_read_to_close: false,
+            accounting: BodyAccounting::unbounded(),
+        });
+        conn.feed_tcp_plaintext(
+            &mut state,
+            Piece::from_static(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"),
+        );
+    }
+    assert!(delivered.load(Ordering::Relaxed));
+    conn.complete();
+    coord.complete();
+    stop.complete();
+}

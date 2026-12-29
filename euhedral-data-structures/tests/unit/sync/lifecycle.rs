@@ -157,3 +157,129 @@ fn reacquiring_a_lifecycle_lock_observes_the_last_write() {
     assert_eq!(mutex.into_inner(), 42);
     assert_eq!(rw.into_inner(), 43);
 }
+
+#[cfg(debug_assertions)]
+#[test]
+fn closing_a_suspended_hot_scope_leaves_the_thread_cold() {
+    let hot = HotScope::enter();
+    let cold = HotScope::leave();
+
+    drop(hot);
+    assert!(!HotScope::active());
+    drop(cold);
+    assert!(!HotScope::active());
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn a_hot_scope_opened_during_suspension_stays_hot_until_closed() {
+    let outer = HotScope::enter();
+    let cold = HotScope::leave();
+    let inner = HotScope::enter();
+
+    assert!(HotScope::active());
+    drop(outer);
+    assert!(HotScope::active());
+    drop(cold);
+    assert!(HotScope::active());
+    drop(inner);
+    assert!(!HotScope::active());
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn nested_suspensions_restore_only_live_hot_scopes() {
+    let outer = HotScope::enter();
+    let first = HotScope::leave();
+    let inner = HotScope::enter();
+    let second = HotScope::leave();
+
+    drop(inner);
+    assert!(!HotScope::active());
+    drop(second);
+    assert!(!HotScope::active());
+    drop(first);
+    assert!(HotScope::active());
+    drop(outer);
+    assert!(!HotScope::active());
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn a_guard_held_in_thread_local_storage_closes_on_thread_exit() {
+    use std::cell::RefCell;
+
+    thread_local! {
+        static GUARD: RefCell<Option<HotGuard>> = const { RefCell::new(None) };
+    }
+
+    std::thread::spawn(|| {
+        GUARD.with_borrow_mut(|guard| *guard = Some(HotScope::enter()));
+        assert!(HotScope::active());
+    })
+    .join()
+    .unwrap();
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn a_thread_local_destructor_can_enter_and_suspend_hot_scopes() {
+    use std::sync::mpsc::channel;
+    use std::time::Duration;
+
+    struct Destructor(std::sync::mpsc::Sender<[bool; 5]>);
+    impl Drop for Destructor {
+        fn drop(&mut self) {
+            let hot = HotScope::enter();
+            let entered = HotScope::active();
+            let cold = HotScope::leave();
+            let suspended = HotScope::active();
+            let nested = HotScope::enter();
+            let reentered = HotScope::active();
+            drop(nested);
+            drop(cold);
+            let restored = HotScope::active();
+            drop(hot);
+            let closed = HotScope::active();
+            let _ = self
+                .0
+                .send([entered, suspended, reentered, restored, closed]);
+        }
+    }
+
+    thread_local! {
+        static DESTRUCTOR: RefCell<Option<Destructor>> = const { RefCell::new(None) };
+    }
+
+    let (report, observed) = channel();
+    std::thread::spawn(move || {
+        DESTRUCTOR.with_borrow_mut(|slot| *slot = Some(Destructor(report)));
+        drop(HotScope::enter());
+    })
+    .join()
+    .unwrap();
+
+    assert_eq!(
+        observed
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the destructor did not report scope state"),
+        [true, false, true, true, false],
+    );
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn deep_suspension_preserves_guard_order_when_inline_scopes_close_first() {
+    let mut outer: Vec<_> = (0..8).map(|_| HotScope::enter()).collect();
+    let cold = HotScope::leave();
+    drop(outer.remove(0));
+    assert!(!HotScope::active());
+
+    let nested = HotScope::enter();
+    drop(cold);
+    assert!(HotScope::active());
+    drop(outer);
+    assert!(HotScope::active());
+    drop(nested);
+    assert!(!HotScope::active());
+}

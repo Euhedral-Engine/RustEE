@@ -964,6 +964,109 @@ fn contended_update_returns_without_blocking() {
 }
 
 #[test]
+fn a_tick_restarts_a_stopped_clone_only_while_it_belongs_to_the_shard() {
+    let fixture = Fixture::started(&[0]);
+    fixture.update(1, &[0]);
+    let clone = fixture.clone_on(0);
+    clone.started.store(false, Ordering::SeqCst);
+    fixture.update(1, &[0]);
+    assert_eq!(clone.starts.load(Ordering::SeqCst), 2);
+    assert!(clone.is_started());
+
+    // Close while the tick owns the current clone table and is checking the clone.
+    clone.started.store(false, Ordering::SeqCst);
+    let shard = fixture.shard.clone();
+    *clone.on_is_started.lock().unwrap() = Some(Box::new(move || shard.close()));
+    fixture.update(1, &[0]);
+
+    assert!(clone.is_closed());
+    assert_eq!(clone.starts.load(Ordering::SeqCst), 2);
+    assert_eq!(clone.updates().len(), 3);
+}
+
+#[test]
+fn a_restarting_clone_can_query_and_close_its_shard() {
+    for unwind in [false, true] {
+        let fixture = Fixture::started(&[0]);
+        fixture.update(1, &[0]);
+        let clone = fixture.clone_on(0);
+        clone.started.store(false, Ordering::SeqCst);
+        let shard = fixture.shard.clone();
+        let restarting = clone.clone();
+        *clone.on_start.lock().unwrap() = Some(Box::new(move || {
+            assert!(shard.is_started());
+            shard.close();
+            assert!(!shard.is_started());
+            assert!(!restarting.is_closed());
+            assert!(!unwind, "restart callback failed");
+        }));
+
+        let result = panic::catch_unwind(AssertUnwindSafe(|| fixture.update(1, &[0])));
+        if unwind {
+            let failure = result.unwrap_err();
+            assert_eq!(
+                failure.downcast_ref::<&str>(),
+                Some(&"restart callback failed")
+            );
+        } else {
+            result.unwrap();
+        }
+        assert_eq!(clone.starts.load(Ordering::SeqCst), 2);
+        assert_eq!(clone.closes.load(Ordering::SeqCst), 1);
+        assert_eq!(clone.updates().len(), 2);
+        let retired = Arc::downgrade(&clone);
+        drop(clone);
+        fixture.template.spawned.lock().unwrap().clear();
+        assert!(retired.upgrade().is_none());
+    }
+}
+
+#[test]
+fn a_restart_callback_can_shutdown_its_shard_and_finish_retirement() {
+    let fixture = Fixture::started(&[0]);
+    fixture.update(1, &[0]);
+    let clone = fixture.clone_on(0);
+    clone.started.store(false, Ordering::SeqCst);
+    let shard = fixture.shard.clone();
+    let restarting = clone.clone();
+    let completed = Arc::new(AtomicBool::new(false));
+    let done = completed.clone();
+    *clone.on_start.lock().unwrap() = Some(Box::new(move || {
+        shard.shut_down(move || done.store(true, Ordering::SeqCst));
+        assert_eq!(restarting.drain_modes(), [true, false]);
+        assert!(!restarting.is_closed());
+    }));
+
+    fixture.update(1, &[0]);
+    assert_eq!(clone.drain_modes(), [true, false, true]);
+    assert_eq!(clone.closes.load(Ordering::SeqCst), 1);
+    assert!(completed.load(Ordering::SeqCst));
+}
+
+#[test]
+fn closing_during_a_tick_releases_retired_clones_when_the_tick_unwinds() {
+    let fixture = Fixture::started(&[0]);
+    fixture.update(1, &[0]);
+    let clone = fixture.clone_on(0);
+    let shard = fixture.shard.clone();
+    *clone.on_is_started.lock().unwrap() = Some(Box::new(move || {
+        shard.close();
+        panic!("tick callback failed");
+    }));
+
+    let failure = panic::catch_unwind(AssertUnwindSafe(|| fixture.update(1, &[0]))).unwrap_err();
+    assert_eq!(
+        failure.downcast_ref::<&str>(),
+        Some(&"tick callback failed")
+    );
+    assert!(clone.is_closed());
+    let retired = Arc::downgrade(&clone);
+    drop(clone);
+    fixture.template.spawned.lock().unwrap().clear();
+    assert!(retired.upgrade().is_none());
+}
+
+#[test]
 fn close_while_tick_holds_claim_drops_cached_clones_on_release() {
     let fixture = Fixture::started(&[0, 2]);
     // Drain `pending_clones` into `tick_view`.

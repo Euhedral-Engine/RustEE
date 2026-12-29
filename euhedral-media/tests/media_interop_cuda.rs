@@ -276,17 +276,20 @@ fn drain_locks(
 ) -> Vec<AccessUnit> {
     let mut consumed = Vec::new();
     let mut units = Vec::with_capacity(expected);
-    wait_for("NVENC EncodeSession + KeyFrameLockRunner lock", || {
-        consumed.clear();
-        session.encoder_mut().poll_input_consumed(&mut consumed);
-        for &(tag, ts) in &consumed {
-            session.mark_input_consumed(tag, ts);
-        }
-
+    wait_for("NVENC bitstreams and inputs retire", || {
         while let Some(outcome) = inbox.lock().expect("lock").pop_front() {
             let done = session.on_lock_done(outcome);
             let au = done.result.expect("bitstream lock must succeed");
             units.push(au);
+        }
+
+        consumed.clear();
+        session
+            .encoder_mut()
+            .try_poll_input_consumed(&mut consumed)
+            .expect("retire encoded inputs");
+        for &(tag, ts) in &consumed {
+            session.mark_input_consumed(tag, ts);
         }
 
         let now = Instant::now();
@@ -295,7 +298,7 @@ fn drain_locks(
             sink.lock().expect("lock").push_back(outcome);
         });
 
-        units.len() >= expected
+        units.len() >= expected && session.encoder_mut().pending_input_count() == 0
     });
     units
 }

@@ -76,7 +76,7 @@ fn tls_cmsg_encode_and_decode_handle_record_types_eof_ctrunc_and_missing_cmsg() 
     assert!(!first.is_null());
     // SAFETY: `first` is valid.
     let chdr = unsafe { *first };
-    assert_eq!(chdr.cmsg_level, libc::SOL_TLS);
+    assert_eq!(chdr.cmsg_level, super::unix::SOL_TLS);
     assert_eq!(chdr.cmsg_type, super::unix::TLS_SET_RECORD_TYPE);
     // SAFETY: `CMSG_DATA` holds 1 byte.
     assert_eq!(unsafe { *libc::CMSG_DATA(first) }, TlsRecordType::ALERT.0);

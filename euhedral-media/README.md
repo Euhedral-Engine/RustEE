@@ -71,7 +71,7 @@ The live tests (`tests/audio_decoders.rs`) skip with a message when a library is
 
 ## Video encode with B-frames
 
-`NvencEncoder` encodes with B-frames (`EncodeConfig::b_frames`) and rate-control lookahead (`lookahead_depth`) where the card allows; a larger `extra_output_delay` is the knob to raise if locks come back stale on a given driver or card. Frames come out in decode order, each once, with their real `pts`. Call `EncodeSession::drain` at end of stream to output every held frame, then keep pumping locks. With either setting, keep an input surface or host buffer until `on_lock_done` returns its frame. A failed lock or a failed `flush` makes the session refuse submits and `drain` until a `flush` succeeds or `configure` runs.
+`NvencEncoder` encodes with B-frames (`EncodeConfig::b_frames`) and rate-control lookahead (`lookahead_depth`) where the card allows; a larger `extra_output_delay` is the knob to raise if locks come back stale on a given driver or card. Frames come out in decode order, each once, with their real `pts`. Call `EncodeSession::drain` at end of stream to output every held frame, then keep pumping locks. Keep input storage until `NvencEncoder::try_poll_input_consumed` reports its tag. Drive bitstream locks and poll consumed inputs when host submission reports `Busy`. Enabled host staging needs at least one slot plus the configured B-frames, lookahead depth, and extra output delay. Budget one additional NVENC session on the GPU that opens the first encoder. A failed lock or a failed `flush` makes the session refuse submits and `drain` until a `flush` succeeds or `configure` runs.
 
 ## Video decode: pending pictures
 

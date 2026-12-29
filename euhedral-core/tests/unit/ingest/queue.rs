@@ -605,6 +605,101 @@ impl Owner for Discarding {
     }
 }
 
+type ClaimHook = Box<dyn FnOnce()>;
+
+thread_local! {
+    static REQUEST_CLAIM_HOOKS: std::cell::RefCell<Option<(ClaimHook, ClaimHook)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+pub(super) fn before_request_claim() -> Option<ClaimHook> {
+    let (before, after) = REQUEST_CLAIM_HOOKS.with(|hooks| hooks.take())?;
+    before();
+    Some(after)
+}
+
+#[test]
+fn cancellation_releases_frames_when_a_claim_finds_the_request_already_served() {
+    let counts = Arc::new(LifecycleCounts::default());
+    let dropped = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let source = QueueSource::new(NonZeroUsize::MIN, 64, Ending::Gracefully);
+    let owner: Arc<dyn Owner> = Arc::new(Discarding);
+    source.set_owner(Arc::downgrade(&owner));
+    let receiver = TestReceiver::new();
+    source.clone().add_downstream(receiver.clone());
+    for id in 0..3 {
+        assert!(
+            source
+                .offer(LifecycleFrame::with_dropped_ids(id, &counts, &dropped))
+                .is_ok()
+        );
+    }
+    let earlier = source.clone();
+    let held = source.clone();
+    let cancelling = owner.clone();
+    REQUEST_CLAIM_HOOKS.with(|hooks| {
+        hooks.replace(Some((
+            Box::new(move || earlier.drain_requests()),
+            Box::new(move || {
+                cancelling.complete(&held);
+                assert_eq!(
+                    held.size(),
+                    2,
+                    "cancellation must leave the claim to its holder"
+                );
+            }),
+        )));
+    });
+
+    source.request_direct(1);
+
+    assert_eq!(receiver.received(), [0]);
+    assert_eq!(source.size(), 0);
+    assert_eq!(*dropped.lock().unwrap(), [0, 1, 2]);
+    counts.assert_plainly_dropped(3);
+}
+
+thread_local! {
+    static BEFORE_OFFER: std::cell::RefCell<Option<ClaimHook>> =
+        const { std::cell::RefCell::new(None) };
+    static VISIBLE_PREFIX: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+pub(in crate::ingest) fn before_offer(hook: impl FnOnce() + 'static) {
+    BEFORE_OFFER.with(|slot| slot.replace(Some(Box::new(hook))));
+}
+
+pub(super) fn run_before_offer_hook() {
+    if let Some(hook) = BEFORE_OFFER.with(|slot| slot.take()) {
+        hook();
+    }
+}
+
+pub(in crate::ingest) fn with_unpublished_front(visible_prefix: u64, run: impl FnOnce()) {
+    struct Restore;
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            VISIBLE_PREFIX.with(|limit| limit.set(None));
+        }
+    }
+
+    VISIBLE_PREFIX.with(|limit| limit.set(Some(visible_prefix)));
+    let _restore = Restore;
+    run();
+}
+
+pub(super) fn discard_visible_prefix() -> Option<u64> {
+    VISIBLE_PREFIX.with(|limit| {
+        let visible = limit.get()?;
+        assert_ne!(
+            visible, 0,
+            "discard retried an unpublished front without a publication"
+        );
+        limit.set(Some(0));
+        Some(visible)
+    })
+}
+
 /// An owner whose kill is under way: once `killing` is set, the tail of every drain discards what is queued, as a
 /// runner's does between its kill switch and the close that completes the downstream.
 struct Killing(std::sync::atomic::AtomicBool);
@@ -661,6 +756,74 @@ fn a_discard_from_the_tail_of_a_pull_during_a_kill_serves_no_request() {
         "the discard left the wakeup for the next request"
     );
     assert_eq!(source.demand(), 1, "and its banked demand");
+}
+
+#[test]
+fn concurrent_publications_behind_a_held_cancellation_drain_are_discarded_once() {
+    let counts = Arc::new(LifecycleCounts::default());
+    let dropped = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let source = QueueSource::new(NonZeroUsize::new(3).unwrap(), 64, Ending::Gracefully);
+    let owner: Arc<dyn Owner> = Arc::new(Discarding);
+    source.set_owner(Arc::downgrade(&owner));
+    let frame = |id| LifecycleFrame::with_dropped_ids(id, &counts, &dropped);
+
+    assert!(source.offer_to(2, frame(2)).is_ok());
+    thread::scope(|scope| {
+        let guard = std::time::Duration::from_secs(10);
+        let (admitted, admitted_rx) = std::sync::mpsc::channel();
+        let (published, published_rx) = std::sync::mpsc::channel();
+        let (resumes, publishers): (Vec<_>, Vec<_>) = (0..2)
+            .map(|partition| {
+                let (resume, resume_rx) = std::sync::mpsc::channel();
+                let admitted = admitted.clone();
+                let published = published.clone();
+                let pending = frame(partition as u64);
+                let queue = &source;
+                let publisher = scope.spawn(move || {
+                    queue
+                        .publish(pending, |producer, pending| {
+                            admitted.send(()).unwrap();
+                            resume_rx
+                                .recv_timeout(guard)
+                                .expect("the cancellation drain did not reach the last partition");
+                            producer.offer_to(partition, pending)
+                        })
+                        .unwrap();
+                    published.send(()).unwrap();
+                });
+                (resume, publisher)
+            })
+            .unzip();
+        for _ in 0..2 {
+            admitted_rx
+                .recv_timeout(guard)
+                .expect("a publisher did not enter before close");
+        }
+        source.close();
+        let mut resumes = Some(resumes);
+        source.discard_queued(|frame| {
+            if frame.header().id_hash() == 2 {
+                // Both publishers fill partitions that this drain has already passed.
+                for resume in resumes.take().unwrap() {
+                    resume.send(()).unwrap();
+                }
+                for _ in 0..2 {
+                    published_rx
+                        .recv_timeout(guard)
+                        .expect("a publisher did not return while the drain held the queue");
+                }
+            }
+            drop(frame);
+        });
+        for publisher in publishers {
+            publisher.join().unwrap();
+        }
+    });
+    let mut ids = dropped.lock().unwrap().clone();
+    ids.sort_unstable();
+    assert_eq!(ids, [0, 1, 2]);
+    counts.assert_plainly_dropped(3);
+    assert_eq!(source.size(), 0);
 }
 
 #[test]

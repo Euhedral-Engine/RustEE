@@ -67,6 +67,8 @@ pub(crate) struct QueueSource {
     request_pending: AtomicBool,
     /// A `clear` waiting for whoever holds the queue.
     clear_requested: AtomicBool,
+    /// A publication while closed may have missed the consumer claim.
+    published_after_close: AtomicBool,
     finish: AtomicBool,
     /// Offers entered and frames still queued; its sign says whether publication has closed.
     entries: ClosableCount,
@@ -87,6 +89,7 @@ impl QueueSource {
             queue,
             request_pending: AtomicBool::new(false),
             clear_requested: AtomicBool::new(false),
+            published_after_close: AtomicBool::new(false),
             finish: AtomicBool::new(false),
             entries: ClosableCount::new(),
             ending,
@@ -125,6 +128,8 @@ impl QueueSource {
         }
         let entered = Leaving::new(&self.entries);
         entered.add(1);
+        #[cfg(test)]
+        tests::run_before_offer_hook();
         offer(&self.producer, frame)?;
         entered.keep();
         // A forced close does not wait for publishers: a frame queued as the sink closes is seen either by
@@ -133,6 +138,8 @@ impl QueueSource {
         if self.entries.is_closed()
             && let Some(owner) = self.owner()
         {
+            // Chain racing publications so the consumer's swap acquires every signaled slot.
+            self.published_after_close.swap(true, Ordering::SeqCst);
             owner.drain_finished(self);
         }
         Ok(())
@@ -269,11 +276,11 @@ impl QueueSource {
             let Some(mut consumer) = self.try_hold() else {
                 break;
             };
+            self.published_after_close.swap(false, Ordering::SeqCst);
             self.drain_catching(&mut consumer, &mut consume, &mut panicked);
-            // The release is ordered before the emptiness check, so a frame published behind the
-            // drain is seen here, or its publisher takes the claim.
+            // A racing publisher either takes the released claim or signals another drain.
             consumer.release_seq_cst();
-            if self.queue.is_empty() {
+            if !self.published_after_close.load(Ordering::SeqCst) {
                 break;
             }
         }
@@ -294,12 +301,18 @@ impl QueueSource {
         panicked: &mut Option<Box<dyn Any + Send>>,
     ) {
         let removed = Leaving::new(&self.entries);
-        consumer.drain_all(|frame| {
+        let deliver = |frame| {
             removed.add(1);
             if let Err(panic) = panic::catch_unwind(AssertUnwindSafe(|| consume(frame))) {
                 panicked.get_or_insert(panic);
             }
-        });
+        };
+        #[cfg(test)]
+        if let Some(visible) = tests::discard_visible_prefix() {
+            consumer.drain_while(deliver, |_| false, visible);
+            return;
+        }
+        consumer.drain_all(deliver);
     }
 
     /// Drops every queued frame plainly. A drain that holds the queue drops them when it lets go,
@@ -337,14 +350,21 @@ impl QueueSource {
         // The wakeup is published before the claim is tried: the releasing holder either sees it,
         // or the requester takes the claim itself.
         while self.request_pending.load(Ordering::SeqCst) {
+            #[cfg(test)]
+            let after_claim = tests::before_request_claim();
             let Some(consumer) = self.try_hold() else {
                 return;
             };
+            #[cfg(test)]
+            if let Some(after_claim) = after_claim {
+                after_claim();
+            }
             // One read-modify-write takes the wakeup and synchronizes with the store that set it,
             // so the demand banked before that store is seen below (a plain store of `false`
             // could overwrite a racing request's and leave this holder reading older demand).
             if !self.request_pending.swap(false, Ordering::SeqCst) {
                 consumer.release_seq_cst();
+                self.drain_finished();
                 continue;
             }
             let delivered = match self.downstream.fast_receiver() {
@@ -665,7 +685,7 @@ impl IngestSink for QueueIngestSink {
 
 #[cfg(test)]
 #[path = "../../tests/unit/ingest/queue.rs"]
-mod tests;
+pub(super) mod tests;
 
 #[cfg(test)]
 #[path = "../../tests/unit/ingest/queue/race.rs"]

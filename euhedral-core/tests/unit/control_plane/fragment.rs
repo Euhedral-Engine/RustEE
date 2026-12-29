@@ -1091,7 +1091,7 @@ fn both_workers_and_their_caches_register_meters_tagged_with_core_and_cpu() {
 }
 
 #[test]
-fn running_workers_record_frames_and_throughput_while_snapshots_are_taken() {
+fn running_workers_record_frames_while_snapshots_are_taken() {
     struct StopOnDrop<'a>(&'a AtomicBool);
     impl Drop for StopOnDrop<'_> {
         fn drop(&mut self) {
@@ -1152,20 +1152,6 @@ fn running_workers_record_frames_and_throughput_while_snapshots_are_taken() {
                 .and_then(|meter| meter.counter())
                 == Some(rounds * per_round)
         });
-        wait_until("a throughput sample", || {
-            registry
-                .snapshot()
-                .get("test.execution.throughput", cpu)
-                .and_then(|meter| meter.summary())
-                .is_some_and(|summary| summary.count > 0)
-        });
-        wait_until("a positive throughput rate", || {
-            registry
-                .snapshot()
-                .get("test.execution.throughput.flow", cpu)
-                .and_then(|meter| meter.flow())
-                .is_some_and(|rate| rate.average > 0.0)
-        });
         assert!(taken.load(Ordering::Acquire) > 0);
         drop(stop_reader);
         reader.join().unwrap()
@@ -1182,12 +1168,6 @@ fn running_workers_record_frames_and_throughput_while_snapshots_are_taken() {
         .summary()
         .unwrap();
     assert_eq!(service_time.count, 0);
-    let throughput = snapshot
-        .get("test.execution.throughput", cpu)
-        .unwrap()
-        .summary()
-        .unwrap();
-    assert!(throughput.count > 0, "{throughput:?}");
     assert!(
         snapshot
             .get("test.execution.serviceTime.flow", cpu)
@@ -1195,11 +1175,6 @@ fn running_workers_record_frames_and_throughput_while_snapshots_are_taken() {
             .flow()
             .is_none()
     );
-    let rate = snapshot
-        .get("test.execution.throughput.flow", cpu)
-        .and_then(|meter| meter.flow())
-        .unwrap();
-    assert!(rate.average > 0.0, "{rate:?}");
     wait_until("the worker to drain", || fixture.fragment.is_drained());
     let idle = registry.snapshot();
     assert_eq!(

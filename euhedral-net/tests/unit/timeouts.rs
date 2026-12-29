@@ -162,3 +162,35 @@ fn a_cancelled_event_is_dropped_at_once() {
         "the heap still holds the event"
     );
 }
+
+#[test]
+fn a_foreign_timer_cannot_cancel_a_local_event() {
+    let deadline = Instant::now();
+    let mut first = Timeouts::new();
+    let mut second = Timeouts::new();
+    let first_timer = first.arm(deadline, |_| "first").ok().unwrap();
+    let second_timer = second.arm(deadline, |_| "second").ok().unwrap();
+
+    assert!(!second.cancel(first_timer));
+    assert!(!first.cancel(second_timer));
+    assert_eq!(first.pop_due(deadline), Some("first"));
+    assert_eq!(second.pop_due(deadline), Some("second"));
+}
+
+#[test]
+fn exhausted_generations_refuse_arming_and_preserve_deadline_order() {
+    let deadline = Instant::now();
+    let mut timeouts = Timeouts::new();
+    let stale = timeouts.arm(deadline, |_| "stale").ok().unwrap();
+    assert!(timeouts.cancel(stale));
+    timeouts.next_generation = Some(u64::MAX - 1);
+    assert!(timeouts.arm(deadline, |_| "first").is_ok());
+    assert!(timeouts.arm(deadline, |_| "last").is_ok());
+
+    let factory = || panic!("an exhausted queue must not call the factory");
+    assert!(timeouts.arm(deadline, |_| factory()).is_err());
+    assert!(!timeouts.cancel(stale));
+    assert_eq!(timeouts.pop_due(deadline), Some("first"));
+    assert_eq!(timeouts.pop_due(deadline), Some("last"));
+    assert!(timeouts.arm_reserved(deadline, |_| factory()).is_err());
+}

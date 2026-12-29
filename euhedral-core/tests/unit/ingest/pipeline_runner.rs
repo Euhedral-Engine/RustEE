@@ -419,6 +419,87 @@ fn completing_cancels_queued_chains_and_held_ones_when_they_return() {
 }
 
 #[test]
+fn cancellation_completes_and_propagates_a_queued_input_drop_panic() {
+    struct Input(bool);
+
+    impl Drop for Input {
+        fn drop(&mut self) {
+            assert!(!self.0, "queued input drop failed");
+        }
+    }
+
+    let mut runner = PipelineRunner::new(&PipelineFrame::<Input>::builder(), drop, true);
+    let source = runner.delegate();
+    let first = runner.submit(Input(true)).ok().unwrap();
+    let second = runner.submit(Input(false)).ok().unwrap();
+    let seen = Arc::new(AtomicUsize::new(0));
+    assert!(
+        source
+            .on_complete(seeing_outcomes(vec![first.clone(), second.clone()], &seen))
+            .is_ok()
+    );
+
+    let failure =
+        panic::catch_unwind(AssertUnwindSafe(|| runner.control().complete())).unwrap_err();
+    assert_eq!(
+        failure.downcast_ref::<&str>(),
+        Some(&"queued input drop failed")
+    );
+    assert_eq!(seen.load(Ordering::SeqCst), 0b11 + 1);
+    assert_eq!(first.take().unwrap().status(), Status::Cancelled);
+    assert_eq!(second.take().unwrap().status(), Status::Cancelled);
+    assert_eq!(runner.size(), 0);
+}
+
+#[test]
+fn cancellation_returns_at_an_unpublished_front_and_discards_after_publication() {
+    struct Input {
+        id: usize,
+        dropped: Arc<Mutex<Vec<usize>>>,
+    }
+
+    impl Drop for Input {
+        fn drop(&mut self) {
+            self.dropped.lock().unwrap().push(self.id);
+        }
+    }
+
+    let dropped = values();
+    let input = |id| Input {
+        id,
+        dropped: dropped.clone(),
+    };
+    let mut runner = PipelineRunner::new(
+        &PipelineFrame::<Input>::builder(),
+        |_| panic!("a cancelled chain ran"),
+        true,
+    );
+    let control = runner.control();
+    let queued = runner.submit(input(0)).ok().unwrap();
+    let reserved = runner.submit(input(1)).ok().unwrap();
+    let shared = runner.shared.clone();
+    let cancelled = queued.clone();
+    let untouched = reserved.clone();
+    let observed_drops = dropped.clone();
+    super::super::queue::tests::before_offer(move || {
+        // Model a reservation by keeping its slot counted while hiding it from the drain.
+        super::super::queue::tests::with_unpublished_front(1, || control.complete());
+        assert_eq!(shared.source.size(), 1);
+        assert_eq!(cancelled.take().unwrap().status(), Status::Cancelled);
+        assert!(!untouched.is_set());
+        assert_eq!(*observed_drops.lock().unwrap(), [0]);
+    });
+
+    // This producer entered before cancellation and completes the publication handoff.
+    let late = runner.submit(input(2)).ok().unwrap();
+    assert_eq!(reserved.take().unwrap().status(), Status::Cancelled);
+    assert_eq!(late.take().unwrap().status(), Status::Cancelled);
+    assert_eq!(*dropped.lock().unwrap(), [0, 1, 2]);
+    assert_eq!(runner.size(), 0);
+    assert!(runner.is_complete());
+}
+
+#[test]
 fn a_plainly_dropped_chain_reports_cancelled_and_decrements_admission() {
     let mut runner = PipelineRunner::new(&PipelineFrame::<i32>::builder(), drop, true);
     let source = recorded(&runner);

@@ -10,8 +10,8 @@
 //!
 //! | Platform | Backend | Module |
 //! |---|---|---|
-//! | Linux, Android | io_uring | `uring` |
-//! | Linux, Android, where the system refuses io_uring | epoll socket readiness with worker-executed file calls | `positional` |
+//! | Linux by default, Android with io_uring enabled | io_uring | `uring` |
+//! | Android by default, Linux or Android when io_uring is refused or disabled | epoll socket readiness with worker-executed file calls | `positional` |
 //! | Windows | IoRing for file reads and writes where the OS has a kernel ring, I/O completion ports for everything else | `win` |
 //!
 //! The feature `async-io` (default) builds the crate's contents; without it, or on a platform with no
@@ -511,9 +511,10 @@ pub struct AsyncIoOptions {
     /// On Windows, use IoRing for file reads and writes where the OS has a kernel ring (Windows 11 22H2 and
     /// later, which has file reads and writes); `false` forces completion ports everywhere. Ignored on other platforms.
     pub windows_ioring: bool,
-    /// On Linux and Android, run on the positional engine (`pread`, `pwrite` and the like, run on
-    /// a worker) even where io_uring works. Without it, the positional engine is used only where
-    /// the system refuses io_uring. Ignored on other platforms.
+    /// Force the positional engine on Linux and Android. Defaults to `true` on Android, where
+    /// seccomp can terminate the process on io_uring setup. On systems that allow io_uring,
+    /// set this to `false` to try it, with fallback to positional I/O on setup refusal.
+    /// Ignored on other platforms.
     pub positional_io: bool,
     /// The most bytes one piece of a read moves, from 1 to [`MAX_PIECE`]: a read longer than that
     /// goes as several pieces, one after another, each piece's completion submitting the next.
@@ -637,7 +638,7 @@ impl Default for AsyncIoOptions {
     fn default() -> Self {
         Self {
             windows_ioring: true,
-            positional_io: false,
+            positional_io: cfg!(target_os = "android"),
             read_piece: DEFAULT_PIECE,
             send_piece: DEFAULT_PIECE,
             write_piece: DEFAULT_PIECE,
@@ -1753,9 +1754,9 @@ enum AsyncIoInner {
 /// completion is the frame its continuation builds, emitted when the lattice's workers poll this
 /// source.
 ///
-/// The backend is io_uring on Linux and Android, or, where the system refuses io_uring (or
-/// [`AsyncIoOptions::positional_io`] asks for it), epoll socket readiness with worker-executed
-/// file calls. On Windows it is IoRing for file reads and writes where the OS has a kernel ring,
+/// Linux defaults to io_uring and Android defaults to epoll socket readiness with worker-executed
+/// file calls. [`AsyncIoOptions::positional_io`] selects whether to try io_uring, with fallback
+/// where the system refuses it. On Windows it is IoRing for file reads and writes where the OS has a kernel ring,
 /// and I/O completion ports for everything else (sockets, accept, connect, and files without a
 /// ring); synchronous file and directory metadata operations (`open_path`, `rename`,
 /// `rename_durable`, `file_len`, `sync_data`, `sync_all`, `truncate`, `unlink`, `list`,

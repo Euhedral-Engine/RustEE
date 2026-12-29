@@ -144,10 +144,9 @@ impl Drop for SpanEvents {
     }
 }
 
-/// The shared side of a CUDA stream: what the pool holds, and what any worker submits to (it is the
-/// stream's [`Lane`](crate::Lane)). Query methods read the marker ring's atomics and ask the driver whether an event
-/// completed; they never wait and take no lock. It owns the driver stream, which is destroyed (after its work) when the
-/// last handle goes.
+/// Thread-safe CUDA timeline and, for a shared lane, its submitter.
+/// A handle from an owned stream supports queries. The last handle destroys the driver stream
+/// after its work ends.
 #[derive(Debug)]
 pub struct CudaQueue {
     pub(crate) gpu: Arc<CudaGpu>,
@@ -162,6 +161,7 @@ pub struct CudaQueue {
     /// Writer-prioritized gate allowing concurrent plain launches while serializing waits + graph
     /// launches and lent raw-stream library calls on `self.raw`.
     pub(crate) gate: SubmitGate,
+    shared_submission: bool,
 }
 
 // SAFETY: the stream handle belongs to the primary context and is usable from any thread with it current; everything
@@ -170,10 +170,34 @@ unsafe impl Send for CudaQueue {}
 // SAFETY: as above.
 unsafe impl Sync for CudaQueue {}
 
+#[cfg(feature = "test-hooks")]
+std::thread_local! {
+    static FAIL_NEXT_RECORD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 impl CudaQueue {
-    /// The lane's own driver stream (test hook).
+    pub(crate) fn check_shared_submission(&self) -> Result<(), GpuError> {
+        if self.shared_submission {
+            Ok(())
+        } else {
+            Err(GpuError::Invalid(
+                "owned CUDA stream queue supports queries only".into(),
+            ))
+        }
+    }
+
+    /// Injects a failure after the next marked submission has run on this thread.
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn fail_next_marker_record_for_tests() {
+        FAIL_NEXT_RECORD.set(true);
+    }
+
+    /// Returns the raw stream for a shared lane. Panics on an owned stream's query handle.
     #[cfg(feature = "test-hooks")]
     pub fn raw_stream_for_tests(&self) -> CuStream {
+        self.check_shared_submission()
+            .expect("raw stream requires a shared lane");
         self.raw
     }
 
@@ -240,6 +264,14 @@ impl CudaQueue {
         let ring = &self.ring;
         let f = &self.gpu.device().driver.fns;
         let value = claim.record(|slot| {
+            #[cfg(feature = "test-hooks")]
+            if FAIL_NEXT_RECORD.replace(false) {
+                return Err(GpuError::Call {
+                    call: "cuEventRecord",
+                    code: 400,
+                    name: "CUDA_ERROR_INVALID_HANDLE".into(),
+                });
+            }
             // SAFETY: the slot's event and this stream; the slot is exclusively owned by `claim`
             // until published (`EventPool::reserve`); the context is current.
             self.gpu.check("cuEventRecord", unsafe {
@@ -292,7 +324,7 @@ impl Timeline for CudaQueue {
     }
 
     fn control(&self) -> Option<&dyn LaneControl> {
-        Some(self)
+        self.shared_submission.then_some(self)
     }
 
     fn failure_domain(&self) -> Option<Arc<FailureDomain>> {
@@ -332,6 +364,7 @@ impl CudaStream {
         first: LaneId,
         names: &[&str],
         options: &[StreamOptions],
+        shared_submission: bool,
     ) -> Result<Vec<CudaStream>, GpuError> {
         let first = usize::from(first.0);
         if names.is_empty() || first + names.len() > 64 {
@@ -393,6 +426,7 @@ impl CudaStream {
                     raw,
                     lanes: lanes.clone(),
                     gate: SubmitGate::new(),
+                    shared_submission,
                 }),
                 shadow: None,
                 retire: Retirements::default(),
