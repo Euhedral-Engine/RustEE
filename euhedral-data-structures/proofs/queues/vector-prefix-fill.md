@@ -13,32 +13,31 @@ The [ticket conversions](../../src/queues/queue_utils.rs) bound a
 single-producer batch by its credit and input, and bound a positive
 multi-producer request and its reserved item count by the available input.
 
-The [source audit](../../../euhedral-hashing/tests/verus_trust/prefix_fill.rs)
-pins the batch loop and its one callback per index and item. It also
-pins the multi-producer entry, native `mp_fill`, and multi-producer
-reservation dispatch. Single-producer `Producer::fill` and `Core::sp_fill`
-are verified directly by Verus in
-[role_types/single_producer.rs](../../src/queues/queue/role_types/single_producer.rs)
-and [assembly/single_producer.rs](../../src/queues/core/assembly/single_producer.rs),
-proving exact prefix consumption (`final(items)@ == old(items)@.skip(taken)`),
-per-item `SpscEnqueue` receipts, and full consumption on unbounded queues.
-A normal multi-producer reservation takes the minimum of the outstanding
-request and room; a resize claims one item from a nonempty request. The
-audited multi-producer loop connects these limits to each checked batch and
-supplies its slot publications. The checked
-[producer credit](single-producer-credit.md) and
-[reservation and resize](multi-producer-resize.md) cover their own protocol
-obligations.
+The [single-producer entry](../../src/queues/queue/role_types/single_producer.rs)
+and [fill loop](../../src/queues/core/assembly/single_producer.rs) prove
+exact prefix consumption and an enqueue receipt for every accepted item.
+[Producer credit](single-producer-credit.md) bounds the batch.
 
-The fill loops can stop with pending
-items only when the single producer gets no room or the multi-producer
-reservation reports full. Both outcomes require a bounded queue. A
-producer may still see no free slot while a consumer publishes space or
-if the consumer advances after the sample. The loop leaves the remaining
-items in order. On an unbounded queue, a normal return consumes every item
-and returns the original length. For single-producer queues this is proven
-directly by Verus; for multi-producer queues it follows from the audited loop
-exits and checked cursor contracts (without proving retry termination).
+The [multi-producer entry](../../src/queues/queue/role_types/multi_producer.rs)
+and [reservation and fill loops](../../src/queues/core/assembly/mp_reserve.rs)
+prove a publication receipt for each original item in the accepted prefix.
+The slot positions increase strictly with the input index. Other producers
+may claim positions between batches. An ordinary reservation takes the
+smaller of the requested count and the observed room. A
+[resize](multi-producer-resize.md) reserves one item.
+
+Both public contracts preserve capacity and return the exact suffix
+`final(items)@ == old(items)@.skip(moved as int)` under their respective
+protocol preconditions. Only a bounded queue can return a short count.
+A producer may observe no room while a consumer publishes space or
+before the consumer frees a slot. On an unbounded queue, a normal return
+consumes every item and returns the original length. The proofs do not
+require an individual producer to win a retry race.
+
+The [source check](../../../euhedral-hashing/tests/verus_trust/prefix_fill.rs)
+pins the vector loop's one callback per moved index and item. It also
+checks the multi-producer entry, fill loop and reservation dispatch,
+including the strong tail comparison.
 
 [Public tests](../../tests/queue_model.rs) call both producer operations
 inside a drain callback before the consumer publishes its head. They

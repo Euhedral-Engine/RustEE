@@ -171,6 +171,15 @@ queue specifications and on the exact `Owned::write_transition` declaration.
 The marker lets these specifications refer to the value at the end of a borrow
 or to a callback or iterator observation. Verus still checks their bodies.
 
+For drains the [declaration check](../../euhedral-hashing/tests/verus_trust/rules.rs)
+matches the complete specification signature under its direct owner inside
+the file's Verus block. It covers the single-consumer `checked_prefix`,
+the partition batch predicates `delivered` and `tested`, the free functions
+`all_delivered`, `batch_callbacks` and `callbacks_ready`, and the traversal
+trait's `future_partitions`, `ready` and `recorded` in the trait and both
+consumer implementations. An executable function or a declaration inside
+a different owner cannot use that permission.
+
 The public `Waiters::wake_all` entry acquires and consumes one list lease. The
 source check rejects a second acquisition or wake in that wrapper. Verus proves
 the acquired snapshot is drained and one unpark obligation is consumed per entry.
@@ -294,8 +303,9 @@ invariant and decreasing count on its bounded loop. The source check binds
 that attribute to the teardown loop and checks the shared Rust traversal,
 including recovery of each cell before the cursor advances.
 
-The queue fill source pins bind the multi-producer reservation, native `mp_fill` and
-`mp_reserve` dispatch, the multi-producer entry, and the checked vector prefix cursor in
+Verus checks both producer fill loops and their public return contracts.
+The source pins also bind the multi-producer `mp_fill` and `mp_reserve`
+dispatch, the multi-producer entry and the vector prefix cursor in
 `queues/core/assembly/mp_reserve.rs`, `queues/vec_prefix.rs`, and
 `queues/queue/role_types/multi_producer.rs`. Single-producer
 `offer`, `fill`, `sp_offer`, `sp_fill`, `sp_make_room`, `sp_refresh_credit`,

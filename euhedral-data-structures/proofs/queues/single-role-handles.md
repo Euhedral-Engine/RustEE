@@ -151,7 +151,10 @@ handle ensure it across both bounded and growing queues and both `TaggedSlot<T>`
 (with `attach_spsc_from_queue` for deferred checkouts), single-producer `offer` and `fill`,
 and single-consumer `poll`, `peek`, `drain`, `drain_all`, `drain_while`, `clear`,
 `drain_to`, `drain_to_inspect`, `QueuedBatch::{of, next}`, `size_long`, and `is_empty`.
-Partitioned queue wrappers still await their own queue-level proof.
+[Partitioned checkout](partitioned-queues.md) proves that a refused
+checkout leaves every earlier handle droppable under its recorded view.
+The wrapper retains a view covering those acquisitions. Rust drops the
+vector and dispatches each handle's destructor on refusal.
 
 A consumer stays droppable under any later view that includes the original
 one (`droppable_later`). For both `TaggedSlot<T>` and `PointerSlot<T>` across
