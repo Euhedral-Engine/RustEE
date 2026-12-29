@@ -59,6 +59,7 @@ impl<T, S: SlotStorage<T>> Producer<T, Multi, S> {
                     &&& final(budget).remaining() == old(budget).remaining() - 2
                     &&& session.published_offer(&receipt@, item)
                     &&& 0 <= receipt@.slot_position()
+                    &&& observer.floor() <= 2 * receipt@.slot_position()
                     &&& receipt@.item() == Some(item)
                 },
                 Err(back) => {

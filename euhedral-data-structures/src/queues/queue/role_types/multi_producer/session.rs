@@ -2008,7 +2008,39 @@ impl<T, S: SlotStorage<T>> MpLiveSession<T, S> {
             budget_id(budget.inner) == self.shared@.constant().cycle.id(),
             budget_count(budget.inner) == budget.remaining(),
             self.shared@.constant().words.bounded() == self.is_bounded(),
+            self.shared@.constant().words.window() == self.window(),
+            obs_floor(observer.inner.token) == observer.floor(),
     {}
+
+    /// The winning read bounds the end of this part of a fill. When the
+    /// consumer has already released every earlier position and this call
+    /// holds the remaining credit, no other reservation fits before it.
+    pub(in crate::queues) proof fn account_fill_part(
+        tracked &self, tracked credit: OpenInvariantCredit,
+        tracked head: &MpConsumerHead<T, S>, tracked budget: &MpCycleBudget,
+        tracked read: &TailRead, obs: &MpCycleObserver, view: ThreadView,
+        start: int, units: int,
+    )
+        requires
+            self.consumer_head_ready(head, view),
+            self.shared@.constant().observer_ready(obs.inner, view),
+            budget_id(budget.inner) == self.shared@.constant().cycle.id(),
+            budget_count(budget.inner) + units == MP_TICKET_PERIOD - 1 - self.window(),
+            observations::issued(*read, self.shared@.constant().tail_reads),
+            observations::reached(*read, start + units),
+            head.cycle_floor() == obs.floor(),
+            obs_floor(obs.inner.token) <= start,
+            head.cycle_floor() % 2 == 0,
+            start % 2 == 0,
+        ensures
+            self.observer_ready(obs, view), self.owns_budget(budget),
+            budget.remaining() == budget_count(budget.inner),
+            start == head.cycle_floor(),
+        opens_invariants [self.namespace()]
+    {
+        self.reservation_budget_bound(credit, head, budget, read, view);
+        assert(start <= head.cycle_floor() + 1);
+    }
 
     pub(in crate::queues) proof fn close_offer_call(
         &self,

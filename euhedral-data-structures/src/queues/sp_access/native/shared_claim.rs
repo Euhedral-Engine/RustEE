@@ -91,6 +91,7 @@ impl QueueWord {
                     &&& previous == current
                     &&& budget_count(*final(budget)) == budget_count(*old(budget)) - count as nat
                     &&& 0 < count <= wanted && count % 2 == 0
+                    &&& count <= shared.constant().words.window()
                     &&& receipt.3@.load_timestamp == sample.tail.1@.0.observation().stamp
                     &&& shared.constant().batch_ok(
                         receipt.0@.unwrap(), sample.chunk.1@.1, sample.tail.1@.1, count as int, final(view)@,

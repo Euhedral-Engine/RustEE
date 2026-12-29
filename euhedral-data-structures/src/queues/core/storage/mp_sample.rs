@@ -317,6 +317,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                 Some((pointer, start, count)) => {
                     &&& pointer == chunk && start == tail
                     &&& 0 < count <= wanted && count % 2 == 0
+                    &&& count <= shared.constant().words.window()
                     &&& !SINGLE ==> count <= sample.epoch.1@.1 - sample.tail.1@.1
                     &&& count == if SINGLE {
                         INCREMENT
