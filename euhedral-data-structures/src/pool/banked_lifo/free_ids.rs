@@ -2,6 +2,8 @@
 //! Reusable metadata IDs with a bounded prefix search.
 
 #[cfg(verus_keep_ghost)]
+use super::cohort_admission::proof::verus::execution::pending_word;
+#[cfg(verus_keep_ghost)]
 use super::trusted::RawActorRight;
 #[cfg(verus_keep_ghost)]
 use super::trusted::backings::BackingInvariant;
@@ -645,7 +647,7 @@ impl FreeIds {
                 forall|word: nat| #[trigger] shards.dom().contains(word) <==> index <= word < length,
                 forall|word: nat| #[trigger] shards.dom().contains(word) ==> {
                     &&& shards[word].key() == word && shards[word].instance_id() == machine.id()
-                    &&& shards[word].value() == (None, prefix_mask(capacity as nat, word), 0nat)
+                    &&& shards[word].value() == (None, prefix_mask(capacity as nat, word), 0nat, 0nat)
                 },
                 pending_zeroes(keys, remaining, (64 * index) as nat, capacity, initial@),
                 start.instance_id() == startup.id(), registered_keys(keys, startup.id(), capacity),
@@ -819,6 +821,13 @@ impl FreeIds {
                     assert(entered.contains(inspected[word].returned));
                 }
                 assert(Self::scanned_in(inspected, initial, vs@));
+                let (_, retries, conflict) = attempt.6@;
+                let end = if selected.is_some() { attempt.3.unwrap() } else { attempt.1.unwrap().snapshot };
+                pending_word(end, charge.is_some(), retries);
+                if retries > 0 {
+                    assert(conflict.is_some());
+                    assert(retries <= 2 * conflict.unwrap().observed.value().births.len());
+                }
             }
             if let Some(bit) = selected {
                 proof! { assert(index * 64 + bit < bound); }
@@ -933,11 +942,14 @@ impl FreeIds {
                     &&& conflict.changed()
                     &&& initial + retries <= conflict.at
                     &&& conflict.bounds_prefix(initial, retries)
+                    &&& conflict.charged(inventory.id(), retries)
                 }
             },
             match out {
                 Some(bit) => {
                     &&& bit < 64
+                    &&& held@.6@.1 < held@.3.unwrap().key()
+                    &&& held@.3.unwrap().value().counted()
                     &&& has_bit(mask, bit)
                     &&& held@.0.is_some()
                     &&& held@.0.unwrap().instance_id() == word.identity()
@@ -970,6 +982,8 @@ impl FreeIds {
                 },
                 None => {
                     let observed = held@.1.unwrap();
+                    &&& held@.6@.1 <= observed.snapshot.key()
+                    &&& observed.snapshot.value().counted()
                     &&& held@.0.is_none() && held@.2.is_none() && held@.3.is_none() && held@.1.is_some()
                     &&& held@.4 == charge && held@.5.is_none()
                     &&& held@.7.is_none() && held@.8 == sponsor
@@ -1015,13 +1029,14 @@ impl FreeIds {
                     &&& backing.unwrap().namespace() != inventory.namespace()
                 },
                 previous.witnessed(word.identity(), word.loc()), previous.bits() == current,
-                first <= previous.at(), vs@.contains(previous.view),
+                first <= previous.at(), vs@.contains(previous.view), retries <= previous.count(),
                 last.is_some() == (retries > 0),
                 last.is_some() ==> {
                     &&& last.unwrap().point.loc() == word.loc()
                     &&& last.unwrap().changed()
                     &&& first + retries <= last.unwrap().at <= previous.at()
                     &&& last.unwrap().bounds_prefix(first, retries)
+                    &&& last.unwrap().charged(inventory.id(), retries)
                 },
                 prior.is_some() ==> prior.unwrap().instance_id() == inventory.id(),
         ))]
@@ -1054,6 +1069,7 @@ impl FreeIds {
                     let conflict = word.read_progress(&previous, &seen.5, entered);
                     retries = retries + 1;
                     conflict.bound_prefix(first, retries);
+                    pending_word(conflict.observed, charge.is_some(), retries);
                     last = Some(conflict);
                     previous = seen.5;
                 }
@@ -1092,6 +1108,7 @@ impl FreeIds {
                         let conflict = word.read_progress(&previous, &claim.6, entered);
                         retries = retries + 1;
                         conflict.bound_prefix(first, retries);
+                        pending_word(conflict.observed, charge.is_some(), retries);
                         last = Some(conflict);
                         previous = claim.6;
                     }

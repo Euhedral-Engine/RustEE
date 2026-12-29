@@ -48,7 +48,9 @@ verus! {
 
 broadcast use group_view_history;
 
-pub type WordValue = (Option<CellId>, u64, nat);
+/// Location, bits, physical timestamp and number of bit changes.
+/// A same-word observation advances only the timestamp.
+pub type WordValue = (Option<CellId>, u64, nat, nat);
 
 pub ghost struct InventoryChange {
     pub word: nat,
@@ -236,7 +238,7 @@ impl InventorySnapshot {
 }
 
 pub open spec fn initial_words(capacity: nat) -> Map<nat, WordValue> {
-    Map::new(Set::<nat>::range(0, ceil_words(capacity)), |word: nat| (None, prefix_mask(capacity, word), 0nat))
+    Map::new(Set::<nat>::range(0, ceil_words(capacity)), |word: nat| (None, prefix_mask(capacity, word), 0nat, 0nat))
 }
 
 pub open spec fn occupied_in_word(
@@ -313,6 +315,11 @@ tokenized_state_machine! {
         }
 
         #[invariant]
+        pub fn word_progress(&self) -> bool {
+            forall|i: nat| #[trigger] self.words.dom().contains(i) ==> self.words[i].3 <= self.current.revision
+        }
+
+        #[invariant]
         pub fn current_valid(&self) -> bool {
             self.current.valid() && self.current.counted()
         }
@@ -373,16 +380,16 @@ tokenized_state_machine! {
 
         transition! {
             bind(word: nat, bits: u64, location: CellId, first: nat) {
-                remove words -= [word => (None, bits, 0nat)];
-                add words += [word => (Some(location), bits, first)];
+                remove words -= [word => (None, bits, 0nat, 0nat)];
+                add words += [word => (Some(location), bits, first, 0nat)];
             }
         }
 
         transition! {
-            reserve(change: InventoryChange) {
+            reserve(change: InventoryChange, count: nat) {
                 require(change.valid() && !change.available && change.index() < pre.capacity);
-                remove words -= [change.word => (Some(change.before.loc()), change.prior, change.event.load_timestamp)];
-                add words += [change.word => (Some(change.after.loc()), change.next_bits(), change.event.load_timestamp + 1)];
+                remove words -= [change.word => (Some(change.before.loc()), change.prior, change.event.load_timestamp, count)];
+                add words += [change.word => (Some(change.after.loc()), change.next_bits(), change.event.load_timestamp + 1, count + 1)];
                 assert(!pre.current.occupied.contains(change.index())) by {
                     prefix_mask_bits(pre.capacity, change.word, change.bit);
                     assert(occupied_in_word(pre.current.occupied, pre.capacity, change.word, change.prior));
@@ -400,22 +407,22 @@ tokenized_state_machine! {
         }
 
         transition! {
-            retire(change: InventoryChange, birth: nat) {
+            retire(change: InventoryChange, birth: nat, count: nat) {
                 require(change.valid() && change.available && change.index() < pre.capacity);
                 remove occupations -= [change.index() => birth];
                 remove census -= [change.index() => birth];
-                remove words -= [change.word => (Some(change.before.loc()), change.prior, change.event.load_timestamp)];
-                add words += [change.word => (Some(change.after.loc()), change.next_bits(), change.event.load_timestamp + 1)];
+                remove words -= [change.word => (Some(change.before.loc()), change.prior, change.event.load_timestamp, count)];
+                add words += [change.word => (Some(change.after.loc()), change.next_bits(), change.event.load_timestamp + 1, count + 1)];
                 update current = pre.current.updated(change);
                 add samples (union)= [pre.current.revision + 1 => pre.current.updated(change)];
             }
         }
 
         transition! {
-            observe(word: nat, sample: InventorySample) {
+            observe(word: nat, sample: InventorySample, count: nat) {
                 require(sample.valid());
-                remove words -= [word => (Some(sample.before.loc()), sample.bits, sample.event.load_timestamp)];
-                add words += [word => (Some(sample.after.loc()), sample.bits, sample.event.load_timestamp + 1)];
+                remove words -= [word => (Some(sample.before.loc()), sample.bits, sample.event.load_timestamp, count)];
+                add words += [word => (Some(sample.after.loc()), sample.bits, sample.event.load_timestamp + 1, count)];
                 add samples (union)= [pre.current.revision => pre.current];
             }
         }
@@ -431,6 +438,7 @@ tokenized_state_machine! {
             word_agrees(word: nat, bits: WordValue) {
                 have words >= [word => bits];
                 assert(occupied_in_word(pre.current.occupied, pre.capacity, word, bits.1));
+                assert(bits.3 <= pre.current.revision && pre.current.counted());
                 assert(pre.current.valid());
             }
         }
@@ -497,7 +505,7 @@ tokenized_state_machine! {
         }
 
         #[inductive(reserve)]
-        fn reserve_inductive(pre: Self, post: Self, change: InventoryChange) {
+        fn reserve_inductive(pre: Self, post: Self, change: InventoryChange, count: nat) {
             pre.current.advance_claims(change);
             pre.current.count_change(change);
             assert forall|revision: nat| #[trigger] post.samples.dom().contains(revision)
@@ -520,7 +528,7 @@ tokenized_state_machine! {
         }
 
         #[inductive(retire)]
-        fn retire_inductive(pre: Self, post: Self, change: InventoryChange, birth: nat) {
+        fn retire_inductive(pre: Self, post: Self, change: InventoryChange, birth: nat, count: nat) {
             pre.current.advance_claims(change);
             pre.current.count_change(change);
             assert forall|revision: nat| #[trigger] post.samples.dom().contains(revision)
@@ -547,7 +555,7 @@ tokenized_state_machine! {
         fn sample_current_inductive(pre: Self, post: Self) {}
 
         #[inductive(observe)]
-        fn observe_inductive(pre: Self, post: Self, word: nat, sample: InventorySample) {
+        fn observe_inductive(pre: Self, post: Self, word: nat, sample: InventorySample, count: nat) {
             assert(post.words.dom() =~= pre.words.dom());
         }
     }
@@ -839,7 +847,7 @@ impl Inventory {
                 let token = result.3[word];
                 &&& token.instance_id() == result.0.id()
                 &&& token.key() == word
-                &&& token.value() == (None, prefix_mask(capacity, word), 0nat)
+                &&& token.value() == (None, prefix_mask(capacity, word), 0nat, 0nat)
             },
     {
         let tracked (Tracked(machine), Tracked(words), _, _, Tracked(current), Tracked(samples), _) =
@@ -956,6 +964,25 @@ impl Inventory {
         sample
     }
 
+    /// The failed comparison made no change to this word. Connect
+    /// its upper bound to the revision still holding the same shard.
+    pub(in crate::pool::banked_lifo) proof fn conflict(
+        tracked &self, tracked credit: OpenInvariantCredit, tracked word: &bitmap_inventory::words,
+    ) -> (tracked sample: bitmap_inventory::samples)
+        requires self.valid(), word.instance_id() == self.id(),
+        ensures
+            sample.instance_id() == self.id(), sample.key() == sample.value().revision, sample.value().counted(),
+            word.value().3 <= sample.key(),
+        opens_invariants [self.namespace()]
+    {
+        let tracked sample;
+        open_atomic_invariant_in_proof!(credit => self.invariant.inner() => state => {
+            self.machine.word_agrees(word.key(), word.value(), word, &state.0);
+            sample = self.machine.sample_current(&state.0);
+        });
+        sample
+    }
+
     pub proof fn observe(
         tracked &self, tracked credit: OpenInvariantCredit, tracked word: bitmap_inventory::words,
         sample: InventorySample, tracked prior: Option<&bitmap_inventory::samples>,
@@ -964,11 +991,12 @@ impl Inventory {
         Ghost<Option<ChargeSample>>, Option<epoch_charges::slots>))
         requires
             self.valid(), word.instance_id() == self.id(), sample.valid(), self.accepts_charge(requester),
-            word.value() == (Some(sample.before.loc()), sample.bits, sample.event.load_timestamp),
+            word.value() == (Some(sample.before.loc()), sample.bits, sample.event.load_timestamp, word.value().3),
             prior.is_some() ==> prior.unwrap().instance_id() == self.id(),
         ensures
             result.0.instance_id() == self.id(), result.0.key() == word.key(),
-            result.0.value() == (Some(sample.after.loc()), sample.bits, sample.event.load_timestamp + 1),
+            result.0.value() == (Some(sample.after.loc()), sample.bits, sample.event.load_timestamp + 1, word.value().3),
+            result.1.value().counted(), word.value().3 <= result.1.key(),
             result.1.instance_id() == self.id(), result.1.value().valid(),
             result.1.key() == result.1.value().revision,
             result.3 == requester, result.2@.is_some() == requester.is_some(),
@@ -992,7 +1020,7 @@ impl Inventory {
                 let tracked previous = prior.tracked_unwrap();
                 self.machine.earlier_sample(previous.key(), previous.value(), &state.0, previous);
             }
-            let tracked (Tracked(word), Tracked(observed)) = self.machine.observe(word.key(), sample, word, &state.0);
+            let tracked (Tracked(word), Tracked(observed)) = self.machine.observe(word.key(), sample, word.value().3, word, &state.0);
             let tracked (charges, requester) = if requester.is_some() {
                 let tracked mut direct = requester.tracked_unwrap();
                 let tracked anchors = state.1.0.0.tracked_borrow();

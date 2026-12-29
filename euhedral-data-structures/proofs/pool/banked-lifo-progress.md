@@ -370,6 +370,41 @@ summed theorem counts the comparisons actually recorded in its
 input rows. The caller must supply the full trace at the selected
 cutoff.
 
+## Bitmap word retries
+
+A call to [claim_word](../../src/pool/banked_lifo/free_ids/proof/verus/progress.rs)
+first reads a bitmap word. It retries in two cases. A strong comparison
+fails and returns different bits, or a current sample finds an available
+bit that the preceding read missed. Each comparison uses the preceding
+read as its expected word. Ordered reads of a single location place the
+two observations in the same physical history, with at least one bit
+change between them. The next retry starts at the new observation.
+Those intervals can include stale reads, but cannot spend the same bit
+change twice.
+
+Each word counts the value changes through its physical timestamp.
+A claim or a release advances that count and the inventory revision.
+A zero-mask RMW advances only the timestamp. At each retry the count
+is at most the revision sampled under the word permission. A terminal
+miss still covers the retries. A winning claim strictly exceeds their
+count because it includes the winning edit.
+
+Apply the [invocation bound](../../src/pool/banked_lifo/cohort_admission/proof/verus/execution.rs)
+to each prefix with `n = W + d`. Even a worker waiting inside a scan can
+spend at most `2*R` retries on that word unless there is an unmatched
+event in the supplied rows or a birth in the sampled inventory with no
+matching reservation. The sample may include a birth newer than all
+the finished claims in the rows. Include reservations held by paused
+workers through the cutoff. A returned push and checkout project the
+record and epoch revisions of the publication. With two entries a
+clear omission flag bounds both revisions by 52. An unused inventory
+has revision zero in this projection.
+
+There are finitely many words per sweep. With complete histories and
+a fixed return count the cohort bounds give finitely many attempts
+and sweeps, so this per-word bound also limits their total retries.
+The per-word counts are separate from `L(n)`.
+
 ## Other retry paths
 
 The remaining loops have local bounds or interference witnesses.
@@ -403,9 +438,6 @@ interference ends.
   [root validation](banked-lifo-records.md) proves that the latest
   selector conflicts with the sampled occupation and publication.
   Otherwise its live structural reference would exclude that zero.
-* The finite-prefix argument
-  for [claim_word](../../src/pool/banked_lifo/free_ids/proof/verus/progress.rs)
-  charges failed bitmap operations to actual value changes.
 * The [cohort push](../../src/pool/banked_lifo/cohort_push/retry.rs),
   [pop](../../src/pool/banked_lifo/cohort_remove/retry.rs),
   [detach](../../src/pool/banked_lifo/cohort_detach/retry.rs) and

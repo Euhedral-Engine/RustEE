@@ -564,6 +564,12 @@ spec fn pair(stack: BankedLifo, first: Call, second: Call) -> (nat, nat, bool) {
     (steps(stack, calls), retry_limit(2), omitted(stack, calls))
 }
 
+pub(in crate::pool) closed spec fn bitmap_revisions(
+    head: LifoHead, pushed: Pushed, published: ThreadView,
+) -> (nat, nat) {
+    publication(head, pushed, published).revisions()
+}
+
 pub(in crate::pool) closed spec fn publish_then_checkout(
     stack: BankedLifo, head: LifoHead, pushed: Pushed, published: ThreadView, popped: Popped,
 ) -> (nat, nat, bool) {
@@ -637,6 +643,20 @@ pub(in crate::pool) proof fn identify_unmatched(
     identify_event(stack, seq![publication(head, pushed, published), removal(head, popped)])
 }
 
+proof fn charged_pair(stack: BankedLifo, first: Call, second: Call)
+    requires first.valid(stack), second.valid(stack), first.returned, second.returned,
+    ensures ({
+        let (count, limit, outside) = pair(stack, first, second);
+        let (record, epoch) = first.revisions();
+        &&& (record > 0) == first.current.is_some()
+        &&& !first.current.is_some() ==> epoch == 0
+        &&& limit == 1_500 && (count <= limit || outside)
+        &&& !outside ==> record <= 52 && epoch <= 52
+    }),
+{
+    completed_pair(stack, first, second);
+}
+
 pub(in crate::pool) proof fn account_publication_pair(
     stack: BankedLifo, head: LifoHead, pushed: Pushed, slot: u32, input: SlotCustody,
     invoked: ThreadView, published: ThreadView, popped: Popped, result: Option<u32>,
@@ -647,12 +667,17 @@ pub(in crate::pool) proof fn account_publication_pair(
         witnessed_pop(popped, &stack, &head, result, custody, entered, removed),
     ensures ({
         let (count, limit, outside) = publish_then_checkout(stack, head, pushed, published, popped);
-        limit == 1_500 && (count <= limit || outside)
+        let (record, epoch) = bitmap_revisions(head, pushed, published);
+        &&& (record > 0) == selector_step(head, pushed).5
+        &&& !selector_step(head, pushed).5 ==> epoch == 0
+        &&& limit == 1_500 && (count <= limit || outside)
+        &&& !outside ==> record <= 52 && epoch <= 52
     }),
 {
     account_push(stack, head, pushed, slot, input, invoked, published);
     account_pop(stack, head, popped, result, custody, entered, removed);
-    completed_pair(stack, publication(head, pushed, published), removal(head, popped));
+    assert(selector_step(head, pushed).5 == pushed.fallback.is_some()) by {}
+    charged_pair(stack, publication(head, pushed, published), removal(head, popped));
 }
 
 pub(in crate::pool) closed spec fn checkouts(
