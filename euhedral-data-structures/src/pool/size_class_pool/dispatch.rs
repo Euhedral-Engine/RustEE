@@ -2,6 +2,8 @@
 //! Verified public operations for `SizeClassPool`: construction, push, pop, and drain.
 
 #[cfg(verus_keep_ghost)]
+use crate::pool::banked_lifo::dispatch::progress::Operation;
+#[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::thread_view::{ThreadView, ViewSeen};
 #[cfg(verus_keep_ghost)]
 use vstd::invariant::create_open_invariant_credit;
@@ -38,6 +40,21 @@ verus! {
 pub(super) struct DrainGuard<'a, const CLASSES: usize> {
     pub(super) pool: &'a SizeClassPool<CLASSES>,
     pub(super) next: u32,
+}
+
+impl<const CLASSES: usize> SizeClassPool<CLASSES> {
+    /// A fixed upper bound on initialization credits for this catalog.
+    pub closed spec fn startup_limit(&self) -> nat {
+        self.lifo.slot_head_count() * (self.lifo.slot_actor_capacity() as nat)
+    }
+
+    /// Read the transfer counters at this observation, including
+    /// withdrawals whose callbacks have yet to return.
+    pub proof fn transfer_counts(tracked &self) -> (counts: crate::pool::banked_lifo::dispatch::progress::TransferCounts)
+        ensures counts.bounded(), counts.startup <= self.startup_limit(),
+    {
+        self.lifo.slot_actor_catalog().census()
+    }
 }
 
 proof fn wrap_returning_actors(
@@ -214,6 +231,8 @@ impl<const CLASSES: usize> SizeClassPool<CLASSES> {
     )]
     pub fn push(&self, class: usize, value: u64) -> Result<(), u64> {
         proof_decl! {
+            let tracked calls = self.lifo.slot_actor_catalog();
+            let tracked invocation = calls.public_call(Operation::Push(class, call.key()));
             let ghost before_view = view@;
             self.project_ready_base(max_entries, base, before_view, *startup);
             if class < CLASSES {
@@ -237,6 +256,7 @@ impl<const CLASSES: usize> SizeClassPool<CLASSES> {
                             };
                         }
                         self.carry_ready(max_entries, base, before_view, view@, *startup);
+                        invocation.close(calls, 0);
                         let tracked failed = PushReceipt {
                             invalid: admission.invalid,
                             credit: admission.receipt,
@@ -252,7 +272,9 @@ impl<const CLASSES: usize> SizeClassPool<CLASSES> {
         proof_decl! {
             let ghost mid_view = view@;
             self.carry_ready(max_entries, base, before_view, mid_view, *startup);
-            let tracked checkout = admission.checkout.tracked_unwrap();
+            let tracked SlotCheckout { lease, link, actors } = admission.checkout.tracked_unwrap();
+            let tracked (launched, actor) = invocation.authorize_push(calls, actors.actor, idx);
+            let tracked checkout = SlotCheckout { lease, link, actors: SlotActors { actor, raw: actors.raw } };
             let tracked credit = admission.receipt;
             assert forall|ts: nat| #[trigger] self.credit_seen(before_view, ts)
                 implies ts < credit->Some_0.element().1 by {
@@ -269,6 +291,7 @@ impl<const CLASSES: usize> SizeClassPool<CLASSES> {
         }
         proof_decl! {
             ThreadView::contains_trans(view@, mid_view, before_view);
+            launched.close(calls, 1);
             let tracked done = PushReceipt {
                 invalid: None,
                 credit,
@@ -443,9 +466,14 @@ impl<const CLASSES: usize> SizeClassPool<CLASSES> {
             },
     )]
     pub fn pop(&self, class: usize) -> Option<u64> {
+        proof_decl! {
+            let tracked calls = self.lifo.slot_actor_catalog();
+            let tracked invocation = calls.public_call(Operation::Pop(class));
+        }
         let Some(head) = self.find_class_head(class) else {
             return {
                 proof_decl! {
+                    invocation.close(calls, 0);
                     ThreadView::contains_refl(view@);
                     let tracked empty = PopReceipt { entry: None, returned: None, rights, source: None, edit: None };
                     empty.empty_source();
@@ -455,6 +483,7 @@ impl<const CLASSES: usize> SizeClassPool<CLASSES> {
             };
         };
         proof_decl! {
+            let tracked launched = invocation.launch(calls);
             let ghost before_view = view@;
             let ghost initial_access = *access;
             self.project_ready_class(max_entries, base, before_view, *startup, class as nat);
@@ -477,6 +506,7 @@ impl<const CLASSES: usize> SizeClassPool<CLASSES> {
         let Some(idx) = removed else {
             return {
                 proof_decl! {
+                    launched.close(calls, 0);
                     access.put_roster(roster_access);
                     SizeClassPoolAccess::same_vault_parts_trans(*access, mid_access, initial_access);
                     access.eq_from_parts(initial_access);
@@ -534,6 +564,7 @@ impl<const CLASSES: usize> SizeClassPool<CLASSES> {
                 rights: remaining,
             };
             receipt.record_source(self, class as nat, before_view, view@);
+            launched.close(calls, 1);
         }
         proof_with! { |= Tracked(receipt) }
         Some(value)
@@ -608,9 +639,14 @@ impl<const CLASSES: usize> SizeClassPool<CLASSES> {
             },
     )]
     pub fn drain_class(&self, class: usize, f: impl FnMut(u64)) {
+        proof_decl! {
+            let tracked calls = self.lifo.slot_actor_catalog();
+            let tracked invocation = calls.public_call(Operation::Drain(class));
+        }
         let Some(head) = self.find_class_head(class) else {
             return {
                 proof_decl! {
+                    invocation.close(calls, 0);
                     ThreadView::contains_refl(view@);
                     let tracked empty = DrainReceipt {
                         edit: None,
@@ -627,6 +663,7 @@ impl<const CLASSES: usize> SizeClassPool<CLASSES> {
             };
         };
         proof_decl! {
+            let tracked launched = invocation.launch(calls);
             let ghost before_view = view@;
             let ghost initial_access = *access;
             self.project_ready_class(max_entries, base, before_view, *startup, class as nat);
@@ -688,6 +725,7 @@ impl<const CLASSES: usize> SizeClassPool<CLASSES> {
             assert forall|slot: nat| #[trigger] entries.dom().contains(slot) <==>
                 slot < EMPTY_INDEX && order.contains(slot as u32) by {}
             assert(order.len() <= self.slots());
+            launched.snapshot(calls);
             let tracked walked;
         }
         {
@@ -724,6 +762,7 @@ impl<const CLASSES: usize> SizeClassPool<CLASSES> {
             };
             let ghost edit = if initial_access.scoped() && order.len() > 0 { Some(access.observation()) } else { None };
             let tracked receipt = DrainReceipt { edit, order, values, delivered, entries, returns, rights: remaining };
+            launched.close(calls, order.len());
         }
         proof_with! { |= Tracked(receipt) }
         ()

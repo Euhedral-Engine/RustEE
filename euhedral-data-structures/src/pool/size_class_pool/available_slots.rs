@@ -311,7 +311,7 @@ impl AvailableSlots {
         &&& view.contains(lease.released_view())
         &&& owns_write(self.link_directory(), idx as nat, checkout.link, view)
         &&& checkout.link.payload.is_none()
-        &&& checkout.actors.matches(self.slot_actor_id(), ActorPhase::Reserved(idx))
+        &&& checkout.actors.matches(self.slot_actor_id(), ActorPhase::Outside(idx))
     }
 
     pub closed spec fn wf(&self, bitmap_ns: int) -> bool {

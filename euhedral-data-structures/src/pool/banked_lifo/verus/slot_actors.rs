@@ -31,10 +31,82 @@ euhedral_weak_memory::objective_tokens!(slot_actors {
     last_seen,
     joined_order,
     closures,
-    custodians
+    custodians,
+    invocations,
+    observations,
+    seeds
 });
 
 verus! {
+
+/// A public call keeps this identity from entry through its last
+/// stack step. A drain can stop in user code after the detach.
+pub ghost enum Operation {
+    IndexPush(u32),
+    IndexPop,
+    Push(usize, nat),
+    Pop(usize),
+    Drain(usize),
+}
+
+pub ghost struct Invocation {
+    pub operation: Operation,
+    pub banked: bool,
+    /// The first component counts returned items or accepted inputs.
+    /// The second records the number of public entries at return.
+    pub result: Option<(nat, nat)>,
+}
+
+impl Invocation {
+    pub open spec fn start(operation: Operation) -> Self {
+        Self { operation, banked: false, result: None }
+    }
+
+    pub open spec fn dispatched(self) -> Self {
+        Self { banked: true, ..self }
+    }
+
+    pub open spec fn completed(self, count: nat, clock: nat) -> Self {
+        Self { result: Some((count, clock)), ..self }
+    }
+}
+
+pub type Operations = Map<nat, Invocation>;
+
+/// Counts in one actor-catalog observation. A detached batch contributes
+/// one withdrawal per item at detach, before the first callback.
+pub ghost struct TransferCounts {
+    pub entered: nat,
+    pub unfinished: nat,
+    pub returned: nat,
+    pub startup: nat,
+    pub published: nat,
+    pub withdrawn: nat,
+}
+
+impl TransferCounts {
+    pub open spec fn bounded(self) -> bool {
+        &&& self.entered == self.unfinished + self.returned
+        &&& self.published <= self.startup + self.entered
+        &&& self.withdrawn <= self.published
+    }
+
+    /// Width counts pending public calls, including reentrant work.
+    pub proof fn force_returns(self, width: nat, limit: nat)
+        requires self.bounded(), self.unfinished <= width,
+        ensures
+            self.published + self.withdrawn > 2 * (self.startup + width + limit)
+                ==> self.returned > limit,
+    {}
+}
+
+pub open spec fn numbered(rows: Operations) -> bool {
+    forall|id: nat| #[trigger] rows.dom().contains(id) ==> {
+        &&& id < rows.len()
+        &&& rows[id].result.is_some() ==> id < rows[id].result.unwrap().1 <= rows.len()
+        &&& rows[id].result.is_some() && rows[id].result.unwrap().0 > 0 ==> rows[id].banked
+    }
+}
 
 /// Last authenticated order seen by a participant in a scoped exchange.
 /// The revision counts commits to the available orders, across all classes.
@@ -352,6 +424,49 @@ tokenized_state_machine! {
             pub joined_order: Option<OrderObservation>,
             #[sharding(not_tokenized)]
             pub order_log: OrderLog,
+            #[sharding(map)]
+            pub invocations: Map<nat, Invocation>,
+            #[sharding(persistent_set)]
+            pub observations: Set<(Operations, nat, nat, nat)>,
+            #[sharding(not_tokenized)]
+            pub seeded: Set<nat>,
+            #[sharding(not_tokenized)]
+            pub funded: Set<nat>,
+            #[sharding(not_tokenized)]
+            pub ready_to_publish: Set<nat>,
+            #[sharding(not_tokenized)]
+            pub publications: nat,
+            #[sharding(not_tokenized)]
+            pub removals: nat,
+            #[sharding(count)]
+            pub seeds: nat,
+        }
+
+        #[invariant]
+        pub fn public_entries(&self) -> bool {
+            numbered(self.invocations)
+        }
+
+        // A head can fund initialization only while it is unbound.
+        // Each later authorization spends a different invocation.
+        #[invariant]
+        pub fn sources(&self) -> bool {
+            &&& self.seeded.subset_of(self.heads.dom())
+            &&& forall|h: nat| #[trigger] self.seeded.contains(h)
+                ==> self.heads[h].selector.is_some()
+            &&& self.funded.subset_of(self.invocations.dom())
+            &&& forall|id: nat| #[trigger] self.funded.contains(id)
+                ==> self.invocations[id].banked
+                    && ((self.invocations[id].operation is Push) || (self.invocations[id].operation is IndexPush))
+            &&& forall|id: nat| #[trigger] self.actors.dom().contains(id)
+                && (self.actors[id] is Reserved) ==> self.ready_to_publish.contains(id)
+        }
+
+        #[invariant]
+        pub fn transfers(&self) -> bool {
+            &&& self.publications + self.ready_to_publish.len() + self.seeds
+                <= self.seeded.len() * (self.capacity as nat) + self.funded.len()
+            &&& self.removals + self.parked.len() == self.publications
         }
 
         #[invariant]
@@ -498,21 +613,169 @@ tokenized_state_machine! {
                 init last_seen = Map::empty();
                 init joined_order = None;
                 init order_log = Map::empty();
+                init invocations = Map::empty();
+                init observations = Set::empty();
+                init seeds = 0;
+                init seeded = Set::empty();
+                init funded = Set::empty();
+                init ready_to_publish = Set::empty();
+                init publications = 0;
+                init removals = 0;
                 init orders = Map::new(Set::<nat>::range(0, head_count), |_head: nat| Seq::empty());
                 init private_order = Some(Map::new(Set::<nat>::range(0, head_count), |_head: nat| Seq::empty()));
             }
         }
 
         transition! {
-            reserve(actor: nat, slot: u32) {
-                remove actors -= [actor => ActorPhase::Outside(slot)];
-                add actors += [actor => ActorPhase::Reserved(slot)];
+            invoke(operation: Operation) {
+                birds_eye let ordinal = pre.invocations.len();
+                add invocations += [ordinal => Invocation::start(operation)];
             }
         }
 
         transition! {
-            bind_head(head: nat, selector: InstanceId) {
+            dispatch(id: nat, call: Invocation) {
+                require !call.banked && call.result.is_none();
+                remove invocations -= [id => call];
+                add invocations += [id => call.dispatched()];
+            }
+        }
+
+        transition! {
+            authorize(actor: nat, slot: u32, id: nat, call: Invocation) {
+                require !call.banked && call.result.is_none();
+                require (call.operation is Push) || (call.operation is IndexPush);
+                update funded = pre.funded.insert(id);
+                remove invocations -= [id => call];
+                add invocations += [id => call.dispatched()];
+                remove actors -= [actor => ActorPhase::Outside(slot)];
+                add actors += [actor => ActorPhase::Reserved(slot)];
+                update ready_to_publish = pre.ready_to_publish.insert(actor);
+            }
+        }
+
+        #[inductive(authorize)]
+        fn authorize_inductive(pre: Self, post: Self, actor: nat, slot: u32, id: nat, call: Invocation) {
+            assert(!pre.funded.contains(id));
+            assert(post.actors.dom() =~= pre.actors.dom());
+            assert(post.invocations.dom() =~= pre.invocations.dom());
+        }
+
+        transition! {
+            complete(id: nat, call: Invocation, count: nat) {
+                require call.result.is_none() && (count > 0 ==> call.banked);
+                remove invocations -= [id => call];
+                birds_eye let ordinal = pre.invocations.len();
+                add invocations += [id => call.completed(count, ordinal)];
+            }
+        }
+
+        transition! {
+            inspect() {
+                birds_eye let rows = pre.invocations;
+                assert numbered(rows);
+                birds_eye let added = pre.publications;
+                birds_eye let removed = pre.removals;
+                birds_eye let starts = pre.seeded.len();
+                assert removed <= added;
+                assert added <= starts * (pre.capacity as nat) + rows.len() by {
+                    lemma_len_subset(pre.funded, rows.dom());
+                };
+                assert starts <= pre.head_count by {
+                    lemma_len_subset(pre.seeded, pre.heads.dom());
+                    range_set_properties(0nat, pre.head_count);
+                };
+                add observations (union)= set { (rows, added, removed, starts) };
+            }
+        }
+
+        transition! {
+            inspect_head(head: nat, counts: Map<nat, nat>) {
+                have private_count >= Some(counts);
+                require head < pre.head_count;
+                birds_eye let rows = pre.invocations;
+                assert numbered(rows);
+                birds_eye let added = pre.publications;
+                birds_eye let removed = pre.removals;
+                birds_eye let starts = pre.seeded.len();
+                assert removed + counts[head] <= added by {
+                    assert(pre.heads.dom().contains(head));
+                    assert(counts[head] == members_of(pre.parked, head).len());
+                    lemma_len_subset(members_of(pre.parked, head), pre.parked.dom());
+                };
+                assert added <= starts * (pre.capacity as nat) + rows.len() by {
+                    lemma_len_subset(pre.funded, rows.dom());
+                };
+                assert starts <= pre.head_count by {
+                    lemma_len_subset(pre.seeded, pre.heads.dom());
+                    range_set_properties(0nat, pre.head_count);
+                };
+                add observations (union)= set { (rows, added, removed, starts) };
+            }
+        }
+
+        transition! {
+            observe(id: nat, call: Invocation, other: nat, peer: Invocation) {
+                have invocations >= [id => call];
+                have invocations >= [other => peer];
+                birds_eye let rows = pre.invocations;
+                assert rows.dom().contains(other) && rows[other] == peer;
+                assert numbered(rows) && rows.dom().contains(id) && rows[id] == call;
+                birds_eye let added = pre.publications;
+                birds_eye let removed = pre.removals;
+                birds_eye let starts = pre.seeded.len();
+                assert removed <= added;
+                assert added <= starts * (pre.capacity as nat) + rows.len() by {
+                    lemma_len_subset(pre.funded, rows.dom());
+                };
+                assert starts <= pre.head_count by {
+                    lemma_len_subset(pre.seeded, pre.heads.dom());
+                    range_set_properties(0nat, pre.head_count);
+                };
+                add observations (union)= set { (rows, added, removed, starts) };
+            }
+        }
+
+        #[inductive(invoke)]
+        fn invoke_inductive(pre: Self, post: Self, operation: Operation) {
+            assert(!pre.invocations.dom().contains(pre.invocations.len()));
+            assert(post.invocations.len() == pre.invocations.len() + 1);
+            assert(numbered(post.invocations));
+        }
+
+        #[inductive(dispatch)]
+        fn dispatch_inductive(pre: Self, post: Self, id: nat, call: Invocation) {
+            assert(post.invocations.dom() =~= pre.invocations.dom());
+        }
+
+        #[inductive(complete)]
+        fn complete_inductive(pre: Self, post: Self, id: nat, call: Invocation, count: nat) {
+            assert(post.invocations.dom() =~= pre.invocations.dom());
+        }
+
+        #[inductive(observe)]
+        fn observe_inductive(pre: Self, post: Self, id: nat, call: Invocation, other: nat, peer: Invocation) {}
+
+        #[inductive(inspect)]
+        fn inspect_inductive(pre: Self, post: Self) {}
+
+        #[inductive(inspect_head)]
+        fn inspect_head_inductive(pre: Self, post: Self, head: nat, counts: Map<nat, nat>) {}
+
+        transition! {
+            reserve(actor: nat, slot: u32) {
+                remove seeds -= (1);
+                remove actors -= [actor => ActorPhase::Outside(slot)];
+                add actors += [actor => ActorPhase::Reserved(slot)];
+                update ready_to_publish = pre.ready_to_publish.insert(actor);
+            }
+        }
+
+        transition! {
+            bind_head(head: nat, selector: InstanceId, full: bool) {
                 remove heads -= [head => HeadRosterValue::unbound()];
+                add seeds += (if full {pre.capacity as nat} else {0nat});
+                update seeded = if full { pre.seeded.insert(head) } else { pre.seeded };
                 add heads += [head => HeadRosterValue::bound(selector, Set::empty())];
                 add closures += [head => None];
             }
@@ -835,8 +1098,10 @@ tokenized_state_machine! {
                 add private_count += Some(counts.insert(head, counts[head] + 1));
                 have raw_rights >= [actor => None];
                 remove actors -= [actor => ActorPhase::Reserved(slot)];
+                update ready_to_publish = pre.ready_to_publish.remove(actor);
                 add actors += [actor => ActorPhase::Available(head)];
                 update parked = pre.parked.insert(actor, head);
+                update publications = pre.publications + 1;
             }
         }
 
@@ -847,8 +1112,10 @@ tokenized_state_machine! {
                 add heads += [head => HeadRosterValue::bound(selector, members.insert(actor))];
                 have raw_rights >= [actor => None];
                 remove actors -= [actor => ActorPhase::Reserved(slot)];
+                update ready_to_publish = pre.ready_to_publish.remove(actor);
                 add actors += [actor => ActorPhase::Available(head)];
                 update parked = pre.parked.insert(actor, head);
+                update publications = pre.publications + 1;
             }
         }
 
@@ -860,8 +1127,10 @@ tokenized_state_machine! {
                 add heads += [head => HeadRosterValue::bound(selector, members.insert(actor))];
                 have raw_rights >= [actor => None];
                 remove actors -= [actor => ActorPhase::Reserved(slot)];
+                update ready_to_publish = pre.ready_to_publish.remove(actor);
                 add actors += [actor => ActorPhase::Available(head)];
                 update parked = pre.parked.insert(actor, head);
+                update publications = pre.publications + 1;
             }
         }
 
@@ -869,6 +1138,7 @@ tokenized_state_machine! {
             cancel(actor: nat, slot: u32) {
                 have raw_rights >= [actor => None];
                 remove actors -= [actor => ActorPhase::Reserved(slot)];
+                update ready_to_publish = pre.ready_to_publish.remove(actor);
                 add actors += [actor => ActorPhase::Outside(slot)];
             }
         }
@@ -887,6 +1157,7 @@ tokenized_state_machine! {
                 };
                 add private_count += Some(counts.insert(head, (counts[head] - 1) as nat));
                 update parked = pre.parked.remove(actor);
+                update removals = pre.removals + 1;
                 add actors += [actor => ActorPhase::for_member(member)];
                 update enrolled = pre.enrolled.insert(actor, member);
                 add direct_rights += set { actor };
@@ -901,6 +1172,7 @@ tokenized_state_machine! {
                 add heads += [head => HeadRosterValue::bound(selector, members.remove(actor))];
                 remove actors -= [actor => ActorPhase::Available(head)];
                 update parked = pre.parked.remove(actor);
+                update removals = pre.removals + 1;
                 add actors += [actor => ActorPhase::for_member(member)];
                 update enrolled = pre.enrolled.insert(actor, member);
                 add direct_rights += set { actor };
@@ -916,6 +1188,7 @@ tokenized_state_machine! {
                 add heads += [head => HeadRosterValue::bound(selector, members.remove(actor))];
                 remove actors -= [actor => ActorPhase::Available(head)];
                 update parked = pre.parked.remove(actor);
+                update removals = pre.removals + 1;
                 add actors += [actor => ActorPhase::for_member(member)];
                 update enrolled = pre.enrolled.insert(actor, member);
                 add direct_rights += set { actor };
@@ -935,6 +1208,7 @@ tokenized_state_machine! {
                 add private_count += Some(counts.insert(head, 0nat));
                 remove actors -= (Map::new(ids, |_id: nat| ActorPhase::Available(head)));
                 update parked = pre.parked.remove_keys(ids);
+                update removals = pre.removals + ids.len();
                 add actors += (Map::new(ids, |_id: nat| phase));
             }
         }
@@ -950,6 +1224,7 @@ tokenized_state_machine! {
                 add heads += [head => HeadRosterValue::bound(selector, Set::empty())];
                 remove actors -= (Map::new(ids, |_id: nat| ActorPhase::Available(head)));
                 update parked = pre.parked.remove_keys(ids);
+                update removals = pre.removals + ids.len();
                 add actors += (Map::new(ids, |_id: nat| phase));
             }
         }
@@ -966,6 +1241,7 @@ tokenized_state_machine! {
                 add heads += [head => HeadRosterValue::bound(selector, Set::empty())];
                 remove actors -= (Map::new(ids, |_id: nat| ActorPhase::Available(head)));
                 update parked = pre.parked.remove_keys(ids);
+                update removals = pre.removals + ids.len();
                 add actors += (Map::new(ids, |_id: nat| phase));
             }
         }
@@ -980,6 +1256,7 @@ tokenized_state_machine! {
                 add private_count += Some(counts.insert(head, 0nat));
                 remove actors -= (Map::new(ids, |_id: nat| ActorPhase::Available(head)));
                 update parked = pre.parked.remove_keys(ids);
+                update removals = pre.removals + ids.len();
                 add actors += (Map::new(ids, |_id: nat| ActorPhase::for_member(member)));
                 update enrolled = pre.enrolled.union_prefer_right(Map::new(ids, |_id: nat| member));
             }
@@ -993,6 +1270,7 @@ tokenized_state_machine! {
                 add heads += [head => HeadRosterValue::bound(selector, Set::empty())];
                 remove actors -= (Map::new(ids, |_id: nat| ActorPhase::Available(head)));
                 update parked = pre.parked.remove_keys(ids);
+                update removals = pre.removals + ids.len();
                 add actors += (Map::new(ids, |_id: nat| ActorPhase::for_member(member)));
                 update enrolled = pre.enrolled.union_prefer_right(Map::new(ids, |_id: nat| member));
             }
@@ -1007,6 +1285,7 @@ tokenized_state_machine! {
                 add heads += [head => HeadRosterValue::bound(selector, Set::empty())];
                 remove actors -= (Map::new(ids, |_id: nat| ActorPhase::Available(head)));
                 update parked = pre.parked.remove_keys(ids);
+                update removals = pre.removals + ids.len();
                 add actors += (Map::new(ids, |_id: nat| ActorPhase::for_member(member)));
                 update enrolled = pre.enrolled.union_prefer_right(Map::new(ids, |_id: nat| member));
             }
@@ -1026,6 +1305,7 @@ tokenized_state_machine! {
                 };
                 add private_count += Some(counts.insert(head, (counts[head] - 1) as nat));
                 update parked = pre.parked.remove(actor);
+                update removals = pre.removals + 1;
                 add actors += [actor => ActorPhase::Returning(slot)];
             }
         }
@@ -1038,6 +1318,7 @@ tokenized_state_machine! {
                 require(slot < pre.capacity);
                 remove actors -= [actor => ActorPhase::Available(head)];
                 update parked = pre.parked.remove(actor);
+                update removals = pre.removals + 1;
                 add actors += [actor => ActorPhase::Returning(slot)];
             }
         }
@@ -1051,6 +1332,7 @@ tokenized_state_machine! {
                 require(slot < pre.capacity);
                 remove actors -= [actor => ActorPhase::Available(head)];
                 update parked = pre.parked.remove(actor);
+                update removals = pre.removals + 1;
                 add actors += [actor => ActorPhase::Returning(slot)];
             }
         }
@@ -1308,7 +1590,11 @@ tokenized_state_machine! {
         }
 
         #[inductive(bind_head)]
-        fn bind_head_inductive(pre: Self, post: Self, head: nat, selector: InstanceId) {
+        fn bind_head_inductive(pre: Self, post: Self, head: nat, selector: InstanceId, full: bool) {
+            assert(!pre.seeded.contains(head));
+            let n = pre.seeded.len();
+            let cap = pre.capacity as nat;
+            assert((n+1) * cap == n * cap + cap) by(nonlinear_arith);
             assert(!pre.closures.dom().contains(head));
             assert(post.heads.dom() =~= pre.heads.dom());
         }
@@ -1689,9 +1975,12 @@ proof fn certify_batch(
         pre.heads.dom().contains(head), pre.heads[head].members == ids,
         post.parked == pre.parked.remove_keys(ids),
         post.heads == pre.heads.insert(head, HeadRosterValue::bound(selector, Set::empty())),
-    ensures post.head_rosters(),
+    ensures post.head_rosters(), post.parked.len() + ids.len() == pre.parked.len(),
 {
     assert(pre.heads[head].members == ids);
+    assert(ids.subset_of(pre.parked.dom()));
+    super::quota::count_remaining(pre.parked.dom(), ids);
+    assert(post.parked.dom() =~= pre.parked.dom().difference(ids));
     assert(pre.heads[head].members.difference(ids) =~= Set::<nat>::empty());
     assert(post.heads =~= pre.heads.insert(head, HeadRosterValue::bound(selector, Set::empty())));
     certify_roster_change(pre, post, head, selector, ids, None);
@@ -1766,6 +2055,189 @@ proof fn certify_roster_change(
                 }
             }
         }
+    }
+}
+
+
+/// The charged calls retain distinct keys through completion. A caller
+/// paused at any intermediate point still contributes to the live set.
+pub open spec fn finished(rows: Operations) -> Set<nat> {
+    rows.dom().filter(|id: nat| rows[id].result.is_some())
+}
+
+pub open spec fn live(rows: Operations) -> Set<nat> {
+    rows.dom().difference(finished(rows))
+}
+
+pub open spec fn banked(rows: Operations) -> Set<nat> {
+    rows.dom().filter(|id: nat| rows[id].banked)
+}
+
+pub open spec fn puts(rows: Operations) -> Set<nat> {
+    rows.dom().filter(|id: nat| (rows[id].operation is Push) || (rows[id].operation is IndexPush))
+}
+
+proof fn invocation_counts(rows: Operations)
+    requires numbered(rows),
+    ensures
+        rows.len() == live(rows).len() + finished(rows).len(),
+        banked(rows).len() <= live(rows).len() + finished(rows).len(),
+        puts(rows).len() <= live(rows).len() + finished(rows).len(),
+{
+    super::quota::count_remaining(rows.dom(), finished(rows));
+    lemma_len_subset(banked(rows), rows.dom());
+    lemma_len_subset(puts(rows), rows.dom());
+}
+
+proof fn cap_initial(full: nat, heads: nat, capacity: nat)
+    requires full <= heads,
+    ensures full * capacity <= heads * capacity,
+{
+    assert(full * capacity <= heads * capacity) by(nonlinear_arith) requires full <= heads;
+}
+
+impl slot_actors::observations {
+    pub(in crate::pool) open spec fn totals(self, catalog: SlotActorCatalog) -> TransferCounts {
+        let (rows, added, removed, starts) = self.element();
+        TransferCounts {
+            entered: rows.len(),
+            unfinished: live(rows).len(),
+            returned: finished(rows).len(),
+            startup: starts * (catalog.capacity() as nat),
+            published: added,
+            withdrawn: removed,
+        }
+    }
+}
+
+impl slot_actors::Instance {
+    pub(in crate::pool::banked_lifo) proof fn occupied(
+        tracked &self, head: nat, tracked token: &slot_actors::private_count,
+    ) -> (counts: TransferCounts)
+        requires token.instance_id() == self.id(), head < self.head_count(),
+        ensures counts.bounded(), counts.withdrawn + token.value()[head] <= counts.published,
+    {
+        let tracked observed = self.inspect_head(head, token.value(), token).1.get();
+        invocation_counts(observed.element().0);
+        observed.totals(*self)
+    }
+
+    pub(in crate::pool) proof fn census(tracked &self) -> (counts: TransferCounts)
+        ensures counts.bounded(), counts.startup <= self.head_count() * (self.capacity() as nat),
+    {
+        let tracked observed = self.inspect().1.get();
+        invocation_counts(observed.element().0);
+        cap_initial(observed.element().3, self.head_count(), self.capacity() as nat);
+        observed.totals(*self)
+    }
+}
+
+impl slot_actors::invocations {
+    pub(in crate::pool) proof fn snapshot(
+        tracked &self, tracked catalog: &slot_actors::Instance,
+    ) -> (tracked observed: slot_actors::observations)
+        requires self.instance_id() == catalog.id(),
+        ensures
+            observed.instance_id() == catalog.id(),
+            numbered(observed.element().0),
+            observed.element().3 <= catalog.head_count(),
+            observed.element().2 <= observed.element().1,
+            observed.element().1 <= observed.element().3 * (catalog.capacity() as nat) + observed.element().0.len(),
+            observed.element().0.dom().contains(self.key()),
+            observed.element().0[self.key()] == self.value(),
+            ({
+                let rows = observed.element().0;
+                &&& rows.len() == live(rows).len() + finished(rows).len()
+                &&& banked(rows).len() <= rows.len() && puts(rows).len() <= rows.len()
+                &&& live(rows).contains(self.key()) == self.value().result.is_none()
+                &&& finished(rows).contains(self.key()) == self.value().result.is_some()
+            }),
+    {
+        let tracked observed = catalog.observe(self.key(), self.value(), self.key(), self.value(), self, self).1.get();
+        invocation_counts(observed.element().0);
+        observed
+    }
+
+    /// The sampled entries belong to the same catalog. The earlier
+    /// response can coexist with a caller paused before its dispatch.
+    pub(in crate::pool) proof fn while_active(
+        tracked &self, tracked catalog: &SlotActorCatalog, tracked peer: &Self,
+    ) -> (counts: TransferCounts)
+        requires
+            self.instance_id() == catalog.id(), peer.instance_id() == catalog.id(),
+            self.value().result.is_none(), peer.value().result.is_some(),
+        ensures counts.bounded(), counts.unfinished > 0, counts.returned > 0,
+            counts.startup <= catalog.head_count() * (catalog.capacity() as nat),
+            self.key() != peer.key(),
+    {
+        let tracked observed = catalog.observe(
+            self.key(), self.value(), peer.key(), peer.value(), self, peer,
+        ).1.get();
+        let rows = observed.element().0;
+        invocation_counts(rows);
+        assert(live(rows).contains(self.key()));
+        assert(finished(rows).contains(peer.key()));
+        cap_initial(observed.element().3, catalog.head_count(), catalog.capacity() as nat);
+        observed.totals(*catalog)
+    }
+
+    /// Only a push with the actual outside actor can authorize its
+    /// publication. Waiting after the bitmap transfer keeps this actor
+    /// out of circulation, even before the call spends its right.
+    pub(in crate::pool) proof fn authorize_push(
+        tracked self, tracked catalog: &slot_actors::Instance, tracked actor: SlotActor, slot: u32,
+    ) -> (tracked paid: (Self, SlotActor))
+        requires
+            self.instance_id() == catalog.id(), !self.value().banked, self.value().result.is_none(),
+            matches!(self.value().operation, Operation::Push(_, _) | Operation::IndexPush(_)),
+            actor.instance_id() == catalog.id(), actor.value() == ActorPhase::Outside(slot),
+        ensures
+            paid.0.instance_id() == catalog.id(), paid.0.key() == self.key(),
+            paid.0.value() == self.value().dispatched(),
+            paid.1.instance_id() == catalog.id(), paid.1.key() == actor.key(),
+            paid.1.value() == ActorPhase::Reserved(slot),
+    {
+        let tracked (Tracked(reserved), Tracked(launched)) =
+            catalog.authorize(actor.key(), slot, self.key(), self.value(), actor, self);
+        (launched, reserved)
+    }
+
+    pub(in crate::pool) proof fn launch(
+        tracked self, tracked catalog: &slot_actors::Instance,
+    ) -> (tracked active: Self)
+        requires self.instance_id() == catalog.id(), !self.value().banked, self.value().result.is_none(),
+        ensures
+            active.instance_id() == catalog.id(), active.key() == self.key(),
+            active.value() == self.value().dispatched(),
+    {
+        catalog.dispatch(self.key(), self.value(), self)
+    }
+
+    pub(in crate::pool) proof fn close(
+        tracked self, tracked catalog: &slot_actors::Instance, count: nat,
+    ) -> (tracked done: Self)
+        requires self.instance_id() == catalog.id(), self.value().result.is_none(),
+            count > 0 ==> self.value().banked,
+        ensures
+            done.instance_id() == catalog.id(), done.key() == self.key(),
+            done.value().result.is_some(), done.value().result.unwrap().0 == count,
+            done.value().operation == self.value().operation,
+            done.value().banked == self.value().banked,
+    {
+        let tracked done = catalog.complete(self.key(), self.value(), count, self).1.get();
+        let tracked observed = done.snapshot(catalog);
+        assert(observed.totals(*catalog).bounded());
+        done
+    }
+}
+
+impl slot_actors::Instance {
+    pub(in crate::pool) proof fn public_call(
+        tracked &self, operation: Operation,
+    ) -> (tracked opened: slot_actors::invocations)
+        ensures opened.instance_id() == self.id(), opened.value() == Invocation::start(operation),
+    {
+        self.invoke(operation).1.get()
     }
 }
 

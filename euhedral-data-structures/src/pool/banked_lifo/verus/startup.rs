@@ -261,6 +261,7 @@ impl BankedLifo {
 
     pub(in crate::pool) proof fn slot_actor_catalog(tracked &self) -> (tracked catalog: &SlotActorCatalog)
         ensures catalog.id() == self.slot_actor_id(), catalog.capacity() == self.slot_actor_capacity(),
+            catalog.head_count() == self.slot_head_count(),
     {
         self.slot_actors.borrow()
     }

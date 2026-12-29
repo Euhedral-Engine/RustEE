@@ -12,6 +12,10 @@ use vstd::open_atomic_invariant;
 use vstd::prelude::*;
 
 #[cfg(verus_keep_ghost)]
+pub use crate::pool::banked_lifo::dispatch::progress::TransferCounts;
+#[cfg(verus_keep_ghost)]
+use crate::pool::banked_lifo::dispatch::progress::{InvocationRight, Operation};
+#[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::atomic_weak::{
     AtomicHistory, AtomicPointsTo, UpdateData, group_view_history, update_success,
 };
@@ -1214,6 +1218,60 @@ impl FreeIndexStack {
         padded_inner(self.head).cohort_location()
     }
 
+    pub closed spec fn completed_pop(&self, result: Option<u32>, receipt: FreeIndexPop) -> bool {
+        &&& receipt.done.instance_id() == self.slot_actor_id()
+        &&& receipt.done.value().operation == Operation::IndexPop
+        &&& receipt.done.value().banked
+        &&& receipt.done.value().result.is_some()
+        &&& receipt.done.value().result.unwrap().0 == if result.is_some() { 1nat } else { 0nat }
+    }
+
+    pub closed spec fn completed_push(&self, idx: u32, accepted: bool, receipt: FreeIndexPush) -> bool {
+        &&& receipt.done.instance_id() == self.slot_actor_id()
+        &&& receipt.done.value().operation == Operation::IndexPush(idx)
+        &&& receipt.done.value().banked == accepted
+        &&& receipt.done.value().result.is_some()
+        &&& receipt.done.value().result.unwrap().0 == if accepted { 1nat } else { 0nat }
+    }
+
+    /// A fixed upper bound on initialization credits for this catalog.
+    pub closed spec fn startup_limit(&self) -> nat {
+        self.lifo.slot_head_count() * (self.lifo.slot_actor_capacity() as nat)
+    }
+
+    /// Read the catalog now. Other callers may have advanced it since
+    /// a particular result was returned.
+    pub proof fn transfer_counts(tracked &self) -> (counts: TransferCounts)
+        ensures counts.bounded(), counts.startup <= self.startup_limit(),
+    {
+        self.lifo.slot_actor_catalog().census()
+    }
+
+    pub(super) proof fn begin_return(
+        tracked &self, idx: u32, namespace: int, tracked access: &FreeIndexAccess,
+        tracked start: &FreeIndexStackInitial, entered: ThreadView,
+    ) -> (tracked opened: InvocationRight)
+        requires self.push_ready(namespace, *start, entered), access.valid(), access.id() == start.access_id(),
+        ensures opened.instance_id() == self.slot_actor_id(),
+            opened.value().result.is_none(), !opened.value().banked,
+            opened.value().operation == Operation::IndexPush(idx),
+    {
+        self.lifo.slot_actor_catalog().public_call(Operation::IndexPush(idx))
+    }
+
+    pub(super) proof fn during_return(
+        tracked &self, tracked pending: &InvocationRight, idx: u32, accepted: bool, tracked receipt: &FreeIndexPush<'_>,
+    ) -> (counts: TransferCounts)
+        requires
+            pending.instance_id() == self.slot_actor_id(), pending.value().result.is_none(),
+            self.completed_push(idx, accepted, *receipt),
+        ensures counts.bounded(), counts.unfinished > 0, counts.returned > 0,
+            counts.startup <= self.startup_limit(),
+            pending.key() != receipt.done.key(), receipt.done.value().banked == accepted,
+    {
+        pending.while_active(self.lifo.slot_actor_catalog(), &receipt.done)
+    }
+
     /// The actor catalog allocated for this stack.
     pub closed spec fn slot_actor_id(&self) -> InstanceId {
         self.lifo.slot_actor_id()
@@ -1862,7 +1920,7 @@ impl Word {
             returned_bit == evidence@.0.is_some(),
             returned_bit ==> {
                 &&& slot_custody(evidence@.0.unwrap(), self.directory(), self.catalog(), index(self.word(), bit),
-                    ActorPhase::Reserved(index(self.word(), bit) as u32), final(view)@)
+                    ActorPhase::Outside(index(self.word(), bit) as u32), final(view)@)
                 &&& evidence@.0.unwrap().0.payload.is_none()
                 &&& owns_write(self.directory(), index(self.word(), bit), evidence@.0.unwrap().0,
                     evidence@.2@.event.load_message_view)
@@ -1896,7 +1954,6 @@ impl Word {
                         self.catalog(), self.word(), self.width(), bit, old_bits, event.load_message_view, event.store_message_view, view@);
                     returned = if set_bit(old_bits, bit) {
                         let tracked (link, actor, raw) = outside.tracked_unwrap();
-                        let tracked actor = catalog.reserve(actor.key(), index(self.word(), bit) as u32, actor);
                         Some((link, actor, raw))
                     } else {
                         None
@@ -2190,6 +2247,7 @@ impl FreeIndexStack {
             final(view)@.contains(old(view)@),
             self.push_ready(namespace, *start, final(view)@),
             self.popped(result, old(view)@, final(view)@, receipt@),
+            self.completed_pop(result, receipt@),
             old(access).private() && result.is_none() ==> receipt@.quiet(),
             result.is_some() ==> {
                 let idx = result.unwrap();
@@ -2214,6 +2272,9 @@ impl FreeIndexStack {
     pub fn pop(&self) -> Option<u32> {
         let head = padded_get(&self.head);
         proof_decl! {
+            let tracked calls = self.lifo.slot_actor_catalog();
+            let tracked invocation = calls.public_call(Operation::IndexPop);
+            let tracked launched = invocation.launch(calls);
             access.project_valid();
             start.project_receipt();
             let ghost initial_access = *access;
@@ -2253,7 +2314,9 @@ impl FreeIndexStack {
                 access.eq_from_parts(initial_access);
                 assert(*access == initial_access);
             }
+            let tracked done = launched.close(calls, if out.is_some() { 1 } else { 0 });
             let tracked receipt = FreeIndexPop {
+                done,
                 popped, custody, removed_at, index: out, bitmap, step: step_opt,
             };
             receipt.project();
@@ -2362,6 +2425,7 @@ impl FreeIndexStack {
         ensures
             final(view)@.contains(old(view)@), self.push_ready(namespace, *start, final(view)@),
             self.pushed(idx, accepted, old(view)@, final(view)@, receipt@),
+            self.completed_push(idx, accepted, receipt@),
             old(access).after_return(*final(access), idx, self.slots(), accepted),
             accepted ==> idx < self.slots(),
             receipt@.checked_out() == if idx < self.slots() { Some(accepted) } else { None },
@@ -2379,6 +2443,8 @@ impl FreeIndexStack {
     )]
     pub fn push<'a>(&'a self, idx: u32) -> bool {
         proof_decl! {
+            let tracked calls = self.lifo.slot_actor_catalog();
+            let tracked invocation = self.begin_return(idx, namespace, access, start, view@);
             access.project_valid();
             start.project_receipt();
             let ghost initial_access = *access;
@@ -2397,7 +2463,8 @@ impl FreeIndexStack {
             return {
                 proof_decl! {
                     initial_access.rebalance_after_return(mid_access, *access, idx, false);
-                    let tracked failed = FreeIndexPush { bitmap, step: step_opt, checked, publication: None };
+                    let tracked done = invocation.close(calls, 0);
+                    let tracked failed = FreeIndexPush { done, bitmap, step: step_opt, checked, publication: None };
                 }
                 proof! { failed.project(); }
                 proof_with! { |= Tracked(failed) }
@@ -2406,7 +2473,9 @@ impl FreeIndexStack {
         }
         let head = padded_get(&self.head);
         proof_decl! {
-            let tracked held = held_opt.tracked_unwrap();
+            let tracked (link, actor, raw) = held_opt.tracked_unwrap();
+            let tracked (launched, reserved_actor) = invocation.authorize_push(calls, actor, idx);
+            let tracked held = (link, reserved_actor, raw);
             let ghost input = held;
             let tracked mut roster_access = access.take_roster();
             let ghost publication;
@@ -2423,7 +2492,8 @@ impl FreeIndexStack {
                     create_open_invariant_credit(), create_open_invariant_credit(), create_open_invariant_credit());
             }
             initial_access.rebalance_after_return(mid_access, *access, idx, true);
-            let tracked result = FreeIndexPush { bitmap, step: step_opt, checked, publication: Some((input, publication)) };
+            let tracked done = launched.close(calls, 1);
+            let tracked result = FreeIndexPush { done, bitmap, step: step_opt, checked, publication: Some((input, publication)) };
         }
         proof! { result.project(); }
         proof_with! { |= Tracked(result) }
@@ -2449,10 +2519,10 @@ impl FreeIndexStack {
                 &&& step.matches_history(mutation.after.hist())
             },
             returned_bit ==> {
-                &&& self.lifo.holds_slot(idx, evidence@.0.unwrap(), ActorPhase::Reserved(idx), final(view)@)
+                &&& self.lifo.holds_slot(idx, evidence@.0.unwrap(), ActorPhase::Outside(idx), final(view)@)
                 &&& evidence@.0.unwrap().0.payload.is_none()
                 &&& slot_custody(evidence@.0.unwrap(), self.link_directory(), self.slot_actor_id(), idx as nat,
-                    ActorPhase::Reserved(idx), final(view)@)
+                    ActorPhase::Outside(idx), final(view)@)
                 &&& owns_write(self.link_directory(), idx as nat, evidence@.0.unwrap().0,
                     evidence@.2@.unwrap().event.load_message_view)
             },

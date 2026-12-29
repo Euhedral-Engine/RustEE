@@ -410,6 +410,7 @@ pub(in crate::pool) ghost struct WordMutation {
 
 /// The reservation is linked to the selector publication and unique bitmap modification step.
 pub tracked struct FreeIndexPush<'a> {
+    pub(in crate::pool) tracked done: crate::pool::banked_lifo::dispatch::progress::InvocationRight,
     pub(in crate::pool) ghost bitmap: Option<WordMutation>,
     pub(in crate::pool) tracked step: Option<log::BitmapStep>,
     pub(in crate::pool) ghost checked: ThreadView,
@@ -523,6 +524,7 @@ impl FreeIndexPush<'_> {
 
 /// Receipt tying a winning stack pop to its unique checkout bit set in the bitmap.
 pub tracked struct FreeIndexPop {
+    pub(in crate::pool) tracked done: crate::pool::banked_lifo::dispatch::progress::InvocationRight,
     pub(in crate::pool) ghost popped: Popped,
     pub(in crate::pool) ghost custody: Option<SlotCustody>,
     pub(in crate::pool) ghost removed_at: ThreadView,

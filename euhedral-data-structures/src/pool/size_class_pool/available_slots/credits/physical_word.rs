@@ -568,7 +568,7 @@ impl PhysicalWord {
                         result.1@->Ok_0.link, final(vs)@)
                     &&& result.1@->Ok_0.link.payload.is_none()
                     &&& result.1@->Ok_0.actors.matches(self.slot_actor_id(),
-                        ActorPhase::Reserved(result.1@->Ok_0.lease.element() as u32))
+                        ActorPhase::Outside(result.1@->Ok_0.lease.element() as u32))
                     &&& result.2@ is None
                 },
                 Err(actual) => {
@@ -629,7 +629,6 @@ impl PhysicalWord {
                     value.seen_after(key.5[idx as int], key.7.0, key.7.1, idx, released_view, vs@);
                     let tracked SlotCustody { word, link, actors } = value;
                     let tracked SlotActors { actor, raw } = actors;
-                    let tracked actor = self.catalog.borrow().reserve(actor.key(), idx as u32, actor);
                     outcome = Ok(SlotCheckout {
                         lease: SlotLease { claim: SlotClaim { token: slot, released_at, released_view }, word },
                         link, actors: SlotActors { actor, raw },

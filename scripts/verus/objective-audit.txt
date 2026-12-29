@@ -223,6 +223,9 @@ euhedral-data-structures/src/pool/banked_lifo/verus/slot_actor_custody.rs Availa
 euhedral-data-structures/src/pool/banked_lifo/verus/slot_actors.rs ClosingRole objective
 euhedral-data-structures/src/pool/banked_lifo/verus/slot_actors.rs ActorPhase objective
 euhedral-data-structures/src/pool/banked_lifo/verus/slot_actors.rs HeadRosterValue objective
+euhedral-data-structures/src/pool/banked_lifo/verus/slot_actors.rs Operation objective
+euhedral-data-structures/src/pool/banked_lifo/verus/slot_actors.rs Invocation objective
+euhedral-data-structures/src/pool/banked_lifo/verus/slot_actors.rs TransferCounts objective
 euhedral-data-structures/src/pool/banked_lifo/verus/slot_actors.rs OrderObservation objective
 euhedral-data-structures/src/pool/banked_lifo/verus/slot_actors.rs RawLane objective
 euhedral-data-structures/src/pool/banked_lifo/verus/slot_actor_roster.rs RosterAccess objective

@@ -275,6 +275,14 @@ impl ValueSlots {
         ensures self.value_locations().len() == self.capacity(),
     {}
 
+    pub(super) open spec fn acquired(&self, idx: u32, checkout: SlotCheckout, view: ThreadView) -> bool {
+        &&& self.owns(idx, checkout.lease)
+        &&& checkout.lease.value_owner().seen(view)
+        &&& view.contains(checkout.lease.released_view())
+        &&& self.owns_link(idx, checkout.link, view)
+        &&& checkout.actors.matches(self.slot_actor_id(), ActorPhase::Outside(idx))
+    }
+
     pub(super) open spec fn checked_out(&self, idx: u32, checkout: SlotCheckout, view: ThreadView) -> bool {
         &&& self.owns(idx, checkout.lease)
         &&& checkout.lease.value_owner().seen(view)
@@ -540,7 +548,7 @@ impl ValueSlots {
             class < CLASSES && result is Ok ==> {
                 &&& admission_witness@.invalid is None
                 &&& admission_witness@.checkout is Some
-                &&& self.checked_out(result->Ok_0, admission_witness@.checkout->Some_0, final(vs)@)
+                &&& self.acquired(result->Ok_0, admission_witness@.checkout->Some_0, final(vs)@)
                 &&& admission_witness@.receipt is Some
                 &&& admission_witness@.receipt->Some_0.instance_id() == self.identity()
                 &&& admission_witness@.receipt->Some_0.element().0 == call.key()

@@ -411,6 +411,9 @@ pub(super) fn default_drains_duplicates_and_preserves_other_classes(
     proof! {
         let (started, updates, admissions, edits) = pool.admission_counts(
             base, &startup, p1_receipt.credit.tracked_borrow());
+        let totals = access.class_transfer_counts(0);
+        assert(totals.published >= totals.withdrawn + 1);
+        assert(totals.published <= totals.startup + totals.returned + totals.unfinished);
         assert(p1_receipt.credit.unwrap().element().1 == started + 1);
         assert(updates == 1 && admissions == 1 && edits <= 2);
     }

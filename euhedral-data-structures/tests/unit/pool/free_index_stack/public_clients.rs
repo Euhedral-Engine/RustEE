@@ -428,6 +428,9 @@ pub(super) fn shared_intervening_checkout_from_two_returns(
         let tracked (mut view, startup, _, permission) = state;
         let tracked start = startup.tracked_unwrap();
         let tracked (mut first_access, second_access_init) = permission.tracked_unwrap().share();
+        // Start a competing return and stop it before its first bitmap operation.
+        let tracked (standby, second_access_init) = second_access_init.share();
+        let tracked pending = stack.begin_return(idx, namespace, &standby, &start, view@);
         let tracked mut second_access = second_access_init;
         let ghost first_in = view@;
         let tracked mut first_receipt;
@@ -437,6 +440,13 @@ pub(super) fn shared_intervening_checkout_from_two_returns(
         stack.push(idx)
     };
     proof_decl! {
+        let ghost counts = stack.during_return(&pending, idx, left, &first_receipt);
+        assert(counts.entered >= 2 && counts.unfinished >= 1 && counts.returned >= 1);
+        assert(counts.published + counts.withdrawn
+            <= 2 * (counts.startup + counts.unfinished + counts.returned));
+        assert(counts.published + counts.withdrawn
+            <= 2 * (stack.startup_limit() + counts.unfinished + counts.returned));
+        assert(first_receipt.done.value().banked == left);
         let ghost first_out = view@;
         let tracked checkout;
     }
