@@ -437,6 +437,32 @@ impl BankedLifo {
         cursor.visit(self.slot_actor_catalog(), observed)
     }
 
+    /// Fund the pin for this retry from the actual delay history. The same
+    /// roster sample covers one proposal if revalidation finds work.
+    pub(in crate::pool::banked_lifo) proof fn retained_visit(
+        tracked &self, tracked head: &LifoHead, tracked cursor: &mut RecordCounter,
+        tracked prefix: &Flights, tracked credit: OpenInvariantCredit, tracked inventory_credit: OpenInvariantCredit,
+    ) -> (tracked grant: (slot_actors::observations, RiseGrant, RiseGrant))
+        requires
+            self.record_allocation_shape(), head.fast.tagged.wf(), self.ordered_prefix(head, *prefix),
+            head.fast.tagged.actor_registration().0 == self.slot_actor_id(),
+            head.fast.tagged.capacity() == self.slot_actor_capacity(),
+            old(cursor).valid(self.slot_actor_id()), old(cursor).used() <= prefix.0.len() + 1,
+            old(cursor).visits() <= retries(*prefix) + 1,
+        ensures
+            grant.0.instance_id() == self.slot_actor_id(),
+            final(cursor).valid(self.slot_actor_id()), final(cursor).index() == old(cursor).index(),
+            final(cursor).used() == old(cursor).used(), final(cursor).visits() == old(cursor).visits() + 1,
+            final(cursor).used() < claim_limit(self.slot_actor_capacity(), grant.0.element().0.len()),
+            grant.1.instance_id() == self.slot_actor_id(), grant.1.count() == 1,
+            grant.2.instance_id() == self.slot_actor_id(), grant.2.count() == 1,
+        opens_invariants [head.fast.tagged.namespace(), self.free_records.inventory_namespace()]
+    {
+        let tracked sample = self.retained_prefix(head, prefix, credit, inventory_credit);
+        let tracked (pin, birth) = self.visit_prefix(cursor, prefix, &sample.1);
+        (sample.1, pin, birth)
+    }
+
     pub(in crate::pool::banked_lifo) proof fn retained_prefix(
         tracked &self, tracked head: &LifoHead, tracked prefix: &Flights,
         tracked credit: OpenInvariantCredit, tracked inventory_credit: OpenInvariantCredit,

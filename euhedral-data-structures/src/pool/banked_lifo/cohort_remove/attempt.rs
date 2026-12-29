@@ -469,7 +469,7 @@ impl BankedLifo {
     }
 
     #[inline(always)]
-    #[verus_verify(rlimit(50))]
+    #[verus_verify(rlimit(35))]
     #[verus_verify(spinoff_prover)]
     #[verus_spec(step =>
         with Tracked(cursor): Tracked<&mut super::super::trusted::slot_actors::RecordCounter>,
@@ -532,9 +532,10 @@ impl BankedLifo {
             self.record_allocation_range(*ready);
             self.epoch_allocation_range(*ready);
             let ghost entered = view@;
-            let tracked accounting = self.retained_prefix(head, prefix, super::super::trusted::create_open_invariant_credit(),
-                super::super::trusted::create_open_invariant_credit());
-            let tracked (pin_grant, birth) = self.visit_prefix(cursor, prefix, &accounting.1);
+            let tracked (observed, pin_grant, birth) = self.retained_visit(
+                head, cursor, prefix, super::super::trusted::create_open_invariant_credit(),
+                super::super::trusted::create_open_invariant_credit(),
+            );
             let tracked previous = self.previous_delay(head, prefix);
             let tracked RetainedPop { mut lifetime, pop, actors, direct, floor, epoch_cell } = state;
             let tracked (actor, idle) = actors;
@@ -753,7 +754,7 @@ impl BankedLifo {
             };
         }
         proof_decl! {
-            let tracked (mut grant, epoch_grant) = cursor.pay(self.slot_actor_catalog(), &accounting.1);
+            let tracked (mut grant, epoch_grant) = cursor.pay(self.slot_actor_catalog(), &observed);
             let tracked commit = if sample_val.debt.is_some() { Some(sample_val.debt.tracked_borrow()) } else { None };
             let tracked counter = read_epoch.1;
             let ghost raw_actor = if id != FIRST_EPOCH { Some(actor.key()) } else { None };
