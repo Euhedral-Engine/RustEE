@@ -60,7 +60,8 @@ use cohort::verus::{chain_at_pair, cohort_record_history, cohort_valid, observed
 
 #[cfg(verus_keep_ghost)]
 use super::trusted::slot_actors::{
-    InitialHeadActors, head_actor_storage, records_order, registered_roster,
+    GateCursor, GateGrant, InitialHeadActors, SlotActorCatalog, TransferCounts, head_actor_storage,
+    records_order, registered_roster,
 };
 
 verus! {
@@ -511,6 +512,45 @@ impl TaggedHead {
 }
 
 impl TaggedHead {
+    /// The current head pays for the visit even if its caller has
+    /// observed only a stale selector or has no later response.
+    pub(super) proof fn passage(
+        tracked &self, tracked mark: &MarkObservation, tracked prior: GateCursor,
+        tracked credit: OpenInvariantCredit,
+    ) -> (tracked result: (GateCursor, GateGrant, SlotActorCatalog, Ghost<TransferCounts>))
+        requires
+            self.wf(), mark.instance_id() == self.history_id(),
+            prior.instance_id() == self.actor_registration().0, prior.value() <= turns::rank(mark.element().1),
+        ensures
+            result.0.instance_id() == prior.instance_id(), result.0.key() == prior.key(),
+            result.0.value() == prior.value() + 1,
+            result.1.instance_id() == prior.instance_id(), result.1.count() == 2,
+            result.2.id() == prior.instance_id(), result.2.capacity() == self.capacity(),
+            result.3@.bounded(), result.0.value() <= turns::rank(mark.element().1) + 1,
+            turns::rank(mark.element().1) <= 4 * (self.capacity() as nat + result.3@.entered) + 1,
+        opens_invariants [self.namespace()]
+    {
+        let key = self.invariant@.constant();
+        let tracked result;
+        open_atomic_invariant_in_proof!(credit => self.invariant.borrow().inner() => contents => {
+            let tracked (((point, (((_, _), ledger), _)), _), (storage, stored)) = &contents;
+            let tracked actors = storage.read(stored);
+            let (at, seen) = mark.element();
+            self.stamp_log.borrow().observed(at, seen, ledger, mark);
+            let tracked reading = actors.0.at_retry(&actors.2);
+            let last = last_of(*point, key.1);
+            reveal(turns::ranked);
+            assert(point.hist().contains_timestamp(at));
+            assert(ledger.value().marks.dom().contains(last));
+            assert(turns::follows(seen, ledger.value().marks[last]));
+            assert(turns::rank(seen) <= 2 * actors.2.value().transfers + 1);
+            let tracked (Tracked(next), Tracked(grant)) =
+                actors.0.passage(prior.key(), prior.value(), reading.element(), &reading, prior);
+            result = (next, grant, actors.0.clone(), Ghost(reading.totals(actors.0)));
+        });
+        result
+    }
+
     pub(super) proof fn progress(
         tracked &self, tracked mark: &MarkObservation, retries: (nat, nat, nat),
         tracked active: &super::dispatch::progress::InvocationRight,

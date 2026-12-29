@@ -436,7 +436,7 @@ impl BankedLifo {
             Tracked(access): Tracked<&mut RosterAccess>, Tracked(counter): Tracked<progress::RecordCounter>
             -> receipt: Tracked<(Option<SlotCustody>, Ghost<Popped>)>
         requires
-            counter.valid(self.slot_actor_id()), counter.used() == 0, counter.visits() == 0,
+            counter.valid(self.slot_actor_id()), counter.used() == 0, counter.visits() == 0, counter.fresh_gate(),
             head.uses(self, link_ns), head.record_operations_ready(self, *ready), head.census_ready(self, *roster),
             old(access).valid(), old(access).id() == self.slot_actor_id(),
             self.storage_ready(*ready), head.inline_visible(initial), old(view)@.contains(initial),
@@ -463,8 +463,12 @@ impl BankedLifo {
     )]
     pub(in crate::pool) fn pop(&self, head: &LifoHead) -> Option<u32> {
         proof_decl! { let tracked selected; }
+        proof_decl! {
+            let tracked mut counter = counter;
+            let tracked ticket = counter.take_gate(self.slot_actor_id());
+        }
         let selection = {
-            proof_with! { Tracked(&mut *view), Ghost(link_ns), Tracked(roster), Tracked(&mut *access) => Tracked(selected) }
+            proof_with! { Tracked(&mut *view), Ghost(link_ns), Tracked(roster), Tracked(&mut *access), Tracked(ticket) => Tracked(selected) }
             self.pop_tagged(head)
         };
         proof_decl! { let ghost readers = selected.2@; }
@@ -524,7 +528,7 @@ impl BankedLifo {
             Tracked(access): Tracked<&mut RosterAccess>, Tracked(counter): Tracked<progress::RecordCounter>
             -> result: Tracked<(Ghost<Pushed<'a>>, super::trusted::tags::MarkObservation)>
         requires
-            counter.valid(self.slot_actor_id()), counter.used() == 0, counter.visits() == 0,
+            counter.valid(self.slot_actor_id()), counter.used() == 0, counter.visits() == 0, counter.fresh_gate(),
             head.uses(self, link_ns), head.record_operations_ready(self, *ready), head.census_ready(self, *roster),
             old(access).valid(), old(access).id() == self.slot_actor_id(),
             self.storage_ready(*ready), head.inline_visible(initial), old(view)@.contains(initial),
@@ -544,8 +548,12 @@ impl BankedLifo {
     )]
     pub(in crate::pool) fn push<'a>(&'a self, head: &LifoHead, slot: u32) {
         proof_decl! { let ghost original = input; let ghost invoked = view@; let tracked selected; }
+        proof_decl! {
+            let tracked mut counter = counter;
+            let tracked ticket = counter.take_gate(self.slot_actor_id());
+        }
         let selection = {
-            proof_with! { Tracked(&mut *view), Ghost(link_ns), Tracked(roster), Tracked(input), Tracked(&mut *access) => Tracked(selected) }
+            proof_with! { Tracked(&mut *view), Ghost(link_ns), Tracked(roster), Tracked(input), Tracked(&mut *access), Tracked(ticket) => Tracked(selected) }
             self.push_tagged(head, slot)
         };
         proof_decl! { let ghost checked = view@; let ghost route = selected.2@; }
@@ -596,9 +604,11 @@ impl BankedLifo {
     #[verus_spec(first =>
         with Tracked(view): Tracked<&mut ViewSeen>, Ghost(link_ns): Ghost<int>, Ghost(initial): Ghost<ThreadView>,
             Tracked(ready): Tracked<&BankedReady>, Tracked(roster): Tracked<&RosterInvariant>,
-            Tracked(access): Tracked<&mut RosterAccess>
+            Tracked(access): Tracked<&mut RosterAccess>,
+            Tracked(ticket): Tracked<super::trusted::slot_actors::GateCursor>
             -> receipt: Tracked<(Option<OwnedChain>, Option<Map<nat, (SlotActor, RawActorRight)>>, Ghost<Detached>)>
         requires
+            ticket.instance_id() == self.slot_actor_id(), ticket.value() == 0,
             head.uses(self, link_ns), head.record_operations_ready(self, *ready), head.census_ready(self, *roster),
             old(access).valid(), old(access).id() == self.slot_actor_id(),
             self.storage_ready(*ready), head.inline_visible(initial), old(view)@.contains(initial),
@@ -630,7 +640,7 @@ impl BankedLifo {
             head.project_cohort_namespace();
             head.project_links(self, link_ns);
             self.record_allocation_range(*ready);
-            let tracked mut counter = turns::Counter::new();
+            let tracked mut counter = turns::Counter::new(ticket);
             let tracked issued;
         }
         let selection = {
@@ -748,9 +758,11 @@ impl BankedLifo {
     #[verus_spec(out =>
         with Tracked(view): Tracked<&mut ViewSeen>, Ghost(link_ns): Ghost<int>,
             Tracked(authority): Tracked<&RosterInvariant>, Tracked(input): Tracked<SlotCustody>,
-            Tracked(access): Tracked<&mut RosterAccess>
+            Tracked(access): Tracked<&mut RosterAccess>,
+            Tracked(ticket): Tracked<super::trusted::slot_actors::GateCursor>
             -> receipt: Tracked<(TaggedStep, Option<SlotCustody>, Ghost<turns::Trace>)>
         requires
+            ticket.instance_id() == self.slot_actor_id(), ticket.value() == 0,
             head.uses(self, link_ns), self.holds_slot(slot, input, ActorPhase::Reserved(slot), old(view)@),
             input.0.attached_to(self.attachment(), slot as nat, head.actor_ordinal(), old(view)@),
             old(access).valid(), old(access).id() == self.slot_actor_id(),
@@ -784,7 +796,7 @@ impl BankedLifo {
             head.project_link(self, slot, link_ns);
             head.project_cohort_namespace();
             let tracked (owner, actor, idle) = input;
-            let tracked mut counter = turns::Counter::new();
+            let tracked mut counter = turns::Counter::new(ticket);
             let tracked issued;
         }
         let node = &self.links[slot as usize];
@@ -806,9 +818,11 @@ impl BankedLifo {
     #[inline]
     #[verus_spec(out =>
         with Tracked(view): Tracked<&mut ViewSeen>, Ghost(link_ns): Ghost<int>, Tracked(authority): Tracked<&RosterInvariant>,
-            Tracked(access): Tracked<&mut RosterAccess>
+            Tracked(access): Tracked<&mut RosterAccess>,
+            Tracked(ticket): Tracked<super::trusted::slot_actors::GateCursor>
             -> receipt: Tracked<(TaggedStep, Option<SlotCustody>, Ghost<super::banks::counts::ReaderHistory>)>
         requires
+            ticket.instance_id() == self.slot_actor_id(), ticket.value() == 0,
             head.uses(self, link_ns),
             old(access).valid(), old(access).id() == self.slot_actor_id(),
             authority.constant() == (self.slot_actor_id(), self.capacity()), authority.namespace() != head.cohort_namespace(),
@@ -843,7 +857,7 @@ impl BankedLifo {
             head.project_links(self, link_ns);
             head.project_cohort_namespace();
             let tracked mut ledger = super::banks::counts::Ledger::new();
-            let tracked mut counter = turns::Counter::new();
+            let tracked mut counter = turns::Counter::new(ticket);
             let tracked issued;
         }
         let result = {

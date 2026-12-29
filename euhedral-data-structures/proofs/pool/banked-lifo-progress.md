@@ -300,6 +300,51 @@ entrants, including suspended ones.
 The count bound does not establish that a selector eventually stops
 changing.
 
+## Reader retries across selector changes
+
+The [dispatch cursor](../../src/pool/banked_lifo/verus/slot_actors.rs)
+also bounds reader interference without an assumed stable suffix.
+For a pool of capacity `C`, let `N` include every call entered in
+the same catalog by the relevant read. At each tagged attempt the
+[head guard](../../src/pool/banked_lifo/tagged.rs) compares the
+observed selector rank with its current transfer count. At most
+`C + N` publications and as many removals can have occurred. The
+selector's rank is at most twice their sum plus one. A worker
+can begin one attempt before any change. The cursor therefore
+advances at most `4*(C + N) + 2` times per dispatch.
+
+A visit can try to open up to two banks or try to enter one bank.
+Repeated count failures within a visit keep the same permission.
+A successful opening or increment spends it, even if the worker
+then loses a selector comparison or pauses. Each gate retains
+the payment through every later closure, departure and reopening.
+From construction onward, the number of physical updates plus
+the remaining readers plus one if open is at most one plus twice
+the gate's payments. Closing or leaving uses a unit already held
+there. The initial unit allows the first bank to start open.
+
+The [ordered comparisons](../../src/pool/banked_lifo/banks/proof/verus/counts.rs)
+of one checkout each require a different update of that gate.
+A failed comparison may read an older value. Its timestamp still
+fits the physical prefix at that gate's catalog read. Through each
+failure the checkout's failed comparisons on this gate are at most
+
+```
+1 + 4*N*(4*(C + N) + 2)
+```
+
+For example, with capacity 70 and at most two unfinished calls at
+the read, a prefix above 6,041 failures requires at least four
+cumulative responses. Both banks use this bound independently.
+Their observations need not describe the same moment.
+
+The [shared caller](../../tests/unit/pool/free_index_stack/public_clients.rs)
+uses an externally supplied stack with permission for other workers to
+run. It checks the implications for either bank and for a selected pin
+attempt on both operations. The physical comparison branches establish
+the bounds even if the caller never gets this far. The example does
+not require a schedule that forces a particular number of failures.
+
 ## Record pins across proposals
 
 A [pin attempt](../../src/pool/banked_lifo/pin.rs) starts from a
@@ -471,8 +516,9 @@ interference ends.
   same history. The selector bound counts changes across freezes
   and activations using the active edits in the supplied prefix.
   A suspended reader can prevent reuse of a bank. The fallback
-  does not wait for that reader. The reader count bound applies
-  during a continuous opening when the selector stays stable.
+  does not wait for that reader. Stable-selector traffic gives
+  a tighter bound within a continuous opening. The gate's physical
+  payments also bound losses across changes and stale observations.
 * [Pinning](../../src/pool/banked_lifo/pin.rs) retries a failed
   `try_pin_record` comparison. Each failure consumes a strictly later
   count observation. Once the count stops changing, only finitely many

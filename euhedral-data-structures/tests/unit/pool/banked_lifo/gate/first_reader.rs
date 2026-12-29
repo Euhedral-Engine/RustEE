@@ -21,7 +21,7 @@ use vstd::tokens::InstanceId;
 pub(super) fn first_reader_uses_one_entry() -> bool {
     proof_decl! { let tracked started; let tracked mut view = initial; }
     let gate = {
-        proof_with! { Ghost(ns), Ghost((head.0, head.1, 0u32)), Ghost(true) => Tracked(started) }
+        proof_with! { Ghost(ns), Ghost((head.0, head.1, 0u32)), Ghost(true), Ghost(None) => Tracked(started) }
         BankGate::new(false)
     };
     proof_decl! { let tracked read; }
@@ -41,7 +41,7 @@ pub(super) fn first_reader_uses_one_entry() -> bool {
         gate.load()
     };
     let result = {
-        proof_with! { Tracked(&mut view), Tracked(&read), Tracked(Some(started.1)), Tracked(None), Tracked(&mut ledger) => Tracked(receipt) }
+        proof_with! { Tracked(&mut view), Tracked(&read), Tracked(Some(started.1)), Tracked(None), Tracked(&mut ledger), Tracked(None), Tracked(None) => Tracked(receipt) }
         gate.try_enter(observed)
     };
     proof! {
@@ -62,7 +62,7 @@ pub(super) fn first_reader_uses_one_entry() -> bool {
     let reader = result.unwrap();
     proof_decl! { let tracked departed; let tracked failed; let tracked live = reader.lease(); }
     let lost = {
-        proof_with! { Tracked(&mut contender), Tracked(&stale), Tracked(None), Tracked(Some(live)), Tracked(&mut second) => Tracked(failed) }
+        proof_with! { Tracked(&mut contender), Tracked(&stale), Tracked(None), Tracked(Some(live)), Tracked(&mut second), Tracked(None), Tracked(None) => Tracked(failed) }
         gate.try_enter(prior)
     };
     proof! {

@@ -39,7 +39,9 @@ euhedral_weak_memory::objective_tokens!(slot_actors {
     funding,
     epoch_grants,
     visits,
-    rises
+    rises,
+    passages,
+    gate_grants
 });
 
 verus! {
@@ -152,6 +154,26 @@ impl TransferCounts {
         }
     }
 
+    /// Each pass may try two banks. A successful opening or entry
+    /// also pays for its matching closure or exit.
+    pub open spec fn gate_bound(capacity: u32, entries: nat) -> nat {
+        1 + 4 * entries * passage_limit(capacity, entries)
+    }
+
+    pub proof fn gate_returns(self, capacity: u32, width: nat, limit: nat)
+        requires self.bounded(), self.unfinished <= width,
+        ensures Self::gate_bound(capacity, self.entered) > Self::gate_bound(capacity, width + limit)
+            ==> self.returned > limit,
+    {
+        if self.returned <= limit {
+            let a = self.entered;
+            let b = width + limit;
+            let x = passage_limit(capacity, a);
+            let y = passage_limit(capacity, b);
+            assert(4 * a * x <= 4 * b * y) by(nonlinear_arith) requires a <= b, x <= y;
+        }
+    }
+
     /// Width counts pending public calls, including reentrant work.
     pub proof fn force_returns(self, width: nat, limit: nat)
         requires self.bounded(), self.unfinished <= width,
@@ -173,6 +195,13 @@ pub open spec fn numbered(rows: Operations) -> bool {
 /// number of earlier retries that consumed a physical root change.
 pub open spec fn claim_limit(capacity: u32, entries: nat) -> nat {
     (5 * capacity + 3 + 4 * entries) as nat
+}
+
+/// One opening or reader episode per selector change, and one before
+/// the first change. The selector can change twice per transfer and
+/// once more to enter the fallback representation.
+pub open spec fn passage_limit(capacity: u32, entered: nat) -> nat {
+    4 * (capacity as nat + entered) + 2
 }
 
 /// A pop can enter the proposal path once at admission, then again in
@@ -598,6 +627,10 @@ tokenized_state_machine! {
             pub visits: Map<nat, nat>,
             #[sharding(count)]
             pub rises: nat,
+            #[sharding(map)]
+            pub passages: Map<nat, nat>,
+            #[sharding(count)]
+            pub gate_grants: nat,
         }
 
         #[invariant]
@@ -610,6 +643,10 @@ tokenized_state_machine! {
             &&& self.funding == issued(self.positions, self.invocations.len())
             &&& self.epoch_grants == self.funding
             &&& self.rises == 2 * issued(self.visits, self.invocations.len())
+            &&& self.gate_grants == 2 * issued(self.passages, self.invocations.len())
+            &&& self.passages.dom() == self.positions.dom()
+            &&& forall|id: nat| #[trigger] self.passages.dom().contains(id)
+                ==> self.passages[id] <= passage_limit(self.capacity, self.invocations.len())
             &&& self.visits.dom() == self.positions.dom()
             &&& forall|id: nat| #[trigger] self.visits.dom().contains(id)
                 ==> self.visits[id] <= visit_limit(self.capacity, self.invocations.len())
@@ -811,6 +848,8 @@ tokenized_state_machine! {
                 init epoch_grants = 0;
                 init visits = Map::empty();
                 init rises = 0;
+                init passages = Map::empty();
+                init gate_grants = 0;
                 init seeded = Set::empty();
                 init funded = Set::empty();
                 init ready_to_publish = Set::empty();
@@ -844,6 +883,7 @@ tokenized_state_machine! {
                 add invocations += [id => call.dispatched()];
                 add positions += [id => 0nat];
                 add visits += [id => 0nat];
+                add passages += [id => 0nat];
             }
         }
 
@@ -856,6 +896,7 @@ tokenized_state_machine! {
                 add invocations += [id => call.authorized(slot)];
                 add positions += [id => 0nat];
                 add visits += [id => 0nat];
+                add passages += [id => 0nat];
                 remove actors -= [actor => ActorPhase::Outside(slot)];
                 add actors += [actor => ActorPhase::Reserved(slot)];
                 update ready_to_publish = pre.ready_to_publish.insert(actor);
@@ -868,6 +909,7 @@ tokenized_state_machine! {
             assert(!pre.positions.dom().contains(id));
             charge_difference(pre.positions, pre.invocations.len(), id, 0);
             charge_difference(pre.visits, pre.invocations.len(), id, 0);
+            charge_difference(pre.passages, pre.invocations.len(), id, 0);
             assert(post.actors.dom() =~= pre.actors.dom());
             assert(post.invocations.dom() =~= pre.invocations.dom());
         }
@@ -897,6 +939,23 @@ tokenized_state_machine! {
             assert(post.visits =~= pre.visits.insert(id, ordinal + 1));
             more_visits(pre.capacity, observed.0.len(), pre.invocations.len());
             charge_difference(pre.visits, pre.invocations.len(), id, ordinal + 1);
+        }
+
+        transition! {
+            passage(id: nat, ordinal: nat, observed: (Operations, nat, nat, nat)) {
+                have observations >= set { observed };
+                require ordinal < passage_limit(pre.capacity, observed.0.len());
+                remove passages -= [id => ordinal];
+                add passages += [id => ordinal + 1];
+                add gate_grants += (2);
+            }
+        }
+
+        #[inductive(passage)]
+        fn passage_inductive(pre: Self, post: Self, id: nat, ordinal: nat, observed: (Operations, nat, nat, nat)) {
+            assert(pre.invocations.dom().contains(id));
+            assert(post.passages =~= pre.passages.insert(id, ordinal + 1));
+            charge_difference(pre.passages, pre.invocations.len(), id, ordinal + 1);
         }
 
         transition! {
@@ -985,6 +1044,28 @@ tokenized_state_machine! {
             }
         }
 
+        transition! {
+            inspect_gate_grants(amount: nat, prior: (Operations, nat, nat, nat)) {
+                have observations >= set { prior };
+                have gate_grants >= (amount);
+                birds_eye let rows = pre.invocations;
+                assert numbered(rows);
+                assert prior.0.len() <= rows.len();
+                assert amount <= 2 * (rows.len() * passage_limit(pre.capacity, rows.len())) by {
+                    funding_limit(pre.passages, rows.len(), passage_limit(pre.capacity, rows.len()));
+                };
+                birds_eye let added = pre.publications;
+                birds_eye let removed = pre.removals;
+                birds_eye let starts = pre.seeded.len();
+                assert prior.3 <= starts;
+                assert removed <= added && starts <= 1;
+                assert added <= starts * (pre.capacity as nat) + rows.len() by {
+                    lemma_len_subset(pre.funded, rows.dom());
+                };
+                add observations (union)= set { (rows, added, removed, starts) };
+            }
+        }
+
         #[inductive(charge)]
         fn charge_inductive(pre: Self, post: Self, id: nat, position: nat, observed: (Operations, nat, nat, nat)) {
             assert(pre.invocations.dom().contains(id));
@@ -1007,6 +1088,9 @@ tokenized_state_machine! {
 
         #[inductive(inspect_rises)]
         fn inspect_rises_inductive(pre: Self, post: Self, amount: nat, prior: (Operations, nat, nat, nat)) {}
+
+        #[inductive(inspect_gate_grants)]
+        fn inspect_gate_grants_inductive(pre: Self, post: Self, amount: nat, prior: (Operations, nat, nat, nat)) {}
 
         transition! {
             inspect() {
@@ -1147,6 +1231,7 @@ tokenized_state_machine! {
             assert(issued(post.positions, post.invocations.len()) == pre.funding);
             more_visits(pre.capacity, pre.invocations.len(), post.invocations.len());
             assert(2 * issued(post.visits, post.invocations.len()) == pre.rises);
+            assert(2 * issued(post.passages, post.invocations.len()) == pre.gate_grants);
             assert(numbered(post.invocations));
         }
 
@@ -1158,6 +1243,7 @@ tokenized_state_machine! {
             assert(issued(post.positions, post.invocations.len()) == pre.funding);
             more_visits(pre.capacity, pre.invocations.len(), post.invocations.len());
             assert(2 * issued(post.visits, post.invocations.len()) == pre.rises);
+            assert(2 * issued(post.passages, post.invocations.len()) == pre.gate_grants);
             assert(numbered(post.invocations));
         }
 
@@ -1166,6 +1252,7 @@ tokenized_state_machine! {
             assert(!pre.positions.dom().contains(id));
             charge_difference(pre.positions, pre.invocations.len(), id, 0);
             charge_difference(pre.visits, pre.invocations.len(), id, 0);
+            charge_difference(pre.passages, pre.invocations.len(), id, 0);
             assert(post.invocations.dom() =~= pre.invocations.dom());
         }
 
@@ -2568,6 +2655,8 @@ impl slot_actors::observations {
 
 pub(in crate::pool::banked_lifo) type RecordGrant = slot_actors::funding;
 pub(in crate::pool::banked_lifo) type EpochGrant = slot_actors::epoch_grants;
+pub(in crate::pool::banked_lifo) type GateGrant = slot_actors::gate_grants;
+pub(in crate::pool) type GateCursor = slot_actors::passages;
 pub(in crate::pool::banked_lifo) type RiseGrant = slot_actors::rises;
 pub(in crate::pool::banked_lifo) type PaidActor = (SlotActor, RecordGrant);
 pub(in crate::pool::banked_lifo) type BitmapFunding = (Option<PaidActor>, Option<EpochGrant>, SlotActorCatalog);
@@ -2577,6 +2666,7 @@ pub(in crate::pool::banked_lifo) type BitmapFunding = (Option<PaidActor>, Option
 pub(in crate::pool) tracked struct RecordCounter {
     tracked position: Option<slot_actors::positions>,
     tracked visit: Option<slot_actors::visits>,
+    tracked gate: Option<slot_actors::passages>,
 }
 
 impl RecordCounter {
@@ -2592,6 +2682,24 @@ impl RecordCounter {
 
     pub(in crate::pool) closed spec fn used(self) -> nat {
         self.position.unwrap().value()
+    }
+
+    pub(in crate::pool) closed spec fn fresh_gate(self) -> bool {
+        &&& self.gate.is_some()
+        &&& self.gate.unwrap().instance_id() == self.position.unwrap().instance_id()
+        &&& self.gate.unwrap().key() == self.index()
+        &&& self.gate.unwrap().value() == 0
+    }
+
+    pub(in crate::pool) proof fn take_gate(tracked &mut self, id: InstanceId)
+        -> (tracked cursor: slot_actors::passages)
+        requires old(self).valid(id), old(self).fresh_gate(),
+        ensures
+            final(self).valid(id), final(self).index() == old(self).index(),
+            final(self).used() == old(self).used(), final(self).visits() == old(self).visits(),
+            cursor.instance_id() == id, cursor.key() == old(self).index(), cursor.value() == 0,
+    {
+        self.gate.tracked_take()
     }
 
     pub(in crate::pool) closed spec fn visits(self) -> nat {
@@ -2711,6 +2819,19 @@ impl slot_actors::Instance {
 }
 
 impl slot_actors::Instance {
+    pub(in crate::pool::banked_lifo) proof fn gate_payment(
+        tracked &self, tracked supply: &GateGrant,
+    ) -> (counts: TransferCounts)
+        requires supply.instance_id() == self.id(),
+        ensures counts.bounded(), supply.count() <= 2 * (counts.entered * passage_limit(self.capacity(), counts.entered)),
+    {
+        let tracked prior = self.inspect().1.get();
+        let tracked observed = self.inspect_gate_grants(supply.count(), prior.element(), &prior, supply).1.get();
+        invocation_counts(observed.element().0);
+        cap_initial(observed.element().3, 1, self.capacity() as nat);
+        observed.totals(*self)
+    }
+
     pub(in crate::pool::banked_lifo) proof fn payment(
         tracked &self, tracked supply: &RiseGrant,
     ) -> (counts: TransferCounts)
@@ -2899,11 +3020,11 @@ impl slot_actors::invocations {
             paid.0.value() == self.value().authorized(slot),
             paid.1.instance_id() == catalog.id(), paid.1.key() == actor.key(),
             paid.1.value() == ActorPhase::Reserved(slot),
-            paid.2.valid(catalog.id()), paid.2.index() == self.key(), paid.2.used() == 0, paid.2.visits() == 0,
+            paid.2.valid(catalog.id()), paid.2.index() == self.key(), paid.2.used() == 0, paid.2.visits() == 0, paid.2.fresh_gate(),
     {
-        let tracked (Tracked(reserved), Tracked(launched), Tracked(position), Tracked(visit)) =
+        let tracked (Tracked(reserved), Tracked(launched), Tracked(position), Tracked(visit), Tracked(gate)) =
             catalog.authorize(actor.key(), slot, self.key(), self.value(), actor, self);
-        (launched, reserved, RecordCounter { position: Some(position), visit: Some(visit) })
+        (launched, reserved, RecordCounter { position: Some(position), visit: Some(visit), gate: Some(gate) })
     }
 
     pub(in crate::pool) proof fn launch(
@@ -2913,10 +3034,10 @@ impl slot_actors::invocations {
         ensures
             active.0.instance_id() == catalog.id(), active.0.key() == self.key(),
             active.0.value() == self.value().dispatched(),
-            active.1.valid(catalog.id()), active.1.index() == self.key(), active.1.used() == 0, active.1.visits() == 0,
+            active.1.valid(catalog.id()), active.1.index() == self.key(), active.1.used() == 0, active.1.visits() == 0, active.1.fresh_gate(),
     {
-        let tracked (Tracked(call), Tracked(position), Tracked(visit)) = catalog.dispatch(self.key(), self.value(), self);
-        (call, RecordCounter { position: Some(position), visit: Some(visit) })
+        let tracked (Tracked(call), Tracked(position), Tracked(visit), Tracked(gate)) = catalog.dispatch(self.key(), self.value(), self);
+        (call, RecordCounter { position: Some(position), visit: Some(visit), gate: Some(gate) })
     }
 
     pub(in crate::pool) proof fn close(
