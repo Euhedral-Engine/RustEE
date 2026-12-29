@@ -1251,6 +1251,7 @@ fn a_reserved_alias_takes_the_visible_publication_then_shares_the_claim() {
         let tracked publication = acquired.spsc_publication(&handle, seen, view@);
         publication.agrees_with(&enq);
         assert(front == Some(73u64) && held.unwrap()[0].published() == 0);
+        assert(history.events() == seq![Dispatch::Peek { peek_handle: handle, peek_result: front }]);
         assert(view@.contains(enq.published_view()));
         let ghost seen = view@;
         let tracked receipt;
@@ -1401,6 +1402,9 @@ fn a_reserved_clone_returns_the_successor_head_only_for_the_winning_partition() 
         assert(first.unavailable() && lookups.0.len() >= 2);
         assert(peeks[1].0.item == Some(91u64));
         assert(found == Some(true) && lookups.0.len() == 2);
+        assert(consume.events().skip(0) =~= consume.events());
+        assert(consume.events()[0] == Dispatch::Peek { peek_handle: handles[0], peek_result: None });
+        assert(consume.events()[1] == Dispatch::Peek { peek_handle: handles[1], peek_result: Some(91u64) });
         assert(held.unwrap()[0].published() == 0 && held.unwrap()[1].published() == 0);
         assert(held.unwrap()[2] == initial[2]);
         let tracked (winner, Ghost(after)) = peeks.tracked_remove(1);
@@ -1594,6 +1598,9 @@ fn both_partition_peeks_preserve_the_single_writer_release_until_poll() {
         }
         visit.spsc.tracked_borrow().agrees_with(&enq);
         assert(peeked matches Some(v) && *v == 73u64);
+        let ghost winner = Dispatch::Peek { peek_handle: consumer.consumer_partitions()[0], peek_result: Some(73u64) };
+        assert(consume.events().skip(0) =~= consume.events());
+        assert(consume.events()[0] == winner && consume.events()[1] == winner);
         let tracked retained = borrowed.tracked_unwrap().spsc.tracked_unwrap();
         retained.agrees_with(&enq);
         assert(retained.ticket() == 0 && retained.item() == 73);
@@ -1619,11 +1626,23 @@ fn both_partition_peeks_preserve_the_single_writer_release_until_poll() {
         proof_with! { Tracked(&mut view), Tracked(&mut consume), Tracked(None) => (_, Tracked(receipt)) }
         consumer.poll_partition(0)
     };
-    proof! {
+    proof_decl! {
         let tracked visit = receipt.tracked_unwrap();
         parked.spsc_attached_later(seen, visit.before);
         retained.agrees_with_dequeue(visit.spsc.tracked_borrow());
         assert(item == Some(73u64) && consumer.live_consumers()[0].spsc_ticket() == 1);
+        let ghost first = consumer.live_consumers()[0];
+        let ghost before = consumer.checkout_view();
+        let tracked reads;
+    }
+    let _next = {
+        proof_with! { Tracked(&view), Tracked(&mut consume), Tracked(None) => (_, Tracked(reads), _) }
+        consumer.peek()
+    };
+    proof! {
+        first.spsc_attached_later(before, reads[0].0.before);
+        assert(consumer.live_consumers()[0].spsc_attached_at(consumer.checkout_view()));
+        assert(consumer.live_consumers()[0].spsc_ticket() == 1);
     }
 }
 
@@ -1704,6 +1723,14 @@ fn a_partition_borrow_projects_the_visible_winner_into_the_next_poll() {
         assert(visits[1].0.item == Some(42u64));
         assert(lookups.0.len() == 2 && !visits.contains_key(2));
         assert(peeked matches Some(v) && *v == 42u64);
+        let ghost winner = Dispatch::Peek { peek_handle: consumer.consumer_partitions()[1], peek_result: Some(42u64) };
+        assert(consume.events().skip(0) =~= consume.events());
+        assert(consume.events()[1] == winner && consume.events()[2] == winner);
+        consumer.same_partition_consumer(&initial, 0);
+        let ghost missed = consumer.live_consumers()[0];
+        missed.same_handle_preserves_consumer(&before[0], &queue.configured()[0]);
+        mp.sessions[0].bind_consumer(&queue.configured()[0], &missed);
+        assert(missed.mp_attached_at(consumer.checkout_view()) && missed.mp_consumed() == 0);
         assert(borrowed.unwrap().read.unwrap().position() == Some(0int));
         let tracked hit = borrowed.tracked_unwrap();
         let ghost after = consumer.checkout_view();
@@ -1722,9 +1749,39 @@ fn a_partition_borrow_projects_the_visible_winner_into_the_next_poll() {
         => (_, Tracked(receipt)) }
         consumer.poll_partition(1)
     };
-    proof! {
+    proof_decl! {
         assert(item == Some(42u64));
         assert(receipt.unwrap().mp.unwrap().position() == 0);
         assert(consumer.live_consumers()[1].mp_consumed() == 1);
+        missed.mp_attached_later(after, consumer.checkout_view());
+        let ghost first_offer = view@;
+        let tracked second;
+    }
+    let sent_later = {
+        proof_with! { Tracked(&mut produce), Tracked(&mut mp), Tracked(&mut view) => (_, Tracked(second)) }
+        producer.offer_to(0, 19)
+    };
+    proof_decl! {
+        assert(sent_later == Ok(()));
+        let tracked offered = second.tracked_unwrap();
+        let tracked session = mp.sessions.tracked_borrow(0);
+        let tracked head = heads.heads.tracked_borrow(0);
+        ThreadView::contains_trans(view@, first_offer, start);
+        session.consumer_head_ready_monotonic(head, start, view@);
+        session.offer_position_budget_bound(
+            create_open_invariant_credit(), head, mp.budgets.tracked_borrow(0), &offered, 19u64, view@,
+        );
+        ThreadView::contains_refl(view@);
+        session.visible_offer(&missed, &offered, 19u64, view@);
+        assert(consumer.visible_entry(0, Some(&offered), view@));
+        let tracked next;
+    }
+    let later = {
+        proof_with! { Tracked(&mut view), Tracked(&mut consume), Tracked(Some(&offered))
+        => (_, Tracked(next)) }
+        consumer.poll_partition(0)
+    };
+    proof! {
+        assert(later == Some(19u64) && next.unwrap().mp.unwrap().position() == 0);
     }
 }

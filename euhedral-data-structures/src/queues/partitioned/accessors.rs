@@ -296,6 +296,15 @@ pub open spec fn lookup_effects<P, T>(lookups: Seq<Lookup<P>>, actions: Seq<Disp
         lookup_effect(#[trigger] actions[i], lookups[i].1, lookups[i].2)
 }
 
+/// The history stores the item read from the queue, independently of the
+/// callback result or a later borrow of the winner.
+pub open spec fn lookup_payloads<P, T, S: SlotStorage<T>>(
+    lookups: Seq<Lookup<P>>, actions: Seq<Dispatch<P, T>>, visits: Map<int, PeekVisit<T, S>>,
+) -> bool {
+    forall |i: int| #![trigger actions[i]] #![trigger visits[i]] 0 <= i < lookups.len() ==>
+        actions[i] == Dispatch::Peek { peek_handle: lookups[i].1, peek_result: visits[i].0.item }
+}
+
 pub open spec fn read_scan_effect<P, T>(
     lookups: Seq<Lookup<P>>,
     read: ReadObservation<P, T>,
@@ -414,6 +423,10 @@ impl<T, S: SlotStorage<T>> PartitionedConsumer<T, Single, S> {
             &&& visit.item.is_some() == lookups[i].2
             &&& visit.observed(&self.live_consumers()[i], visits[i].1@, entry(fronts, i))
             &&& visit.retained(&self.live_consumers()[i], &next.live_consumers()[i])
+            &&& (self.live_consumers()[i].spsc_attached_at(visit.before)
+                ==> next.live_consumers()[i].spsc_attached_at(next.checkout_view()))
+            &&& (self.live_consumers()[i].mp_attached_at(visit.before)
+                ==> next.live_consumers()[i].mp_attached_at(next.checkout_view()))
         }
     }
 
@@ -494,6 +507,20 @@ impl<T, S: SlotStorage<T>> PartitionedConsumer<T, Single, S> {
             assert forall |j: int| 0 <= j < lookups.len() implies
                 next.checkout_view().contains(#[trigger] visits[j].1@) by {
                 ThreadView::contains_trans(next.checkout_view(), held.checkout_view(), visits[j].1@);
+            }
+            assert forall |j: int| 0 <= j < i implies {
+                let prior = self.live_consumers()[j];
+                let at = (#[trigger] visits[j]).0.before;
+                &&& (prior.spsc_attached_at(at) ==> next.live_consumers()[j].spsc_attached_at(next.checkout_view()))
+                &&& (prior.mp_attached_at(at) ==> next.live_consumers()[j].mp_attached_at(next.checkout_view()))
+            } by {
+                let handle = &held.live_consumers()[j];
+                if handle.spsc_attached_at(held.checkout_view()) {
+                    handle.spsc_attached_later(held.checkout_view(), next.checkout_view());
+                }
+                if handle.mp_attached_at(held.checkout_view()) {
+                    handle.mp_attached_later(held.checkout_view(), next.checkout_view());
+                }
             }
         }
     }
@@ -595,6 +622,7 @@ impl<T, S: SlotStorage<T>> PartitionedConsumer<T, Single, S> {
             final(history).matches(old(history).identity(), old(history).handles()),
             old(history).events().len() <= final(history).events().len(),
             final(history).events().take(old(history).events().len() as int) == old(history).events(),
+            lookup_payloads(observation@.0, final(history).events().skip(old(history).events().len() as int), visits@),
             read_scan_effect(
                 observation@.0,
                 observation@.1,
@@ -661,6 +689,7 @@ impl<T, S: SlotStorage<T>> PartitionedConsumer<T, Single, S> {
             final(history).matches(old(history).identity(), old(history).handles()),
             old(history).events().len() <= final(history).events().len(),
             final(history).events().take(old(history).events().len() as int) == old(history).events(),
+            lookup_payloads(lookups@, final(history).events().skip(old(history).events().len() as int), visits@),
             lookup_effects(lookups@, final(history).events().skip(old(history).events().len() as int)),
             first_match(old(self).consumer_partitions(), lookups@, found.is_some()),
             found is Some ==> found.unwrap() + 1 == lookups@.len()
@@ -699,6 +728,7 @@ impl<T, S: SlotStorage<T>> PartitionedConsumer<T, Single, S> {
                 history.events().take(initial.len() as int) == initial,
                 initial.len() <= history.events().len(),
                 lookup_effects(lookups, history.events().skip(initial.len() as int)),
+                lookup_payloads(lookups, history.events().skip(initial.len() as int), visits),
                 index == lookups.len() <= len,
                 self.consumer_partitions() == configured,
                 configured == old(self).consumer_partitions(),
@@ -728,6 +758,21 @@ impl<T, S: SlotStorage<T>> PartitionedConsumer<T, Single, S> {
                     assert forall |i: int| 0 <= i < index implies
                         self.checkout_view().contains(#[trigger] visits[i].1@) by {
                         ThreadView::contains_trans(self.checkout_view(), iter_view, prior[i].1@);
+                    }
+                    assert forall |i: int| 0 <= i < index implies {
+                        let handle = &self.live_consumers()[i];
+                        let entered = (#[trigger] visits[i]).0.before;
+                        let orig = &old(self).live_consumers()[i];
+                        &&& (orig.spsc_attached_at(entered) ==> handle.spsc_attached_at(self.checkout_view()))
+                        &&& (orig.mp_attached_at(entered) ==> handle.mp_attached_at(self.checkout_view()))
+                    } by {
+                        let handle = &self.live_consumers()[i];
+                        if handle.spsc_attached_at(iter_view) {
+                            handle.spsc_attached_later(iter_view, self.checkout_view());
+                        }
+                        if handle.mp_attached_at(iter_view) {
+                            handle.mp_attached_later(iter_view, self.checkout_view());
+                        }
                     }
                     lookups = lookups.push((index, observed.unwrap().0, available));
                     peek_append_frame(initial, before, peek_effect(observed));
@@ -977,6 +1022,9 @@ impl<T, S: SlotStorage<T>> PartitionedConsumer<T, Multi, S> {
             final(history).matches(self.dispatch_identity(), self.consumer_partitions()),
             old(history).events().len() <= final(history).events().len(),
             final(history).events().take(old(history).events().len() as int) == old(history).events(),
+            receipt@ matches Some(visit) ==> final(history).events() == old(history).events().push(Dispatch::Peek {
+                peek_handle: self.consumer_partitions()[partition as int], peek_result: visit.item,
+            }),
             callback_effect(
                 erase_callback(observation@),
                 final(history).events().skip(old(history).events().len() as int),
@@ -1057,6 +1105,7 @@ impl<T, S: SlotStorage<T>> PartitionedConsumer<T, Multi, S> {
             final(history).matches(self.dispatch_identity(), self.consumer_partitions()),
             old(history).events().len() <= final(history).events().len(),
             final(history).events().take(old(history).events().len() as int) == old(history).events(),
+            lookup_payloads(observation@.0, final(history).events().skip(old(history).events().len() as int), visits@),
             lookup_effects(observation@.0, final(history).events().skip(old(history).events().len() as int)),
             first_match(self.consumer_partitions(), observation@.0, value.is_some()),
             observation@.1 == look,
@@ -1083,6 +1132,7 @@ impl<T, S: SlotStorage<T>> PartitionedConsumer<T, Multi, S> {
                 history.events().take(initial.len() as int) == initial,
                 initial.len() <= history.events().len(),
                 lookup_effects(lookups, history.events().skip(initial.len() as int)),
+                lookup_payloads(lookups, history.events().skip(initial.len() as int), visits),
                 lookups.len() <= configured.len(),
                 configured.len() <= usize::MAX,
                 IteratorSpec::obeys_prophetic_iter_laws(&iter),
@@ -1262,6 +1312,7 @@ impl<T, S: SlotStorage<T>> PartitionedConsumer<T, Single, S> {
             final(history).matches(old(history).identity(), old(history).handles()),
             old(history).events().len() <= final(history).events().len(),
             final(history).events().take(old(history).events().len() as int) == old(history).events(),
+            lookup_payloads(out.0@.0, final(history).events().skip(old(history).events().len() as int), out.1@),
             read_scan_effect(out.0@.0, out.0@.1, final(history).events().skip(old(history).events().len() as int)),
             first_match(old(self).consumer_partitions(), out.0@.0, out.0@.1.is_some()),
             out.0@.1 is Some ==> out.0@.1.unwrap().0 == out.0@.0.last().1,
@@ -1303,6 +1354,9 @@ impl<T, S: SlotStorage<T>> PartitionedConsumer<T, Multi, S> {
             final(history).matches(self.dispatch_identity(), self.consumer_partitions()),
             old(history).events().len() <= final(history).events().len(),
             final(history).events().take(old(history).events().len() as int) == old(history).events(),
+            out.1@ matches Some(visit) ==> final(history).events() == old(history).events().push(Dispatch::Peek {
+                peek_handle: self.consumer_partitions()[partition as int], peek_result: visit.item,
+            }),
             callback_effect(out.0@, final(history).events().skip(old(history).events().len() as int)),
             selected_consumer(self.consumer_partitions(), partition, lookup_consumer(out.0@)),
             observed_callback(out.0@, look, value),
@@ -1351,6 +1405,7 @@ impl<T, S: SlotStorage<T>> PartitionedConsumer<T, Multi, S> {
             final(history).matches(self.dispatch_identity(), self.consumer_partitions()),
             old(history).events().len() <= final(history).events().len(),
             final(history).events().take(old(history).events().len() as int) == old(history).events(),
+            lookup_payloads(out.0@.0, final(history).events().skip(old(history).events().len() as int), out.1@),
             lookup_effects(out.0@.0, final(history).events().skip(old(history).events().len() as int)),
             first_match(self.consumer_partitions(), out.0@.0, value.is_some()),
             out.0@.1 == callback_identity(look),
