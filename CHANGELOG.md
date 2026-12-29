@@ -32,6 +32,8 @@ Compact index of RustEE changes, newest first. Scan [Breaking Changes](#breaking
 
 | Date | Crates | Summary | Migration / Details |
 |---|---|---|---|
+| 2026-12-29 | gpu, graph | CUDA owned stream handles are query-only | Use the owner for submission or create shared lanes with `open_shared_lanes`. [Details](docs/changelog/2026-12.md#cuda-owned-stream-handles-are-query-only-euhedral-gpu-euhedral-graph-2026-12-29) |
+| 2026-12-29 | memory | Widen planner owner generations to 64 bits | Use `u64` for `OwnerId::generation`. Store the slot and generation separately if previously packed into a `u64`. [Details](docs/changelog/2026-12.md#widen-planner-owner-generations-euhedral-memory-2026-12-29) |
 | 2026-12-21 | data-structures | Require stable compact pointer borrows and conversions | Preserve pointer storage and ownership during shared access. Ensure conversions return normally on valid inputs. [Details](docs/changelog/2026-12.md#require-stable-compactpointer-borrows-and-conversions-euhedral-data-structures-2026-12-21) |
 | 2026-12-21 | data-structures | Single queue roles refuse repeated checkout | Use `try_producer`, `try_consumer`, or a constructor that issues initial handles. [Details](docs/changelog/2026-12.md#refuse-repeated-single-queue-role-checkout-euhedral-data-structures-2026-12-21) |
 | 2026-12-20 | data-structures | Borrowed items must outlive `PlainQueue` destruction | Declare borrowed values before the queue so the queue drops first even during an unwind. [Details](docs/changelog/2026-12.md#complete-automatic-queue-and-pool-cleanup-after-item-panics-euhedral-data-structures-2026-12-20) |
@@ -145,6 +147,17 @@ Compact index of RustEE changes, newest first. Scan [Breaking Changes](#breaking
 
 | Date | Crates | Label | Upgrade Impact | Summary | Details |
 |---|---|---|---|---|---|
+| 2026-12-29 | gpu, graph | `breaking` | Breaking | CUDA owned stream handles support queries, and shared lanes handle multi-worker submission | [Details](docs/changelog/2026-12.md#cuda-owned-stream-handles-are-query-only-euhedral-gpu-euhedral-graph-2026-12-29) |
+| 2026-12-29 | media | `fix` | Behavior | NVENC keeps accepted inputs mapped through bitstream lock or synchronous end of stream | [Details](docs/changelog/2026-12.md#nvenc-retains-input-mappings-until-cleanup-is-safe-euhedral-media-2026-12-29) |
+| 2026-12-29 | media | `fix` | Behavior | NVENC holds one additional initialized session until the last encoder or locker finishes | [Details](docs/changelog/2026-12.md#preserve-an-initialized-nvenc-session-while-encoders-overlap-euhedral-media-2026-12-29) |
+| 2026-12-29 | core | `fix` | Behavior | Coordinate shard retirement and cancel queued work without waiting for publication | [Details](docs/changelog/2026-12.md#keep-shard-shutdown-and-pipeline-cancellation-safe-during-concurrent-work-euhedral-core-2026-12-29) |
+| 2026-12-29 | io | `fix` | Behavior | Use positional I/O by default on Android | [Details](docs/changelog/2026-12.md#default-to-positional-asynchronous-io-on-android-euhedral-io-2026-12-29) |
+| 2026-12-29 | memory | `breaking` | Breaking | Widen planner owner generations to 64 bits | [Details](docs/changelog/2026-12.md#widen-planner-owner-generations-euhedral-memory-2026-12-29) |
+| 2026-12-29 | memory | `api` | Additive | Offer fallible owner admission and reuse returned planner slots | [Details](docs/changelog/2026-12.md#reuse-returned-planner-owner-slots-euhedral-memory-2026-12-29) |
+| 2026-12-29 | memory | `fix` | Behavior | Reuse scratch pieces and reject unrepresentable address ranges | [Details](docs/changelog/2026-12.md#keep-scratch-pieces-reusable-and-validate-their-addresses-euhedral-memory-2026-12-29) |
+| 2026-12-29 | net | `fix` | Behavior | Keep cancellation local and refuse exhausted identities | [Details](docs/changelog/2026-12.md#scope-waiter-and-timer-cancellation-to-the-issuer-euhedral-net-2026-12-29) |
+| 2026-12-29 | net | `fix` | Behavior | Return clean HTTP/1 connections before terminal delivery | [Details](docs/changelog/2026-12.md#return-reusable-http1-connections-before-terminal-delivery-euhedral-net-2026-12-29) |
+| 2026-12-29 | data-structures | `fix` | None | Track debug hot scopes through suspension and teardown | [Details](docs/changelog/2026-12.md#keep-debug-hot-scope-tracking-active-through-teardown-euhedral-data-structures-2026-12-29) |
 | 2026-12-28 | data-structures, weak-memory | `tests` | None | Check queue publication, pool order and callback identity through public operations | [Details](docs/changelog/2026-12.md#check-publication-and-ownership-through-public-operations-euhedral-data-structures-euhedral-weak-memory-2026-12-28) |
 | 2026-12-22 | gpu | `fix` | Behavior | Continuations of different streams of a `RetirePool` may run at the same time on different workers; those of one stream still follow each other | [Details](docs/changelog/2026-12.md#continuations-of-different-streams-in-a-retirement-pool-run-in-parallel-euhedral-gpu-2026-12-22) |
 | 2026-12-21 | data-structures | `breaking` | Breaking | Require stable compact pointer borrows and conversions | [Details](docs/changelog/2026-12.md#require-stable-compactpointer-borrows-and-conversions-euhedral-data-structures-2026-12-21) |
