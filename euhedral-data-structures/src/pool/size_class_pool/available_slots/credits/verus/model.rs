@@ -49,15 +49,26 @@ pub ghost struct Snapshot {
     pub credit_time: nat,
     pub words: Map<nat, WordValue>,
     pub admissions: Set<Receipt>,
+    pub pending: nat,
+    pub responses: nat,
 }
 
 impl Snapshot {
+    pub open spec fn accounted(self) -> bool {
+        self.admissions.len() == self.responses + self.pending
+    }
+
+    pub open spec fn totals(self) -> (nat, nat, nat) {
+        (self.admissions.len(), self.pending, self.responses)
+    }
+
     pub open spec fn follows(self, prior: Self) -> bool {
         &&& prior.edits <= self.edits
         &&& prior.edits == self.edits ==> self.words == prior.words
     }
 
     pub open spec fn active(self, capacity: nat) -> bool {
+        &&& self.accounted()
         &&& self.edits <= 2 * self.admissions.len()
         &&& exists|idx: nat| idx < capacity
             && is_free((#[trigger] self.words[word_of(idx)]).0, bit_of(idx))
@@ -219,6 +230,13 @@ tokenized_state_machine! {
             #[sharding(persistent_set)]
             pub events: Set<(nat, nat, CreditEvent)>,
 
+            // Each decision holds one right until its push records the result.
+            #[sharding(set)]
+            pub awaiting: Set<Receipt>,
+
+            #[sharding(not_tokenized)]
+            pub responses: nat,
+
             #[sharding(variable)]
             pub last_credit: (nat, Set<nat>),
 
@@ -276,11 +294,14 @@ tokenized_state_machine! {
         pub fn traffic(&self) -> bool {
             &&& self.edits + self.owned.dom().len() + 2 * self.reserved == 2 * self.grant_count
             &&& admissions(self.events).len() == self.grant_count + self.refusal_count
+            &&& self.awaiting.subset_of(admissions(self.events))
+            &&& self.awaiting.len() + self.responses == self.grant_count + self.refusal_count
             &&& self.last_credit.0 == self.first_credit + self.grant_count
                 + self.refusal_count + self.last_credit.1.len()
             &&& forall|w: nat| #[trigger] self.words.dom().contains(w) ==> self.words[w].1 <= self.edits
             &&& forall|s: Snapshot| #[trigger] self.snapshots.contains(s)
-                ==> s.edits <= self.edits && (s.edits == self.edits ==> s.words == self.words)
+                ==> s.accounted() && s.responses <= self.responses
+                        && s.edits <= self.edits && (s.edits == self.edits ==> s.words == self.words)
         }
 
         // Every decrement consumes a separate call. A credit can only become
@@ -372,6 +393,8 @@ tokenized_state_machine! {
                 init snapshots = Set::empty();
                 init pending_credit = Multiset::empty();
                 init events = Set::empty();
+                init awaiting = Set::empty();
+                init responses = 0;
                 init last_credit = (first, Set::empty());
                 init grant_count = 0;
                 init refusal_count = 0;
@@ -399,6 +422,7 @@ tokenized_state_machine! {
                 update grant_count = pre.grant_count + 1;
                 add reserved += (1);
                 add events (union)= set { (call, timestamp, CreditEvent::admission(pre.available, pre.last_credit.1)) };
+                add awaiting += set { (call, timestamp, CreditEvent::admission(pre.available, pre.last_credit.1)) };
             }
         }
 
@@ -410,6 +434,7 @@ tokenized_state_machine! {
                 require pre.available == 0;
                 update refusal_count = pre.refusal_count + 1;
                 add events (union)= set { (call, timestamp, CreditEvent::admission(0, pre.last_credit.1)) };
+                add awaiting += set { (call, timestamp, CreditEvent::admission(0, pre.last_credit.1)) };
             }
         }
 
@@ -419,6 +444,7 @@ tokenized_state_machine! {
                 have reserved >= (1);
                 birds_eye let observed = Snapshot {
                     edits: pre.edits, credit_time: pre.last_credit.0, words: pre.words, admissions: admissions(pre.events),
+                    pending: pre.awaiting.len(), responses: pre.responses,
                 };
                 assert observed.active(pre.capacity) by {
                     reserved_has_free_bit(pre);
@@ -440,6 +466,7 @@ tokenized_state_machine! {
                 have snapshots >= set { prior };
                 birds_eye let observed = Snapshot {
                     edits: pre.edits, credit_time: pre.last_credit.0, words: pre.words, admissions: admissions(pre.events),
+                    pending: pre.awaiting.len(), responses: pre.responses,
                 };
                 assert observed.active(pre.capacity) by {
                     reserved_has_free_bit(pre);
@@ -460,7 +487,9 @@ tokenized_state_machine! {
                 require pre.last_credit.0 == time;
                 birds_eye let observed = Snapshot {
                     edits: pre.edits, credit_time: pre.last_credit.0, words: pre.words, admissions: admissions(pre.events),
+                    pending: pre.awaiting.len(), responses: pre.responses,
                 };
+                assert observed.accounted();
                 assert time <= pre.first_credit + 2 * observed.admissions.len();
                 add snapshots (union)= set { observed };
             }
@@ -473,7 +502,9 @@ tokenized_state_machine! {
                 require pre.issued == issued;
                 birds_eye let observed = Snapshot {
                     edits: pre.edits, credit_time: pre.last_credit.0, words: pre.words, admissions: admissions(pre.events),
+                    pending: pre.awaiting.len(), responses: pre.responses,
                 };
+                assert observed.accounted();
                 assert observed.admissions.contains(event);
                 assert observed.admissions.len() <= issued;
                 assert observed.edits <= 2 * observed.admissions.len();
@@ -483,6 +514,44 @@ tokenized_state_machine! {
                 add snapshots (union)= set { observed };
             }
         }
+
+        transition! {
+            respond(event: Receipt, issued: nat) {
+                remove awaiting -= set { event };
+                require pre.issued == issued;
+                update responses = pre.responses + 1;
+                birds_eye let observed = Snapshot {
+                    edits: pre.edits, credit_time: pre.last_credit.0, words: pre.words, admissions: admissions(pre.events),
+                    pending: (pre.awaiting.len() - 1) as nat, responses: pre.responses + 1,
+                };
+                assert observed.accounted() && observed.responses > 0;
+                assert observed.admissions.contains(event) && observed.admissions.len() <= issued;
+                assert observed.edits <= 2 * observed.admissions.len();
+                add snapshots (union)= set { observed };
+            }
+        }
+
+        transition! {
+            while_awaiting(event: Receipt, prior: Snapshot, issued: nat) {
+                have awaiting >= set { event };
+                have snapshots >= set { prior };
+                require pre.issued == issued;
+                birds_eye let observed = Snapshot {
+                    edits: pre.edits, credit_time: pre.last_credit.0, words: pre.words, admissions: admissions(pre.events),
+                    pending: pre.awaiting.len(), responses: pre.responses,
+                };
+                assert observed.accounted() && observed.pending > 0;
+                assert observed.responses >= prior.responses && observed.admissions.contains(event);
+                assert observed.admissions.len() <= issued;
+                add snapshots (union)= set { observed };
+            }
+        }
+
+        #[inductive(respond)]
+        fn respond_inductive(pre: Self, post: Self, event: Receipt, issued: nat) {}
+
+        #[inductive(while_awaiting)]
+        fn while_awaiting_inductive(pre: Self, post: Self, event: Receipt, prior: Snapshot, issued: nat) {}
 
         #[inductive(inspect_credit)]
         fn inspect_credit_inductive(pre: Self, post: Self, event: Receipt, issued: nat) {}
@@ -860,6 +929,7 @@ objective_tokens!(Availability {
     words,
     pending_credit,
     events,
+    awaiting,
     last_credit,
     stamps,
     snapshots,

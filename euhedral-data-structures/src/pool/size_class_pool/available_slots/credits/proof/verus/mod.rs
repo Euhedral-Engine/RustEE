@@ -77,11 +77,20 @@ pub(in crate::pool::size_class_pool) open spec fn bounded(observed: Availability
             || exists|e: Receipt| #[trigger] missing(observed, entries, e)
 }
 
+pub(in crate::pool::size_class_pool) open spec fn limit(width: nat, completed: nat) -> nat {
+    2 * (width + completed)
+}
+
 /// The bound applies to one pending comparison sequence or sweep loop.
 /// A stalled caller need not publish or return to provide its receipt.
 pub(in crate::pool::size_class_pool) proof fn pending(observed: Availability::snapshots, used: nat)
-    requires used <= 2 * observed.element().admissions.len(),
-    ensures bounded(observed, used),
+    requires observed.element().accounted(), used <= 2 * observed.element().admissions.len(),
+    ensures
+        bounded(observed, used),
+        used <= 2 * (observed.element().pending + observed.element().responses),
+        forall|width: nat, completed: nat|
+            observed.element().pending <= width && used > #[trigger] limit(width, completed)
+                ==> observed.element().responses > completed,
 {
     reveal(bounded);
     assert forall|entries: Entries, hosts: Seq<nat>, owners: Seq<nat>, returned: Map<nat, nat>, width: nat|

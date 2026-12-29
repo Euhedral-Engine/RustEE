@@ -5,9 +5,12 @@
 use super::super::banked_lifo::trusted::{ActorPhase, SlotActorCatalog, owns_write};
 use super::super::banked_lifo::{BankedLifo, StorageError};
 use bits::low_bits;
+pub(super) use credits::Awaiting;
 pub use credits::CreditCall;
 #[cfg(verus_keep_ghost)]
 pub(super) use credits::CreditIssuer;
+#[cfg(verus_keep_ghost)]
+pub(super) use credits::CreditReading;
 pub use credits::CreditReceipt;
 #[cfg(verus_keep_ghost)]
 pub use credits::CreditRequest;
@@ -75,10 +78,38 @@ pub tracked struct SlotReturn {
 pub tracked struct PushAdmission {
     pub tracked invalid: Option<CreditCall>,
     pub tracked receipt: Option<CreditReceipt>,
+    pub tracked pending: Option<Awaiting>,
     pub tracked checkout: Option<SlotCheckout>,
 }
 
 impl AvailableSlots {
+    pub(super) proof fn respond(
+        tracked &self, tracked issuer: &CreditIssuer, tracked pending: Awaiting,
+    ) -> (tracked observed: CreditReading)
+        requires
+            issuer.instance_id() == self.identity(), pending.instance_id() == self.identity(),
+        ensures
+            observed.instance_id() == self.identity(),
+            observed.element().accounted() && observed.element().responses > 0,
+            observed.element().admissions.contains(pending.element()),
+            observed.element().admissions.len() <= issuer.value(),
+    {
+        self.credits.respond(issuer, pending)
+    }
+
+    pub(super) proof fn while_awaiting(
+        tracked &self, tracked issuer: &CreditIssuer, tracked pending: &Awaiting, tracked prior: &CreditReading,
+    ) -> (counts: (nat, nat, nat))
+        requires
+            issuer.instance_id() == self.identity(), pending.instance_id() == self.identity(),
+            prior.instance_id() == self.identity(),
+        ensures
+            counts.0 == counts.1 + counts.2,
+            counts.0 <= issuer.value(), counts.1 > 0, counts.2 >= prior.element().responses,
+    {
+        self.credits.while_awaiting(issuer, pending, prior)
+    }
+
     pub(super) proof fn admission_counts(
         tracked &self, tracked issuer: &CreditIssuer, tracked event: &CreditReceipt,
     ) -> (counts: (nat, nat, nat, nat))
@@ -356,6 +387,7 @@ impl AvailableSlots {
                 &&& result is Err
                 &&& final(vs)@ == old(vs)@
                 &&& witness@.invalid == Some(call)
+                &&& witness@.pending is None
                 &&& witness@.receipt is None
                 &&& witness@.checkout is None
             },
@@ -363,6 +395,9 @@ impl AvailableSlots {
                 &&& witness@.invalid is None
                 &&& witness@.checkout is None
                 &&& witness@.receipt is Some
+                &&& witness@.pending is Some
+                &&& witness@.pending->Some_0.instance_id() == self.identity()
+                &&& witness@.pending->Some_0.element() == witness@.receipt->Some_0.element()
                 &&& witness@.receipt->Some_0.instance_id() == self.identity()
                 &&& witness@.receipt->Some_0.element().0 == call.key()
                 &&& witness@.receipt->Some_0.element().2.full()
@@ -374,6 +409,9 @@ impl AvailableSlots {
                 &&& witness@.checkout is Some
                 &&& self.owns_checkout(result->Ok_0, witness@.checkout->Some_0, final(vs)@)
                 &&& witness@.receipt is Some
+                &&& witness@.pending is Some
+                &&& witness@.pending->Some_0.instance_id() == self.identity()
+                &&& witness@.pending->Some_0.element() == witness@.receipt->Some_0.element()
                 &&& witness@.receipt->Some_0.instance_id() == self.identity()
                 &&& witness@.receipt->Some_0.element().0 == call.key()
                 &&& witness@.receipt->Some_0.element().2.granted()
@@ -392,6 +430,7 @@ impl AvailableSlots {
             proof! {
                 witness = PushAdmission {
                     invalid: Some(call),
+                    pending: None,
                     receipt: None,
                     checkout: None,
                 };
@@ -402,10 +441,11 @@ impl AvailableSlots {
                 self.acquire_with_tokens(Tracked(vs), Ghost(bitmap_ns), Tracked(call))
             };
             proof_decl! {
-                let tracked (checkout, receipt) = _admission.get();
+                let tracked (checkout, receipt, due) = _admission.get();
                 witness = PushAdmission {
                     invalid: None,
                     receipt: Some(receipt),
+                    pending: Some(due),
                     checkout,
                 };
             }
@@ -606,6 +646,7 @@ impl AvailableSlots {
 verus! {
 
 type ClaimToken = Result<SlotCheckout, SlotState::reserved>;
+type AdmissionTokens = (Option<SlotCheckout>, CreditReceipt, Awaiting);
 
 spec fn inspected(miss: (CurrentWord, Seen<u64>), index: int, read_id: vstd::tokens::InstanceId) -> bool {
     &&& miss.0.index == index
@@ -661,7 +702,7 @@ impl AvailableSlots {
         Tracked(vs): Tracked<&mut SlotView>,
         Ghost(ns): Ghost<int>,
         Tracked(call): Tracked<CreditCall>,
-    ) -> (out: (Option<u32>, Tracked<(Option<SlotCheckout>, CreditReceipt)>))
+    ) -> (out: (Option<u32>, Tracked<AdmissionTokens>))
         requires
             self.wf(ns),
             call.instance_id() == self.identity(),
@@ -672,23 +713,26 @@ impl AvailableSlots {
             out.0 is Some ==> self.owns_checkout(out.0->0, out.1@.0->0, final(vs)@),
             out.1@.1.instance_id() == self.identity(),
             out.1@.1.element().0 == call.key(),
+            out.1@.2.instance_id() == self.identity(),
+            out.1@.2.element() == out.1@.1.element(),
             out.0 is None <==> out.1@.1.element().2.full(),
             out.0 is Some ==> out.1@.1.element().2.granted(),
             forall|ts: nat| #[trigger] self.credit_seen(old(vs)@, ts) ==> ts < out.1@.1.element().1,
     {
-        let (available, Tracked(reservation), Tracked(receipt)) =
+        let (available, Tracked(reservation), Tracked(decision)) =
             self.credits.reserve_with_progress(Tracked(vs), Tracked(call));
+        let tracked (receipt, due) = decision;
         if available == 0 {
-            return (None, Tracked((None, receipt)));
+            return (None, Tracked((None, receipt, due)));
         }
         let tracked reserved = reservation.tracked_unwrap();
         let (first, Tracked(token)) = self.attempt_word(0, Tracked(vs), Tracked(reserved), Ghost(ns));
         if let Some(idx) = first {
-            return (Some(idx), Tracked((Some(token.tracked_unwrap()), receipt)));
+            return (Some(idx), Tracked((Some(token.tracked_unwrap()), receipt, due)));
         }
         let (idx, Tracked(owned)) =
             self.scan_reserved(available, Tracked(vs), Tracked(token.tracked_unwrap_err()), Ghost(ns));
-        (Some(idx), Tracked((Some(owned), receipt)))
+        (Some(idx), Tracked((Some(owned), receipt, due)))
     }
 
     #[inline]

@@ -14,7 +14,7 @@ use vstd::prelude::*;
 use vstd::tokens::InstanceId;
 
 #[cfg(verus_keep_ghost)]
-use super::available_slots::SlotCheckout;
+use super::available_slots::{Awaiting, CreditReading, SlotCheckout};
 #[cfg(verus_keep_ghost)]
 use super::construction::{class_link_namespace, startup_bitmap_namespace};
 use super::drain_guard::panic_default_pool;
@@ -45,6 +45,47 @@ pub(super) struct DrainGuard<'a, const CLASSES: usize> {
 }
 
 impl<const CLASSES: usize> SizeClassPool<CLASSES> {
+    /// Consume the right from this decision only after the matching
+    /// push has closed. Refusal records a response without publication.
+    pub(super) proof fn record_decision(
+        tracked &self, base: int, tracked startup: &SizeClassPoolInitial, class: usize,
+        tracked event: &CreditReceipt, tracked pending: Awaiting, tracked closed: &InvocationRight,
+    ) -> (tracked current: CreditReading)
+        requires
+            self.can_issue_credit(base, *startup), class < CLASSES,
+            event.instance_id() == self.credit_id(), pending.instance_id() == self.credit_id(),
+            pending.element() == event.element(), event.element().2.returned_slot.is_none(),
+            closed.instance_id() == self.slot_actor_id(),
+            closed.value().operation == Operation::Push(class, event.element().0),
+            closed.value().result.is_some(),
+            closed.value().result.unwrap().0 == if event.element().2.granted() { 1nat } else { 0nat },
+        ensures
+            current.instance_id() == self.credit_id(),
+            current.element().accounted() && current.element().responses > 0,
+            current.element().admissions.contains(event.element()),
+            current.element().admissions.len() <= startup.credit_calls(),
+    {
+        self.project_credit_id();
+        self.slots.log().respond(self.credit_issuer(base, startup), pending)
+    }
+
+    /// This later read still counts the held decision. The other
+    /// response has already been recorded in the same credit history.
+    pub(super) proof fn during_decision(
+        tracked &self, base: int, tracked startup: &SizeClassPoolInitial,
+        tracked pending: &Awaiting, tracked prior: &CreditReading,
+    ) -> (counts: (nat, nat, nat))
+        requires
+            self.can_issue_credit(base, *startup), pending.instance_id() == self.credit_id(),
+            prior.instance_id() == self.credit_id(),
+        ensures
+            counts.0 == counts.1 + counts.2,
+            counts.0 <= startup.credit_calls(), counts.1 > 0, counts.2 >= prior.element().responses,
+    {
+        self.project_credit_id();
+        self.slots.log().while_awaiting(self.credit_issuer(base, startup), pending, prior)
+    }
+
     /// A caller may stop here after claiming the slot and before
     /// publishing. It keeps both the slot and the invocation right.
     pub(super) proof fn authorize_checkout(
@@ -251,6 +292,12 @@ impl<const CLASSES: usize> SizeClassPool<CLASSES> {
                     let pub_rec = receipt@.publication.unwrap();
                     let idx = receipt@.slot.unwrap();
                     &&& pub_rec.valid()
+                    &&& pub_rec.includes_decision(receipt@.credit.unwrap())
+                    &&& {
+                        let (decided, pending, answers) = pub_rec.decisions();
+                        &&& decided <= startup.credit_calls() && answers > 0
+                        &&& decided == pending + answers
+                    }
                     &&& pub_rec.pool_id() == self.vault_id()
                     &&& pub_rec.slot() == idx
                     &&& pub_rec.head().is_some()
@@ -300,7 +347,11 @@ impl<const CLASSES: usize> SizeClassPool<CLASSES> {
                             };
                         }
                         self.carry_ready(max_entries, base, before_view, view@, *startup);
-                        invocation.close(calls, 0);
+                        let tracked closed = invocation.close(calls, 0);
+                        if class < CLASSES {
+                            self.record_decision(base, startup, class, admission.receipt.tracked_borrow(),
+                                admission.pending.tracked_unwrap(), &closed);
+                        }
                         let tracked failed = PushReceipt {
                             invalid: admission.invalid,
                             credit: admission.receipt,
@@ -336,7 +387,9 @@ impl<const CLASSES: usize> SizeClassPool<CLASSES> {
         proof_decl! {
             ThreadView::contains_trans(view@, mid_view, before_view);
             let tracked returned = launched.close(calls, 1);
-            let tracked pub_rec = access.record_response(calls, request, returned, pub_rec);
+            let tracked reading = self.record_decision(base, startup, class, credit.tracked_borrow(),
+                admission.pending.tracked_unwrap(), &returned);
+            let tracked pub_rec = access.record_response(calls, request, returned, pub_rec, reading, credit.unwrap());
             let tracked done = PushReceipt {
                 invalid: None,
                 credit,

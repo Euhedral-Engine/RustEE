@@ -377,6 +377,15 @@ impl<const CLASSES: usize> SizeClassPool<CLASSES> {
         &&& self.lifo.storage_ready(startup.banked)
     }
 
+    pub(super) proof fn credit_issuer<'a>(
+        tracked &self, base: int, tracked startup: &'a SizeClassPoolInitial,
+    ) -> (tracked issuer: &'a Issuer)
+        requires self.can_issue_credit(base, *startup),
+        ensures issuer.instance_id() == self.credit_id(), issuer.value() == startup.credit_calls(),
+    {
+        &startup.issuer
+    }
+
     /// Issues a distinct affine right before an operation is dispatched.
     pub proof fn issue_credit(
         tracked &self, base: int, tracked startup: &mut SizeClassPoolInitial, request: CreditRequest,
@@ -691,6 +700,7 @@ impl<const CLASSES: usize> SizeClassPool<CLASSES> {
             self.slots() == max_entries,
             self.slots.well_formed(startup_bitmap_namespace(base)),
             self.slots.identity() == self.credit_id(),
+            self.can_issue_credit(base, startup),
             self.slots.value_locations().len() == self.slots(),
             self.lifo.capacity() == max_entries,
             self.lifo.slot_actor_id() == self.slot_actor_id(),

@@ -14,7 +14,9 @@ use vstd::tokens::ElementToken;
 use vstd::tokens::InstanceId;
 use vstd::tokens::UniqueElementToken;
 
+use super::super::super::CreditReceipt;
 use super::super::super::EMPTY_INDEX;
+use super::super::super::available_slots::CreditReading;
 use super::super::super::value_slots::{PublishedValue, ValueSlots};
 use super::custody::{PairChain, SlotPair, chain_values, successor};
 use super::vault_storage::vault_storage;
@@ -670,7 +672,7 @@ proof fn seq_u32_to_nat_set_len(order: Seq<u32>, dom: Set<nat>)
 /// Persistent publication witness minted for each successful `SizeClassPool::push`.
 pub tracked struct ValuePublication {
     ghost progress: Option<HeadChanges>,
-    tracked response: Option<(SlotActorCatalog, Ghost<nat>, TransferSample)>,
+    tracked response: Option<(SlotActorCatalog, Ghost<nat>, TransferSample, CreditReading)>,
     tracked instance: value_history::Instance,
     tracked record: value_history::records,
 }
@@ -691,10 +693,32 @@ impl ValuePublication {
     }
 
 
+    /// Total decisions, still pending and already answered when this
+    /// push recorded its answer. The transfer read may come later.
+    pub closed spec fn decisions(self) -> (nat, nat, nat) {
+        self.response.unwrap().3.element().totals()
+    }
+
+    pub closed spec fn includes_decision(self, event: CreditReceipt) -> bool {
+        let recorded = self.response.unwrap().3;
+        &&& self.response.is_some() && recorded.instance_id() == event.instance_id()
+        &&& recorded.element().responses > 0
+        &&& recorded.element().admissions.contains(event.element())
+    }
+
+    pub(in crate::pool::size_class_pool) proof fn reading(
+        tracked &self, event: CreditReceipt,
+    ) -> (tracked observed: &CreditReading)
+        requires self.includes_decision(event),
+        ensures observed.instance_id() == event.instance_id(), observed.element().responses > 0,
+    {
+        &self.response.tracked_borrow().3
+    }
+
     /// The ordinal and response clock describe this publication's
     /// caller. The transfer counts are from a subsequent read.
     pub closed spec fn counts(self) -> (nat, nat, TransferCounts) {
-        let (catalog, ordinal, sample) = self.response.unwrap();
+        let (catalog, ordinal, sample, _) = self.response.unwrap();
         let id = ordinal@;
         (id, sample.element().0[id].result.unwrap().1, sample.totals(catalog))
     }
@@ -702,7 +726,7 @@ impl ValuePublication {
     pub closed spec fn witnessed(
         self, catalog: InstanceId, request: nat, prior: Option<nat>, held: Option<u32>, balance: int,
     ) -> bool {
-        let (actor, ordinal, sample) = self.response.unwrap();
+        let (actor, ordinal, sample, _) = self.response.unwrap();
         let id = ordinal@;
         let rows = sample.element().0;
         let counts = sample.totals(actor);
@@ -758,7 +782,7 @@ impl ValuePublication {
     {
         let tracked response = if self.response.is_some() {
             let tracked observed = self.response.tracked_borrow();
-            Some((observed.0.clone(), observed.1, observed.2.clone()))
+            Some((observed.0.clone(), observed.1, observed.2.clone(), observed.3.clone()))
         } else { None };
         Self { progress: self.progress, response, instance: self.instance.clone(), record: self.record.clone() }
     }
@@ -1214,10 +1238,12 @@ impl SizeClassPoolAccess {
 
     pub(in crate::pool::size_class_pool) proof fn record_response(
         tracked &self, tracked catalog: &SlotActorCatalog, request: nat, tracked done: InvocationRight,
-        tracked publication: ValuePublication,
+        tracked publication: ValuePublication, tracked reading: CreditReading, event: CreditReceipt,
     ) -> (tracked posted: ValuePublication)
         requires
             self.valid(), self.roster_id() == catalog.id(), publication.valid(),
+            reading.instance_id() == event.instance_id(), reading.element().responses > 0,
+            reading.element().admissions.contains(event.element()), event.element().0 == request,
             publication.class() < self.classes(), done.instance_id() == catalog.id(),
             done.value().operation == Operation::Push(publication.class(), request),
             done.value().slot == Some(publication.slot()),
@@ -1227,6 +1253,7 @@ impl SizeClassPoolAccess {
         ensures
             posted.valid(), posted.slot() == publication.slot(), posted.stamp() == publication.stamp(),
             posted.class() == publication.class(), posted.value() == publication.value(),
+            posted.includes_decision(event), posted.decisions() == reading.element().totals(),
             posted.pool_id() == publication.pool_id(), posted.head() == publication.head(),
             posted.counts().0 == done.key(), posted.counts().1 == done.value().result.unwrap().1,
             posted.witnessed(self.roster_id(), request, self.predecessor(), self.held_slot(),
@@ -1241,7 +1268,7 @@ impl SizeClassPoolAccess {
         let tracked ValuePublication { instance, record, .. } = publication;
         ValuePublication {
             progress: publication.progress,
-            response: Some((catalog.clone(), Ghost(done.key()), sample)),
+            response: Some((catalog.clone(), Ghost(done.key()), sample, reading)),
             instance, record,
         }
     }

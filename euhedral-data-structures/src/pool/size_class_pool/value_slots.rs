@@ -40,6 +40,12 @@ pub(super) struct ValueSlots {
 }
 
 impl ValueSlots {
+    pub(super) proof fn log(tracked &self) -> (tracked log: &AvailableSlots)
+        ensures log.identity() == self.identity(),
+    {
+        &self.admission
+    }
+
     pub(super) proof fn admission_counts(
         tracked &self, bitmap_ns: int, tracked issuer: &CreditIssuer, tracked event: &CreditReceipt,
     ) -> (counts: (nat, nat, nat, nat))
@@ -532,6 +538,7 @@ impl ValueSlots {
                 &&& result is Err
                 &&& final(vs)@ == old(vs)@
                 &&& admission_witness@.invalid == Some(call)
+                &&& admission_witness@.pending is None
                 &&& admission_witness@.receipt is None
                 &&& admission_witness@.checkout is None
             },
@@ -539,6 +546,9 @@ impl ValueSlots {
                 &&& admission_witness@.invalid is None
                 &&& admission_witness@.checkout is None
                 &&& admission_witness@.receipt is Some
+                &&& admission_witness@.pending is Some
+                &&& admission_witness@.pending->Some_0.instance_id() == self.identity()
+                &&& admission_witness@.pending->Some_0.element() == admission_witness@.receipt->Some_0.element()
                 &&& admission_witness@.receipt->Some_0.instance_id() == self.identity()
                 &&& admission_witness@.receipt->Some_0.element().0 == call.key()
                 &&& admission_witness@.receipt->Some_0.element().2.full()
@@ -550,6 +560,9 @@ impl ValueSlots {
                 &&& admission_witness@.checkout is Some
                 &&& self.acquired(result->Ok_0, admission_witness@.checkout->Some_0, final(vs)@)
                 &&& admission_witness@.receipt is Some
+                &&& admission_witness@.pending is Some
+                &&& admission_witness@.pending->Some_0.instance_id() == self.identity()
+                &&& admission_witness@.pending->Some_0.element() == admission_witness@.receipt->Some_0.element()
                 &&& admission_witness@.receipt->Some_0.instance_id() == self.identity()
                 &&& admission_witness@.receipt->Some_0.element().0 == call.key()
                 &&& admission_witness@.receipt->Some_0.element().2.granted()
