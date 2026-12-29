@@ -261,8 +261,8 @@ impl ControlPlaneShard {
     }
 
     /// Passes each clone its core's share of `snapshot`, or rebalances if the topology changed.
-    /// Steady-state ticks take no lifecycle lock, allocate nothing, and return immediately if
-    /// another steady-state tick is already in flight.
+    /// Ticks with running clones take no lifecycle lock and allocate nothing. A steady-state tick
+    /// returns immediately if another tick is already in flight.
     pub fn update(&self, snapshot: Option<&SocketSnapshot>, topology: &EffectiveSocketTopology) {
         if !self.started.load(Ordering::Acquire) {
             log::error!(target: &self.name, "cannot update a shard that is not started");
@@ -298,17 +298,42 @@ impl ControlPlaneShard {
         let Some(mut view) = self.tick_view.try_claim() else {
             return;
         };
-        if let Some(next) = self.pending_clones.take() {
-            *view = next;
-        }
-        for (core, clone) in view.iter() {
-            update_clone(&self.name, clone, core_snapshot(snapshot, *core));
-        }
+        let result = panic::catch_unwind(AssertUnwindSafe(|| {
+            if let Some(next) = self.pending_clones.take() {
+                *view = next;
+            }
+            for (core, clone) in view.iter() {
+                if let Some(snapshot) = core_snapshot(snapshot, *core) {
+                    self.update_tick_clone(*core, clone, snapshot);
+                }
+            }
+        }));
         self.release_tick_view(view);
+        if let Err(panic) = result {
+            panic::resume_unwind(panic);
+        }
     }
 
-    /// Releases `tick_view` and rechecks `pending_clones` for a racing `stop()` publication.
-    /// An ordinary clone update may wait until the next tick.
+    fn update_tick_clone(&self, core: usize, clone: &ObjectClone, snapshot: &CoreSnapshot) {
+        if !clone.is_started() {
+            let _cold = HotScope::leave();
+            let state = self.state.lock();
+            if state
+                .clones
+                .get(core)
+                .and_then(Option::as_ref)
+                .is_none_or(|active| !Arc::ptr_eq(active, clone))
+            {
+                return;
+            }
+            log::trace!(target: &self.name, "starting the clone on core {core}");
+            clone.start();
+        }
+        clone.update(snapshot);
+    }
+
+    /// Releases the view and pairs with a racing stop's fenced publication. Ordinary
+    /// publications may wait until the next tick.
     fn release_tick_view<'a>(&'a self, mut view: ClaimGuard<'a, Box<[(usize, ObjectClone)]>>) {
         loop {
             if let Some(next) = self.pending_clones.take() {

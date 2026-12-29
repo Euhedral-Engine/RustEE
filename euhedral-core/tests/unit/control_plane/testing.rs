@@ -113,6 +113,7 @@ pub(crate) struct TestClone {
     pub(crate) config: Option<CloneConfig>,
     pub(crate) spawned: Arc<Mutex<Vec<Arc<TestClone>>>>,
     pub(crate) on_clone: Arc<Mutex<Option<Hook>>>,
+    pub(crate) on_is_started: Mutex<Option<Hook>>,
     pub(crate) receiver: Arc<TestReceiver>,
     pub(crate) edge: Mutex<Option<Arc<LatticeEdge>>>,
     pub(crate) starts: AtomicUsize,
@@ -143,6 +144,7 @@ impl TestClone {
             config,
             spawned,
             on_clone,
+            on_is_started: Mutex::new(None),
             receiver: TestReceiver::new(),
             edge: Mutex::new(None),
             starts: AtomicUsize::new(0),
@@ -220,6 +222,10 @@ impl CloneableObject for TestClone {
     }
 
     fn is_started(&self) -> bool {
+        let hook = self.on_is_started.lock().unwrap().take();
+        if let Some(hook) = hook {
+            hook();
+        }
         self.started.load(Ordering::SeqCst)
     }
 
