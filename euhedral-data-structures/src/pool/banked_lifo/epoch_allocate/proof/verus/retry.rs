@@ -47,7 +47,8 @@ impl BankedLifo {
         self.epoch_catalog(ready);
         let tracked catalog = self.slot_actor_catalog();
         let tracked observed = catalog.inspect().1.get();
-        self.free_epochs.inventory().funded_sample(credit, last, catalog, &observed)
+        let tracked (Ghost(latest), _) = self.free_epochs.inventory().funded_sample(credit, last, catalog, &observed);
+        latest
     }
 
     #[verifier::opaque]

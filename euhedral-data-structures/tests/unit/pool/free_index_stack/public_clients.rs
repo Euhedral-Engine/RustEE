@@ -109,6 +109,17 @@ pub(super) fn private_empty_word_boundary_reuse()
         let (proposals, losses) = stack.pin_losses(accepted, 0);
         assert(proposals == if stack.selector_change(accepted).5 { accepted.publication_delays().0 + 1 } else { 0nat });
         assert(losses <= 73 * proposals || gain.is_some());
+        if losses > 0 {
+            let payment = stack.pin_read(accepted, 0);
+            assert(payment.is_some());
+            let calls = payment.unwrap();
+            assert(losses <= TransferCounts::pin_bound(70, calls.entered));
+            assert(TransferCounts::pin_bound(70, 5) == 5826260) by (compute);
+            if calls.unfinished <= 2 && losses > 5826260 {
+                calls.pin_returns(70, 2, 3);
+                assert(calls.returned > 3);
+            }
+        }
         if gain.is_some() {
             assert(stack.outside_growth(accepted, 0, gain.unwrap()));
         }
@@ -189,6 +200,11 @@ pub(super) fn private_empty_word_boundary_reuse()
         assert(popped_idx == 65);
         let gain = stack.account_pop_pin(namespace, second_pop, pop_start, view@, pop_hit_receipt, 1);
         let (proposals, comparisons) = stack.pop_pin_losses(pop_hit_receipt, 1);
+        if comparisons > 0 {
+            let payment = stack.pop_pin_read(pop_hit_receipt, 1);
+            assert(payment.is_some());
+            assert(comparisons <= TransferCounts::pin_bound(70, payment.unwrap().entered));
+        }
         assert(proposals == 0 <==> stack.reader_visits(pop_hit_receipt).2);
         assert(comparisons <= 73 * proposals || gain.is_some());
         if gain.is_some() { assert(stack.outside_pop_growth(pop_hit_receipt, 1, gain.unwrap())); }

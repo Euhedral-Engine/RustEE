@@ -143,7 +143,8 @@ impl WordConflict {
         opens_invariants [inventory.namespace()]
     {
         let tracked prior = catalog.inspect().1.get();
-        inventory.funded_sample(credit, measured.snapshot.tracked_borrow(), catalog, &prior)
+        let tracked (Ghost(latest), _) = inventory.funded_sample(credit, measured.snapshot.tracked_borrow(), catalog, &prior);
+        latest
     }
 
     pub(in crate::pool::banked_lifo) proof fn bound_prefix(self, initial: nat, retries: nat)

@@ -120,7 +120,8 @@ impl BankedLifo {
     #[verus_verify(rlimit(25))]
     #[verus_verify(spinoff_prover)]
     #[verus_spec(slot =>
-        with Tracked(grant): Tracked<&mut crate::pool::banked_lifo::trusted::slot_actors::RecordGrant>,
+        with Tracked(rise): Tracked<crate::pool::banked_lifo::trusted::slot_actors::RiseGrant>,
+            Tracked(grant): Tracked<&mut crate::pool::banked_lifo::trusted::slot_actors::RecordGrant>,
             Tracked(view): Tracked<&mut ViewSeen>, Tracked(ready): Tracked<&BankedReady>,
             Tracked(mark): Tracked<&MarkObservation>, Tracked(observed): Tracked<&CohortRoots::messages>,
             Tracked(member): Tracked<BackedPop>, Tracked(raw): Tracked<Option<ReferenceUnits>>,
@@ -131,6 +132,7 @@ impl BankedLifo {
             Tracked(journal): Tracked<&mut crate::pool::banked_lifo::pin::growth::PopJournal>
             -> receipt: Tracked<CohortRemoval>
         requires
+            rise.instance_id() == self.slot_actor_id(), rise.count() == 1,
             old(grant).instance_id() == self.slot_actor_id(), old(grant).count() == 1,
             old(journal).pending.0.is_none(),
             head.uses(self, link_ns), self.record_allocation_shape(), self.owns_debt_registry(),
@@ -482,7 +484,7 @@ impl BankedLifo {
             let tracked prepared;
         }
         let proposal = {
-            proof_with! { Tracked(&mut *grant), Tracked(&mut *view), Tracked(ready), Tracked(&origin), Ghost(head), Ghost(link_ns), Ghost(tip), Ghost(id), Tracked(source), Tracked(snapshot.2), Tracked(Some(current_floor)) => Tracked(prepared) }
+            proof_with! { Tracked(rise), Tracked(&mut *grant), Tracked(&mut *view), Tracked(ready), Tracked(&origin), Ghost(head), Ghost(link_ns), Ghost(tip), Ghost(id), Tracked(source), Tracked(snapshot.2), Tracked(Some(current_floor)) => Tracked(prepared) }
             self.propose_removal(top, available, epoch)
         };
         proof_decl! {

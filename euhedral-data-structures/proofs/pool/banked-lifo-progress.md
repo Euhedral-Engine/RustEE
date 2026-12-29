@@ -370,6 +370,39 @@ summed theorem counts the comparisons actually recorded in its
 input rows. The caller must supply the full trace at the selected
 cutoff.
 
+There is also a bound for each pin loop that needs no supplied rows.
+Let `N` be all calls entered in the same catalog by the read at that
+loop's last failed comparison. The physical cohort bound below gives
+at most
+
+```
+V(C, N) = 1 + (5*C + 2 + 4*N + 2*N*(5*C + 3 + 4*N))
+```
+
+visits per dispatched invocation. The extra visit allows an immediate
+pop before retained attempts. A missing bitmap candidate can refund
+a reservation. The visit that tried to obtain it still counts, so a
+pin acquired before that miss remains covered.
+
+[Each visit](../../src/pool/banked_lifo/verus/slot_actors.rs) permits
+one count publication and one successful pin. The physical count
+[retains those payments](../../src/pool/banked_lifo/verus/refs_history.rs)
+through retirement and reuse. At every update, the number of changes
+from a positive predecessor plus the current count is at most the
+accumulated payments times `2*C + 2`. A successful increment adds two
+to this sum. A decrement consumes at least one count unit and adds
+one change. A zero confirmation in a historical gap adds nothing.
+
+Each failed comparison in one loop needs a distinct change. The
+catalog can have issued at most `2*N*V(C,N)` payments, so a single
+loop has at most `2*N*V(C,N)*(2*C + 2)` failures. This holds at
+each repeated attempt, even if its owner never returns. Different
+workers can lose to the same change. For instance, at capacity 70
+with at most two unfinished invocations at the read, more than
+5,826,260 failures in one loop require at least four recorded
+responses. Those responses can include older calls and other heads
+in that catalog.
+
 ## Bitmap word retries
 
 A call to [claim_word](../../src/pool/banked_lifo/free_ids/proof/verus/progress.rs)

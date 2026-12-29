@@ -130,6 +130,41 @@ impl PushAttempt<'_> {
 }
 
 impl CohortPin<'_> {
+    /// Project only the conflicting selector or the validating comparison.
+    /// The reservation path keeps the pin and its count history intact.
+    pub(super) proof fn selector_read(
+        self, lifo: &BankedLifo, initial: CohortSample, pair: (u32, usize), actor: SlotActor,
+        sampled: ThreadView, checked: ThreadView,
+    )
+        requires self.push_validation(lifo, initial, pair, actor, sampled, checked),
+        ensures
+            self.zero.is_some() == self.sample.is_none(),
+            self.zero.is_some() ==> self.zero.unwrap().conflicts(
+                initial, lifo.records@[pair.1 as int].ref_count(), initial.before.loc()),
+            self.sample.is_some() ==> {
+                let read = self.sample.unwrap();
+                let (before, after) = self.sampled.unwrap();
+                let word = read.message.value().word;
+                &&& self.sampled.is_some() && before.contains(sampled)
+                &&& read.message.instance_id() == initial.message.instance_id()
+                &&& read.message.key() == read.event.load_timestamp
+                &&& read.before.loc() == initial.before.loc()
+                &&& update_success(read.before, read.after, before, after, word, word, Acquire, read.event)
+            },
+    {
+        reveal(CohortPin::push_validation);
+        ThreadView::contains_refl(sampled);
+        if self.sample.is_some() && self.raw.is_some() {
+            let raw = self.raw.unwrap();
+            let step = raw.terminal;
+            assert(raw.units.is_some());
+            ThreadView::contains_strict_contains(step.returned, step.event.intermediate_thread_view);
+            ThreadView::contains_trans(step.returned, step.event.intermediate_thread_view, step.entered);
+            ThreadView::contains_trans(step.entered, raw.initial.returned, sampled);
+            ThreadView::contains_trans(step.returned, step.entered, sampled);
+        }
+    }
+
     #[verifier::opaque]
     pub(in crate::pool::banked_lifo) open spec fn push_validation(
         self, lifo: &BankedLifo, initial: CohortSample, pair: (u32, usize), actor: SlotActor,

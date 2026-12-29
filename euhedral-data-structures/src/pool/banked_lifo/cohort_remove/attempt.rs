@@ -107,13 +107,14 @@ impl BankedLifo {
             Tracked(access): Tracked<&mut RosterAccess>, Tracked(pins): Tracked<&mut PopJournal>
             -> outcome: Tracked<AdmitOutcome<'a>>
         requires
-            old(cursor).valid(self.slot_actor_id()), old(cursor).used() == 0,
+            old(cursor).valid(self.slot_actor_id()), old(cursor).used() == 0, old(cursor).visits() == 0,
             old(pins).matches(self, old(pins).rows),
             self.cohort_pop_ready(head, *ready, *cohort, *mark, *roster, link_ns, old(view)@),
             old(access).valid(), old(access).id() == self.slot_actor_id(),
         ensures
             final(cursor).valid(self.slot_actor_id()), final(cursor).index() == old(cursor).index(),
             final(cursor).used() <= 1, step == AdmitStep::Retry ==> final(cursor).used() == 0,
+            final(cursor).visits() <= 1, step == AdmitStep::Retry ==> final(cursor).visits() == 0,
             final(view)@.contains(old(view)@),
             match step {
                 AdmitStep::Empty => {
@@ -325,13 +326,15 @@ impl BankedLifo {
             }
         } else {
             proof_decl! {
+                let tracked observed = self.slot_actor_catalog().inspect().1.get();
+                let tracked (_, birth) = cursor.visit(self.slot_actor_catalog(), &observed);
                 let tracked mut grant = cursor.immediate(self.slot_actor_catalog());
                 let tracked counter = read_epoch.1;
                 ActorPhase::holds_own_member(key);
                 let tracked removal;
             }
             let removed = {
-                proof_with! { Tracked(&mut grant), Tracked(&mut *view), Tracked(ready), Tracked(mark), Tracked(&following),
+                proof_with! { Tracked(birth), Tracked(&mut grant), Tracked(&mut *view), Tracked(ready), Tracked(mark), Tracked(&following),
                 Tracked((ticket, handle)), Tracked(None), Tracked(counter), Tracked(commit),
                 Ghost(None), Tracked(actor), Tracked(roster), Ghost(link_ns), Tracked(None), Tracked(&mut *pins) => Tracked(removal) }
                 self.remove_pinned(head, claimed_word, available - 1, id, epoch_id)
@@ -475,10 +478,12 @@ impl BankedLifo {
             -> outcome: Tracked<RetryOutcome<'a>>
         requires
             old(cursor).valid(self.slot_actor_id()), old(cursor).used() <= prefix.0.len() + 1,
+            old(cursor).visits() <= super::super::cohort_admission::progress::retries(*prefix) + 1,
             old(pins).matches(self, old(pins).rows),
             self.cohort_pop_ready(head, *ready, *cohort, *mark, *roster, link_ns, old(view)@),
             state.valid(self, head, epoch_id, old(view)@), self.ordered_prefix(head, *prefix),
         ensures
+            final(cursor).visits() == old(cursor).visits() + 1,
             final(cursor).valid(self.slot_actor_id()), final(cursor).index() == old(cursor).index(),
             final(view)@.contains(old(view)@),
             final(pins).matches(self, old(pins).rows.push(outcome@.trial)),
@@ -527,6 +532,7 @@ impl BankedLifo {
             let ghost entered = view@;
             let tracked accounting = self.retained_prefix(head, prefix, super::super::trusted::create_open_invariant_credit(),
                 super::super::trusted::create_open_invariant_credit());
+            let tracked (pin_grant, birth) = self.visit_prefix(cursor, prefix, &accounting.1);
             let tracked previous = self.previous_delay(head, prefix);
             let tracked RetainedPop { mut lifetime, pop, actors, direct, floor, epoch_cell } = state;
             let tracked (actor, idle) = actors;
@@ -564,7 +570,7 @@ impl BankedLifo {
             let tracked confirmed;
         }
         let pinned = {
-            proof_with! { Tracked(&mut *view), Tracked(ready), Tracked(cohort), Tracked(&initial),
+            proof_with! { Tracked(pin_grant), Tracked(&mut *view), Tracked(ready), Tracked(cohort), Tracked(&initial),
             Tracked(Some(&floor)), Tracked(&actor), Tracked(idle), Ghost(link_ns), Ghost(available), Tracked(&mut *pins) => Tracked(confirmed) }
             self.pin(head, expected, id)
         };
@@ -756,7 +762,7 @@ impl BankedLifo {
             let tracked removal;
         }
         let removed = {
-            proof_with! { Tracked(&mut grant), Tracked(&mut *view), Tracked(ready), Tracked(mark), Tracked(&sample_val.message),
+            proof_with! { Tracked(birth), Tracked(&mut grant), Tracked(&mut *view), Tracked(ready), Tracked(mark), Tracked(&sample_val.message),
             Tracked(pop), Tracked(raw_units_opt), Tracked(counter), Tracked(commit),
             Ghost(raw_actor), Tracked(actor), Tracked(roster), Ghost(link_ns), Tracked(previous.1), Tracked(&mut *pins) => Tracked(removal) }
             self.remove_pinned(head, expected, available, id, epoch_id)

@@ -436,7 +436,7 @@ impl BankedLifo {
             Tracked(access): Tracked<&mut RosterAccess>, Tracked(counter): Tracked<progress::RecordCounter>
             -> receipt: Tracked<(Option<SlotCustody>, Ghost<Popped>)>
         requires
-            counter.valid(self.slot_actor_id()), counter.used() == 0,
+            counter.valid(self.slot_actor_id()), counter.used() == 0, counter.visits() == 0,
             head.uses(self, link_ns), head.record_operations_ready(self, *ready), head.census_ready(self, *roster),
             old(access).valid(), old(access).id() == self.slot_actor_id(),
             self.storage_ready(*ready), head.inline_visible(initial), old(view)@.contains(initial),
@@ -527,7 +527,7 @@ impl BankedLifo {
             Tracked(access): Tracked<&mut RosterAccess>, Tracked(counter): Tracked<progress::RecordCounter>
             -> result: Tracked<(Ghost<Pushed<'a>>, super::trusted::tags::MarkObservation)>
         requires
-            counter.valid(self.slot_actor_id()), counter.used() == 0,
+            counter.valid(self.slot_actor_id()), counter.used() == 0, counter.visits() == 0,
             head.uses(self, link_ns), head.record_operations_ready(self, *ready), head.census_ready(self, *roster),
             old(access).valid(), old(access).id() == self.slot_actor_id(),
             self.storage_ready(*ready), head.inline_visible(initial), old(view)@.contains(initial),

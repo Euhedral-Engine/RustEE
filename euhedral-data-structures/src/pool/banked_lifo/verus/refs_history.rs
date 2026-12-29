@@ -6,6 +6,7 @@ use super::super::references::ReferenceCount;
 use super::super::references::pin_limit;
 use super::metadata::MetadataKey;
 use super::refs_model::ReferenceUnits;
+use super::slot_actors::{RiseGrant, SlotActorCatalog, TransferCounts, visit_limit};
 use core::sync::atomic::Ordering;
 use euhedral_weak_memory::atomic_weak::AtomicHistory;
 use euhedral_weak_memory::atomic_weak::AtomicPointsTo;
@@ -210,15 +211,16 @@ pub(in crate::pool::banked_lifo) tracked struct PinHistory {
     pub tracked observations: Map<nat, (CountObservation, CountObservation)>,
     pub ghost windows: intervals::Windows,
     pub ghost losses: Seq<PinUpdate>,
+    pub ghost payment: Option<TransferCounts>,
 }
 
 impl PinHistory {
     pub(in crate::pool::banked_lifo) proof fn new(log: InstanceId, loc: CellId) -> (tracked history: Self)
-        ensures history.valid(log, loc), history.windows.len() == 0, history.losses == Seq::empty(),
+        ensures history.valid(log, loc), history.windows.len() == 0, history.losses == Seq::empty(), history.payment.is_none(),
     {
         reveal(PinHistory::valid);
         intervals::fresh();
-        let tracked history = PinHistory { observations: Map::tracked_empty(), windows: Seq::empty(), losses: Seq::empty() };
+        let tracked history = PinHistory { observations: Map::tracked_empty(), windows: Seq::empty(), losses: Seq::empty(), payment: None };
         assert(history.observations.dom() =~= Set::<nat>::range(0, 0));
         history
     }
@@ -277,6 +279,48 @@ impl PinHistory {
         &&& h.is_max_timestamp(last)
         &&& self.losses.len() <= intervals::changes(h, 0, last, true).len()
         &&& forall|i: nat| !(#[trigger] intervals::mismatch(h, 0, last, self.windows, i))
+    }
+
+    #[verifier::opaque]
+    pub(in crate::pool::banked_lifo) open spec fn funded(self, capacity: u32) -> bool {
+        &&& self.payment.is_some() == (self.losses.len() > 0)
+        &&& self.payment.is_some() ==> {
+            let counts = self.payment.unwrap();
+            &&& counts.bounded()
+            &&& self.losses.len() <= TransferCounts::pin_bound(capacity, counts.entered)
+        }
+    }
+
+    /// Authenticate the current prefix at the failed comparison. Its
+    /// payment remains valid even when the worker never completes.
+    pub(in crate::pool::banked_lifo) proof fn account(
+        tracked &mut self, point: AtomicPointsTo<u64>, last: nat, log: InstanceId,
+        tracked catalog: &SlotActorCatalog, tracked paid: &Option<RiseGrant>,
+    )
+        requires
+            old(self).valid(log, point.loc()), old(self).counted(point.hist()),
+            old(self).losses.len() > 0, traffic(point, last, (catalog.id(), catalog.capacity()), *paid),
+        ensures
+            final(self).valid(log, point.loc()), final(self).counted(point.hist()),
+            final(self).windows == old(self).windows, final(self).losses == old(self).losses,
+            final(self).observations == old(self).observations, final(self).funded(catalog.capacity()),
+    {
+        reveal(PinHistory::funded);
+        reveal(PinHistory::valid);
+        reveal(PinHistory::counted);
+        let end = choose|t: nat| point.hist().is_max_timestamp(t);
+        assert(end == last);
+        assert(self.losses.len() <= intervals::changes(point.hist(), 0, last, true).len());
+        assert(paid.is_some());
+        let tracked supply = paid.tracked_borrow();
+        let counts = catalog.payment(supply);
+        reveal(visit_limit);
+        let limit = pin_limit(catalog.capacity());
+        let budget = 2 * (counts.entered * visit_limit(catalog.capacity(), counts.entered));
+        assert(supply.count() <= budget);
+        assert(supply.count() * limit <= budget * limit)
+            by(nonlinear_arith) requires supply.count() <= budget;
+        self.payment = Some(counts);
     }
 
     pub(in crate::pool::banked_lifo) proof fn confirm(
@@ -351,6 +395,7 @@ impl<'a> RawRecordPin<'a> {
         let limit = pin_limit(count.slot_catalog().1);
         &&& self.history.valid(count.history_id(), count.loc())
         &&& self.history.counted(step.before.hist())
+        &&& self.history.funded(count.slot_catalog().1)
         &&& self.history.windows.len() == self.failures
         &&& count.wf()
         &&& self.count == count && self.key == count.key() && first.point.loc() == count.loc()
@@ -381,6 +426,119 @@ impl<'a> RawRecordPin<'a> {
             &&& self.read.point == step.after && self.read.at() == step.event.load_timestamp + 1
             &&& self.read.message() == step.event.store_message_view
         }
+    }
+}
+
+/// The current count reserves one unit for each possible future
+/// decrease. Only a new publication or a successful pin adds units.
+pub(in crate::pool::banked_lifo) closed spec fn traffic(
+    point: AtomicPointsTo<u64>, last: nat, catalog: (InstanceId, u32), paid: Option<RiseGrant>,
+) -> bool {
+    let supply = if paid.is_some() { paid.unwrap().count() } else { 0nat };
+    let edits = intervals::changes(point.hist(), 0, last, true);
+    &&& point.hist().is_max_timestamp(last)
+    &&& paid.is_some() ==> paid.unwrap().instance_id() == catalog.0
+    &&& edits.len() + point.hist().value(last) <= supply * pin_limit(catalog.1)
+}
+
+pub(in crate::pool::banked_lifo) proof fn initial_traffic(
+    point: AtomicPointsTo<u64>, at: nat, view: ThreadView, catalog: (InstanceId, u32),
+)
+    requires point.hist().is_singleton(at, (0, view)),
+    ensures traffic(point, at, catalog, None),
+{
+    let edits = intervals::changes(point.hist(), 0, at, true);
+    assert forall|time: nat| #[trigger] edits.contains(time) implies false by {
+        assert(point.hist().contains_timestamp((time-1) as nat));
+    }
+    assert(edits =~= Set::<nat>::empty());
+}
+
+/// Appending a nonzero publication can leave a gap after zero.
+/// A zero confirmation can even fill such a gap below the maximum.
+/// Neither operation changes a positive predecessor in the gap.
+proof fn extend_traffic(
+    before: AtomicPointsTo<u64>, after: AtomicPointsTo<u64>, prior: nat, last: nat,
+    at: nat, next: u64, view: ThreadView,
+)
+    requires
+        before.hist().is_max_timestamp(prior), after.hist().is_max_timestamp(last),
+        store_insert_history(before, after, next, at, view),
+        at == last || (last == prior && next == 0),
+        at <= prior ==> at > 0 && before.hist().value((at-1) as nat) == 0,
+        at > prior + 1 ==> before.hist().value(prior) == 0,
+    ensures ({
+        let old = intervals::changes(before.hist(), 0, prior, true);
+        let new = intervals::changes(after.hist(), 0, last, true);
+        let changed = before.hist().value(prior) != after.hist().value(last);
+        &&& new.len() == old.len() + if changed && before.hist().value(prior) > 0 { 1nat } else { 0nat }
+        &&& at != last ==> before.hist().value(prior) == after.hist().value(last)
+    }),
+{
+    let h = before.hist();
+    let g = after.hist();
+    let old = intervals::changes(h, 0, prior, true);
+    let new = intervals::changes(g, 0, last, true);
+    let extra = h.value(prior) != g.value(last) && h.value(prior) > 0;
+    assert(prior != at);
+    assert(h.get(prior) == g.get(prior));
+    assert(prior <= last);
+    assert forall|t: nat| #[trigger] new.contains(t) <==> old.contains(t) || (extra && t == at) by {
+        if t == at {
+            if at > prior + 1 {
+                assert(!h.contains_timestamp((t-1) as nat));
+            }
+            assert(g.get((t-1) as nat) == h.get((t-1) as nat));
+        } else if t > 0 {
+            assert(g.get(t) == h.get(t));
+            if t == at + 1 {
+                if t <= last { assert(next == 0); }
+            } else {
+                assert(g.get((t-1) as nat) == h.get((t-1) as nat));
+            }
+        }
+    }
+    if extra {
+        assert(!old.contains(at));
+        assert(new =~= old.insert(at));
+    } else {
+        assert(new =~= old);
+    }
+}
+
+pub(in crate::pool::banked_lifo) proof fn advance_traffic(
+    before: AtomicPointsTo<u64>, after: AtomicPointsTo<u64>, prior: nat, last: nat,
+    at: nat, next: u64, view: ThreadView, catalog: (InstanceId, u32),
+    tracked paid: Option<RiseGrant>, tracked grant: Option<RiseGrant>,
+) -> (tracked result: Option<RiseGrant>)
+    requires
+        traffic(before, prior, catalog, paid), after.hist().is_max_timestamp(last),
+        store_insert_history(before, after, next, at, view),
+        at == last || (last == prior && next == 0),
+        at <= prior ==> at > 0 && before.hist().value((at-1) as nat) == 0,
+        at > prior + 1 ==> before.hist().value(prior) == 0,
+        !grant.is_some() ==> next <= before.hist().value(prior),
+        grant.is_some() ==> {
+            &&& grant.unwrap().instance_id() == catalog.0 && grant.unwrap().count() == 1
+            &&& next <= pin_limit(catalog.1)
+            &&& before.hist().value(prior) > 0 ==> next <= before.hist().value(prior) + 1
+        },
+    ensures traffic(after, last, catalog, result),
+{
+    extend_traffic(before, after, prior, last, at, next, view);
+    let amount = if paid.is_some() { paid.unwrap().count() } else { 0nat };
+    let limit = pin_limit(catalog.1);
+    if grant.is_some() {
+        assert((amount + 1) * limit == amount * limit + limit) by (nonlinear_arith);
+        if paid.is_some() {
+            let tracked mut held = paid.tracked_unwrap();
+            held.join(grant.tracked_unwrap());
+            Some(held)
+        } else {
+            grant
+        }
+    } else {
+        paid
     }
 }
 

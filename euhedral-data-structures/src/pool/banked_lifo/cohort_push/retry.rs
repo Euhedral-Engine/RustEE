@@ -86,7 +86,7 @@ impl BankedLifo {
             Tracked(access): Tracked<&mut RosterAccess>
             -> result: Tracked<(Ghost<PushHistory<'a>>, Ghost<ThreadView>, Ghost<SlotCustody>, PushAttempt<'a>)>
         requires
-            counter.valid(self.slot_actor_id()), counter.used() == 0,
+            counter.valid(self.slot_actor_id()), counter.used() == 0, counter.visits() == 0,
             head.uses(self, link_ns), head.record_operations_ready(self, *ready), head.census_ready(self, *roster),
             old(access).valid(), old(access).id() == self.slot_actor_id(),
             self.storage_ready(*ready), self.quota_layout(self.capacity()),
@@ -139,6 +139,7 @@ impl BankedLifo {
                 held.1 == original.1,
                 self.ordered_prefix(head, prefix), count_retries(prefix) == retries.len(),
                 cursor.valid(self.slot_actor_id()), cursor.index() == counter.index(), cursor.used() <= prefix.0.len(),
+                cursor.visits() <= retries.len(),
                 self.push_retries(head, slot, original, entered, retries, held, view@),
         ))]
         loop {

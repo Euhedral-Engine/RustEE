@@ -41,7 +41,8 @@ broadcast use {group_view_history, group_thread_view_axioms};
 #[verus_verify]
 impl BankedLifo {
     #[verus_spec(pinned =>
-        with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(ready): Tracked<&BankedReady>,
+        with Tracked(rise): Tracked<crate::pool::banked_lifo::trusted::slot_actors::RiseGrant>,
+            Tracked(vs): Tracked<&mut ViewSeen>, Tracked(ready): Tracked<&BankedReady>,
             Tracked(cohort): Tracked<&CohortReady>, Tracked(initial): Tracked<&CohortSample>,
             Tracked(floor): Tracked<Option<&CohortRoots::messages>>,
             Tracked(actor): Tracked<&SlotActor>,
@@ -49,6 +50,7 @@ impl BankedLifo {
             Tracked(journal): Tracked<&mut growth::PopJournal>
             -> outcome: Tracked<CohortPin<'a>>
         requires
+            rise.instance_id() == self.slot_actor_id(), rise.count() == 1,
             old(journal).pending.1.is_none(), head.uses(self, link_ns),
             floor.is_some() ==> floor.unwrap().instance_id() == head.fast.tagged.record_log_id(),
             self.encoding.valid(available, id), self.encoding.word(available, id) == expected,
@@ -211,7 +213,7 @@ impl BankedLifo {
             let tracked acquired;
         }
         let acquired_pin = {
-            proof_with! { Tracked(&mut *vs), Tracked(actor), Tracked(raw), Tracked(&source) => Tracked(acquired) }
+            proof_with! { Tracked(rise), Tracked(&mut *vs), Tracked(actor), Tracked(raw), Tracked(&source) => Tracked(acquired) }
             self.try_pin_record(id)
         };
         proof_decl! {

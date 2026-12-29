@@ -5,7 +5,9 @@ use super::system::EpochLoop;
 use crate::pool::banked_lifo::trusted::CohortRoots;
 use crate::pool::banked_lifo::trusted::inventory::bitmap_inventory;
 use crate::pool::banked_lifo::trusted::root_records::{CohortCas, CohortMessage, CohortSample};
-use crate::pool::banked_lifo::trusted::slot_actors::{TransferCounts, claim_limit, slot_actors};
+use crate::pool::banked_lifo::trusted::slot_actors::{
+    RecordCounter, RiseGrant, TransferCounts, claim_limit, slot_actors,
+};
 use crate::pool::banked_lifo::{BankedLifo, LifoHead};
 use core::sync::atomic::Ordering::Acquire;
 use euhedral_weak_memory::atomic_weak::{
@@ -416,6 +418,25 @@ impl BankedLifo {
         pair.0@.0
     }
 
+    /// One admission attempt may precede the attempts counted by the
+    /// two disjoint delay histories. One visit pays for either path.
+    pub(in crate::pool::banked_lifo) proof fn visit_prefix(
+        tracked &self, tracked cursor: &mut RecordCounter, tracked prefix: &Flights,
+        tracked observed: &slot_actors::observations,
+    ) -> (tracked grants: (RiseGrant, RiseGrant))
+        requires
+            old(cursor).valid(self.slot_actor_id()), observed.instance_id() == self.slot_actor_id(),
+            old(cursor).visits() <= retries(*prefix) + 1,
+            retries(*prefix) <= attempt_limit(self.slot_actor_capacity(), observed.element().0.len()),
+        ensures
+            final(cursor).valid(self.slot_actor_id()), final(cursor).index() == old(cursor).index(),
+            final(cursor).used() == old(cursor).used(), final(cursor).visits() == old(cursor).visits() + 1,
+            grants.0.instance_id() == self.slot_actor_id(), grants.0.count() == 1,
+            grants.1.instance_id() == self.slot_actor_id(), grants.1.count() == 1,
+    {
+        cursor.visit(self.slot_actor_catalog(), observed)
+    }
+
     pub(in crate::pool::banked_lifo) proof fn retained_prefix(
         tracked &self, tracked head: &LifoHead, tracked prefix: &Flights,
         tracked credit: OpenInvariantCredit, tracked inventory_credit: OpenInvariantCredit,
@@ -427,6 +448,7 @@ impl BankedLifo {
         ensures
             sample.1.instance_id() == self.slot_actor_id(),
             prefix.0.len() <= 5 * self.slot_actor_capacity() + 1 + 4 * sample.1.element().0.len(),
+            sample.1.element().0.len() == sample.0@.entered,
             sample.0@.bounded(), retries(*prefix) <= attempt_limit(self.slot_actor_capacity(), sample.0@.entered),
         opens_invariants [head.fast.tagged.namespace(), self.free_records.inventory_namespace()]
     {
@@ -449,6 +471,7 @@ impl BankedLifo {
             charged_roots(prefix.0, pair.0@.0, pair.0@.1, head.fast.tagged.capacity() as nat),
             pair.1.instance_id() == self.slot_actor_id(),
             prefix.0.len() <= 5 * self.slot_actor_capacity() + 1 + 4 * pair.1.element().0.len(),
+            pair.1.element().0.len() == pair.0@.1.entered,
             retries(*prefix) <= attempt_limit(self.slot_actor_capacity(), pair.0@.1.entered),
         opens_invariants [head.fast.tagged.namespace(), self.free_records.inventory_namespace()]
     {
@@ -457,12 +480,12 @@ impl BankedLifo {
         assert(prefix.0.len() <= 5 * self.slot_actor_capacity() + 1 + 4 * counts.entered);
         if prefix.1.is_some() {
             let tracked interval = prefix.1.tracked_borrow();
-            let latest = self.free_records.inventory().funded_sample(
+            let tracked (Ghost(latest), observation) = self.free_records.inventory().funded_sample(
                 inventory_credit, &interval.1, self.slot_actor_catalog(), &sample.1,
             );
             assert(charged_roots(prefix.0, log, latest, head.fast.tagged.capacity() as nat));
             assert(retries(*prefix) <= attempt_limit(self.slot_actor_capacity(), latest.entered));
-            (Ghost((log, latest)), sample.1)
+            (Ghost((log, latest)), observation)
         } else {
             sample
         }
