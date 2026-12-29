@@ -102,7 +102,7 @@ const ROUTES: &[(&str, usize, &str)] = &[
     (
         "core/assembly/single_consumer.rs",
         3,
-        "b5acbb355b1d72676f056d98ca8fc19fb124a46075ed58423c553710e2e5607e",
+        "7b798cac30a73c631537935d7bb60986ef6138d38de5667f41864673ea6aa965",
     ),
     (
         "queue/spsc.rs",

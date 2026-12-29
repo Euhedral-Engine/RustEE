@@ -5196,10 +5196,12 @@ fn drain_prophecy(path: &str, tokens: &[Token], start: usize) -> bool {
             at(batch, "pub open spec fn delivered<C: FnMut(T)>(&self, consume: C) -> bool {")
                 || at(batch, "pub open spec fn tested<F: FnMut(&T) -> bool>(&self, stop: Option<F>) -> bool {")
         }
-        "queues/partition_traversal.rs" => at(
-            "pub(crate) trait PartitionDrain {",
-            "spec fn recorded(&self, visits: Seq<(usize, PartitionEvent<Self::Partition>)>) -> bool;",
-        ),
+        "queues/partition_traversal.rs" => {
+            let drain = "pub(crate) trait PartitionDrain {";
+            at(drain, "spec fn future_partitions(&self) -> Seq<Self::Partition>;")
+                || at(drain, "spec fn ready(&self) -> bool;")
+                || at(drain, "spec fn recorded(&self, visits: Seq<(usize, PartitionEvent<Self::Partition>)>) -> bool;")
+        }
         "queues/partitioned/drains.rs" => {
             at("", "pub open spec fn all_delivered<T, S: SlotStorage<T>, C: FnMut(T)>(
                 batches: Batches<T, S>, consume: C,
@@ -5207,12 +5209,15 @@ fn drain_prophecy(path: &str, tokens: &[Token], start: usize) -> bool {
                 || at("", "pub open spec fn batch_callbacks<T, S: SlotStorage<T>, C: FnMut(T), F: FnMut(&T) -> bool>(
                     batches: Batches<T, S>, consume: C, stop: Option<F>,
                 ) -> bool {")
+                || at("", "pub open spec fn callbacks_ready<T, C: FnMut(T), F: FnMut(&T) -> bool>(
+                    consume: C, stop: Option<F>,
+                ) -> bool {")
                 || ["SingleDrainContext", "MultiDrainContext"].iter().any(|owner| {
-                    at(
-                        &format!("impl<'a, T, S: SlotStorage<T>, C: FnMut(T), F: FnMut(&T) -> bool>
-                            PartitionDrain for {owner}<'a, T, S, C, F> {{"),
-                        "closed spec fn recorded(&self, visits: Visits<Self::Partition>) -> bool {",
-                    )
+                    let context = format!("impl<'a, T, S: SlotStorage<T>, C: FnMut(T), F: FnMut(&T) -> bool>
+                        PartitionDrain for {owner}<'a, T, S, C, F> {{");
+                    at(&context, "closed spec fn future_partitions(&self) -> Seq<Self::Partition> {")
+                        || at(&context, "closed spec fn ready(&self) -> bool {")
+                        || at(&context, "closed spec fn recorded(&self, visits: Visits<Self::Partition>) -> bool {")
                 })
         }
         _ => false,
@@ -5239,8 +5244,6 @@ fn allows_collection_prophecy(path: &str, tokens: &[Token], start: usize) -> boo
         "collections/verus/indexed_heap.rs"
         | "collections/verus/slab.rs"
         | "collections/verus/u32_slot_map.rs" => &["remaining", "produces", "peek"],
-        "queues/partition_traversal.rs" => &["future_partitions", "ready"],
-        "queues/partitioned/drains.rs" => &["future_partitions", "ready", "callbacks_ready"],
         "queues/plain_queue.rs" => &["delivered_prefix", "observed_drain"],
         "queues/vec_prefix.rs" => &["restored"],
         "queues/plain_queue/callbacks.rs" => &["ready"],

@@ -1420,6 +1420,54 @@ fn a_collection_prophecy_belongs_to_its_listed_spec() {
         (
             "queues/partition_traversal.rs",
             "pub(crate) trait PartitionDrain",
+            "future_partitions",
+            "spec fn future_partitions(&self) -> Seq<Self::Partition>;",
+        ),
+        (
+            "queues/partitioned/drains.rs",
+            "impl<'a, T, S: SlotStorage<T>, C: FnMut(T), F: FnMut(&T) -> bool>
+                PartitionDrain for SingleDrainContext<'a, T, S, C, F>",
+            "future_partitions",
+            "closed spec fn future_partitions(&self) -> Seq<Self::Partition> { Seq::empty() }",
+        ),
+        (
+            "queues/partitioned/drains.rs",
+            "impl<'a, T, S: SlotStorage<T>, C: FnMut(T), F: FnMut(&T) -> bool>
+                PartitionDrain for MultiDrainContext<'a, T, S, C, F>",
+            "future_partitions",
+            "closed spec fn future_partitions(&self) -> Seq<Self::Partition> { Seq::empty() }",
+        ),
+        (
+            "queues/partition_traversal.rs",
+            "pub(crate) trait PartitionDrain",
+            "ready",
+            "spec fn ready(&self) -> bool;",
+        ),
+        (
+            "queues/partitioned/drains.rs",
+            "impl<'a, T, S: SlotStorage<T>, C: FnMut(T), F: FnMut(&T) -> bool>
+                PartitionDrain for SingleDrainContext<'a, T, S, C, F>",
+            "ready",
+            "closed spec fn ready(&self) -> bool { true }",
+        ),
+        (
+            "queues/partitioned/drains.rs",
+            "impl<'a, T, S: SlotStorage<T>, C: FnMut(T), F: FnMut(&T) -> bool>
+                PartitionDrain for MultiDrainContext<'a, T, S, C, F>",
+            "ready",
+            "closed spec fn ready(&self) -> bool { true }",
+        ),
+        (
+            "queues/partitioned/drains.rs",
+            "",
+            "callbacks_ready",
+            "pub open spec fn callbacks_ready<T, C: FnMut(T), F: FnMut(&T) -> bool>(
+                consume: C, stop: Option<F>,
+            ) -> bool { true }",
+        ),
+        (
+            "queues/partition_traversal.rs",
+            "pub(crate) trait PartitionDrain",
             "recorded",
             "spec fn recorded(&self, visits: Seq<(usize, PartitionEvent<Self::Partition>)>) -> bool;",
         ),
@@ -1488,7 +1536,7 @@ fn a_collection_prophecy_belongs_to_its_listed_spec() {
             declaration.replace("spec fn", "fn"),
             declaration.replace("spec fn", "proof fn"),
             declaration.replace("#[verifier", "#![verifier"),
-            declaration.replace("-> bool", "-> u64"),
+            declaration.replace("-> bool", "-> u64").replace("-> Seq<Self::Partition>", "-> u64"),
             format!("verus! {{ impl Other {{ {item} }} }}"),
             wrap(&format!("fn enclosing() {{ {item} }}")),
             wrap(&format!("{item} {item}")),
