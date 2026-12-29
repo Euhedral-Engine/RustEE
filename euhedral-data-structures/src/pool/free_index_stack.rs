@@ -12,7 +12,9 @@ use vstd::open_atomic_invariant;
 use vstd::prelude::*;
 
 #[cfg(verus_keep_ghost)]
-use euhedral_weak_memory::atomic_weak::{AtomicHistory, group_view_history};
+use euhedral_weak_memory::atomic_weak::{
+    AtomicHistory, AtomicPointsTo, UpdateData, group_view_history, update_success,
+};
 #[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::thread_view::{ThreadView, group_thread_view_axioms};
 #[cfg(verus_keep_ghost)]
@@ -251,6 +253,44 @@ impl FreeIndexStack {
         }
     }
 
+    /// The installed tagged edit, or the switch that made fallback
+    /// permanent. A switch may predate this invocation. The final two
+    /// values count changes and indicate omitted edits for that step.
+    pub closed spec fn selector_change(&self, receipt: FreeIndexPush<'_>)
+        -> (AtomicPointsTo<u64>, AtomicPointsTo<u64>, UpdateData, ThreadView, ThreadView, bool, nat, bool)
+    {
+        progress::selector_step(padded_inner(self.head), receipt.publication.unwrap().1)
+    }
+
+    pub proof fn account_selector_change(
+        &self, idx: u32, invoked: ThreadView, returned: ThreadView, receipt: FreeIndexPush<'_>,
+    )
+        requires self.pushed(idx, true, invoked, returned, receipt),
+        ensures ({
+            let (before, after, step, entered, exited, fallback, changes, outside) = self.selector_change(receipt);
+            let old = before.hist().value(step.load_timestamp);
+            let new = after.hist().value(step.load_timestamp + 1);
+            &&& changes == 1 && !outside
+            &&& before.loc() == self.identity().0 && after.loc() == self.identity().0
+            &&& step.weak == Some(false) && step.success_order == Ordering::AcqRel
+            &&& step.failure_order == Some(Ordering::Acquire)
+            &&& update_success(before, after, entered, exited, old, new, Ordering::AcqRel, step)
+            &&& old != new && after.hist().value(step.load_timestamp) == old
+            &&& if fallback {
+                (new >> 32) as u32 == u32::MAX && returned.contains(step.store_message_view)
+            } else {
+                entered.contains(invoked) && returned.contains(exited) && new as u32 == idx
+            }
+        }),
+    {
+        let (input, pushed) = receipt.publication.unwrap();
+        progress::account_selector(self.lifo, padded_inner(self.head), pushed, idx, input, receipt.checked, returned);
+        let (before, after, step, entered, exited, fallback, _, _) = self.selector_change(receipt);
+        if !fallback {
+            ThreadView::contains_trans(entered, receipt.checked, invoked);
+        }
+    }
+
     /// Measured cohort retries, the two-call bound and an omission flag.
     /// The flag checks unmatched changes to nonvacant selectors through
     /// each prefix's last loss, excluding initialization, and unmatched
@@ -311,6 +351,12 @@ impl FreeIndexStack {
         progress::account_startup(self.lifo, padded_inner(self.head), constructor_namespaces(namespace).links);
     }
 
+    /// Successful gate entries across both banks, rejected validations,
+    /// and whether a last reader served the checkout on the tagged head.
+    pub closed spec fn reader_visits(&self, checkout: FreeIndexPop) -> (nat, nat, bool) {
+        progress::visits(checkout.popped)
+    }
+
     /// Failed bank-zero comparisons in this checkout and whether the
     /// returned evidence includes a change or an unmatched increment.
     pub closed spec fn reader_delays(&self, checkout: FreeIndexPop) -> (nat, bool) {
@@ -330,7 +376,10 @@ impl FreeIndexStack {
     ) -> (event: Option<(Option<bool>, nat)>)
         requires self.wf(namespace), self.popped(result, invoked, returned, checkout),
         ensures ({
+            let (visits, retries, tagged) = self.reader_visits(checkout);
             let (losses, outside) = self.reader_delays(checkout);
+            &&& visits == retries + if tagged { 1nat } else { 0nat }
+            &&& event.is_some() && event.unwrap().0.is_none() ==> event.unwrap().1 < retries
             &&& losses <= 2 || outside
             &&& event.is_some() == outside
             &&& event.is_some() ==> self.reader_interference(checkout, event.unwrap().0, event.unwrap().1)

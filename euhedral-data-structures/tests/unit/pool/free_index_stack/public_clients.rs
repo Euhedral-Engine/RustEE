@@ -42,6 +42,11 @@ pub(super) fn private_empty_word_boundary_reuse()
         assert(pop_empty_receipt.removed().is_none());
         let event = stack.account_reader_delays(namespace, first_pop, entered, view@, pop_empty_receipt);
         let (lost, outside) = stack.reader_delays(pop_empty_receipt);
+        let (visits, retries, tagged) = stack.reader_visits(pop_empty_receipt);
+        assert(visits == retries + if tagged { 1nat } else { 0nat });
+        if event.is_some() && event.unwrap().0.is_none() {
+            assert(event.unwrap().1 < retries);
+        }
         assert(event.is_some() == outside);
         if lost > 2 {
             assert(event.is_some());
@@ -64,11 +69,26 @@ pub(super) fn private_empty_word_boundary_reuse()
         assert(limit == 1_500);
         assert(steps <= limit);
     }
+    proof_decl! { let ghost prior = view@; let tracked accepted; }
     let bottom = {
-        proof_with! { Ghost(namespace), Tracked(&mut view), Tracked(&mut access), Tracked(&start) => _ }
+        proof_with! { Ghost(namespace), Tracked(&mut view), Tracked(&mut access), Tracked(&start) => Tracked(accepted) }
         stack.push(3)
     };
-    proof! { assert(bottom); }
+    proof! {
+        assert(bottom);
+        stack.account_selector_change(3, prior, view@, accepted);
+        let (before, after, step, entered, exited, switched, n, outside) = stack.selector_change(accepted);
+        assert(n == 1 && !outside);
+        assert(before.loc() == stack.identity().0 && after.loc() == stack.identity().0);
+        let at = step.load_timestamp;
+        assert(after.hist().value(at) != after.hist().value(at + 1));
+        if switched {
+            assert(view@.contains(step.store_message_view));
+        } else {
+            assert(entered.contains(prior) && view@.contains(exited));
+            assert(after.hist().value(at + 1) as u32 == 3);
+        }
+    }
     proof_decl! { let tracked push1_receipt; }
     let pushed_first = {
         proof_with! { Ghost(namespace), Tracked(&mut view), Tracked(&mut access), Tracked(&start) => Tracked(push1_receipt) }

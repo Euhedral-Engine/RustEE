@@ -170,6 +170,36 @@ require more than `d` completions. With finitely many completions and
 bounded width, an infinite sequence of those retries is impossible.
 The conclusion depends on the complete physical history above.
 
+## Tagged selector changes
+
+The [selector history](../../src/pool/banked_lifo/banks/proof/verus/selectors.rs)
+counts adjacent words with different values. An acquiring sample of
+the same value adds no change. An edit from an active bank either
+publishes another active word or freezes the head. A helper can
+leave a frozen head by activating a bank or by installing permanent
+fallback. Saturation can go directly from active to fallback. No
+further change follows fallback.
+
+Assign the head a potential of one while active, two while frozen
+and zero in fallback. Every change plus the increase in potential
+costs at most two per active edit and zero per helper transition.
+The bound over an interval starting with potential `p` is therefore
+`2 * (W + d) + p`, provided the invocation rows cover its active
+edits. Each row names at most one successful edit. Its selector,
+timestamp, comparison metadata and both messages must match the
+physical change. For an incomplete list the proof identifies the
+position of an actual unreported edit, even if the bound still holds.
+
+An accepted [free-index push](../../src/pool/free_index_stack.rs)
+exposes one such physical step. A tagged push identifies its own
+edit inside the call. A cohort push identifies the switch to
+permanent fallback seen on handoff. That switch may predate the
+call. The checked interval for this client is just the identified
+step. Its history contains one change and no unreported active edit.
+The general bound uses the supplied history and rows. Applying it
+to all retries also requires linking their observations to that
+history in order.
+
 ## Reader traffic after a stable selector observation
 
 A [guarded pop](../../src/pool/banked_lifo/banks.rs) chooses a bank from
@@ -196,12 +226,20 @@ readers can decrement the count until another physical reopening.
 Take a proposed selector cutoff timestamp `c`. The
 [reader entries](../../src/pool/banked_lifo/banks/proof/verus/readers.rs)
 of each pop include one entry for every failed validation, followed
-by at most one reader currently held or used to finish. A failed
-validation observes two different selector words at increasing
-timestamps. The next pair starts no earlier than the preceding
-pair ended. Unless a pair starts at or after `c`, there are at most
-`c + 1` entries per invocation. Same-word selector samples do not
-justify a retry.
+by at most one entry still under validation or used to finish. The gate
+records the physical increment at each successful comparison and
+counts that visit independently. A validation failure moves that same
+entry into the prefix with the observed selector pair. Each pending
+count failure and each returned report checks the complete ordered
+prefix against the gate ledger. A completed tagged pop has one last
+entry. A handoff to the cohort has none. A failed validation observes
+two different selector words at increasing timestamps. After a lost
+removal comparison, the reader keeps the earlier selector and the
+word the comparison read, including the tag and slot. Both belong
+to the same selector history. The next pair starts no earlier than
+the preceding pair ended. Unless a pair
+starts at or after `c`, there are at most `c + 1` entries per
+invocation. Same-word selector samples do not justify a retry.
 
 At any count observation `t` in the opening, the
 [gate history](../../src/pool/banked_lifo/gate/proof/verus/traffic.rs)
@@ -255,8 +293,9 @@ interference ends.
   change or hand off to the cohort. A missed comparison reads a
   different word. An empty observation is confirmed by a current
   sample. A changed confirmation identifies a later write in the
-  same history. The outer progress argument still needs to relate
-  tag exhaustion, freezing and bank activation to successful edits.
+  same history. The selector bound counts
+  changes across freezes and activations. Its use for all retries
+  still needs coverage of the corresponding observation intervals.
   A suspended reader can prevent reuse of a bank. The fallback
   does not wait for that reader. The reader count bound applies
   during a continuous opening when the selector stays stable.
