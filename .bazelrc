@@ -22,6 +22,9 @@ common:windows --experimental_override_platform_cpu_name=@euhedral_build//platfo
 # `dbg` builds the same code as fastbuild (same opt-level) with debug info, and its directory name is 6 characters shorter.
 common:windows --compilation_mode=dbg
 
+# Rust uses the release dynamic CRT. Select it for MSVC compile and link actions even in dbg mode.
+build:windows --features=release_dynamic_msvcrt
+
 # C7
 test --test_tag_filters=-gpu,-exclusive
 test --test_output=errors
