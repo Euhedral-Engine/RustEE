@@ -358,7 +358,7 @@ pub(in crate::pool::banked_lifo) fn retry_counted_removal(
         let tracked initial;
     }
     let expected = {
-        proof_with! { Tracked(&mut *view), Tracked(cohort), Tracked(None), Tracked(None), Ghost((0, 0)), Tracked(None), Tracked(None), Tracked(None) => Tracked(initial) }
+        proof_with! { Tracked(&mut *view), Tracked(cohort), Tracked(None), Tracked(None), Ghost((0, 0)), Tracked(None), Tracked(&mut None), Tracked(None) => Tracked(initial) }
         head.fast.tagged.current()
     };
     let (available, id) = pool.encoding.unpack(expected);

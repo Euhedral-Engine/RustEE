@@ -10,7 +10,7 @@ use super::super::encoding::FIRST_EPOCH;
 #[cfg(verus_keep_ghost)]
 use super::super::pin::growth::{self, PopJournal};
 #[cfg(verus_keep_ghost)]
-use super::super::tagged::{cohort_encoding, tag};
+use super::super::tagged::{TaggedHead, cohort_encoding, tag};
 #[cfg(verus_keep_ghost)]
 use super::super::trusted::active_chain::root_epoch;
 #[cfg(verus_keep_ghost)]
@@ -114,8 +114,7 @@ impl BankedLifo {
             match step {
                 AdmitStep::Empty => {
                     &&& *final(pins) == *old(pins)
-                    &&& *final(access) == *old(access)
-                    &&& old(access).private() ==> old(access).count(head.fast.tagged.actor_registration().1) == 0
+                    &&& old(access).after_empty(*final(access), head.fast.tagged.actor_registration().1)
                     &&& outcome@.empty.is_some()
                     &&& outcome@.removed.is_none()
                     &&& outcome@.retained.is_none()
@@ -178,15 +177,18 @@ impl BankedLifo {
             self.record_allocation_range(*ready);
             self.epoch_allocation_range(*ready);
             let ghost entered = view@;
+            let tracked mut probe = Some(access.take_out());
             let tracked initial;
         }
         let expected = {
-            proof_with! { Tracked(&mut *view), Tracked(cohort), Tracked(None), Tracked(None), Ghost((0u32, 0usize)), Tracked(None), Tracked(Some(&*access)), Tracked(None) => Tracked(initial) }
+            proof_with! { Tracked(&mut *view), Tracked(cohort), Tracked(None), Tracked(None), Ghost((0u32, 0usize)), Tracked(None), Tracked(&mut probe), Tracked(None) => Tracked(initial) }
             head.fast.tagged.current()
         };
         let (available, id) = self.encoding.unpack(expected);
         proof! {
+            reveal(TaggedHead::sampled_access);
             assert(cohort_encoding(head.fast.tagged.capacity()).word(available, id) == expected);
+            access.put_back(probe.tracked_unwrap());
         }
         if available == 0 {
             return {
@@ -522,7 +524,7 @@ impl BankedLifo {
             let tracked initial;
         }
         let expected = {
-            proof_with! { Tracked(&mut *view), Tracked(cohort), Tracked(Some(&floor)), Tracked(None), Ghost((0u32, 0usize)), Tracked(None), Tracked(None), Tracked(previous.0) => Tracked(initial) }
+            proof_with! { Tracked(&mut *view), Tracked(cohort), Tracked(Some(&floor)), Tracked(None), Ghost((0u32, 0usize)), Tracked(None), Tracked(&mut None), Tracked(previous.0) => Tracked(initial) }
             head.fast.tagged.current()
         };
         let (available, id) = self.encoding.unpack(expected);

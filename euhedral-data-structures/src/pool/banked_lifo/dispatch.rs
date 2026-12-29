@@ -456,10 +456,7 @@ impl BankedLifo {
                 &&& receipt@.0.unwrap().0.attached_to(
                     self.attachment(), result.unwrap() as nat, head.actor_ordinal(), final(view)@)
             },
-            result.is_none() ==> {
-                &&& *final(access) == *old(access)
-                &&& old(access).private() ==> old(access).count(head.actor_ordinal()) == 0
-            },
+            result.is_none() ==> old(access).after_empty(*final(access), head.actor_ordinal()),
             old(access).private() && result.is_none() ==> quiet_pop(receipt@.1@),
             witnessed_pop(receipt@.1@, self, head, result, receipt@.0, old(view)@, final(view)@),
     )]
@@ -823,10 +820,7 @@ impl BankedLifo {
                         &&& owner.attached_to(self.attachment(), slot as nat, head.actor_ordinal(), final(view)@)
                         &&& head.installed_successor(receipt@.0, owner)
                     }
-                    &&& index.is_none() ==> {
-                        &&& *final(access) == *old(access)
-                        &&& old(access).private() ==> old(access).count(head.actor_ordinal()) == 0
-                    }
+                    &&& index.is_none() ==> old(access).after_empty(*final(access), head.actor_ordinal())
                 },
                 Err(word) => *final(access) == *old(access) && head.rolled_over(word, receipt@.0, final(view)@),
             },

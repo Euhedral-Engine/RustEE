@@ -338,7 +338,7 @@ also records one unit per exact slot, publication stamp, class and value.
 Each count equals the owner's balance plus all outstanding changes. A
 successful push adds one, a successful pop subtracts one and a drain
 subtracts every detached occurrence. A refusal or empty result leaves
-the permission unchanged.
+the signed changes and edit count unchanged.
 
 These two counts can differ during a call. A writer deposits before the
 head update. A reader acquires the head before taking its payload. The
@@ -380,7 +380,15 @@ that its slot was absent from the previous available order and that this
 order remains a suffix. If the slot is still available immediately after
 the push, it must be first.
 
-For a scoped pop the tagged update identifies the previous first slot.
+When a scoped pop returns `None` for a valid class, the worker records
+the current revision and the empty available order at its atomic check.
+The tagged path confirms the candidate empty selector. The cohort path
+samples zero available entries, even if a pending pop still owns a
+reservation. Both checks use a read-modify-write. A peer can publish
+again before the call returns. An invalid class leaves the permission
+unchanged.
+
+For a successful scoped pop the tagged update identifies the previous first slot.
 A cohort pop checks the head again while it owns the removed link. The
 check records the revision in `checked` and adds no edit. A link owner is
 exclusive, so the available suffix at that check cannot contain the
@@ -391,12 +399,12 @@ the suffix that admission left available. Every check is bounded by the
 current revision. Once all workers return, the latest joined edit has
 that revision, so its check cannot have seen a later edit.
 
-For example, a sole worker can pop once from a known pair and rejoin.
-On success the check and admission both have revision one. The older
-slot remains on top, so the pop took the newer slot and its stamp.
-If the worker pops twice before joining, the first check precedes the
-second edit. On two successes the checks saw revisions one and two.
-Conservation gives the older slot to the second pop. These results hold
+For example, a sole worker can pop once or twice from a known pair
+before joining. The first pop must succeed. A miss would require an
+empty order at revision zero, when both slots were available. The first
+check sees revision one with the older slot still available, so the
+second pop must also succeed. Conservation gives the newer stamp to the
+first pop and the older stamp to the second. These results hold
 even when the payloads agree. During overlapping operations a later
 check revision leaves room for a push to overtake an admitted pop.
 
