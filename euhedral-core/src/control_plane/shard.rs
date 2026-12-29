@@ -18,6 +18,11 @@ use std::time::{Duration, Instant};
 
 type ObjectClone = Arc<dyn CloneableObject>;
 
+struct Restart {
+    clone: ObjectClone,
+    retirement: Option<Done>,
+}
+
 /// Sentinel value for [`ControlPlaneShard::version`] before any socket topology has been applied.
 const NO_VERSION: u64 = u64::MAX;
 
@@ -81,6 +86,7 @@ pub struct ControlPlaneShard {
     /// Cold lifecycle state touched by startup, rebalance, shutdown, close, reset, and observer
     /// queries.
     state: LifecycleMutex<State>,
+    restart: LifecycleMutex<Option<Restart>>,
     /// Atomic mirrors read lock-free on steady-state ticks and status queries.
     started: AtomicBool,
     primed: AtomicBool,
@@ -115,6 +121,7 @@ impl ControlPlaneShard {
             directory: directory.clone(),
             core_span,
             state: LifecycleMutex::new(State::default()),
+            restart: LifecycleMutex::new(None),
             started: AtomicBool::new(false),
             primed: AtomicBool::new(false),
             rebalancing: AtomicBool::new(false),
@@ -317,19 +324,59 @@ impl ControlPlaneShard {
     fn update_tick_clone(&self, core: usize, clone: &ObjectClone, snapshot: &CoreSnapshot) {
         if !clone.is_started() {
             let _cold = HotScope::leave();
-            let state = self.state.lock();
-            if state
-                .clones
-                .get(core)
-                .and_then(Option::as_ref)
-                .is_none_or(|active| !Arc::ptr_eq(active, clone))
             {
+                let state = self.state.lock();
+                if !Self::owns_clone(&state, core, clone) {
+                    return;
+                }
+                *self.restart.lock() = Some(Restart {
+                    clone: clone.clone(),
+                    retirement: None,
+                });
+            }
+            let result = panic::catch_unwind(AssertUnwindSafe(|| {
+                log::trace!(target: &self.name, "starting the clone on core {core}");
+                clone.start();
+            }));
+            let restart = self.restart.lock().take().unwrap();
+            if let Some(retire) = restart.retirement {
+                retire();
+            }
+            if let Err(panic) = result {
+                panic::resume_unwind(panic);
+            }
+            if !Self::owns_clone(&self.state.lock(), core, clone) {
                 return;
             }
-            log::trace!(target: &self.name, "starting the clone on core {core}");
-            clone.start();
         }
         clone.update(snapshot);
+    }
+
+    fn owns_clone(state: &State, core: usize, clone: &ObjectClone) -> bool {
+        state
+            .clones
+            .get(core)
+            .and_then(Option::as_ref)
+            .is_some_and(|active| Arc::ptr_eq(active, clone))
+    }
+
+    /// A restart callback may retire its own clone, so its caller finishes that cleanup.
+    fn defer_restart_retirement(&self, clone: &ObjectClone, retire: Done) -> Option<Done> {
+        let _cold = HotScope::leave();
+        let mut restart = self.restart.lock();
+        if let Some(restart) = restart.as_mut()
+            && Arc::ptr_eq(&restart.clone, clone)
+        {
+            let previous = restart.retirement.take();
+            restart.retirement = Some(Box::new(move || {
+                if let Some(previous) = previous {
+                    previous();
+                }
+                retire();
+            }));
+            return None;
+        }
+        Some(retire)
     }
 
     /// Releases the view and pairs with a racing stop's fenced publication. Ordinary
@@ -617,7 +664,16 @@ impl ControlPlaneShard {
     /// Closes `clone` once no routing generation reaches its `retiring` handle.
     fn retire_clone(&self, clone: ObjectClone, retiring: Option<Arc<LatticeEdge>>) {
         let (name, timeout) = (self.name.clone(), self.shutdown_timeout);
-        let retire = move || close_clone(&name, &clone, spin_wait::deadline_after(timeout));
+        let restarting = clone.clone();
+        let shard = self.arc();
+        let retire = move || {
+            let close = Box::new(move || {
+                close_clone(&name, &clone, spin_wait::deadline_after(timeout));
+            });
+            if let Some(close) = shard.defer_restart_retirement(&restarting, close) {
+                close();
+            }
+        };
         match retiring {
             Some(handle) => handle.defer_retirement(Box::new(retire)),
             None => retire(),
@@ -677,16 +733,14 @@ impl ControlPlaneShard {
         if let Some(distributor) = stopped.distributor {
             distributor.close();
         }
-        for (_, clone) in &stopped.clones {
-            clone.set_drain_mode(true);
-        }
-        self.directory.registry().wake_workers();
         let countdown = Countdown::new(stopped.clones.len(), done);
         let (deadline, timeout) = (self.deadline(), self.shutdown_timeout);
+        let mut ready = Vec::new();
         for (core, clone) in stopped.clones {
             log::trace!(target: &self.name, "shutting down the clone on core {core}");
             let (name, tick) = (self.name.clone(), Tick(countdown.clone()));
-            run_on(stopped.pool.as_deref(), move || {
+            let restarting = clone.clone();
+            let retire: Done = Box::new(move || {
                 let _tick = tick;
                 spin_wait::await_while(|| !clone.is_drained() && Instant::now() < deadline);
                 if !clone.is_drained() {
@@ -694,6 +748,25 @@ impl ControlPlaneShard {
                 }
                 close_clone(&name, &clone, spin_wait::deadline_after(timeout));
             });
+            let mut restart = self.restart.lock();
+            if let Some(restart) = restart.as_mut()
+                && Arc::ptr_eq(&restart.clone, &restarting)
+            {
+                let registry = self.directory.registry().clone();
+                restart.retirement = Some(Box::new(move || {
+                    restarting.set_drain_mode(true);
+                    registry.wake_workers();
+                    retire();
+                }));
+            } else {
+                drop(restart);
+                restarting.set_drain_mode(true);
+                ready.push(retire);
+            }
+        }
+        self.directory.registry().wake_workers();
+        for retire in ready {
+            run_on(stopped.pool.as_deref(), retire);
         }
         if let Some(pool) = stopped.pool {
             pool.shutdown();
@@ -702,7 +775,8 @@ impl ControlPlaneShard {
     }
 
     /// Closes the shard and every clone right away: tells their workers to stop and frees what
-    /// their caches hold, without waiting for a worker still inside a frame.
+    /// their caches hold, without waiting for a worker still inside a frame. If a clone's restart
+    /// callback is in progress, it finishes that clone's cleanup when it exits.
     pub fn close(&self) {
         let Some(stopped) = self.stop(None) else {
             return;
@@ -712,7 +786,21 @@ impl ControlPlaneShard {
             distributor.close();
         }
         self.directory.registry().wake_workers();
-        let clones: Vec<_> = stopped.clones.into_iter().map(|(_, clone)| clone).collect();
+        let mut clones = Vec::new();
+        for (_, clone) in stopped.clones {
+            let mut restart = self.restart.lock();
+            if let Some(restart) = restart.as_mut()
+                && Arc::ptr_eq(&restart.clone, &clone)
+            {
+                let name = self.name.clone();
+                restart.retirement = Some(Box::new(move || {
+                    close_workers(&name, &clone);
+                    clear_clone(&name, &clone, Instant::now());
+                }));
+            } else {
+                clones.push(clone);
+            }
+        }
         for clone in &clones {
             close_workers(&self.name, clone);
         }
