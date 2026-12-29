@@ -1,242 +1,901 @@
-use std::sync::atomic::{AtomicU64, Ordering};
+// verus: proven
+use super::atomic_long::{AtomicBits, LoadWitness, RetryAttempt, StoreWitness, UpdateWitness};
+use super::binary64;
+use core::sync::atomic::Ordering;
+use euhedral_weak_memory::thread_view::{ThreadView, ViewSeen};
+use vstd::prelude::*;
 
-/// An atomic `f64` stored as its IEEE-754 bits (`AtomicDouble` upstream).
+#[cfg(verus_keep_ghost)]
+use super::verus::float::add_result;
+#[cfg(verus_keep_ghost)]
+use super::verus::word::{exchanged_at, read_from, replaced_at, stored_to};
+#[cfg(verus_keep_ghost)]
+use euhedral_weak_memory::atomic_weak::group_view_history;
+#[cfg(verus_keep_ghost)]
+use vstd::cell::CellId;
+#[cfg(verus_keep_ghost)]
+use vstd::float::FloatBitsProperties;
+
+#[cfg(verus_keep_ghost)]
+use super::verus::word::{append_retry, earlier_attempts_failed, retry_chain};
+
+verus! {
+
+broadcast use group_view_history;
+
+/// The arithmetic result stored by the successful exchange.
+#[allow(dead_code, reason = "receipt fields are read only by proofs")]
+pub ghost struct FloatAddWitness {
+    pub previous: f64,
+    pub stored: f64,
+    pub before_exchange: ThreadView,
+    pub exchange: UpdateWitness<u64>,
+}
+
+/// The callback and operands used by the successful exchange.
+#[allow(dead_code, reason = "receipt fields are read only by proofs")]
+pub ghost struct FloatCallbackWitness<F> {
+    pub attempts: Seq<RetryAttempt<f64, u64>>,
+    pub load: LoadWitness<u64>,
+    pub before_exchange: ThreadView,
+    pub callback: F,
+    pub previous: f64,
+    pub next: f64,
+    pub exchange: UpdateWitness<u64>,
+}
+
+/// An atomic f64 stored as raw IEEE 754 bits.
 ///
-/// Like a Java `VarHandle` on a `double`, compare-and-set compares raw bits, so `NaN` matches itself
-/// and `0.0` does not match `-0.0`. Add is a compare-and-set loop.
-#[derive(Debug, Default)]
+/// Compare-and-exchange requires identical encodings. NaNs can match, and signed zeros differ.
 pub struct AtomicDouble {
-    bits: AtomicU64,
+    bits: AtomicBits,
 }
 
 impl AtomicDouble {
-    /// Creates an [`AtomicDouble`] initialized to the raw IEEE-754 bits of `value`.
-    pub fn new(value: f64) -> Self {
-        Self {
-            bits: AtomicU64::new(value.to_bits()),
-        }
+    pub closed spec fn namespace(&self) -> int {
+        self.bits.namespace()
     }
 
-    // ----- Get -----
+    pub closed spec fn location(&self) -> CellId {
+        self.bits.location()
+    }
 
-    /// Loads the current value with `SeqCst` ordering (Java volatile read).
+    pub closed spec fn initial_bits(&self) -> u64 {
+        self.bits.initial_value()
+    }
+}
+
+} // verus!
+
+#[verus_verify]
+impl AtomicDouble {
+    /// Creates an atomic initialized with the value's exact encoding.
+    #[verus_spec(atomic =>
+        with Ghost(namespace): Ghost<int>
+        ensures atomic.namespace() == namespace, atomic.initial_bits() == value.to_bits_spec(),
+    )]
+    pub fn new(value: f64) -> Self {
+        let bits = verus_exec_expr! { AtomicBits::new(value.to_bits(), Ghost(namespace)) };
+        Self { bits }
+    }
+
+    /// Loads with `SeqCst` ordering.
+    #[verus_spec(result =>
+        with Tracked(view): Tracked<&mut ViewSeen> -> receipt: Ghost<LoadWitness<u64>>
+        ensures
+            read_from(receipt@, self.location(), old(view)@, final(view)@, result.to_bits_spec(), Ordering::SeqCst),
+        opens_invariants [self.namespace()]
+        no_unwind
+    )]
     #[inline]
     pub fn get(&self) -> f64 {
-        f64::from_bits(self.bits.load(Ordering::SeqCst))
+        let (bits, _receipt) = verus_exec_expr! {
+            self.bits.load(Ordering::SeqCst, Tracked(view))
+        };
+        proof_with! { |= _receipt }
+        f64::from_bits(bits)
     }
 
-    /// Loads the current value with `Acquire` ordering.
+    /// Loads with `Acquire` ordering.
+    #[verus_spec(result =>
+        with Tracked(view): Tracked<&mut ViewSeen> -> receipt: Ghost<LoadWitness<u64>>
+        ensures
+            read_from(receipt@, self.location(), old(view)@, final(view)@, result.to_bits_spec(), Ordering::Acquire),
+        opens_invariants [self.namespace()]
+        no_unwind
+    )]
     #[inline]
     pub fn get_acquire(&self) -> f64 {
-        f64::from_bits(self.bits.load(Ordering::Acquire))
+        let (bits, _receipt) = verus_exec_expr! {
+            self.bits.load(Ordering::Acquire, Tracked(view))
+        };
+        proof_with! { |= _receipt }
+        f64::from_bits(bits)
     }
 
-    /// Loads the current value with `Relaxed` ordering (Java opaque read).
+    /// Loads with `Relaxed` ordering.
+    #[verus_spec(result =>
+        with Tracked(view): Tracked<&mut ViewSeen> -> receipt: Ghost<LoadWitness<u64>>
+        ensures
+            read_from(receipt@, self.location(), old(view)@, final(view)@, result.to_bits_spec(), Ordering::Relaxed),
+        opens_invariants [self.namespace()]
+        no_unwind
+    )]
     #[inline]
     pub fn get_opaque(&self) -> f64 {
-        f64::from_bits(self.bits.load(Ordering::Relaxed))
+        let (bits, _receipt) = verus_exec_expr! {
+            self.bits.load(Ordering::Relaxed, Tracked(view))
+        };
+        proof_with! { |= _receipt }
+        f64::from_bits(bits)
     }
 
-    /// Stores `val` with `Relaxed` ordering (Java opaque write).
-    #[inline]
-    pub fn set_opaque(&self, val: f64) {
-        self.bits.store(val.to_bits(), Ordering::Relaxed);
-    }
-
-    /// Loads the current value with `Relaxed` ordering (standing in for Java plain read on `&self`).
+    /// Loads with `Relaxed` ordering.
+    #[verus_spec(result =>
+        with Tracked(view): Tracked<&mut ViewSeen> -> receipt: Ghost<LoadWitness<u64>>
+        ensures
+            read_from(receipt@, self.location(), old(view)@, final(view)@, result.to_bits_spec(), Ordering::Relaxed),
+        opens_invariants [self.namespace()]
+        no_unwind
+    )]
     #[inline]
     pub fn get_plain(&self) -> f64 {
-        f64::from_bits(self.bits.load(Ordering::Relaxed))
+        let (bits, _receipt) = verus_exec_expr! {
+            self.bits.load(Ordering::Relaxed, Tracked(view))
+        };
+        proof_with! { |= _receipt }
+        f64::from_bits(bits)
     }
 
-    // ----- Set -----
-
-    /// Stores `val` with `Relaxed` ordering (standing in for Java plain write on `&self`).
+    /// Stores with `SeqCst` ordering.
+    #[verus_spec(_ =>
+        with Tracked(view): Tracked<&mut ViewSeen> -> receipt: Ghost<StoreWitness<u64>>
+        ensures
+            stored_to(receipt@, self.location(), old(view)@, final(view)@, value.to_bits_spec(), Ordering::SeqCst),
+        opens_invariants [self.namespace()]
+        no_unwind
+    )]
+    #[allow(
+        clippy::unused_unit,
+        reason = "Verus returns a proof receipt alongside this unit"
+    )]
     #[inline]
-    pub fn set_plain(&self, val: f64) {
-        self.bits.store(val.to_bits(), Ordering::Relaxed);
+    pub fn set(&self, value: f64) {
+        let _receipt = verus_exec_expr! {
+            self.bits.store(value.to_bits(), Ordering::SeqCst, Tracked(view))
+        };
+        proof_with! { |= _receipt }
+        ()
     }
 
-    /// Atomically swaps in `val` with `SeqCst` ordering and returns the previous value.
+    /// Stores with `Release` ordering.
+    #[verus_spec(_ =>
+        with Tracked(view): Tracked<&mut ViewSeen> -> receipt: Ghost<StoreWitness<u64>>
+        ensures
+            stored_to(receipt@, self.location(), old(view)@, final(view)@, value.to_bits_spec(), Ordering::Release),
+        opens_invariants [self.namespace()]
+        no_unwind
+    )]
+    #[allow(
+        clippy::unused_unit,
+        reason = "Verus returns a proof receipt alongside this unit"
+    )]
     #[inline]
-    pub fn get_and_set(&self, val: f64) -> f64 {
-        f64::from_bits(self.bits.swap(val.to_bits(), Ordering::SeqCst))
+    pub fn set_release(&self, value: f64) {
+        let _receipt = verus_exec_expr! {
+            self.bits.store(value.to_bits(), Ordering::Release, Tracked(view))
+        };
+        proof_with! { |= _receipt }
+        ()
     }
 
-    /// Stores `val` with `SeqCst` ordering (Java volatile write).
+    /// Stores with `Release` ordering.
+    #[verus_spec(_ =>
+        with Tracked(view): Tracked<&mut ViewSeen> -> receipt: Ghost<StoreWitness<u64>>
+        ensures
+            stored_to(receipt@, self.location(), old(view)@, final(view)@, value.to_bits_spec(), Ordering::Release),
+        opens_invariants [self.namespace()]
+        no_unwind
+    )]
+    #[allow(
+        clippy::unused_unit,
+        reason = "Verus returns a proof receipt alongside this unit"
+    )]
     #[inline]
-    pub fn set(&self, val: f64) {
-        self.bits.store(val.to_bits(), Ordering::SeqCst);
+    pub fn lazy_set(&self, value: f64) {
+        let _receipt = verus_exec_expr! {
+            self.bits.store(value.to_bits(), Ordering::Release, Tracked(view))
+        };
+        proof_with! { |= _receipt }
+        ()
     }
 
-    /// Stores `val` with `Release` ordering (Java `lazySet` alias for [`set_release`](Self::set_release)).
+    /// Stores with `Relaxed` ordering.
+    #[verus_spec(_ =>
+        with Tracked(view): Tracked<&mut ViewSeen> -> receipt: Ghost<StoreWitness<u64>>
+        ensures
+            stored_to(receipt@, self.location(), old(view)@, final(view)@, value.to_bits_spec(), Ordering::Relaxed),
+        opens_invariants [self.namespace()]
+        no_unwind
+    )]
+    #[allow(
+        clippy::unused_unit,
+        reason = "Verus returns a proof receipt alongside this unit"
+    )]
     #[inline]
-    pub fn lazy_set(&self, val: f64) {
-        self.set_release(val);
+    pub fn set_opaque(&self, value: f64) {
+        let _receipt = verus_exec_expr! {
+            self.bits.store(value.to_bits(), Ordering::Relaxed, Tracked(view))
+        };
+        proof_with! { |= _receipt }
+        ()
     }
 
-    /// Stores `val` with `Release` ordering.
+    /// Stores with `Relaxed` ordering.
+    #[verus_spec(_ =>
+        with Tracked(view): Tracked<&mut ViewSeen> -> receipt: Ghost<StoreWitness<u64>>
+        ensures
+            stored_to(receipt@, self.location(), old(view)@, final(view)@, value.to_bits_spec(), Ordering::Relaxed),
+        opens_invariants [self.namespace()]
+        no_unwind
+    )]
+    #[allow(
+        clippy::unused_unit,
+        reason = "Verus returns a proof receipt alongside this unit"
+    )]
     #[inline]
-    pub fn set_release(&self, val: f64) {
-        self.bits.store(val.to_bits(), Ordering::Release);
+    pub fn set_plain(&self, value: f64) {
+        let _receipt = verus_exec_expr! {
+            self.bits.store(value.to_bits(), Ordering::Relaxed, Tracked(view))
+        };
+        proof_with! { |= _receipt }
+        ()
     }
 
-    // ----- RMW -----
+    /// Swaps with `SeqCst` ordering and returns the exact previous value.
+    #[verus_spec(result =>
+        with Tracked(view): Tracked<&mut ViewSeen> -> receipt: Ghost<UpdateWitness<u64>>
+        ensures
+            replaced_at(receipt@, self.location(), old(view)@, final(view)@,
+                result.to_bits_spec(), value.to_bits_spec(), Ordering::SeqCst),
+        opens_invariants [self.namespace()]
+        no_unwind
+    )]
+    #[inline]
+    pub fn get_and_set(&self, value: f64) -> f64 {
+        let (bits, _receipt) = verus_exec_expr! {
+            self.bits.swap(value.to_bits(), Ordering::SeqCst, Tracked(view))
+        };
+        proof_with! { |= _receipt }
+        f64::from_bits(bits)
+    }
 
-    /// Atomically adds `1.0` (`SeqCst` CAS loop) and returns the previous value.
+    /// Uses a bitwise `SeqCst` compare-and-exchange.
+    #[verus_spec(result =>
+        with Tracked(view): Tracked<&mut ViewSeen> -> receipt: Ghost<UpdateWitness<u64>>
+        ensures
+            exchanged_at(receipt@, self.location(), old(view)@, final(view)@,
+                expected.to_bits_spec(), next.to_bits_spec(), Ordering::SeqCst, Ordering::SeqCst, false,
+                if result { Ok(expected.to_bits_spec()) }
+                else { Err(receipt@.0.hist().value(receipt@.2.load_timestamp)) }),
+        opens_invariants [self.namespace()]
+        no_unwind
+    )]
+    #[allow(
+        clippy::redundant_pattern_matching,
+        reason = "Verus lacks the invariant effects of is_ok"
+    )]
+    #[inline]
+    pub fn compare_and_set(&self, expected: f64, next: f64) -> bool {
+        let (outcome, _receipt) = verus_exec_expr! {
+            self.bits.compare_exchange::<false>(
+                expected.to_bits(), next.to_bits(), Ordering::SeqCst, Ordering::SeqCst, Tracked(view),
+            )
+        };
+        proof_with! { |= _receipt }
+        match outcome {
+            Ok(_) => true,
+            Err(_) => false,
+        }
+    }
+
+    /// Uses a bitwise `SeqCst` compare-and-exchange.
+    #[verus_spec(result =>
+        with Tracked(view): Tracked<&mut ViewSeen> -> receipt: Ghost<UpdateWitness<u64>>
+        ensures
+            exchanged_at(receipt@, self.location(), old(view)@, final(view)@,
+                expected.to_bits_spec(), next.to_bits_spec(), Ordering::SeqCst, Ordering::SeqCst, true,
+                if result { Ok(expected.to_bits_spec()) }
+                else { Err(receipt@.0.hist().value(receipt@.2.load_timestamp)) }),
+        opens_invariants [self.namespace()]
+        no_unwind
+    )]
+    #[allow(
+        clippy::redundant_pattern_matching,
+        reason = "Verus lacks the invariant effects of is_ok"
+    )]
+    #[inline]
+    pub fn weak_compare_and_set(&self, expected: f64, next: f64) -> bool {
+        let (outcome, _receipt) = verus_exec_expr! {
+            self.bits.compare_exchange::<true>(
+                expected.to_bits(), next.to_bits(), Ordering::SeqCst, Ordering::SeqCst, Tracked(view),
+            )
+        };
+        proof_with! { |= _receipt }
+        match outcome {
+            Ok(_) => true,
+            Err(_) => false,
+        }
+    }
+
+    /// Returns the exact witness, equal in bits to the expectation when exchanged.
+    #[verus_spec(result =>
+        with Tracked(view): Tracked<&mut ViewSeen> -> receipt: Ghost<UpdateWitness<u64>>
+        ensures
+            exchanged_at(receipt@, self.location(), old(view)@, final(view)@,
+                expected.to_bits_spec(), next.to_bits_spec(), Ordering::SeqCst, Ordering::SeqCst, false,
+                if result.to_bits_spec() == expected.to_bits_spec() { Ok(expected.to_bits_spec()) }
+                else { Err(result.to_bits_spec()) }),
+        opens_invariants [self.namespace()]
+        no_unwind
+    )]
+    #[inline]
+    pub fn compare_and_exchange(&self, expected: f64, next: f64) -> f64 {
+        let (outcome, _receipt) = verus_exec_expr! {
+            self.bits.compare_exchange::<false>(
+                expected.to_bits(), next.to_bits(), Ordering::SeqCst, Ordering::SeqCst, Tracked(view),
+            )
+        };
+        proof_with! { |= _receipt }
+        match outcome {
+            Ok(bits) | Err(bits) => f64::from_bits(bits),
+        }
+    }
+
+    /// Returns the previous value from a `SeqCst` add.
+    #[verus_spec(result =>
+        with Tracked(view): Tracked<&mut ViewSeen> -> receipt: Ghost<FloatAddWitness>
+        ensures
+            add_result(receipt@.previous.to_bits_spec(), value.to_bits_spec(), receipt@.stored.to_bits_spec()),
+            exchanged_at(receipt@.exchange, self.location(), receipt@.before_exchange, final(view)@,
+                receipt@.previous.to_bits_spec(), receipt@.stored.to_bits_spec(),
+                Ordering::SeqCst, Ordering::Relaxed, true, Ok(receipt@.previous.to_bits_spec())),
+            result == receipt@.previous,
+        opens_invariants [self.namespace()]
+        no_unwind
+    )]
+    #[inline]
+    pub fn get_and_add(&self, value: f64) -> f64 {
+        let (previous, _receipt) = verus_exec_expr! {
+            self.add_with(value, Ordering::SeqCst, Tracked(view))
+        };
+        proof_with! { |= _receipt }
+        previous
+    }
+
+    /// Returns the previous value from a `Release` add.
+    #[verus_spec(result =>
+        with Tracked(view): Tracked<&mut ViewSeen> -> receipt: Ghost<FloatAddWitness>
+        ensures
+            add_result(receipt@.previous.to_bits_spec(), value.to_bits_spec(), receipt@.stored.to_bits_spec()),
+            exchanged_at(receipt@.exchange, self.location(), receipt@.before_exchange, final(view)@,
+                receipt@.previous.to_bits_spec(), receipt@.stored.to_bits_spec(),
+                Ordering::Release, Ordering::Relaxed, true, Ok(receipt@.previous.to_bits_spec())),
+            result == receipt@.previous,
+        opens_invariants [self.namespace()]
+        no_unwind
+    )]
+    #[inline]
+    pub fn get_and_add_release(&self, value: f64) -> f64 {
+        let (previous, _receipt) = verus_exec_expr! {
+            self.add_with(value, Ordering::Release, Tracked(view))
+        };
+        proof_with! { |= _receipt }
+        previous
+    }
+
+    /// Returns the binary64 sum from a `SeqCst` add.
+    #[verus_spec(result =>
+        with Tracked(view): Tracked<&mut ViewSeen> -> receipt: Ghost<FloatAddWitness>
+        ensures
+            add_result(receipt@.previous.to_bits_spec(), value.to_bits_spec(), receipt@.stored.to_bits_spec()),
+            exchanged_at(receipt@.exchange, self.location(), receipt@.before_exchange, final(view)@,
+                receipt@.previous.to_bits_spec(), receipt@.stored.to_bits_spec(),
+                Ordering::SeqCst, Ordering::Relaxed, true, Ok(receipt@.previous.to_bits_spec())),
+            add_result(receipt@.previous.to_bits_spec(), value.to_bits_spec(), result.to_bits_spec()),
+        opens_invariants [self.namespace()]
+        no_unwind
+    )]
+    #[inline]
+    pub fn add_and_get(&self, value: f64) -> f64 {
+        let (previous, _receipt) = verus_exec_expr! {
+            self.add_with(value, Ordering::SeqCst, Tracked(view))
+        };
+        proof_with! { |= _receipt }
+        binary64::add(previous, value)
+    }
+
+    /// Returns the previous value from a `SeqCst` add.
+    #[verus_spec(result =>
+        with Tracked(view): Tracked<&mut ViewSeen> -> receipt: Ghost<FloatAddWitness>
+        ensures
+            add_result(receipt@.previous.to_bits_spec(), 1.0f64.to_bits_spec(), receipt@.stored.to_bits_spec()),
+            exchanged_at(receipt@.exchange, self.location(), receipt@.before_exchange, final(view)@,
+                receipt@.previous.to_bits_spec(), receipt@.stored.to_bits_spec(),
+                Ordering::SeqCst, Ordering::Relaxed, true, Ok(receipt@.previous.to_bits_spec())),
+            result == receipt@.previous,
+        opens_invariants [self.namespace()]
+        no_unwind
+    )]
     #[inline]
     pub fn get_and_increment(&self) -> f64 {
-        self.get_and_add(1.0)
+        let (previous, _receipt) = verus_exec_expr! {
+            self.add_with(1.0f64, Ordering::SeqCst, Tracked(view))
+        };
+        proof_with! { |= _receipt }
+        previous
     }
 
-    /// Atomically subtracts `1.0` (`SeqCst` CAS loop) and returns the previous value.
+    /// Returns the previous value from a `SeqCst` add.
+    #[verus_spec(result =>
+        with Tracked(view): Tracked<&mut ViewSeen> -> receipt: Ghost<FloatAddWitness>
+        ensures
+            add_result(receipt@.previous.to_bits_spec(), (-1.0f64).to_bits_spec(), receipt@.stored.to_bits_spec()),
+            exchanged_at(receipt@.exchange, self.location(), receipt@.before_exchange, final(view)@,
+                receipt@.previous.to_bits_spec(), receipt@.stored.to_bits_spec(),
+                Ordering::SeqCst, Ordering::Relaxed, true, Ok(receipt@.previous.to_bits_spec())),
+            result == receipt@.previous,
+        opens_invariants [self.namespace()]
+        no_unwind
+    )]
     #[inline]
     pub fn get_and_decrement(&self) -> f64 {
-        self.get_and_add(-1.0)
+        let (previous, _receipt) = verus_exec_expr! {
+            self.add_with(-1.0f64, Ordering::SeqCst, Tracked(view))
+        };
+        proof_with! { |= _receipt }
+        previous
     }
 
-    /// Atomically adds `1.0` (`SeqCst` CAS loop) and returns the updated value.
+    /// Returns the binary64 sum from a `SeqCst` add.
+    #[verus_spec(result =>
+        with Tracked(view): Tracked<&mut ViewSeen> -> receipt: Ghost<FloatAddWitness>
+        ensures
+            add_result(receipt@.previous.to_bits_spec(), 1.0f64.to_bits_spec(), receipt@.stored.to_bits_spec()),
+            exchanged_at(receipt@.exchange, self.location(), receipt@.before_exchange, final(view)@,
+                receipt@.previous.to_bits_spec(), receipt@.stored.to_bits_spec(),
+                Ordering::SeqCst, Ordering::Relaxed, true, Ok(receipt@.previous.to_bits_spec())),
+            add_result(receipt@.previous.to_bits_spec(), 1.0f64.to_bits_spec(), result.to_bits_spec()),
+        opens_invariants [self.namespace()]
+        no_unwind
+    )]
     #[inline]
     pub fn increment_and_get(&self) -> f64 {
-        self.add_and_get(1.0)
+        let (previous, _receipt) = verus_exec_expr! {
+            self.add_with(1.0f64, Ordering::SeqCst, Tracked(view))
+        };
+        proof_with! { |= _receipt }
+        binary64::add(previous, 1.0f64)
     }
 
-    /// Atomically subtracts `1.0` (`SeqCst` CAS loop) and returns the updated value.
+    /// Returns the binary64 sum from a `SeqCst` add.
+    #[verus_spec(result =>
+        with Tracked(view): Tracked<&mut ViewSeen> -> receipt: Ghost<FloatAddWitness>
+        ensures
+            add_result(receipt@.previous.to_bits_spec(), (-1.0f64).to_bits_spec(), receipt@.stored.to_bits_spec()),
+            exchanged_at(receipt@.exchange, self.location(), receipt@.before_exchange, final(view)@,
+                receipt@.previous.to_bits_spec(), receipt@.stored.to_bits_spec(),
+                Ordering::SeqCst, Ordering::Relaxed, true, Ok(receipt@.previous.to_bits_spec())),
+            add_result(receipt@.previous.to_bits_spec(), (-1.0f64).to_bits_spec(), result.to_bits_spec()),
+        opens_invariants [self.namespace()]
+        no_unwind
+    )]
     #[inline]
     pub fn decrement_and_get(&self) -> f64 {
-        self.add_and_get(-1.0)
-    }
-
-    /// Atomically adds `val` (`SeqCst` CAS loop) and returns the previous value.
-    #[inline]
-    pub fn get_and_add(&self, val: f64) -> f64 {
-        self.add_with(val, Ordering::SeqCst)
-    }
-
-    /// Atomically adds `val` (`Release` on success, `Relaxed` on failure) and returns the previous
-    /// value.
-    #[inline]
-    pub fn get_and_add_release(&self, val: f64) -> f64 {
-        self.add_with(val, Ordering::Release)
-    }
-
-    #[inline]
-    fn add_with(&self, val: f64, success: Ordering) -> f64 {
-        let mut prev = self.bits.load(Ordering::Relaxed);
-        loop {
-            let next = (f64::from_bits(prev) + val).to_bits();
-            match self
-                .bits
-                .compare_exchange_weak(prev, next, success, Ordering::Relaxed)
-            {
-                Ok(_) => return f64::from_bits(prev),
-                Err(witness) => prev = witness,
-            }
-        }
-    }
-
-    /// Atomically adds `val` (`SeqCst` CAS loop) and returns `prev + val`.
-    #[inline]
-    pub fn add_and_get(&self, val: f64) -> f64 {
-        self.get_and_add(val) + val
-    }
-
-    // ----- CAS -----
-
-    /// Atomically updates the value with `update` (`SeqCst` CAS loop) and returns the previous value.
-    #[inline]
-    pub fn get_and_update(&self, mut update: impl FnMut(f64) -> f64) -> f64 {
-        loop {
-            let prev = self.get();
-            if self.weak_compare_and_set(prev, update(prev)) {
-                return prev;
-            }
-        }
-    }
-
-    /// Atomically updates the value with `update` (`SeqCst` CAS loop) and returns the new value.
-    #[inline]
-    pub fn update_and_get(&self, mut update: impl FnMut(f64) -> f64) -> f64 {
-        loop {
-            let prev = self.get();
-            let next = update(prev);
-            if self.weak_compare_and_set(prev, next) {
-                return next;
-            }
-        }
-    }
-
-    /// Atomically combines the current value with `val` via `accumulator` (`SeqCst` CAS loop) and
-    /// returns the previous value.
-    #[inline]
-    pub fn get_and_accumulate(
-        &self,
-        val: f64,
-        mut accumulator: impl FnMut(f64, f64) -> f64,
-    ) -> f64 {
-        loop {
-            let prev = self.get();
-            if self.compare_and_set(prev, accumulator(prev, val)) {
-                return prev;
-            }
-        }
-    }
-
-    /// Atomically combines the current value with `val` via `accumulator` (`SeqCst` CAS loop) and
-    /// returns the updated value.
-    #[inline]
-    pub fn accumulate_and_get(
-        &self,
-        val: f64,
-        mut accumulator: impl FnMut(f64, f64) -> f64,
-    ) -> f64 {
-        loop {
-            let prev = self.get();
-            let next = accumulator(prev, val);
-            if self.compare_and_set(prev, next) {
-                return next;
-            }
-        }
-    }
-
-    /// Bitwise `SeqCst` compare-and-exchange: stores `next` iff current bits equal `curr.to_bits()`
-    /// (`NaN` matches identical `NaN` bits; `0.0` does not match `-0.0`).
-    #[inline]
-    pub fn compare_and_set(&self, curr: f64, next: f64) -> bool {
-        self.bits
-            .compare_exchange(
-                curr.to_bits(),
-                next.to_bits(),
-                Ordering::SeqCst,
-                Ordering::SeqCst,
-            )
-            .is_ok()
-    }
-
-    /// Weak bitwise `SeqCst` compare-and-exchange that may fail spuriously inside retry loops.
-    #[inline]
-    pub fn weak_compare_and_set(&self, curr: f64, next: f64) -> bool {
-        self.bits
-            .compare_exchange_weak(
-                curr.to_bits(),
-                next.to_bits(),
-                Ordering::SeqCst,
-                Ordering::SeqCst,
-            )
-            .is_ok()
-    }
-
-    /// Returns the witness value: bitwise equal to `curr` exactly when the exchange happened.
-    #[inline]
-    pub fn compare_and_exchange(&self, curr: f64, next: f64) -> f64 {
-        let witness = match self.bits.compare_exchange(
-            curr.to_bits(),
-            next.to_bits(),
-            Ordering::SeqCst,
-            Ordering::SeqCst,
-        ) {
-            Ok(witness) | Err(witness) => witness,
+        let (previous, _receipt) = verus_exec_expr! {
+            self.add_with(-1.0f64, Ordering::SeqCst, Tracked(view))
         };
-        f64::from_bits(witness)
+        proof_with! { |= _receipt }
+        binary64::add(previous, -1.0f64)
+    }
+
+    /// Applies a callback with `SeqCst` compare-and-exchange and returns the previous value.
+    #[verus_spec(result =>
+        with Tracked(view): Tracked<&mut ViewSeen> -> receipt: Ghost<FloatCallbackWitness<F>>
+        requires forall|seen: f64| #[trigger] call_requires(update, (seen,)),
+        ensures
+            receipt@.attempts.len() > 0,
+            retry_chain(receipt@.attempts, self.location(), |value: f64| value.to_bits_spec(), |input: f64, output: f64| call_ensures(update, (input,), output),
+                Ordering::SeqCst, Ordering::SeqCst, true, old(view)@, final(view)@),
+            earlier_attempts_failed(receipt@.attempts),
+            receipt@.attempts.last().outcome == Ok(receipt@.previous.to_bits_spec()),
+            receipt@.attempts.last().load == receipt@.load,
+            receipt@.attempts.last().exchange == receipt@.exchange,
+            receipt@.attempts.last().previous == receipt@.previous,
+            receipt@.attempts.last().next == receipt@.next,
+            receipt@.attempts.last().before_exchange == receipt@.before_exchange,
+            read_from(receipt@.load, self.location(), receipt@.attempts.last().before_load,
+                receipt@.before_exchange, receipt@.previous.to_bits_spec(), Ordering::SeqCst),
+            receipt@.load.0.hist().contains_timestamp(receipt@.load.1.timestamp),
+            receipt@.load.0.hist().value(receipt@.load.1.timestamp) == receipt@.previous.to_bits_spec(),
+            result == receipt@.previous,
+            receipt@.callback == update,
+            call_ensures(receipt@.callback, (receipt@.previous,), receipt@.next),
+            receipt@.load.1.order == Ordering::SeqCst,
+            exchanged_at(receipt@.exchange, self.location(), receipt@.before_exchange, final(view)@,
+                receipt@.previous.to_bits_spec(), receipt@.next.to_bits_spec(),
+                Ordering::SeqCst, Ordering::SeqCst, true, Ok(receipt@.previous.to_bits_spec())),
+    )]
+    #[inline]
+    pub fn get_and_update<F: FnMut(f64) -> f64>(&self, update: F) -> f64 {
+        let (result, _, _receipt) = verus_exec_expr! {
+            self.transform::<true, F>(update, Ordering::SeqCst, Tracked(view))
+        };
+        proof_with! { |= _receipt }
+        result
+    }
+
+    /// Applies a callback with `SeqCst` compare-and-exchange and returns the next value.
+    #[verus_spec(result =>
+        with Tracked(view): Tracked<&mut ViewSeen> -> receipt: Ghost<FloatCallbackWitness<F>>
+        requires forall|seen: f64| #[trigger] call_requires(update, (seen,)),
+        ensures
+            receipt@.attempts.len() > 0,
+            retry_chain(receipt@.attempts, self.location(), |value: f64| value.to_bits_spec(), |input: f64, output: f64| call_ensures(update, (input,), output),
+                Ordering::SeqCst, Ordering::SeqCst, true, old(view)@, final(view)@),
+            earlier_attempts_failed(receipt@.attempts),
+            receipt@.attempts.last().outcome == Ok(receipt@.previous.to_bits_spec()),
+            receipt@.attempts.last().load == receipt@.load,
+            receipt@.attempts.last().exchange == receipt@.exchange,
+            receipt@.attempts.last().previous == receipt@.previous,
+            receipt@.attempts.last().next == receipt@.next,
+            receipt@.attempts.last().before_exchange == receipt@.before_exchange,
+            read_from(receipt@.load, self.location(), receipt@.attempts.last().before_load,
+                receipt@.before_exchange, receipt@.previous.to_bits_spec(), Ordering::SeqCst),
+            receipt@.load.0.hist().contains_timestamp(receipt@.load.1.timestamp),
+            receipt@.load.0.hist().value(receipt@.load.1.timestamp) == receipt@.previous.to_bits_spec(),
+            result == receipt@.next,
+            receipt@.callback == update,
+            call_ensures(receipt@.callback, (receipt@.previous,), receipt@.next),
+            receipt@.load.1.order == Ordering::SeqCst,
+            exchanged_at(receipt@.exchange, self.location(), receipt@.before_exchange, final(view)@,
+                receipt@.previous.to_bits_spec(), receipt@.next.to_bits_spec(),
+                Ordering::SeqCst, Ordering::SeqCst, true, Ok(receipt@.previous.to_bits_spec())),
+    )]
+    #[inline]
+    pub fn update_and_get<F: FnMut(f64) -> f64>(&self, update: F) -> f64 {
+        let (_, result, _receipt) = verus_exec_expr! {
+            self.transform::<true, F>(update, Ordering::SeqCst, Tracked(view))
+        };
+        proof_with! { |= _receipt }
+        result
+    }
+
+    /// Applies a callback with `SeqCst` compare-and-exchange and returns the previous value.
+    #[verus_spec(result =>
+        with Tracked(view): Tracked<&mut ViewSeen> -> receipt: Ghost<FloatCallbackWitness<F>>
+        requires forall|seen: f64| #[trigger] call_requires(update, (seen, value)),
+        ensures
+            receipt@.attempts.len() > 0,
+            retry_chain(receipt@.attempts, self.location(), |value: f64| value.to_bits_spec(), |input: f64, output: f64| call_ensures(update, (input, value), output),
+                Ordering::SeqCst, Ordering::SeqCst, false, old(view)@, final(view)@),
+            earlier_attempts_failed(receipt@.attempts),
+            receipt@.attempts.last().outcome == Ok(receipt@.previous.to_bits_spec()),
+            receipt@.attempts.last().load == receipt@.load,
+            receipt@.attempts.last().exchange == receipt@.exchange,
+            receipt@.attempts.last().previous == receipt@.previous,
+            receipt@.attempts.last().next == receipt@.next,
+            receipt@.attempts.last().before_exchange == receipt@.before_exchange,
+            read_from(receipt@.load, self.location(), receipt@.attempts.last().before_load,
+                receipt@.before_exchange, receipt@.previous.to_bits_spec(), Ordering::SeqCst),
+            receipt@.load.0.hist().contains_timestamp(receipt@.load.1.timestamp),
+            receipt@.load.0.hist().value(receipt@.load.1.timestamp) == receipt@.previous.to_bits_spec(),
+            result == receipt@.previous,
+            receipt@.callback == update,
+            call_ensures(receipt@.callback, (receipt@.previous, value), receipt@.next),
+            receipt@.load.1.order == Ordering::SeqCst,
+            exchanged_at(receipt@.exchange, self.location(), receipt@.before_exchange, final(view)@,
+                receipt@.previous.to_bits_spec(), receipt@.next.to_bits_spec(),
+                Ordering::SeqCst, Ordering::SeqCst, false, Ok(receipt@.previous.to_bits_spec())),
+    )]
+    #[inline]
+    pub fn get_and_accumulate<F: FnMut(f64, f64) -> f64>(&self, value: f64, update: F) -> f64 {
+        let (result, _, _receipt) = verus_exec_expr! {
+            self.combine::<false, F>(value, update, Ordering::SeqCst, Tracked(view))
+        };
+        proof_with! { |= _receipt }
+        result
+    }
+
+    /// Applies a callback with `SeqCst` compare-and-exchange and returns the next value.
+    #[verus_spec(result =>
+        with Tracked(view): Tracked<&mut ViewSeen> -> receipt: Ghost<FloatCallbackWitness<F>>
+        requires forall|seen: f64| #[trigger] call_requires(update, (seen, value)),
+        ensures
+            receipt@.attempts.len() > 0,
+            retry_chain(receipt@.attempts, self.location(), |value: f64| value.to_bits_spec(), |input: f64, output: f64| call_ensures(update, (input, value), output),
+                Ordering::SeqCst, Ordering::SeqCst, false, old(view)@, final(view)@),
+            earlier_attempts_failed(receipt@.attempts),
+            receipt@.attempts.last().outcome == Ok(receipt@.previous.to_bits_spec()),
+            receipt@.attempts.last().load == receipt@.load,
+            receipt@.attempts.last().exchange == receipt@.exchange,
+            receipt@.attempts.last().previous == receipt@.previous,
+            receipt@.attempts.last().next == receipt@.next,
+            receipt@.attempts.last().before_exchange == receipt@.before_exchange,
+            read_from(receipt@.load, self.location(), receipt@.attempts.last().before_load,
+                receipt@.before_exchange, receipt@.previous.to_bits_spec(), Ordering::SeqCst),
+            receipt@.load.0.hist().contains_timestamp(receipt@.load.1.timestamp),
+            receipt@.load.0.hist().value(receipt@.load.1.timestamp) == receipt@.previous.to_bits_spec(),
+            result == receipt@.next,
+            receipt@.callback == update,
+            call_ensures(receipt@.callback, (receipt@.previous, value), receipt@.next),
+            receipt@.load.1.order == Ordering::SeqCst,
+            exchanged_at(receipt@.exchange, self.location(), receipt@.before_exchange, final(view)@,
+                receipt@.previous.to_bits_spec(), receipt@.next.to_bits_spec(),
+                Ordering::SeqCst, Ordering::SeqCst, false, Ok(receipt@.previous.to_bits_spec())),
+    )]
+    #[inline]
+    pub fn accumulate_and_get<F: FnMut(f64, f64) -> f64>(&self, value: f64, update: F) -> f64 {
+        let (_, result, _receipt) = verus_exec_expr! {
+            self.combine::<false, F>(value, update, Ordering::SeqCst, Tracked(view))
+        };
+        proof_with! { |= _receipt }
+        result
+    }
+}
+
+verus! {
+
+impl AtomicDouble {
+    #[inline]
+    pub(crate) fn from_bits_in(encoded: u64, Ghost(namespace): Ghost<int>) -> (atomic: Self)
+        ensures atomic.initial_bits() == encoded, atomic.namespace() == namespace,
+    {
+        Self { bits: AtomicBits::new(encoded, Ghost(namespace)) }
+    }
+
+    #[inline]
+    pub(crate) fn load_with(
+        &self, order: Ordering, Tracked(view): Tracked<&mut ViewSeen>,
+    ) -> ((value, receipt): (f64, Ghost<LoadWitness<u64>>))
+        requires order matches Ordering::Relaxed || order matches Ordering::Acquire || order matches Ordering::SeqCst,
+        ensures read_from(receipt@, self.location(), old(view)@, final(view)@, value.to_bits_spec(), order),
+        opens_invariants [self.namespace()]
+        no_unwind
+    {
+        let (bits, receipt) = self.bits.load(order, Tracked(view));
+        (f64::from_bits(bits), receipt)
+    }
+
+    #[inline]
+    pub(crate) fn store_with(
+        &self, value: f64, order: Ordering, Tracked(view): Tracked<&mut ViewSeen>,
+    ) -> (receipt: Ghost<StoreWitness<u64>>)
+        requires order matches Ordering::Relaxed || order matches Ordering::Release || order matches Ordering::SeqCst,
+        ensures stored_to(receipt@, self.location(), old(view)@, final(view)@, value.to_bits_spec(), order),
+        opens_invariants [self.namespace()]
+        no_unwind
+    {
+        self.bits.store(value.to_bits(), order, Tracked(view))
+    }
+
+    #[inline]
+    pub(crate) fn swap_with(
+        &self, value: f64, order: Ordering, Tracked(view): Tracked<&mut ViewSeen>,
+    ) -> ((old_value, receipt): (f64, Ghost<UpdateWitness<u64>>))
+        requires order matches Ordering::AcqRel || order matches Ordering::Acquire
+            || order matches Ordering::Release || order matches Ordering::Relaxed || order matches Ordering::SeqCst,
+        ensures replaced_at(receipt@, self.location(), old(view)@, final(view)@,
+            old_value.to_bits_spec(), value.to_bits_spec(), order),
+        opens_invariants [self.namespace()]
+        no_unwind
+    {
+        let (bits, receipt) = self.bits.swap(value.to_bits(), order, Tracked(view));
+        (f64::from_bits(bits), receipt)
+    }
+
+    #[inline]
+    #[verifier::exec_allows_no_decreases_clause]
+    pub(crate) fn add_with(
+        &self,
+        value: f64,
+        order: Ordering,
+        Tracked(view): Tracked<&mut ViewSeen>,
+    ) -> ((previous, receipt): (f64, Ghost<FloatAddWitness>))
+        requires order matches Ordering::SeqCst || order matches Ordering::Release,
+        ensures
+            receipt@.previous == previous,
+            add_result(previous.to_bits_spec(), value.to_bits_spec(), receipt@.stored.to_bits_spec()),
+            exchanged_at(receipt@.exchange, self.location(), receipt@.before_exchange, final(view)@,
+                previous.to_bits_spec(), receipt@.stored.to_bits_spec(), order, Ordering::Relaxed,
+                true, Ok(previous.to_bits_spec())),
+        opens_invariants [self.namespace()]
+        no_unwind
+    {
+        let (mut encoding, Ghost(initial_read)) = self.bits.load(Ordering::Relaxed, Tracked(&mut *view));
+        assert(initial_read.1.order == Ordering::Relaxed);
+        loop
+            invariant order matches Ordering::SeqCst || order matches Ordering::Release,
+        {
+            let previous = f64::from_bits(encoding);
+            let stored = binary64::add(previous, value);
+            let next = stored.to_bits();
+            let ghost before_exchange = view@;
+            let (outcome, Ghost(exchange)) = self.bits.compare_exchange::<true>(
+                encoding, next, order, Ordering::Relaxed, Tracked(&mut *view),
+            );
+            match outcome {
+                Ok(_) => return (previous, Ghost(FloatAddWitness { previous, stored, before_exchange, exchange })),
+                Err(witness) => encoding = witness,
+            }
+        }
+    }
+}
+
+impl AtomicDouble {
+    #[inline]
+    #[verifier::exec_allows_no_decreases_clause]
+    pub(crate) fn transform<const WEAK: bool, F: FnMut(f64) -> f64>(
+        &self,
+        update: F,
+        load_order: Ordering,
+        Tracked(view): Tracked<&mut ViewSeen>,
+    ) -> ((previous, next, receipt): (f64, f64, Ghost<FloatCallbackWitness<F>>))
+        requires
+            load_order matches Ordering::Acquire || load_order matches Ordering::SeqCst,
+            forall|seen: f64| #[trigger] call_requires(update, (seen,)),
+        ensures
+            receipt@.attempts.len() > 0,
+            retry_chain(receipt@.attempts, self.location(), |value: f64| value.to_bits_spec(), |input: f64, output: f64| call_ensures(update, (input,), output),
+                load_order, Ordering::SeqCst, WEAK, old(view)@, final(view)@),
+            earlier_attempts_failed(receipt@.attempts),
+            receipt@.attempts.last().outcome == Ok(receipt@.previous.to_bits_spec()),
+            receipt@.attempts.last().load == receipt@.load,
+            receipt@.attempts.last().exchange == receipt@.exchange,
+            receipt@.attempts.last().previous == receipt@.previous,
+            receipt@.attempts.last().next == receipt@.next,
+            receipt@.attempts.last().before_exchange == receipt@.before_exchange,
+            read_from(receipt@.load, self.location(), receipt@.attempts.last().before_load,
+                receipt@.before_exchange, receipt@.previous.to_bits_spec(), load_order),
+            receipt@.load.0.hist().contains_timestamp(receipt@.load.1.timestamp),
+            receipt@.load.0.hist().value(receipt@.load.1.timestamp) == receipt@.previous.to_bits_spec(),
+            receipt@.previous == previous,
+            receipt@.next == next,
+            receipt@.callback == update,
+            call_ensures(receipt@.callback, (previous,), next),
+            receipt@.load.0.loc() == self.location(),
+            receipt@.load.1.order == load_order,
+            exchanged_at(receipt@.exchange, self.location(), receipt@.before_exchange, final(view)@,
+                previous.to_bits_spec(), next.to_bits_spec(), Ordering::SeqCst, Ordering::SeqCst,
+                WEAK, Ok(previous.to_bits_spec())),
+    {
+        let mut callable = update;
+        let ghost entry = view@;
+        let ghost mut attempts = Seq::<RetryAttempt<f64, u64>>::empty();
+        loop
+            invariant
+                entry == old(view)@,
+                callable == update,
+                retry_chain(attempts, self.location(), |value: f64| value.to_bits_spec(), |input: f64, output: f64| call_ensures(update, (input,), output),
+                    load_order, Ordering::SeqCst, WEAK, entry, view@),
+                forall|i: int| 0 <= i < attempts.len() ==> (#[trigger] attempts[i]).outcome.is_err(),
+                load_order matches Ordering::Acquire || load_order matches Ordering::SeqCst,
+                forall|seen: f64| #[trigger] call_requires(update, (seen,)),
+        {
+            let ghost before_load = view@;
+            let (word, Ghost(load)) = self.bits.load(load_order, Tracked(&mut *view));
+            let previous = f64::from_bits(word);
+            let ghost callback = callable;
+            let next = callable(previous);
+            let ghost before_exchange = view@;
+            let (outcome, Ghost(exchange)) = self.bits.compare_exchange::<WEAK>(
+                word, next.to_bits(), Ordering::SeqCst, Ordering::SeqCst, Tracked(&mut *view),
+            );
+            proof {
+                let attempt = RetryAttempt {
+                    before_load, before_exchange, after_exchange: view@,
+                    load, previous, next, exchange, outcome,
+                };
+                append_retry(attempts, attempt, self.location(),
+                    |value: f64| value.to_bits_spec(), |input: f64, output: f64| call_ensures(update, (input,), output),
+                    load_order, Ordering::SeqCst, WEAK, entry);
+                attempts = attempts.push(attempt);
+            }
+            if outcome.is_ok() {
+                return (previous, next, Ghost(FloatCallbackWitness {
+                    attempts, load, before_exchange, callback, previous, next, exchange,
+                }));
+            }
+        }
+    }
+}
+
+impl AtomicDouble {
+    #[inline]
+    #[verifier::exec_allows_no_decreases_clause]
+    pub(crate) fn combine<const WEAK: bool, F: FnMut(f64, f64) -> f64>(
+        &self,
+        value: f64, update: F,
+        load_order: Ordering,
+        Tracked(view): Tracked<&mut ViewSeen>,
+    ) -> ((previous, next, receipt): (f64, f64, Ghost<FloatCallbackWitness<F>>))
+        requires
+            load_order matches Ordering::Acquire || load_order matches Ordering::SeqCst,
+            forall|seen: f64| #[trigger] call_requires(update, (seen, value)),
+        ensures
+            receipt@.attempts.len() > 0,
+            retry_chain(receipt@.attempts, self.location(), |value: f64| value.to_bits_spec(), |input: f64, output: f64| call_ensures(update, (input, value), output),
+                load_order, Ordering::SeqCst, WEAK, old(view)@, final(view)@),
+            earlier_attempts_failed(receipt@.attempts),
+            receipt@.attempts.last().outcome == Ok(receipt@.previous.to_bits_spec()),
+            receipt@.attempts.last().load == receipt@.load,
+            receipt@.attempts.last().exchange == receipt@.exchange,
+            receipt@.attempts.last().previous == receipt@.previous,
+            receipt@.attempts.last().next == receipt@.next,
+            receipt@.attempts.last().before_exchange == receipt@.before_exchange,
+            read_from(receipt@.load, self.location(), receipt@.attempts.last().before_load,
+                receipt@.before_exchange, receipt@.previous.to_bits_spec(), load_order),
+            receipt@.load.0.hist().contains_timestamp(receipt@.load.1.timestamp),
+            receipt@.load.0.hist().value(receipt@.load.1.timestamp) == receipt@.previous.to_bits_spec(),
+            receipt@.previous == previous,
+            receipt@.next == next,
+            receipt@.callback == update,
+            call_ensures(receipt@.callback, (previous, value), next),
+            receipt@.load.0.loc() == self.location(),
+            receipt@.load.1.order == load_order,
+            exchanged_at(receipt@.exchange, self.location(), receipt@.before_exchange, final(view)@,
+                previous.to_bits_spec(), next.to_bits_spec(), Ordering::SeqCst, Ordering::SeqCst,
+                WEAK, Ok(previous.to_bits_spec())),
+    {
+        let mut callable = update;
+        let ghost entry = view@;
+        let ghost mut attempts = Seq::<RetryAttempt<f64, u64>>::empty();
+        loop
+            invariant
+                entry == old(view)@,
+                callable == update,
+                retry_chain(attempts, self.location(), |value: f64| value.to_bits_spec(), |input: f64, output: f64| call_ensures(update, (input, value), output),
+                    load_order, Ordering::SeqCst, WEAK, entry, view@),
+                forall|i: int| 0 <= i < attempts.len() ==> (#[trigger] attempts[i]).outcome.is_err(),
+                load_order matches Ordering::Acquire || load_order matches Ordering::SeqCst,
+                forall|seen: f64| #[trigger] call_requires(update, (seen, value)),
+        {
+            let ghost before_load = view@;
+            let (word, Ghost(load)) = self.bits.load(load_order, Tracked(&mut *view));
+            let previous = f64::from_bits(word);
+            let ghost callback = callable;
+            let next = callable(previous, value);
+            let ghost before_exchange = view@;
+            let (outcome, Ghost(exchange)) = self.bits.compare_exchange::<WEAK>(
+                word, next.to_bits(), Ordering::SeqCst, Ordering::SeqCst, Tracked(&mut *view),
+            );
+            proof {
+                let attempt = RetryAttempt {
+                    before_load, before_exchange, after_exchange: view@,
+                    load, previous, next, exchange, outcome,
+                };
+                append_retry(attempts, attempt, self.location(),
+                    |value: f64| value.to_bits_spec(), |input: f64, output: f64| call_ensures(update, (input, value), output),
+                    load_order, Ordering::SeqCst, WEAK, entry);
+                attempts = attempts.push(attempt);
+            }
+            if outcome.is_ok() {
+                return (previous, next, Ghost(FloatCallbackWitness {
+                    attempts, load, before_exchange, callback, previous, next, exchange,
+                }));
+            }
+        }
+    }
+}
+} // verus!
+
+#[verus_verify]
+impl Default for AtomicDouble {
+    #[verus_spec(atomic =>
+        ensures atomic.initial_bits() == 0, atomic.namespace() == 0,
+    )]
+    fn default() -> Self {
+        proof_with! { Ghost(0) }
+        Self::new(0.0)
     }
 }

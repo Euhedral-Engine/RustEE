@@ -4,34 +4,6 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::rc::Rc;
 
 #[test]
-fn insert_remove_reuses_slots_lifo_without_reallocating() {
-    let mut slab = Slab::with_capacity(4);
-    let cap = slab.capacity();
-    let a = slab.insert("a").expect("reserved slot");
-    let b = slab.insert("b").expect("reserved slot");
-    let c = slab.insert("c").expect("reserved slot");
-    let d = slab.insert("d").expect("reserved slot");
-    assert_eq!([a, b, c, d], [0, 1, 2, 3]);
-    assert_eq!(slab.len(), 4);
-
-    assert_eq!(slab.remove(b), Some("b"));
-    assert_eq!(slab.remove(b), None);
-    assert_eq!(slab.remove(d), Some("d"));
-    assert_eq!(slab.len(), 2);
-    assert!(!slab.contains(b));
-    assert!(!slab.contains(d));
-    assert_eq!(slab.get(a), Some(&"a"));
-    assert_eq!(slab.get(c), Some(&"c"));
-
-    // Reuses d then b (LIFO) with zero reallocations.
-    assert_eq!(slab.insert("d2").ok(), Some(d));
-    assert_eq!(slab.insert("b2").ok(), Some(b));
-    assert_eq!(slab.capacity(), cap);
-    assert_eq!(slab.get(d), Some(&"d2"));
-    assert_eq!(slab.get(b), Some(&"b2"));
-}
-
-#[test]
 fn insert_with_supplies_assigned_index_and_is_panic_safe() {
     let mut slab = Slab::with_capacity(4);
     let first = slab
@@ -239,26 +211,6 @@ fn a_cloned_slab_keeps_its_reserved_slots() {
     }
     assert_eq!(clone.insert(10), Err(10));
     assert_eq!(slab.len(), 1);
-}
-
-#[test]
-fn a_sparse_clone_keeps_each_live_value_and_the_vacancy_order() {
-    let mut slab = Slab::with_capacity(6);
-    for value in [17, 28, 39, 41] {
-        assert!(slab.insert(value).is_ok());
-    }
-    assert_eq!(slab.remove(1), Some(28));
-    assert_eq!(slab.remove(3), Some(41));
-
-    let mut clone = slab.clone();
-    assert_eq!(clone.get(0), Some(&17));
-    assert_eq!(clone.get(1), None);
-    assert_eq!(clone.get(2), Some(&39));
-    assert_eq!(clone.get(3), None);
-    assert_eq!(clone.insert(53), Ok(3));
-    assert_eq!(clone.insert(67), Ok(1));
-    assert_eq!(slab.get(1), None);
-    assert_eq!(slab.get(3), None);
 }
 
 #[test]

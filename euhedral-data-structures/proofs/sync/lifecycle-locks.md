@@ -13,5 +13,7 @@ The [native lock boundary](../../src/sync/lifecycle/verus/specifications.rs) sup
 standard-library acquisition, exclusion, guard identity, access, and poison
 ownership. A value observed within one guard or borrow has no proof of continuity
 across released acquisitions. The [runtime tests](../../tests/unit/sync/lifecycle.rs)
-exercise re-locking after a write, poison recovery, and debug hot-scope checks.
-Miri selects native contention, poison recovery, and re-locking.
+exercise native mutex acquisition and read-write guard access through the
+write and re-lock case. Other cases cover poison recovery, contention, and
+debug hot-scope checks, including inactive scopes. Miri selects native
+contention, poison recovery, and re-locking.

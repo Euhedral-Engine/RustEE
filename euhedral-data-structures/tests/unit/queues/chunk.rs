@@ -88,11 +88,16 @@ struct AlignedItem(ptr::NonNull<AlignedInner>);
 struct AlignedInner {
     id: u64,
     drops: Arc<std::sync::atomic::AtomicUsize>,
+    panics: bool,
 }
 
 impl AlignedItem {
     fn new(id: u64, drops: Arc<std::sync::atomic::AtomicUsize>) -> Self {
-        let ptr = Box::into_raw(Box::new(AlignedInner { id, drops }));
+        Self::with_drop(id, drops, false)
+    }
+
+    fn with_drop(id: u64, drops: Arc<std::sync::atomic::AtomicUsize>, panics: bool) -> Self {
+        let ptr = Box::into_raw(Box::new(AlignedInner { id, drops, panics }));
         // SAFETY: `Box::into_raw` is non-null and aligned to `align_of::<AlignedInner>() >= 8`.
         Self(unsafe { ptr::NonNull::new_unchecked(ptr) })
     }
@@ -108,6 +113,7 @@ impl Drop for AlignedItem {
         // SAFETY: `self.0` was allocated with `Box::into_raw` and is dropped once.
         let inner = unsafe { Box::from_raw(self.0.as_ptr()) };
         inner.drops.fetch_add(1, Ordering::AcqRel);
+        assert!(!inner.panics, "pointer item destructor panicked");
     }
 }
 
@@ -211,6 +217,34 @@ fn pointer_queues_preserve_order_across_chunks_and_drop_remaining() {
     seen.sort_unstable();
     assert_eq!(seen, (0..9).collect::<Vec<_>>());
     assert_eq!(drops.load(Ordering::Acquire), 23);
+}
+
+#[test]
+fn pointer_queue_drop_destroys_remaining_items_after_panics_in_multiple_chunks() {
+    use crate::queues::PointerMpscQueue;
+    use std::panic::{AssertUnwindSafe, catch_unwind, panic_any};
+    use std::sync::atomic::AtomicUsize;
+
+    for during_unwind in [false, true] {
+        let drops = Arc::new(AtomicUsize::new(0));
+        let outcome = catch_unwind(AssertUnwindSafe(|| {
+            let queue = PointerMpscQueue::<AlignedItem>::with_pool(4, 2);
+            let producer = queue.producer();
+            for id in 0..8 {
+                let item = AlignedItem::with_drop(id, drops.clone(), id == 0 || id == 5);
+                assert!(producer.offer(item).is_ok());
+            }
+            if during_unwind {
+                panic_any(9_u8);
+            }
+        }));
+        if during_unwind {
+            assert_eq!(outcome.unwrap_err().downcast_ref::<u8>(), Some(&9));
+        } else {
+            assert!(outcome.is_ok());
+        }
+        assert_eq!(drops.load(Ordering::Acquire), 8);
+    }
 }
 
 #[test]

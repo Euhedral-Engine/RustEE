@@ -1,6 +1,7 @@
 //! Ring-buffer chunks, their slots, and the pool that recycles them.
 
 use crate::atomics::CachePadded;
+use crate::cleanup::run_quietly;
 use crate::sync::loom as shim;
 use std::cell::UnsafeCell;
 use std::marker::PhantomData;
@@ -93,7 +94,8 @@ pub trait SlotStorage<T>: sealed::Sealed + Sized {
     #[doc(hidden)]
     unsafe fn clear_link(&self);
 
-    /// Drops the stored value if the slot is `FULL`, leaving it `EMPTY`.
+    /// Drops the stored value if the slot is `FULL`, leaving it `EMPTY` and containing a destructor
+    /// panic.
     ///
     /// # Safety
     ///
@@ -163,7 +165,7 @@ impl<T> SlotStorage<T> for TaggedSlot<T> {
         if *self.state.get_mut() == FULL {
             *self.state.get_mut() = EMPTY;
             // SAFETY: slot state was `FULL`, so `value` is initialized and owned by this slot.
-            unsafe { self.value.get_mut().assume_init_drop() };
+            run_quietly(|| unsafe { self.value.get_mut().assume_init_drop() });
         }
     }
 }
@@ -253,7 +255,7 @@ impl<T: CompactPointer> SlotStorage<T> for PointerSlot<T> {
             *self.ptr.get_mut() = ptr::null_mut();
             // SAFETY: `raw` is neither null (`EMPTY`) nor `LINK_PTR` (`LINK`), so it came from
             // `T::into_raw` and is owned by this slot.
-            drop(unsafe { T::from_raw(raw) });
+            run_quietly(|| drop(unsafe { T::from_raw(raw) }));
         }
     }
 }

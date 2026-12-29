@@ -92,6 +92,8 @@ pub type PointerMpmcQueue<T> = Queue<T, Multi, Multi, PointerSlot<T>>;
 
 /// An unbounded or bounded FIFO queue, generic over its producer and consumer roles and slot
 /// storage.
+/// When its last handle drops, cleanup contains individual item destructor panics and continues
+/// across the remaining items and chunks.
 ///
 /// The queue's tail, head, epoch, configuration and consumer lock each live alone in a 128-byte block,
 /// in the order and with the isolation upstream gets from its `TailPad`/`MidPad` chain; see

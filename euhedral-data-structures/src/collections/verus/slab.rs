@@ -1,6 +1,7 @@
 // verus: proven
 use super::super::slab::{NONE, SlabDrain, SlabIter, SlabIterMut, Slot};
 use vstd::prelude::*;
+use vstd::std_specs::iter::ExactSizeIteratorSpecImpl;
 use vstd::std_specs::iter::IteratorSpecImpl;
 
 verus! {
@@ -337,6 +338,18 @@ impl<'a, T> IteratorSpecImpl for SlabIterMut<'a, T> {
 
     #[verifier::prophetic]
     open spec fn peek(&self, _index: int) -> Option<Self::Item> { None }
+}
+
+impl<'a, T> ExactSizeIteratorSpecImpl for SlabIter<'a, T> {
+    open spec fn exact_len(&self) -> usize { self.reported_len() }
+}
+
+impl<'a, T> ExactSizeIteratorSpecImpl for SlabDrain<'a, T> {
+    open spec fn exact_len(&self) -> usize { self.reported_len() }
+}
+
+impl<'a, T> ExactSizeIteratorSpecImpl for SlabIterMut<'a, T> {
+    open spec fn exact_len(&self) -> usize { self.reported_len() }
 }
 
 } // verus!

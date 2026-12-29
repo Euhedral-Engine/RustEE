@@ -2,7 +2,7 @@
 //!
 //! - proven: the general attributes and build switches follow `ALLOWED_VERIFIER`, `#[cfg(verus_keep_ghost)]`,
 //!   and the lint-only `#[cfg_attr(not(doc), allow(..))]`. The trust guide lists the scoped exceptions for prophetic
-//!   specs, waiter loop bounds, and test mounts. No unchecked bodies, assumptions, or `include!` are allowed.
+//!   specs, waiter and CAS retry loop bounds, and test mounts. No unchecked bodies, assumptions, or `include!` are allowed.
 //!   Code only Verus compiles is spec or proof, and a Verus-only module keeps its own label. Outside the exempt
 //!   folder, each `vstd` path is written whole and belongs to `ALLOWED_VSTD`.
 //! - plain: nothing of Verus at all (no `verus!`, `vstd`, `verifier::` or `#[verifier(..)]`, `verus_keep_ghost`, nor
@@ -38,8 +38,11 @@ const UNCHECKED: &[&str] = &[
 /// `prelude::*`): vstd's sequentially consistent atomics and its raw invariants are not among them.
 const ALLOWED_VSTD: &[&str] = &[
     "vstd::arithmetic::div_mod::lemma_add_mod_noop_right",
+    "vstd::arithmetic::div_mod::lemma_fundamental_div_mod",
+    "vstd::arithmetic::div_mod::lemma_fundamental_div_mod_converse_mod",
     "vstd::arithmetic::div_mod::lemma_small_div_converse",
     "vstd::arithmetic::div_mod::lemma_small_mod",
+    "vstd::arithmetic::div_mod::rust_rem",
     "vstd::arithmetic::power2::lemma_pow2_adds",
     "vstd::arithmetic::power2::lemma_pow2_pos",
     "vstd::arithmetic::power2::lemma_pow2_strictly_increases",
@@ -53,8 +56,10 @@ const ALLOWED_VSTD: &[&str] = &[
     "vstd::bits::lemma_u64_shr_is_div",
     "vstd::bits::low_bits_mask",
     "vstd::cell::CellId",
+    "vstd::float::FloatBitsProperties",
     "vstd::invariant::InvariantPredicate",
     "vstd::invariant::OpenInvariantCredit",
+    "vstd::modes::tracked_swap",
     "vstd::multiset::Multiset",
     "vstd::multiset::group_multiset_axioms",
     "vstd::open_atomic_invariant",
@@ -64,11 +69,13 @@ const ALLOWED_VSTD: &[&str] = &[
     "vstd::resource::Loc",
     "vstd::resource::frac::FracGhost",
     "vstd::resource::ghost_var::GhostVar",
+    "vstd::resource::ghost_var::GhostVarAuth",
     "vstd::seq_lib::lemma_seq_contains_after_push",
     "vstd::seq_lib::lemma_seq_take_contains",
     "vstd::seq_lib::lemma_seq_take_index",
     "vstd::seq_lib::lemma_seq_take_len",
     "vstd::set_lib::range_set_properties",
+    "vstd::shared::Shared",
     "vstd::std_specs::bits::axiom_u64_leading_zeros",
     "vstd::std_specs::bits::u64_leading_zeros",
     "vstd::std_specs::cmp::PartialEqSpecImpl",
@@ -77,9 +84,12 @@ const ALLOWED_VSTD: &[&str] = &[
     "vstd::std_specs::iter::IteratorSpec",
     "vstd::std_specs::iter::IteratorSpecImpl",
     "vstd::std_specs::vec::axiom_spec_len",
+    "vstd::tokens::ElementToken",
+    "vstd::tokens::ValueToken",
     "vstd::tokens::InstanceId",
     "vstd::wrapping::i64_specs::wrapping_add",
     "vstd::wrapping::i64_specs::wrapping_sub",
+    "vstd::wrapping::u64_specs::wrapping_mul",
 ];
 
 /// vstd's prelude macros that build an invariant directly; a proven file outside the exempt folder uses neither.
@@ -134,7 +144,7 @@ pub(super) fn proven_problems(
     let text = |at: usize| tokens.get(at).map_or("", |t| t.text.as_str());
     let before = |at: usize, back: usize| at.checked_sub(back).map_or("", text);
     let machine = machine_ranges(tokens);
-    let mut problems = Vec::new();
+    let mut problems = atomic_effect_problems(path, tokens);
     if path == "euhedral-data-structures/src/sync/waiters/registrations.rs"
         && !single_wake_entry(tokens)
     {
@@ -159,12 +169,16 @@ pub(super) fn proven_problems(
                 && at
                     .checked_sub(13)
                     .is_some_and(|start| allows_waiter_loop(path, tokens, start));
+            let cas_retry = attribute == "exec_allows_no_decreases_clause"
+                && at
+                    .checked_sub(2)
+                    .is_some_and(|start| allows_atomic_cas_retry(path, tokens, start));
             let prophetic = attribute == "prophetic"
                 && at.checked_sub(2).is_some_and(|start| {
                     allows_owned_write_transition(path, tokens, start)
                         || allows_collection_prophecy(path, tokens, start)
                 });
-            if !ALLOWED_VERIFIER.contains(&attribute) && !waiter_loop && !prophetic {
+            if !ALLOWED_VERIFIER.contains(&attribute) && !waiter_loop && !cas_retry && !prophetic {
                 add(
                     at,
                     "unchecked code",
@@ -267,6 +281,894 @@ pub(super) fn proven_problems(
         problems.push((tokens[at].line, format!("Verus-only code: {what}")));
     }
     problems
+}
+
+/// A view is a lower bound on observations, so an extra load can leave it unchanged. Check that
+/// these loops call only the reviewed primitive sites with the view named by their trace.
+pub(super) fn atomic_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usize, String)> {
+    let Some(file) = path.strip_prefix("euhedral-data-structures/src/atomics/") else {
+        return Vec::new();
+    };
+    if file == "thread_random.rs" {
+        let expected = super::tokens::tokens(
+            "let (state, _receipt) = advance();
+             let first = (state ^ (state >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+             let second = (first ^ (first >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+             proof_with! { |= _receipt }
+             second ^ (second >> 31)",
+        );
+        let valid = method_body(tokens, "next_u64").is_some_and(|body| {
+            body.iter()
+                .map(|token| &token.text)
+                .eq(expected.iter().map(|token| &token.text))
+        });
+        return if valid {
+            Vec::new()
+        } else {
+            vec![(
+                1,
+                "atomic effects: next_u64 must advance the TLS stream once and mix that state"
+                    .to_owned(),
+            )]
+        };
+    }
+
+    const LOAD_STRIPE: &str = "let (value, Ghost(receipt)) = self.array.logical_slot(idx).load(Ordering::Acquire, Tracked(&mut *view));";
+    const LOAD_FLOAT_STRIPE: &str = "let (value, Ghost(receipt)) = self.array.logical_slot(idx).load_with(Ordering::Acquire, Tracked(&mut *view));";
+    if matches!(file, "atomic_long.rs" | "atomic_double.rs") {
+        return atomic_callback_problems(tokens, file == "atomic_double.rs");
+    }
+
+    let methods: &[(&str, &[&str])] = match file {
+        "padded_atomic_long_array.rs" => &[(
+            "fill_with",
+            &[
+                "let Ghost(receipt) = self.logical_slot(idx).store(value, order, Tracked(&mut *view));",
+            ],
+        )],
+        "padded_atomic_double_array.rs" => &[(
+            "fill_with",
+            &[
+                "let Ghost(receipt) = self.logical_slot(idx).store_with(value, order, Tracked(&mut *view));",
+            ],
+        )],
+        "padded_long_adder.rs" => &[
+            ("min", &[LOAD_STRIPE]),
+            ("max", &[LOAD_STRIPE]),
+            ("sum", &[LOAD_STRIPE]),
+            ("mean", &[LOAD_STRIPE]),
+            (
+                "sum_and_reset",
+                &[
+                    "let (value, Ghost(receipt)) = self.array.logical_slot(idx).swap(0, Ordering::SeqCst, Tracked(&mut *view));",
+                ],
+            ),
+        ],
+        "padded_double_adder.rs" => &[
+            ("min", &[LOAD_FLOAT_STRIPE]),
+            ("max", &[LOAD_FLOAT_STRIPE]),
+            ("sum", &[LOAD_FLOAT_STRIPE]),
+            ("mean", &[LOAD_FLOAT_STRIPE]),
+            (
+                "sum_and_reset",
+                &[
+                    "let (value, Ghost(receipt)) = self.array.logical_slot(idx).swap_with(0.0, Ordering::SeqCst, Tracked(&mut *view));",
+                ],
+            ),
+        ],
+        _ => return Vec::new(),
+    };
+    methods
+        .iter()
+        .filter(|(method, effects)| {
+            !method_body(tokens, method).is_some_and(|body| exact_effect_sites(body, effects))
+        })
+        .map(|(method, _)| {
+            (
+                1,
+                format!("atomic effects: {method} must use the recorded primitive sites in order"),
+            )
+        })
+        .collect()
+}
+
+fn atomic_callback_problems(tokens: &[Token], float: bool) -> Vec<(usize, String)> {
+    let (load, exchange, witness) = if float {
+        (
+            "let (word, Ghost(load)) = self.bits.load(load_order, Tracked(&mut *view));
+             let previous = f64::from_bits(word);",
+            "self.bits.compare_exchange::<WEAK>(word, next.to_bits(), Ordering::SeqCst,
+                Ordering::SeqCst, Tracked(&mut *view),)",
+            "FloatCallbackWitness",
+        )
+    } else {
+        (
+            "let (previous, Ghost(load)) = self.load(load_order, Tracked(&mut *view));",
+            "self.compare_exchange::<WEAK>(previous, next, Ordering::SeqCst,
+                failure_order, Tracked(&mut *view),)",
+            "CallbackWitness",
+        )
+    };
+
+    [("transform", "previous"), ("combine", "previous, value")]
+        .into_iter()
+        .filter_map(|(method, arguments)| {
+            let expected = super::tokens::tokens(&format!(
+                "{load}
+                let next = callable({arguments});
+                let (outcome, Ghost(exchange)) = {exchange};
+                if outcome.is_ok() {{
+                    return (previous, next, Ghost({witness} {{
+                        attempts, load, before_exchange, callback, previous, next, exchange,
+                    }}));
+                }}"
+            ));
+            let valid = method_body(tokens, method)
+                .is_some_and(|body| exact_atomic_callback_loop(body, &expected));
+            (!valid).then(|| {
+                (
+                    1,
+                    format!("atomic effects: {method} must execute one callback per CAS attempt"),
+                )
+            })
+        })
+        .collect()
+}
+
+fn exact_atomic_callback_loop(body: &[Token], expected: &[Token]) -> bool {
+    let Some(head) = body.iter().position(|token| token.text == "loop") else {
+        return false;
+    };
+    let prefix = super::tokens::tokens("let mut callable = update;");
+    if !executable_callback_body(&body[..head]).is_some_and(|body| {
+        body.into_iter()
+            .eq(prefix.iter().map(|token| token.text.as_str()))
+    }) {
+        return false;
+    }
+    let Some((open, _)) = body
+        .iter()
+        .enumerate()
+        .skip(head + 1)
+        .find(|(_, token)| token.text == "{")
+    else {
+        return false;
+    };
+    let end = close_of(body, open);
+    end + 1 == body.len()
+        && executable_callback_body(&body[open + 1..end]).is_some_and(|body| {
+            body.into_iter()
+                .eq(expected.iter().map(|token| token.text.as_str()))
+        })
+}
+
+fn method_body<'a>(tokens: &'a [Token], method: &str) -> Option<&'a [Token]> {
+    let mut declarations = tokens
+        .windows(2)
+        .enumerate()
+        .filter(|(_, pair)| pair[0].text == "fn" && pair[1].text == method);
+    let (head, _) = declarations.next()?;
+    if declarations.next().is_some() {
+        return None;
+    }
+    let open = (head + 2..tokens.len()).find(|&at| tokens[at].text == "{")?;
+    let end = close_of(tokens, open);
+    tokens.get(open + 1..end)
+}
+
+fn exact_effect_sites(body: &[Token], effects: &[&str]) -> bool {
+    const EFFECT_NAMES: &[&str] = &[
+        "Tracked",
+        "ViewSeen",
+        "advance",
+        "add_with",
+        "compare_exchange",
+        "compare_exchange_weak",
+        "fetch_add",
+        "fetch_add_wrapping",
+        "get",
+        "get_acquire",
+        "get_and_set",
+        "load",
+        "load_with",
+        "logical_slot",
+        "next_u64",
+        "raw_slot",
+        "set",
+        "set_release",
+        "slot",
+        "store",
+        "store_with",
+        "swap",
+        "swap_with",
+    ];
+    let count_calls = |tokens: &[Token]| {
+        tokens
+            .windows(2)
+            .filter(|pair| {
+                EFFECT_NAMES.contains(&pair[0].text.as_str())
+                    && matches!(pair[1].text.as_str(), "(" | "::")
+            })
+            .count()
+    };
+    let mut loops = body
+        .iter()
+        .enumerate()
+        .filter(|(_, token)| matches!(token.text.as_str(), "loop" | "while" | "for"));
+    let Some((head, keyword)) = loops.next() else {
+        return false;
+    };
+    if loops.next().is_some() || keyword.text == "for" {
+        return false;
+    }
+    let mut opening = body.iter().enumerate().skip(head + 1);
+    if keyword.text == "while" && !opening.any(|(_, token)| token.text == "decreases") {
+        return false;
+    }
+    let Some((open, _)) = opening.find(|(_, token)| token.text == "{") else {
+        return false;
+    };
+    let mut rest = &body[open + 1..close_of(body, open)];
+    let mut covered = 0;
+    for site in effects {
+        let expected = super::tokens::tokens(site);
+        let Some(start) = rest.windows(expected.len()).position(|window| {
+            window
+                .iter()
+                .map(|t| &t.text)
+                .eq(expected.iter().map(|t| &t.text))
+        }) else {
+            return false;
+        };
+        let braces = rest[..start]
+            .iter()
+            .fold(0, |depth, token| match token.text.as_str() {
+                "{" => depth + 1,
+                "}" => depth - 1,
+                _ => depth,
+            });
+        if braces != 0 {
+            return false;
+        }
+        covered += count_calls(&expected);
+        rest = &rest[start + expected.len()..];
+    }
+    count_calls(body) == covered
+}
+
+/// Check the native destructor dispatch and the pool's narrow cleanup and queue call sites.
+pub(super) fn pool_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usize, String)> {
+    let Some(file) = path.strip_prefix("euhedral-data-structures/src/pool/") else {
+        return Vec::new();
+    };
+    if file == "mod.rs" {
+        let drops = [
+            (
+                "ReturnOwner",
+                "impl<T> Drop for ReturnOwner<T> {",
+                "fn drop(&mut self) { self.close(); } }",
+            ),
+            (
+                "CheckoutBuffer",
+                "impl<T> Drop for CheckoutBuffer<T> {",
+                "fn drop(&mut self) { self.discard(); } }",
+            ),
+            (
+                "Pooled",
+                "impl<T> Drop for Pooled<T> {",
+                "fn drop(&mut self) { self.return_on_drop(); } }",
+            ),
+        ];
+        let delegates = [
+            ("Pooled::deref", "impl<T> Deref for Pooled<T> {",
+                "type Target = T; #[inline] fn deref(&self) -> &Self::Target { self.value_ref() } }"),
+            ("Pooled::deref_mut", "impl<T> DerefMut for Pooled<T> {",
+                "#[inline] fn deref_mut(&mut self) -> &mut Self::Target { self.value_mut() } }"),
+            ("Pooled::as_ref", "impl<T> AsRef<T> for Pooled<T> {",
+                "#[inline] fn as_ref(&self) -> &T { self } }"),
+            ("Pooled::as_mut", "impl<T> AsMut<T> for Pooled<T> {",
+                "#[inline] fn as_mut(&mut self) -> &mut T { self } }"),
+            ("SinglePool::recycle", "impl<T> SinglePool<T> {",
+                "#[inline] pub fn recycle(&self, item: T) -> bool { recycle_outcome(self.try_recycle(item)) } }"),
+            ("SharedPool::recycle", "impl<T> SharedPool<T> {",
+                "#[inline] pub fn recycle(&self, item: T) -> bool { recycle_outcome(self.try_recycle(item)) } }"),
+            ("PoolRecycler::recycle", "impl<T> PoolRecycler<T> {",
+                "#[inline] pub fn recycle(&self, item: T) -> bool { recycle_outcome(self.try_recycle(item)) } }"),
+            ("Pooled::new", "impl<T> Pooled<T> {",
+                "#[inline] pub fn new(value: Box<T>, recycler: PoolRecycler<Box<T>>, reset: fn(&mut T)) -> Self {
+                    Self::with_reset(value, recycler, Reset(reset))
+                } }"),
+            ("SinglePool boxed entries", "impl<T> SinglePool<Box<T>> {",
+                "#[inline] pub fn take_pooled(&mut self, reset: fn(&mut T)) -> Option<Pooled<T>> { self.take_with_reset(Reset(reset)) }
+                 #[inline] pub fn get_or_create_pooled(&mut self, init: impl FnOnce() -> T, reset: fn(&mut T),) -> Pooled<T> {
+                     self.get_or_create_with_reset(init, Reset(reset))
+                 } }"),
+            ("SharedPool boxed entries", "impl<T> SharedPool<Box<T>> {",
+                "#[inline] pub fn take_pooled(&self, reset: fn(&mut T)) -> Option<Pooled<T>> { self.take_with_reset(Reset(reset)) }
+                 #[inline] pub fn get_or_create_pooled(&self, init: impl FnOnce() -> T, reset: fn(&mut T)) -> Pooled<T> {
+                     self.get_or_create_with_reset(init, Reset(reset))
+                 } }"),
+        ];
+        let drop_problems = drops
+            .iter()
+            .filter(|(_, head, body)| !unconditional_module_item(tokens, head, body))
+            .map(|(name, _, _)| {
+                (
+                    1,
+                    format!("object pool effects: {name} must always run its cleanup on drop"),
+                )
+            });
+        let delegate_problems = delegates.iter()
+            .filter(|(_, head, body)| !one_pool_item(tokens, head, body))
+            .map(|(name, _, _)| (1, format!("object pool effects: {name} must delegate exactly once to the checked operation")));
+        return drop_problems.chain(delegate_problems).collect();
+    }
+
+    let methods: &[(&str, &str)] = match file {
+        "queue_boundary.rs" => &[
+            (
+                "bounded_native",
+                "let queue = Queue::<T, Multi, C>::bounded(capacity); (queue.consumer(), queue.producer())",
+            ),
+            (
+                "bounded_pair",
+                "let (consumer, producer) = bounded_native::<T, C>(capacity);
+                let tracked (authority, fresh) = QueueAuthority::new(producer_id(producer), capacity, namespace);
+                let tracked shared = Shared::new(authority);
+                (consumer, producer, QueueAccess { #[cfg(verus_keep_ghost)] shared: Tracked(shared), _item: PhantomData, }, Tracked(fresh))",
+            ),
+            (
+                "refill",
+                "consumer.drain(|item| vec_push_reserved(buffer, item), limit as u64); (Ghost::assume_new(), Tracked::assume_new())",
+            ),
+            (
+                "poll",
+                "let item = consumer.poll(); (item, Ghost::assume_new(), Tracked::assume_new())",
+            ),
+            (
+                "clear_single",
+                "consumer.clear(); Ghost::assume_new()",
+            ),
+            (
+                "clear_shared_batch",
+                "let (cleared, observed) = clear_shared(consumer); (cleared, observed, Ghost::assume_new())",
+            ),
+            (
+                "clear_shared",
+                "let (cleared, Ghost(claims)) = consumer.clear_single_observed();
+                (cleared, Ghost(SharedClear { queue: consumer_id(*consumer), attempts: claims.0,
+                    discarded: claims.1, released: claims.2, }))",
+            ),
+        ],
+        "recycler/native.rs" => &[
+            ("downgrade", "WeakReturn(Arc::downgrade(strong))"),
+            ("clone_weak", "WeakReturn(Weak::clone(&weak.0))"),
+            ("upgrade", "weak.0.upgrade()"),
+            (
+                "offer",
+                "let result = producer.offer(item); (result, Ghost::assume_new(), Tracked::assume_new())",
+            ),
+        ],
+        "return_drop/native.rs" => &[
+            (
+                "catch_reset",
+                "let ghost input = *value;
+                let result = catch_unwind(AssertUnwindSafe(|| (reset.0)(value))).map_err(PanicPayload);
+                let ghost failure = match result { Err(payload) => Some(payload), Ok(()) => None };
+                let ghost observed = ResetCall { callback: *reset, input, output: *value, failure };
+                (result, Ghost(observed))",
+            ),
+            ("unwinding", "panicking()"),
+        ],
+        "return_drop.rs" => &[
+            ("recycle_outcome", "finish_return(result, false).0"),
+            (
+                "finish_return",
+                "match result {
+                    Ok(()) => (true, Ghost(ReturnDisposition::Accepted)),
+                    Err(rejected) => {
+                        if automatic || unwinding() {
+                            let Ghost(dropped) = drop_and_record(rejected);
+                            (false, Ghost(ReturnDisposition::DiscardedQuietly(dropped)))
+                        } else {
+                            let ghost item = rejected;
+                            drop_value(rejected);
+                            (false, Ghost(ReturnDisposition::Discarded(item)))
+                        }
+                    }
+                }",
+            ),
+        ],
+        "recycler.rs" => &[
+            ("close", "if let Some(live) = replace(&mut self.live, None) {
+                live.queue.gate.close(); ()
+            } else { () }"),
+            ("offer", "let queue = self.live_queue();
+                let (result, _observed, _remaining) = verus_exec_expr!(offer(
+                    &queue.producer, item, &queue.access, Tracked(shared), Tracked(owned)
+                ));
+                result"),
+            ("try_recycle", "match upgrade(&self.producer) {
+                Some(producer) => {
+                    let result = { self.try_recycle_with_producer(producer, item) };
+                    result
+                }
+                None => { Err(item) }
+            }"),
+            ("try_recycle_with_producer", "let accepted = { producer.gate.accepts_return() };
+                if accepted {
+                    let (result, _offered, _remaining) = verus_exec_expr!(offer(
+                        &producer.producer, item, &producer.access, Tracked(credential), Tracked(owned)
+                    ));
+                    result
+                } else { Err(item) }"),
+        ],
+        "object.rs" => {
+            let mut problems = required_effects(tokens, &[("discard", "discard_vec(&mut self.0);")], "object pool effects");
+            let factory = ("get_or_create",
+                "let item = { self.take() };
+                 let value = match item { Some(item) => item, None => init(), };
+                 value");
+            let single_header = "#[verus_verify] impl<T> SinglePool<T> {";
+            let single = unique_item_body(tokens, single_header).unwrap_or(&[]);
+            problems.extend(required_effects(single, &[
+                factory,
+                ("close", "let Self { mut producer, consumer: _consumer, buffer: _buffer, .. } = self; producer.close(); ()"),
+                ("take", "match vec_pop_reserved(&mut self.buffer.0) {
+                    Some(item) => { Some(item) }
+                    None => { let item = { self.refill_and_pop() }; item }
+                }"),
+                ("refill_and_pop", "let (_batch, _owned) =
+                    verus_exec_expr!(refill(&mut self.consumer, &mut self.buffer.0, self.batch, &self.access, Tracked(read),));
+                    let result = vec_pop_reserved(&mut self.buffer.0);
+                    result"),
+                ("clear", "clear_vec(&mut self.buffer.0);
+                    let _observed = verus_exec_expr!(clear_single(&mut self.consumer, &self.access, Tracked(read)));
+                    ()"),
+            ], single_header));
+            let shared_header = "#[verus_verify] impl<T> SharedPool<T> {";
+            let shared = unique_item_body(tokens, shared_header).unwrap_or(&[]);
+            problems.extend(required_effects(shared, &[
+                factory,
+                ("close", "let Self { mut producer, consumer: _consumer, .. } = self; producer.close(); ()"),
+                ("take", "let (item, _observed, _owned) =
+                    verus_exec_expr!(poll(&self.consumer, &self.access, Tracked(read))); item"),
+                ("clear", "let (cleared, _claims, _batch) =
+                    verus_exec_expr!(clear_shared_batch(&self.consumer, &self.access, Tracked(read)));
+                    cleared"),
+            ], shared_header));
+            let boxed_entries = [
+                ("take_with_reset",
+                 "let item = { self.take() };
+                  let result = match item {
+                      Some(boxed) => {
+                          let recycler = self.recycler();
+                          let guard = { Pooled::with_occurrence(boxed, recycler, reset) };
+                          Some(guard)
+                      }
+                      None => None,
+                  };
+                  result"),
+                ("get_or_create_with_reset",
+                 "let item = { self.take() };
+                  let boxed = match item { Some(boxed) => boxed, None => Box::new(init()), };
+                  let recycler = self.recycler();
+                  let guard = { Pooled::with_occurrence(boxed, recycler, reset) };
+                  guard"),
+            ];
+            for header in [
+                "#[verus_verify] impl<T> SinglePool<Box<T>> {",
+                "#[verus_verify] impl<T> SharedPool<Box<T>> {",
+            ] {
+                let pool = unique_item_body(tokens, header).unwrap_or(&[]);
+                problems.extend(required_effects(pool, &boxed_entries, header));
+            }
+            return problems;
+        }
+        "pooled.rs" => &[
+            (
+                "with_occurrence",
+                "verus_exec_expr!(Self { value: Some(CheckedBox { boxed: value, owned: Tracked(owned), }), recycler, reset, shared: Tracked(credential), })",
+            ),
+            (
+                "take_box",
+                "self.value.take().expect(\"Pooled holds a value until consumed or dropped\")",
+            ),
+            (
+                "into_box",
+                "let checked = self.take_box(); checked.boxed",
+            ),
+            (
+                "value_ref",
+                "match &self.value {
+                    Some(value) => &value.boxed,
+                    None => panic!(\"Pooled holds a value until consumed or dropped\"),
+                }",
+            ),
+            (
+                "value_mut",
+                "&mut self.value.as_mut().expect(\"Pooled holds a value until consumed or dropped\").boxed",
+            ),
+            (
+                "return_on_drop",
+                "if let Some(boxed) = self.value.take() {
+                    let _returned = { self.return_box(boxed, true) }; ()
+                } else { () }",
+            ),
+            (
+                "recycle",
+                "let boxed = self.take_box(); let returned = { self.return_box(boxed, false) }; returned",
+            ),
+            (
+                "return_box",
+                "let mut boxed = checked.boxed;
+                let (result, _reset) = catch_reset(&mut *boxed, &self.reset);
+                match result {
+                Ok(()) => {
+                    let offer = { self.recycler.try_recycle(boxed) };
+                    let (returned, _disposal) = finish_return(offer, automatic);
+                    returned
+                }
+                Err(panic) => {
+                    let _dirty_box = drop_and_record(boxed);
+                    if unwinding() {
+                        let _disposal = discard_panic_and_record(panic);
+                        false
+                    } else { resume(panic) }
+                }
+            }",
+            ),
+        ],
+        _ => return Vec::new(),
+    };
+    required_effects(tokens, methods, "object pool effects")
+}
+
+pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usize, String)> {
+    let Some(file) = path.strip_prefix("euhedral-data-structures/src/") else {
+        return Vec::new();
+    };
+    let implementations: &[(&str, &str)] = match file {
+        "queues/chunk.rs" => &[
+            ("impl<T, S: SlotStorage<T>> Drop for Chunk<T, S> {",
+                "fn drop(&mut self) { for slot in self.slots.iter_mut() {
+                    unsafe { slot.drop_if_full() };
+                } } }"),
+            ("impl<T, S: SlotStorage<T>> Drop for ChunkPool<T, S> {",
+                "fn drop(&mut self) {
+                    let ring = &mut *self.ring;
+                    let (head, tail) = (ring.head.load(Ordering::Relaxed), ring.tail.load(Ordering::Relaxed),);
+                    let mut at = head;
+                    while at != tail {
+                        let chunk = ring.cells[at & self.ring_mask].load(Ordering::Relaxed);
+                        drop(unsafe { Box::from_raw(chunk) });
+                        at = at.wrapping_add(1);
+                    }
+                } }"),
+        ],
+        "queues/core.rs" => &[("impl<T, S: SlotStorage<T>> Drop for Core<T, S> {",
+            "fn drop(&mut self) {
+                let mut chunk = *self.consumer.head_chunk.get_mut();
+                while !chunk.is_null() {
+                    let boxed = unsafe { Box::from_raw(chunk) };
+                    chunk = boxed.next.load(Ordering::Relaxed);
+                }
+            } }")],
+        "queues/plain_queue/std_glue.rs" => &[
+            ("impl<T> Drop for PlainQueue<T> {", "fn drop(&mut self) { self.clear_items(true); } }"),
+            ("impl<T> Drop for ClearGuard<'_, T> {",
+                "fn drop(&mut self) { if let Some(queue) = &mut self.queue { queue.clear_items(true); } } }"),
+        ],
+        _ => &[],
+    };
+    let mut problems: Vec<_> = implementations
+        .iter()
+        .filter(|(head, body)| !unconditional_module_item(tokens, head, body))
+        .map(|(head, _)| {
+            (
+                1,
+                format!("cleanup effects: {head} must clean up every item"),
+            )
+        })
+        .collect();
+    if file == "queues/chunk.rs" {
+        for (head, expected) in [
+            (
+                "impl<T> SlotStorage<T> for TaggedSlot<T> {",
+                "if *self.state.get_mut() == FULL {
+                *self.state.get_mut() = EMPTY;
+                run_quietly(|| unsafe { self.value.get_mut().assume_init_drop() });
+            }",
+            ),
+            (
+                "impl<T: CompactPointer> SlotStorage<T> for PointerSlot<T> {",
+                "let raw = *self.ptr.get_mut();
+            if !raw.is_null() && raw != LINK_PTR {
+                *self.ptr.get_mut() = ptr::null_mut();
+                run_quietly(|| drop(unsafe { T::from_raw(raw) }));
+            }",
+            ),
+        ] {
+            let implementation = unique_item_body(tokens, head).unwrap_or(&[]);
+            problems.extend(required_effects(
+                implementation,
+                &[("drop_if_full", expected)],
+                head,
+            ));
+        }
+    }
+    let methods: &[(&str, &str)] = match file {
+        "cleanup.rs" => &[
+            (
+                "drop_and_record",
+                "let ghost original = value;
+                match catch_drop(value) {
+                    Ok(()) => Ghost(QuietDrop { value: original, caught: None, disposal: None }),
+                    Err(payload) => {
+                        let ghost caught = payload;
+                        let Ghost(disposal) = discard_panic_and_record(payload);
+                        Ghost(QuietDrop { value: original, caught: Some(caught), disposal: Some(disposal) })
+                    }
+                }",
+            ),
+            (
+                "discard_panic",
+                "let _forgotten = discard_panic_and_record(payload);",
+            ),
+            (
+                "discard_panic_and_record",
+                "let ghost input = payload;
+                if let Err(secondary) = catch_drop(payload) {
+                    let ghost forgotten = secondary;
+                    forget_secondary(secondary);
+                    Ghost(PanicDisposal { input, secondary: Some(forgotten) })
+                } else { Ghost(PanicDisposal { input, secondary: None }) }",
+            ),
+            (
+                "discard_vec",
+                "let mut drain = take_vec_slots(values); discard_remaining(&mut drain);",
+            ),
+            (
+                "clear_vec",
+                "let mut drain = take_vec_slots(values); clear_remaining(&mut drain);",
+            ),
+            (
+                "clear_remaining",
+                "loop decreases remaining(*drain).len(), {
+                    let (dropped, result) = drop_vec_next(drain);
+                    if let Err(panic) = result { discard_remaining(drain); resume(panic); }
+                    if !dropped { return; }
+                }",
+            ),
+            (
+                "discard_remaining",
+                "loop decreases remaining(*drain).len(), {
+                    let (dropped, result) = drop_vec_next(drain);
+                    if let Err(panic) = result { discard_panic(panic); }
+                    if !dropped { return; }
+                }",
+            ),
+        ],
+        "cleanup/native.rs" => &[
+            ("take_vec_slots", "let data = values.as_mut_ptr(); let len = values.len();
+                unsafe { values.set_len(0) };
+                VecDropRange { data, next: 0, len, _borrow: PhantomData }"),
+            ("drop_vec_next", "if range.next == range.len { return (false, Ok(())); }
+                let index = range.next; range.next += 1;
+                let result = catch_unwind(AssertUnwindSafe(|| unsafe { range.data.add(index).drop_in_place() }));
+                (true, result.map_err(PanicPayload))"),
+            ("catch_slot_drop", "let data = slots.as_mut_ptr();
+                let result = catch_unwind(AssertUnwindSafe(|| unsafe { data.add(occupied).drop_in_place() }));
+                unsafe { ptr::copy_nonoverlapping(data.add(vacant), data.add(occupied), 1) };
+                result.map_err(PanicPayload)"),
+            (
+                "catch_drop",
+                "catch_unwind(AssertUnwindSafe(move || drop(value))).map_err(PanicPayload)",
+            ),
+            ("drop_value", "drop(value);"),
+            ("resume", "resume_unwind(payload.0)"),
+            ("forget_secondary", "forget(payload);"),
+            (
+                "run_quietly",
+                "if let Err(payload) = catch_unwind(AssertUnwindSafe(cleanup)) {
+                super::discard_panic(PanicPayload(payload));
+            }",
+            ),
+        ],
+        "queues/plain_queue.rs" => &[
+            (
+                "clear",
+                "let mut guard = ClearGuard { queue: Some(self) };
+                let queue = guard.queue.as_mut().expect(\"clear guard owns the queue\");
+                queue.clear_items(false);
+                let _empty = guard.queue.take();",
+            ),
+            (
+                "clear_items",
+                "proof { use_type_invariant(&*self); }
+                let ghost capacity = self.limit();
+                while !self.is_empty()
+                    invariant self.well_formed(), self.limit() == capacity == old(self).limit(),
+                        self.ring_slots() == old(self).ring_slots(),
+                    decreases self.contents().len(),
+                {
+                    if let Err(payload) = self.items.discard_front() {
+                        if quietly { discard_panic(payload); } else { resume(payload); }
+                    }
+                }",
+            ),
+        ],
+        "queues/plain_queue/ring.rs" => &[("discard_front", "let ghost before = *self;
+            let head = self.head; let tail = self.tail;
+            let result = catch_slot_drop(&mut self.slots, head, tail);
+            self.advance_past_vacant_head(Ghost(before)); result")],
+        _ => &[],
+    };
+    problems.extend(required_effects(tokens, methods, "cleanup effects"));
+    problems
+}
+
+fn required_effects(
+    tokens: &[Token],
+    methods: &[(&str, &str)],
+    subject: &str,
+) -> Vec<(usize, String)> {
+    methods
+        .iter()
+        .filter(|(name, expected)| {
+            let expected = super::tokens::tokens(expected);
+            !method_body(tokens, name).is_some_and(|body| {
+                executable_pool_tokens(body).eq(expected.iter().map(|token| token.text.as_str()))
+            })
+        })
+        .map(|(name, _)| {
+            (
+                1,
+                format!("{subject}: {name} must execute the recorded operations"),
+            )
+        })
+        .collect()
+}
+
+fn executable_pool_tokens(tokens: &[Token]) -> impl Iterator<Item = &str> {
+    let mut at = 0;
+    std::iter::from_fn(move || {
+        while let Some(token) = tokens.get(at) {
+            if matches!(token.text.as_str(), "proof_decl" | "proof_with")
+                && tokens.get(at + 1).is_some_and(|token| token.text == "!")
+                && tokens.get(at + 2).is_some_and(|token| token.text == "{")
+            {
+                at = close_of(tokens, at + 2) + 1;
+            } else {
+                at += 1;
+                return Some(token.text.as_str());
+            }
+        }
+        None
+    })
+}
+
+fn one_pool_item(tokens: &[Token], head: &str, body: &str) -> bool {
+    let head = super::tokens::tokens(head);
+    unique_item_start(tokens, &head)
+        .is_some_and(|start| item_body_matches(tokens, start + head.len() - 1, body))
+}
+
+fn item_body_matches(tokens: &[Token], open: usize, expected: &str) -> bool {
+    let expected = super::tokens::tokens(expected);
+    tokens
+        .get(open + 1..=close_of(tokens, open))
+        .is_some_and(|actual| {
+            actual
+                .iter()
+                .map(|token| &token.text)
+                .eq(expected.iter().map(|token| &token.text))
+        })
+}
+
+fn unconditional_module_item(tokens: &[Token], head: &str, body: &str) -> bool {
+    let head = super::tokens::tokens(head);
+    let Some(start) = unique_item_start(tokens, &head) else {
+        return false;
+    };
+    let mut at = 0;
+    let mut attributed = false;
+    while at < start {
+        let rest = &tokens[at..];
+        let matches = |prefix: &[&str]| {
+            rest.iter()
+                .take(prefix.len())
+                .map(|token| token.text.as_str())
+                .eq(prefix.iter().copied())
+        };
+        if matches(&["#", "!", "["]) {
+            if rest
+                .get(3)
+                .is_some_and(|name| matches!(name.text.as_str(), "cfg" | "cfg_attr"))
+            {
+                return false;
+            }
+            at = close_of(tokens, at + 2) + 1;
+        } else if matches(&["#", "["]) {
+            attributed = true;
+            at = close_of(tokens, at + 1) + 1;
+        } else {
+            attributed = false;
+            at = if matches!(tokens[at].text.as_str(), "(" | "[" | "{") {
+                close_of(tokens, at) + 1
+            } else {
+                at + 1
+            };
+        }
+    }
+    at == start && !attributed && item_body_matches(tokens, start + head.len() - 1, body)
+}
+
+fn unique_item_body<'a>(tokens: &'a [Token], head: &str) -> Option<&'a [Token]> {
+    let head = super::tokens::tokens(head);
+    let start = unique_item_start(tokens, &head)?;
+    let open = start + head.len() - 1;
+    tokens.get(open + 1..=close_of(tokens, open))
+}
+
+fn unique_item_start(tokens: &[Token], head: &[Token]) -> Option<usize> {
+    let mut declarations = tokens
+        .windows(head.len())
+        .enumerate()
+        .filter(|(_, window)| {
+            window
+                .iter()
+                .map(|token| &token.text)
+                .eq(head.iter().map(|token| &token.text))
+        });
+    let (start, _) = declarations.next()?;
+    if declarations.next().is_some() {
+        return None;
+    }
+    Some(start)
+}
+
+/// Each CAS retry can lose to another writer or fail spuriously.
+fn allows_atomic_cas_retry(path: &str, tokens: &[Token], start: usize) -> bool {
+    const ATTRIBUTE: &[&str] = &[
+        "#",
+        "[",
+        "verifier",
+        "::",
+        "exec_allows_no_decreases_clause",
+        "]",
+    ];
+    let Some(head) = tokens.get(start..start + ATTRIBUTE.len()) else {
+        return false;
+    };
+    if !head
+        .iter()
+        .map(|token| token.text.as_str())
+        .eq(ATTRIBUTE.iter().copied())
+    {
+        return false;
+    }
+    let tail = &tokens[start + ATTRIBUTE.len()..];
+    let is_declared = |prefix: &[&str]| {
+        tail.iter()
+            .take(prefix.len())
+            .map(|token| token.text.as_str())
+            .eq(prefix.iter().copied())
+    };
+    let name = |after: usize| tail.get(after).map(|token| token.text.as_str());
+    match path {
+        "euhedral-data-structures/src/atomics/atomic_long.rs" => {
+            is_declared(&["pub", "fn"])
+                && matches!(name(2), Some("transform" | "combine"))
+                && implementation_item(tokens, start, &["impl", "AtomicLong", "{"])
+        }
+        "euhedral-data-structures/src/atomics/atomic_double.rs" => {
+            is_declared(&["pub", "(", "crate", ")", "fn"])
+                && matches!(name(5), Some("add_with" | "transform" | "combine"))
+                && implementation_item(tokens, start, &["impl", "AtomicDouble", "{"])
+        }
+        _ => false,
+    }
 }
 
 /// A public wake has one checked acquisition and one consuming transition.

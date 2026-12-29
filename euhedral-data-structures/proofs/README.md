@@ -9,6 +9,8 @@ which functions Verus verified.
 ## Atomics
 
 - [ClosableCount](atomics/closable-count.md)
+- [Padded integer atomics and array geometry](atomics/padded-integer-atomics.md)
+- [Floating-point atomics and striped counters](atomics/floating-point-and-striped-counters.md)
 
 ## Collections
 
@@ -18,11 +20,16 @@ which functions Verus verified.
 - [Slab](collections/slab.md)
 - [U32SlotMap](collections/u32-slot-map.md)
 
+## Pools
+
+- [Object pools](pool/object-pools.md)
+
 ## Queues
 
 - [Queue sizing and indexing](queues/sizing-and-indexing.md)
 - [PlainQueue](queues/plain-queue.md)
 - [Partitioned queues](queues/partitioned-queues.md)
+- [Automatic queue and pool cleanup](queues/automatic-cleanup.md)
 
 ## Synchronization
 

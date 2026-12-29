@@ -86,15 +86,21 @@ fn accumulate_functions_return_old_or_new_value() {
 #[test]
 fn update_retries_until_it_wins_against_a_concurrent_writer() {
     let value = PaddedAtomicLong::new(0);
-    let mut calls = 0;
+    let mut observations = Vec::new();
 
-    let new = value.update_and_get(|v| {
-        calls += 1;
-        v + 1
+    let new = value.update_and_get(|observed| {
+        if observations.is_empty() {
+            value.set(7);
+        }
+        observations.push(observed);
+        observed + 1
     });
 
-    assert_eq!(new, 1);
-    assert!(calls >= 1);
+    assert_eq!(observations.first(), Some(&0));
+    assert!(observations.len() >= 2);
+    assert!(observations[1..].iter().all(|&observed| observed == 7));
+    assert_eq!(new, 8);
+    assert_eq!(value.get(), 8);
 }
 
 #[test]

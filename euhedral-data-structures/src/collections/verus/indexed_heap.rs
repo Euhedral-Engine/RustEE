@@ -6,6 +6,7 @@ use vstd::prelude::*;
 
 use super::super::indexed_heap::IndexedHeapIter;
 use super::indexed_heap_std::{compare, models_rust_comparisons};
+use vstd::std_specs::iter::ExactSizeIteratorSpecImpl;
 use vstd::std_specs::iter::IteratorSpecImpl;
 
 verus! {
@@ -274,6 +275,12 @@ impl<'a, K> IteratorSpecImpl for IndexedHeapIter<'a, K> {
     #[verifier::prophetic]
     open spec fn peek(&self, _index: int) -> Option<Self::Item> {
         None
+    }
+}
+
+impl<'a, K> ExactSizeIteratorSpecImpl for IndexedHeapIter<'a, K> {
+    open spec fn exact_len(&self) -> usize {
+        self.inner_decrease().unwrap() as usize
     }
 }
 

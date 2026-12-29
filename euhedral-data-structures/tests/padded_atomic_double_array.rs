@@ -96,15 +96,22 @@ fn fill_variants_write_every_logical_element() {
 fn fill_leaves_the_padding_slots_untouched() {
     let array = PaddedAtomicDoubleArray::with_options(3, false, false);
 
+    let padding_bits = 0x7ff8_0000_0000_2345;
+    assert_eq!(array.get(0).to_bits(), 0);
+    assert_eq!(array.get(14).to_bits(), 0);
+    array.set(0, -0.0);
+    array.set(14, f64::from_bits(padding_bits));
     array.fill(7.0);
 
     for logical in 0..3 {
         assert_eq!(array.get(array.physical_idx_for_raw(logical)), 7.0);
     }
+    assert_eq!(array.get(0).to_bits(), (-0.0f64).to_bits());
+    assert_eq!(array.get(14).to_bits(), padding_bits);
     assert!(
-        (0..7)
-            .chain(8..15)
-            .all(|physical| array.get(physical) == 0.0)
+        (1..7)
+            .chain(8..14)
+            .all(|physical| array.get(physical).to_bits() == 0)
     );
 }
 
@@ -222,4 +229,27 @@ fn debug_lists_the_logical_elements() {
     array.set(2, 3.0);
 
     assert_eq!(format!("{array:?}"), "[1.5, 0.0, 3.0]");
+}
+
+#[test]
+fn invalid_indices_panic_before_invoking_the_update_callback() {
+    use std::cell::Cell;
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    for logical_indexing in [true, false] {
+        let array = PaddedAtomicDoubleArray::with_options(1, logical_indexing, false);
+        array.set(0, -0.0);
+        let callback_called = Cell::new(false);
+        let bad_index = if logical_indexing { 1 } else { usize::MAX };
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            array.get_and_update(bad_index, |_| {
+                callback_called.set(true);
+                1.0
+            });
+        }));
+
+        assert!(result.is_err());
+        assert!(!callback_called.get());
+        assert_eq!(array.get(0).to_bits(), (-0.0f64).to_bits());
+    }
 }

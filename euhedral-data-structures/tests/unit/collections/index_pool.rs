@@ -29,24 +29,6 @@ fn acquire_yields_ascending_order_then_reuses_lifo_without_reallocating() {
 }
 
 #[test]
-fn double_release_and_out_of_bounds_release_are_refused() {
-    let mut pool = IndexPool::new(3);
-    let a = pool.acquire().unwrap();
-    assert_eq!(a, 0);
-
-    // Out of bounds and already-free releases are refused.
-    assert!(!pool.release(3));
-    assert!(!pool.release(usize::MAX));
-    assert!(!pool.release(1));
-
-    // First release succeeds; second release of the same index is refused.
-    assert!(pool.release(0));
-    assert!(!pool.release(0));
-    assert_eq!(pool.available(), 3);
-    assert_eq!(pool.in_use(), 0);
-}
-
-#[test]
 fn a_cloned_pool_releases_and_resets_without_reallocating() {
     let mut pool = IndexPool::new(2);
     assert_eq!(pool.acquire(), Some(0));

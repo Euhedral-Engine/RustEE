@@ -36,6 +36,21 @@ source check rejects a second acquisition or wake in that wrapper. Verus proves
 the acquired snapshot is drained and one unpark obligation is consumed per entry.
 The native guard drops before the notifications through Rust destructor dispatch.
 
+The audit accepts the executable termination opt-out on the named integer
+and floating-point CAS retry methods. A competing writer can make any
+attempt lose, and a weak exchange can fail spuriously. The exception
+matches the file, direct implementation, and method name. The VIR check
+still covers the entire method body, including every attempt's bounds,
+effects, and return contract.
+
+The atomic traversal and callback audit checks the named methods for a
+single loop with the recorded operations directly in its body. An extra
+load can leave a thread view unchanged, so the audit also checks effectful
+call sites and view arguments throughout the method. The `next_u64` body
+check requires a single TLS advance and passes that step to the verified
+mixer and receipt. The scoped source checks run alongside Verus's view and
+result proofs.
+
 A crate with labelled files depends (in `[dependencies]`) only on path crates with labelled files or on Verus's own
 crates, each non-path one at an exact `=` version (rules "crate dependency", "loose version"); the workspace root has no
 `[patch]` or `[replace]` for any of them (rule "patch").
@@ -67,7 +82,10 @@ reads each crate's log: every function of a proven file was verified, none has a
 external specification, and none was compiled without being verified. It accepts what Verus's own macros write in a
 proven file: the stub `#[verus_spec]` writes beside each verified function, the token methods
 `tokenized_state_machine!` writes in the machine's module, and the `const _` of `objective_tokens!`. A crate whose
-manifest sets `[package.metadata.verus] verify = true` with no log fails. Only the release build is proven; what a
+manifest sets `[package.metadata.verus] verify = true` with no log fails. The audit also
+recognizes the pinned verifier's inferred resolution records for enum moves. In the
+named pool methods, these records must test the exact enum variant, resolve its
+matching payload and type, and use the verifier's inferred read kind for both reads. Only the release build is proven; what a
 debug build adds under `cfg(debug_assertions)` is out of scope.
 
 `scripts/verus/check_verified.py` checks the output of the verify step itself: it fails unless Verus printed a

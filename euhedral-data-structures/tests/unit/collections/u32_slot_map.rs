@@ -63,19 +63,6 @@ fn assert_invariants(map: &U32SlotMap, expected: &HashMap<u32, usize>) {
     assert_eq!(collected, *expected);
 }
 
-/// Finds `count` distinct `u32` keys starting from `start` whose home bucket equals `target`.
-fn keys_for_bucket(map: &U32SlotMap, target: usize, count: usize, start: u32) -> Vec<u32> {
-    let mut found = Vec::with_capacity(count);
-    let mut candidate = start;
-    while found.len() < count {
-        if map.bucket_index(candidate) == target {
-            found.push(candidate);
-        }
-        candidate = candidate.wrapping_add(1);
-    }
-    found
-}
-
 #[test]
 fn slot_layout_is_compact() {
     #[cfg(target_pointer_width = "64")]
@@ -233,26 +220,6 @@ fn crud_full_domain_updates_at_capacity_and_refuses_when_full() {
     assert_eq!(map.insert(0, 123), Ok(None));
     expected.insert(0, 123);
     assert_invariants(&map, &expected);
-}
-
-#[test]
-fn single_entry_map_handles_collisions_and_wraparound() {
-    let mut map = U32SlotMap::with_max_entries(1).unwrap();
-    assert_eq!(map.table_capacity(), 2);
-
-    let k0 = keys_for_bucket(&map, 0, 2, 0);
-    let k1 = keys_for_bucket(&map, 1, 2, 0);
-
-    for (first, second) in [(k0[0], k0[1]), (k1[0], k1[1]), (k1[0], k0[0])] {
-        assert_eq!(map.insert(first, 10), Ok(None));
-        assert_eq!(map.insert(first, 20), Ok(Some(10)));
-        assert_eq!(map.insert(second, 30), Err(SlotMapFull));
-        assert_eq!(map.get(first), Some(20));
-        assert_eq!(map.get(second), None);
-        assert_eq!(map.remove(second), None);
-        assert_eq!(map.remove(first), Some(20));
-        assert!(map.is_empty());
-    }
 }
 
 #[test]

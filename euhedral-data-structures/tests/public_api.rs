@@ -26,7 +26,6 @@ use euhedral_data_structures::queues::PartitionedMpmcQueue;
 use euhedral_data_structures::queues::plain_queue::PlainQueue;
 use euhedral_data_structures::sync::claim_cell::ClaimCell;
 use euhedral_data_structures::sync::completion_hook::CompletionHook;
-use euhedral_data_structures::sync::lifecycle::{HotScope, LifecycleMutex, LifecycleRwLock};
 use euhedral_data_structures::sync::mailbox::Mailbox;
 use euhedral_data_structures::sync::owned::Owned;
 use euhedral_data_structures::sync::waiters::Waiters;
@@ -164,6 +163,8 @@ fn waiters_removes_thread_on_unwind() {
 #[cfg(debug_assertions)]
 #[test]
 fn hot_scope_count_lifecycle_locks_counts_only_current_thread_and_restores_hook() {
+    use euhedral_data_structures::sync::lifecycle::{HotScope, LifecycleMutex, LifecycleRwLock};
+
     static OUTER_HITS: AtomicUsize = AtomicUsize::new(0);
     fn outer_hook(_at: &'static std::panic::Location<'static>) {
         OUTER_HITS.fetch_add(1, Ordering::SeqCst);

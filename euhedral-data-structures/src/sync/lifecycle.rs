@@ -20,8 +20,7 @@
 #![allow(clippy::disallowed_types)]
 
 use std::sync::{
-    LockResult, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard,
-    TryLockResult,
+    LockResult, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard, TryLockResult,
 };
 use vstd::prelude::*;
 
@@ -44,6 +43,8 @@ use std::io::Write;
 use std::marker::PhantomData;
 #[cfg(debug_assertions)]
 use std::panic::Location;
+#[cfg(debug_assertions)]
+use std::sync::PoisonError;
 #[cfg(debug_assertions)]
 use std::sync::atomic::{AtomicUsize, Ordering};
 #[cfg(debug_assertions)]

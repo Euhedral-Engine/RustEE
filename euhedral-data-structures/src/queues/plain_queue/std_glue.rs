@@ -1,7 +1,7 @@
 // verus: trusted
 //! Standard-library operations whose exact effects the queue uses.
 
-use super::ClearGuard;
+use super::{ClearGuard, PlainQueue};
 use std::collections::LinkedList;
 use std::panic::UnwindSafe;
 use std::vec::Drain;
@@ -162,10 +162,15 @@ pub(super) fn finish_vec_prefix<T>(drain: PrefixDrain<'_, T>)
 impl<T: UnwindSafe> UnwindSafe for ChunkList<T> {}
 
 impl<T> Drop for ClearGuard<'_, T> {
-    // The verified cleanup may run user destructors, which Verus does not permit in Drop.
     fn drop(&mut self) {
         if let Some(queue) = &mut self.queue {
-            queue.clear_items();
+            queue.clear_items(true);
         }
+    }
+}
+
+impl<T> Drop for PlainQueue<T> {
+    fn drop(&mut self) {
+        self.clear_items(true);
     }
 }

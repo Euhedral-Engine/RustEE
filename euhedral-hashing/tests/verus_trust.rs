@@ -30,7 +30,10 @@ use std::fs;
 use crates::crate_problems;
 use labels::{Label, label};
 use lists::{COMMITTED, FILE_LIST, render};
-use rules::{callback_invocation_problems, ghost_mounts, plain_problems, proven_problems};
+use rules::{
+    atomic_effect_problems, callback_invocation_problems, cleanup_effect_problems, ghost_mounts,
+    plain_problems, pool_effect_problems, proven_problems,
+};
 use sha256::sha256;
 use tokens::{Token, tokens};
 use workspace::{Source, members, sources, workspace};
@@ -67,6 +70,8 @@ fn check(root_manifest: &str, manifests: &[(String, String)], sources: &[Source]
             .into_iter()
             .map(|(line, what)| (line, format!("label: {what}")))
             .collect();
+        lines.extend(pool_effect_problems(&source.path, tokens));
+        lines.extend(cleanup_effect_problems(&source.path, tokens));
         match found {
             Label::Proven => lines.extend(proven_problems(
                 &source.path,
@@ -485,6 +490,386 @@ fn only_the_waiter_parking_methods_may_verify_without_a_loop_bound() {
         &check_wait("euhedral-data-structures/src/sync/other.rs", &waiters),
         "unchecked code",
     ));
+}
+
+#[test]
+fn only_approved_atomics_retry_methods_may_verify_without_a_loop_bound() {
+    let check_retry = |path: &str, body: &str| {
+        check(
+            "",
+            &[("euhedral-data-structures".to_owned(), MANIFEST.to_owned())],
+            &[Source {
+                path: path.to_owned(),
+                member: "euhedral-data-structures".to_owned(),
+                text: format!("{PROVEN}{body}"),
+            }],
+        )
+        .problems
+    };
+    let path = "euhedral-data-structures/src/atomics/atomic_long.rs";
+    let retry = "#[verifier::exec_allows_no_decreases_clause] pub fn transform() {}";
+    let word = format!("impl AtomicLong {{ {retry} }}");
+    assert!(!names(&check_retry(path, &word), "unchecked code"));
+    assert!(!names(
+        &check_retry(path, &word.replace("transform", "combine")),
+        "unchecked code"
+    ));
+
+    let double_path = "euhedral-data-structures/src/atomics/atomic_double.rs";
+    let double_retry = "#[verifier::exec_allows_no_decreases_clause] pub(crate) fn add_with() {}";
+    let double_word = format!("impl AtomicDouble {{ {double_retry} }}");
+    assert!(!names(
+        &check_retry(double_path, &double_word),
+        "unchecked code"
+    ));
+    assert!(!names(
+        &check_retry(double_path, &double_word.replace("add_with", "transform")),
+        "unchecked code"
+    ));
+    assert!(!names(
+        &check_retry(double_path, &double_word.replace("add_with", "combine")),
+        "unchecked code"
+    ));
+    assert!(names(
+        &check_retry(double_path, &double_word.replace("add_with", "add_and_get")),
+        "unchecked code",
+    ));
+    assert!(names(&check_retry(path, &double_word), "unchecked code"));
+
+    for invalid in [
+        retry.to_owned(),
+        word.replace("AtomicLong", "Other"),
+        word.replace("transform", "store"),
+        word.replace("#[", "#!["),
+        format!("impl AtomicLong {{ pub fn outer() {{ {retry} }} }}"),
+    ] {
+        assert!(names(&check_retry(path, &invalid), "unchecked code"));
+    }
+    assert!(names(
+        &check_retry("euhedral-data-structures/src/atomics/other.rs", &word),
+        "unchecked code",
+    ));
+}
+
+#[test]
+fn the_atomic_effect_audit_requires_the_recorded_primitive_sites() {
+    let path = "euhedral-data-structures/src/atomics/atomic_long.rs";
+    let retry = fs::read_to_string(workspace().join(path)).unwrap();
+    let check = |body: &str| atomic_effect_problems(path, &tokens(body));
+    assert!(check(&retry).is_empty());
+    for changed in [
+        retry.replace("callable(previous);", "callable(0);"),
+        retry.replace(
+            "let next = callable(previous);",
+            "self.load(load_order, Tracked(&mut *view)); let next = callable(previous);",
+        ),
+        retry.replace(
+            "let next = callable(previous);",
+            "unused(Tracked(&mut *view)); let next = callable(previous);",
+        ),
+        retry.replace(
+            "let next = callable(previous);",
+            "{ let next = callable(previous); }",
+        ),
+        retry.replace(
+            "let next = callable(previous);",
+            "loop { let next = callable(previous); }",
+        ),
+    ] {
+        assert_eq!(check(&changed).len(), 1);
+    }
+}
+
+#[test]
+fn atomic_retries_call_the_original_callback_once_per_attempt() {
+    for (file, arguments) in [
+        ("atomic_long.rs", ["previous", "previous, value"]),
+        ("atomic_double.rs", ["previous", "previous, value"]),
+    ] {
+        let path = format!("euhedral-data-structures/src/atomics/{file}");
+        let source = fs::read_to_string(workspace().join(&path)).unwrap();
+        let check = |body: &str| atomic_effect_problems(&path, &tokens(body));
+        assert!(check(&source).is_empty());
+        for arguments in arguments {
+            let call = format!("let next = callable({arguments});");
+            assert_eq!(source.matches(&call).count(), 1);
+            for replacement in [
+                format!("(callable)({arguments}); {call}"),
+                format!("let alias = &mut callable; alias({arguments}); {call}"),
+            ] {
+                let problems = check(&source.replace(&call, &replacement));
+                assert_eq!(problems.len(), 1, "{file}: {replacement}");
+            }
+        }
+    }
+}
+
+#[test]
+fn an_object_pool_owner_closes_its_gate_once_on_drop() {
+    let path = "euhedral-data-structures/src/pool/mod.rs";
+    let owner = fs::read_to_string(workspace().join(path)).unwrap();
+    let check = |body: &str| pool_effect_problems(path, &tokens(body));
+    assert!(check(&owner).is_empty());
+    for changed in [
+        owner.replace("self.close();", ""),
+        owner.replace("self.close();", "self.close(); self.close();"),
+        owner.replace("self.close();", "other.close();"),
+        owner.replace("ReturnOwner", "Other"),
+        owner.replace("self.discard();", ""),
+        owner.replace("self.return_on_drop();", ""),
+        owner.replacen("Reset(reset)", "Reset(noop)", 1),
+        format!(
+            "{owner} impl<T> Drop for ReturnOwner<T> {{ fn drop(&mut self) {{ self.close(); }} }}"
+        ),
+    ] {
+        assert_eq!(check(&changed).len(), 1);
+    }
+}
+
+#[test]
+fn native_pool_drop_impls_are_required_in_every_build() {
+    let path = "euhedral-data-structures/src/pool/mod.rs";
+    let source = fs::read_to_string(workspace().join(path))
+        .unwrap()
+        .replace("\r\n", "\n");
+    for (owner, cleanup) in [
+        ("ReturnOwner", "close"),
+        ("CheckoutBuffer", "discard"),
+        ("Pooled", "return_on_drop"),
+    ] {
+        let implementation = format!(
+            "impl<T> Drop for {owner}<T> {{\n    fn drop(&mut self) {{\n        self.{cleanup}();\n    }}\n}}"
+        );
+        assert_eq!(source.matches(&implementation).count(), 1);
+        for replacement in [
+            format!("#[cfg(debug_assertions)]\n{implementation}"),
+            format!("#[cfg(any())]\n#[allow(dead_code)]\n{implementation}"),
+            format!("#[cfg_attr(debug_assertions, cfg(any()))]\n{implementation}"),
+            format!("const _: () = {{ {implementation} }};"),
+            format!("macro_rules! disabled {{ () => {{ {implementation} }}; }}"),
+        ] {
+            let problems = pool_effect_problems(
+                path,
+                &tokens(&source.replace(&implementation, &replacement)),
+            );
+            assert_eq!(problems.len(), 1, "{owner}: {replacement}");
+        }
+    }
+    let disabled = format!("#![cfg(any())]\n{source}");
+    assert_eq!(pool_effect_problems(path, &tokens(&disabled)).len(), 3);
+}
+
+#[test]
+fn object_pool_checkout_audit_checks_factory_and_poll_dispatch() {
+    let path = "euhedral-data-structures/src/pool/object.rs";
+    let source = fs::read_to_string(workspace().join(path)).unwrap();
+    let crlf = source.replace("\r\n", "\n").replace('\n', "\r\n");
+    for checkout in [&source, &crlf] {
+        check_object_pool_checkout_dispatch(path, checkout);
+    }
+}
+
+fn check_object_pool_checkout_dispatch(path: &str, checkout: &str) {
+    let source = checkout.replace("\r\n", "\n");
+    let check = |body: &str| pool_effect_problems(path, &tokens(body));
+    assert!(check(&source).is_empty());
+    let lazy = "let value = match item {
+            Some(item) => item,
+            None => init(),
+        };";
+    let eager =
+        "let created = init(); let value = match item { Some(item) => item, None => created, };";
+    assert_eq!(source.matches(lazy).count(), 2);
+    let shared = source
+        .find("#[verus_verify]\nimpl<T> SharedPool<T> {")
+        .unwrap();
+    for (offset, pool) in [(0, "SinglePool<T>"), (shared, "SharedPool<T>")] {
+        let mutant = format!(
+            "{}{}",
+            &source[..offset],
+            source[offset..].replacen(lazy, eager, 1)
+        );
+        let failures = check(&mutant);
+        assert_eq!(failures.len(), 1);
+        assert!(failures[0].1.contains(pool) && failures[0].1.contains("get_or_create"));
+    }
+    let poll = "verus_exec_expr!(poll(&self.consumer, &self.access, Tracked(read)))";
+    assert_eq!(source.matches(poll).count(), 1);
+    let failures = check(&source.replace(poll, "(None, Ghost(None), Tracked(None))"));
+    assert_eq!(failures.len(), 1);
+    assert!(failures[0].1.contains("SharedPool<T>") && failures[0].1.contains("take"));
+}
+
+#[test]
+fn object_pool_recycler_audit_checks_upgrade_and_admission() {
+    let path = "euhedral-data-structures/src/pool/recycler.rs";
+    let source = fs::read_to_string(workspace().join(path)).unwrap();
+    let check = |body: &str| pool_effect_problems(path, &tokens(body));
+    assert!(check(&source).is_empty());
+    for (original, replacement, method) in [
+        ("match upgrade(&self.producer)", "match None", "try_recycle"),
+        (
+            "producer.gate.accepts_return()",
+            "false",
+            "try_recycle_with_producer",
+        ),
+    ] {
+        assert_eq!(source.matches(original).count(), 1);
+        let failures = check(&source.replace(original, replacement));
+        assert_eq!(failures.len(), 1);
+        assert!(failures[0].1.contains(method));
+    }
+}
+
+#[test]
+fn object_pool_return_audit_requires_the_automatic_cleanup_policy() {
+    let path = "euhedral-data-structures/src/pool/return_drop.rs";
+    let cleanup =
+        "fn recycle_outcome(result: Result<(), T>) -> bool { finish_return(result, false).0 }
+    fn finish_return(result: Result<(), T>, automatic: bool) -> bool {
+        match result {
+            Ok(()) => (true, Ghost(ReturnDisposition::Accepted)),
+            Err(rejected) => {
+                if automatic || unwinding() {
+                    let Ghost(dropped) = drop_and_record(rejected);
+                    (false, Ghost(ReturnDisposition::DiscardedQuietly(dropped)))
+                } else {
+                    let ghost item = rejected;
+                    drop_value(rejected);
+                    (false, Ghost(ReturnDisposition::Discarded(item)))
+                }
+            }
+        }
+    }";
+    let check = |body: &str| pool_effect_problems(path, &tokens(body));
+    assert!(check(cleanup).is_empty());
+    for changed in [
+        cleanup.replace("automatic || unwinding()", "unwinding()"),
+        cleanup.replace(
+            "finish_return(result, false)",
+            "finish_return(result, true)",
+        ),
+        cleanup.replace("drop_and_record(rejected);", "drop_value(rejected);"),
+    ] {
+        assert_eq!(check(&changed).len(), 1);
+    }
+}
+
+#[test]
+fn native_queue_cleanup_requires_unconditional_destructors() {
+    for (file, heads) in [
+        (
+            "chunk.rs",
+            &[
+                "impl<T, S: SlotStorage<T>> Drop for Chunk<T, S>",
+                "impl<T, S: SlotStorage<T>> Drop for ChunkPool<T, S>",
+            ][..],
+        ),
+        (
+            "core.rs",
+            &["impl<T, S: SlotStorage<T>> Drop for Core<T, S>"][..],
+        ),
+        (
+            "plain_queue/std_glue.rs",
+            &[
+                "impl<T> Drop for PlainQueue<T>",
+                "impl<T> Drop for ClearGuard<'_, T>",
+            ][..],
+        ),
+    ] {
+        let path = format!("euhedral-data-structures/src/queues/{file}");
+        let source = fs::read_to_string(workspace().join(&path)).unwrap();
+        let check = |body: &str| cleanup_effect_problems(&path, &tokens(body));
+        assert!(check(&source).is_empty());
+        for head in heads {
+            assert_eq!(source.matches(head).count(), 1);
+            let disabled = source.replace(head, &format!("#[cfg(any())]\n{head}"));
+            let problems = check(&disabled);
+            assert_eq!(problems.len(), 1, "{head}");
+            assert!(problems[0].1.contains(head));
+        }
+    }
+}
+
+#[test]
+fn automatic_cleanup_audit_requires_the_original_payload_and_one_secondary_disposal() {
+    let path = "euhedral-data-structures/src/cleanup/native.rs";
+    let cleanup = "fn take_vec_slots<T>(values: &mut Vec<T>) -> VecDropRange<'_, T> {
+        let data = values.as_mut_ptr(); let len = values.len();
+        unsafe { values.set_len(0) };
+        VecDropRange { data, next: 0, len, _borrow: PhantomData }
+    }
+    fn drop_vec_next<T>(range: &mut VecDropRange<'_, T>) -> (bool, Result<(), PanicPayload>) {
+        if range.next == range.len { return (false, Ok(())); }
+        let index = range.next; range.next += 1;
+        let result = catch_unwind(AssertUnwindSafe(|| unsafe { range.data.add(index).drop_in_place() }));
+        (true, result.map_err(PanicPayload))
+    }
+    fn catch_slot_drop<T>(slots: &mut Vec<Option<T>>, occupied: usize, vacant: usize) -> Result<(), PanicPayload> {
+        let data = slots.as_mut_ptr();
+        let result = catch_unwind(AssertUnwindSafe(|| unsafe { data.add(occupied).drop_in_place() }));
+        unsafe { ptr::copy_nonoverlapping(data.add(vacant), data.add(occupied), 1) };
+        result.map_err(PanicPayload)
+    }
+    fn catch_drop<T>(value: T) -> Result<(), PanicPayload> {
+        catch_unwind(AssertUnwindSafe(move || drop(value))).map_err(PanicPayload)
+    }
+    fn drop_value<T>(value: T) { drop(value); }
+    fn resume(payload: PanicPayload) -> ! { resume_unwind(payload.0) }
+    fn forget_secondary(payload: PanicPayload) { forget(payload); }
+    fn run_quietly(cleanup: impl FnOnce()) {
+        if let Err(payload) = catch_unwind(AssertUnwindSafe(cleanup)) {
+            super::discard_panic(PanicPayload(payload));
+        }
+    }";
+    let check = |body: &str| cleanup_effect_problems(path, &tokens(body));
+    assert!(check(cleanup).is_empty());
+    for (original, replacement, method) in [
+        ("values.set_len(0)", "values.set_len(1)", "take_vec_slots"),
+        ("range.next += 1", "range.next += 0", "drop_vec_next"),
+        (
+            "data.add(occupied), 1)",
+            "data.add(occupied), 0)",
+            "catch_slot_drop",
+        ),
+    ] {
+        assert_eq!(cleanup.matches(original).count(), 1);
+        let problems = check(&cleanup.replace(original, replacement));
+        assert_eq!(problems.len(), 1, "{replacement}");
+        assert!(problems[0].1.contains(method));
+    }
+    for changed in [
+        cleanup.replace("resume_unwind(payload.0)", "panic!(\"replacement\")"),
+        cleanup.replace("values.set_len(0)", "values.set_len(len)"),
+        cleanup.replace("range.next += 1;", ""),
+        cleanup.replace(
+            "data.add(vacant), data.add(occupied)",
+            "data.add(occupied), data.add(vacant)",
+        ),
+        cleanup.replace("forget(payload);", "drop(payload);"),
+        cleanup.replace(
+            "super::discard_panic(PanicPayload(payload));",
+            "drop(payload);",
+        ),
+    ] {
+        assert_eq!(check(&changed).len(), 1);
+    }
+}
+
+#[test]
+fn the_tls_effect_audit_requires_one_advance_and_its_receipt() {
+    let next = "fn next_u64() -> u64 {
+        let (state, _receipt) = advance();
+        let first = (state ^ (state >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        let second = (first ^ (first >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        proof_with! { |= _receipt }
+        second ^ (second >> 31)
+    }";
+    let path = "euhedral-data-structures/src/atomics/thread_random.rs";
+    let check = |body: &str| atomic_effect_problems(path, &tokens(body));
+    assert!(check(next).is_empty());
+    let double_advance = next.replace("let (state", "let _ = advance(); let (state");
+    assert_eq!(check(&double_advance).len(), 1);
 }
 
 #[test]

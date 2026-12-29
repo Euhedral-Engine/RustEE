@@ -2,9 +2,29 @@
 # euhedral-hashing/tests/verus_trust.rs; set VERUS_FILES_UPDATE=1 when running it to rewrite this file.
 # A proven file is checked by Verus; a trusted file is reviewed by hand, pinned here by its SHA-256.
 proven = [
+    "src/atomics/atomic_double.rs",
+    "src/atomics/atomic_long.rs",
+    "src/atomics/binary64.rs",
     "src/atomics/closable_count.rs",
+    "src/atomics/padded_atomic_double.rs",
+    "src/atomics/padded_atomic_double_array.rs",
+    "src/atomics/padded_atomic_long.rs",
+    "src/atomics/padded_atomic_long_array.rs",
+    "src/atomics/padded_double_adder.rs",
+    "src/atomics/padded_index.rs",
+    "src/atomics/padded_long_adder.rs",
+    "src/atomics/padded_slots.rs",
+    "src/atomics/padding.rs",
+    "src/atomics/padding/get.rs",
+    "src/atomics/thread_random.rs",
     "src/atomics/verus/closable_count.rs",
+    "src/atomics/verus/collections_clients.rs",
+    "src/atomics/verus/float.rs",
     "src/atomics/verus/mod.rs",
+    "src/atomics/verus/padded_index.rs",
+    "src/atomics/verus/padding.rs",
+    "src/atomics/verus/word.rs",
+    "src/cleanup.rs",
     "src/collections/index_pool.rs",
     "src/collections/indexed_heap.rs",
     "src/collections/intrusive_list.rs",
@@ -13,12 +33,21 @@ proven = [
     "src/collections/slab/iter.rs",
     "src/collections/slab/iter_mut.rs",
     "src/collections/u32_slot_map.rs",
+    "src/collections/verus/atomics_clients.rs",
     "src/collections/verus/index_pool.rs",
     "src/collections/verus/indexed_heap.rs",
     "src/collections/verus/intrusive_list.rs",
     "src/collections/verus/mod.rs",
     "src/collections/verus/slab.rs",
     "src/collections/verus/u32_slot_map.rs",
+    "src/pool/capacity.rs",
+    "src/pool/object.rs",
+    "src/pool/pooled.rs",
+    "src/pool/recycler.rs",
+    "src/pool/return_drop.rs",
+    "src/pool/return_gate.rs",
+    "src/pool/verus/composition.rs",
+    "src/pool/verus/mod.rs",
     "src/queues/partition_traversal.rs",
     "src/queues/partitioned/accessors.rs",
     "src/queues/partitioned/drains.rs",
@@ -32,6 +61,7 @@ proven = [
     "src/queues/queue/consumer_claims.rs",
     "src/queues/queue_utils.rs",
     "src/queues/verus/mod.rs",
+    "src/queues/verus/ownership.rs",
     "src/queues/verus/queue_utils.rs",
     "src/sync/lifecycle/locks.rs",
     "src/sync/owned.rs",
@@ -42,22 +72,28 @@ proven = [
 ]
 
 [trusted]
-"src/atomics/closable_count/trusted.rs" = "6cb6f218fda665e2f9bace04803afd3f96cb95fc6c5c7743facc57680135d565"
-"src/atomics/mod.rs" = "38f376341980dc1d5c11148e3f9bf4730f6b560901d1d23697a86690e514de3b"
-"src/atomics/verus/padding.rs" = "089639aba13b59531c3baa72c0f68bb8eeb7bf69f8a7bb4bb4f9160ab105b9d7"
+"src/atomics/closable_count/trusted.rs" = "36db73a4f47cb5b27347fe95a439849595bd5501de5c35e2410d8d0897ddc762"
+"src/atomics/mod.rs" = "201fee43b60de7b151a990ebabbb75e31846d6a1946f7e2686c4bf2d27818727"
+"src/atomics/parallelism.rs" = "66c138d38f9227323f4202440cfd9c752e57a383eb86bdc620938e9a6537c785"
+"src/atomics/thread_random/state.rs" = "6269805c59d311ca1fbbc5605737e3ed03d549b3710dbd4dbfa41333243a4576"
+"src/atomics/verus/float_primitives.rs" = "c0c28a7c8cc5302ad2b6864c27113213a4e869dfa7c3731ff1ca8c68a37293ac"
+"src/cleanup/native.rs" = "c2c73e26bc5f83497a76c9583d89d3a6d8b97cc515fbb5174ecfb843cb7b5c5b"
 "src/collections/intrusive_list/trusted.rs" = "1582ec77a45622ad12bbf9e71d96586e8ecce175003751699fc95170b794c0eb"
-"src/collections/mod.rs" = "6da6a78dce2d619d2c056ee725e809983e632db7c98fde863c2f9ec4aeb894fd"
-"src/collections/u32_slot_map_support.rs" = "782cf44fff3890ac6d75e0012402182b33aa69f8c2386c43c3085230d2a01fb0"
-"src/collections/vec_support.rs" = "d0d07867784acb1a351ea9548c939b19118b005bbdfb5bd2bf0fc5ddcb590784"
+"src/collections/mod.rs" = "63ce2b48e89c04b48be5df1a99187c000b6a64f371c3c41fb98cfaff797416dc"
+"src/collections/u32_slot_map_support.rs" = "154015b83ecde050ca56d40fa870e517d88b4b3d6ef557cb1f76a144a9501cb1"
+"src/collections/vec_support.rs" = "d90746aeb0ea5ab7d7c0d3b0baf2e141cd6809204cdbc403f1160d446fb53437"
 "src/collections/verus/indexed_heap_std.rs" = "21142fb5fedb75bc61cb44dbb5752672a75a6bc4630c7902b66f00176393bb0c"
 "src/collections/verus/std_specs.rs" = "5c49bcb7ea9115ed7e9e74716548f2d80ff4be9971e23911a360ce82cf33e404"
 "src/collections/verus/u32_slot_map_support.rs" = "f57199b813533e35a551f4f0b996763c8407ab987347168a0981b4d4a1f4115d"
-"src/lib.rs" = "1a17266453b8320a3be8a4b82d31dd429588e8ae066efa540514044de101bcad"
-"src/queues/mod.rs" = "5f4c295be06626ef46fdcc27827e5a01ef0e19ff945131af919eb14bb767b104"
-"src/queues/partitioned/trusted.rs" = "054dfc16539d580267b0b450a56f02e24119bcda40c9e476ba1d7793b1715b11"
-"src/queues/plain_queue/std_glue.rs" = "5d9da9e9ec201c0a34ccaa6509070d922917db0a8966440595a3cfb4f67deedc"
+"src/lib.rs" = "a40694642d3a09044e9520b78f5dc808e16e6b8c76725aef7a8b0d6dffae8edb"
+"src/pool/queue_boundary.rs" = "8eebe6883cade056392f2c6b57a2be039ca6095c384609faad6eb54a494abe15"
+"src/pool/recycler/native.rs" = "1af736b763b2fe22cb5a5c79edbb73bed609147eefa7f4553dee1f97af82b98d"
+"src/pool/return_drop/native.rs" = "81e19cc2416152ce83a751fae2485bb4643f149252e553fe80446c75470b63ba"
+"src/queues/mod.rs" = "1e01157b3ac1d1daf97b9ec5fc4623d05cbbe5afb88a0a81ff3d520dcb04d301"
+"src/queues/partitioned/trusted.rs" = "5cba46228546eb5de87f1bd057b310dd44d5c8a473fabb88df52896fb1602bc1"
+"src/queues/plain_queue/std_glue.rs" = "17e98610711e5e87b4b746da200035f83bc7d79491417ee67655c3b5de3afea4"
 "src/queues/queue/consumer_claims/trusted.rs" = "6ed476353b113013bae807f56c3e0b99e2478a82c122d2ce3db6a836216b39da"
-"src/sync/lifecycle.rs" = "27a2ea2210d60a56b5056df6ab57c1eb5def345fe25d882d83e310816aa89faa"
+"src/sync/lifecycle.rs" = "8f63847f19a958eec7a402e4a3fd537f52afed2e060d93d7099ab1222450c6cd"
 "src/sync/lifecycle/verus/specifications.rs" = "0e58a112bd631fdaacf2c5f24bb158ee3138beca2837b545530df708ad8cbf7d"
 "src/sync/owned/trusted.rs" = "98ce3bd560e55dd67cce4bdb31e7f169562389e346c4770cb5436aa37e8921ef"
 "src/sync/waiters.rs" = "d3fd9d2260ed39f2e11e49b0aa18f78032632c8f6c88c900bb3ca7b157b1c803"
