@@ -143,6 +143,7 @@ Compact index of RustEE changes, newest first. Scan [Breaking Changes](#breaking
 
 | Date | Crates | Label | Upgrade Impact | Summary | Details |
 |---|---|---|---|---|---|
+| 2026-12-22 | gpu | `fix` | Behavior | Continuations of different streams of a `RetirePool` may run at the same time on different workers; those of one stream still follow each other | [Details](docs/changelog/2026-12.md#continuations-of-different-streams-in-a-retirement-pool-run-in-parallel-euhedral-gpu-2026-12-22) |
 | 2026-12-21 | data-structures, weak-memory | `build` | None | Verify mailbox ownership, exclusive cleanup, and fenced stop handoffs | [Details](docs/changelog/2026-12.md#verify-mailbox-ownership-and-fenced-stop-handoffs-euhedral-data-structures-euhedral-weak-memory-2026-12-21) |
 | 2026-12-20 | data-structures | `breaking` | Breaking | Require four-byte alignment for TakeAllStack nodes and leave refused nodes untouched | [Details](docs/changelog/2026-12.md#align-takeallstack-nodes-euhedral-data-structures-2026-12-20) |
 | 2026-12-20 | data-structures | `build` | None | Check claim tokens and callback handoffs | [Details](docs/changelog/2026-12.md#check-claim-and-callback-handoffs-euhedral-data-structures-2026-12-20) |
