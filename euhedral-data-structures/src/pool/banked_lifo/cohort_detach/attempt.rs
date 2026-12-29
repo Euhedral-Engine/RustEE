@@ -84,6 +84,9 @@ impl BankedLifo {
                     &&& outcome@.actors.is_none()
                 },
                 DetachStep::Detached(first) => {
+                    &&& outcome@.admission_cas.is_some()
+                    &&& super::super::cohort_admission::proof::verus::system::successful(
+                        head.fast.tagged.record_log_id(), outcome@.admission_cas.unwrap())
                     &&& old(access).private() ==> old(access).order(head.fast.tagged.actor_registration().1) == outcome@.chain.unwrap().order
                     &&& old(access).scoped() ==> final(access).observation().prior[head.fast.tagged.actor_registration().1] == outcome@.chain.unwrap().order
                     &&& old(access).private() ==> old(access).count(head.fast.tagged.actor_registration().1) == outcome@.chain.unwrap().order.len()
@@ -128,7 +131,7 @@ impl BankedLifo {
                 proof_decl! {
                     assert(cohort_encoding(head.fast.tagged.capacity()).word(0, id) == expected);
                     let tracked empty = CohortEmptySample { sample: initial, id, entered, exited: view@ };
-                    let tracked outcome = DetachAttempt { loss: None, empty: Some(empty), chain: None, actors: None };
+                    let tracked outcome = DetachAttempt { admission_cas: None, loss: None, empty: Some(empty), chain: None, actors: None };
                 }
                 proof_with! { |= Tracked(outcome) }
                 DetachStep::Empty
@@ -146,7 +149,7 @@ impl BankedLifo {
             return {
                 proof_decl! {
                     let tracked loss = head.lost_admission(&initial, &claimed_receipt.0, entered, checked, view@);
-                    let tracked outcome = DetachAttempt { loss: Some(loss), empty: None, chain: None, actors: None };
+                    let tracked outcome = DetachAttempt { admission_cas: None, loss: Some(loss), empty: None, chain: None, actors: None };
                 }
                 proof_with! { |= Tracked(outcome) }
                 DetachStep::Retry
@@ -156,6 +159,7 @@ impl BankedLifo {
             let ghost claimed_at = view@;
             mark.element().1.preserve_links(entered, claimed_at);
             head.initial_epoch.forward_initial(entered, claimed_at);
+            let ghost admission_cas = Some((claimed_receipt.0, checked, claimed_at));
             let tracked (cas, drain_opt, actors_opt) = claimed_receipt;
             let tracked (_previous, following) = cas.roots.tracked_unwrap();
             let tracked prior_debt = cas.prior_debt;
@@ -338,7 +342,7 @@ impl BankedLifo {
             let tracked returned_actors = checkout_drain_actors(
                 create_open_invariant_credit(), backing, catalog, &settled, drain_key, chain.order, actors,
             );
-            let tracked outcome = DetachAttempt { loss: None,
+            let tracked outcome = DetachAttempt { admission_cas, loss: None,
                 empty: None,
                 chain: Some(chain),
                 actors: Some(returned_actors),

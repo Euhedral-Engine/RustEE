@@ -28,6 +28,7 @@ pub(super) fn private_empty_word_boundary_reuse()
         let tracked (mut view, startup, _, permission) = state;
         let tracked mut access = permission.tracked_unwrap();
         let tracked start = startup.tracked_unwrap();
+        let ghost entered = view@;
         let tracked pop_empty_receipt;
     }
     let first_pop = {
@@ -37,6 +38,22 @@ pub(super) fn private_empty_word_boundary_reuse()
     proof! {
         assert(first_pop.is_none());
         assert(pop_empty_receipt.removed().is_none());
+    }
+    proof_decl! {
+        let ghost after = view@;
+        let tracked next_empty;
+    }
+    let next = {
+        proof_with! { Ghost(namespace), Tracked(&mut view), Tracked(&mut access), Tracked(&start) => Tracked(next_empty) }
+        stack.pop()
+    };
+    proof! {
+        assert(next.is_none());
+        stack.account_empty_checkouts(entered, after, pop_empty_receipt, after, view@, next_empty);
+        let (steps, limit, outside) = stack.checkout_progress(pop_empty_receipt, next_empty);
+        assert(!outside);
+        assert(limit == 1_500);
+        assert(steps <= limit);
     }
     let bottom = {
         proof_with! { Ghost(namespace), Tracked(&mut view), Tracked(&mut access), Tracked(&start) => _ }
@@ -233,8 +250,21 @@ pub(super) fn checkout_between_accepted_returns(
         proof_with! { Ghost(namespace), Tracked(&mut view), Tracked(&mut access), Tracked(&start) => Tracked(checkout) }
         stack.pop()
     };
-    proof_decl! {
+    proof! {
         assert(popped == Some(idx));
+        let event = stack.account_publication_checkout(idx, first_in, first_out, first_receipt,
+            popped, checkout_in, view@, checkout);
+        let (steps, limit, outside) = stack.publication_checkout_progress(first_receipt, first_out, checkout);
+        assert(limit == 1_500);
+        assert(steps <= limit || outside);
+        if outside {
+            assert(event.is_some());
+            let (inventory, at) = event.unwrap();
+            assert(at > 0);
+            assert(stack.unmatched_event(first_receipt, first_out, checkout, inventory, at));
+        }
+    }
+    proof_decl! {
         let ghost second_in = view@;
         let tracked second_receipt;
     }

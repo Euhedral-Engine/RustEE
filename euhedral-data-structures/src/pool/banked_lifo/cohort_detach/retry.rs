@@ -37,6 +37,7 @@ impl BankedLifo {
             old(access).valid(), old(access).id() == self.slot_actor_id(),
         ensures
             final(view)@.contains(old(view)@),
+            head.has_admission(outcome@.admissions, first != END),
             outcome@.empty.is_some() == (first == END),
             outcome@.chain.is_some() == (first != END),
             outcome@.actors.is_some() == (first != END),
@@ -64,11 +65,13 @@ impl BankedLifo {
         proof_decl! {
             let ghost entered = view@;
             let tracked mut losses = Map::tracked_empty();
+            let ghost mut observed = Map::empty();
         }
         #[cfg_attr(verus_keep_ghost, verus_spec(
             invariant
                 entered == old(view)@,
                 head.awaiting_admission(losses, view@),
+                super::super::cohort_admission::recorded_losses(losses, observed),
                 view@.contains(entered),
                 self.cohort_pop_ready(head, *ready, *cohort, *mark, *roster, link_ns, view@),
                 *access == *old(access),
@@ -88,7 +91,10 @@ impl BankedLifo {
                 DetachStep::Empty => {
                     return {
                         proof_decl! {
-                            let tracked outcome = CohortDetach { empty: attempt.empty, chain: None, actors: None };
+                            let tracked outcome = CohortDetach {
+                                admissions: (losses, observed, before, None),
+                                empty: attempt.empty, chain: None, actors: None,
+                            };
                         }
                         proof_with! { |= Tracked(outcome) }
                         END
@@ -97,7 +103,7 @@ impl BankedLifo {
                 DetachStep::Retry => {
                     proof! {
                         head.project_cohort(self, link_ns);
-                        head.append_loss(&mut losses, attempt.loss.tracked_unwrap(), before, view@,
+                        observed = head.append_loss(&mut losses, attempt.loss.tracked_unwrap(), before, view@,
                             super::super::trusted::create_open_invariant_credit());
                         self.carry_cohort_pop_ready(head, *ready, *cohort, *mark, *roster, link_ns, before, view@);
                     }
@@ -106,6 +112,7 @@ impl BankedLifo {
                     return {
                         proof_decl! {
                             let tracked outcome = CohortDetach {
+                                admissions: (losses, observed, before, attempt.admission_cas),
                                 empty: None, chain: attempt.chain, actors: attempt.actors,
                             };
                         }

@@ -1,6 +1,7 @@
 // verus: proven
 //! Ordered evidence for lost selector comparisons and allocation retries.
 
+use super::system::EpochLoop;
 use crate::pool::banked_lifo::trusted::CohortRoots;
 use crate::pool::banked_lifo::trusted::inventory::bitmap_inventory;
 use crate::pool::banked_lifo::trusted::root_records::{CohortCas, CohortMessage, CohortSample};
@@ -22,7 +23,34 @@ broadcast use {group_view_history, group_thread_view_axioms};
 /// neither receipt and cannot account for a bitmap reservation.
 pub(in crate::pool::banked_lifo) type Candidate = (
     bitmap_inventory::samples, Option<bitmap_inventory::samples>,
+    (vstd::tokens::InstanceId, nat), Option<EpochLoop>,
 );
+
+impl BankedLifo {
+    /// The sponsor and record birth come from the same reservation. Only
+    /// the first push in a cohort can spend an epoch in that position.
+    #[verifier::opaque]
+    pub(in crate::pool::banked_lifo) open spec fn reserved_candidate(&self, candidate: Candidate) -> bool {
+        let (record, epoch, actor, scans) = candidate;
+        &&& record.instance_id() == self.free_records.inventory_id()
+        &&& record.key() == record.value().revision && record.value().counted()
+        &&& record.value().changed_birth == Some(record.key())
+        &&& record.value().change.is_some() && !record.value().change.unwrap().available
+        &&& actor.0 == self.slot_actor_id()
+        &&& record.value().change.unwrap().record_sponsor == Some(actor)
+        &&& epoch.is_some() ==> {
+            let at = epoch.unwrap();
+            &&& scans.is_some()
+            &&& at.instance_id() == self.free_epochs.inventory_id()
+            &&& at.key() == at.value().revision && at.value().counted() && at.value().changed_birth == Some(at.key())
+            &&& at.value().change.is_some() && !at.value().change.unwrap().available
+        }
+        &&& scans.is_some() ==> {
+            let (misses, entered, returned) = scans.unwrap();
+            self.epoch_retries(misses, entered, returned)
+        }
+    }
+}
 
 /// The two physical selector versions observed by one unsuccessful
 /// admission. Retaining both messages allows the enclosing operation to
@@ -156,8 +184,15 @@ impl LifoHead {
     }
 }
 
+pub(in crate::pool::banked_lifo) open spec fn covers(
+    log: Map<nat, CohortMessage>, first: nat, last: nat,
+) -> bool {
+    forall|at: nat| #[trigger] log.dom().contains(at) <==> first <= at <= last
+}
+
 pub(in crate::pool::banked_lifo) open spec fn recorded_losses(losses: Map<nat, AdmissionLoss>, log: Map<nat, CohortMessage>) -> bool {
-    forall|i: nat| #[trigger] losses.dom().contains(i) ==> {
+    &&& losses.len() > 0 ==> exists|first: nat, last: nat| #[trigger] covers(log, first, last)
+    &&& forall|i: nat| #[trigger] losses.dom().contains(i) ==> {
         let (a, b, _, _) = losses[i];
         &&& log.get(a.key()) == Some(a.value())
         &&& log.get(b.key()) == Some(b.value())
@@ -234,6 +269,10 @@ pub(in crate::pool::banked_lifo) type Delay = (
     Option<AdmissionLoss>, Option<(bitmap_inventory::samples, bitmap_inventory::samples)>,
 );
 
+pub(in crate::pool::banked_lifo) open spec fn no_delays() -> (Flights, Map<nat, CohortMessage>) {
+    ((Map::empty(), None), Map::empty())
+}
+
 pub(in crate::pool::banked_lifo) open spec fn retries(prefix: Flights) -> nat {
     prefix.0.len() + if prefix.1.is_some() { prefix.1.unwrap().2@ } else { 0 }
 }
@@ -243,7 +282,8 @@ impl BankedLifo {
         let (losses, scans) = prefix;
         &&& forall|i: nat| #[trigger] losses.dom().contains(i) <==> i < losses.len()
         &&& forall|i: nat| #[trigger] losses.dom().contains(i) ==> {
-            let (a, b, _, _) = losses[i];
+            let (a, b, _, candidate) = losses[i];
+            &&& candidate@.is_some() ==> self.reserved_candidate(candidate@.unwrap())
             &&& a.instance_id() == head.fast.tagged.record_log_id()
             &&& b.instance_id() == a.instance_id()
             &&& a.key() < b.key() && !same_selector(a.value(), b.value())
@@ -264,7 +304,8 @@ impl BankedLifo {
         let (losses, scans) = prefix;
         &&& delay.0.is_some() != delay.1.is_some()
         &&& delay.0.is_some() ==> {
-            let (a, b, _, _) = delay.0.unwrap();
+            let (a, b, _, candidate) = delay.0.unwrap();
+            &&& candidate@.is_some() ==> self.reserved_candidate(candidate@.unwrap())
             &&& a.instance_id() == head.fast.tagged.record_log_id()
             &&& b.instance_id() == a.instance_id()
             &&& a.key() < b.key() && !same_selector(a.value(), b.value())
@@ -298,7 +339,8 @@ impl BankedLifo {
             losses.tracked_insert(n, delay.0.tracked_unwrap());
             assert(losses.len() == n + 1);
             assert forall|i: nat| #[trigger] losses.dom().contains(i) implies {
-                let (a, b, _, _) = losses[i];
+                let (a, b, _, candidate) = losses[i];
+                &&& candidate@.is_some() ==> self.reserved_candidate(candidate@.unwrap())
                 &&& a.instance_id() == head.fast.tagged.record_log_id()
                 &&& b.instance_id() == a.instance_id()
                 &&& a.key() < b.key() && !same_selector(a.value(), b.value())
@@ -324,6 +366,11 @@ impl BankedLifo {
     ) -> bool {
         let (prefix, log) = evidence;
         &&& self.ordered_prefix(head, prefix) && recorded_losses(prefix.0, log)
+        &&& prefix.1.is_some() ==> {
+            let last = prefix.1.unwrap().1;
+            &&& last.value().counted()
+            &&& last.key() == last.value().revision
+        }
         &&& retries(prefix) == attempts
         &&& retries(prefix) <= {
                 let selector = if prefix.0.len() == 0 { 0nat } else {
@@ -440,6 +487,7 @@ impl BankedLifo {
         requires
             head.fast.tagged.wf(), initial.after.loc() == head.fast.tagged.cohort_loc(),
             point.loc() == head.fast.tagged.cohort_loc(),
+            candidate.is_some() ==> self.reserved_candidate(candidate.unwrap()),
             initial.stored.instance_id() == head.fast.tagged.record_log_id(),
             later.instance_id() == initial.stored.instance_id(),
             prefix.0.len() > 0 ==> prefix.0[(prefix.0.len()-1) as nat].1.key() < initial.stored.key(),

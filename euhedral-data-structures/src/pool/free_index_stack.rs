@@ -53,6 +53,8 @@ use crate::atomics::verus::padding::padded_inner;
 
 use super::EMPTY_INDEX;
 #[cfg(verus_keep_ghost)]
+use super::banked_lifo::dispatch::progress;
+#[cfg(verus_keep_ghost)]
 use super::banked_lifo::dispatch::{
     project_installation, witnessed_pop, witnessed_pop_views, witnessed_push, witnessed_push_views,
 };
@@ -247,6 +249,74 @@ impl FreeIndexStack {
             crate::pool::banked_lifo::dispatch::project_delays(
                 pushed, &self.lifo, &padded_inner(self.head), idx, reserved, receipt.checked, returned);
         }
+    }
+
+    /// Measured cohort retries for a successful publication and a checkout,
+    /// the two-call bound, and whether a physical edit or reservation seen
+    /// by either operation has no matching author among these two calls.
+    pub closed spec fn publication_checkout_progress(
+        &self, pushed: FreeIndexPush<'_>, published: ThreadView, checkout: FreeIndexPop,
+    ) -> (nat, nat, bool) {
+        progress::publish_then_checkout(self.lifo, padded_inner(self.head),
+            pushed.publication.unwrap().1, published, checkout.popped)
+    }
+
+    /// None identifies a selector timestamp. Some(false) and Some(true)
+    /// identify record and epoch birth revisions, respectively.
+    pub closed spec fn unmatched_event(
+        &self, pushed: FreeIndexPush<'_>, published: ThreadView, checkout: FreeIndexPop,
+        inventory: Option<bool>, at: nat,
+    ) -> bool {
+        progress::unmatched(self.lifo, padded_inner(self.head), pushed.publication.unwrap().1,
+            published, checkout.popped, inventory, at)
+    }
+
+    pub proof fn account_publication_checkout(
+        &self, idx: u32, invoked: ThreadView, published: ThreadView, pushed: FreeIndexPush<'_>,
+        result: Option<u32>, entered: ThreadView, returned: ThreadView, checkout: FreeIndexPop,
+    ) -> (event: Option<(Option<bool>, nat)>)
+        requires
+            self.pushed(idx, true, invoked, published, pushed),
+            self.popped(result, entered, returned, checkout),
+        ensures ({
+            let (count, limit, outside) = self.publication_checkout_progress(pushed, published, checkout);
+            &&& limit == 1_500
+            &&& count <= limit || outside
+            &&& event.is_some() == outside
+            &&& event.is_some() ==> event.unwrap().1 > 0
+                && self.unmatched_event(pushed, published, checkout, event.unwrap().0, event.unwrap().1)
+        }),
+    {
+        let (input, receipt) = pushed.publication.unwrap();
+        progress::account_publication_pair(self.lifo, padded_inner(self.head), receipt, idx, input,
+            pushed.checked, published, checkout.popped, result, checkout.custody, entered, checkout.removed_at);
+        if self.publication_checkout_progress(pushed, published, checkout).2 {
+            Some(progress::identify_unmatched(self.lifo, padded_inner(self.head), receipt, published, checkout.popped))
+        } else {
+            None
+        }
+    }
+
+    pub closed spec fn checkout_progress(&self, first: FreeIndexPop, second: FreeIndexPop) -> (nat, nat, bool) {
+        progress::checkouts(self.lifo, padded_inner(self.head), first.popped, second.popped)
+    }
+
+    pub proof fn account_empty_checkouts(
+        &self, entered: ThreadView, left: ThreadView, first: FreeIndexPop,
+        next: ThreadView, end: ThreadView, second: FreeIndexPop,
+    )
+        requires
+            self.popped(None, entered, left, first), first.quiet(),
+            self.popped(None, next, end, second), second.quiet(),
+        ensures ({
+            let (count, limit, outside) = self.checkout_progress(first, second);
+            limit == 1_500 && count <= limit && !outside
+        }),
+    {
+        first.project_quiet();
+        second.project_quiet();
+        progress::account_empty_pair(self.lifo, padded_inner(self.head), first.popped,
+            entered, left, second.popped, next, end, first.custody, second.custody);
     }
 
     /// Projects the public bitmap-log and physical-history fields of a push receipt.
@@ -1800,6 +1870,7 @@ impl FreeIndexStack {
             final(view)@.contains(old(view)@),
             self.push_ready(namespace, *start, final(view)@),
             self.popped(result, old(view)@, final(view)@, receipt@),
+            old(access).private() && result.is_none() ==> receipt@.quiet(),
             result.is_some() ==> {
                 let idx = result.unwrap();
                 &&& idx < self.slots()

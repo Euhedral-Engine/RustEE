@@ -532,8 +532,18 @@ pub tracked struct FreeIndexPop {
 }
 
 impl FreeIndexPop {
+    /// A private empty checkout needs neither an admission retry nor a record proposal.
+    pub closed spec fn quiet(self) -> bool {
+        crate::pool::banked_lifo::dispatch::quiet_pop(self.popped)
+    }
+
+    pub(in crate::pool) proof fn project_quiet(self)
+        ensures self.quiet() == crate::pool::banked_lifo::dispatch::quiet_pop(self.popped),
+    {}
+
     pub(in crate::pool) proof fn project(self)
         ensures
+            self.quiet() == crate::pool::banked_lifo::dispatch::quiet_pop(self.popped),
             self.removed() == self.index,
             self.checked_out_before() == if self.bitmap.is_some() {
                 Some(set_bit(self.bitmap.unwrap().observed, self.bitmap.unwrap().bit))

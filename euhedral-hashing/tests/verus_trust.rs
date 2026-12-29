@@ -58,17 +58,17 @@ const CALLBACK_INVOCATIONS: &str =
     "euhedral-data-structures/src/queues/plain_queue/callbacks/invocation.rs";
 
 // The method returns the same accumulator that it extends after every failed epoch scan.
-const EPOCH_RETRY_SHA256: &str = "bcc0b629e8bcd21f4806df2cdef9510a424074e944c6bcff5b6640a7a7669b6b";
+const EPOCH_RETRY_SHA256: &str = "7ddb6553d1406ebfc755b97059b496a85c56849b8c8e617eb0da8da5e9053c97";
 
 // Preserve the complete retry history and the exact successful attempt on return.
 const PUSH_RETRY_SHA256: &str = "71c67a607d4a816e757e14885ab0c638de244538e282239c5dfd298763b03403";
 
 // Preserve admission, retry, and detached fallback custody across the cohort pop loops.
-const POP_RETRY_SHA256: &str = "130644d655680875888a35c518c126ddf73ed3df4895f5aeec0d24ff73cf7e47";
+const POP_RETRY_SHA256: &str = "41d33f8c3970c76ed103a409e56fe1311b805bf9889edf368b8a7df732f85977";
 
 // Preserve cohort detach retry custody and empty/chain return handling.
 const DETACH_RETRY_SHA256: &str =
-    "9e56c77dee29119019c721edb2dfe03fc8ad6b92028249912118dff2342cafd3";
+    "fcc1d22c7552c956c8eb57bdb890118b4be5208a42e7709a23d20c66fa545891";
 
 const COMPACT_POINTER_SOURCE: &str = "euhedral-data-structures/src/queues/chunk.rs";
 const COMPACT_POINTER_CONTRACT_SHA256: &str =
@@ -860,6 +860,7 @@ fn the_cohort_pop_retries_only_through_its_checked_admission_and_detached_fallba
         retry.replace("Some(slot)", "Some(0)"),
         retry.replace("Some(top)", "Some(0)"),
         retry.replace("epoch_id = id;", "epoch_id = 0;"),
+        retry.replace("attempts: history", "attempts: no_delays()"),
     ] {
         assert!(names(&check_retry(path, &wrong), "pop retry loop"));
     }
@@ -898,6 +899,7 @@ fn the_cohort_detach_retries_only_through_its_checked_attempt() {
         retry.replace("END", "0"),
         retry.replace("first\n", "0\n"),
         retry.replace("empty: attempt.empty", "empty: None"),
+        retry.replace("losses, observed, before", "Map::empty(), observed, before"),
     ] {
         assert!(names(&check_retry(path, &wrong), "detach retry loop"));
     }
@@ -950,6 +952,7 @@ fn epoch_allocation_returns_every_observed_miss() {
     let result = "let tracked result = (attempt.started.tracked_unwrap()";
     for wrong in [
         allocation.replace("Ghost(misses)", "Ghost(Seq::empty())"),
+        allocation.replace("Some(result.0.revision)", "None"),
         allocation.replace(result, &format!("misses = Seq::empty(); {result}")),
         allocation.replace(
             result,

@@ -6,8 +6,11 @@ use super::progress::{
     Candidate, Flights, count_edits, count_interval, edits_to, recorded_losses, same_selector,
 };
 use crate::pool::banked_lifo::trusted::inventory::{WordObservation, bitmap_inventory};
+use crate::pool::banked_lifo::trusted::root_records::CohortCas;
 use crate::pool::banked_lifo::trusted::root_records::CohortMessage;
 use crate::pool::banked_lifo::{BankedLifo, LifoHead};
+use core::sync::atomic::Ordering::{AcqRel, Acquire};
+use euhedral_weak_memory::atomic_weak::update_success;
 use euhedral_weak_memory::thread_view::ThreadView;
 use vstd::prelude::*;
 
@@ -17,12 +20,15 @@ verus! {
 /// nonoverlapping execution slot, independent of any cloneable handle.
 /// A suspended call keeps its slot. A nested call uses another slot.
 pub(in crate::pool::banked_lifo) open spec fn outstanding(
-    owners: Seq<nat>, returned: Set<nat>, width: nat,
+    owners: Seq<nat>, returned: Map<nat, nat>, width: nat,
 ) -> bool {
-    &&& returned.subset_of(Set::<nat>::range(0, owners.len()))
+    &&& returned.dom().subset_of(Set::<nat>::range(0, owners.len()))
+    // The return clock is the number of entries when this call returned.
+    // A later return cannot retroactively permit an earlier overlapping entry.
+    &&& forall|i: nat| #[trigger] returned.dom().contains(i) ==> i < returned[i] <= owners.len()
     &&& forall|i: nat| i < owners.len() ==> #[trigger] owners[i as int] < width
     &&& forall|i: nat, j: nat| i < j < owners.len()
-        && #[trigger] owners[i as int] == #[trigger] owners[j as int] ==> returned.contains(i)
+        && #[trigger] owners[i as int] == #[trigger] owners[j as int] ==> returned.dom().contains(i) && returned[i] <= j
 }
 
 proof fn slots<K>(events: Set<K>, charged: Map<K, nat>, capacity: nat)
@@ -48,32 +54,36 @@ proof fn slots<K>(events: Set<K>, charged: Map<K, nat>, capacity: nat)
 }
 
 pub(in crate::pool::banked_lifo) proof fn count_invocations(
-    owners: Seq<nat>, returned: Set<nat>, width: nat,
+    owners: Seq<nat>, returned: Map<nat, nat>, width: nat,
 )
     requires outstanding(owners, returned, width),
     ensures owners.len() <= width + returned.len(),
 {
     let entered = Set::<nat>::range(0, owners.len());
     vstd::set_lib::range_set_properties(0nat, owners.len());
-    let pending = entered.difference(returned);
+    let pending = entered.difference(returned.dom());
     let charged = Map::new(pending, |i: nat| owners[i as int]);
     assert forall|i: nat, j: nat| #[trigger] pending.contains(i) && #[trigger] pending.contains(j)
         && charged[i] == charged[j] implies i == j by {
         assert(owners[i as int] == owners[j as int]);
     }
     slots(pending, charged, width);
-    crate::pool::banked_lifo::trusted::quota::count_remaining(entered, returned);
+    crate::pool::banked_lifo::trusted::quota::count_remaining(entered, returned.dom());
 }
 
 /// The clock of the single installation or a successful non-clear
 /// comparison. A pop can have both an admission and a later removal.
+pub(in crate::pool::banked_lifo) open spec fn vacant(message: CohortMessage, empty: u64) -> bool {
+    message.word == empty && message.identity.is_none() && message.publication.is_none()
+}
+
 pub(in crate::pool::banked_lifo) open spec fn productive(
     log: Map<nat, CohortMessage>, at: nat, empty: u64,
 ) -> bool {
     let prior = (at - 1) as nat;
     &&& at > 0 && log.dom().contains(at) && log.dom().contains(prior)
     &&& !same_selector(log[prior], log[at])
-    &&& log[at].word != empty
+    &&& !vacant(log[at], empty)
 }
 
 pub(in crate::pool::banked_lifo) open spec fn through(
@@ -88,10 +98,8 @@ proof fn count_clears(log: Map<nat, CohortMessage>, start: nat, at: nat, empty: 
     requires
         start <= at,
         forall|i: nat| i <= at ==> (#[trigger] log.dom().contains(i) <==> start <= i),
-        forall|i: nat| #[trigger] log.dom().contains(i) && log[i].word == empty
-            ==> log[i].identity.is_none() && log[i].publication.is_none(),
     ensures
-        edits_to(log, at) + (if log[at].word == empty { 0nat } else { 1nat })
+        edits_to(log, at) + (if vacant(log[at], empty) { 0nat } else { 1nat })
             <= 2 * through(log, at, empty).len() + 1,
     decreases at,
 {
@@ -110,7 +118,7 @@ proof fn count_clears(log: Map<nat, CohortMessage>, start: nat, at: nat, empty: 
             assert(updates.len() == prior_updates.len() + 1);
         } else {
             assert(updates =~= prior_updates);
-            if log[prior].word == empty && log[at].word == empty {
+            if vacant(log[prior], empty) && vacant(log[at], empty) {
                 assert(same_selector(log[prior], log[at]));
             }
         }
@@ -137,8 +145,6 @@ pub(in crate::pool::banked_lifo) open spec fn named_edits(
 ) -> bool {
     &&& start <= last
     &&& forall|i: nat| i <= last ==> (#[trigger] log.dom().contains(i) <==> start <= i)
-    &&& forall|i: nat| #[trigger] log.dom().contains(i) && log[i].word == empty
-        ==> log[i].identity.is_none() && log[i].publication.is_none()
     &&& names.is_injective()
     &&& through(log, last, empty).subset_of(names.dom())
     &&& forall|i: nat| #[trigger] names.dom().contains(i) ==> names[i] <= 2 * calls
@@ -215,19 +221,44 @@ pub(in crate::pool::banked_lifo) proof fn bound_claims(
 /// The call row records the comparison that can finish a push or admit
 /// work and, for a pop, the later removal. A retained pop can have both.
 /// Repeated attempts by a single invocation stay in the same row.
-pub(in crate::pool::banked_lifo) type Successes = Seq<(
-    Option<crate::pool::banked_lifo::trusted::root_records::CohortCas>,
-    Option<crate::pool::banked_lifo::trusted::root_records::CohortCas>,
-)>;
+pub(in crate::pool::banked_lifo) type Success = (CohortCas, ThreadView, ThreadView);
+pub(in crate::pool::banked_lifo) type Successes = Seq<(Option<Success>, Option<Success>)>;
 
-pub(in crate::pool::banked_lifo) open spec fn installed_by(
-    log: Map<nat, CohortMessage>, head: vstd::tokens::InstanceId, at: nat,
-    cas: crate::pool::banked_lifo::trusted::root_records::CohortCas,
+pub(in crate::pool::banked_lifo) open spec fn successful(
+    head: vstd::tokens::InstanceId, win: Success,
 ) -> bool {
+    let (cas, entered, returned) = win;
     let (before, after) = cas.roots.unwrap();
     &&& cas.roots.is_some()
+    &&& cas.event.success_order == AcqRel && cas.event.failure_order == Some(Acquire)
+    &&& cas.event.weak == Some(false)
+    &&& update_success(cas.before, cas.after, entered, returned,
+        before.value().word, after.value().word, AcqRel, cas.event)
     &&& before.instance_id() == head && after.instance_id() == head
     &&& before.key() == cas.event.load_timestamp && after.key() == before.key() + 1
+}
+
+/// Every admission retry precedes the final empty sample or winning
+/// comparison. A retained pop carries this prefix past its loop break.
+pub(in crate::pool::banked_lifo) type Admissions = (
+    Map<nat, AdmissionLoss>, Map<nat, CohortMessage>, ThreadView, Option<Success>,
+);
+
+impl LifoHead {
+    pub(in crate::pool::banked_lifo) open spec fn has_admission(&self, history: Admissions, won: bool) -> bool {
+        let (losses, log, before, update) = history;
+        &&& self.awaiting_admission(losses, before)
+        &&& recorded_losses(losses, log)
+        &&& update.is_some() == won
+        &&& won ==> successful(self.fast.tagged.record_log_id(), update.unwrap())
+    }
+}
+
+pub(in crate::pool::banked_lifo) open spec fn installed_by(
+    log: Map<nat, CohortMessage>, head: vstd::tokens::InstanceId, at: nat, win: Success,
+) -> bool {
+    let (before, after) = win.0.roots.unwrap();
+    &&& successful(head, win)
     &&& log.get(before.key()) == Some(before.value()) && log.get(after.key()) == Some(after.value())
     &&& at == after.key()
 }
@@ -237,7 +268,7 @@ pub(in crate::pool::banked_lifo) open spec fn wrote(
     rows: Successes, position: nat,
 ) -> bool {
     if position == 0 {
-        at == start + 1
+        at == start + 1 && log[start].word == crate::pool::banked_lifo::word::UNINITIALIZED
     } else {
         let cas = if position <= rows.len() {
             rows[position - 1].0
@@ -256,8 +287,6 @@ pub(in crate::pool::banked_lifo) open spec fn reports_edits(
 ) -> bool {
     &&& start <= last
     &&& forall|i: nat| i <= last ==> (#[trigger] log.dom().contains(i) <==> start <= i)
-    &&& forall|i: nat| #[trigger] log.dom().contains(i) && log[i].word == empty
-        ==> log[i].identity.is_none() && log[i].publication.is_none()
     &&& forall|at: nat| #[trigger] through(log, last, empty).contains(at) ==>
         exists|position: nat| #[trigger] wrote(log, head, start, at, rows, position)
 }
@@ -341,7 +370,10 @@ pub(in crate::pool::banked_lifo) open spec fn issued(
     let candidate = retained.unwrap();
     let right = if epoch { candidate.1.unwrap() } else { candidate.0 };
     &&& call < rows.len() && retained.is_some()
-    &&& epoch ==> candidate.1.is_some()
+    &&& candidate.0.value().change.is_some()
+    &&& candidate.0.value().change.unwrap().record_sponsor == Some(candidate.2)
+    &&& epoch ==> candidate.1.is_some() && candidate.3.is_some()
+    &&& right.value().changed_birth == Some(birth)
     &&& right.instance_id() == sample.instance_id() && right.key() == birth
     &&& right.value().change.is_some() && !right.value().change.unwrap().available
     &&& sample.value().births.get(birth) == right.value().change
@@ -556,7 +588,7 @@ proof fn monotone_limit(small: nat, large: nat)
 pub(in crate::pool::banked_lifo) proof fn system_progress(
     stack: BankedLifo, rows: Seq<CallRow>, admissions: Seq<CallRow>,
     epochs: Seq<Seq<EpochLoop>>, wins: Successes,
-    owners: Seq<nat>, returned: Set<nat>, width: nat, completed: nat,
+    owners: Seq<nat>, returned: Map<nat, nat>, width: nat, completed: nat,
 )
     requires
         owners.len() == rows.len(), outstanding(owners, returned, width),
@@ -564,6 +596,7 @@ pub(in crate::pool::banked_lifo) proof fn system_progress(
         forall|i: int| 0 <= i < rows.len() ==>
             reports_attempts(stack, #[trigger] rows[i], admissions[i], epochs[i], rows, wins),
     ensures
+        measured_steps(rows, admissions, epochs, rows.len()) <= retry_limit(rows.len()),
         measured_steps(rows, admissions, epochs, rows.len()) <= retry_limit(width + returned.len()),
         measured_steps(rows, admissions, epochs, rows.len()) > retry_limit(width + completed)
             ==> returned.len() > completed,
@@ -580,33 +613,40 @@ pub(in crate::pool::banked_lifo) proof fn system_progress(
 /// ordinal. A thread returning from a call can reuse its execution slot.
 /// A new caller may share a handle with a still active call.
 pub(in crate::pool::banked_lifo) proof fn enter(
-    owners: Seq<nat>, returned: Set<nat>, width: nat, slot: nat,
+    owners: Seq<nat>, returned: Map<nat, nat>, width: nat, slot: nat,
 )
     requires
         outstanding(owners, returned, width), slot < width,
-        forall|i: nat| i < owners.len() && #[trigger] owners[i as int] == slot ==> returned.contains(i),
+        forall|i: nat| i < owners.len() && #[trigger] owners[i as int] == slot ==> returned.dom().contains(i),
     ensures outstanding(owners.push(slot), returned, width),
 {
     let next = owners.push(slot);
-    assert(returned.subset_of(Set::<nat>::range(0, next.len())));
+    assert(returned.dom().subset_of(Set::<nat>::range(0, next.len())));
     assert forall|i: nat, j: nat| i < j < next.len()
-        && #[trigger] next[i as int] == #[trigger] next[j as int] implies returned.contains(i) by {
+        && #[trigger] next[i as int] == #[trigger] next[j as int] implies returned.dom().contains(i) && returned[i] <= j by {
         assert(next[i as int] == owners[i as int]);
         if j < owners.len() { assert(next[j as int] == owners[j as int]); }
     }
 }
 
 pub(in crate::pool::banked_lifo) proof fn exit(
-    owners: Seq<nat>, returned: Set<nat>, width: nat, invocation: nat,
+    owners: Seq<nat>, returned: Map<nat, nat>, width: nat, invocation: nat,
 )
     requires
         outstanding(owners, returned, width), invocation < owners.len(),
-        !returned.contains(invocation),
+        !returned.dom().contains(invocation),
     ensures
-        outstanding(owners, returned.insert(invocation), width),
-        returned.insert(invocation).len() == returned.len() + 1,
+        outstanding(owners, returned.insert(invocation, owners.len()), width),
+        returned.insert(invocation, owners.len()).len() == returned.len() + 1,
 {
-    assert(returned.insert(invocation).subset_of(Set::<nat>::range(0, owners.len())));
+    assert(returned.insert(invocation, owners.len()).dom().subset_of(Set::<nat>::range(0, owners.len())));
+}
+
+pub(in crate::pool::banked_lifo) open spec fn clock(
+    head: LifoHead, losses: Map<nat, AdmissionLoss>, log: Map<nat, CohortMessage>, start: nat, empty: u64,
+) -> Option<(Map<nat, CohortMessage>, vstd::tokens::InstanceId, nat, nat, u64)> {
+    if losses.len() == 0 { None }
+    else { Some((log, head.fast.tagged.record_log_id(), start, losses[(losses.len()-1) as nat].1.key(), empty)) }
 }
 
 /// Project the data actually returned by count_delays. The only
@@ -622,6 +662,7 @@ pub(in crate::pool::banked_lifo) proof fn project_attempts(
             start, evidence.0.0[(evidence.0.0.len() - 1) as nat].1.key(), empty, wins),
     ensures
         row.0 == immediate, row.1 == current, row.2 == evidence.0,
+        row.3 == clock(head, evidence.0.0, evidence.1, start, empty),
         retries(row.2) == attempts, complete_row(row, wins),
         row.2.1.is_some() ==> row.2.1.unwrap().0.key() + row.2.1.unwrap().2@ <= row.2.1.unwrap().1.key(),
 {
@@ -643,6 +684,7 @@ pub(in crate::pool::banked_lifo) proof fn project_admission(
         losses.len() > 0 ==> reports_edits(log, head.fast.tagged.record_log_id(),
             start, losses[(losses.len() - 1) as nat].1.key(), empty, wins),
     ensures
+        row.0.is_none(), row.1.is_none(), row.3 == clock(head, losses, log, start, empty),
         row.2 == (losses, None::<(bitmap_inventory::samples, bitmap_inventory::samples, Ghost<nat>)>),
         retries(row.2) == losses.len(), complete_row(row, wins),
 {

@@ -61,7 +61,7 @@ impl BankedLifo {
         &&& receipt.epoch_revision.is_some() ==> {
             let epoch = receipt.epoch_revision.unwrap();
             &&& epoch.instance_id() == self.free_epochs.inventory_id()
-            &&& epoch.key() == epoch.value().revision
+            &&& epoch.key() == epoch.value().revision && epoch.value().counted()
             &&& epoch.value().change.is_some() && !epoch.value().change.unwrap().available
             &&& epoch.value().changed_birth == Some(epoch.key())
         }
@@ -91,6 +91,7 @@ impl BankedLifo {
             let charge = receipt.retired.unwrap().charge();
             &&& link.id == input.0.write.instance_id() && link.point.loc() == node.loc()
             &&& link.witnessed() && link.write.successor == END && link.write.at > input.0.write.value().at
+            &&& claim.revision.value().change.unwrap().record_sponsor == Some((input.1.instance_id(), input.1.key()))
             &&& self.witnessed_record_claim(claim.key.index, self.encoding.physical_bound(1) as usize,
                 claim, entered, receipt.reserved)
             &&& self.epoch_retries(receipt.retries, receipt.reserved, receipt.last_scan)
@@ -163,9 +164,11 @@ impl BankedLifo {
             Tracked(authority): Tracked<&RosterInvariant>, Tracked(input): Tracked<SlotCustody>,
             Tracked(earlier): Tracked<&CohortRoots::messages>,
             Tracked(floor): Tracked<Option<&bitmap_inventory::samples>>, Ghost(link_ns): Ghost<int>,
-            Tracked(access): Tracked<&mut RosterAccess>
+            Tracked(access): Tracked<&mut RosterAccess>,
+            Ghost(active): Ghost<super::super::cohort_admission::proof::verus::execution::Call>
             -> receipt: Tracked<FirstPush>
         requires
+            active.starting(*self, *head),
             head.uses(self, link_ns), head.record_operations_ready(self, *ready),
             self.epoch_storage_started(*ready), self.owns_debt_registry(), self.quota_layout(self.capacity()),
             old(access).valid(), old(access).id() == self.slot_actor_id(),
@@ -269,11 +272,13 @@ impl BankedLifo {
         proof_decl! {
             let tracked claim = attempt.0.claim.tracked_unwrap();
             let tracked loan = attempt.1.tracked_unwrap();
+            let ghost waiting = active.reserve(*self, *head, claim.revision,
+                (actor.instance_id(), actor.key()), charge.element());
             self.project_record_at(proposed);
             let tracked started;
         }
         let epoch = {
-            proof_with! { Tracked(&mut *view), Tracked(ready), Tracked(charge) => Tracked(started) }
+            proof_with! { Tracked(&mut *view), Tracked(ready), Tracked(charge), Ghost(waiting) => Tracked(started) }
             self.new_epoch()
         };
         proof_decl! {

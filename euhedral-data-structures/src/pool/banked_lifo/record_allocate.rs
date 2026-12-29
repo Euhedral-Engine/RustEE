@@ -42,7 +42,7 @@ impl BankedLifo {
         &&& returned.contains(claim.bit.release_view)
         &&& claim.vacancy.ready_at(claim.key, returned)
         &&& claim.revision.instance_id() == self.free_records.inventory_id()
-        &&& snapshot.valid() && claim.revision.key() == snapshot.revision
+        &&& snapshot.valid() && snapshot.counted() && claim.revision.key() == snapshot.revision
         &&& snapshot.occupied.contains(id as nat) && snapshot.change.is_some()
         &&& {
             let change = snapshot.change.unwrap();
@@ -114,6 +114,7 @@ impl BankedLifo {
                 let tracked bit = scan.0.tracked_unwrap();
                 let tracked vacancy = scan.2.tracked_unwrap().take_record(key, vs@);
                 let tracked revision = scan.3.tracked_unwrap();
+                self.free_records.inventory().count_changes(&revision, &revision);
                 let ghost change = revision.value().change.unwrap();
                 assert(change.word == index / 64 && change.bit == bit.bit());
                 assert(change.word < ceil_words(bound as nat)) by (nonlinear_arith)

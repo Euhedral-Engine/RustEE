@@ -626,7 +626,7 @@ impl BankedLifo {
         &&& self.free_epochs.keys()[id as nat] == key
         &&& started.vacancy.ready_at(key, started.claimed)
         &&& started.revision.instance_id() == self.free_epochs.inventory_id()
-        &&& revision.valid() && started.revision.key() == revision.revision
+        &&& revision.valid() && revision.counted() && started.revision.key() == revision.revision
         &&& started.bit.occupation_id().birth == revision.revision
         &&& revision.changed_birth == Some(started.bit.occupation_id().birth)
         &&& revision.occupied.contains(id as nat) && revision.change.is_some()

@@ -105,6 +105,13 @@ impl TaggedHead {
             let tracked ((tagged, (point, held)), actors) = contents;
             self.check_loss_endpoints(point, &held, losses, losses.dom());
             result = held.1.value().messages;
+            let first = self.invariant@.constant().8;
+            let last = last_of(point, first);
+            assert(crate::pool::banked_lifo::cohort_admission::progress::covers(result, first, last)) by {
+                assert forall|at: nat| #[trigger] result.dom().contains(at) <==> first <= at <= last by {
+                    assert(point.hist().contains_timestamp(at) == (first <= at <= last));
+                }
+            }
             contents = ((tagged, (point, held)), actors);
         });
         result

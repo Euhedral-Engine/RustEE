@@ -272,6 +272,8 @@ impl BankedLifo {
                 let selected = root_epoch(head.fast.tagged.inline_registration(), observed.value().publication);
                 let new = self.encoding.word(available, candidate);
                 &&& receipt@.allocation.sweep.is_none()
+                &&& self.reserved_candidate((claim.revision, None, (sponsor.instance_id(), sponsor.key()), None))
+                &&& claim.revision.value().change.unwrap().record_sponsor == Some((sponsor.instance_id(), sponsor.key()))
                 &&& self.witnessed_record_claim(candidate, bound, claim, sampled, allocated)
                 &&& candidate != id && self.encoding.valid(available, candidate) && self.encoding.record_id(candidate)
                 &&& proposed.1.binding.key == claim.key
@@ -388,6 +390,7 @@ impl BankedLifo {
         epoch: usize,
     ) -> Option<u32> {
         proof_decl! {
+            reveal(BankedLifo::reserved_candidate);
             if raw.is_none() && id == FIRST_EPOCH {
                 sponsor.value().holds_member_roles(member.1.key());
             }

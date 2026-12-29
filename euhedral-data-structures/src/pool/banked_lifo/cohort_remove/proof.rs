@@ -1,6 +1,8 @@
 // verus: proven
 //! Proof state carried across cohort pop admission, retry, and detached fallback.
 
+use super::super::cohort_admission::progress::{Candidate, Flights};
+use super::super::cohort_admission::proof::verus::system::{Admissions, Success};
 use super::super::cohort_detached::CursorStep;
 use super::super::dispatch::SlotCustody;
 use super::super::encoding::FIRST_EPOCH;
@@ -9,6 +11,7 @@ use super::super::trusted::backings::{MemberId, MemberKey, MemberMode};
 use super::super::trusted::epoch_refs::EpochLifetime;
 use super::super::trusted::epoch_word::EpochAccess;
 use super::super::trusted::pending::BackedPop;
+use super::super::trusted::root_records::CohortMessage;
 use super::super::trusted::root_records::{CohortCas, CohortSample};
 use super::super::trusted::slot_actors::DirectRight;
 use super::super::trusted::tagged_actors::SlotActors;
@@ -138,6 +141,13 @@ pub(in crate::pool::banked_lifo) ghost enum PopUpdate {
 }
 
 impl PopUpdate {
+    pub(in crate::pool::banked_lifo) open spec fn comparison(self) -> Option<Success> {
+        match self {
+            Self::Root(cas, entered, returned) => Some((cas, entered, returned)),
+            Self::Cursor(..) => None,
+        }
+    }
+
     pub(in crate::pool::banked_lifo) open spec fn tips(self) -> (u32, u32) {
         match self {
             Self::Root(cas, _, _) => {
@@ -181,6 +191,8 @@ impl PopUpdate {
 }
 
 pub(super) tracked struct AdmitOutcome<'a> {
+    pub ghost admission_cas: Option<Success>,
+    pub ghost candidate: Option<Candidate>,
     pub tracked loss: Option<super::super::cohort_admission::AdmissionLoss>,
     pub tracked empty: Option<CohortEmptySample>,
     pub tracked removed: Option<SlotCustody>,
@@ -189,6 +201,7 @@ pub(super) tracked struct AdmitOutcome<'a> {
 }
 
 pub(super) tracked struct RetryOutcome<'a> {
+    pub ghost candidate: Option<Candidate>,
     pub tracked delay: Option<crate::pool::banked_lifo::cohort_admission::progress::Delay>,
     pub tracked removed: Option<SlotCustody>,
     pub ghost update: Option<PopUpdate>,
@@ -196,9 +209,25 @@ pub(super) tracked struct RetryOutcome<'a> {
 }
 
 pub(in crate::pool::banked_lifo) tracked struct CohortPop {
+    pub ghost admissions: Admissions,
+    pub ghost immediate: Option<Candidate>,
+    pub ghost installed: Option<Candidate>,
+    pub ghost attempts: (Flights, Map<nat, CohortMessage>),
     pub tracked empty: Option<CohortEmptySample>,
     pub tracked custody: Option<SlotCustody>,
     pub ghost update: Option<PopUpdate>,
+}
+
+impl CohortPop {
+    pub(in crate::pool::banked_lifo) open spec fn progress(self, lifo: &BankedLifo, head: &LifoHead) -> bool {
+        let won = self.update.is_some() && self.update.unwrap().comparison().is_some();
+        &&& head.has_admission(self.admissions, self.update.is_some())
+        &&& self.immediate.is_some() ==> lifo.reserved_candidate(self.immediate.unwrap())
+        &&& self.installed.is_some() == won
+        &&& self.installed.is_some() ==> lifo.reserved_candidate(self.installed.unwrap())
+        &&& lifo.bounds_delays(head, self.attempts,
+            super::super::cohort_admission::progress::retries(self.attempts.0))
+    }
 }
 
 } // verus!

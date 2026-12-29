@@ -6,6 +6,8 @@ mod proof;
 
 use super::BankedLifo;
 #[cfg(verus_keep_ghost)]
+use super::cohort_admission::proof::verus::execution::Call;
+#[cfg(verus_keep_ghost)]
 use super::free_ids::{FreeIds, ceil_words};
 #[cfg(verus_keep_ghost)]
 use super::trusted::BankedReady;
@@ -32,10 +34,11 @@ impl BankedLifo {
     // Keep the caller's unused direct charge across failed scans.
     #[verus_spec(id =>
         with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(ready): Tracked<&BankedReady>,
-            Tracked(charge): Tracked<epoch_charges::slots>
+            Tracked(charge): Tracked<epoch_charges::slots>, Ghost(waiting): Ghost<Call>
             -> result: Tracked<(StartedEpoch, Ghost<ThreadView>, Ghost<Seq<(WordObservation, WordObservation)>>)>
         requires
             self.epoch_storage_started(*ready), self.quota_layout(self.capacity()),
+            waiting.awaiting_epoch(*self, charge.element()),
             charge.instance_id() == self.backing_budget(),
             self.records@.len() <= charge.element() < self.epochs@.len(),
         ensures
@@ -54,6 +57,7 @@ impl BankedLifo {
         #[cfg_attr(verus_keep_ghost, verus_spec(
             invariant
                 self.epoch_storage_started(*ready), self.quota_layout(self.capacity()),
+                waiting.awaiting_epoch(*self, charge.element()),
                 held == charge, charge.instance_id() == self.backing_budget(),
                 self.records@.len() <= charge.element() < self.epochs@.len(),
                 entered == old(vs)@, vs@.contains(entered),
@@ -64,6 +68,7 @@ impl BankedLifo {
         ))]
         loop {
             proof_decl! {
+                waiting.pending_epoch(*self, charge.element(), (misses, entered, vs@), None);
                 let ghost before = vs@;
                 let tracked prior = if floor.is_some() { Some(floor.tracked_borrow()) } else { None };
                 let tracked attempt;
@@ -73,7 +78,10 @@ impl BankedLifo {
                 self.try_allocate_epoch()
             };
             if let Some(id) = next {
-                proof_decl! { let tracked result = (attempt.started.tracked_unwrap(), Ghost(before), Ghost(misses)); }
+                proof_decl! {
+                    let tracked result = (attempt.started.tracked_unwrap(), Ghost(before), Ghost(misses));
+                    waiting.pending_epoch(*self, charge.element(), (misses, entered, before), Some(result.0.revision));
+                }
                 return {
                     proof_with! { |= Tracked(result) }
                     id
@@ -153,6 +161,7 @@ impl BankedLifo {
                 let tracked started = StartedEpoch {
                     lease, pending, revision: scanned.3.tracked_unwrap(), bit: selected, vacancy, claimed, publication: write@,
                 };
+                self.free_epochs.inventory().count_changes(&started.revision, &started.revision);
                 let tracked attempt = EpochAllocation {
                     started: Some(started), charge: None, inspected: scanned.1, sweep: None,
                 };

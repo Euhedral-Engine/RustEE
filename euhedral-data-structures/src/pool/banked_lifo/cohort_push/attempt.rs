@@ -94,6 +94,7 @@ impl BankedLifo {
             head.project_inline_backing(self, link_ns);
             head.project_link(self, slot, link_ns);
             self.record_allocation_range(*ready);
+            reveal(BankedLifo::reserved_candidate);
             let ghost entered = view@;
             let tracked initial;
             let ghost log = self.count_delays(head, prefix, super::super::trusted::create_open_invariant_credit());
@@ -113,10 +114,14 @@ impl BankedLifo {
             assert(id == self.encoding.empty_id() ==> available == 0);
         }
         if expected == self.empty() {
-            proof_decl! { let tracked result; }
+            proof_decl! {
+                let ghost active = super::super::cohort_admission::proof::verus::execution::start_push(*self, *head, history, entered);
+                let tracked result;
+            }
             let pushed = {
                 proof_with! { Tracked(&mut *view), Tracked(ready), Tracked(roster), Tracked(input),
-                Tracked(&initial.stored), Tracked(Some(floor)), Ghost(link_ns), Tracked(access) => Tracked(result) }
+                Tracked(&initial.stored), Tracked(Some(floor)), Ghost(link_ns), Tracked(access),
+                Ghost(active) => Tracked(result) }
                 self.try_first_push(head, node, slot, expected)
             };
             proof_decl! {
@@ -134,7 +139,8 @@ impl BankedLifo {
                         ThreadView::contains_trans(result.compared_from, result.before_release, sampled);
                         Some(self.compare_delay(head, *prefix, &initial, result.failed.tracked_borrow(),
                             comparison.comparison.before, sampled, result.compared_from, comparison.compared,
-                            Some((result.allocation.claim.unwrap().revision, result.epoch_revision))))
+                            Some((result.allocation.claim.unwrap().revision, result.epoch_revision,
+                                (input.1.instance_id(), input.1.key()), Some((result.retries, result.reserved, result.last_scan))))))
                     }
                 };
                 let tracked attempt = PushAttempt {
@@ -248,7 +254,7 @@ impl BankedLifo {
                     ThreadView::contains_trans(result.compared_from, result.reserved, sampled);
                     Some(self.compare_delay(head, *prefix, &initial, result.failed.tracked_borrow(),
                         comparison.comparison.before, sampled, result.compared_from, comparison.compared,
-                        Some((result.allocation.claim.unwrap().revision, None))))
+                        Some((result.allocation.claim.unwrap().revision, None, (actor.instance_id(), actor.key()), None))))
                 }
             };
             let tracked attempt = PushAttempt {
