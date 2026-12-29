@@ -12,9 +12,16 @@ impl Platform {
     }
 }
 
+fn uring_options() -> AsyncIoOptions {
+    AsyncIoOptions {
+        positional_io: false,
+        ..AsyncIoOptions::default()
+    }
+}
+
 fn with_setup_error(code: i32) -> io::Result<Arc<AsyncIo>> {
     Ok(AsyncIo::from_engine(Platform::choose(
-        &AsyncIoOptions::default(),
+        &uring_options(),
         || Err(io::Error::from_raw_os_error(code)),
     )?))
 }
@@ -32,7 +39,7 @@ fn a_setup_the_system_refuses_selects_the_positional_engine() {
 fn an_enter_the_system_refuses_selects_the_positional_engine() {
     use io_uring::Submitter;
     for code in [libc::EPERM, libc::EACCES, libc::ENOSYS] {
-        let engine = Platform::choose(&AsyncIoOptions::default(), || {
+        let engine = Platform::choose(&uring_options(), || {
             UringTransport::probed(
                 Box::new(move |_: &Submitter<'_>| Err(io::Error::from_raw_os_error(code))),
                 super::super::MAX_PIECE,
@@ -41,7 +48,7 @@ fn an_enter_the_system_refuses_selects_the_positional_engine() {
         .unwrap();
         assert_eq!(engine.backend(), IoBackend::Positional, "errno {code}");
     }
-    let refused = Platform::choose(&AsyncIoOptions::default(), || {
+    let refused = Platform::choose(&uring_options(), || {
         UringTransport::probed(
             Box::new(|_: &Submitter<'_>| Err(io::Error::from_raw_os_error(libc::ENOMEM))),
             super::super::MAX_PIECE,
@@ -72,11 +79,23 @@ fn the_option_forces_the_positional_engine_without_trying_io_uring() {
     assert_eq!(io.backend(), IoBackend::Positional);
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn by_default_io_uring_is_used_where_it_works() {
     // These tests run where io_uring works: the default is io_uring.
     let io = AsyncIo::open().unwrap();
     assert_eq!(io.backend(), IoBackend::IoUring);
+}
+
+#[cfg(target_os = "android")]
+#[test]
+fn android_default_uses_positional_io_without_probing_io_uring() {
+    let engine = Platform::choose(&AsyncIoOptions::default(), || {
+        panic!("io_uring was probed on Android")
+    })
+    .unwrap();
+    assert_eq!(engine.backend(), IoBackend::Positional);
+    assert_eq!(AsyncIo::open().unwrap().backend(), IoBackend::Positional);
 }
 
 fn make_dirent64(d_type: u8, name: &[u8]) -> Vec<u8> {
