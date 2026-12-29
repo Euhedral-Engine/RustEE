@@ -251,9 +251,10 @@ impl FreeIndexStack {
         }
     }
 
-    /// Measured cohort retries for a successful publication and a checkout,
-    /// the two-call bound, and whether a physical edit or reservation seen
-    /// by either operation has no matching author among these two calls.
+    /// Measured cohort retries, the two-call bound and an omission flag.
+    /// The flag checks unmatched changes to nonvacant selectors through
+    /// each prefix's last loss, excluding initialization, and unmatched
+    /// births in retained inventory snapshots. Other edits can go unflagged.
     pub closed spec fn publication_checkout_progress(
         &self, pushed: FreeIndexPush<'_>, published: ThreadView, checkout: FreeIndexPop,
     ) -> (nat, nat, bool) {
@@ -295,6 +296,46 @@ impl FreeIndexStack {
         } else {
             None
         }
+    }
+
+    /// Initial reader entries, outstanding readers and omitted increments
+    /// in the constructor's bank-zero history.
+    pub closed spec fn initial_bank(&self) -> (nat, u64, bool) {
+        progress::startup_gate(padded_inner(self.head))
+    }
+
+    pub proof fn account_initial_bank(&self, namespace: int)
+        requires self.wf(namespace),
+        ensures self.initial_bank() == (0nat, 0u64, false),
+    {
+        progress::account_startup(self.lifo, padded_inner(self.head), constructor_namespaces(namespace).links);
+    }
+
+    /// Failed bank-zero entries and evidence against a stable one-call interval.
+    pub closed spec fn reader_delays(&self, checkout: FreeIndexPop) -> (nat, bool) {
+        progress::initial_losses(padded_inner(self.head), checkout.popped)
+    }
+
+    /// None identifies a selector mismatch by entry ordinal. Some(true)
+    /// identifies a closed count and Some(false) an unreported reader
+    /// increment by gate timestamp.
+    pub closed spec fn reader_interference(&self, checkout: FreeIndexPop, kind: Option<bool>, at: nat) -> bool {
+        progress::reader_event(padded_inner(self.head), checkout.popped, kind, at)
+    }
+
+    pub proof fn account_reader_delays(
+        &self, namespace: int, result: Option<u32>, invoked: ThreadView, returned: ThreadView, checkout: FreeIndexPop,
+    ) -> (event: Option<(Option<bool>, nat)>)
+        requires self.wf(namespace), self.popped(result, invoked, returned, checkout),
+        ensures ({
+            let (losses, outside) = self.reader_delays(checkout);
+            &&& losses <= 2 || outside
+            &&& event.is_some() == outside
+            &&& event.is_some() ==> self.reader_interference(checkout, event.unwrap().0, event.unwrap().1)
+        }),
+    {
+        progress::account_reader(self.lifo, padded_inner(self.head), constructor_namespaces(namespace).links,
+            checkout.popped, result, checkout.custody, invoked, checkout.removed_at)
     }
 
     pub closed spec fn checkout_progress(&self, first: FreeIndexPop, second: FreeIndexPop) -> (nat, nat, bool) {

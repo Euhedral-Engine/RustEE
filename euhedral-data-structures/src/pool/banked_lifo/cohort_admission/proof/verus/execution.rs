@@ -306,10 +306,10 @@ pub(in crate::pool::banked_lifo) open spec fn steps(stack: BankedLifo, calls: Se
         Seq::new(calls.len(), |i: int| calls[i].epochs(empty)), calls.len())
 }
 
-/// The execution supplies all invocations in entry order and the number
-/// already entered at each return. Every measured row, including its
-/// successful comparisons, comes from that same invocation. A missing
-/// actor cannot evade the bound by supplying an empty attempt vector.
+/// The execution must supply every actual invocation in entry order,
+/// its full receipt at the cutoff and the entry count at each return.
+/// The bound applies to the supplied histories. A false omission flag
+/// alone cannot establish that every participant or loss was supplied.
 pub(in crate::pool::banked_lifo) proof fn account_execution(
     stack: BankedLifo, calls: Seq<Call>, owners: Seq<nat>, returned: Map<nat, nat>, width: nat, completed: nat,
 )

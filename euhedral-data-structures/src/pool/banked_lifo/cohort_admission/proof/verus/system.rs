@@ -192,6 +192,31 @@ proof fn different_calls(a: nat, b: nat, left: nat, right: nat, stride: nat)
     else { charge_bounds(b, right, a, stride); }
 }
 
+pub(in crate::pool::banked_lifo) proof fn bound_positions(
+    claims: Set<nat>, author: Map<nat, (nat, nat)>, calls: nat, stride: nat,
+)
+    requires
+        claims.subset_of(author.dom()), author.is_injective(),
+        forall|i: nat| #[trigger] claims.contains(i) ==> {
+            let (call, ordinal) = author[i];
+            call < calls && ordinal < stride
+        },
+    ensures claims.len() <= calls * stride,
+{
+    let charged = Map::new(claims, |i: nat| author[i].0 * stride + author[i].1);
+    assert forall|i: nat| #[trigger] claims.contains(i) implies charged[i] < calls * stride by {
+        charge_bounds(author[i].0, author[i].1, calls, stride);
+    }
+    assert forall|a: nat, b: nat| #[trigger] claims.contains(a) && #[trigger] claims.contains(b)
+        && charged[a] == charged[b] implies a == b by {
+        if author[a].0 != author[b].0 {
+            different_calls(author[a].0, author[b].0, author[a].1, author[b].1, stride);
+        }
+        assert(author[a] == author[b]);
+    }
+    slots(claims, charged, calls * stride);
+}
+
 pub(in crate::pool::banked_lifo) proof fn bound_claims(
     claims: Set<nat>, author: Map<nat, (nat, nat)>, calls: nat,
 )
@@ -203,19 +228,7 @@ pub(in crate::pool::banked_lifo) proof fn bound_claims(
         },
     ensures claims.len() <= record_limit(calls),
 {
-    let stride = selector_limit(calls) + 2;
-    let charged = Map::new(claims, |i: nat| author[i].0 * stride + author[i].1);
-    assert forall|i: nat| #[trigger] claims.contains(i) implies charged[i] < record_limit(calls) by {
-        charge_bounds(author[i].0, author[i].1, calls, stride);
-    }
-    assert forall|a: nat, b: nat| #[trigger] claims.contains(a) && #[trigger] claims.contains(b)
-        && charged[a] == charged[b] implies a == b by {
-        if author[a].0 != author[b].0 {
-            different_calls(author[a].0, author[b].0, author[a].1, author[b].1, stride);
-        }
-        assert(author[a] == author[b]);
-    }
-    slots(claims, charged, record_limit(calls));
+    bound_positions(claims, author, calls, selector_limit(calls) + 2);
 }
 
 /// The call row records the comparison that can finish a push or admit

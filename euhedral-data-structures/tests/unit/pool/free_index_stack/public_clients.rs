@@ -28,6 +28,8 @@ pub(super) fn private_empty_word_boundary_reuse()
         let tracked (mut view, startup, _, permission) = state;
         let tracked mut access = permission.tracked_unwrap();
         let tracked start = startup.tracked_unwrap();
+        stack.account_initial_bank(namespace);
+        assert(stack.initial_bank() == (0nat, 0u64, false));
         let ghost entered = view@;
         let tracked pop_empty_receipt;
     }
@@ -38,6 +40,13 @@ pub(super) fn private_empty_word_boundary_reuse()
     proof! {
         assert(first_pop.is_none());
         assert(pop_empty_receipt.removed().is_none());
+        let event = stack.account_reader_delays(namespace, first_pop, entered, view@, pop_empty_receipt);
+        let (lost, outside) = stack.reader_delays(pop_empty_receipt);
+        assert(event.is_some() == outside);
+        if lost > 2 {
+            assert(event.is_some());
+            assert(stack.reader_interference(pop_empty_receipt, event.unwrap().0, event.unwrap().1));
+        }
     }
     proof_decl! {
         let ghost after = view@;
