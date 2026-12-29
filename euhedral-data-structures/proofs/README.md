@@ -74,9 +74,9 @@ paths. The native behavior behind these contracts requires review.
 ## Runtime coverage
 
 Ordinary tests exercise compiled public interfaces, thread-safety bounds
-and allocation behavior. The two data-structures
-[Miri shards](../../scripts/ci/miri-shards.json) exercise selected trusted
-boundaries involving raw pointers, synchronization, destruction and
+and allocation behavior.
+[Selected runtime checks](../../scripts/ci/miri-shards.json) exercise
+trusted code that handles raw pointers, synchronization, destruction and
 unwinding.
 
 ## Running the checks
