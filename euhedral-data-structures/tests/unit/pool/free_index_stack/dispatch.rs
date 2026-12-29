@@ -65,14 +65,15 @@ pub(super) fn index_return(stack: &FreeIndexStack, idx: u32) -> Result<bool, u64
     let head = padded_get(&stack.head);
     proof_decl! {
         let tracked (link, actor, raw) = reserved.0.tracked_unwrap();
-        let tracked (launched, ready, _) = invocation.authorize_push(calls, actor, idx);
+        let tracked (launched, ready, mut counter) = invocation.authorize_push(calls, actor, idx);
+        let tracked ticket = counter.take_gate(calls.id());
         let tracked input = (link, ready, raw);
         let tracked mut roster_access = access.take_roster();
         let tracked pushed;
     }
     let result = {
         proof_with! { Tracked(&mut *view), Ghost(constructor_namespaces(namespace).links), Tracked(&start.actor_census),
-        Tracked(input), Tracked(&mut roster_access) => Tracked(pushed) }
+        Tracked(input), Tracked(&mut roster_access), Tracked(ticket) => Tracked(pushed) }
         stack.lifo.push_tagged(head, idx)
     };
     proof! { access.put_roster(roster_access); }
@@ -125,11 +126,15 @@ pub(super) fn index_checkout(stack: &FreeIndexStack) -> Result<Option<u32>, u64>
         access.project_valid();
         start.project_receipt();
         let tracked mut roster_access = access.take_roster();
+        let tracked calls = stack.lifo.slot_actor_catalog();
+        let tracked invocation = calls.public_call(super::super::Operation::IndexPop);
+        let tracked (launched, mut counter) = invocation.launch(calls);
+        let tracked ticket = counter.take_gate(calls.id());
         let tracked popped;
     }
     let result = {
         proof_with! { Tracked(&mut *view), Ghost(constructor_namespaces(namespace).links),
-        Tracked(&start.actor_census), Tracked(&mut roster_access) => Tracked(popped) }
+        Tracked(&start.actor_census), Tracked(&mut roster_access), Tracked(ticket) => Tracked(popped) }
         stack.lifo.pop_tagged(head)
     };
     proof! { access.put_roster(roster_access); }
@@ -141,6 +146,9 @@ pub(super) fn index_checkout(stack: &FreeIndexStack) -> Result<Option<u32>, u64>
                 proof_with! { Ghost(namespace), Tracked(view), Tracked(access), Tracked(popped.1) => Tracked(event) }
                 stack.finish_checkout(index)
             };
+            proof! {
+                let tracked _done = launched.close(calls, if index.is_some() { 1 } else { 0 });
+            }
             proof_decl! { let tracked receipt = (popped.0, Ghost(removed), event.1, None); }
             proof_with! { |= Tracked(receipt) }
             Ok(returned)
