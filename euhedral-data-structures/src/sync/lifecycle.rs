@@ -25,9 +25,12 @@ use std::sync::{
 use vstd::prelude::*;
 
 #[cfg(verus_keep_ghost)]
-pub(super) use specifications::mutex_value;
+pub use locks::{recovered, recovered_try};
 #[cfg(verus_keep_ghost)]
-use specifications::{mutex_owner, poisoned_value, rw_read_owner, rw_write_owner};
+pub use specifications::{
+    mutex_owner, mutex_value, poisoned_value, rw_read_owner, rw_read_value, rw_write_owner,
+    rw_write_value,
+};
 #[cfg(verus_keep_ghost)]
 use std::sync::TryLockError;
 
@@ -308,12 +311,6 @@ impl<T> LifecycleMutex<T> {
     }
 }
 
-impl<T: Default> Default for LifecycleMutex<T> {
-    fn default() -> Self {
-        Self::new(T::default())
-    }
-}
-
 impl<T: std::fmt::Debug> std::fmt::Debug for LifecycleMutex<T> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         self.0.fmt(f)
@@ -331,12 +328,6 @@ impl<T> LifecycleRwLock<T> {
     /// A lock holding `value`.
     pub const fn new(value: T) -> Self {
         Self(RwLock::new(value))
-    }
-}
-
-impl<T: Default> Default for LifecycleRwLock<T> {
-    fn default() -> Self {
-        Self::new(T::default())
     }
 }
 

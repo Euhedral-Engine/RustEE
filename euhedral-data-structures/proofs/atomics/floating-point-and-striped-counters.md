@@ -27,8 +27,10 @@ the final view. A traversal of an empty array leaves the view unchanged.
   only finite slots. Sum-and-reset also clears ignored slots, and writes
   positive zero. Min and max return a selected finite operand at every
   step. A tie between signed zeros follows Rust's min or max operation.
-- Random updates advance the per-thread stream once and map that word to
-  a logical element. Indexed updates follow the array's indexing mode.
+- Random updates map one mixed word of the per-thread stream to a logical
+  element. The proof checks the mixer and the mapping. It does not tie the
+  word to the thread's previous state: that each call advances the stored
+  state by one step is the trusted native step. Indexed updates follow the array's indexing mode.
   The existing bounds panics apply to out-of-range access and random
   selection from an empty adder.
 
@@ -49,11 +51,13 @@ the compare-and-exchange loops, and the reduction steps.
 The first use of the [thread-local stream](../../src/atomics/thread_random/state.rs)
 seeds its state through the standard library. The pinned TLS boundary
 reads and advances that thread's state once. The proof ties the returned
-word to that step and checks the mixer and the index selection. The
+word to the step's after-state and checks the mixer and the index selection.
+The step's before-state is not tied to the thread's stored state. The
 [source audit](../../../docs/verus/trust-checks.md) checks the single TLS call and
 the recorded atomic and callback call sites in traversal and retry loops.
 The [cold platform query](../../src/atomics/parallelism.rs) provides an optional
-positive count within the padded layout limit on supported platforms.
+positive count within the padded layout limit. That bound is trusted and
+no code checks it: it holds when the platform reports fewer than 2^30 CPUs.
 The checked constructors select one stripe when the query reports
 failure. Fixed storage, element traversal, and atomics allocate no
 additional memory in steady state.

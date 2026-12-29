@@ -1,9 +1,73 @@
+// verus: trusted
 //! A single-slot, latest-wins lock-free hand-off cell.
 
 use std::fmt;
 use std::marker::PhantomData;
-use std::ptr;
-use std::sync::atomic::{AtomicPtr, Ordering};
+use vstd::prelude::*;
+
+mod boxes;
+mod checked;
+#[cfg(verus_keep_ghost)]
+#[path = "mailbox/verus/handoff.rs"]
+mod handoff;
+mod head;
+#[cfg(verus_keep_ghost)]
+#[path = "mailbox/verus/history.rs"]
+mod history;
+mod operations;
+#[cfg(not(loom))]
+mod protocol;
+#[cfg(verus_keep_ghost)]
+#[path = "mailbox/verus/state.rs"]
+mod state;
+
+mod types {
+    #[cfg(verus_keep_ghost)]
+    pub(super) type ClaimSnapshot = crate::sync::claim_cell::ownership::ClaimOwnership::samples;
+    #[cfg(all(not(loom), not(verus_keep_ghost)))]
+    pub(super) type ClaimSnapshot = ();
+
+    #[cfg(verus_keep_ghost)]
+    pub type ExchangeStep = super::history::MailboxHistory::exchanges;
+    #[cfg(all(not(loom), not(verus_keep_ghost)))]
+    pub(super) type ExchangeStep = ();
+
+    #[cfg(verus_keep_ghost)]
+    pub(super) type History = super::history::MailboxHistory::Instance;
+    #[cfg(verus_keep_ghost)]
+    pub type Observation = super::history::MailboxHistory::observations;
+    #[cfg(verus_keep_ghost)]
+    pub(super) use super::state::{Invariant as SlotInvariant, Lease as SlotLease};
+
+    #[cfg(not(verus_keep_ghost))]
+    pub(super) type History = ();
+    #[cfg(not(verus_keep_ghost))]
+    pub(super) type Observation = ();
+    #[cfg(not(verus_keep_ghost))]
+    pub(super) type SlotInvariant<T> = std::marker::PhantomData<fn() -> T>;
+    #[cfg(not(verus_keep_ghost))]
+    pub(super) type SlotLease<T> = std::marker::PhantomData<fn() -> T>;
+
+    pub type ValueAuth<T> = vstd::resource::ghost_var::GhostVarAuth<vstd::prelude::Ghost<T>>;
+    pub type ValueWitness<T> = vstd::resource::ghost_var::GhostVar<vstd::prelude::Ghost<T>>;
+}
+
+#[cfg(verus_keep_ghost)]
+pub use boxes::Disposal;
+#[cfg(verus_keep_ghost)]
+pub use checked::{Publication, Published, Recheck, Retired};
+#[cfg(verus_keep_ghost)]
+pub use handoff::{capture_claim, stopped_at_final_release};
+#[cfg(verus_keep_ghost)]
+pub use head::{Action, Completed, Ticket};
+#[cfg(verus_keep_ghost)]
+pub use history::Exchange;
+#[cfg(verus_keep_ghost)]
+pub use protocol::Failure;
+#[cfg(verus_keep_ghost)]
+pub use types::{ExchangeStep, Observation, ValueAuth, ValueWitness};
+
+verus! {
 
 /// A single-slot, latest-wins hand-off cell holding at most one owned `T`.
 ///
@@ -12,10 +76,13 @@ use std::sync::atomic::{AtomicPtr, Ordering};
 /// between threads after a hand-off, and dropping the mailbox frees any undrained value.
 ///
 /// Thread safe: `Send` and `Sync` whenever `T: Send`.
+#[verifier::accept_recursive_types(T)]
 pub struct Mailbox<T> {
-    ptr: AtomicPtr<T>,
+    head: head::Head<T>,
     _marker: PhantomData<*mut T>,
 }
+
+} // verus!
 
 // SAFETY: `Mailbox` transfers sole ownership of `T` from writer to reader (or drops it on
 // replacement or drop) and never shares `&T` across threads, so `T: Send` suffices for both
@@ -25,77 +92,18 @@ unsafe impl<T: Send> Send for Mailbox<T> {}
 // non-null pointer they swap out of `ptr`.
 unsafe impl<T: Send> Sync for Mailbox<T> {}
 
-impl<T> Mailbox<T> {
-    /// An empty mailbox.
-    pub const fn new() -> Self {
-        Self {
-            ptr: AtomicPtr::new(ptr::null_mut()),
-            _marker: PhantomData,
-        }
-    }
-
-    /// Publishes `value`, dropping any undrained value it supersedes, with `AcqRel` ordering.
-    pub fn replace(&self, value: T) {
-        self.replace_with(value, Ordering::AcqRel);
-    }
-
-    /// Publishes `value`, dropping any undrained value it supersedes, with `SeqCst` ordering for
-    /// Dekker pairing with a [`ClaimCell`](super::ClaimCell) release.
-    pub fn replace_seq_cst(&self, value: T) {
-        self.replace_with(value, Ordering::SeqCst);
-    }
-
-    fn replace_with(&self, value: T, order: Ordering) {
-        let raw = Box::into_raw(Box::new(value));
-        let old = self.ptr.swap(raw, order);
-        if !old.is_null() {
-            // SAFETY: every non-null pointer stored in `self.ptr` came from `Box::into_raw` here,
-            // and `swap` transferred sole ownership of `old` to this caller.
-            drop(unsafe { Box::from_raw(old) });
-        }
-    }
-
-    /// Takes the pending value if present. Allocates nothing and avoids an atomic read-modify-write
-    /// when the slot is empty.
-    pub fn take(&self) -> Option<T> {
-        if self.ptr.load(Ordering::Acquire).is_null() {
-            return None;
-        }
-        let raw = self.ptr.swap(ptr::null_mut(), Ordering::AcqRel);
-        if raw.is_null() {
-            return None;
-        }
-        // SAFETY: as in `replace_with`, `swap` transferred sole ownership of `raw` to this caller.
-        Some(*unsafe { Box::from_raw(raw) })
-    }
-
-    /// Whether the slot is empty, observed with `SeqCst` ordering for Dekker re-checks.
-    pub fn is_empty_seq_cst(&self) -> bool {
-        self.ptr.load(Ordering::SeqCst).is_null()
-    }
-}
-
-impl<T> Default for Mailbox<T> {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl<T> fmt::Debug for Mailbox<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Mailbox")
-            .field("empty", &self.ptr.load(Ordering::Relaxed).is_null())
+            .field("empty", &self.head.debug_empty())
             .finish()
     }
 }
 
 impl<T> Drop for Mailbox<T> {
     fn drop(&mut self) {
-        let raw = *self.ptr.get_mut();
-        if !raw.is_null() {
-            // SAFETY: `&mut self` grants exclusive access, and `raw` came from `Box::into_raw`.
-            drop(unsafe { Box::from_raw(raw) });
-        }
+        let ready = self.head.prepare_drop();
+        checked::destroy(&mut self.head, ready);
     }
 }
 

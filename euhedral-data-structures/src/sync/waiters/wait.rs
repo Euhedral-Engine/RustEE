@@ -100,17 +100,23 @@ impl<'a> WaiterGuard<'a> {
 }
 
 impl Waiters {
-    fn finish_wait(guard: &mut WaiterGuard<'_>)
+    fn finish_wait(guard: &mut WaiterGuard<'_>) -> (released: Ghost<Option<ReleaseReceipt>>)
         requires old(guard).generation().is_some(),
-        ensures final(guard).generation().is_none(),
+        ensures
+            final(guard).generation().is_none(),
+            released@.is_some() == old(guard).registration.unwrap().removes,
+            released@.is_some() ==> released@.unwrap().owner() == *old(guard).waiters
+                && released@.unwrap().generation() == old(guard).registration.unwrap().entry.generation()
+                && released@.unwrap().precise(),
     {
-        let _released = guard.release_registration();
-        assert(_released@.is_some() == old(guard).registration.unwrap().removes);
+        let released = guard.release_registration();
+        assert(released@.is_some() == old(guard).registration.unwrap().removes);
         proof {
-            if _released@.is_some() {
-                assert(_released@.unwrap().precise());
+            if released@.is_some() {
+                assert(released@.unwrap().precise());
             }
         }
+        released
     }
 }
 

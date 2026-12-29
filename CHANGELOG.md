@@ -32,6 +32,7 @@ Compact index of RustEE changes, newest first. Scan [Breaking Changes](#breaking
 
 | Date | Crates | Summary | Migration / Details |
 |---|---|---|---|
+| 2026-12-20 | data-structures | Require four-byte alignment for TakeAllStack nodes | Use `#[repr(align(4))]` for a node type with lower alignment. [Details](docs/changelog/2026-12.md#align-takeallstack-nodes-euhedral-data-structures-2026-12-20) |
 | 2026-12-20 | data-structures | Borrowed items must outlive `PlainQueue` destruction | Declare borrowed values before the queue so the queue drops first even during an unwind. [Details](docs/changelog/2026-12.md#complete-automatic-queue-and-pool-cleanup-after-item-panics-euhedral-data-structures-2026-12-20) |
 | 2026-12-20 | net, gpu, io | Make timer factories, multiplexed lease release, HTTP/3 admission, and GPU policy setup fallible | Handle returned factories and leases, update configuration literals, and reserve storage in supplied GPU policies. [Details](docs/changelog/2026-12.md#network-and-gpu-callers-reserve-collection-capacity-euhedral-net-euhedral-gpu-euhedral-io-2026-12-20) |
 | 2026-12-20 | net | Return ownership of foreign or stale permits and HTTP/1 connections on refusal | Use the returned permit, transport, or H1 handle to recover from a refusal. [Details](docs/changelog/2026-12.md#connection-pools-return-foreign-and-stale-handles-euhedral-net-2026-12-20) |
@@ -143,6 +144,10 @@ Compact index of RustEE changes, newest first. Scan [Breaking Changes](#breaking
 | Date | Crates | Label | Upgrade Impact | Summary | Details |
 |---|---|---|---|---|---|
 | 2026-12-22 | gpu | `fix` | Behavior | Continuations of different streams of a `RetirePool` may run at the same time on different workers; those of one stream still follow each other | [Details](docs/changelog/2026-12.md#continuations-of-different-streams-in-a-retirement-pool-run-in-parallel-euhedral-gpu-2026-12-22) |
+| 2026-12-21 | data-structures, weak-memory | `build` | None | Verify mailbox ownership, exclusive cleanup, and fenced stop handoffs | [Details](docs/changelog/2026-12.md#verify-mailbox-ownership-and-fenced-stop-handoffs-euhedral-data-structures-euhedral-weak-memory-2026-12-21) |
+| 2026-12-20 | data-structures | `breaking` | Breaking | Require four-byte alignment for TakeAllStack nodes and leave refused nodes untouched | [Details](docs/changelog/2026-12.md#align-takeallstack-nodes-euhedral-data-structures-2026-12-20) |
+| 2026-12-20 | data-structures | `build` | None | Check claim tokens and callback handoffs | [Details](docs/changelog/2026-12.md#check-claim-and-callback-handoffs-euhedral-data-structures-2026-12-20) |
+| 2026-12-20 | weak-memory | `build` | None | Verify Boolean publication and retries across a full fence | [Details](docs/changelog/2026-12.md#verify-boolean-publication-across-a-full-fence-euhedral-weak-memory-2026-12-20) |
 | 2026-12-20 | data-structures, memory | `fix` | Behavior | Preserve LIFO across counter rollover with preallocated fallback storage | [Details](docs/changelog/2026-12.md#bounded-pool-stacks-preserve-lifo-across-counter-rollover-euhedral-data-structures-euhedral-memory-2026-12-20) |
 | 2026-12-20 | data-structures | `fix` | Behavior | Account for size-class pool capacity through one reservation count | [Details](docs/changelog/2026-12.md#size-class-pool-capacity-counts-reserved-slots-euhedral-data-structures-2026-12-20) |
 | 2026-12-20 | data-structures | `perf` | Behavior | Allocate all size-class pool entry storage at construction | [Details](docs/changelog/2026-12.md#size-class-pools-preallocate-entry-storage-euhedral-data-structures-2026-12-20) |

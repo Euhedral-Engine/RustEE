@@ -172,3 +172,45 @@ fn a_wakeup_set_before_a_failed_claim_is_seen_after_the_holders_release() {
         assert_eq!(served.load(StdOrdering::SeqCst), 1, "the wakeup was lost");
     }
 }
+
+#[test]
+fn a_moved_guard_hands_off_its_writes_when_released() {
+    let cell = ClaimCell::new(String::from("claimed"));
+    let mut guard = cell.try_claim().expect("free");
+    guard.push_str(" here");
+    thread::scope(|scope| {
+        scope
+            .spawn(move || {
+                assert_eq!(*guard, "claimed here");
+                guard.push_str(" and released there");
+                guard.release_seq_cst();
+            })
+            .join()
+            .unwrap();
+    });
+    assert_eq!(
+        *cell.try_claim().expect("released"),
+        "claimed here and released there"
+    );
+}
+
+#[test]
+fn dropping_a_moved_guard_hands_its_payload_to_the_next_claim() {
+    let cell = ClaimCell::new(String::from("first"));
+    let guard = cell.try_claim().expect("first claim");
+    thread::scope(|scope| {
+        scope
+            .spawn(move || {
+                let mut guard = guard;
+                guard.push_str(" then moved");
+                drop(guard);
+            })
+            .join()
+            .unwrap();
+    });
+    let mut next = cell.try_claim().expect("released by the moved guard");
+    assert_eq!(*next, "first then moved");
+    next.push_str(" then reclaimed");
+    drop(next);
+    assert_eq!(cell.into_inner(), "first then moved then reclaimed");
+}

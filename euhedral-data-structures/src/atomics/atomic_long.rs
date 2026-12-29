@@ -91,6 +91,11 @@ impl $name {
         self.inv@.constant().2
     }
 
+    /// The timestamp of the initial message of the word's history, which holds `initial_value`.
+    pub closed spec fn first_timestamp(&self) -> nat {
+        self.inv@.constant().1
+    }
+
     #[verifier::type_invariant]
     closed spec fn bound_to_location(&self) -> bool {
         self.inv@.constant().0 == self.location()
@@ -115,6 +120,7 @@ impl $name {
         requires order matches Ordering::Acquire || order matches Ordering::Relaxed || order matches Ordering::SeqCst,
         ensures
             receipt@.0.loc() == self.location(),
+            receipt@.0.hist().get_value(self.first_timestamp()) == Some(self.initial_value()),
             receipt@.1.order == order,
             match seqcst_as_acquire(order) {
                 Ordering::Acquire => load_acquire(

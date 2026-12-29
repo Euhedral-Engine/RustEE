@@ -32,7 +32,8 @@ use labels::{Label, label};
 use lists::{COMMITTED, FILE_LIST, render};
 use rules::{
     atomic_effect_problems, callback_invocation_problems, cleanup_effect_problems, ghost_mounts,
-    plain_problems, pool_effect_problems, proven_problems,
+    has_unrestricted_mask, plain_problems, pool_effect_problems, proven_problems,
+    sync_trust_problems,
 };
 use sha256::sha256;
 use tokens::{Token, tokens};
@@ -110,6 +111,7 @@ fn check(root_manifest: &str, manifests: &[(String, String)], sources: &[Source]
             .collect();
         lines.extend(pool_effect_problems(&source.path, tokens));
         lines.extend(cleanup_effect_problems(&source.path, tokens));
+        lines.extend(sync_trust_problems(&source.path, tokens));
         match found {
             Label::Proven => lines.extend(proven_problems(
                 &source.path,
@@ -342,6 +344,78 @@ fn every_file_keeps_the_rules_of_its_label() {
     let (root_manifest, manifests, sources) = read_workspace();
     let problems = check(&root_manifest, &manifests, &sources).problems;
     assert!(problems.is_empty(), "{}", problems.join("\n"));
+}
+
+#[test]
+fn synchronization_user_dispatch_allows_arbitrary_invariant_effects_and_unwind() {
+    let source = workspace().join("euhedral-data-structures/src");
+    let functions: &[(&str, &[&str])] = &[
+        ("sync/mailbox/boxes.rs", &["allocate", "dispose"]),
+        (
+            "sync/mailbox/checked.rs",
+            &[
+                "replace",
+                "take",
+                "destroy",
+                "check_value_handoffs",
+                "check_zst_handoffs",
+            ],
+        ),
+        ("sync/mailbox/protocol.rs", &["publish_stop"]),
+        ("sync/take_all/raw.rs", &["borrow_link"]),
+        (
+            "sync/take_all/checked.rs",
+            &["next_owned", "push", "check_handoff"],
+        ),
+        (
+            "sync/completion_hook/registration.rs",
+            &[
+                "register",
+                "fire",
+                "register_call",
+                "fire_call",
+                "register_unshared",
+                "fire_first",
+                "finish_registration",
+                "finish_fire",
+            ],
+        ),
+        ("sync/completion_hook/progress.rs", &["deliver"]),
+    ];
+    for &(path, names) in functions {
+        let parsed = tokens(&fs::read_to_string(source.join(path)).unwrap());
+        for name in names {
+            assert!(
+                has_unrestricted_mask(&parsed, name),
+                "{path}::{name} must declare `opens_invariants any` and allow unwind",
+            );
+        }
+    }
+}
+
+#[test]
+fn user_dispatch_mask_check_reads_the_designated_signature() {
+    let explicit = "fn invoke() ensures { true }, opens_invariants any {}";
+    assert!(has_unrestricted_mask(&tokens(explicit), "invoke"));
+    for other in [
+        "opens_invariants none",
+        "opens_invariants [head.namespace()]",
+        "",
+        "opens_invariants any no_unwind",
+    ] {
+        let text = explicit.replace("opens_invariants any", other);
+        assert!(!has_unrestricted_mask(&tokens(&text), "invoke"), "{text}");
+    }
+    for wrong_site in [
+        "fn invoke() {} fn other() opens_invariants any {}",
+        "fn invoke() ensures { opens_invariants any {} }, {}",
+        "fn invoke() { opens_invariants any {} }",
+    ] {
+        assert!(
+            !has_unrestricted_mask(&tokens(wrong_site), "invoke"),
+            "{wrong_site}"
+        );
+    }
 }
 
 #[test]
@@ -1158,6 +1232,17 @@ fn only_approved_atomics_retry_methods_may_verify_without_a_loop_bound() {
     ));
     assert!(names(&check_retry(path, &double_word), "unchecked code"));
 
+    let stack = "euhedral-data-structures/src/sync/take_all/checked.rs";
+    let push = "#[verifier::exec_allows_no_decreases_clause] pub(super) unsafe fn push() {}";
+    let seal = "#[verifier::exec_allows_no_decreases_clause] pub(super) fn seal() {}";
+    assert!(!names(&check_retry(stack, push), "unchecked code"));
+    assert!(!names(&check_retry(stack, seal), "unchecked code"));
+    assert!(names(
+        &check_retry(stack, &seal.replace("seal", "clear")),
+        "unchecked code",
+    ));
+    assert!(names(&check_retry(path, push), "unchecked code"));
+
     for invalid in [
         retry.to_owned(),
         word.replace("AtomicLong", "Other"),
@@ -1357,8 +1442,8 @@ fn object_pool_return_audit_requires_the_automatic_cleanup_policy() {
                     (false, Ghost(ReturnDisposition::DiscardedQuietly(dropped)))
                 } else {
                     let ghost item = rejected;
-                    drop_value(rejected);
-                    (false, Ghost(ReturnDisposition::Discarded(item)))
+                    let Tracked(dropped) = drop_value(rejected);
+                    (false, Ghost(ReturnDisposition::Discarded(item, dropped)))
                 }
             }
         }
@@ -1372,6 +1457,10 @@ fn object_pool_return_audit_requires_the_automatic_cleanup_policy() {
             "finish_return(result, true)",
         ),
         cleanup.replace("drop_and_record(rejected);", "drop_value(rejected);"),
+        cleanup.replace(
+            "let Tracked(dropped) = drop_value(rejected);",
+            "let Tracked(dropped) = Tracked::assume_new();",
+        ),
     ] {
         assert_eq!(check(&changed).len(), 1);
     }
@@ -1434,9 +1523,10 @@ fn automatic_cleanup_audit_requires_the_original_payload_and_one_secondary_dispo
         result.map_err(PanicPayload)
     }
     fn catch_drop<T>(value: T) -> Result<(), PanicPayload> {
-        catch_unwind(AssertUnwindSafe(move || drop(value))).map_err(PanicPayload)
+        let result = catch_unwind(AssertUnwindSafe(move || drop(value))).map_err(PanicPayload);
+        (result, Tracked::assume_new())
     }
-    fn drop_value<T>(value: T) { drop(value); }
+    fn drop_value<T>(value: T) { drop(value); Tracked::assume_new() }
     fn resume(payload: PanicPayload) -> ! { resume_unwind(payload.0) }
     fn forget_secondary(payload: PanicPayload) { forget(payload); }
     fn run_quietly(cleanup: impl FnOnce()) {
@@ -1741,4 +1831,116 @@ fn a_file_list_changes_with_a_trusted_file_or_a_label() {
     assert_ne!(base, list(&[("src/lib.rs", &edited)]));
     assert_ne!(base, list(&[("src/lib.rs", &proven)]));
     assert!(list(&[("src/lib.rs", "pub fn f() {}\n")]).is_empty());
+}
+
+#[test]
+fn completion_hook_adapter_is_pinned_to_direct_forwarding() {
+    let path = "euhedral-data-structures/src/sync/completion_hook.rs";
+    let source = read_source(&workspace().join(path));
+    let check_hook = |body: &str| {
+        sync_trust_problems(path, &tokens(body))
+            .into_iter()
+            .map(|(_, problem)| problem)
+            .collect::<Vec<_>>()
+    };
+    assert!(check_hook(&source).is_empty());
+    for (from, to) in [
+        (
+            "registration::Hook::new(Ghost::assume_new())",
+            "registration::Hook::new(Ghost(0))",
+        ),
+        (
+            "self.protocol.register(callback, |callback| callback()).0",
+            "Err(callback)",
+        ),
+        (
+            "self.protocol\n                .fire(|callback| callback(), verus_exec_expr! { Tracked(None) })\n                .0",
+            "false",
+        ),
+        ("Self::new()", "CompletionHook::new()"),
+        (
+            "protocol: registration::Hook<Callback>,",
+            "protocol: registration::Hook<Callback>, extra: u8,",
+        ),
+        (
+            "impl CompletionHook {",
+            "impl CompletionHook { fn extra(&self) {} ",
+        ),
+        (
+            "impl Default for CompletionHook {",
+            "fn leaked_helper() { let _ = Tracked::<()>::assume_new(); }\nimpl Default for CompletionHook {",
+        ),
+    ] {
+        assert!(source.contains(from), "anchor missing: {from}");
+        let mutated = source.replacen(from, to, 1);
+        assert!(
+            names(&check_hook(&mutated), "completion hook forwarding"),
+            "mutation was not caught: {from} -> {to}"
+        );
+    }
+}
+
+#[test]
+fn sync_unsafe_impl_counts_and_drop_delegations_are_pinned() {
+    let root = workspace();
+    for (relative, expected_count) in [
+        ("euhedral-data-structures/src/sync/claim_cell.rs", 3),
+        ("euhedral-data-structures/src/sync/mailbox.rs", 2),
+        ("euhedral-data-structures/src/sync/owned/trusted.rs", 1),
+        ("euhedral-data-structures/src/sync/take_all.rs", 2),
+        ("euhedral-data-structures/src/sync/waiters.rs", 0),
+    ] {
+        let source = read_source(&root.join(relative));
+        assert!(
+            sync_trust_problems(relative, &tokens(&source)).is_empty(),
+            "{relative}"
+        );
+        let extra = format!("{source}\nunsafe impl Send for Extra {{}}\n");
+        let problems: Vec<String> = sync_trust_problems(relative, &tokens(&extra))
+            .into_iter()
+            .map(|(_, problem)| problem)
+            .collect();
+        assert!(
+            names(&problems, "sync unsafe impls"),
+            "extra unsafe impl not caught for {relative} (expected {expected_count})"
+        );
+    }
+    for (relative, anchor, replacement) in [
+        (
+            "euhedral-data-structures/src/sync/claim_cell.rs",
+            "guard::release_parts(",
+            "let _ = (",
+        ),
+        (
+            "euhedral-data-structures/src/sync/mailbox.rs",
+            "checked::destroy(&mut self.head, ready);",
+            "let _ = ready;",
+        ),
+        (
+            "euhedral-data-structures/src/sync/take_all/raw.rs",
+            "self.close();",
+            "",
+        ),
+        (
+            "euhedral-data-structures/src/sync/waiters.rs",
+            "self.release_registration();",
+            "",
+        ),
+    ] {
+        let source = read_source(&root.join(relative));
+        assert!(
+            cleanup_effect_problems(relative, &tokens(&source)).is_empty(),
+            "{relative}"
+        );
+        assert!(source.contains(anchor), "anchor missing in {relative}");
+        let mutated = source.replacen(anchor, replacement, 1);
+        let problems: Vec<String> = cleanup_effect_problems(relative, &tokens(&mutated))
+            .into_iter()
+            .map(|(_, problem)| problem)
+            .collect();
+        assert!(
+            names(&problems, "cleanup effects"),
+            "mutated Drop not caught for {relative}"
+        );
+    }
 }

@@ -1,5 +1,5 @@
 # The probe suite: Verus accepts or rejects each case in `cases/` as its first line says (`scripts/verus/probes.py`
-# runs them). It is a workspace of its own, which only Verus builds, so the root workspace and Bazel never see it.
+# runs them). Its two full-fence examples also compile with ordinary Cargo. The root workspace and Bazel omit it.
 [package]
 name = "probes"
 version = "0.1.0"
@@ -21,3 +21,13 @@ unexpected_cfgs = { level = "allow" }
 
 [package.metadata.verus]
 verify = true
+
+[[example]]
+name = "publication_recheck"
+path = "cases/atomic_weak/full_fence/publication_recheck_PASS.rs"
+crate-type = ["lib"]
+
+[[example]]
+name = "retry_after_unlock"
+path = "cases/atomic_weak/full_fence/retry_after_unlock_PASS.rs"
+crate-type = ["lib"]
