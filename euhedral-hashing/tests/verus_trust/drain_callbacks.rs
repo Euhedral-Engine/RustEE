@@ -128,7 +128,7 @@ const ROUTES: &[(&str, usize, &str)] = &[
     (
         "partitioned/drains.rs",
         10,
-        "bad0ab00e765af2b286f05ee4683e154d92863970aa72c5897f2a76a61661df8",
+        "a28783595526d38e87d03975b3a3753fe77d8d154316fd3f0dcc459547a5fd7b",
     ),
     (
         "partition_traversal.rs",
