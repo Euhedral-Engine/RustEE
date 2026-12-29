@@ -41,6 +41,8 @@ broadcast use group_thread_view_axioms;
 )]
 pub(super) fn index_return(stack: &FreeIndexStack, idx: u32) -> Result<bool, u64> {
     proof_decl! {
+        let tracked calls = stack.lifo.slot_actor_catalog();
+        let tracked invocation = stack.begin_return(idx, namespace, access, start, created);
         access.project_valid();
         start.project_receipt();
         let tracked reserved;
@@ -52,14 +54,19 @@ pub(super) fn index_return(stack: &FreeIndexStack, idx: u32) -> Result<bool, u64
     proof_decl! { let ghost acquired = view@; }
     if !accepted {
         return {
-            proof_decl! { let tracked failed = (reserved.2, Ghost(acquired), None, None, None); }
+            proof_decl! {
+                let tracked _done = invocation.close(calls, 0);
+                let tracked failed = (reserved.2, Ghost(acquired), None, None, None);
+            }
             proof_with! { |= Tracked(failed) }
             Ok(false)
         };
     }
     let head = padded_get(&stack.head);
     proof_decl! {
-        let tracked input = reserved.0.tracked_unwrap();
+        let tracked (link, actor, raw) = reserved.0.tracked_unwrap();
+        let tracked (launched, ready) = invocation.authorize_push(calls, actor, idx);
+        let tracked input = (link, ready, raw);
         let tracked mut roster_access = access.take_roster();
         let tracked pushed;
     }
@@ -71,7 +78,10 @@ pub(super) fn index_return(stack: &FreeIndexStack, idx: u32) -> Result<bool, u64
     proof! { access.put_roster(roster_access); }
     match result {
         Ok(()) => {
-            proof_decl! { let tracked receipt = (reserved.2, Ghost(acquired), Some(pushed.0), pushed.1, None); }
+            proof_decl! {
+                let tracked _done = launched.close(calls, 1);
+                let tracked receipt = (reserved.2, Ghost(acquired), Some(pushed.0), pushed.1, None);
+            }
             proof_with! { |= Tracked(receipt) }
             Ok(true)
         }
