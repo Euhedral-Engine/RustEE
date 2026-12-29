@@ -346,7 +346,7 @@ impl BankGate {
             Tracked(ledger): Tracked<&mut Ledger>
             -> refusal: Tracked<(Option<GateRefusal>, Option<CountObservation>, Ghost<Option<traffic::Entry>>)>
         requires self.wf(), expected < MAX_READERS, previous.count() == expected,
-            old(ledger).rows.len() == 2, self.head_identity().2 < 2,
+            old(ledger).rows.len() == 2, old(ledger).arrivals.1.is_none(), self.head_identity().2 < 2,
             (start.is_some() || held.is_some()) == self.reserved(),
             start.is_some() ==> self.first_reader(start.unwrap()) && expected == 0 && held.is_none(),
             held.is_some() ==> held.unwrap().instance_id() == self.id() && expected == 0,
@@ -361,7 +361,8 @@ impl BankGate {
                 &&& after.hist().value(self.first()) == 0 && after.hist().value(self.first() + 1) == 1
                 &&& before.hist().get(self.first()) == after.hist().get(self.first())
             },
-            out.is_ok() ==> *final(ledger) == *old(ledger),
+            out.is_ok() ==> old(ledger).wins(refusal@.2@.unwrap(), *final(ledger)),
+            out.is_ok() ==> refusal@.2@.unwrap().3 == old(vs)@ && refusal@.2@.unwrap().4 == final(vs)@,
             held.is_some() ==> out == Err(1u64) && refusal@.1.unwrap().at() == self.first() + 1,
             out.is_ok() == refusal@.0.is_none(),
             out.is_ok() == refusal@.2@.is_some(),
@@ -434,6 +435,7 @@ impl BankGate {
                         assert(prior.hist().value(first) == pt.hist().value(first));
                         contiguous_is_max(prior.hist(), first, last);
                         contiguous_is_max(pt.hist(), first, last + 1);
+                        ledger.enter((prior, pt, step, invoked, vs@));
                         entry = Some((prior, pt, step, invoked, vs@));
                         assert(traffic::entered(entry.unwrap(), self.loc())) by { reveal(traffic::entered); }
                         let floor = state.value().floor;

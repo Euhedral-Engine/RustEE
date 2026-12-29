@@ -47,6 +47,8 @@ pub(super) fn first_reader_uses_one_entry() -> bool {
     proof! {
         assert(result.is_ok());
         let row: Readers = (Seq::empty(), receipt.2@);
+        assert(ledger.covers(row));
+        assert(ledger.visits == 1);
         let rows = seq![row];
         let first = gate.first();
         let h = row.1.unwrap().1.hist();
@@ -67,6 +69,7 @@ pub(super) fn first_reader_uses_one_entry() -> bool {
         assert(lost == Err(1u64));
         assert(ledger.totals == (0nat, 0nat));
         reveal(Ledger::after);
+        assert(second.covers((Seq::empty(), None)));
         assert(second.totals == (1nat, 0nat));
         let loss = failed.0.unwrap();
         let next = failed.1.unwrap();

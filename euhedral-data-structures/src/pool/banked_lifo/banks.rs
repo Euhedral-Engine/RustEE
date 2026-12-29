@@ -70,11 +70,11 @@ impl FastHead {
             Tracked(ledger): Tracked<&mut counts::Ledger>
             -> receipt: Tracked<(MarkObservation, Ghost<Seq<SwitchAttempt>>, Ghost<readers::Readers>, Ghost<counts::Failures>)>
         requires
-            old(ledger).explains(earlier),
+            old(ledger).explains(earlier), old(ledger).covers((prior, None)),
             self.failures(earlier), counts::seen(earlier, old(vs)@),
             self.wf(), self.reader_prefix(prior), readers::observed(self.tagged.loc(), old(vs)@, readers::minimum(prior)),
         ensures
-            final(ledger).explains(receipt@.3@),
+            final(ledger).explains(receipt@.3@), final(ledger).covers(receipt@.2@),
             self.failures(receipt@.3@), counts::seen(receipt@.3@, final(vs)@),
             self.readers(receipt@.2@), receipt@.2@.1.is_some() == out.is_ok(),
             readers::minimum(receipt@.2@.0) <= receipt@.0.element().0,
@@ -121,7 +121,7 @@ impl FastHead {
                 self.tagged.selected(expected, selector, selector_view),
                 self.reader_prefix(prefix), prior.is_prefix_of(prefix), counts::retained_prefix(earlier, losses),
                 readers::minimum(prefix) <= selector.element().0,
-                self.sampled(selector, acquired, selector_view), self.failures(losses), counts::seen(losses, vs@), ledger.explains(losses),
+                self.sampled(selector, acquired, selector_view), self.failures(losses), counts::seen(losses, vs@), ledger.explains(losses), ledger.covers((prefix, None)),
         ))]
         'attempt: loop {
             proof! { assert((expected >> 32) <= u32::MAX as u64) by (bit_vector); }
@@ -195,7 +195,7 @@ impl FastHead {
                     self.tagged.selected(expected, selector, selector_view),
                     self.reader_prefix(prefix), prior.is_prefix_of(prefix), counts::retained_prefix(earlier, losses),
                     readers::minimum(prefix) <= selector.element().0,
-                    self.sampled(selector, acquired, selector_view), self.failures(losses), counts::seen(losses, vs@), ledger.explains(losses),
+                    self.sampled(selector, acquired, selector_view), self.failures(losses), counts::seen(losses, vs@), ledger.explains(losses), ledger.covers((prefix, None)),
                     vs@.contains(selector_view),
             ))]
             loop {
@@ -259,6 +259,7 @@ impl FastHead {
                     Ok(reader) => {
                         proof_decl! {
                             let ghost active = (prefix, refusal.2@);
+                            assert(ledger.covers(active));
                             assert(self.readers(active)) by {
                                 reveal(FastHead::took_reader);
                                 assert(bank == 0 || bank == 1);
@@ -286,6 +287,7 @@ impl FastHead {
                             assert(fresh != expected);
                             assert(selector.element().0 < stamp.element().0);
                             self.tagged.selected_stamp(fresh, stamp, vs@);
+                            ledger.retry((selector.element().0, expected), (stamp.element().0, fresh));
                             let next = self.reader_changed(active, selector, (stamp.element().0, fresh), vs@);
                             assert(prior.is_prefix_of(next));
                             prefix = next;
@@ -337,7 +339,7 @@ impl FastHead {
             Tracked(access): Tracked<&mut RosterAccess>, Tracked(ledger): Tracked<&mut counts::Ledger>
             -> outcome: Tracked<(Option<TaggedPop>, Option<LatestSample>, Option<MarkObservation>, Option<SlotActors>, Ghost<counts::ReaderHistory>)>
         requires
-            old(ledger).explains(counts::empty()),
+            old(ledger).explains(counts::empty()), old(ledger).covers((Seq::empty(), None)),
             self.wf(), self.uses_roster(*authority),
             old(access).valid(), old(access).id() == self.tagged.actor_registration().0,
             self.uses_links(links@, links_ns),
@@ -417,7 +419,7 @@ impl FastHead {
         #[cfg_attr(verus_keep_ghost, verus_spec(
             invariant
                 self.switches(switches, initial, vs@),
-                self.failures(losses), counts::seen(losses, vs@), ledger.explains(losses),
+                self.failures(losses), counts::seen(losses, vs@), ledger.explains(losses), ledger.covers((prefix, None)),
                 self.wf(), self.reader_prefix(prefix), readers::observed(self.tagged.loc(), vs@, readers::minimum(prefix)),
                 initial == old(vs)@,
                 vs@.contains(initial),
@@ -479,6 +481,7 @@ impl FastHead {
                 proof! {
                     assert(admission.element().0 < sample.update.load_timestamp);
                     self.tagged.selected_stamp(confirmed, sample.stamp, after);
+                    ledger.retry((admission.element().0, word), (sample.stamp.element().0, confirmed));
                     prefix = self.reader_changed(row@, admission, (sample.stamp.element().0, confirmed), after);
                     readers::carry(self.tagged.loc(), after, vs@, readers::minimum(prefix));
                 }
@@ -529,6 +532,7 @@ impl FastHead {
                 };
             }
             proof! {
+                ledger.retry((stamp.element().0, word), changed_at.4@.unwrap());
                 prefix = self.reader_changed(row@, stamp, changed_at.4@.unwrap(), after_change);
                 readers::carry(self.tagged.loc(), after_change, vs@, readers::minimum(prefix));
             }

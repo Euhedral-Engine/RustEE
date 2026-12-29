@@ -226,12 +226,17 @@ readers can decrement the count until another physical reopening.
 Take a proposed selector cutoff timestamp `c`. The
 [reader entries](../../src/pool/banked_lifo/banks/proof/verus/readers.rs)
 of each pop include one entry for every failed validation, followed
-by at most one reader currently held or used to finish. A failed
-validation observes two different selector words at increasing
-timestamps. The next pair starts no earlier than the preceding
-pair ended. Unless a pair starts at or after `c`, there are at most
-`c + 1` entries per invocation. Same-word selector samples do not
-justify a retry.
+by at most one entry still under validation or used to finish. The gate
+records the physical increment at each successful comparison and
+counts that visit independently. A validation failure moves that same
+entry into the prefix with the observed selector pair. Each pending
+count failure and each returned report checks the complete ordered
+prefix against the gate ledger. A completed tagged pop has one last
+entry. A handoff to the cohort has none. A failed validation observes
+two different selector words at increasing timestamps. The next
+pair starts no earlier than the preceding pair ended. Unless a pair
+starts at or after `c`, there are at most `c + 1` entries per
+invocation. Same-word selector samples do not justify a retry.
 
 At any count observation `t` in the opening, the
 [gate history](../../src/pool/banked_lifo/gate/proof/verus/traffic.rs)

@@ -351,6 +351,12 @@ impl FreeIndexStack {
         progress::account_startup(self.lifo, padded_inner(self.head), constructor_namespaces(namespace).links);
     }
 
+    /// Successful gate entries across both banks, rejected validations,
+    /// and whether a last reader served the checkout on the tagged head.
+    pub closed spec fn reader_visits(&self, checkout: FreeIndexPop) -> (nat, nat, bool) {
+        progress::visits(checkout.popped)
+    }
+
     /// Failed bank-zero comparisons in this checkout and whether the
     /// returned evidence includes a change or an unmatched increment.
     pub closed spec fn reader_delays(&self, checkout: FreeIndexPop) -> (nat, bool) {
@@ -370,7 +376,10 @@ impl FreeIndexStack {
     ) -> (event: Option<(Option<bool>, nat)>)
         requires self.wf(namespace), self.popped(result, invoked, returned, checkout),
         ensures ({
+            let (visits, retries, tagged) = self.reader_visits(checkout);
             let (losses, outside) = self.reader_delays(checkout);
+            &&& visits == retries + if tagged { 1nat } else { 0nat }
+            &&& event.is_some() && event.unwrap().0.is_none() ==> event.unwrap().1 < retries
             &&& losses <= 2 || outside
             &&& event.is_some() == outside
             &&& event.is_some() ==> self.reader_interference(checkout, event.unwrap().0, event.unwrap().1)

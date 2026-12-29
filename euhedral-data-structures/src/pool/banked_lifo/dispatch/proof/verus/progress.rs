@@ -133,24 +133,49 @@ pub(in crate::pool::banked_lifo::dispatch) proof fn account_push(
         publication(head, pushed, returned).current.is_some() == pushed.fallback.is_some(),
 {
     if pushed.fallback.is_some() {
-        let path = pushed.fallback.unwrap();
-        let step = path.installed;
-        reveal(BankedLifo::reserved_candidate);
-        if step.first.is_some() {
-            reveal(BankedLifo::first_push_result);
-            let first = step.first.unwrap();
-            assert(first.settlement.is_some());
-            CandidateLoan::project_installation(first.allocation.claim.unwrap().bit.occupation_id(),
-                &head.fast.tagged, first.settlement.unwrap().comparison, first.compared_from, returned);
+        if pushed.fallback.unwrap().installed.first.is_some() {
+            account_first(stack, head, pushed, slot, input, invoked, returned);
         } else {
-            reveal(BankedLifo::extended_push_result);
-            let extension = step.extension.unwrap();
-            assert(step.extension.is_some());
-            assert(extension.settlement.is_some());
-            CandidateLoan::project_installation(extension.allocation.claim.unwrap().bit.occupation_id(),
-                &head.fast.tagged, extension.settlement.unwrap().comparison, extension.compared_from, returned);
+            account_extension(stack, head, pushed, slot, input, invoked, returned);
         }
     }
+}
+
+proof fn account_first(
+    stack: BankedLifo, head: LifoHead, pushed: Pushed,
+    slot: u32, input: SlotCustody, invoked: ThreadView, returned: ThreadView,
+)
+    requires
+        witnessed_push(pushed, &stack, &head, slot, input, invoked, returned),
+        pushed.fallback.is_some(), pushed.fallback.unwrap().installed.first.is_some(),
+    ensures publication(head, pushed, returned).valid(stack),
+{
+    let step = pushed.fallback.unwrap().installed;
+    reveal(BankedLifo::reserved_candidate);
+    reveal(BankedLifo::first_push_result);
+    let first = step.first.unwrap();
+    assert(first.settlement.is_some());
+    CandidateLoan::project_installation(first.allocation.claim.unwrap().bit.occupation_id(),
+        &head.fast.tagged, first.settlement.unwrap().comparison, first.compared_from, returned);
+}
+
+proof fn account_extension(
+    stack: BankedLifo, head: LifoHead, pushed: Pushed,
+    slot: u32, input: SlotCustody, invoked: ThreadView, returned: ThreadView,
+)
+    requires
+        witnessed_push(pushed, &stack, &head, slot, input, invoked, returned),
+        pushed.fallback.is_some(), !pushed.fallback.unwrap().installed.first.is_some(),
+    ensures publication(head, pushed, returned).valid(stack),
+{
+    let step = pushed.fallback.unwrap().installed;
+    reveal(BankedLifo::reserved_candidate);
+    reveal(BankedLifo::extended_push_result);
+    assert(step.extension.is_some());
+    let extension = step.extension.unwrap();
+    assert(extension.settlement.is_some());
+    CandidateLoan::project_installation(extension.allocation.claim.unwrap().bit.occupation_id(),
+        &head.fast.tagged, extension.settlement.unwrap().comparison, extension.compared_from, returned);
 }
 
 pub(in crate::pool::banked_lifo) closed spec fn removal(head: LifoHead, popped: Popped) -> Call {
@@ -302,6 +327,10 @@ pub(in crate::pool) proof fn account_startup(stack: BankedLifo, head: LifoHead, 
     turnover(Seq::empty(), Seq::empty(), Map::empty(), 0, gate.loc(), h, first, first, first, first, 0);
 }
 
+pub(in crate::pool) closed spec fn visits(popped: Popped) -> (nat, nat, bool) {
+    (popped.readers.ledger.visits, popped.readers.entries.0.len(), popped.fallback.is_none())
+}
+
 /// The last failed comparison precedes return. Its gate evidence ends
 /// there, while a mismatch can come from the whole completed invocation.
 pub(in crate::pool) closed spec fn initial_losses(head: LifoHead, popped: Popped) -> (nat, bool) {
@@ -364,7 +393,7 @@ proof fn one_reader(head: LifoHead, popped: Popped)
 {
     let log = popped.readers.losses[0];
     let row = popped.readers.entries;
-    reveal(crate::pool::banked_lifo::banks::counts::Ledger::matching);
+    reveal(crate::pool::banked_lifo::banks::counts::matched);
     assert(log.len() == popped.readers.ledger.totals.0);
     assert(popped.readers.losses[1].len() == popped.readers.ledger.totals.1);
     if log.len() > 0 {
@@ -379,7 +408,10 @@ pub(in crate::pool) proof fn account_reader(
 ) -> (alternative: Option<(Option<bool>, nat)>)
     requires head.uses(&stack, ns), witnessed_pop(popped, &stack, &head, result, custody, invoked, returned),
     ensures ({
+        let (count, retries, tagged) = visits(popped);
         let (losses, outside) = initial_losses(head, popped);
+        &&& count == retries + if tagged { 1nat } else { 0nat }
+        &&& alternative.is_some() && alternative.unwrap().0.is_none() ==> alternative.unwrap().1 < retries
         &&& losses <= 2 || outside
         &&& alternative.is_some() == outside
         &&& alternative.is_some() ==> reader_event(head, popped, alternative.unwrap().0, alternative.unwrap().1)

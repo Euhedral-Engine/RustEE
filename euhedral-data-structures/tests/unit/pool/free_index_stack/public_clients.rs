@@ -42,6 +42,11 @@ pub(super) fn private_empty_word_boundary_reuse()
         assert(pop_empty_receipt.removed().is_none());
         let event = stack.account_reader_delays(namespace, first_pop, entered, view@, pop_empty_receipt);
         let (lost, outside) = stack.reader_delays(pop_empty_receipt);
+        let (visits, retries, tagged) = stack.reader_visits(pop_empty_receipt);
+        assert(visits == retries + if tagged { 1nat } else { 0nat });
+        if event.is_some() && event.unwrap().0.is_none() {
+            assert(event.unwrap().1 < retries);
+        }
         assert(event.is_some() == outside);
         if lost > 2 {
             assert(event.is_some());

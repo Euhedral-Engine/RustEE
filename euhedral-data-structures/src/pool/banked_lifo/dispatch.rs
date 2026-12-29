@@ -819,6 +819,7 @@ impl BankedLifo {
         };
         proof_decl! {
             assert(ledger.explains(issued.4@.losses));
+            assert(ledger.covers(issued.4@.entries));
             let tracked (mutation, returned) = if issued.0.is_some() {
                 let tracked pop = issued.0.tracked_unwrap();
                 let tracked (actor, idle) = issued.3.tracked_unwrap();
