@@ -357,48 +357,52 @@ fn a_request_while_a_pull_holds_the_front_returns_at_once_and_is_served_after_on
         )
         .unwrap();
     }
-    let inside = std::sync::Barrier::new(2);
-    let release = std::sync::Barrier::new(2);
-    let pulled = Mutex::new(Vec::new());
-    std::thread::scope(|scope| {
-        scope.spawn(|| {
-            // Poll until one completion is in hand; its consumer holds the front.
-            let deadline = Instant::now() + Duration::from_secs(10);
-            loop {
-                assert!(Instant::now() < deadline, "no read completed");
-                io.reap();
-                let got = io.pull(
-                    &mut |frame| {
-                        pulled.lock().unwrap().push(frame.header().id_hash());
-                        inside.wait();
-                        release.wait();
-                    },
-                    &mut |_| false,
-                    1,
-                );
-                if got == 1 {
-                    break;
-                }
-            }
+    let guard = Duration::from_secs(10);
+    let deadline = Instant::now() + guard;
+    let mut completed = 0;
+    while completed < 2 {
+        assert!(Instant::now() < deadline, "both reads did not complete");
+        completed += io.reap();
+        std::thread::yield_now();
+    }
+    assert_eq!(completed, 2);
+
+    let (entered, entered_rx) = std::sync::mpsc::channel();
+    let (release, release_rx) = std::sync::mpsc::channel();
+    let pulled = std::thread::scope(|scope| {
+        let io = &io;
+        let worker = scope.spawn(move || {
+            let mut pulled = None;
+            let got = io.pull(
+                &mut |frame| {
+                    pulled = Some(frame.header().id_hash());
+                    if entered.send(()).is_ok()
+                        && let Err(std::sync::mpsc::RecvTimeoutError::Timeout) =
+                            release_rx.recv_timeout(guard)
+                    {
+                        panic!("the test did not release the pull");
+                    }
+                },
+                &mut |_| false,
+                1,
+            );
+            assert_eq!(got, 1);
+            pulled.unwrap()
         });
-        inside.wait();
+        let release = release;
+        entered_rx
+            .recv_timeout(guard)
+            .expect("the worker did not enter the pull consumer");
         io.request(5);
         assert!(
             collector.tags.lock().unwrap().is_empty(),
-            "the request did not wait for the pull, and pushed nothing yet"
+            "the request pushed a completion while the pull held the queue"
         );
-        release.wait();
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while collector.tags.lock().unwrap().is_empty() {
-            assert!(
-                Instant::now() < deadline,
-                "the other completion did not arrive"
-            );
-            io.request(1);
-            std::thread::yield_now();
-        }
+        release.send(()).unwrap();
+        worker.join().unwrap()
     });
-    let mut tags = pulled.lock().unwrap().clone();
+    io.request(1);
+    let mut tags = vec![pulled];
     tags.extend(collector.tags.lock().unwrap().iter().copied());
     tags.sort_unstable();
     assert_eq!(tags, [0, 1], "each completion went to exactly one of them");
