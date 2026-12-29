@@ -24,8 +24,7 @@ impl<L: Lane> std::fmt::Debug for SharedLanes<L> {
 
 /// Opens a device's lanes as one typed pool of shared lanes (`1..=64`).
 ///
-/// Drops the single-owner stream handles immediately; each shared lane keeps its underlying queue
-/// alive until the last handle drops. Returns `Err(GpuError::Invalid)` for 0 or more than 64 lanes.
+/// Each lane keeps its underlying queue alive until the last handle drops. Returns `Err(GpuError::Invalid)` for 0 or more than 64 lanes.
 pub fn open_shared_lanes<G: Gpu>(
     gpu: &Arc<G>,
     lanes: &[(&str, StreamOptions)],
@@ -35,9 +34,7 @@ pub fn open_shared_lanes<G: Gpu>(
     }
     let names: Vec<&str> = lanes.iter().map(|(name, _)| *name).collect();
     let options: Vec<StreamOptions> = lanes.iter().map(|(_, options)| *options).collect();
-    let streams = gpu.open_lanes_at(LaneId(0), &names, &options)?;
-    let handles = streams.iter().map(Stream::shared).collect();
-    drop(streams);
+    let handles = gpu.open_shared_lanes_at(LaneId(0), &names, &options)?;
     let pool = Arc::new(LanePool::typed(handles)?);
     let queues = pool.as_queues();
     Ok(SharedLanes { pool, queues })

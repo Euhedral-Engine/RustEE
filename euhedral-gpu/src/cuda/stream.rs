@@ -162,6 +162,7 @@ pub struct CudaQueue {
     /// Writer-prioritized gate allowing concurrent plain launches while serializing waits + graph
     /// launches and lent raw-stream library calls on `self.raw`.
     pub(crate) gate: SubmitGate,
+    shared_submission: bool,
 }
 
 // SAFETY: the stream handle belongs to the primary context and is usable from any thread with it current; everything
@@ -171,6 +172,16 @@ unsafe impl Send for CudaQueue {}
 unsafe impl Sync for CudaQueue {}
 
 impl CudaQueue {
+    pub(crate) fn check_shared_submission(&self) -> Result<(), GpuError> {
+        if self.shared_submission {
+            Ok(())
+        } else {
+            Err(GpuError::Invalid(
+                "owned CUDA stream queue supports queries only".into(),
+            ))
+        }
+    }
+
     /// The lane's own driver stream (test hook).
     #[cfg(feature = "test-hooks")]
     pub fn raw_stream_for_tests(&self) -> CuStream {
@@ -292,7 +303,7 @@ impl Timeline for CudaQueue {
     }
 
     fn control(&self) -> Option<&dyn LaneControl> {
-        Some(self)
+        self.shared_submission.then_some(self)
     }
 
     fn failure_domain(&self) -> Option<Arc<FailureDomain>> {
@@ -332,6 +343,7 @@ impl CudaStream {
         first: LaneId,
         names: &[&str],
         options: &[StreamOptions],
+        shared_submission: bool,
     ) -> Result<Vec<CudaStream>, GpuError> {
         let first = usize::from(first.0);
         if names.is_empty() || first + names.len() > 64 {
@@ -393,6 +405,7 @@ impl CudaStream {
                     raw,
                     lanes: lanes.clone(),
                     gate: SubmitGate::new(),
+                    shared_submission,
                 }),
                 shadow: None,
                 retire: Retirements::default(),

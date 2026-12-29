@@ -227,14 +227,17 @@ fn retirements_behind_a_trapping_kernel_deliver_device_error_once_without_hangin
         })
         .unwrap();
 
-    // Arm all three retirement paths while the kernel is held before the trap:
+    // Arm both owned retirement paths while the kernel is held before the trap:
     // 1. Owned stream slot (`Stream::arm_retirement_into`)
-    // 2. Shared lane slot (`LaneControl::notify_retired`)
-    // 3. Owned stream continuation (`retire_into`), which also yields a ticket to confirm
+    // 2. Owned stream continuation (`retire_into`), which also yields a ticket to confirm
     let owned_slot = Arc::new(RetireSlot::new());
     stream.arm_retirement_into(&owned_slot).unwrap();
     let slot = Arc::new(RetireSlot::new());
-    lane.notify_retired(&slot).unwrap();
+    assert!(matches!(
+        lane.notify_retired(&slot),
+        Err(ControlError::Invalid(_))
+    ));
+    assert_eq!(slot.status(), None);
     retirer.arm(streams.remove(0));
 
     // Confirm the kernel is live on the GPU, then release it so `asm("trap;");` faults the context.
@@ -255,13 +258,12 @@ fn retirements_behind_a_trapping_kernel_deliver_device_error_once_without_hangin
         settled.extend(retirer.settled());
         let continuation_done = !settled.is_empty();
         let owned_done = owned_slot.status().is_some();
-        let slot_done = slot.status().is_some();
-        if continuation_done && owned_done && slot_done {
+        if continuation_done && owned_done {
             break;
         }
         assert!(
             wait_retired.elapsed() < HANG_GUARD,
-            "retirement behind trapping kernel hung (continuation={continuation_done}, owned slot={owned_done}, lane slot={slot_done})"
+            "retirement behind trapping kernel hung (continuation={continuation_done}, owned slot={owned_done})"
         );
         thread::sleep(Duration::from_millis(1));
     }
@@ -282,7 +284,6 @@ fn retirements_behind_a_trapping_kernel_deliver_device_error_once_without_hangin
 
     let (mut stream, ticket) = settled.remove(0);
     let owned_status = owned_slot.status().expect("the owned slot was filled");
-    let slot_status = slot.status().expect("shared lane RetireSlot was filled");
 
     assert!(!ticket.ok(), "the ticket must carry an error");
     assert_ne!(
@@ -294,11 +295,6 @@ fn retirements_behind_a_trapping_kernel_deliver_device_error_once_without_hangin
         owned_status,
         ticket.status(),
         "both owned retirements behind the same fault must carry the same driver status"
-    );
-    assert_eq!(
-        slot_status,
-        ticket.status(),
-        "shared lane RetireSlot must carry the same driver fault status"
     );
     let fault_code = ticket.status();
 
@@ -318,13 +314,6 @@ fn retirements_behind_a_trapping_kernel_deliver_device_error_once_without_hangin
         "expected GpuError::Fault for code {fault_code}, got {cause:?}"
     );
     assert_eq!(confirmed, Some(GpuError::Poisoned(Box::new(cause))));
-    assert!(
-        matches!(
-            lane.confirm_retired(slot_status),
-            Some(ControlError::Failed(_))
-        ),
-        "shared lane confirm_retired must report the device fault"
-    );
     streams.push(stream);
 
     eprintln!(

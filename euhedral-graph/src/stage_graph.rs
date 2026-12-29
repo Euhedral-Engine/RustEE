@@ -3321,10 +3321,12 @@ impl<Q: Send + Sync + 'static, L: Timeline + ?Sized + 'static> Run<Q, L> {
     /// control, the home lane.
     fn choose_retire_lane(&self, used: u64) -> LaneId {
         let home = self.home();
-        if self.hooks_may_enqueue() || used & (1u64 << home.0) != 0 {
+        let lanes = &self.core.runtime.lanes;
+        if (self.hooks_may_enqueue() || used & (1u64 << home.0) != 0)
+            && lanes.lane_unchecked(home).control().is_some()
+        {
             return home;
         }
-        let lanes = &self.core.runtime.lanes;
         let mut rest = used;
         while rest != 0 {
             let lane = rest.trailing_zeros() as u16;

@@ -125,6 +125,7 @@ impl Lane for CudaQueue {
         &self,
         f: impl FnOnce(&mut CudaLaneEnqueue<'_>) -> Result<R, GpuError>,
     ) -> Result<R, GpuError> {
+        self.check_shared_submission()?;
         self.gpu.poison.check()?;
         let _c = self.gpu.device().enter().map_err(from_cuda)?;
         f(&mut CudaLaneEnqueue::new(self, None))
@@ -135,6 +136,7 @@ impl Lane for CudaQueue {
         hold: &mut GraphHold,
         f: impl FnOnce(&mut CudaEnqueue<'_>) -> Result<R, GpuError>,
     ) -> Result<R, GpuError> {
+        self.check_shared_submission()?;
         self.gpu.poison.check()?;
         let _c = self.gpu.device().enter().map_err(from_cuda)?;
         f(&mut CudaEnqueue::on_lane(&self.gpu, self, None, hold))
@@ -145,6 +147,7 @@ impl Lane for CudaQueue {
         waits: &[Marker],
         f: impl FnOnce(&mut CudaLaneEnqueue<'_>) -> Result<R, GpuError>,
     ) -> Result<(R, Marker), GpuError> {
+        self.check_shared_submission()?;
         self.gpu.poison.check()?;
         for &marker in waits {
             self.validate_wait(marker)?;
@@ -168,6 +171,7 @@ impl Lane for CudaQueue {
     }
 
     fn mark(&self) -> Result<Marker, GpuError> {
+        self.check_shared_submission()?;
         let _c = self.gpu.device().enter().map_err(from_cuda)?;
         self.mark_now()
     }
@@ -175,6 +179,7 @@ impl Lane for CudaQueue {
 
 impl LaneControl for CudaQueue {
     fn await_marker(&self, marker: Marker) -> Result<(), ControlError> {
+        self.check_shared_submission().map_err(control_error)?;
         let _c = self
             .gpu
             .device()
@@ -185,6 +190,7 @@ impl LaneControl for CudaQueue {
     }
 
     fn notify_retired(&self, slot: &Arc<RetireSlot>) -> Result<(), ControlError> {
+        self.check_shared_submission().map_err(control_error)?;
         self.gpu.poison.check().map_err(control_error)?;
         let _c = self
             .gpu

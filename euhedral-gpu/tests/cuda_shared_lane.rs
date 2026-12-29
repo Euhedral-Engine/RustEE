@@ -25,12 +25,13 @@ use euhedral_data_structures::queues::{Consumer, MpmcQueue, Multi, Producer};
 use euhedral_data_structures::sync::ClaimCell;
 use euhedral_gpu::cuda::{CudaKernel, CudaQueue};
 use euhedral_gpu::{
-    Args, GpuError, Lane, LaneEnqueue, LaneStream, Launch, Module, SharedLanes, StreamOptions,
-    open_shared_lanes,
+    Args, Gpu, GpuError, GraphHold, Lane, LaneEnqueue, LaneStream, Launch, Module, SharedLanes,
+    Stream, StreamOptions, open_shared_lanes,
 };
 use euhedral_graph::{
-    Clock, DEFAULT_RETRY_BACKSTOP, EdgeKind, GraphRuntime, LaneControl, LaneId, QuantumOutcome,
-    RetireSlot, Stage, StageCx, StageError, StageGraph, StageGraphSpec, StageSpec, Submitted,
+    Clock, ControlError, DEFAULT_RETRY_BACKSTOP, EdgeKind, GraphRuntime, LaneControl, LaneId,
+    QuantumOutcome, RetireSlot, Stage, StageCx, StageError, StageGraph, StageGraphSpec, StageSpec,
+    Submitted, Timeline,
 };
 
 fn lanes(gpu: &Arc<euhedral_gpu::cuda::CudaGpu>, count: usize) -> SharedLanes<CudaQueue> {
@@ -40,6 +41,55 @@ fn lanes(gpu: &Arc<euhedral_gpu::cuda::CudaGpu>, count: usize) -> SharedLanes<Cu
         .map(|name| (*name, StreamOptions::default()))
         .collect();
     open_shared_lanes(gpu, &specs).unwrap()
+}
+
+#[test]
+fn owned_stream_handles_only_query_while_shared_lanes_submit() {
+    let Some(gpu) = gpu() else { return };
+    let (_, mut streams) = gpu
+        .open_lanes(&["owned"], StreamOptions::default())
+        .unwrap();
+    let mut stream = streams.pop().unwrap();
+    let query = stream.shared();
+    assert!(query.control().is_none());
+    assert!(stream.queue().control().is_none());
+    let marker = stream.mark().unwrap();
+    let slot = Arc::new(RetireSlot::new());
+    let mut hold = GraphHold::default();
+    assert_eq!(query.issued(), marker.value);
+    assert!(matches!(
+        query.submit(|_| panic!("owned query ran submission")),
+        Err::<(), _>(GpuError::Invalid(_))
+    ));
+    assert!(matches!(
+        query.submit_held(&mut hold, |_| panic!("owned query ran held submission")),
+        Err::<(), _>(GpuError::Invalid(_))
+    ));
+    assert!(matches!(
+        query.submit_marked_after(&[], |_| panic!("owned query ran marked submission")),
+        Err::<((), _), _>(GpuError::Invalid(_))
+    ));
+    assert!(matches!(query.mark(), Err(GpuError::Invalid(_))));
+    assert!(matches!(
+        query.await_marker(marker),
+        Err(ControlError::Invalid(_))
+    ));
+    assert!(matches!(
+        query.notify_retired(&slot),
+        Err(ControlError::Invalid(_))
+    ));
+    assert!(matches!(
+        gpu.record_on(&[&query], &mut hold, |_| panic!("owned query ran capture")),
+        Err(GpuError::Invalid(_))
+    ));
+    drop(stream);
+    assert!(query.control().is_none());
+    assert_eq!(query.completed(), marker.value);
+
+    let shared = lanes(&gpu, 1);
+    let lane = shared.pool.lane(LaneId(0)).unwrap();
+    assert!(lane.control().is_some());
+    assert_eq!(lane.mark().unwrap().value, 1);
 }
 
 /// Sixteen workers submit increments and marks to one lane at once. Every marker is distinct, the numbers are
