@@ -232,6 +232,7 @@ impl TaggedHead {
     ) -> (tracked changed: (ChainStorage::state, HeldActors, ChainEditResult, TaggedActorEffect))
         requires
             self.wf(), in_range(expected, self.capacity()),
+            matches!(edit, ChainEdit::Detach) ==> expected as u32 != END,
             published.contains(caller), published.contains(loaded),
             stored.instance_id() == self.chain_storage@.id(), stored.value().is_some(),
             stored.value().unwrap().valid(self.directory(), loaded),
@@ -258,6 +259,11 @@ impl TaggedHead {
             changed.1.0 == actors.0 && changed.1.1.instance_id() == actors.1.instance_id(),
             changed.1.1.roster().is_some(), changed.1.1.lease().is_none(),
             changed.1.1.closure() == actors.1.closure(),
+            ({
+                let before = actors.1.roster().unwrap().2.value().transfers;
+                let after = changed.1.1.roster().unwrap().2.value().transfers;
+                if matches!(edit, ChainEdit::Preserve) { before == after } else { before < after }
+            }),
             {
                 let chain = changed.0.value().unwrap();
                 let roster = changed.1.1.roster().unwrap();
@@ -598,6 +604,8 @@ impl TaggedHead {
             self.wf(), self.selected(expected, *earlier, old(vs)@),
             in_range(new, self.capacity()),
             valid_step(self.banks(), expected, new, input),
+            matches!(edit, ChainEdit::Preserve) ==> tag(expected) == FROZEN || tag(new) == COHORT,
+            matches!(edit, ChainEdit::Detach) ==> expected as u32 != END,
             input.is_some() ==> acquired(input.unwrap().value().2, old(vs)@),
             actor_edit.accepts(edit, self.actor_registration().0, self.capacity(), self.namespace(), new as u32),
             dependency.is_some() ==> self.valid_dependency(expected, dependency.unwrap()),
@@ -758,6 +766,7 @@ impl TaggedHead {
                             returned = None;
                         }
                         ThreadView::contains_strict_contains(step.store_message_view, step.load_message_view);
+                        let former_transfers = actors.1.roster().unwrap().2.value().transfers;
                         let tracked (next_chain, next_actors, chain_effect, roster_effect) =
                             self.apply_replacement(expected, new, last + 1, caller, step.load_message_view,
                                 step.store_message_view, edit, actor_edit, stored, actors, credit);
@@ -794,6 +803,8 @@ impl TaggedHead {
                         selectors::certify(mark, first, before, pt, step, caller, vs@);
                         selectors::remember(previous, self.loc(), last + 1, mark, true);
                         turns::append(previous, before, pt, first, last, mark, true);
+                        super::transfer_mark(previous_mark, mark, former_transfers,
+                            actors.1.roster().unwrap().2.value().transfers);
                         let known = generations(recent);
                         tags::new_stamp(previous, before.hist(), last, old_known, mark, known);
                         tags::append_valid(previous, before.hist(), last, old_known, mark, step.store_message_view, known, true);

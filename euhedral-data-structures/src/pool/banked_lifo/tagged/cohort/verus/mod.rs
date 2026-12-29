@@ -365,6 +365,8 @@ pub(in crate::pool::banked_lifo::tagged) proof fn advance_cohort(
         cohort_valid(key, (*after, *final(held))),
         last_of(before, key.8) == step.load_timestamp,
         last_of(*after, key.8) == step.load_timestamp + 1,
+        super::super::cohort_changes(key.8, *after) == super::super::cohort_changes(key.8, before)
+            + if current != next { 1nat } else { 0nat },
         final(held).0 == old(held).0,
         observed.0.instance_id() == roots.id() && observed.0.key() == step.load_timestamp,
         observed.1.instance_id() == roots.id() && observed.1.key() == step.load_timestamp + 1,
@@ -398,6 +400,7 @@ pub(in crate::pool::banked_lifo::tagged) proof fn advance_cohort(
     let last = last_of(before, first);
     advance(before, *after, first, last, current, next, step);
     last_is_unique(*after, first, last + 1);
+    super::super::turns::extend_history(before, *after, first, last);
     ThreadView::contains_strict_contains(step.store_message_view, step.load_message_view);
     if held.1 == preceding.1 {
         held.1.value().forward(step.load_message_view, step.store_message_view);

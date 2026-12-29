@@ -118,6 +118,8 @@ proof fn finish_handoff(
         output.0.1.value().inline_tip == held.1.value().inline_tip,
         output.0.0.0.value().unwrap().available_order() == held.0.0.value().unwrap().available_order(),
         output.0.0.0.value().unwrap().unreserved() == held.0.0.value().unwrap().unreserved(),
+        output.0.0.0.value().unwrap().order().len() <= held.0.0.value().unwrap().order().len(),
+        output.0.1.value().closure == held.1.value().closure,
         FieldsPred::inv(field_key, output.1),
         output.1.0.0 == fields.0.0,
         FieldsPred::writer(output.1) == FieldsPred::writer(fields),

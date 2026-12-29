@@ -2,6 +2,8 @@
 //! Shared tagged-head state and construction.
 
 #[cfg(verus_keep_ghost)]
+use super::banks::turns::HeadChanges;
+#[cfg(verus_keep_ghost)]
 use super::banks::{selectors, turns};
 #[cfg(verus_keep_ghost)]
 use super::dispatch::{OrderObservation, RosterAccess, slot_attachment};
@@ -137,6 +139,42 @@ proof fn register_top(
     }
 }
 
+/// Freezing spends the second unit of a positive transfer in advance.
+/// Reopening spends it by dropping the frozen flag. A handoff to the
+/// permanent cohort needs at most one more selector change.
+spec fn charged_mark(mark: HeadMark, transfers: nat) -> bool {
+    turns::rank(mark) + (if tag(mark.word) == FROZEN { 1nat } else { 0nat })
+        <= 2 * transfers + (if tag(mark.word) == COHORT { 1nat } else { 0nat })
+}
+
+proof fn transfer_mark(prior: HeadMark, mark: HeadMark, before: nat, after: nat)
+    requires
+        charged_mark(prior, before), turns::rank(mark) == turns::rank(prior) + 1,
+        tag(prior.word) != COHORT, before <= after,
+        tag(prior.word) == FROZEN ==> tag(mark.word) != FROZEN,
+        before == after ==> tag(prior.word) == FROZEN || tag(mark.word) == COHORT,
+    ensures charged_mark(mark, after),
+{}
+
+/// Count value changes. A zero RMW still appends a timestamp but
+/// spends none of the allowance for changing the head.
+spec fn cohort_changes(first: nat, point: AtomicPointsTo<u64>) -> nat {
+    selectors::changes(point.hist(), first, last_of(point, first)).len()
+}
+
+/// The activated chain contributes at most capacity slots. Admissions
+/// spend an available actor without fixing a physical tip. A later
+/// physical removal consumes one chain element and clearing consumes
+/// the closed root. Either step can be performed after a pause.
+spec fn charged_cohort(key: Key, state: CohortState, transfers: nat) -> bool {
+    let (point, ((stored, started), records)) = state;
+    let changes = cohort_changes(key.8, point);
+    &&& started.value().is_none() ==> changes == 0
+    &&& started.value().is_some() ==> changes + stored.value().unwrap().order().len()
+        + (if records.value().closure.is_some() { 1nat } else { 0nat })
+        <= key.2 as nat + 1 + 2 * transfers
+}
+
 struct TagPred;
 
 impl InvariantPredicate<Key, Contents> for TagPred {
@@ -150,10 +188,12 @@ impl InvariantPredicate<Key, Contents> for TagPred {
         &&& selectors::physical(history, key.1, last)
         &&& selectors::issued(ledger.value(), key.0)
         &&& turns::ranked(ledger.value(), history, key.1, last)
+        &&& charged_mark(ledger.value().marks[last], actors.2.value().transfers)
         &&& tags::covers_updates(history, history.thread_view(last))
         &&& ledger.instance_id() == key.4
         &&& stored.instance_id() == key.6
         &&& cohort_valid(key, cohort)
+        &&& charged_cohort(key, cohort, actors.2.value().transfers)
         &&& held_actors.0.id() == key.16.2 && held_actors.1.instance_id() == key.16.2
         &&& held_actors.1.roster().is_some()
         &&& held_actors.1.closing_at(cohort.0, cohort_encoding(key.2), last_of(cohort.0, key.8))
@@ -471,6 +511,46 @@ impl TaggedHead {
 }
 
 impl TaggedHead {
+    pub(super) proof fn progress(
+        tracked &self, tracked mark: &MarkObservation, retries: (nat, nat, nat),
+        tracked active: &super::dispatch::progress::InvocationRight,
+        tracked credit: OpenInvariantCredit,
+    ) -> (sample: HeadChanges)
+        requires
+            self.wf(), mark.instance_id() == self.history_id(),
+            retries.2 == turns::rank(mark.element().1), retries.0 + retries.1 <= retries.2, retries.2 > 0,
+            active.instance_id() == self.actor_registration().0, active.value().result.is_none(),
+        ensures
+            sample.selector.loc() == self.loc(), sample.root.loc() == self.cohort_loc(),
+            (sample.catalog, sample.ordinal) == self.actor_registration(),
+            sample.charged(self.capacity() as nat), sample.invocation == active.key(),
+            sample.retries == retries,
+        opens_invariants [self.namespace()]
+    {
+        let key = self.invariant@.constant();
+        let result;
+        open_atomic_invariant_in_proof!(credit => self.invariant.borrow().inner() => contents => {
+            let tracked (((point, (((_, _), ledger), _)), (root, _)), (storage, stored)) = &contents;
+            let tracked actors = storage.read(stored);
+            let (at, seen) = mark.element();
+            self.stamp_log.borrow().observed(at, seen, ledger, mark);
+            let counts = actors.0.at_head(&actors.2, active);
+            let last = last_of(*point, key.1);
+            reveal(turns::ranked);
+            assert(point.hist().contains_timestamp(at));
+            assert(ledger.value().marks.dom().contains(last));
+            assert(turns::follows(seen, ledger.value().marks[last]));
+            result = HeadChanges {
+                selector: *point, first: key.1, root: *root, initial: key.8,
+                catalog: actors.0.id(), ordinal: actors.2.key(),
+                transfers: actors.2.value().transfers, retries, invocation: active.key(), calls: counts,
+            };
+            assert(result.edits() == turns::rank(ledger.value().marks[last]));
+            assert(result.charged(key.2 as nat));
+        });
+        result
+    }
+
     pub(super) closed spec fn wf(&self) -> bool {
         &&& self.invariant@.constant().0 == self.atomic.loc()
         &&& self.invariant@.constant().3 == (self.models@.0.id(), self.models@.1.id())
@@ -663,6 +743,7 @@ impl TaggedHead {
                 turns::initial(ledger.value(), pt.hist(), time);
                 assert(contiguous(cohort_point.hist(), cohort_first, cohort_first));
                 last_is_unique(cohort_point, cohort_first, cohort_first);
+                assert(selectors::changes(cohort_point.hist(), cohort_first, cohort_first) =~= Set::empty());
                 chain.publish_top(directory, pt.hist().thread_view(time));
                 assert forall|at: nat| #[trigger] ledger.value().marks.dom().contains(at) implies
                     publication_in(directory, ledger.value().marks[at].word as u32, ledger.value().marks[at].successor) by {

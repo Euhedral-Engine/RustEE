@@ -6,10 +6,11 @@ use super::selectors::{self, Edits, History, changes};
 use crate::pool::banked_lifo::cohort_admission::proof::verus::system::outstanding;
 use crate::pool::banked_lifo::fast::FastHead;
 use crate::pool::banked_lifo::trusted::gate_model::{BankSwitch, HeadLoss, SwitchAttempt};
+use crate::pool::banked_lifo::trusted::slot_actors::TransferCounts;
 use crate::pool::banked_lifo::trusted::tags::LatestSample;
 use crate::pool::banked_lifo::trusted::tags::MarkObservation;
 use crate::pool::banked_lifo::trusted::tags::{self, HeadMark, TagHistory};
-use crate::pool::trusted::history::contiguous;
+use crate::pool::trusted::history::{contiguous, last_of};
 use euhedral_weak_memory::atomic_weak::{AtomicPointsTo, group_view_history, store_insert_history};
 use euhedral_weak_memory::thread_view::ThreadView;
 use vstd::cell::CellId;
@@ -19,6 +20,58 @@ use vstd::tokens::InstanceId;
 verus! {
 
 broadcast use group_view_history;
+
+/// Both words and the actor catalog read under one head guard.
+/// Counts cover the complete histories through this observation.
+pub ghost struct HeadChanges {
+    pub selector: AtomicPointsTo<u64>,
+    pub first: nat,
+    pub root: AtomicPointsTo<u64>,
+    pub initial: nat,
+    pub catalog: InstanceId,
+    pub ordinal: nat,
+    pub transfers: nat,
+    pub retries: (nat, nat, nat),
+    pub invocation: nat,
+    pub calls: TransferCounts,
+}
+
+impl HeadChanges {
+    /// Positions are physical store timestamps. A same-word RMW
+    /// still has a timestamp but contributes no value change.
+    pub open spec fn changed(point: AtomicPointsTo<u64>, first: nat) -> Set<nat> {
+        let history = point.hist();
+        Set::<nat>::range(first + 1, last_of(point, first) + 1)
+            .filter(|at: nat| history.value((at-1) as nat) != history.value(at))
+    }
+
+    pub open spec fn edits(self) -> nat {
+        Self::changed(self.selector, self.first).len()
+    }
+
+    pub open spec fn root_edits(self) -> nat {
+        Self::changed(self.root, self.initial).len()
+    }
+
+    pub open spec fn charged(self, capacity: nat) -> bool {
+        &&& contiguous(self.selector.hist(), self.first, last_of(self.selector, self.first))
+        &&& contiguous(self.root.hist(), self.initial, last_of(self.root, self.initial))
+        &&& self.calls.bounded() && self.calls.unfinished > 0 && self.invocation < self.calls.entered
+        &&& self.transfers <= self.calls.published + self.calls.withdrawn
+        &&& self.edits() <= 2 * self.transfers + 1
+        &&& self.retries.0 + self.retries.1 <= self.retries.2
+        &&& 0 < self.retries.2 <= self.edits()
+        &&& self.root_edits() <= capacity + 1 + 2 * self.transfers
+    }
+
+    /// An unlimited number of head changes cannot be explained by
+    /// keeping a bounded number of callers in flight.
+    pub proof fn force_returns(self, capacity: nat, width: nat, limit: nat)
+        requires self.charged(capacity), self.calls.unfinished <= width,
+        ensures self.edits() + self.root_edits() > capacity + 2 + 8 * (self.calls.startup + width + limit)
+            ==> self.calls.returned > limit,
+    {}
+}
 
 #[verifier::opaque]
 pub(in crate::pool::banked_lifo) open spec fn rank(mark: HeadMark) -> nat {
@@ -62,14 +115,14 @@ pub(in crate::pool::banked_lifo) open spec fn ranked(
 
 pub(in crate::pool::banked_lifo) proof fn initial(log: TagHistory, h: History, first: nat)
     requires log.marks.dom() == set![first], log.marks[first].publication.is_none(),
-    ensures ranked(log, h, first, first),
+    ensures ranked(log, h, first, first), rank(log.marks[first]) == 0,
 {
     reveal(ranked);
     reveal(rank);
     assert(changes(h, first, first) =~= Set::empty());
 }
 
-proof fn extend_history(
+pub(in crate::pool::banked_lifo) proof fn extend_history(
     prior: AtomicPointsTo<u64>, next: AtomicPointsTo<u64>, first: nat, last: nat,
 )
     requires

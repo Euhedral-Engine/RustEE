@@ -505,6 +505,47 @@ the admission that reserves a quantity. The later tip removal is a
 separate physical update. An intervening push can change which item
 the successful pop removes.
 
+## Physical changes on one head
+
+At a read under the [head guard](../../src/pool/banked_lifo/tagged.rs),
+let `T` be this head's publications plus withdrawals and `C` its
+capacity. The head keeps its own transfer count beside its roster.
+The catalog checks that `T` does not exceed its aggregate transfers.
+The two physical histories count changes of value. A same-word
+update still extends the history but spends no change allowance.
+
+The selector changes at most `2 * T + 1` times. Each installation,
+pop or positive detach pays for its own change. If the change
+freezes the selector, one unit remains for reopening the bank.
+A switch to permanent cohort mode can spend one extra unit.
+A worker paused at the freeze does not need to run again.
+
+The cohort word changes at most `C + 1 + 2 * T` times. Starting the
+cohort spends at most one change and carries at most `C` physical
+links. A push can pay for both a changed root and a new link.
+An admission or drain can pay for a changed count and a closure.
+Each successful physical removal spends a link. Clearing a root
+spends a closure. Moving a detached chain out of the root preserves
+the bound. The payment for admission does not identify a later tip.
+
+Both [free-index](../../src/pool/free_index_stack.rs) and
+[size-class](../../src/pool/size_class_pool/dispatch.rs) publications
+retain the selector stamp used on the actual path. This stamp is
+either the installing update or the switch observed on the way to
+the cohort. The read recognizes that stamp in the selector history
+and can include subsequent changes by peers. It takes place while
+the caller is still unfinished. A successful size-class push
+separately reads the catalog after recording its response.
+
+With at most `W` pending calls, more than
+`C + 2 + 8 * (S + W + d)` changes across the two words of this head
+imply more than `d` responses in the catalog. This implication uses
+the histories at the guard and the actual catalog entries. Several
+workers can lose to one change. They cannot independently count it
+as several physical updates.
+
+## From changing words to completed operations
+
 Supply every relevant public and inner entry, its actual owner and
 return clock, and all physical receipts through the cutoff, including
 unfinished attempts. The projection checks distinct public hosts and

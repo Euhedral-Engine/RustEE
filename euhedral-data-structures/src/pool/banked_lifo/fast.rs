@@ -493,6 +493,8 @@ impl FastHead {
             -> replaced: Tracked<(Option<TaggedMutation>, ChainEditResult, TaggedActorEffect, Option<Closure>, Ghost<Option<super::banks::readers::Miss>>, MarkObservation)>
         requires
             self.wf(), tag(expected) < FROZEN, slot == END || slot < self.capacity(),
+            !matches!(edit, ChainEdit::Preserve),
+            matches!(edit, ChainEdit::Detach) ==> expected as u32 != END,
             self.tagged.selected(expected, *earlier, old(vs)@),
             actor_edit.accepts(edit, self.tagged.actor_registration().0, self.capacity(), self.tagged.namespace(), slot),
             dependency.is_some() ==> self.tagged.valid_dependency(expected, dependency.unwrap()),

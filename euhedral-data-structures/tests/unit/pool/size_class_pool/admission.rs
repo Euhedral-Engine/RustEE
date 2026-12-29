@@ -402,6 +402,9 @@ pub(super) fn paused_checkout_publishes_above_the_intervening_push(
         completed.overlap(pool.slot_actor_id(), peer.key(), prior, Some(idx), 1);
         let ghost (id, clock, counts) = completed.counts();
         assert(prior < id < clock);
+        let ghost sample = completed.head().unwrap();
+        assert(sample.invocation == id && sample.ordinal == 0);
+        assert(sample.calls.unfinished > 0 && sample.charged(cap as nat));
         assert(counts.bounded() && counts.unfinished > 0 && counts.returned > 0 && counts.published >= 1);
         assert(completed.pending_slot(prior) == Some(idx));
         let tracked resumed = right.resume();
@@ -417,7 +420,7 @@ pub(super) fn paused_checkout_publishes_above_the_intervening_push(
     {
         proof_with! {
             Ghost(cap), Ghost(base), Tracked(&mut view), Tracked(&startup),
-            Tracked(&mut left), Tracked(checkout) => Tracked(posted)
+            Tracked(&mut left), Tracked(checkout), Tracked(&resumed) => Tracked(posted)
         }
         pool.publish(0, idx, first);
     }

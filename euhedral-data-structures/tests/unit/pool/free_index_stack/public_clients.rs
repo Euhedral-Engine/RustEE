@@ -87,7 +87,15 @@ pub(super) fn private_empty_word_boundary_reuse()
         assert(bottom);
         stack.account_selector_change(3, prior, view@, accepted);
         let omitted = stack.count_selector(3, prior, view@, accepted);
+        let ghost sample = accepted.head().unwrap();
+        assert(sample.edits() > 0 && sample.invocation < sample.calls.entered);
+        assert(sample.selector.loc() == stack.identity().0 && sample.root.loc() == stack.cohort_location());
+        sample.force_returns(70, sample.calls.unfinished, sample.calls.returned);
+        assert(sample.edits() + sample.root_edits()
+            <= 72 + 8 * (sample.calls.startup + sample.calls.unfinished + sample.calls.returned));
         let (switches, losses, total) = stack.selector_retries(accepted);
+        assert(sample.retries == (switches, losses, total));
+        assert(switches + losses <= total <= sample.edits());
         assert(total > 0);
         assert(switches + losses <= total);
         assert(total <= 3 || omitted.is_some());

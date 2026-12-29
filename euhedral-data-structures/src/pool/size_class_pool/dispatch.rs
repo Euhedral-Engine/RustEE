@@ -65,6 +65,13 @@ impl<const CLASSES: usize> SizeClassPool<CLASSES> {
         (launched, SlotCheckout { lease, link, actors: SlotActors { actor, raw: actors.raw } })
     }
 
+    /// Location of the class's physical rollover word.
+    pub closed spec fn class_cohort(&self, class: nat) -> vstd::cell::CellId
+        recommends class < CLASSES,
+    {
+        self.head_at(class).cohort_location()
+    }
+
     /// A fixed upper bound on initialization credits for this catalog.
     pub closed spec fn startup_limit(&self) -> nat {
         self.lifo.slot_head_count() * (self.lifo.slot_actor_capacity() as nat)
@@ -243,6 +250,14 @@ impl<const CLASSES: usize> SizeClassPool<CLASSES> {
                     &&& pub_rec.valid()
                     &&& pub_rec.pool_id() == self.vault_id()
                     &&& pub_rec.slot() == idx
+                    &&& pub_rec.head().is_some()
+                    &&& {
+                        let sample = pub_rec.head().unwrap();
+                        &&& sample.catalog == self.slot_actor_id() && sample.ordinal == class
+                        &&& sample.selector.loc() == self.class_head_identity(class as nat).0 && sample.root.loc() == self.class_cohort(class as nat)
+                        &&& sample.charged(self.slots() as nat)
+                        &&& sample.invocation == pub_rec.counts().0
+                    }
                     &&& (idx as nat) < self.slots()
                     &&& pub_rec.class() == class
                     &&& pub_rec.value() == value
@@ -311,7 +326,7 @@ impl<const CLASSES: usize> SizeClassPool<CLASSES> {
         {
             proof_with! {
                 Ghost(max_entries), Ghost(base), Tracked(&mut *view), Tracked(startup),
-                Tracked(&mut *access), Tracked(checkout) => Tracked(pub_rec)
+                Tracked(&mut *access), Tracked(checkout), Tracked(&launched) => Tracked(pub_rec)
             }
             self.publish(class, idx, value);
         }
@@ -340,12 +355,14 @@ impl<const CLASSES: usize> SizeClassPool<CLASSES> {
             Tracked(view): Tracked<&mut ViewSeen>,
             Tracked(startup): Tracked<&SizeClassPoolInitial>,
             Tracked(access): Tracked<&mut SizeClassPoolAccess>,
-            Tracked(checkout): Tracked<SlotCheckout>
+            Tracked(checkout): Tracked<SlotCheckout>, Tracked(active): Tracked<&InvocationRight>
             -> pub_rec: Tracked<ValuePublication>
         requires
             class < CLASSES,
             self.ready(max_entries, base, old(view)@, *startup),
             self.slots.checked_out(idx, checkout, old(view)@),
+            active.instance_id() == self.slot_actor_id(), active.value().result.is_none(),
+            active.value().banked, active.value().slot == Some(idx),
             old(access).valid(),
             old(access).vault_id() == self.vault_id(),
             old(access).roster_id() == self.slot_actor_id(),
@@ -359,6 +376,14 @@ impl<const CLASSES: usize> SizeClassPool<CLASSES> {
             pub_rec@.slot() == idx,
             pub_rec@.class() == class,
             pub_rec@.value() == value,
+            pub_rec@.head().is_some(),
+            ({
+                let sample = pub_rec@.head().unwrap();
+                &&& sample.catalog == self.slot_actor_id() && sample.ordinal == class
+                &&& sample.selector.loc() == self.class_head_identity(class as nat).0 && sample.root.loc() == self.class_cohort(class as nat)
+                &&& sample.charged(self.slots() as nat)
+                &&& sample.invocation == active.key()
+            }),
             old(access).predecessor() == final(access).predecessor(),
             old(access).held_slot() == final(access).held_slot(),
             old(access).pending() == final(access).pending(),
@@ -394,18 +419,23 @@ impl<const CLASSES: usize> SizeClassPool<CLASSES> {
             ThreadView::contains_refl(after_write);
             let tracked held = (link, actors.actor, actors.raw);
             ThreadView::contains_trans(after_write, before_view, startup.head_view(class as nat));
-            let ghost pushed;
+            let tracked pushed;
         }
         {
             proof_with! {
                 Tracked(&mut *view), Ghost(class_link_namespace(base)),
                 Ghost(startup.head_view(class as nat)), Tracked(startup.borrow_banked()),
                 Tracked(startup.borrow_actor_census()), Tracked(held),
-                Tracked(&mut roster_access) => Ghost(pushed)
+                Tracked(&mut roster_access) => Tracked(pushed)
             }
             self.lifo.push(head, idx);
         }
         proof_decl! {
+            self.use_class_head(class as nat, base, head);
+            let ghost sample = head.progress(
+                &self.lifo, class_link_namespace(base), pushed.0@, &pushed.1, active, create_open_invariant_credit(),
+            );
+            let tracked pub_rec = pub_rec.sampled(sample);
             access.put_roster(roster_access);
             SizeClassPoolAccess::rebalance_after_push(
                 initial_access, *access, idx as nat, pub_rec.stamp(), class as nat, value,

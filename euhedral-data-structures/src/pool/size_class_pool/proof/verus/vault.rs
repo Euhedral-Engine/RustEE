@@ -19,7 +19,7 @@ use super::super::super::value_slots::{PublishedValue, ValueSlots};
 use super::custody::{PairChain, SlotPair, chain_values, successor};
 use super::vault_storage::vault_storage;
 use crate::pool::banked_lifo::dispatch::progress::{
-    Invocation, InvocationRight, Operation, TransferCounts, TransferSample,
+    HeadChanges, Invocation, InvocationRight, Operation, TransferCounts, TransferSample,
 };
 use crate::pool::banked_lifo::dispatch::{
     Balance, OrderObservation, OwnedChain, RosterAccess, RosterGroup, SlotAttachment, add, adjust,
@@ -669,12 +669,28 @@ proof fn seq_u32_to_nat_set_len(order: Seq<u32>, dom: Set<nat>)
 
 /// Persistent publication witness minted for each successful `SizeClassPool::push`.
 pub tracked struct ValuePublication {
+    ghost progress: Option<HeadChanges>,
     tracked response: Option<(SlotActorCatalog, Ghost<nat>, TransferSample)>,
     tracked instance: value_history::Instance,
     tracked record: value_history::records,
 }
 
 impl ValuePublication {
+    pub closed spec fn head(self) -> Option<HeadChanges> { self.progress }
+
+    pub(in crate::pool::size_class_pool) proof fn sampled(
+        tracked self, sample: HeadChanges,
+    ) -> (tracked observed: Self)
+        requires self.valid(),
+        ensures
+            observed.valid(), observed.slot() == self.slot(), observed.stamp() == self.stamp(),
+            observed.class() == self.class(), observed.value() == self.value(),
+            observed.pool_id() == self.pool_id(), observed.head() == Some(sample),
+    {
+        Self { progress: Some(sample), ..self }
+    }
+
+
     /// The ordinal and response clock describe this publication's
     /// caller. The transfer counts are from a subsequent read.
     pub closed spec fn counts(self) -> (nat, nat, TransferCounts) {
@@ -744,7 +760,7 @@ impl ValuePublication {
             let tracked observed = self.response.tracked_borrow();
             Some((observed.0.clone(), observed.1, observed.2.clone()))
         } else { None };
-        Self { response, instance: self.instance.clone(), record: self.record.clone() }
+        Self { progress: self.progress, response, instance: self.instance.clone(), record: self.record.clone() }
     }
 
     /// Two publication witnesses on the same pool with equal stamps agree on slot, class, and value.
@@ -825,7 +841,7 @@ impl WithdrawnEntry {
             pub_rec.class() == self.class(),
             pub_rec.value() == self.value(),
     {
-        ValuePublication { response: None, instance: self.instance.clone(), record: self.record.clone() }
+        ValuePublication { progress: None, response: None, instance: self.instance.clone(), record: self.record.clone() }
     }
 }
 
@@ -1211,7 +1227,7 @@ impl SizeClassPoolAccess {
         ensures
             posted.valid(), posted.slot() == publication.slot(), posted.stamp() == publication.stamp(),
             posted.class() == publication.class(), posted.value() == publication.value(),
-            posted.pool_id() == publication.pool_id(),
+            posted.pool_id() == publication.pool_id(), posted.head() == publication.head(),
             posted.counts().0 == done.key(), posted.counts().1 == done.value().result.unwrap().1,
             posted.witnessed(self.roster_id(), request, self.predecessor(), self.held_slot(),
                 self.changes()((publication.class() as nat, None))),
@@ -1224,6 +1240,7 @@ impl SizeClassPoolAccess {
         } else { done.snapshot(catalog) };
         let tracked ValuePublication { instance, record, .. } = publication;
         ValuePublication {
+            progress: publication.progress,
             response: Some((catalog.clone(), Ghost(done.key()), sample)),
             instance, record,
         }
@@ -1413,6 +1430,7 @@ impl SizeClassPoolAccess {
     pub closed spec fn order(self, class: nat) -> Seq<u32> {
         self.roster.order(class)
     }
+
 
     pub open spec fn ordered(self, class: nat) -> bool {
         let order = self.order(class);
@@ -2175,7 +2193,7 @@ impl ValueVault {
             };
             ticket = att_inst.attach(slot as nat, stamp, class as nat, published.view, &mut attached);
             store_inst.deposit_value(slot as nat, published, &mut resident, published);
-            pub_rec = ValuePublication { response: None, instance: hist_inst.clone(), record };
+            pub_rec = ValuePublication { progress: None, response: None, instance: hist_inst.clone(), record };
             state = ((att_inst, attached), ((hist_inst, (next_stamp, live)), (store_inst, resident)));
         });
         (ticket, pub_rec)

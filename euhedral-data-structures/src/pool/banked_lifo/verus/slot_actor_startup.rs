@@ -160,7 +160,7 @@ impl RosterStartup {
             result.1.instance_id() == catalog.id() && result.1.key() == ordinal,
             result.1.value().len() == 0,
             result.2.instance_id() == catalog.id(), result.2.key() == ordinal, result.2.value().is_none(),
-            result.0.value() == HeadRosterValue::bound(selector, Set::empty()),
+            result.0.value() == HeadRosterValue::bound(0, selector, Set::empty()),
             result.3.instance_id() == catalog.id(), result.3.count() == if full { catalog.capacity() as nat } else { 0nat },
     {
         let tracked right = self.heads.remove(ordinal);

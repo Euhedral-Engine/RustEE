@@ -539,6 +539,7 @@ impl TaggedHead {
                         assert(actors.1.roster().unwrap().1.dom().len() == next.0);
                         evidence = (comparison, None, retired, None, Some(effect), None, committed, Ghost(recovered_right), actor_effect, None, hold);
                         contents = ((tagged, (point, held)), actors);
+                        super::verus::comparison_history::charge_comparison(key, action, previous_contents, contents);
                         preserve_selector(key, previous_contents, contents);
                     } else {
                         assert(observed_message(records.value(), before, step.load_timestamp));
