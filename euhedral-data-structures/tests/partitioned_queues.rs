@@ -1128,3 +1128,42 @@ fn a_destructor_unwind_releases_every_partition_claim() {
     assert!(consumer.clear());
     assert!(queue.is_empty());
 }
+
+#[test]
+fn a_stateful_stop_sees_each_front_once_across_targeted_and_scanned_drains() {
+    macro_rules! check {
+        ($queue:ident) => {{
+            let (_queue, ref mut producer, ref mut consumer) =
+                $queue::<u64>::with_partitions_and_handles(2, 4);
+            for value in [10, 11, 12] {
+                producer.offer_to(0, value).unwrap();
+            }
+            producer.offer_to(1, 20).unwrap();
+
+            let mut checked = Vec::new();
+            let mut stop = |item: &u64| {
+                checked.push(*item);
+                matches!(checked.len(), 2 | 5)
+            };
+            let mut delivered = Vec::new();
+            let mut consume = |item| delivered.push(item);
+            assert_eq!(
+                consumer.drain_partition_while(0, &mut consume, &mut stop, 3),
+                Some(1)
+            );
+            assert_eq!(
+                consumer.drain_partition_while(0, &mut consume, &mut stop, 0),
+                Some(0)
+            );
+            assert_eq!(consumer.drain_while(consume, stop, 3), 2);
+            assert_eq!(checked, [10, 11, 11, 12, 20]);
+            assert_eq!(delivered, [10, 11, 12]);
+            assert_eq!(consumer.poll_partition(1), Some(20));
+        }};
+    }
+
+    check!(PartitionedSpscQueue);
+    check!(PartitionedMpscQueue);
+    check!(PartitionedSpmcQueue);
+    check!(PartitionedMpmcQueue);
+}

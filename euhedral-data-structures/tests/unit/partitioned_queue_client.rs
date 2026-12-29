@@ -1841,7 +1841,25 @@ fn a_targeted_stop_retains_the_visible_ticket_for_the_next_poll() {
         assert(retained.item() == 19 && retained.ticket() == 0);
         assert(visit.stopped == Some(19u64) && view@.contains(enq.published_view()));
         assert(consumer.live_consumers()[0] == original[0]);
-        let ghost parked = consumer.live_consumers()[1];
+        let tracked zero;
+        let ghost prior = consumer.live_consumers()[1];
+        let ghost prev = consumer.checkout_view();
+    }
+    let got = {
+        proof_with! { Tracked(&mut view), Tracked(&mut consume), Tracked(None) => (_, Tracked(zero)) }
+        consumer.drain_partition(1, |_item| {}, 0)
+    };
+    proof_decl! {
+        let tracked batch = zero.tracked_unwrap();
+        prior.spsc_attached_later(prev, batch.before);
+        let ghost next = consumer.live_consumers()[1];
+        assert(got == Some(0u64) && batch.items.len() == 0);
+        assert(prior.spsc_held_peek());
+        assert(next.spsc_attached_at(consumer.checkout_view()));
+        assert(next.spsc_held_peek());
+        assert(next.spsc_held_item() == prior.spsc_held_item());
+        assert(next.spsc_front_ready() && next.spsc_ticket() == retained.ticket());
+        let ghost parked = next;
         let ghost seen = consumer.checkout_view();
         let tracked polled;
     }
@@ -2142,6 +2160,28 @@ fn a_single_reader_can_recheck_a_stopped_publication_before_polling() {
         assert(count == Some(0u64));
         assert(visit.stopped == Some(42u64) && visit.stop.unwrap().position() == Some(0int));
         assert(parked.mp_held_peek() && parked.mp_consumed() == 0);
+        let ghost held = consumer;
+        let tracked zero;
+        let ghost prior = consumer.live_consumers()[1];
+        let ghost prev = consumer.checkout_view();
+    }
+    let got = {
+        proof_with! { Tracked(&mut view), Tracked(&mut consume), Tracked(None) => (_, Tracked(zero)) }
+        consumer.drain_partition(1, |_item| {}, 0)
+    };
+    proof_decl! {
+        let tracked batch = zero.tracked_unwrap();
+        prior.mp_attached_later(prev, batch.before);
+        let ghost next = consumer.live_consumers()[1];
+        assert(got == Some(0u64) && batch.items.len() == 0);
+        assert(prior.mp_held_peek());
+        assert(next.mp_attached_at(consumer.checkout_view()));
+        assert(next.mp_held_peek());
+        assert(next.mp_held_item() == prior.mp_held_item());
+        assert(next.mp_consumed() == 0 && next.mp_held_item() == Some(42u64));
+        consumer.same_partition_consumer(&held, 1);
+        next.same_handle_preserves_consumer(&parked, &queue.configured()[1]);
+        let ghost parked = next;
         let tracked second;
         let ghost after = view@;
         let ghost intermediate = consumer;

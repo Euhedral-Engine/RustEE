@@ -250,6 +250,7 @@ impl<T, S: SlotStorage<T>> PartitionBatch<T, S> {
                 &&& next.spsc_attached_at(self.after)
                 &&& next.spsc_registry() == prior.spsc_registry()
                 &&& next.spsc_ticket() == prior.spsc_ticket() + count as int
+                &&& (limit == 0 ==> next.spsc_front_preserved(prior))
                 &&& (limit > 0 && prior.spsc_front_ready() ==> count > 0 || self.stopped.is_some())
             })
         })
@@ -282,6 +283,7 @@ impl<T, S: SlotStorage<T>> PartitionBatch<T, S> {
                 (#[trigger] self.mp[i]).position() < (#[trigger] self.mp[j]).position())
             &&& (!C::MULTI ==> {
                 &&& next.mp_attached_at(self.after)
+                &&& (limit == 0 ==> next.mp_front_preserved(prior))
                 &&& (limit > 0 && prior.mp_held_peek() ==> count > 0 || self.stopped.is_some())
                 &&& next.mp_consumed() == prior.mp_consumed() + count as int
                 &&& (self.stopped.is_some() ==> next.mp_held_peek() && next.mp_held_item() == self.stopped)

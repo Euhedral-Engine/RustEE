@@ -3341,6 +3341,13 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                 &&& final(active).spsc.unwrap().held.is_none()
                 &&& !final(reader).unwrap()@.republished
             },
+            limit == 0 && !(self.consumer_mode() is BoundedMp) ==> {
+                &&& unified_front_ready(self, *final(active), *final(reader))
+                    == unified_front_ready(self, *old(active), *old(reader))
+                &&& unified_held_some(self, *final(active)) == unified_held_some(self, *old(active))
+                &&& (unified_held_some(self, *old(active)) ==>
+                    unified_held_item(self, *final(active)) == unified_held_item(self, *old(active)))
+            },
             (limit > 0 && unified_front_ready(self, *old(active), *old(reader)))
                 ==> (total > 0 || out.1@.checked.len() == 1),
             (limit > 0 && out.1@.checked.len() == total as int)
@@ -3364,6 +3371,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             };
             let ghost orig_view = view@;
             let ghost orig_pub = unified_front_ticket(self, *active, *reader);
+            let ghost orig_active = *active;
             let ghost orig_reader = *reader;
             let ghost orig_consume = *consume;
             let ghost orig_stop = *stop;
@@ -3481,6 +3489,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                         &&& call_ensures(d.0, (d.1,), ())
                     },
                     total as int <= checked.len() <= total as int + 1,
+                    limit == 0 ==> *active == orig_active && *reader == orig_reader,
                     limit == 0 ==> checked.len() == 0,
                     total == limit ==> checked.len() == total as int,
                     *stop == orig_stop,

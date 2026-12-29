@@ -37,7 +37,7 @@ use crate::queues::core::assembly::mp_protocol::{MpActiveFront, mp_consumer_acti
 use crate::queues::core::assembly::{
     SpscActiveFront, UnifiedActiveFront, spsc_consumer_active, unified_active_slots,
     unified_consumer_active, unified_consumer_active_later, unified_front_ready,
-    unified_front_ticket,
+    unified_front_ticket, unified_held_item, unified_held_some,
 };
 #[cfg(verus_keep_ghost)]
 use crate::queues::role_access::RoleRight;
@@ -1033,6 +1033,7 @@ impl<T, S: SlotStorage<T>> Consumer<T, Single, S> {
                     &&& !final(self).spsc_held_peek()
                     &&& !final(self).spsc_front_ready()
                 })
+                &&& (limit == 0 ==> final(self).spsc_front_preserved(old(self)))
                 &&& ((limit > 0 && old(self).spsc_front_ready()) ==> count > 0)
             },
             old(self).mp_attached_at(old(view)@) ==> {
@@ -1056,6 +1057,7 @@ impl<T, S: SlotStorage<T>> Consumer<T, Single, S> {
                     && ho.release_before() == Some(old(view)@)
                     && ho.prior_position() == Some(2 * old(self).mp_consumed())
                 &&& (limit > 0 ==> !final(self).mp_held_peek() && final(self).mp_held_item().is_none())
+                &&& (limit == 0 ==> final(self).mp_front_preserved(old(self)))
                 &&& ((limit > 0 && old(self).mp_held_peek()) ==> count > 0)
             },
         opens_invariants any
@@ -1300,6 +1302,7 @@ impl<T, S: SlotStorage<T>> Consumer<T, Single, S> {
                     &&& !final(self).spsc_held_peek()
                     &&& !final(self).spsc_front_ready()
                 })
+                &&& (limit == 0 ==> final(self).spsc_front_preserved(old(self)))
                 &&& ((limit > 0 && old(self).spsc_front_ready())
                     ==> (count > 0 || out.1@.checked.len() == 1))
             },
@@ -1333,6 +1336,7 @@ impl<T, S: SlotStorage<T>> Consumer<T, Single, S> {
                     &&& !final(self).mp_held_peek()
                     &&& final(self).mp_held_item().is_none()
                 })
+                &&& (limit == 0 ==> final(self).mp_front_preserved(old(self)))
                 &&& ((limit > 0 && old(self).mp_held_peek())
                     ==> (count > 0 || out.1@.checked.len() == 1))
             },
@@ -1458,6 +1462,7 @@ impl<T, S: SlotStorage<T>> Consumer<T, Single, S> {
                     &&& !final(self).spsc_held_peek()
                     &&& !final(self).spsc_front_ready()
                 })
+                &&& (limit == 0 ==> final(self).spsc_front_preserved(old(self)))
                 &&& ((limit > 0 && old(self).spsc_front_ready())
                     ==> (count > 0 || out.1@.checked.len() == 1))
             },
@@ -1491,6 +1496,7 @@ impl<T, S: SlotStorage<T>> Consumer<T, Single, S> {
                     &&& !final(self).mp_held_peek()
                     &&& final(self).mp_held_item().is_none()
                 })
+                &&& (limit == 0 ==> final(self).mp_front_preserved(old(self)))
                 &&& ((limit > 0 && old(self).mp_held_peek())
                     ==> (count > 0 || out.1@.checked.len() == 1))
             },
@@ -1545,6 +1551,19 @@ impl<T, S: SlotStorage<T>> Consumer<T, Single, S> {
             );
             let tracked mut reader_opt = Some(physical);
             let ghost base_pos = unified_front_ticket(&*self.core, active, reader_opt);
+            if limit == 0 {
+                let ghost core = &*self.core;
+                if is_spsc {
+                    assert(unified_front_ready(core, active, reader_opt) == old(self).spsc_front_ready());
+                    assert(unified_held_some(core, active) == old(self).spsc_held_peek());
+                    assert(old(self).spsc_held_item().is_some() ==>
+                        old(self).spsc_held_item() == Some(unified_held_item(core, active)));
+                } else {
+                    assert(unified_held_some(core, active) == old(self).mp_held_peek());
+                    assert(old(self).mp_held_item().is_some() ==>
+                        old(self).mp_held_item() == Some(unified_held_item(core, active)));
+                }
+            }
             let tracked raw_claims;
             let ghost drain_trace;
             let tracked raw_empty;
@@ -1602,6 +1621,13 @@ impl<T, S: SlotStorage<T>> Consumer<T, Single, S> {
             self.bind_arc();
             self.bind_custody();
             restore_consumer_single(self, old(self), view@, before);
+            if limit == 0 {
+                if is_spsc {
+                    assert(self.spsc_front_preserved(old(self)));
+                } else {
+                    assert(self.mp_front_preserved(old(self)));
+                }
+            }
             let tracked wrapped = if is_spsc {
                 super::role_types::single_consumer::wrap_dequeue_map(
                     raw_claims, count as int, reg, base_pos,

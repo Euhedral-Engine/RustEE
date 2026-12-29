@@ -45,6 +45,23 @@ state to the next partition. The wrappers require the supplied callback
 preconditions before invoking a concurrent drain. Calls without a predicate
 select the underlying drain operation with no stop.
 
+The [batch proof](../../src/queues/verus/partitioned.rs) ties each delivery
+to a distinct dequeue. For each reported item, `call_ensures` holds for the
+consumer callback and, when supplied, a predicate result of `false`. A
+reported stop requires a predicate result of `true` on the retained item.
+The callback history records one handoff per partition visit. Neither a
+handoff nor `call_ensures` counts individual invocations. In particular,
+an extra predicate call whose result is ignored could satisfy the same
+postconditions.
+
+Both routes use [the same slot operation](../../src/queues/core/assembly/single_consumer.rs).
+It evaluates the predicate once on the borrowed front. A match leaves
+the item for the next operation. Otherwise it removes the item, advances
+the head and calls the consumer once with the removed value. The
+[stateful test](../../tests/partitioned_queues.rs) shares one predicate
+between a targeted drain and a scan. It checks the order of every test,
+both delivered sequences and the front left by the final match.
+
 A scan indexes each batch by its actual partition, even after wrapping.
 Each visit begins with the view returned by the previous visit. A single
 consumer first joins the caller's view with its checkout view. The final
@@ -89,8 +106,11 @@ A short batch records a vacant front, a refused claim or the actual item
 that matched the predicate. That item stays at the front for a single
 consumer. A shared consumer needs uninterrupted checkout to keep another
 consumer from taking it. An exclusive checkout advances only by the number
-removed. A zero budget still records the selected visit. Poll, peek, clear
-and targeted drain calls refuse an absent partition before dispatch.
+removed. A zero budget still records the selected visit. The single reader
+keeps its ticket or reservation, front readiness and any held item. Checkout
+can expose a previously parked item. It can also extend the reader's view
+without testing or delivering an item. Poll, peek, clear and targeted drain
+calls refuse an absent partition before dispatch.
 
 A successful single-producer offer advances just the selected writer.
 The next offer there uses the next ticket in the same publication registry.

@@ -1939,6 +1939,15 @@ impl<T, C: Role, S: SlotStorage<T>> Consumer<T, C, S> {
         }
     }
 
+    /// A parked peek becomes active on checkout. An already active peek
+    /// keeps its payload, and a republished front stays ready.
+    pub open spec fn spsc_front_preserved(&self, prior: &Self) -> bool {
+        &&& self.spsc_front_ready() == prior.spsc_front_ready()
+        &&& self.spsc_held_peek() == prior.spsc_held_peek()
+        &&& self.spsc_held_item().is_some() == prior.spsc_held_peek()
+        &&& (prior.spsc_held_item().is_some() ==> self.spsc_held_item() == prior.spsc_held_item())
+    }
+
     /// The publication left at the front by a single-consumer predicate stop.
     pub(in crate::queues) proof fn retained_spsc_front(
         tracked &self, view: ThreadView,
@@ -2158,6 +2167,14 @@ impl<T, C: Role, S: SlotStorage<T>> Consumer<T, C, S> {
             },
             None => None,
         }
+    }
+
+    /// Checkout exposes the payload of a parked peek and preserves the
+    /// payload of a peek the reader already held.
+    pub open spec fn mp_front_preserved(&self, prior: &Self) -> bool {
+        &&& self.mp_held_peek() == prior.mp_held_peek()
+        &&& self.mp_held_item().is_some() == prior.mp_held_peek()
+        &&& (prior.mp_held_item().is_some() ==> self.mp_held_item() == prior.mp_held_item())
     }
 
     /// The caller holds the live reader cursor after a peek, poll, drain or transfer.

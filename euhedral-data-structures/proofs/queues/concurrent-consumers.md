@@ -32,8 +32,9 @@ the acquired prefix. On success they cover every queue.
 When clear succeeds, each claimed queue has one
 [discarded prefix](../../src/queues/verus/cleared.rs).
 Its first ticket is the head at acquisition. Its end is the head returned
-by the release. The callback receives exactly the items counted in this
-interval. For a single producer or a live multi-producer session, each
+by the release. The receipt records the discard callback's postcondition
+for each item in this interval. Counting calls also depends on the
+[shared drain implementation](partitioned-queues.md). For a single producer or a live multi-producer session, each
 dequeue authenticates the publication at the next ticket, even for equal
 values. A drain shorter than `u64::MAX` also records the observation of
 an unpublished slot at the stopping ticket. These facts apply to live
