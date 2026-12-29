@@ -100,6 +100,22 @@ pub ghost struct SpscDrainTrace<T, F, G> {
     pub checked: Seq<(G, T, bool, G)>,
 }
 
+impl<T, F, G: FnMut(&T) -> bool> SpscDrainTrace<T, F, G> {
+    /// Checks follow the deliveries in order. A stop identifies the first undelivered front.
+    #[verifier::prophetic]
+    pub open spec fn checked_prefix(&self, stop: G, count: u64) -> bool {
+        forall |i: int| 0 <= i < self.checked.len() ==> {
+            let c = #[trigger] self.checked[i];
+            &&& c.0 == if i == 0 { stop } else { self.checked[i - 1].3 }
+            &&& c.0 == stop
+            &&& c.3 == stop
+            &&& c.2 == (i == count as int)
+            &&& (exists |v: &T| *v == c.1 && #[trigger] call_ensures(c.0, (v,), c.2))
+            &&& (i < count as int ==> c.1 == self.deliveries[i].1)
+        }
+    }
+}
+
 /// Ghost callback trace recorded by `Consumer<T, Single, S>::{drain, drain_all}`.
 #[allow(dead_code, reason = "proof-only callback trace erased from native builds")]
 #[verifier::reject_recursive_types(T)]

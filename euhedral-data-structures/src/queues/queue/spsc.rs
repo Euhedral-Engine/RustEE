@@ -1269,15 +1269,7 @@ impl<T, S: SlotStorage<T>> Consumer<T, Single, S> {
             count as int <= out.1@.checked.len() <= count as int + 1,
             limit == 0 ==> out.1@.checked.len() == 0,
             count == limit ==> out.1@.checked.len() == count as int,
-            forall |i: int| 0 <= i < out.1@.checked.len() ==> {
-                let c = #[trigger] out.1@.checked[i];
-                &&& c.0 == if i == 0 { stop } else { out.1@.checked[i - 1].3 }
-                &&& c.0 == stop
-                &&& c.3 == stop
-                &&& c.2 == (i == count as int)
-                &&& (exists |v: &T| *v == c.1 && #[trigger] call_ensures(c.0, (v,), c.2))
-                &&& (i < count as int ==> c.1 == out.1@.deliveries[i].1)
-            },
+            out.1@.checked_prefix(stop, count),
             old(self).spsc_attached_at(old(view)@) ==> {
                 &&& final(self).spsc_registry() == old(self).spsc_registry()
                 &&& final(self).spsc_attached_at(final(view)@)
@@ -1435,15 +1427,7 @@ impl<T, S: SlotStorage<T>> Consumer<T, Single, S> {
             count as int <= out.1@.checked.len() <= count as int + 1,
             limit == 0 ==> out.1@.checked.len() == 0,
             count == limit ==> out.1@.checked.len() == count as int,
-            forall |i: int| 0 <= i < out.1@.checked.len() ==> {
-                let c = #[trigger] out.1@.checked[i];
-                &&& c.0 == if i == 0 { *old(stop) } else { out.1@.checked[i - 1].3 }
-                &&& c.0 == *old(stop)
-                &&& c.3 == *old(stop)
-                &&& c.2 == (i == count as int)
-                &&& (exists |v: &T| *v == c.1 && #[trigger] call_ensures(c.0, (v,), c.2))
-                &&& (i < count as int ==> c.1 == out.1@.deliveries[i].1)
-            },
+            out.1@.checked_prefix(*old(stop), count),
             old(self).spsc_attached_at(old(view)@) ==> {
                 &&& final(self).spsc_registry() == old(self).spsc_registry()
                 &&& final(self).spsc_attached_at(final(view)@)
@@ -1520,7 +1504,6 @@ impl<T, S: SlotStorage<T>> Consumer<T, Single, S> {
     ) -> u64 {
         proof_decl! {
             use_type_invariant(&*self);
-            let ghost orig_stop = *stop;
             self.bind_arc();
             self.bind_custody();
             self.bind_reader_enrollment();
@@ -1643,19 +1626,6 @@ impl<T, S: SlotStorage<T>> Consumer<T, Single, S> {
                 Some(MpHeadObservation::from_head_release(self, hr, Some(hb)))
             } else {
                 None
-            };
-            assert forall |i: int| 0 <= i < drain_trace.checked.len() implies {
-                let c = #[trigger] drain_trace.checked[i];
-                &&& c.0 == if i == 0 { orig_stop } else { drain_trace.checked[i - 1].3 }
-                &&& c.0 == orig_stop
-                &&& c.3 == orig_stop
-                &&& c.2 == (i == count as int)
-                &&& (exists |v: &T| *v == c.1 && #[trigger] call_ensures(c.0, (v,), c.2))
-                &&& (i < count as int ==> c.1 == drain_trace.deliveries[i].1)
-            } by {
-                let ghost c = drain_trace.checked[i];
-                let ghost v = choose |v: &T| *v == c.1 && #[trigger] call_ensures(c.0, (v,), c.2);
-                assert(*v == c.1 && call_ensures(c.0, (v,), c.2));
             };
         }
         proof_with! {

@@ -541,6 +541,30 @@ impl<T, S: SlotStorage<T>> PartitionedConsumer<T, Multi, S> {
         })
     }
 
+    /// A poll replaces the right of the visited partition only. Every later
+    /// partition still has its starting right, even when this call wins.
+    proof fn extend_returned_prefix(
+        &self, idle: Option<Map<int, McIdle>>, prior: Option<Map<int, McIdle>>,
+        next: Option<Map<int, McIdle>>, extra: Option<&Map<int, &Checkout>>,
+        visits: Seq<PollEvent<T, Consumer<T, Multi, S>>>, receipts: Map<int, PartitionPoll<T, S>>,
+        event: PollEvent<T, Consumer<T, Multi, S>>, receipt: PartitionPoll<T, S>,
+    )
+        requires
+            visits.len() < self.consumer_partitions().len(),
+            self.returned_prefix(idle, prior, extra, visits, receipts),
+            self.returned_partition(prior, next, extra, visits.len() as int, event.2, Some(receipt)),
+        ensures
+            self.returned_prefix(idle, next, extra, visits.push(event),
+                receipts.insert(visits.len() as int, receipt)),
+    {
+        if idle.is_some() {
+            let i = visits.len() as int;
+            assert(prior.unwrap()[i] == idle.unwrap()[i]);
+            assert forall |j: int| 0 <= j < i implies
+                #[trigger] next.unwrap()[j] == prior.unwrap()[j] by {};
+        }
+    }
+
     #[inline]
     fn poll_selected(
         &self,
@@ -615,6 +639,7 @@ impl<T, S: SlotStorage<T>> PartitionedConsumer<T, Multi, S> {
     {
         // Scanning appends the already proved visit without inspecting its internal protocol.
         hide(PartitionPoll::observed);
+        hide(PartitionedConsumer::returned_prefix);
         proof {
             Multi::permits_shared_ownership();
             self.consumer_view();
@@ -629,11 +654,17 @@ impl<T, S: SlotStorage<T>> PartitionedConsumer<T, Multi, S> {
         let ghost identity = self.dispatch_identity();
         let ghost configured = self.consumer_partitions();
         let ghost mut visits = Seq::<PollEvent<T, Consumer<T, Multi, S>>>::empty();
+        proof {
+            assert(self.returned_prefix(idle, rights, extra, visits, receipts)) by {
+                reveal(PartitionedConsumer::returned_prefix);
+            }
+        }
         let len = self.consumers.len();
         let mut index = 0;
         while index < len
             invariant
                 self.returned_prefix(idle, rights, extra, visits, receipts),
+                self.poll_access(rights, extra),
                 self.visible_entries(fronts, old(view)@),
                 self.polled_prefix(self, visits, old(view)@, view@, fronts, receipts),
                 index == visits.len() <= len,
@@ -650,6 +681,7 @@ impl<T, S: SlotStorage<T>> PartitionedConsumer<T, Multi, S> {
                 },
             decreases len - index,
         {
+            let ghost prior_rights = rights;
             let ghost prior_handles = self.live_consumers();
             let ghost prior_seen = view@;
             let tracked front = if entry(fronts, index as int).is_some() {
@@ -664,6 +696,9 @@ impl<T, S: SlotStorage<T>> PartitionedConsumer<T, Multi, S> {
                 index, Tracked(&mut *view), Tracked(front), Tracked(extra), Tracked(rights), Tracked(&mut *history),
             );
             proof {
+                self.extend_returned_prefix(
+                    idle, prior_rights, next, extra, visits, receipts, observation.unwrap(), receipt.unwrap(),
+                );
                 rights = next;
                 let prior_visits = visits;
                 let ghost prior_reads = receipts;

@@ -3311,15 +3311,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             total as int <= out.1@.checked.len() <= total as int + 1,
             limit == 0 ==> out.1@.checked.len() == 0,
             total == limit ==> out.1@.checked.len() == total as int,
-            forall |i: int| 0 <= i < out.1@.checked.len() ==> {
-                let c = #[trigger] out.1@.checked[i];
-                &&& c.0 == if i == 0 { *old(stop) } else { out.1@.checked[i - 1].3 }
-                &&& c.0 == *old(stop)
-                &&& c.3 == *old(stop)
-                &&& c.2 == (i == total as int)
-                &&& (exists |v: &T| *v == c.1 && #[trigger] call_ensures(c.0, (v,), c.2))
-                &&& (i < total as int ==> c.1 == out.1@.deliveries[i].1)
-            },
+            out.1@.checked_prefix(*old(stop), total),
             out.1@.checked.len() == total as int + 1 ==> {
                 &&& total < limit
                 &&& out.1@.checked[total as int].2

@@ -1411,26 +1411,33 @@ fn a_collection_prophecy_belongs_to_its_listed_spec() {
         )
         .problems
     };
-    let path = "queues/partition_traversal.rs";
-    let declaration = "#[verifier::prophetic] spec fn future_partitions() -> bool { true }";
-    assert!(check_source(path, declaration).is_empty());
-    for invalid in [
-        declaration.replace("future_partitions", "unlisted"),
-        declaration.replace("spec fn", "fn"),
-        declaration.replace("spec fn", "proof fn"),
-        declaration.replace("#[verifier", "#![verifier"),
+    for (path, name) in [
+        ("queues/partition_traversal.rs", "future_partitions"),
+        (
+            "queues/queue/role_types/single_consumer.rs",
+            "checked_prefix",
+        ),
     ] {
-        assert!(
-            names(&check_source(path, &invalid), "unchecked code"),
-            "{invalid}"
-        );
+        let declaration = format!("#[verifier::prophetic] spec fn {name}() -> bool {{ true }}");
+        assert!(check_source(path, &declaration).is_empty());
+        for invalid in [
+            declaration.replace(name, "unlisted"),
+            declaration.replace("spec fn", "fn"),
+            declaration.replace("spec fn", "proof fn"),
+            declaration.replace("#[verifier", "#![verifier"),
+        ] {
+            assert!(
+                names(&check_source(path, &invalid), "unchecked code"),
+                "{invalid}"
+            );
+        }
+        assert!(names(
+            &check_source("queues/other.rs", &declaration),
+            "unchecked code"
+        ));
+        let assumption = declaration.replace("{ true }", "{ assume(false); true }");
+        assert!(names(&check_source(path, &assumption), "assumption"));
     }
-    assert!(names(
-        &check_source("queues/other.rs", declaration),
-        "unchecked code"
-    ));
-    let assumption = declaration.replace("{ true }", "{ assume(false); true }");
-    assert!(names(&check_source(path, &assumption), "assumption"));
 }
 
 #[test]

@@ -5180,6 +5180,7 @@ fn allows_collection_prophecy(path: &str, tokens: &[Token], start: usize) -> boo
         "queues/partition_traversal.rs" => &["future_partitions", "ready"],
         "queues/partitioned/drains.rs" => &["future_partitions", "ready", "callbacks_ready"],
         "queues/plain_queue.rs" => &["delivered_prefix", "observed_drain"],
+        "queues/queue/role_types/single_consumer.rs" => &["checked_prefix"],
         "queues/vec_prefix.rs" => &["restored"],
         "queues/plain_queue/callbacks.rs" => &["ready"],
         "queues/plain_queue/callbacks/invocation.rs" => {
