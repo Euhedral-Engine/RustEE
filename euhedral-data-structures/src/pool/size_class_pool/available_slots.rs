@@ -22,6 +22,8 @@ use credits::physical_word::PhysicalWord;
 pub(super) use credits::physical_word::{SlotActors, SlotLease};
 pub(super) use credits::physical_word::{SlotCheckout, SlotPublication};
 #[cfg(verus_keep_ghost)]
+pub(super) use credits::traffic;
+#[cfg(verus_keep_ghost)]
 pub(super) use credits::values;
 #[cfg(verus_keep_ghost)]
 use credits::{
@@ -77,6 +79,24 @@ pub tracked struct PushAdmission {
 }
 
 impl AvailableSlots {
+    pub(super) proof fn admission_counts(
+        tracked &self, tracked issuer: &CreditIssuer, tracked event: &CreditReceipt,
+    ) -> (counts: (nat, nat, nat, nat))
+        requires
+            issuer.instance_id() == self.identity(), event.instance_id() == self.identity(),
+            event.element().2.returned_slot.is_none(),
+        ensures ({
+            let (first, credits, admissions, edits) = counts;
+            &&& first < event.element().1 <= first + credits
+            &&& 1 <= admissions <= issuer.value()
+            &&& credits <= issuer.value()
+            &&& credits <= 2 * admissions
+            &&& edits <= 2 * admissions
+        }),
+    {
+        self.credits.admission_counts(issuer, event)
+    }
+
     pub(super) proof fn refusal_bound(tracked &self, tracked issuer: &CreditIssuer, tracked event: &CreditReceipt)
         requires issuer.instance_id() == self.identity(), event.instance_id() == self.identity(),
             event.element().2.full(),
@@ -485,7 +505,7 @@ impl AvailableSlots {
                 forall|at: nat| 0 <= at < word_count
                     ==> #[trigger] layout.dom().contains(at),
                 forall|at: nat| index <= at < word_count
-                    ==> #[trigger] tokens[at] == layout[at],
+                    ==> #[trigger] tokens[at] == (layout[at], 0nat),
             decreases word_count - index,
         {
             let value = if index + 1 == word_count && tail_bits != 0 {
@@ -494,7 +514,7 @@ impl AvailableSlots {
                 u64::MAX
             };
             assert(tokens.dom().contains(index as nat));
-            assert(tokens[index as nat] == layout[index as nat]);
+            assert(tokens[index as nat] == (layout[index as nat], 0nat));
             assert(layout[index as nat] == word_value(capacity as nat, index as nat));
             let tracked word_token = tokens.remove(index as nat);
             let tracked returns = stamps.remove(index as nat);
@@ -600,7 +620,7 @@ spec fn inspected(miss: (CurrentWord, Seen<u64>), index: int, read_id: vstd::tok
 spec fn sweep_matches(state: AvailabilityState, misses: Seq<(CurrentWord, Seen<u64>)>) -> bool {
     &&& misses.len() == (state.capacity + 63) / 64
     &&& forall|i: int| 0 <= i < misses.len()
-        ==> (#[trigger] misses[i]).0.bits == state.words[i as nat]
+        ==> (#[trigger] misses[i]).0.bits == state.words[i as nat].0
 }
 
 proof fn stable_sweep_has_a_free_word(
@@ -622,11 +642,11 @@ proof fn stable_sweep_has_a_free_word(
 {
     reserved_has_free_bit(state);
     let slot = choose|idx: nat| idx < state.capacity
-        && is_free(#[trigger] state.words[word_of(idx)], (idx % 64) as u64);
+        && is_free(#[trigger] state.words[word_of(idx)].0, (idx % 64) as u64);
     let word = word_of(slot) as int;
     assert(0 <= word < misses.len());
     let bits = misses[word].0.bits;
-    assert(bits == state.words[word_of(slot)]);
+    assert(bits == state.words[word_of(slot)].0);
     let bit = (slot % 64) as u64;
     assert((bits >> bit) & 1 == 1);
     assert(bits != 0) by (bit_vector)
@@ -723,12 +743,15 @@ impl AvailableSlots {
                 && out.2@ is Some
                 && self.words@[index as int].knows(out.2@->0, 0, final(vs)@)
                 && out.2@->0.time() >= initial.time()
+                && out.2@->0.follows(initial)
+                && (bits != 0 ==> out.2@->0.count() > initial.count())
                 && (bits != 0 ==> out.2@->0.time() > initial.time()),
     {
         let word = &self.words[index];
         let ghost initial_view = vs@;
         let tracked mut held = reserved;
         let tracked mut seen = initial;
+        let ghost mut losses = 0nat;
         let mut current = bits;
         loop
             invariant
@@ -742,6 +765,9 @@ impl AvailableSlots {
                 vs@.contains(initial_view),
                 word.knows(seen, current, vs@),
                 seen.time() >= initial.time(),
+                seen.follows(initial),
+                initial.count() + losses <= seen.count(),
+                bits != 0 && current == 0 ==> losses > 0,
                 bits != 0 && current == 0 ==> seen.time() > initial.time(),
         {
             if current == 0 {
@@ -764,7 +790,13 @@ impl AvailableSlots {
                     current = actual;
                     proof {
                         held = token.tracked_unwrap_err();
+                        let before = seen;
                         seen = failure.tracked_unwrap();
+                        losses = losses + 1;
+                        assert(seen.follows(before));
+                        assert(seen.follows(initial));
+                        assert(losses <= 2 * seen.measured().admissions.len());
+                        credits::traffic::pending(seen.sample().unwrap(), losses);
                     }
                 }
             }
@@ -868,10 +900,15 @@ impl AvailableSlots {
     {
         let ghost initial_view = vs@;
         let tracked mut held = reserved;
+        let tracked mut latest: Option<SlotState::snapshots> = None;
+        let ghost mut sweeps = 0nat;
         // The reservation ensures that a sweep can find a bit if no other operation changes it.
         loop
             invariant
                 self.wf(ns),
+                latest.is_none() ==> sweeps == 0,
+                latest.is_some() ==> latest.unwrap().instance_id() == self.identity()
+                    && sweeps <= latest.unwrap().element().edits,
                 held == reserved,
                 held.count() == 1,
                 held.instance_id() == self.identity(),
@@ -879,11 +916,21 @@ impl AvailableSlots {
                 vs@.contains(initial_view),
         {
             let mut index = 0usize;
+            let ghost prior_end = if latest.is_none() { 0nat } else { latest.unwrap().element().edits };
+            let ghost mut opened = 0nat;
             let ghost mut misses: Seq<(CurrentWord, Seen<u64>)> = Seq::empty();
             while index < self.words.len()
                 invariant
                     self.wf(ns),
                     index <= self.words@.len(),
+                    sweeps <= prior_end,
+                    latest.is_none() ==> prior_end == 0 && index == 0,
+                    index > 0 ==> prior_end <= opened <= latest.unwrap().element().edits,
+                    latest.is_some() ==> latest.unwrap().instance_id() == self.identity()
+                        && prior_end <= latest.unwrap().element().edits,
+                    index > 0 ==> latest.unwrap().element().active(self.slots()),
+                    index > 0 && latest.unwrap().element().edits == opened ==>
+                        forall|i: nat| i < index ==> (#[trigger] latest.unwrap().element().words[i]).0 == 0,
                     misses.len() == index,
                     forall|i: int| 0 <= i < misses.len() ==>
                         inspected(#[trigger] misses[i], i, self.words@[i].read_id()),
@@ -896,8 +943,17 @@ impl AvailableSlots {
             {
                 let ghost prior_view = vs@;
                 let word = &self.words[index];
-                let (bits, Tracked(seen), Ghost(sample)) = word.sample_with_tokens(Tracked(vs));
-                proof { ThreadView::contains_trans(vs@, prior_view, initial_view); }
+                let tracked earlier = if latest.is_some() { Some(latest.tracked_borrow()) } else { None };
+                let (bits, Tracked(seen), Ghost(sample)) =
+                    word.sample_with_tokens(Tracked(vs), Tracked(&held), Tracked(earlier));
+                let ghost start = seen;
+                proof {
+                    if index == 0 {
+                        opened = start.measured().edits;
+                    }
+                    assert(prior_end <= opened <= start.measured().edits);
+                    ThreadView::contains_trans(vs@, prior_view, initial_view);
+                }
                 let ghost prior_view = vs@;
                 let (claim, Tracked(token), Tracked(zero)) = self.claim_from_word(
                     index, bits, Tracked(vs), Tracked(held), Tracked(seen), Ghost(ns),
@@ -911,6 +967,21 @@ impl AvailableSlots {
                     held = token.tracked_unwrap_err();
                     let tracked observed = zero.tracked_unwrap();
                     observed.binds_word(word.location(), word.read_id(), vs@);
+                    let now = observed.measured();
+                    assert(start.measured().edits <= now.edits);
+                    assert(opened <= start.measured().edits);
+                    if now.edits == opened {
+                        assert(now.words == start.measured().words);
+                        assert(observed.count() <= now.words[index as nat].1);
+                        assert(bits == 0);
+                        assert forall|i: nat| i <= index implies (#[trigger] now.words[i]).0 == 0 by {
+                            if i < index {
+                                assert(latest.unwrap().element().words == now.words);
+                                assert(latest.unwrap().element().words[i].0 == 0);
+                            }
+                        }
+                    }
+                    latest = observed.finish();
                     misses = misses.push((sample, observed));
                     assert(inspected(misses[index as int], index as int, word.read_id()));
                 }
@@ -918,6 +989,22 @@ impl AvailableSlots {
             }
             proof {
                 assert(misses.len() == self.words@.len());
+                let now = latest.unwrap().element();
+                assert(now.active(self.slots()));
+                if now.edits == opened {
+                    let slot = choose|idx: nat| idx < self.slots()
+                        && is_free((#[trigger] now.words[word_of(idx)]).0, bit_of(idx));
+                    assert(word_of(slot) < index);
+                    assert(now.words[word_of(slot)].0 == 0);
+                    let bit = bit_of(slot);
+                    assert(((0u64 >> bit) & 1) == 1);
+                    assert(((0u64 >> bit) & 1) != 1) by (bit_vector);
+                    assert(false);
+                }
+                assert(prior_end <= opened < now.edits);
+                sweeps = sweeps + 1;
+                assert(sweeps <= 2 * now.admissions.len());
+                credits::traffic::pending(latest.unwrap(), sweeps);
                 assert forall|state: AvailabilityState|
                     #[trigger] sweep_matches(state, misses) && state.capacity == self.slots()
                         && state.partition() && state.valid_slots() && state.bits_are_ownership()

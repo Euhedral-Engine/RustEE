@@ -40,6 +40,25 @@ pub(super) struct ValueSlots {
 }
 
 impl ValueSlots {
+    pub(super) proof fn admission_counts(
+        tracked &self, bitmap_ns: int, tracked issuer: &CreditIssuer, tracked event: &CreditReceipt,
+    ) -> (counts: (nat, nat, nat, nat))
+        requires
+            self.well_formed(bitmap_ns),
+            issuer.instance_id() == self.identity(), event.instance_id() == self.identity(),
+            event.element().2.returned_slot.is_none(),
+        ensures ({
+            let (first, credits, admissions, edits) = counts;
+            &&& first < event.element().1 <= first + credits
+            &&& 1 <= admissions <= issuer.value()
+            &&& credits <= issuer.value()
+            &&& credits <= 2 * admissions
+            &&& edits <= 2 * admissions
+        }),
+    {
+        self.admission.admission_counts(issuer, event)
+    }
+
     pub(super) proof fn refusal_bound(tracked &self, bitmap_ns: int, tracked issuer: &CreditIssuer, tracked event: &CreditReceipt)
         requires self.well_formed(bitmap_ns), issuer.instance_id() == self.identity(), event.instance_id() == self.identity(),
             event.element().2.full(),

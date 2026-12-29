@@ -351,6 +351,49 @@ pub(in crate::pool::banked_lifo) proof fn account_execution(
     system_progress(stack, attempts, admissions, epochs, successful, owners, returned, width, completed);
 }
 
+/// Give each banked invocation its actual public host. Even a completed
+/// detach can still belong to an open drain, for example in a callback.
+/// The execution supplies the complete public and banked prefixes.
+pub(in crate::pool::banked_lifo) proof fn public_progress(
+    stack: BankedLifo, calls: Seq<Call>, bank_owners: Seq<nat>, bank_returns: Map<nat, nat>,
+    bank_width: nat, hosts: Seq<nat>, owners: Seq<nat>, returned: Map<nat, nat>, width: nat, completed: nat,
+)
+    requires
+        supplied(stack, calls, bank_owners, bank_returns, bank_width),
+        outstanding(owners, returned, width), hosts.len() == calls.len(),
+        super::system::distinct_entries(hosts, owners.len()),
+        forall|i: int| 0 <= i < calls.len() && returned.dom().contains(#[trigger] hosts[i])
+            ==> calls[i].returned,
+    ensures
+        calls.len() <= width + returned.len(),
+        !omitted(stack, calls) ==> steps(stack, calls) <= retry_limit(calls.len()),
+        !omitted(stack, calls) ==> steps(stack, calls) <= retry_limit(width + returned.len()),
+        !omitted(stack, calls) && steps(stack, calls) > retry_limit(width + completed)
+            ==> returned.len() > completed,
+{
+    super::system::count_entries(hosts, owners, returned, width);
+    account_execution(stack, calls, bank_owners, bank_returns, bank_width, completed);
+    super::system::monotone_limit(calls.len(), width + returned.len());
+    if returned.len() <= completed {
+        super::system::monotone_limit(width + returned.len(), width + completed);
+    }
+}
+
+pub(in crate::pool::banked_lifo) proof fn detached(stack: BankedLifo, call: Call)
+    requires call.valid(stack), call.returned,
+    ensures !omitted(stack, seq![call]) ==> steps(stack, seq![call]) <= retry_limit(1),
+{
+    let owners = seq![0nat];
+    let open = Map::<nat,nat>::empty();
+    let inner = open.insert(0, 1);
+    let calls = seq![call];
+    assert forall|i: int| 0 <= i < calls.len() implies (#[trigger] calls[i]).valid(stack)
+        && calls[i].returned == inner.dom().contains(i as nat) by {
+        assert(i == 0);
+    }
+    public_progress(stack, calls, owners, inner, 1, owners, owners, open, 1, 0);
+}
+
 pub(in crate::pool::banked_lifo) open spec fn supplied(
     stack: BankedLifo, calls: Seq<Call>, owners: Seq<nat>, returned: Map<nat, nat>, width: nat,
 ) -> bool {
@@ -491,7 +534,7 @@ pub(in crate::pool::banked_lifo) proof fn completed_pair(stack: BankedLifo, firs
         first_revisions(stack, calls);
         assert(bitmap_limit(2) == 52) by (compute_only);
     }
-    account_execution(stack, calls, two, complete, 2, 1);
+    public_progress(stack, calls, two, complete, 2, two, two, complete, 2, 1);
 }
 
 impl Call {

@@ -237,6 +237,8 @@ proven = [
     "src/pool/size_class_pool/available_slots/bits.rs",
     "src/pool/size_class_pool/available_slots/credits.rs",
     "src/pool/size_class_pool/available_slots/credits/physical_word.rs",
+    "src/pool/size_class_pool/available_slots/credits/proof.rs",
+    "src/pool/size_class_pool/available_slots/credits/proof/verus/mod.rs",
     "src/pool/size_class_pool/available_slots/credits/verus/history.rs",
     "src/pool/size_class_pool/available_slots/credits/verus/model.rs",
     "src/pool/size_class_pool/available_slots/credits/verus/reads.rs",
@@ -608,7 +610,7 @@ proven = [
 "src/pool/banked_lifo/trusted.rs" = "caa75a3b45d47ff5c3a9c917d65ae8eeb8b83784621e7c24d6eb905c41c0d271"
 "src/pool/recycler/native.rs" = "531878b843776f5c79edddc605f4d53b1798ccb0c937dbe6acd2fb20c604da59"
 "src/pool/return_drop/native.rs" = "4ffedb14db7a6bcace2dfa2d1ededa1b3f586249276504b1e4d093cb555564d5"
-"src/pool/size_class_pool/available_slots/credits/trusted.rs" = "e3f9cd9961cab1d8151a834b5ce3e1a20b69f5fb99b4a20511bf0c4080a8d146"
+"src/pool/size_class_pool/available_slots/credits/trusted.rs" = "d54fef541e76e4b577e02ada27af8e7cad24d83dc9f3d3298ceb7e47c00a4003"
 "src/pool/size_class_pool/construction/native.rs" = "5dc613a1dbe3452d6bb275c8a8873fa5cba201a237940567f3ccf99a29d4ef48"
 "src/pool/size_class_pool/drain_guard.rs" = "31a20e86b1924cd3181bbcde406c49197ed1cc92cc7c48719a0882103b9a7fd3"
 "src/pool/trusted.rs" = "3cfa4fda4cd14cc6a049ff28c8c3b55a9b155ab07f8d8454f0d73431f4df32bd"

@@ -395,6 +395,28 @@ impl<const CLASSES: usize> SizeClassPool<CLASSES> {
         self.slots.issue(&mut startup.issuer, request, startup_bitmap_namespace(base))
     }
 
+    /// Current credit traffic since construction. The four values are
+    /// the initial timestamp, subsequent credit updates, grant or refusal
+    /// decisions, and changing bitmap edits. A release cannot fund a
+    /// second edit without a fresh grant. The event anchors the sample.
+    pub proof fn admission_counts(
+        tracked &self, base: int, tracked startup: &SizeClassPoolInitial, tracked event: &CreditReceipt,
+    ) -> (counts: (nat, nat, nat, nat))
+        requires
+            self.can_issue_credit(base, *startup),
+            event.instance_id() == self.credit_id(), event.element().2.returned_slot.is_none(),
+        ensures ({
+            let (first, credits, admissions, edits) = counts;
+            &&& first < event.element().1 <= first + credits
+            &&& 1 <= admissions <= startup.credit_calls()
+            &&& credits <= startup.credit_calls()
+            &&& credits <= 2 * admissions
+            &&& edits <= 2 * admissions
+        }),
+    {
+        self.slots.admission_counts(startup_bitmap_namespace(base), &startup.issuer, event)
+    }
+
     /// A full refusal requires strictly more issued credit calls than pool capacity.
     pub proof fn refusal_bound(
         tracked &self, base: int, tracked startup: &SizeClassPoolInitial, tracked event: &CreditReceipt,
@@ -444,6 +466,9 @@ impl<const CLASSES: usize> SizeClassPool<CLASSES> {
             event.element().2.completed_returns.contains(returned.element().1),
     {
         self.slots.return_recorded(startup_bitmap_namespace(base), returned, event);
+        if event.element().2.returned_slot.is_none() {
+            super::available_slots::traffic::nested(*returned, *event);
+        }
     }
 
     /// Two credit events with distinct call identifiers occur at distinct timestamps.

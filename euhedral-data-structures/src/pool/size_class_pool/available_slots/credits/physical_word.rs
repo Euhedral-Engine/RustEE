@@ -15,7 +15,7 @@ use vstd::tokens::InstanceId;
 
 use super::super::bits::take_low_bit;
 #[cfg(verus_keep_ghost)]
-use super::history::{extend_read_log, newer_failure, read_log, record_read};
+use super::history::{changes, extend_read_log, newer_failure, read_log, record_read};
 #[cfg(verus_keep_ghost)]
 use super::model::{WordStamps, bit_of, covers, is_free, word_of};
 #[cfg(verus_keep_ghost)]
@@ -167,7 +167,8 @@ impl InvariantPredicate<Key, WordState> for WordPred {
         &&& state.1.0.instance_id() == key.1
         &&& state.1.0.key() == key.2
         &&& contiguous(state.0.hist(), key.3, last_of(state.0, key.3))
-        &&& state.0.hist().value(last_of(state.0, key.3)) == state.1.0.value()
+        &&& state.0.hist().value(last_of(state.0, key.3)) == state.1.0.value().0
+        &&& changes(state.0.hist(), |v: u64| v, last_of(state.0, key.3)).len() == state.1.0.value().1
         &&& chained_views(state.0.hist())
         &&& state.1.1.0.instance_id() == key.1
         &&& state.1.1.0.key() == key.2
@@ -175,7 +176,7 @@ impl InvariantPredicate<Key, WordState> for WordPred {
         &&& state.1.1.1.0.0.id() == key.4
         &&& read_log(state.0.hist(), state.1.1.1.0, |v: u64| v)
         &&& state.1.1.1.1.instance_id() == key.6
-        &&& free_owners(key, state.1.0.value(), state.0.hist(), state.1.1.0.value(), state.1.1.1.1.value())
+        &&& free_owners(key, state.1.0.value().0, state.0.hist(), state.1.1.0.value(), state.1.1.1.1.value())
     }
 }
 
@@ -430,7 +431,31 @@ impl PhysicalWord {
     }
 
     pub open spec fn knows(&self, seen: Seen<u64>, bits: u64, view: ThreadView) -> bool {
-        seen.applies(self.location(), self.read_id(), view) && seen.value() == bits
+        &&& seen.applies(self.location(), self.read_id(), view) && seen.value() == bits
+        &&& seen.sample().is_some() ==> seen.covered(self.identity(), self.slots())
+            && seen.count() <= seen.measured().words[self.word_index()].1
+    }
+
+    proof fn sample_held(
+        tracked &self, tracked word: &Availability::words, tracked held: &Availability::reserved,
+        tracked earlier: Option<&Availability::snapshots>,
+    ) -> (tracked stamp: Availability::snapshots)
+        requires
+            self.wf(), held.instance_id() == self.identity(), held.count() == 1,
+            word.key() == self.word_index(), word.instance_id() == self.identity(),
+            earlier.is_some() ==> earlier.unwrap().instance_id() == self.identity(),
+        ensures
+            stamp.instance_id() == self.identity(), stamp.element().active(self.slots()),
+            stamp.element().words[self.word_index()] == word.value(),
+            word.value().1 <= stamp.element().edits,
+            earlier.is_some() ==> stamp.element().follows(earlier.unwrap().element()),
+    {
+        if earlier.is_some() {
+            let tracked prior = earlier.tracked_unwrap();
+            self.instance.borrow().sample_word(word.key(), word.value(), prior.element(), held, word, prior).2.get()
+        } else {
+            self.instance.borrow().first_sample(word.key(), word.value(), held, word).2.get()
+        }
     }
 
     pub closed spec fn location(&self) -> CellId {
@@ -452,7 +477,7 @@ impl PhysicalWord {
     ) -> (result: Self)
         requires
             word_token.instance_id() == owner.id(),
-            word_token.value() == initial,
+            word_token.value() == (initial, 0nat),
             word_stamps.instance_id() == owner.id(),
             word_stamps.key() == word_token.key(),
             word_stamps.value() == Map::empty(),
@@ -490,6 +515,7 @@ impl PhysicalWord {
                 }
             }
             last_is_unique(permission, first, first);
+            super::history::initial(permission.hist(), |v: u64| v, first);
             assert forall|earlier: nat, later: nat|
                 #[trigger] permission.hist().get(earlier).is_some()
                     && #[trigger] permission.hist().get(later).is_some() && earlier <= later
@@ -549,6 +575,9 @@ impl PhysicalWord {
                     &&& result.1@ == Err(reservation)
                     &&& result.2@ is Some
                     &&& result.2@->0.time() > seen.time()
+                    &&& result.2@->0.count() > seen.count()
+                    &&& result.2@->0.covered(self.identity(), self.slots())
+                    &&& result.2@->0.follows(seen)
                     &&& self.knows(result.2@->0, actual, final(vs)@)
                 },
             },
@@ -574,13 +603,13 @@ impl PhysicalWord {
                     advance(prior, pt, key.3, latest, expected, next, step);
                     assert(vs@.contains(step.load_message_view));
                     let idx = key.2 * 64 + bit as nat;
-                    self.instance.borrow().free_bit_is_valid(key.2, expected, bit as u64, &word_token);
+                    self.instance.borrow().free_bit_is_valid(key.2, expected, word_token.value().1, bit as u64, &word_token);
                     assert(word_of(idx) == key.2);
                     assert(bit_of(idx) == bit as u64);
                     assert(next == expected & !(1u64 << bit_of(idx)));
                     let tracked held = outcome.tracked_unwrap_err();
                     let tracked (Tracked(slot), Tracked(updated)) =
-                        self.instance.borrow().claim(idx, expected, stamps, held, word_token, &word_stamps);
+                        self.instance.borrow().claim(idx, expected, word_token.value().1, stamps, held, word_token, &word_stamps);
                     word_token = updated;
                     let released_at = stamp_time(stamps, bit as u64, key.3);
                     assert(latest_return(prior.hist(), key.3, bit as u64, released_at));
@@ -621,9 +650,16 @@ impl PhysicalWord {
                 } else {
                     let actual = out->Err_0;
                     newer_failure(prior, before_view, &reads, &seen, |v: u64| v,
-                        actual, step.load_timestamp);
-                    failure = Some(record_read(prior, &mut reads, |v: u64| v,
-                        step.load_timestamp, actual));
+                        actual, step.load_timestamp, key.3, latest);
+                    super::history::through_latest(prior.hist(), |v: u64| v, step.load_timestamp, latest);
+                    let tracked reservation = outcome.tracked_unwrap_err();
+                    let tracked stamp = self.sample_held(&word_token, &reservation,
+                        seen.predecessor());
+                    let tracked observed = record_read(prior, &mut reads, |v: u64| v,
+                        step.load_timestamp, actual);
+                    let tracked observed = observed.annotate(stamp);
+                    outcome = Err(reservation);
+                    failure = Some(observed);
                     assert(self.knows(failure->0, actual, vs@));
                 }
                 state = (pt, (word_token, (word_stamps, (reads, owners))));
@@ -660,11 +696,18 @@ impl PhysicalWord {
     pub(in crate::pool::size_class_pool::available_slots) fn sample_with_tokens(
         &self,
         Tracked(vs): Tracked<&mut ViewSeen>,
+        Tracked(held): Tracked<&Availability::reserved>,
+        Tracked(earlier): Tracked<Option<&Availability::snapshots>>,
     ) -> (out: (u64, Tracked<Seen<u64>>, Ghost<CurrentWord>))
-        requires self.wf(),
+        requires
+            self.wf(), held.instance_id() == self.identity(), held.count() == 1,
+            earlier.is_some() ==> earlier.unwrap().instance_id() == self.identity(),
         ensures
             final(vs)@.contains(old(vs)@),
             self.knows(out.1@, out.0, final(vs)@),
+            out.1@.covered(self.identity(), self.slots()),
+            out.1@.measured().words[self.word_index()] == (out.0, out.1@.count()),
+            earlier.is_some() ==> out.1@.measured().follows(earlier.unwrap().element()),
             out.2@.index == self.word_index(),
             out.2@.bits == out.0,
             out.2@.time == out.1@.time(),
@@ -691,7 +734,8 @@ impl PhysicalWord {
                 advance(prior, pt, key.3, latest, value, value, step);
                 sample = CurrentWord { index: key.2, bits: value, time: latest, point: prior };
                 assert(prior.hist().is_max_timestamp(latest));
-                seen = record_read(prior, &mut reads, |v: u64| v, latest, value);
+                let tracked recorded = record_read(prior, &mut reads, |v: u64| v, latest, value);
+                seen = recorded.annotate(self.sample_held(&word_token, held, earlier));
                 assert(self.knows(seen, value, vs@));
                 extend_read_log(prior.hist(), pt.hist(), reads, |v: u64| v,
                     step.load_timestamp + 1, value, step.store_message_view);
@@ -755,7 +799,7 @@ impl PhysicalWord {
                 assert(step.store_message_view.contains(owner_view));
                 let published = step.load_timestamp + 1;
                 let message = (published, step.store_message_view);
-                self.instance.borrow().owned_bit_is_clear(idx as nat, _value, slot.claim.token.value(), &slot.claim.token, &word_token);
+                self.instance.borrow().owned_bit_is_clear(idx as nat, _value, word_token.value().1, slot.claim.token.value(), &slot.claim.token, &word_token);
                 self.instance.borrow().owned_stamp(idx as nat, slot.claim.token.value(), stamps, &slot.claim.token, &word_stamps);
                 if stamps.dom().contains(bit) {
                     let previous = stamps[bit];
@@ -768,7 +812,7 @@ impl PhysicalWord {
                     assert(covers(Some(message), previous));
                 }
                 let tracked (Tracked(updated), Tracked(credit), Tracked(returned_stamps), Tracked(receipt)) =
-                    self.instance.borrow().publish_return(idx as nat, _value, stamps, message,
+                    self.instance.borrow().publish_return(idx as nat, _value, word_token.value().1, stamps, message,
                         slot.claim.token, word_token, word_stamps);
                 returned = credit;
                 publication = receipt;

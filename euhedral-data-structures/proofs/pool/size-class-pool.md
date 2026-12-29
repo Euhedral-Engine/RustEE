@@ -55,24 +55,62 @@ is held. This handoff works even before the count reflects the return.
 The [bit operations](../../src/pool/size_class_pool/available_slots/bits.rs)
 exclude the unused tail bits from the initial bitmap.
 
-A read-only sweep can miss a word. A fallback sweep samples each word at its
-actual latest RMW point. Verus checks the visited range and the contradiction
-between a stable missed sweep and the reservation's free-bit obligation.
-Per-location observation receipts tie failed strong CAS results to strictly
-later observations, even when a failed CAS may read a historical entry. A
-miss requires a zero observation on the same word. When the initial sample
-was nonzero, the zero receipt follows the sample in modification order.
-The three retry loops use the [audited partial-correctness exceptions](../../../docs/verus/trust-checks.md).
-The progress argument uses those observations and the scheduling condition
-that an executing operation takes steps. In a stable interval a word retry
-cannot keep failing and a complete fallback sweep finds a free slot. Each
-failed strong comparison witnesses a later count or bit observation.
-For a missed fallback sweep the proof is conditional. If its initial
-samples match one legal reserved state, some nonzero sample was followed
-by a zero on that word. Under interference the samples can all be zero
-even while every state has a free bit. In that case no reserved state
-matches the samples. Applying the local evidence to a complete execution
-uses the [banked stack progress argument](banked-lifo-progress.md).
+## Admission progress
+
+For each snapshot, let `g` count granted pushes, `f` count confirmed full
+refusals and `r` count completed credit returns. The timestamp starts at
+the atomic's actual initial store. Every later credit update advances
+the timestamp once, including a successful zero-to-zero comparison.
+There are `g + f + r` updates. Returning a credit consumes the pending
+right for a previously granted slot. Hence `r <= g`. A worker stopped
+between the bitmap release and the credit update has already changed
+the bitmap but has not advanced `r`.
+
+The number of bitmap edits plus the number of held slots plus twice
+the unclaimed reservations is exactly `2*g`. A claim clears one bit.
+A release sets one bit. A current sample uses a zero-mask RMW and
+leaves this count unchanged. Each failed strong comparison consumes
+a later observation of a different value. The
+[physical read histories](../../src/pool/size_class_pool/available_slots/credits/verus/history.rs)
+allow a stale observation. A single worker cannot spend a change twice
+in the same retry sequence. Multiple workers may lose to the same edit.
+
+An initial read-only scan can miss a free bit. The fallback scan holds
+a reservation and samples each word at a current RMW. If every sample
+comes from one unchanged bitmap, the reservation guarantees a nonzero
+word. A failed claim on such a word must reach a later zero, spending
+at least one bit change. During interference a bit can move between
+words and every initial sample can be zero. The ordered snapshots
+then cannot all have the same edit count. In either case the edit
+count at the end of the failed sweep strictly exceeds the count at
+its first current sample. A new sweep opens at or after its predecessor's
+last snapshot. The count therefore bounds the whole prefix, including a
+caller that has yet to claim a slot.
+
+The [admission proof](../../src/pool/size_class_pool/available_slots/credits/proof/verus/mod.rs)
+charges grants and confirmed refusals to distinct public pushes. A call
+that stops after a credit comparison retains the receipt. Supply the
+actual calls, their return clocks and the admissions through the
+selected cutoff. If a physical decision has no matching invocation,
+the proof identifies its receipt. Otherwise, for execution width `W`
+and `d` public returns there are at most `W+d` decisions. This bounds
+the retries of one credit reservation, one word claim, or one full
+sweep loop by `2*(W+d)` each. Every sweep visits finitely many words.
+
+The public admission counts project the state when sampled, which
+can include activity since the named credit event. A fresh default
+pool's first valid push forces one decision and one credit update.
+The public one-slot client records a returned slot before its next
+admission after the drain. At each real callback handoff that slot
+has already been returned. A reentrant push can therefore use the
+same credit ordering while the drain still occupies its execution
+slot. The execution supplies the overlap. The two receipts establish
+the physical order without identifying the callback's return time.
+
+The three retry loops use the
+[audited partial-correctness exceptions](../../../docs/verus/trust-checks.md).
+The [banked stack argument](banked-lifo-progress.md) relates these
+finite prefixes to system progress.
 
 ## Construction
 

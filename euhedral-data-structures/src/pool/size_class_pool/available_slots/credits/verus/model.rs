@@ -41,10 +41,37 @@ impl CreditEvent {
     }
 }
 
+pub type WordValue = (u64, nat);
+
+/// Cumulative physical traffic while holding a word or credit permission.
+pub ghost struct Snapshot {
+    pub edits: nat,
+    pub credit_time: nat,
+    pub words: Map<nat, WordValue>,
+    pub admissions: Set<Receipt>,
+}
+
+impl Snapshot {
+    pub open spec fn follows(self, prior: Self) -> bool {
+        &&& prior.edits <= self.edits
+        &&& prior.edits == self.edits ==> self.words == prior.words
+    }
+
+    pub open spec fn active(self, capacity: nat) -> bool {
+        &&& self.edits <= 2 * self.admissions.len()
+        &&& exists|idx: nat| idx < capacity
+            && is_free((#[trigger] self.words[word_of(idx)]).0, bit_of(idx))
+    }
+}
+
 pub type Receipt = (nat, nat, CreditEvent);
 
 pub open spec fn grants(events: Set<Receipt>) -> Set<Receipt> {
     events.filter(|e: Receipt| e.2.granted())
+}
+
+pub open spec fn admissions(events: Set<Receipt>) -> Set<Receipt> {
+    events.filter(|e: Receipt| e.2.returned_slot.is_none())
 }
 
 pub type Stamp = (nat, ThreadView);
@@ -175,7 +202,16 @@ tokenized_state_machine! {
             pub owned: Map<nat, Option<Stamp>>,
 
             #[sharding(map)]
-            pub words: Map<nat, u64>,
+            pub words: Map<nat, WordValue>,
+
+            #[sharding(constant)]
+            pub first_credit: nat,
+
+            #[sharding(not_tokenized)]
+            pub edits: nat,
+
+            #[sharding(persistent_set)]
+            pub snapshots: Set<Snapshot>,
 
             #[sharding(multiset)]
             pub pending_credit: Multiset<nat>,
@@ -226,14 +262,25 @@ tokenized_state_machine! {
         pub fn bits_are_ownership(&self) -> bool {
             forall|idx: nat| idx < self.capacity
                 ==> #[trigger] self.owned.dom().contains(idx)
-                    == !is_free(self.words[word_of(idx)], bit_of(idx))
+                    == !is_free(self.words[word_of(idx)].0, bit_of(idx))
         }
 
         #[invariant]
         pub fn tail_has_no_free_bits(&self) -> bool {
             forall|word: nat, bit: u64|
                 self.words.dom().contains(word) && bit < 64 && word * 64 + bit >= self.capacity
-                    ==> !(#[trigger] is_free(self.words[word], bit))
+                    ==> !(#[trigger] is_free(self.words[word].0, bit))
+        }
+
+        #[invariant]
+        pub fn traffic(&self) -> bool {
+            &&& self.edits + self.owned.dom().len() + 2 * self.reserved == 2 * self.grant_count
+            &&& admissions(self.events).len() == self.grant_count + self.refusal_count
+            &&& self.last_credit.0 == self.first_credit + self.grant_count
+                + self.refusal_count + self.last_credit.1.len()
+            &&& forall|w: nat| #[trigger] self.words.dom().contains(w) ==> self.words[w].1 <= self.edits
+            &&& forall|s: Snapshot| #[trigger] self.snapshots.contains(s)
+                ==> s.edits <= self.edits && (s.edits == self.edits ==> s.words == self.words)
         }
 
         // Every decrement consumes a separate call. A credit can only become
@@ -264,7 +311,7 @@ tokenized_state_machine! {
 
         #[invariant]
         pub fn event_timestamps_unique(&self) -> bool {
-            &&& forall|e: Receipt| #[trigger] self.events.contains(e) ==> e.1 <= self.last_credit.0
+            &&& forall|e: Receipt| #[trigger] self.events.contains(e) ==> self.first_credit < e.1 <= self.last_credit.0
             &&& forall|a: Receipt, b: Receipt|
                 #[trigger] self.events.contains(a) && #[trigger] self.events.contains(b) && a.1 == b.1
                     ==> a == b
@@ -319,7 +366,10 @@ tokenized_state_machine! {
                 init available = capacity;
                 init reserved = 0;
                 init owned = Map::empty();
-                init words = words;
+                init words = words.map_values(|bits: u64| (bits, 0nat));
+                init first_credit = first;
+                init edits = 0;
+                init snapshots = Set::empty();
                 init pending_credit = Multiset::empty();
                 init events = Set::empty();
                 init last_credit = (first, Set::empty());
@@ -364,27 +414,112 @@ tokenized_state_machine! {
         }
 
         transition! {
-            claim(idx: nat, old: u64, stamped: WordStamps) {
-                require idx < pre.capacity;
-                have stamps >= [word_of(idx) => stamped];
-                require is_free(old, bit_of(idx));
-                remove words -= [word_of(idx) => old];
-                remove reserved -= (1);
-                add owned += [idx => stamped.get(bit_of(idx))];
-                add words += [word_of(idx) => old & !(1u64 << bit_of(idx))];
+            first_sample(index: nat, word: WordValue) {
+                have words >= [index => word];
+                have reserved >= (1);
+                birds_eye let observed = Snapshot {
+                    edits: pre.edits, credit_time: pre.last_credit.0, words: pre.words, admissions: admissions(pre.events),
+                };
+                assert observed.active(pre.capacity) by {
+                    reserved_has_free_bit(pre);
+                    let slot = choose|idx: nat| idx < pre.capacity
+                        && is_free(#[trigger] pre.words[word_of(idx)].0, bit_of(idx));
+                    assert(is_free(observed.words[word_of(slot)].0, bit_of(slot)));
+                    assert(observed.edits <= 2 * observed.admissions.len());
+                };
+                assert observed.words.dom().contains(index) && observed.words[index] == word;
+                assert word.1 <= observed.edits;
+                add snapshots (union)= set { observed };
             }
         }
 
         transition! {
-            publish_return(idx: nat, old: u64, stamped: WordStamps, publication: Stamp) {
+            sample_word(index: nat, word: WordValue, prior: Snapshot) {
+                have words >= [index => word];
+                have reserved >= (1);
+                have snapshots >= set { prior };
+                birds_eye let observed = Snapshot {
+                    edits: pre.edits, credit_time: pre.last_credit.0, words: pre.words, admissions: admissions(pre.events),
+                };
+                assert observed.active(pre.capacity) by {
+                    reserved_has_free_bit(pre);
+                    let slot = choose|idx: nat| idx < pre.capacity
+                        && is_free(#[trigger] pre.words[word_of(idx)].0, bit_of(idx));
+                    assert(is_free(observed.words[word_of(slot)].0, bit_of(slot)));
+                    assert(observed.edits <= 2 * observed.admissions.len());
+                };
+                assert observed.words.dom().contains(index) && observed.words[index] == word;
+                assert word.1 <= observed.edits;
+                assert observed.follows(prior);
+                add snapshots (union)= set { observed };
+            }
+        }
+
+        transition! {
+            sample_credit(time: nat) {
+                require pre.last_credit.0 == time;
+                birds_eye let observed = Snapshot {
+                    edits: pre.edits, credit_time: pre.last_credit.0, words: pre.words, admissions: admissions(pre.events),
+                };
+                assert time <= pre.first_credit + 2 * observed.admissions.len();
+                add snapshots (union)= set { observed };
+            }
+        }
+
+        transition! {
+            inspect_credit(event: Receipt, issued: nat) {
+                have events >= set { event };
+                require event.2.returned_slot.is_none();
+                require pre.issued == issued;
+                birds_eye let observed = Snapshot {
+                    edits: pre.edits, credit_time: pre.last_credit.0, words: pre.words, admissions: admissions(pre.events),
+                };
+                assert observed.admissions.contains(event);
+                assert observed.admissions.len() <= issued;
+                assert observed.edits <= 2 * observed.admissions.len();
+                assert pre.first_credit < event.1 <= observed.credit_time;
+                assert observed.credit_time <= pre.first_credit + issued;
+                assert observed.credit_time <= pre.first_credit + 2 * observed.admissions.len();
+                add snapshots (union)= set { observed };
+            }
+        }
+
+        #[inductive(inspect_credit)]
+        fn inspect_credit_inductive(pre: Self, post: Self, event: Receipt, issued: nat) {}
+
+        #[inductive(first_sample)]
+        fn first_sample_inductive(pre: Self, post: Self, index: nat, word: WordValue) {}
+
+        #[inductive(sample_word)]
+        fn sample_word_inductive(pre: Self, post: Self, index: nat, word: WordValue, prior: Snapshot) {}
+
+        #[inductive(sample_credit)]
+        fn sample_credit_inductive(pre: Self, post: Self, time: nat) {}
+
+        transition! {
+            claim(idx: nat, old: u64, count: nat, stamped: WordStamps) {
+                require idx < pre.capacity;
+                have stamps >= [word_of(idx) => stamped];
+                require is_free(old, bit_of(idx));
+                remove words -= [word_of(idx) => (old, count)];
+                update edits = pre.edits + 1;
+                remove reserved -= (1);
+                add owned += [idx => stamped.get(bit_of(idx))];
+                add words += [word_of(idx) => (old & !(1u64 << bit_of(idx)), count + 1)];
+            }
+        }
+
+        transition! {
+            publish_return(idx: nat, old: u64, count: nat, stamped: WordStamps, publication: Stamp) {
                 remove owned -= [idx => stamped.get(bit_of(idx))];
                 remove stamps -= [word_of(idx) => stamped];
                 require !stamped.dom().contains(bit_of(idx))
                     || covers(Some(publication), stamped[bit_of(idx)]);
                 add stamps += [word_of(idx) => stamped.insert(bit_of(idx), publication)];
                 add publications (union)= set { (idx, publication) };
-                remove words -= [word_of(idx) => old];
-                add words += [word_of(idx) => old | (1u64 << bit_of(idx))];
+                remove words -= [word_of(idx) => (old, count)];
+                update edits = pre.edits + 1;
+                add words += [word_of(idx) => (old | (1u64 << bit_of(idx)), count + 1)];
                 add pending_credit += (Multiset::singleton(idx));
             }
         }
@@ -405,18 +540,20 @@ tokenized_state_machine! {
         }
 
         property! {
-            free_bit_is_valid(word: nat, word_value: u64, bit: u64) {
-                have words >= [word => word_value];
+            free_bit_is_valid(word: nat, word_value: u64, count: nat, bit: u64) {
+                have words >= [word => (word_value, count)];
                 require bit < 64;
                 require is_free(word_value, bit);
-                assert(word * 64 + bit < pre.capacity);
+                assert(word * 64 + bit < pre.capacity) by {
+                    assert(is_free(pre.words[word].0, bit));
+                };
             }
         }
 
         property! {
-            owned_bit_is_clear(idx: nat, word_value: u64, stamp: Option<Stamp>) {
+            owned_bit_is_clear(idx: nat, word_value: u64, count: nat, stamp: Option<Stamp>) {
                 have owned >= [idx => stamp];
-                have words >= [word_of(idx) => word_value];
+                have words >= [word_of(idx) => (word_value, count)];
                 assert(!is_free(word_value, bit_of(idx)));
             }
         }
@@ -545,6 +682,7 @@ tokenized_state_machine! {
         #[inductive(new)]
         fn new_inductive(post: Self, capacity: nat, words: Map<nat, u64>, first: nat) {
             assert(grants(post.events) =~= Set::<Receipt>::empty());
+            assert(admissions(post.events) =~= Set::<Receipt>::empty());
             assert(Set::<nat>::empty().len() == 0);
             assert(Multiset::<nat>::empty().len() == 0);
         }
@@ -558,6 +696,9 @@ tokenized_state_machine! {
         fn reserve_inductive(pre: Self, post: Self, call: nat, timestamp: nat) {
             assert(post.calls.dom() =~= pre.calls.dom().remove(call));
             let event = (call, timestamp, CreditEvent::admission(pre.available, pre.last_credit.1));
+            assert(!pre.events.contains(event));
+            assert(!admissions(pre.events).contains(event));
+            assert(admissions(post.events) =~= admissions(pre.events).insert(event));
             assert(grants(post.events) =~= grants(pre.events).insert(event));
             assert forall|ret: Receipt, later: Receipt|
                 #[trigger] post.events.contains(ret) && #[trigger] post.events.contains(later)
@@ -575,6 +716,9 @@ tokenized_state_machine! {
             assert(post.calls.dom() =~= pre.calls.dom().remove(call));
             assert(grants(post.events) =~= grants(pre.events));
             let event = (call, timestamp, CreditEvent::admission(0, pre.last_credit.1));
+            assert(!pre.events.contains(event));
+            assert(!admissions(pre.events).contains(event));
+            assert(admissions(post.events) =~= admissions(pre.events).insert(event));
             assert forall|ret: Receipt, later: Receipt|
                 #[trigger] post.events.contains(ret) && #[trigger] post.events.contains(later)
                     && ret.2.returned_slot.is_some() && ret.1 < later.1
@@ -587,22 +731,25 @@ tokenized_state_machine! {
         }
 
         #[inductive(claim)]
-        fn claim_inductive(pre: Self, post: Self, idx: nat, old: u64, stamped: WordStamps) {
+        fn claim_inductive(pre: Self, post: Self, idx: nat, old: u64, count: nat, stamped: WordStamps) {
             let word = word_of(idx);
             let new = old & !(1u64 << bit_of(idx));
-            assert(post.words =~= pre.words.insert(word, new));
+            assert(post.words =~= pre.words.insert(word, (new, count + 1)));
+            assert forall|w: nat| #[trigger] post.words.dom().contains(w) implies post.words[w].1 <= post.edits by {
+                assert(pre.words.dom().contains(w));
+            }
             assert(post.owned.dom() =~= pre.owned.dom().insert(idx));
             assert(post.owned.dom().len() == pre.owned.dom().len() + 1);
             assert forall|other: nat| other < post.capacity implies
                 #[trigger] post.owned.dom().contains(other)
-                    == !is_free(post.words[word_of(other)], bit_of(other)) by {
+                    == !is_free(post.words[word_of(other)].0, bit_of(other)) by {
                 if word_of(other) == word {
                     change_bit(old, new, idx, other, false);
                 }
             }
             assert forall|w: nat, bit: u64|
                 post.words.dom().contains(w) && bit < 64 && w * 64 + bit >= post.capacity
-                    implies !(#[trigger] is_free(post.words[w], bit)) by {
+                    implies !(#[trigger] is_free(post.words[w].0, bit)) by {
                 if w == word {
                     let changed = bit_of(idx);
                     assert(is_free(new, bit) ==> is_free(old, bit)) by (bit_vector)
@@ -612,7 +759,7 @@ tokenized_state_machine! {
         }
 
         #[inductive(publish_return)]
-        fn publish_return_inductive(pre: Self, post: Self, idx: nat, old: u64,
+        fn publish_return_inductive(pre: Self, post: Self, idx: nat, old: u64, count: nat,
             stamped: WordStamps, publication: Stamp)
         {
             assert forall|entry: (nat, Stamp)| #[trigger] post.publications.contains(entry)
@@ -640,19 +787,22 @@ tokenized_state_machine! {
             assert(post.pending_credit.len() == pre.pending_credit.len() + 1);
             let word = word_of(idx);
             let new = old | (1u64 << bit_of(idx));
-            assert(post.words =~= pre.words.insert(word, new));
+            assert(post.words =~= pre.words.insert(word, (new, count + 1)));
+            assert forall|w: nat| #[trigger] post.words.dom().contains(w) implies post.words[w].1 <= post.edits by {
+                assert(pre.words.dom().contains(w));
+            }
             assert(post.owned.dom() =~= pre.owned.dom().remove(idx));
             assert(post.owned.dom().len() + 1 == pre.owned.dom().len());
             assert forall|other: nat| other < post.capacity implies
                 #[trigger] post.owned.dom().contains(other)
-                    == !is_free(post.words[word_of(other)], bit_of(other)) by {
+                    == !is_free(post.words[word_of(other)].0, bit_of(other)) by {
                 if word_of(other) == word {
                     change_bit(old, new, idx, other, true);
                 }
             }
             assert forall|w: nat, bit: u64|
                 post.words.dom().contains(w) && bit < 64 && w * 64 + bit >= post.capacity
-                    implies !(#[trigger] is_free(post.words[w], bit)) by {
+                    implies !(#[trigger] is_free(post.words[w].0, bit)) by {
                 if w == word {
                     assert(idx == word * 64 + bit_of(idx));
                     assert(bit != bit_of(idx));
@@ -668,6 +818,7 @@ tokenized_state_machine! {
             assert(post.pending_credit.len() + 1 == pre.pending_credit.len());
             assert(post.calls.dom() =~= pre.calls.dom().remove(call));
             assert(grants(post.events) =~= grants(pre.events));
+            assert(admissions(post.events) =~= admissions(pre.events));
             assert(!pre.last_credit.1.contains(timestamp));
             assert(post.last_credit.1.len() == pre.last_credit.1.len() + 1);
             let event = (call, timestamp, CreditEvent {
@@ -711,6 +862,7 @@ objective_tokens!(Availability {
     events,
     last_credit,
     stamps,
+    snapshots,
     publications
 });
 
@@ -739,15 +891,15 @@ pub proof fn reserved_has_free_bit(state: AvailabilityState)
         state.bits_are_ownership(),
         state.reserved > 0,
     ensures exists|idx: nat| idx < state.capacity
-        && is_free(#[trigger] state.words[word_of(idx)], bit_of(idx)),
+        && is_free(#[trigger] state.words[word_of(idx)].0, bit_of(idx)),
 {
     let range = Set::<nat>::range(0, state.capacity);
     range_set_properties(0nat, state.capacity);
     if !(exists|idx: nat| idx < state.capacity
-        && is_free(#[trigger] state.words[word_of(idx)], bit_of(idx))) {
+        && is_free(#[trigger] state.words[word_of(idx)].0, bit_of(idx))) {
         assert forall|idx: nat| #[trigger] range.contains(idx) <==> state.owned.dom().contains(idx) by {
             if idx < state.capacity {
-                assert(!is_free(state.words[word_of(idx)], bit_of(idx)));
+                assert(!is_free(state.words[word_of(idx)].0, bit_of(idx)));
                 assert(state.owned.dom().contains(idx));
             }
         }
