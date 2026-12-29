@@ -1,91 +1,953 @@
+// verus: proven
 //! Lock-free, fixed-capacity dense `u32` free-index stack with double-push refusal.
 //!
 //! Thread safe: [`FreeIndexStack`] is `Send + Sync`, and [`pop`](FreeIndexStack::pop) and
 //! [`push`](FreeIndexStack::push) may be called concurrently from any thread.
 
-use std::error::Error;
-use std::fmt;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::Ordering;
+
+use euhedral_weak_memory::atomic_weak::PAtomicWeakU64;
+use euhedral_weak_memory::invariant::ObjectiveInvariant;
+use vstd::open_atomic_invariant;
+use vstd::prelude::*;
+
+#[cfg(verus_keep_ghost)]
+use euhedral_weak_memory::atomic_weak::{AtomicHistory, group_view_history};
+#[cfg(verus_keep_ghost)]
+use euhedral_weak_memory::thread_view::{ThreadView, group_thread_view_axioms};
+#[cfg(verus_keep_ghost)]
+use vstd::cell::CellId;
+use vstd::invariant::InvariantPredicate;
+#[cfg(verus_keep_ghost)]
+use vstd::set_lib::range_set_properties;
+#[cfg(verus_keep_ghost)]
+use vstd::tokens::InstanceId;
+
+mod stack;
+
+#[cfg(verus_keep_ghost)]
+pub use super::trusted::free_index_construction::FreeIndexStackInitial;
+#[cfg(verus_keep_ghost)]
+use super::trusted::free_index_construction::constructor_namespaces;
+
+#[cfg(verus_keep_ghost)]
+use super::trusted::free_index_bitmap as bitmap;
+
+#[cfg(verus_keep_ghost)]
+use bitmap::{
+    SlotCustody, WordInitialization, WordMutation, bitmap_owners, carry_word, index,
+    indexed_owners, initial_bits, initial_owners, initial_value, install_owner, matches_word,
+    outside, set_bit, slot_custody, withdraw_owner, word_count, word_width,
+};
 
 use crate::atomics::CachePadded;
+use crate::atomics::padding::padded_get;
+#[cfg(verus_keep_ghost)]
+use crate::atomics::verus::padding::padded_inner;
 
-use super::{EMPTY_INDEX, pack_tagged, unpack_tagged};
+use super::EMPTY_INDEX;
+#[cfg(verus_keep_ghost)]
+use super::banked_lifo::dispatch::{
+    project_installation, witnessed_pop, witnessed_pop_views, witnessed_push, witnessed_push_views,
+};
+#[cfg(verus_keep_ghost)]
+pub use super::banked_lifo::trusted::AvailabilityObservation;
+#[cfg(verus_keep_ghost)]
+use super::banked_lifo::trusted::{ActorPhase, SlotActorCatalog, owns_write};
+use super::banked_lifo::{BankedLifo, LifoHead, StorageError};
+#[cfg(verus_keep_ghost)]
+use super::trusted::history::{advance, contiguous, last_is_unique, last_of};
+use super::trusted::{
+    FreeIndexBitmapCatalog, FreeIndexBitmapDirectory as LinkDirectory, FreeIndexBitmapInstance,
+    FreeIndexBitmapKey, FreeIndexBitmapOwners as Owners, FreeIndexBitmapState,
+    FreeIndexBitmapView as ViewSeen,
+};
+#[cfg(verus_keep_ghost)]
+pub use bitmap::access::FreeIndexAccess;
+#[cfg(verus_keep_ghost)]
+pub use bitmap::log::{InterveningCheckout, WordOp, WordStep};
+#[cfg(verus_keep_ghost)]
+pub use bitmap::{FreeIndexPop, FreeIndexPush};
+
+verus! {
+
+broadcast use {group_view_history, group_thread_view_axioms};
 
 /// Error returned when [`FreeIndexStack::new_full`] or [`FreeIndexStack::new_empty`] receives a
-/// capacity above [`FreeIndexStack::MAX_CAPACITY`].
+/// capacity above [`FreeIndexStack::MAX_CAPACITY`] or cannot reserve the required storage.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FreeIndexStackCapacityError {
     /// The rejected capacity argument.
     pub requested: u32,
 }
 
-impl fmt::Display for FreeIndexStackCapacityError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "free-index stack capacity {} exceeds maximum {}",
-            self.requested,
-            FreeIndexStack::MAX_CAPACITY
-        )
-    }
-}
-
-impl Error for FreeIndexStackCapacityError {}
-
 /// Lock-free, fixed-capacity LIFO stack of dense `u32` indices in `0..capacity`.
 ///
-/// Allocates once at construction and performs zero heap allocations on [`pop`](Self::pop) or
+/// Reserves storage at construction and performs zero heap allocations on [`pop`](Self::pop) or
 /// [`push`](Self::push). Duplicate pushes of already-free indices and out-of-bounds indices are
 /// refused with `false` without corrupting the stack.
 ///
 /// Thread safe (`Send + Sync`).
 pub struct FreeIndexStack {
-    head: CachePadded<AtomicU64>,
-    next: Box<[AtomicU32]>,
-    in_use: Box<[AtomicU64]>,
-    capacity: u32,
+    head: CachePadded<LifoHead>,
+    lifo: BankedLifo,
+    in_use: Bitmap,
 }
 
 impl FreeIndexStack {
-    /// Largest capacity accepted by [`new_full`](Self::new_full) and
-    /// [`new_empty`](Self::new_empty) (`u32::MAX` is reserved as the empty sentinel).
+    pub closed spec fn push_ready(&self, namespace: int, startup: FreeIndexStackInitial, view: ThreadView) -> bool {
+        &&& self.wf(namespace)
+        &&& self.identity() == startup.identity()
+        &&& self.in_use.registered(startup.access_id().0)
+        &&& self.lifo.storage_ready(startup.lifo)
+        &&& self.record_operations_ready(startup)
+        &&& padded_inner(self.head).inline_visible(startup.headed)
+        &&& view.contains(startup.headed)
+    }
+
+    /// The caller can use the shared constructor receipt after acquiring its view.
+    pub proof fn carry_push_ready(
+        &self, namespace: int, startup: FreeIndexStackInitial, created: ThreadView, acquired: ThreadView,
+    )
+        requires self.push_ready(namespace, startup, created), acquired.contains(created),
+        ensures self.push_ready(namespace, startup, acquired),
+    {}
+
+    pub closed spec fn pushed(
+        &self, idx: u32, accepted: bool, invoked: ThreadView, returned: ThreadView, receipt: FreeIndexPush,
+    ) -> bool {
+        &&& self.witnessed_return(idx, accepted, invoked, receipt.checked, receipt.bitmap)
+        &&& receipt.step.is_some() == (idx < self.slots())
+        &&& idx < self.slots() ==> {
+            let step = receipt.step.unwrap();
+            let mutation = receipt.bitmap.unwrap();
+            let bit = idx & 63;
+            &&& step.valid(self.word_log_id(idx), self.bitmap_word_location(idx),
+                bitmap::log::WordOp::Return, bit, mutation.observed,
+                mutation.observed & !(1u64 << bit), mutation.event.load_timestamp + 1)
+            &&& step.matches_history(mutation.after.hist())
+        }
+        &&& accepted == receipt.publication.is_some()
+        &&& if accepted {
+            let (reserved, pushed) = receipt.publication.unwrap();
+            &&& owns_write(self.link_directory(), idx as nat, reserved.0, receipt.bitmap.unwrap().event.load_message_view)
+            &&& witnessed_push(pushed, &self.lifo, &padded_inner(self.head), idx, reserved, receipt.checked, returned)
+        } else { receipt.checked == returned }
+    }
+
+    pub closed spec fn popped(
+        &self, result: Option<u32>, invoked: ThreadView, returned: ThreadView, receipt: FreeIndexPop,
+    ) -> bool {
+        &&& receipt.index == result
+        &&& receipt.bitmap.is_some() == result.is_some()
+        &&& receipt.step.is_some() == result.is_some()
+        &&& witnessed_pop(receipt.popped, &self.lifo, &padded_inner(self.head), result, receipt.custody,
+            invoked, receipt.removed_at)
+        &&& match result {
+            Some(idx) => {
+                let mutation = receipt.bitmap.unwrap();
+                let step = receipt.step.unwrap();
+                let bit = idx & 63;
+                &&& idx < self.slots()
+                &&& self.witnessed_checkout(idx, receipt.removed_at, returned, mutation)
+                &&& owns_write(self.link_directory(), idx as nat, receipt.custody.unwrap().0,
+                    mutation.event.store_message_view)
+                &&& step.valid(self.word_log_id(idx), self.bitmap_word_location(idx),
+                    bitmap::log::WordOp::Checkout, bit, mutation.observed,
+                    mutation.observed | (1u64 << bit), mutation.event.load_timestamp + 1)
+                &&& step.matches_history(mutation.after.hist())
+            },
+            None => receipt.removed_at == returned,
+        }
+    }
+
+    /// Projects the public bitmap-log and physical-history fields of a push receipt.
+    pub proof fn project_pushed(
+        &self, idx: u32, accepted: bool, invoked: ThreadView, returned: ThreadView, receipt: FreeIndexPush<'_>,
+    )
+        requires self.pushed(idx, accepted, invoked, returned, receipt),
+        ensures
+            returned.contains(invoked),
+            accepted ==> idx < self.slots(),
+            receipt.checked_out() == if idx < self.slots() { Some(accepted) } else { None },
+            receipt.installed() == if accepted { Some(idx) } else { None },
+            receipt.modification_timestamp().is_some() == (idx < self.slots()),
+            receipt.word_step().is_some() == (idx < self.slots()),
+            receipt.word_steps().is_some() == (idx < self.slots()),
+            receipt.word_history().is_some() == (idx < self.slots()),
+            idx < self.slots() ==> {
+                let t = receipt.modification_timestamp().unwrap();
+                let s = receipt.word_step().unwrap();
+                let steps = receipt.word_steps().unwrap();
+                let hist = receipt.word_history().unwrap();
+                &&& receipt.word_location() == Some(self.bitmap_word_location(idx))
+                &&& receipt.word_log_id() == Some(self.word_log_id(idx))
+                &&& receipt.before_bits() == Some(s.before)
+                &&& receipt.after_bits() == Some(s.after)
+                &&& s.op == WordOp::Return
+                &&& s.bit == (idx & 63)
+                &&& s.valid()
+                &&& s.after == (s.before & !(1u64 << (idx & 63)))
+                &&& accepted == (((s.before >> (idx & 63)) & 1) == 1)
+                &&& !accepted ==> s.before == s.after
+                &&& steps.dom().contains(t)
+                &&& steps[t] == s
+                &&& hist.contains_timestamp(t)
+                &&& hist.contains_timestamp((t - 1) as nat)
+                &&& hist.value((t - 1) as nat) == s.before
+                &&& hist.value(t) == s.after
+            },
+        opens_invariants none
+    {
+        receipt.project();
+        if accepted {
+            let (reserved, pushed) = receipt.publication.unwrap();
+            project_installation(pushed, &self.lifo, &padded_inner(self.head), idx, reserved, receipt.checked, returned);
+            witnessed_push_views(pushed, &self.lifo, &padded_inner(self.head), idx, reserved, receipt.checked, returned);
+            ThreadView::contains_trans(returned, receipt.checked, invoked);
+            let step = receipt.step.unwrap();
+            assert(step.first() < step.timestamp() <= step.timestamp());
+            assert(step.steps()[step.timestamp()] == step.step());
+        } else {
+            if idx < self.slots() {
+                let step = receipt.step.unwrap();
+                assert(step.first() < step.timestamp() <= step.timestamp());
+                assert(step.steps()[step.timestamp()] == step.step());
+            } else {
+                ThreadView::contains_refl(invoked);
+            }
+        }
+    }
+
+    /// Projects the public bitmap-log and physical-history fields of a pop receipt.
+    pub proof fn project_popped(
+        &self, result: Option<u32>, invoked: ThreadView, returned: ThreadView, receipt: FreeIndexPop,
+    )
+        requires self.popped(result, invoked, returned, receipt),
+        ensures
+            returned.contains(invoked),
+            receipt.removed() == result,
+            receipt.checked_out_before() == if result.is_some() { Some(false) } else { None },
+            receipt.modification_timestamp().is_some() == result.is_some(),
+            receipt.word_step().is_some() == result.is_some(),
+            receipt.word_steps().is_some() == result.is_some(),
+            receipt.word_history().is_some() == result.is_some(),
+            result.is_some() ==> {
+                let idx = result.unwrap();
+                let t = receipt.modification_timestamp().unwrap();
+                let s = receipt.word_step().unwrap();
+                let steps = receipt.word_steps().unwrap();
+                let hist = receipt.word_history().unwrap();
+                &&& idx < self.slots()
+                &&& receipt.word_location() == Some(self.bitmap_word_location(idx))
+                &&& receipt.word_log_id() == Some(self.word_log_id(idx))
+                &&& receipt.before_bits() == Some(s.before)
+                &&& receipt.after_bits() == Some(s.after)
+                &&& s.op == WordOp::Checkout
+                &&& s.bit == (idx & 63)
+                &&& s.valid()
+                &&& ((s.before >> (idx & 63)) & 1) == 0
+                &&& s.after == (s.before | (1u64 << (idx & 63)))
+                &&& steps.dom().contains(t)
+                &&& steps[t] == s
+                &&& hist.contains_timestamp(t)
+                &&& hist.contains_timestamp((t - 1) as nat)
+                &&& hist.value((t - 1) as nat) == s.before
+                &&& hist.value(t) == s.after
+            },
+        opens_invariants none
+    {
+        receipt.project();
+        witnessed_pop_views(
+            receipt.popped, &self.lifo, &padded_inner(self.head), result, receipt.custody,
+            invoked, receipt.removed_at,
+        );
+        if result.is_some() {
+            ThreadView::contains_trans(returned, receipt.removed_at, invoked);
+            let step = receipt.step.unwrap();
+            assert(step.first() < step.timestamp() <= step.timestamp());
+            assert(step.steps()[step.timestamp()] == step.step());
+        }
+    }
+
+    /// Physical history witness tying an intervening checkout to the later push's word history.
+    pub open spec fn witnessed_intervening_checkout(
+        &self, idx: u32, first: FreeIndexPush<'_>, second: FreeIndexPush<'_>, witness: InterveningCheckout,
+    ) -> bool {
+        &&& idx < self.slots()
+        &&& first.word_history().is_some() && second.word_history().is_some()
+        &&& first.word_steps().is_some() && second.word_steps().is_some()
+        &&& first.modification_timestamp().is_some() && second.modification_timestamp().is_some()
+        &&& witness.index() == idx
+        &&& witness.location() == self.bitmap_word_location(idx)
+        &&& witness.log_id() == self.word_log_id(idx)
+        &&& witness.is_checkout_operation()
+        &&& witness.sets_exact_bit()
+        &&& witness.strictly_between(
+            first.modification_timestamp().unwrap(),
+            second.modification_timestamp().unwrap(),
+        )
+        &&& {
+            let later = if first.modification_timestamp().unwrap() < second.modification_timestamp().unwrap() {
+                second
+            } else {
+                first
+            };
+            let hist = later.word_history().unwrap();
+            let steps = later.word_steps().unwrap();
+            let k = witness.checkout_timestamp();
+            &&& steps.dom().contains(k)
+            &&& steps[k] == witness.checkout_step()
+            &&& hist.contains_timestamp(k)
+            &&& hist.contains_timestamp((k - 1) as nat)
+            &&& hist.value((k - 1) as nat) == witness.before_bits()
+            &&& hist.value(k) == witness.after_bits()
+        }
+    }
+
+    /// Two distinct successful returns of the same index to one stack imply an intervening
+    /// checkout of that exact index in bitmap modification order.
+    #[verifier::spinoff_prover]
+    pub proof fn intervening_checkout(
+        &self, namespace: int, idx: u32,
+        first_invoked: ThreadView, first_returned: ThreadView,
+        second_invoked: ThreadView, second_returned: ThreadView,
+        tracked first: &mut FreeIndexPush<'_>, tracked second: &FreeIndexPush<'_>,
+    ) -> (witness: Ghost<InterveningCheckout>)
+        requires
+            self.wf(namespace),
+            self.pushed(idx, true, first_invoked, first_returned, *old(first)),
+            self.pushed(idx, true, second_invoked, second_returned, *second),
+        ensures
+            *final(first) == *old(first),
+            old(first).modification_timestamp().is_some(),
+            second.modification_timestamp().is_some(),
+            old(first).modification_timestamp().unwrap() != second.modification_timestamp().unwrap(),
+            witness@.index() == idx,
+            witness@.location() == self.bitmap_word_location(idx),
+            witness@.log_id() == self.word_log_id(idx),
+            witness@.is_checkout_operation(),
+            witness@.sets_exact_bit(),
+            witness@.strictly_between(
+                old(first).modification_timestamp().unwrap(),
+                second.modification_timestamp().unwrap(),
+            ),
+            self.witnessed_intervening_checkout(idx, *old(first), *second, witness@),
+        opens_invariants none
+    {
+        first.project();
+        second.project();
+        let w = bitmap::log::derive_intervening_checkout(
+            idx, self.word_log_id(idx), self.bitmap_word_location(idx),
+            first.step.tracked_borrow_mut(), second.step.tracked_borrow(),
+        );
+        let k = w.checkout_timestamp();
+        if first.modification_timestamp().unwrap() < second.modification_timestamp().unwrap() {
+            let later_step = second.step.unwrap();
+            assert(later_step.first() < k <= later_step.timestamp());
+            assert(later_step.steps()[k] == w.step);
+        } else {
+            let later_step = first.step.unwrap();
+            assert(later_step.first() < k <= later_step.timestamp());
+            assert(later_step.steps()[k] == w.step);
+        }
+        Ghost(w)
+    }
+
+    /// Whether no checkout of `idx` occurred on this stack's bitmap word strictly between
+    /// `earlier` and `later` in bitmap modification order.
+    pub open spec fn no_checkout_between(
+        &self, idx: u32, earlier: FreeIndexPush<'_>, later: FreeIndexPush<'_>,
+    ) -> bool {
+        &&& earlier.modification_timestamp().is_some()
+        &&& later.modification_timestamp().is_some()
+        &&& later.word_steps().is_some()
+        &&& earlier.modification_timestamp().unwrap() < later.modification_timestamp().unwrap()
+        &&& forall|k: nat|
+            earlier.modification_timestamp().unwrap() < k < later.modification_timestamp().unwrap() ==> {
+                let s = #[trigger] later.word_steps().unwrap()[k];
+                !(s.op == WordOp::Checkout && s.bit == (idx & 63))
+            }
+    }
+
+    /// Without an intervening checkout of `idx`, a later in-range return must refuse it as a duplicate.
+    pub proof fn no_checkout_refuses_duplicate(
+        &self, namespace: int, idx: u32,
+        first_invoked: ThreadView, first_returned: ThreadView,
+        second_invoked: ThreadView, second_returned: ThreadView,
+        second_accepted: bool,
+        tracked first: &FreeIndexPush<'_>, tracked second: &FreeIndexPush<'_>,
+    )
+        requires
+            self.wf(namespace),
+            self.pushed(idx, true, first_invoked, first_returned, *first),
+            self.pushed(idx, second_accepted, second_invoked, second_returned, *second),
+            self.no_checkout_between(idx, *first, *second),
+        ensures
+            !second_accepted,
+            second.checked_out() == Some(false),
+            second.installed().is_none(),
+            second.before_bits() == second.after_bits(),
+        opens_invariants none
+    {
+        first.project();
+        second.project();
+        bitmap::log::no_checkout_means_duplicate(
+            idx, self.word_log_id(idx), self.bitmap_word_location(idx),
+            first.step.tracked_borrow(), second.step.tracked_borrow(),
+        );
+    }
+
+    /// Two in-range pushes on the same bitmap word agree on every logged step up to the earlier timestamp.
+    pub proof fn agree_push_steps(
+        &self, idx1: u32, acc1: bool, in1: ThreadView, out1: ThreadView,
+        idx2: u32, acc2: bool, in2: ThreadView, out2: ThreadView,
+        tracked first: &FreeIndexPush<'_>, tracked second: &FreeIndexPush<'_>,
+    )
+        requires
+            idx1 < self.slots(), idx2 < self.slots(), idx1 / 64 == idx2 / 64,
+            self.pushed(idx1, acc1, in1, out1, *first),
+            self.pushed(idx2, acc2, in2, out2, *second),
+        ensures
+            first.modification_timestamp().is_some(),
+            second.modification_timestamp().is_some(),
+            first.word_step().is_some(),
+            second.word_step().is_some(),
+            first.word_steps().is_some(),
+            second.word_steps().is_some(),
+            first.modification_timestamp().unwrap() <= second.modification_timestamp().unwrap() ==> {
+                let t1 = first.modification_timestamp().unwrap();
+                let s1 = first.word_steps().unwrap();
+                let s2 = second.word_steps().unwrap();
+                &&& s2.dom().contains(t1)
+                &&& s2[t1] == first.word_step().unwrap()
+                &&& forall|k: nat| #[trigger] s1.dom().contains(k) ==> s2.dom().contains(k) && s2[k] == s1[k]
+            },
+            second.modification_timestamp().unwrap() <= first.modification_timestamp().unwrap() ==> {
+                let t2 = second.modification_timestamp().unwrap();
+                let s1 = first.word_steps().unwrap();
+                let s2 = second.word_steps().unwrap();
+                &&& s1.dom().contains(t2)
+                &&& s1[t2] == second.word_step().unwrap()
+                &&& forall|k: nat| #[trigger] s2.dom().contains(k) ==> s1.dom().contains(k) && s1[k] == s2[k]
+            },
+        opens_invariants none
+    {
+        first.project();
+        second.project();
+        bitmap::log::agree_prefix_steps(first.step.tracked_borrow(), second.step.tracked_borrow());
+    }
+
+    /// A winning pop and an in-range push on the same bitmap word agree on every logged step up to the earlier timestamp.
+    pub proof fn agree_pop_push_steps(
+        &self, idx1: u32, in1: ThreadView, out1: ThreadView,
+        idx2: u32, acc2: bool, in2: ThreadView, out2: ThreadView,
+        tracked first: &FreeIndexPop, tracked second: &FreeIndexPush<'_>,
+    )
+        requires
+            idx2 < self.slots(), idx1 / 64 == idx2 / 64,
+            self.popped(Some(idx1), in1, out1, *first),
+            self.pushed(idx2, acc2, in2, out2, *second),
+        ensures
+            first.modification_timestamp().is_some(),
+            second.modification_timestamp().is_some(),
+            first.word_step().is_some(),
+            second.word_step().is_some(),
+            first.word_steps().is_some(),
+            second.word_steps().is_some(),
+            first.modification_timestamp().unwrap() <= second.modification_timestamp().unwrap() ==> {
+                let t1 = first.modification_timestamp().unwrap();
+                let s1 = first.word_steps().unwrap();
+                let s2 = second.word_steps().unwrap();
+                &&& s2.dom().contains(t1)
+                &&& s2[t1] == first.word_step().unwrap()
+                &&& forall|k: nat| #[trigger] s1.dom().contains(k) ==> s2.dom().contains(k) && s2[k] == s1[k]
+            },
+            second.modification_timestamp().unwrap() <= first.modification_timestamp().unwrap() ==> {
+                let t2 = second.modification_timestamp().unwrap();
+                let s1 = first.word_steps().unwrap();
+                let s2 = second.word_steps().unwrap();
+                &&& s1.dom().contains(t2)
+                &&& s1[t2] == second.word_step().unwrap()
+                &&& forall|k: nat| #[trigger] s2.dom().contains(k) ==> s1.dom().contains(k) && s1[k] == s2[k]
+            },
+        opens_invariants none
+    {
+        first.project();
+        second.project();
+        bitmap::log::agree_prefix_steps(first.step.tracked_borrow(), second.step.tracked_borrow());
+    }
+
+    /// Two winning pops on the same bitmap word agree on every logged step up to the earlier timestamp.
+    pub proof fn agree_pop_steps(
+        &self, idx1: u32, in1: ThreadView, out1: ThreadView,
+        idx2: u32, in2: ThreadView, out2: ThreadView,
+        tracked first: &FreeIndexPop, tracked second: &FreeIndexPop,
+    )
+        requires
+            idx1 / 64 == idx2 / 64,
+            self.popped(Some(idx1), in1, out1, *first),
+            self.popped(Some(idx2), in2, out2, *second),
+        ensures
+            first.modification_timestamp().is_some(),
+            second.modification_timestamp().is_some(),
+            first.word_step().is_some(),
+            second.word_step().is_some(),
+            first.word_steps().is_some(),
+            second.word_steps().is_some(),
+            first.modification_timestamp().unwrap() <= second.modification_timestamp().unwrap() ==> {
+                let t1 = first.modification_timestamp().unwrap();
+                let s1 = first.word_steps().unwrap();
+                let s2 = second.word_steps().unwrap();
+                &&& s2.dom().contains(t1)
+                &&& s2[t1] == first.word_step().unwrap()
+                &&& forall|k: nat| #[trigger] s1.dom().contains(k) ==> s2.dom().contains(k) && s2[k] == s1[k]
+            },
+            second.modification_timestamp().unwrap() <= first.modification_timestamp().unwrap() ==> {
+                let t2 = second.modification_timestamp().unwrap();
+                let s1 = first.word_steps().unwrap();
+                let s2 = second.word_steps().unwrap();
+                &&& s1.dom().contains(t2)
+                &&& s1[t2] == second.word_step().unwrap()
+                &&& forall|k: nat| #[trigger] s2.dom().contains(k) ==> s1.dom().contains(k) && s1[k] == s2[k]
+            },
+        opens_invariants none
+    {
+        first.project();
+        second.project();
+        bitmap::log::agree_prefix_steps(first.step.tracked_borrow(), second.step.tracked_borrow());
+    }
+
+    proof fn word_mutation_hb_order(
+        loc: CellId,
+        m1: WordMutation, enter1: ThreadView, exit1: ThreadView, res1: u64, ord1: Ordering,
+        m2: WordMutation, enter2: ThreadView, exit2: ThreadView, res2: u64, ord2: Ordering,
+    )
+        requires
+            m1.checks(loc, enter1, exit1, res1, ord1),
+            m2.checks(loc, enter2, exit2, res2, ord2),
+            ord1 == Ordering::AcqRel || ord1 == Ordering::Release,
+            ord2 == Ordering::AcqRel || ord2 == Ordering::Release,
+            enter2.contains(exit1),
+        ensures
+            m1.event.load_timestamp + 1 < m2.event.load_timestamp + 1,
+    {
+        let t1 = m1.event.load_timestamp + 1;
+        let t2_load = m2.event.load_timestamp;
+        assert(m1.after.get_timestamp(exit1).is_some());
+        assert(t1 <= m1.after.get_timestamp(exit1).unwrap());
+        m1.after.get_timestamp_monotonic(enter2, exit1);
+        m1.after.get_timestamp_loc(m2.before, enter2);
+        assert(m2.before.get_timestamp(enter2).is_some());
+        assert(t1 <= m2.before.get_timestamp(enter2).unwrap());
+        assert(m2.before.get_timestamp(enter2).unwrap() <= t2_load);
+    }
+
+    /// Happens-before between two in-range pushes on one bitmap word strictly orders their timestamps.
+    pub proof fn push_before_push_timestamp(
+        &self, idx1: u32, acc1: bool, in1: ThreadView, out1: ThreadView, ret1: FreeIndexPush<'_>,
+        idx2: u32, acc2: bool, in2: ThreadView, out2: ThreadView, ret2: FreeIndexPush<'_>,
+    )
+        requires
+            idx1 < self.slots(), idx2 < self.slots(), idx1 / 64 == idx2 / 64,
+            self.pushed(idx1, acc1, in1, out1, ret1),
+            self.pushed(idx2, acc2, in2, out2, ret2),
+            in2.contains(out1),
+        ensures
+            ret1.modification_timestamp().is_some(),
+            ret2.modification_timestamp().is_some(),
+            ret1.modification_timestamp().unwrap() < ret2.modification_timestamp().unwrap(),
+        opens_invariants none
+    {
+        ret1.project();
+        ret2.project();
+        if acc1 {
+            let (reserved, pushed) = ret1.publication.unwrap();
+            witnessed_push_views(pushed, &self.lifo, &padded_inner(self.head), idx1, reserved, ret1.checked, out1);
+            ThreadView::contains_trans(in2, out1, ret1.checked);
+        }
+        let m1 = ret1.bitmap.unwrap();
+        let m2 = ret2.bitmap.unwrap();
+        Self::word_mutation_hb_order(
+            self.bitmap_word_location(idx1),
+            m1, in1, ret1.checked, m1.observed & !(1u64 << (idx1 & 63)), Ordering::AcqRel,
+            m2, in2, ret2.checked, m2.observed & !(1u64 << (idx2 & 63)), Ordering::AcqRel,
+        );
+    }
+
+    /// Happens-before from an in-range push to a winning pop on one bitmap word strictly orders their timestamps.
+    pub proof fn push_before_pop_timestamp(
+        &self, idx1: u32, acc1: bool, in1: ThreadView, out1: ThreadView, ret1: FreeIndexPush<'_>,
+        idx2: u32, in2: ThreadView, out2: ThreadView, pop2: FreeIndexPop,
+    )
+        requires
+            idx1 < self.slots(), idx1 / 64 == idx2 / 64,
+            self.pushed(idx1, acc1, in1, out1, ret1),
+            self.popped(Some(idx2), in2, out2, pop2),
+            in2.contains(out1),
+        ensures
+            ret1.modification_timestamp().is_some(),
+            pop2.modification_timestamp().is_some(),
+            ret1.modification_timestamp().unwrap() < pop2.modification_timestamp().unwrap(),
+        opens_invariants none
+    {
+        ret1.project();
+        pop2.project();
+        if acc1 {
+            let (reserved, pushed) = ret1.publication.unwrap();
+            witnessed_push_views(pushed, &self.lifo, &padded_inner(self.head), idx1, reserved, ret1.checked, out1);
+            ThreadView::contains_trans(in2, out1, ret1.checked);
+        }
+        witnessed_pop_views(
+            pop2.popped, &self.lifo, &padded_inner(self.head), Some(idx2), pop2.custody,
+            in2, pop2.removed_at,
+        );
+        ThreadView::contains_trans(pop2.removed_at, in2, ret1.checked);
+        let m1 = ret1.bitmap.unwrap();
+        let m2 = pop2.bitmap.unwrap();
+        Self::word_mutation_hb_order(
+            self.bitmap_word_location(idx1),
+            m1, in1, ret1.checked, m1.observed & !(1u64 << (idx1 & 63)), Ordering::AcqRel,
+            m2, pop2.removed_at, out2, m2.observed | (1u64 << (idx2 & 63)), Ordering::Release,
+        );
+    }
+
+    /// Happens-before from a winning pop to an in-range push on one bitmap word strictly orders their timestamps.
+    pub proof fn pop_before_push_timestamp(
+        &self, idx1: u32, in1: ThreadView, out1: ThreadView, pop1: FreeIndexPop,
+        idx2: u32, acc2: bool, in2: ThreadView, out2: ThreadView, ret2: FreeIndexPush<'_>,
+    )
+        requires
+            idx2 < self.slots(), idx1 / 64 == idx2 / 64,
+            self.popped(Some(idx1), in1, out1, pop1),
+            self.pushed(idx2, acc2, in2, out2, ret2),
+            in2.contains(out1),
+        ensures
+            pop1.modification_timestamp().is_some(),
+            ret2.modification_timestamp().is_some(),
+            pop1.modification_timestamp().unwrap() < ret2.modification_timestamp().unwrap(),
+        opens_invariants none
+    {
+        pop1.project();
+        ret2.project();
+        let m1 = pop1.bitmap.unwrap();
+        let m2 = ret2.bitmap.unwrap();
+        Self::word_mutation_hb_order(
+            self.bitmap_word_location(idx1),
+            m1, pop1.removed_at, out1, m1.observed | (1u64 << (idx1 & 63)), Ordering::Release,
+            m2, in2, ret2.checked, m2.observed & !(1u64 << (idx2 & 63)), Ordering::AcqRel,
+        );
+    }
+
+    /// Happens-before between two winning pops on one bitmap word strictly orders their timestamps.
+    pub proof fn pop_before_pop_timestamp(
+        &self, idx1: u32, in1: ThreadView, out1: ThreadView, pop1: FreeIndexPop,
+        idx2: u32, in2: ThreadView, out2: ThreadView, pop2: FreeIndexPop,
+    )
+        requires
+            idx1 / 64 == idx2 / 64,
+            self.popped(Some(idx1), in1, out1, pop1),
+            self.popped(Some(idx2), in2, out2, pop2),
+            in2.contains(out1),
+        ensures
+            pop1.modification_timestamp().is_some(),
+            pop2.modification_timestamp().is_some(),
+            pop1.modification_timestamp().unwrap() < pop2.modification_timestamp().unwrap(),
+        opens_invariants none
+    {
+        pop1.project();
+        pop2.project();
+        witnessed_pop_views(
+            pop2.popped, &self.lifo, &padded_inner(self.head), Some(idx2), pop2.custody,
+            in2, pop2.removed_at,
+        );
+        ThreadView::contains_trans(pop2.removed_at, in2, out1);
+        let m1 = pop1.bitmap.unwrap();
+        let m2 = pop2.bitmap.unwrap();
+        Self::word_mutation_hb_order(
+            self.bitmap_word_location(idx1),
+            m1, pop1.removed_at, out1, m1.observed | (1u64 << (idx1 & 63)), Ordering::Release,
+            m2, pop2.removed_at, out2, m2.observed | (1u64 << (idx2 & 63)), Ordering::Release,
+        );
+    }
+
+    /// Two distinct successful pops updating the same bitmap word have distinct timestamps.
+    pub proof fn distinct_checkouts(
+        &self, namespace: int, idx1: u32, idx2: u32,
+        first_invoked: ThreadView, first_returned: ThreadView,
+        second_invoked: ThreadView, second_returned: ThreadView,
+        tracked first: &mut FreeIndexPop, tracked second: &FreeIndexPop,
+    )
+        requires
+            self.wf(namespace),
+            idx1 / 64 == idx2 / 64,
+            self.popped(Some(idx1), first_invoked, first_returned, *old(first)),
+            self.popped(Some(idx2), second_invoked, second_returned, *second),
+        ensures
+            *final(first) == *old(first),
+            old(first).modification_timestamp().is_some(),
+            second.modification_timestamp().is_some(),
+            old(first).modification_timestamp().unwrap() != second.modification_timestamp().unwrap(),
+        opens_invariants none
+    {
+        first.project();
+        second.project();
+        first.distinct_checkouts(second);
+    }
+
+    /// Largest logical index count supported by the stack.
     pub const MAX_CAPACITY: u32 = EMPTY_INDEX - 1;
 
+    pub closed spec fn slots(&self) -> u32 {
+        self.in_use.capacity
+    }
+
+    /// The head and bitmap refer to the same allocated links and invariant namespaces.
+    pub closed spec fn wf(&self, namespace: int) -> bool {
+        let namespaces = constructor_namespaces(namespace);
+        let head = padded_inner(self.head);
+        &&& self.slots() <= Self::MAX_CAPACITY
+        &&& self.lifo.capacity() == self.slots()
+        &&& self.lifo.attachment().is_none()
+        &&& self.lifo.slot_actor_capacity() == self.slots()
+        &&& head.actor_ordinal() == 0
+        &&& head.uses(&self.lifo, namespaces.links)
+        &&& head.cohort_namespace() == namespaces.head.0
+        &&& self.lifo.debt_namespace() == namespaces.debt
+        &&& head.links() == self.link_directory()
+        &&& self.in_use.wf(namespaces.bitmap, self.link_directory(), self.slot_actor_id())
+    }
+
+    /// The stack's storage can be used for a cohort record operation.
+    pub closed spec fn record_operations_ready(&self, startup: FreeIndexStackInitial) -> bool {
+        let head = padded_inner(self.head);
+        &&& head.record_operations_ready(&self.lifo, startup.lifo)
+        &&& head.census_ready(&self.lifo, startup.actor_census)
+    }
+
+    /// The physical selector and its history identify this stack.
+    pub closed spec fn identity(&self) -> (CellId, InstanceId) {
+        padded_inner(self.head).selector_identity()
+    }
+
+    /// The physical count observed when the selector uses the cohort.
+    pub closed spec fn cohort_location(&self) -> CellId {
+        padded_inner(self.head).cohort_location()
+    }
+
+    /// The actor catalog allocated for this stack.
+    pub closed spec fn slot_actor_id(&self) -> InstanceId {
+        self.lifo.slot_actor_id()
+    }
+
+    pub(super) closed spec fn link_directory(&self) -> LinkDirectory {
+        self.lifo.link_directory()
+    }
+
+    /// The physical bitmap word location backing `idx`.
+    pub closed spec fn bitmap_word_location(&self, idx: u32) -> CellId {
+        self.in_use.word_location(idx)
+    }
+
+    /// The per-word modification log identity backing `idx`.
+    pub closed spec fn word_log_id(&self, idx: u32) -> InstanceId {
+        self.in_use.word_log_id(idx)
+    }
+
+    pub(super) open spec fn witnessed_checkout(
+        &self, idx: u32, entered: ThreadView, returned: ThreadView, mutation: WordMutation,
+    ) -> bool {
+        let bit = idx & 63;
+        &&& idx < self.slots()
+        &&& mutation.bit == bit
+        &&& !set_bit(mutation.observed, bit)
+        &&& mutation.checks(self.bitmap_word_location(idx), entered, returned,
+            mutation.observed | (1u64 << bit), Ordering::Release)
+    }
+
+    pub(super) open spec fn witnessed_return(
+        &self, idx: u32, accepted: bool, entered: ThreadView, returned: ThreadView, event: Option<WordMutation>,
+    ) -> bool {
+        if idx >= self.slots() {
+            !accepted && event.is_none() && returned == entered
+        } else {
+            let mutation = event.unwrap();
+            let bit = idx & 63;
+            &&& event.is_some()
+            &&& mutation.bit == bit
+            &&& accepted == set_bit(mutation.observed, bit)
+            &&& mutation.checks(self.bitmap_word_location(idx), entered, returned,
+                mutation.observed & !(1u64 << bit), Ordering::AcqRel)
+            &&& !accepted ==> mutation.observed & !(1u64 << bit) == mutation.observed
+        }
+    }
+
+    /// Returns the fixed capacity of the stack.
+    #[inline]
+    pub fn capacity(&self) -> (capacity: u32)
+        ensures capacity == self.slots(),
+    {
+        self.in_use.capacity
+    }
+
+    /// Whether the request passes the checks before linked storage construction.
+    pub closed spec fn requests_storage(capacity: u32) -> bool {
+        &&& capacity <= Self::MAX_CAPACITY
+        &&& capacity <= usize::MAX
+        &&& word_count(capacity as nat) * size_of::<Word>() as nat <= isize::MAX as nat
+    }
+
+    pub closed spec fn construction_result(
+        result: Result<Self, FreeIndexStackCapacityError>, capacity: u32, full: bool, namespace: int,
+        initial_view: ThreadView, state: (ViewSeen, Option<FreeIndexStackInitial>, Ghost<bool>, Option<FreeIndexAccess>),
+    ) -> bool {
+        &&& state.0@.contains(initial_view)
+        &&& state.1.is_some() == result.is_ok()
+        &&& state.3.is_some() == result.is_ok()
+        &&& result.is_ok() ==> state.3.unwrap().starts(state.1.unwrap().access_id(), capacity, full)
+        &&& state.2@ == Self::requests_storage(capacity)
+        &&& match result {
+            Ok(stack) => capacity <= Self::MAX_CAPACITY && stack.initialized(capacity, full, namespace, state.0@, state.1.unwrap()),
+            Err(error) => error.requested == capacity,
+        }
+    }
+
+    pub closed spec fn actor_startup(
+        &self, namespace: int, full: bool, startup: FreeIndexStackInitial, view: ThreadView,
+    ) -> bool {
+        &&& self.lifo.capacity() == self.slots()
+        &&& !self.lifo.has_initial_slot_actors(startup.lifo)
+        &&& startup.keeps_initial_slot_actors() == full
+        &&& padded_inner(self.head).actor_ordinal() == 0
+        &&& startup.initial_actors.bound(self.slot_actor_id(), 0, startup.identity.1,
+            if full { self.slots() as nat } else { 0nat })
+        &&& startup.initial_actors.members() == if full { Set::<nat>::range(0, self.slots() as nat) } else { Set::<nat>::empty() }
+        &&& startup.head_rosters.catalog() == self.slot_actor_id()
+        &&& startup.head_rosters.unbound() && startup.head_rosters.pending().is_empty()
+        &&& startup.actor_census.constant() == (self.slot_actor_id(), self.slots())
+        &&& startup.actor_census.namespace() == constructor_namespaces(namespace).actor_census
+        &&& forall|idx: nat| #[trigger] startup.bitmap_owners.dom().contains(idx) <==> !full && idx < self.slots()
+        &&& forall|idx: nat| #[trigger] startup.bitmap_owners.dom().contains(idx) ==> {
+            &&& startup.bitmap_owners[idx].0 == startup.owners[idx]
+            &&& startup.bitmap_owners[idx].1.key() == idx
+        }
+        &&& self.in_use.wf(constructor_namespaces(namespace).bitmap, self.link_directory(), self.slot_actor_id())
+        &&& self.in_use.initialized(constructor_namespaces(namespace).bitmap, self.link_directory(),
+            self.slot_actor_id(), full, startup.bitmap_owners, view)
+    }
+
+    pub(in crate::pool) proof fn project_full_actor_startup(
+        &self, namespace: int, startup: FreeIndexStackInitial, view: ThreadView,
+    )
+        requires self.actor_startup(namespace, true, startup, view),
+        ensures
+            startup.initial_actors.bound(self.slot_actor_id(), 0, startup.identity().1, self.slots() as nat),
+            startup.initial_actors.members() == Set::<nat>::range(0, self.slots() as nat),
+            startup.head_rosters.unbound() && startup.head_rosters.pending().is_empty(),
+            startup.head_rosters.catalog() == self.slot_actor_id(),
+    {
+        startup.project_receipt();
+    }
+
+    pub(in crate::pool) closed spec fn initial_slot_custody(&self, idx: u32) -> Option<SlotCustody> {
+        let word = self.in_use.words@[(idx / 64) as int];
+        let bit = idx & 63;
+        if idx < self.slots() && word.initial().owners.dom().contains(bit) {
+            Some(word.initial().owners[bit])
+        } else {
+            None
+        }
+    }
+
+    pub(in crate::pool) proof fn project_initial_bitmap_slot(
+        &self, namespace: int, full: bool, startup: FreeIndexStackInitial, view: ThreadView, idx: u32,
+    )
+        requires self.actor_startup(namespace, full, startup, view), idx < self.slots(),
+        ensures
+            self.initial_slot_custody(idx).is_some() == !full,
+            !full ==> {
+                let owner = self.initial_slot_custody(idx).unwrap();
+                &&& owner == startup.bitmap_owners[idx as nat]
+                &&& owner.0 == startup.owners[idx as nat]
+                &&& owner.1.key() == idx
+                &&& outside(owner, self.link_directory(), self.slot_actor_id(), idx as nat, view)
+            },
+    {
+        let index = (idx as usize) >> 6;
+        let bit = idx & 63;
+        bitmap::word_for_index(self.slots() as nat, idx, index, bit);
+        let word = self.in_use.words@[index as int];
+        assert(word.initial().owners.dom().contains(bit) == !full);
+        if !full {
+            bitmap::carry_link(self.link_directory(), idx as nat, word.initial().owners[bit].0,
+                word.initial().view, view);
+        }
+    }
+
+    spec fn initialized(
+        &self, capacity: u32, full: bool, namespace: int, view: ThreadView, startup: FreeIndexStackInitial,
+    ) -> bool {
+        let namespaces = constructor_namespaces(namespace);
+        let head = padded_inner(self.head);
+
+        &&& self.in_use.capacity == capacity
+        &&& self.wf(namespace)
+        &&& self.identity() == startup.identity()
+        &&& BankedLifo::storage_fits(capacity)
+        &&& self.lifo.storage_ready(startup.lifo)
+        &&& self.record_operations_ready(startup)
+        &&& self.push_ready(namespace, startup, view)
+        &&& self.actor_startup(namespace, full, startup, view)
+        &&& word_count(capacity as nat) * size_of::<Word>() as nat <= isize::MAX as nat
+        &&& view.contains(startup.headed)
+        &&& startup.headed.contains(startup.allocated)
+        &&& head.started(&self.lifo, startup.headed, startup.owners,
+            namespaces.links, namespaces.head, namespaces.inline_epoch, full)
+    }
+}
+
+} // verus!
+
+#[verus_verify]
+impl FreeIndexStack {
     /// Creates a stack containing indices `0..capacity` in ascending order (`0` pops first).
     ///
     /// A `capacity` of `0` succeeds with an empty stack.
     ///
     /// # Errors
     ///
-    /// Returns [`FreeIndexStackCapacityError`] when `capacity > Self::MAX_CAPACITY`.
+    /// Returns [`FreeIndexStackCapacityError`] if the capacity exceeds the logical limit or
+    /// the required storage cannot be reserved.
+    #[verus_spec(result =>
+        with Ghost(namespace): Ghost<int>, Tracked(view): Tracked<ViewSeen>
+            -> publication: Tracked<(ViewSeen, Option<FreeIndexStackInitial>, Ghost<bool>, Option<FreeIndexAccess>)>
+        ensures
+            Self::construction_result(result, capacity, true, namespace, view@, publication@),
+            result.is_ok() ==> publication@.3.unwrap().starts(publication@.1.unwrap().access_id(), capacity, true),
+            publication@.0@.contains(view@),
+            publication@.1.is_some() == result.is_ok(),
+            publication@.3.is_some() == result.is_ok(),
+            result.is_ok() ==> {
+                &&& result.unwrap().slots() == capacity && result.unwrap().wf(namespace)
+                &&& result.unwrap().identity() == publication@.1.unwrap().identity()
+                &&& result.unwrap().record_operations_ready(publication@.1.unwrap())
+                &&& result.unwrap().push_ready(namespace, publication@.1.unwrap(), publication@.0@)
+                &&& publication@.1.unwrap().keeps_initial_slot_actors() == true
+                &&& result.unwrap().actor_startup(namespace, true, publication@.1.unwrap(), publication@.0@)
+            },
+            result.is_err() ==> result.unwrap_err().requested == capacity,
+            capacity > Self::MAX_CAPACITY ==> result.is_err() && !publication@.2@,
+            capacity == 0 ==> publication@.2@,
+            publication@.2@ == Self::requests_storage(capacity),
+    )]
     pub fn new_full(capacity: u32) -> Result<Self, FreeIndexStackCapacityError> {
-        if capacity > Self::MAX_CAPACITY {
-            return Err(FreeIndexStackCapacityError {
-                requested: capacity,
-            });
-        }
-        if capacity == 0 {
-            return Ok(Self {
-                head: CachePadded::new(AtomicU64::new(pack_tagged(0, EMPTY_INDEX))),
-                next: Box::new([]),
-                in_use: Box::new([]),
-                capacity: 0,
-            });
-        }
-        let len = capacity as usize;
-        let mut next = Vec::with_capacity(len);
-        for i in 0..capacity - 1 {
-            next.push(AtomicU32::new(i + 1));
-        }
-        next.push(AtomicU32::new(EMPTY_INDEX));
-        let words = len.div_ceil(64);
-        let in_use = (0..words).map(|_| AtomicU64::new(0)).collect();
-        Ok(Self {
-            head: CachePadded::new(AtomicU64::new(pack_tagged(0, 0))),
-            next: next.into_boxed_slice(),
-            in_use,
-            capacity,
-        })
+        proof_decl! { let tracked state; }
+        let result = {
+            proof_with! { Ghost(namespace), Tracked(view) => Tracked(state) }
+            Self::new(capacity, true)
+        };
+        proof_with! { |= Tracked(state) }
+        result
     }
 
     /// Creates an empty stack with all indices `0..capacity` marked checked out so callers may
@@ -95,108 +957,1009 @@ impl FreeIndexStack {
     ///
     /// # Errors
     ///
-    /// Returns [`FreeIndexStackCapacityError`] when `capacity > Self::MAX_CAPACITY`.
+    /// Returns [`FreeIndexStackCapacityError`] if the capacity exceeds the logical limit or
+    /// the required storage cannot be reserved.
+    #[verus_spec(result =>
+        with Ghost(namespace): Ghost<int>, Tracked(view): Tracked<ViewSeen>
+            -> publication: Tracked<(ViewSeen, Option<FreeIndexStackInitial>, Ghost<bool>, Option<FreeIndexAccess>)>
+        ensures
+            Self::construction_result(result, capacity, false, namespace, view@, publication@),
+            result.is_ok() ==> publication@.3.unwrap().starts(publication@.1.unwrap().access_id(), capacity, false),
+            publication@.0@.contains(view@),
+            publication@.1.is_some() == result.is_ok(),
+            publication@.3.is_some() == result.is_ok(),
+            result.is_ok() ==> {
+                &&& result.unwrap().slots() == capacity && result.unwrap().wf(namespace)
+                &&& result.unwrap().identity() == publication@.1.unwrap().identity()
+                &&& result.unwrap().record_operations_ready(publication@.1.unwrap())
+                &&& result.unwrap().push_ready(namespace, publication@.1.unwrap(), publication@.0@)
+                &&& publication@.1.unwrap().keeps_initial_slot_actors() == false
+                &&& result.unwrap().actor_startup(namespace, false, publication@.1.unwrap(), publication@.0@)
+            },
+            result.is_err() ==> result.unwrap_err().requested == capacity,
+            capacity > Self::MAX_CAPACITY ==> result.is_err() && !publication@.2@,
+            capacity == 0 ==> publication@.2@,
+            publication@.2@ == Self::requests_storage(capacity),
+    )]
     pub fn new_empty(capacity: u32) -> Result<Self, FreeIndexStackCapacityError> {
+        proof_decl! { let tracked state; }
+        let result = {
+            proof_with! { Ghost(namespace), Tracked(view) => Tracked(state) }
+            Self::new(capacity, false)
+        };
+        proof_with! { |= Tracked(state) }
+        result
+    }
+
+    #[verus_spec(result =>
+        with Ghost(namespace): Ghost<int>, Tracked(view): Tracked<ViewSeen>
+            -> publication: Tracked<(ViewSeen, Option<FreeIndexStackInitial>, Ghost<bool>, Option<FreeIndexAccess>)>
+        ensures Self::construction_result(result, capacity, full, namespace, view@, publication@),
+            capacity == 0 ==> publication@.2@,
+    )]
+    fn new(capacity: u32, full: bool) -> Result<Self, FreeIndexStackCapacityError> {
+        proof! {
+            assert(word_count(0) == 0);
+            assert(Self::requests_storage(0));
+        }
+        let rejected = FreeIndexStackCapacityError {
+            requested: capacity,
+        };
         if capacity > Self::MAX_CAPACITY {
-            return Err(FreeIndexStackCapacityError {
-                requested: capacity,
+            return {
+                proof_with! { |= Tracked((view, None, Ghost(false), None)) }
+                Err(rejected)
+            };
+        }
+        proof_decl! { let tracked publication; }
+        let stack = {
+            proof_with! { Ghost(namespace), Tracked(view) => Tracked(publication) }
+            Self::allocate(capacity, full)
+        };
+        let reject = verus_exec_expr! {
+            |_: StorageError| -> (error: FreeIndexStackCapacityError)
+                ensures error == rejected,
+            { rejected }
+        };
+        proof_with! { |= Tracked(publication) }
+        stack.map_err(reject)
+    }
+
+    #[verus_spec(result =>
+        with Ghost(namespace): Ghost<int>, Tracked(view): Tracked<ViewSeen>
+            -> publication: Tracked<(ViewSeen, Option<FreeIndexStackInitial>, Ghost<bool>, Option<FreeIndexAccess>)>
+        requires capacity <= Self::MAX_CAPACITY,
+        ensures publication@.0@.contains(view@),
+            publication@.1.is_some() == result.is_ok(),
+            publication@.3.is_some() == result.is_ok(),
+            publication@.2@ == Self::requests_storage(capacity),
+            result.is_ok() ==> result.unwrap().initialized(capacity, full, namespace, publication@.0@, publication@.1.unwrap()),
+            result.is_ok() ==> publication@.3.unwrap().starts(publication@.1.unwrap().access_id(), capacity, full),
+    )]
+    #[allow(
+        clippy::question_mark,
+        reason = "construction failures return the proof view"
+    )]
+    fn allocate(capacity: u32, full: bool) -> Result<Self, StorageError> {
+        let len = match usize::try_from(capacity) {
+            Ok(len) => len,
+            Err(_) => {
+                return {
+                    proof_with! { |= Tracked((view, None, Ghost(false), None)) }
+                    Err(StorageError)
+                };
+            }
+        };
+        let words = words_for(len);
+        if !BankedLifo::array_fits::<Word>(words) {
+            return {
+                proof_with! { |= Tracked((view, None, Ghost(false), None)) }
+                Err(StorageError)
+            };
+        }
+        proof_decl! {
+            let ghost ns = constructor_namespaces(namespace);
+            let tracked built;
+        }
+        let lifo = {
+            proof_with! { Ghost(ns.records), Ghost(ns.epochs), Ghost(ns.links), Ghost(ns.debt), Ghost(1nat), Ghost(None), Tracked(view) => Tracked(built) }
+            BankedLifo::new(capacity, full)
+        };
+        proof_decl! { let ghost storage_requested = true; }
+        if lifo.is_err() {
+            return {
+                proof_decl! { let tracked failed = (built.0, None::<FreeIndexStackInitial>, Ghost(storage_requested), None::<FreeIndexAccess>); }
+                proof_with! { |= Tracked(failed) }
+                Err(StorageError)
+            };
+        }
+        let lifo = lifo.unwrap();
+        proof_decl! {
+            let tracked (lifo_view, startup) = built;
+            let tracked startup = startup.tracked_unwrap();
+            let ghost original = startup.owners();
+            let ghost allocated = lifo_view@;
+            let ghost directory = lifo.link_directory();
+            let tracked (owners, mut ready) = lifo.split_initial(
+                startup, allocated, ns.records, ns.epochs, ns.links, capacity, full,
+            );
+            let tracked permits = lifo.take_slot_actors(&mut ready);
+            let tracked (head_actors, bitmap_actors) = if full { (Some(permits), None) } else { (None, Some(permits)) };
+            let tracked mut rosters = lifo.take_head_startup(&mut ready);
+            let ghost catalog = lifo.slot_actor_id();
+            let tracked headed;
+        }
+        let head = {
+            proof_with! {
+                Ghost(ns.links), Ghost(ns.head), Ghost(ns.inline_epoch), Tracked(owners),
+                Tracked(lifo_view), Ghost(0nat), Tracked(&mut rosters), Tracked(head_actors) => Tracked(headed)
+            }
+            lifo.head(full)
+        };
+        let head = CachePadded::new(head);
+        proof_decl! {
+            let ghost head_view = headed.1@;
+            range_set_properties(0nat, 1nat);
+            assert(rosters.pending() =~= Set::<nat>::empty());
+            assert(headed.2@.bound(catalog, 0, padded_inner(head).selector_identity().1,
+                if full { capacity as nat } else { 0nat }));
+            if !full {
+                range_set_properties(0nat, capacity as nat);
+                assert(headed.0.dom() =~= Set::<nat>::range(0, capacity as nat));
+            }
+            let tracked bitmap_owners = if full {
+                Map::tracked_empty()
+            } else {
+                bitmap::join_initial_owners(headed.0, bitmap_actors.tracked_unwrap(), catalog)
+            };
+            let ghost installed = bitmap_owners;
+            assert(bitmap::pending_owners(installed, installed, directory, catalog, 0, len as nat, full, head_view));
+            let tracked initialized;
+        }
+        let in_use = {
+            proof_with! { Ghost(ns.bitmap), Ghost(directory), Ghost(catalog), Tracked(bitmap_owners), Tracked(headed.1) => Tracked(initialized) }
+            Bitmap::allocate(capacity, len, words, full)
+        };
+        proof_decl! { let tracked (initialized, rights) = initialized; }
+        if in_use.is_err() {
+            return {
+                proof_with! { |= Tracked((initialized, None, Ghost(storage_requested), None)) }
+                Err(StorageError)
+            };
+        }
+        let in_use = in_use.unwrap();
+        proof_decl! {
+            let tracked (bitmap_instance, bitmap_private) = rights.tracked_unwrap();
+            let ghost head_rosters = rosters;
+            let tracked (actor_census, roster_access) = lifo.activate_actor_census_with_access(rosters, ns.actor_census);
+            let tracked access = FreeIndexAccess::start(bitmap_instance, bitmap_private, roster_access, capacity, full);
+            let tracked startup = FreeIndexStackInitial {
+                lifo: ready, owners: original, allocated, headed: head_view,
+                identity: padded_inner(head).selector_identity(), bitmap: access.bitmap_id(),
+                initial_actors: headed.2@, full, head_rosters, actor_census, bitmap_owners: installed,
+            };
+            startup.project_receipt();
+            padded_inner(head).project_started_cohort_namespace(&lifo, head_view, original, ns.links, ns.head, ns.inline_epoch, full);
+            let ghost stack = Self { head, lifo, in_use };
+            assert(startup.head_rosters.catalog() == lifo.slot_actor_id());
+            assert(startup.head_rosters.pending().is_empty());
+            assert(startup.initial_actors.bound(lifo.slot_actor_id(), 0, startup.identity.1,
+                if full { capacity as nat } else { 0nat }));
+            assert(padded_inner(head).record_operations_ready(&lifo, startup.lifo));
+            assert(padded_inner(head).census_ready(&lifo, startup.actor_census));
+            assert(stack.record_operations_ready(startup));
+            assert(stack.actor_startup(namespace, full, startup, initialized@));
+            assert(stack.initialized(capacity, full, namespace, initialized@, startup));
+            let tracked publication = (initialized, Some(startup), Ghost(storage_requested), Some(access));
+        }
+        proof_with! { |= Tracked(publication) }
+        Ok(Self { head, lifo, in_use })
+    }
+}
+
+verus! {
+
+type WordInvariant = ObjectiveInvariant<FreeIndexBitmapKey, FreeIndexBitmapState, WordPred>;
+
+struct WordPred;
+
+impl InvariantPredicate<FreeIndexBitmapKey, FreeIndexBitmapState> for WordPred {
+    closed spec fn inv(key: FreeIndexBitmapKey, state: FreeIndexBitmapState) -> bool {
+        let (point, ((owners, rights), (log_inst, log))) = state;
+        let last = last_of(point, key.1);
+        &&& point.loc() == key.0
+        &&& owners.instance_id() == key.5
+        &&& rights.instance_id() == key.6.access && rights.key() == key.2
+        &&& rights.value() == point.hist().value(last)
+        &&& log_inst.id() == key.6.log
+        &&& log_inst.loc() == key.0
+        &&& log_inst.first() == key.1
+        &&& log_inst.initial() == key.6.bits
+        &&& log.instance_id() == key.6.log
+        &&& log.value().0 == last
+        &&& log.value().1 == point.hist().value(last)
+        &&& forall|k: nat| key.1 < k <= last ==> {
+            let step = #[trigger] log.value().2[k];
+            &&& point.hist().value(k) == step.after
+            &&& point.hist().value((k - 1) as nat) == step.before
+        }
+        &&& contiguous(point.hist(), key.1, last)
+        &&& point.hist().get(key.1) == Some((key.6.bits, key.6.view))
+        &&& (last == key.1 ==> owners.value() == key.6.owners)
+        &&& matches_word(owners.value(), key.4, key.7, key.2, key.3, point.hist().value(last),
+                point.hist().thread_view(last))
+    }
+}
+
+struct Word {
+    atomic: PAtomicWeakU64,
+    #[allow(dead_code, reason = "the bitmap invariant is used only in proofs")]
+    invariant: Tracked<WordInvariant>,
+    #[allow(dead_code, reason = "the link custody is used only in proofs")]
+    owners: Tracked<FreeIndexBitmapInstance>,
+}
+
+impl Word {
+    closed spec fn loc(&self) -> CellId {
+        self.atomic.loc()
+    }
+
+    closed spec fn log_id(&self) -> InstanceId {
+        self.initial().log
+    }
+
+    closed spec fn initial(&self) -> WordInitialization {
+        self.invariant@.constant().6
+    }
+
+    closed spec fn initialized(&self, full: bool) -> bool {
+        let receipt = self.initial();
+        &&& receipt.full == full
+        &&& receipt.first == self.invariant@.constant().1
+        &&& receipt.point.loc() == self.loc()
+        &&& receipt.point.hist().is_singleton(self.invariant@.constant().1, (receipt.bits, receipt.view))
+        &&& receipt.bits == initial_value(self.width(), full)
+        &&& initial_owners(receipt.owners, self.directory(), self.catalog(), self.word(), self.width(), full, receipt.view)
+    }
+
+    closed spec fn word(&self) -> nat {
+        self.invariant@.constant().2
+    }
+
+    closed spec fn width(&self) -> u32 {
+        self.invariant@.constant().3
+    }
+
+    closed spec fn directory(&self) -> LinkDirectory {
+        self.invariant@.constant().4
+    }
+
+    closed spec fn catalog(&self) -> InstanceId {
+        self.invariant@.constant().7
+    }
+
+    closed spec fn namespace(&self) -> int {
+        self.invariant@.namespace()
+    }
+
+    closed spec fn wf(&self) -> bool {
+        &&& self.invariant@.constant().0 == self.loc()
+        &&& self.invariant@.constant().5 == self.owners@.id()
+        &&& self.invariant@.constant().6.first == self.invariant@.constant().1
+    }
+}
+
+impl Word {
+    fn new(
+        width: usize, full: bool, Ghost(namespace): Ghost<int>, Ghost(word): Ghost<nat>,
+        Ghost(directory_and_catalog): Ghost<(LinkDirectory, FreeIndexBitmapCatalog)>,
+        Tracked(owners): Tracked<Owners>, Tracked(view): Tracked<ViewSeen>,
+    ) -> ((result, initialized): (Self, Tracked<ViewSeen>))
+        requires 0 < width <= 64,
+            owners.1.key() == word, owners.1.value() == initial_value(width as u32, full),
+            initial_owners(owners.0, directory_and_catalog.0, directory_and_catalog.1, word, width as u32, full, view@),
+        ensures result.wf(), result.namespace() == namespace, result.word() == word,
+            result.width() == width, result.directory() == directory_and_catalog.0,
+            result.catalog() == directory_and_catalog.1,
+            result.initialized(full), result.initial().owners == owners.0, result.initial().access == owners.1.instance_id(),
+            result.initial().view == initialized@@, initialized@@.contains(view@),
+    {
+        let tracked (owners, rights) = owners;
+        let ghost (directory, catalog) = directory_and_catalog;
+        let bits = if full { 0 } else { u64::MAX >> (64 - width) };
+        let (atomic, Tracked(point), Tracked(initial_view), Ghost(first)) =
+            PAtomicWeakU64::new_incl(bits, Tracked(view));
+        let tracked (Tracked(storage), Tracked(resident)) =
+            bitmap_owners::Instance::initialize(owners, owners);
+        let tracked (Tracked(log_inst), Tracked(log_latest), Tracked(_tickets), Tracked(_prefixes)) =
+            bitmap::log::bitmap_log::Instance::initialize(atomic.loc(), first, bits);
+        let ghost initialization = WordInitialization {
+            point, first, bits, view: initial_view@, owners, full, access: rights.instance_id(), log: log_inst.id(),
+        };
+        let ghost key = (atomic.loc(), first, word, width as u32, directory, storage.id(), initialization, catalog);
+        proof {
+            assert(contiguous(point.hist(), first, first));
+            last_is_unique(point, first, first);
+            initial_bits(bits, width as u32, full);
+            carry_word(owners, directory, catalog, word, width as u32, view@, initial_view@);
+            assert(matches_word(owners, directory, catalog, word, width as u32, bits, initial_view@));
+        }
+        let tracked invariant = WordInvariant::new(key, (point, ((resident, rights), (log_inst, log_latest))), namespace);
+        (Self { atomic, invariant: Tracked(invariant), owners: Tracked(storage) }, Tracked(initial_view))
+    }
+}
+
+} // verus!
+
+#[verus_verify]
+impl Word {
+    #[inline]
+    #[verus_spec(
+        with Tracked(view): Tracked<&mut ViewSeen>, Tracked(owner): Tracked<SlotCustody>,
+            Tracked(catalog): Tracked<&SlotActorCatalog>, Tracked(access): Tracked<&mut FreeIndexAccess>
+            -> result: Tracked<(bitmap::log::BitmapStep, Ghost<WordMutation>)>
+        requires self.wf(), bit < self.width() <= 64,
+            old(access).bitmap_valid(), old(access).bitmap_id() == self.initial().access,
+            catalog.id() == self.catalog(), index(self.word(), bit) < catalog.capacity(),
+            slot_custody(owner, self.directory(), self.catalog(), index(self.word(), bit),
+                ActorPhase::Returning(index(self.word(), bit) as u32), old(view)@),
+            owner.0.payload.is_none(),
+        ensures
+            final(view)@.contains(old(view)@),
+            old(access).advanced(*final(access), self.word(), result@.1@.observed, result@.1@.observed | (1u64 << bit)),
+            result@.1@.bit == bit,
+            !set_bit(result@.1@.observed, bit),
+            owns_write(self.directory(), index(self.word(), bit), owner.0, result@.1@.event.store_message_view),
+            result@.1@.checks(self.loc(), old(view)@, final(view)@,
+                result@.1@.observed | (1u64 << bit), Ordering::Release),
+            result@.0.valid(self.log_id(), self.loc(), bitmap::log::WordOp::Checkout, bit,
+                result@.1@.observed, result@.1@.observed | (1u64 << bit), result@.1@.event.load_timestamp + 1),
+            result@.0.matches_history(result@.1@.after.hist()),
+        opens_invariants [self.namespace()]
+        no_unwind
+    )]
+    #[allow(
+        clippy::unused_unit,
+        reason = "the proof attaches the physical update to the unit return"
+    )]
+    fn checkout(&self, bit: u32) {
+        let mask = 1u64 << bit;
+        proof_decl! { let ghost mutation; let tracked logged; }
+        verus_exec_expr! {{
+            open_atomic_invariant!(self.invariant.borrow().inner() => state => {
+                let tracked (mut point, ((mut owners, rights), (log_inst, mut log))) = state;
+                let ghost before = point;
+                let (_old_bits, Ghost(event)) = self.atomic.fetch_or(mask, Ordering::Release, Tracked(view), Tracked(&mut point));
+                proof {
+                    let ghost first = self.invariant@.constant().1;
+                    let ghost last = last_of(before, first);
+                    let ghost prev_steps = log.value().2;
+                    advance(before, point, first, last, _old_bits, _old_bits | mask, event);
+                    last_is_unique(point, first, last + 1);
+                    assert(event.store_message_view.contains(old(view)@));
+                    let ghost slot = index(self.word(), bit) as u32;
+                    let tracked (link, actor, raw) = owner;
+                    bitmap::carry_link(self.directory(), index(self.word(), bit), link,
+                        old(view)@, event.store_message_view);
+                    let tracked actor = catalog.recycle(actor.key(), slot, actor, &raw);
+                    install_owner(self.owners.borrow(), &mut owners, (link, actor, raw), self.directory(), self.catalog(), self.word(), self.width(),
+                        bit, _old_bits, event.load_message_view, event.store_message_view);
+                    bitmap::log::clear_bit_is_zero(_old_bits, bit);
+                    let ghost step = bitmap::log::WordStep {
+                        op: bitmap::log::WordOp::Checkout,
+                        bit,
+                        before: _old_bits,
+                        after: _old_bits | mask,
+                    };
+                    let tracked (Tracked(ticket), Tracked(prefix)) = log_inst.append(step, &mut log);
+                    log_inst.prefix_valid(last + 1, prefix.value(), &prefix);
+                    bitmap::log::extend_history_steps(
+                        before.hist(), point.hist(), first, last, prev_steps, log.value().2, step,
+                    );
+                    logged = bitmap::log::BitmapStep { instance: log_inst.clone(), ticket, prefix };
+                    mutation = WordMutation { before, after: point, event, bit, observed: _old_bits };
+                    let tracked next = access.advance(rights, _old_bits | mask);
+                    state = (point, ((owners, next), (log_inst, log)));
+                }
             });
+        }};
+        proof_with! { |= Tracked((logged, Ghost(mutation))) }
+        ()
+    }
+
+    #[inline]
+    #[verus_spec(returned_bit =>
+        with Tracked(view): Tracked<&mut ViewSeen>, Tracked(catalog): Tracked<&SlotActorCatalog>, Tracked(access): Tracked<&mut FreeIndexAccess>
+            -> evidence: Tracked<(Option<SlotCustody>, bitmap::log::BitmapStep, Ghost<WordMutation>)>
+        requires self.wf(), bit < self.width() <= 64,
+            old(access).bitmap_valid(), old(access).bitmap_id() == self.initial().access,
+            catalog.id() == self.catalog(), index(self.word(), bit) < catalog.capacity(),
+        ensures
+            final(view)@.contains(old(view)@),
+            old(access).advanced(*final(access), self.word(), evidence@.2@.observed, evidence@.2@.observed & !(1u64 << bit)),
+            evidence@.2@.bit == bit,
+            returned_bit == set_bit(evidence@.2@.observed, bit),
+            returned_bit == evidence@.0.is_some(),
+            returned_bit ==> {
+                &&& slot_custody(evidence@.0.unwrap(), self.directory(), self.catalog(), index(self.word(), bit),
+                    ActorPhase::Reserved(index(self.word(), bit) as u32), final(view)@)
+                &&& evidence@.0.unwrap().0.payload.is_none()
+                &&& owns_write(self.directory(), index(self.word(), bit), evidence@.0.unwrap().0,
+                    evidence@.2@.event.load_message_view)
+            },
+            evidence@.2@.checks(self.loc(), old(view)@, final(view)@,
+                evidence@.2@.observed & !(1u64 << bit), Ordering::AcqRel),
+            !returned_bit ==> evidence@.2@.observed & !(1u64 << bit) == evidence@.2@.observed,
+            evidence@.1.valid(self.log_id(), self.loc(), bitmap::log::WordOp::Return, bit,
+                evidence@.2@.observed, evidence@.2@.observed & !(1u64 << bit), evidence@.2@.event.load_timestamp + 1),
+            evidence@.1.matches_history(evidence@.2@.after.hist()),
+        opens_invariants [self.namespace()]
+        no_unwind
+    )]
+    fn try_return(&self, bit: u32) -> bool {
+        let mask = 1u64 << bit;
+        proof_decl! { let ghost mutation; let tracked returned; let tracked logged; }
+        let old_bits = verus_exec_expr! {{
+            let result;
+            open_atomic_invariant!(self.invariant.borrow().inner() => state => {
+                let tracked (mut point, ((mut owners, rights), (log_inst, mut log))) = state;
+                let ghost before = point;
+                let (old_bits, Ghost(event)) = self.atomic.fetch_and(!mask, Ordering::AcqRel, Tracked(view), Tracked(&mut point));
+                result = old_bits;
+                proof {
+                    let ghost first = self.invariant@.constant().1;
+                    let ghost last = last_of(before, first);
+                    let ghost prev_steps = log.value().2;
+                    advance(before, point, first, last, old_bits, old_bits & !mask, event);
+                    last_is_unique(point, first, last + 1);
+                    let tracked outside = withdraw_owner(self.owners.borrow(), &mut owners, self.directory(),
+                        self.catalog(), self.word(), self.width(), bit, old_bits, event.load_message_view, event.store_message_view, view@);
+                    returned = if set_bit(old_bits, bit) {
+                        let tracked (link, actor, raw) = outside.tracked_unwrap();
+                        let tracked actor = catalog.reserve(actor.key(), index(self.word(), bit) as u32, actor);
+                        Some((link, actor, raw))
+                    } else {
+                        None
+                    };
+                    let ghost step = bitmap::log::WordStep {
+                        op: bitmap::log::WordOp::Return,
+                        bit,
+                        before: old_bits,
+                        after: old_bits & !mask,
+                    };
+                    let tracked (Tracked(ticket), Tracked(prefix)) = log_inst.append(step, &mut log);
+                    log_inst.prefix_valid(last + 1, prefix.value(), &prefix);
+                    bitmap::log::extend_history_steps(
+                        before.hist(), point.hist(), first, last, prev_steps, log.value().2, step,
+                    );
+                    logged = bitmap::log::BitmapStep { instance: log_inst.clone(), ticket, prefix };
+                    mutation = WordMutation { before, after: point, event, bit, observed: old_bits };
+                    let tracked next = access.advance(rights, old_bits & !mask);
+                    state = (point, ((owners, next), (log_inst, log)));
+                }
+            });
+            result
+        }};
+        proof! {
+            assert((old_bits & mask != 0) == set_bit(old_bits, bit)) by (bit_vector)
+                requires bit < 64, mask == 1u64 << bit;
+            assert(!set_bit(old_bits, bit) ==> old_bits & !mask == old_bits) by (bit_vector)
+                requires bit < 64, mask == 1u64 << bit;
         }
-        let len = capacity as usize;
-        let next = (0..len).map(|_| AtomicU32::new(EMPTY_INDEX)).collect();
-        let words = len.div_ceil(64);
-        let mut in_use: Vec<AtomicU64> = (0..words).map(|_| AtomicU64::new(u64::MAX)).collect();
-        let rem = len & 63;
-        if rem != 0 {
-            *in_use[words - 1].get_mut() = (1u64 << rem) - 1;
+        proof_with! { |= Tracked((returned, logged, Ghost(mutation))) }
+        old_bits & mask != 0
+    }
+}
+
+verus! {
+
+pub(super) struct Bitmap {
+    words: Vec<Word>,
+    capacity: u32,
+}
+
+impl Bitmap {
+    closed spec fn registered(&self, id: InstanceId) -> bool {
+        forall|i: int| 0 <= i < self.words@.len() ==> #[trigger] self.words@[i].initial().access == id
+    }
+
+    closed spec fn wf(&self, namespace: int, directory: LinkDirectory, catalog: InstanceId) -> bool {
+        bitmap_wf(self.words@, self.capacity as nat, namespace, directory, catalog)
+    }
+
+    closed spec fn initialized(
+        &self, namespace: int, directory: LinkDirectory, catalog: InstanceId, full: bool,
+        owners: Map<nat, SlotCustody>, view: ThreadView,
+    ) -> bool {
+        initialized_prefix(self.words@, self.capacity as nat, namespace, directory, catalog, full, owners, view)
+    }
+
+    closed spec fn word_location(&self, idx: u32) -> CellId {
+        self.words@[(idx / 64) as int].loc()
+    }
+
+    closed spec fn word_log_id(&self, idx: u32) -> InstanceId {
+        self.words@[(idx / 64) as int].log_id()
+    }
+}
+
+spec fn bitmap_wf(words: Seq<Word>, capacity: nat, namespace: int, directory: LinkDirectory, catalog: InstanceId) -> bool {
+    words.len() == word_count(capacity) && shaped_words(words, capacity, namespace, directory, catalog)
+}
+
+spec fn initialized_prefix(
+    words: Seq<Word>, capacity: nat, namespace: int, directory: LinkDirectory, catalog: InstanceId, full: bool,
+    owners: Map<nat, SlotCustody>, view: ThreadView,
+) -> bool {
+    &&& shaped_words(words, capacity, namespace, directory, catalog)
+    &&& forall|i: int| 0 <= i < words.len() ==> {
+        let cell = #[trigger] words[i];
+        &&& cell.initialized(full)
+        &&& indexed_owners(cell.initial().owners, owners, i as nat)
+        &&& view.contains(cell.initial().view)
+    }
+}
+
+spec fn shaped_words(words: Seq<Word>, capacity: nat, namespace: int, directory: LinkDirectory, catalog: InstanceId) -> bool {
+    forall|i: int| 0 <= i < words.len() ==> {
+        let cell = #[trigger] words[i];
+        &&& cell.wf()
+        &&& cell.word() == i
+        &&& cell.width() == word_width(capacity, i as nat)
+        &&& cell.namespace() == namespace
+        &&& cell.directory() == directory
+        &&& cell.catalog() == catalog
+    }
+}
+
+} // verus!
+
+#[verus_spec(count =>
+    ensures count == word_count(len as nat),
+    opens_invariants none
+    no_unwind
+)]
+fn words_for(len: usize) -> usize {
+    let whole = len / 64;
+    let remainder = len & 63;
+    proof! {
+        assert(remainder == len % 64) by (bit_vector) requires remainder == len & 63;
+    }
+    if remainder == 0 { whole } else { whole + 1 }
+}
+
+#[verus_verify]
+impl Bitmap {
+    #[verus_spec(result =>
+    with Ghost(namespace): Ghost<int>, Ghost(directory): Ghost<LinkDirectory>, Ghost(catalog): Ghost<InstanceId>,
+        Tracked(owners): Tracked<Map<nat, SlotCustody>>, Tracked(initial): Tracked<ViewSeen>
+        -> initialized: Tracked<(ViewSeen, Option<(bitmap::access::bitmap_access::Instance, Option<bitmap::access::bitmap_access::private>)>)>
+    requires words == word_count(len as nat), len == capacity,
+        bitmap::pending_owners(owners, owners, directory, catalog, 0, len as nat, full, initial@),
+    ensures initialized@.0@.contains(initial@),
+        initialized@.1.is_some() == result.is_ok(),
+        result.is_ok() ==> {
+            let (instance, private) = initialized@.1.unwrap();
+            &&& private.is_some()
+            &&& private.unwrap().instance_id() == instance.id()
+            &&& result.unwrap().registered(instance.id())
+            &&& private.unwrap().value() == bitmap::access::initial_words(capacity as nat, full)
+        },
+        result.is_ok() ==> result.unwrap().wf(namespace, directory, catalog)
+            && result.unwrap().capacity == capacity
+            && result.unwrap().initialized(namespace, directory, catalog, full, owners, initialized@.0@),
+)]
+    #[allow(
+        clippy::question_mark,
+        reason = "a reservation failure returns the original proof view"
+    )]
+    fn allocate(capacity: u32, len: usize, words: usize, full: bool) -> Result<Self, StorageError> {
+        let mut in_use = Vec::new();
+        if in_use.try_reserve_exact(words).is_err() {
+            return {
+                proof_with! { |= Tracked((initial, None)) }
+                Err(StorageError)
+            };
         }
+        proof_decl! {
+            let tracked mut view = initial;
+            let tracked mut remaining = owners;
+            let ghost layout = bitmap::access::initial_words(len as nat, full);
+            let tracked (Tracked(instance), Tracked(rights), Tracked(private), Tracked(_shared)) =
+                bitmap::access::bitmap_access::Instance::initialize(layout);
+            let tracked mut tokens = rights;
+            range_set_properties(0, word_count(len as nat));
+        }
+        let mut word = 0;
+        verus_exec_expr! {
+            while word < words
+                invariant
+                    words == word_count(len as nat), word <= words, in_use@.len() == word,
+                    private.is_some(), private.unwrap().instance_id() == instance.id(),
+                    private.unwrap().value() == bitmap::access::initial_words(len as nat, full),
+                    tokens.instance_id() == instance.id(),
+                    forall|i: nat| word <= i < words ==> #[trigger] tokens.dom().contains(i),
+                    forall|i: nat| word <= i < words ==> #[trigger] tokens[i] == initial_value(word_width(len as nat, i), full),
+                    forall|i: int| 0 <= i < word ==> #[trigger] in_use@[i].initial().access == instance.id(),
+                    initialized_prefix(in_use@, len as nat, namespace, directory, catalog, full, owners, view@),
+                    view@.contains(initial@),
+                    bitmap::pending_owners(remaining, owners, directory, catalog, index(word as nat, 0), len as nat, full, initial@),
+                decreases words - word,
+            {
+                proof {
+                    assert(word * 64 < len) by (nonlinear_arith)
+                        requires word < words, words == word_count(len as nat);
+                }
+                let available = len - word * 64;
+                let valid_bits = if available < 64 { available } else { 64 };
+                let ghost before = in_use@;
+                let ghost previous_view = view@;
+                let tracked local = bitmap::extract_owners(
+                    &mut remaining, owners, directory, catalog, word as nat, len as nat, full, initial@, view@,
+                );
+                proof { assert(valid_bits == word_width(len as nat, word as nat)); }
+                let tracked right = tokens.remove(word as nat);
+                let (cell, Tracked(updated)) = Word::new(
+                    valid_bits, full, Ghost(namespace), Ghost(word as nat), Ghost((directory, catalog)),
+                    Tracked((local, right)), Tracked(view),
+                );
+                in_use.push(cell);
+                proof {
+                    view = updated;
+                    assert forall|i: int| 0 <= i < in_use@.len() implies {
+                        let entry = #[trigger] in_use@[i];
+                        &&& entry.wf() && entry.word() == i && entry.width() == word_width(len as nat, i as nat)
+                        &&& entry.namespace() == namespace && entry.directory() == directory && entry.catalog() == catalog
+                        &&& entry.initial().access == instance.id()
+                        &&& entry.initialized(full)
+                        &&& indexed_owners(entry.initial().owners, owners, i as nat)
+                        &&& view@.contains(entry.initial().view)
+                    } by {
+                        if i < word {
+                            assert(in_use@[i] == before[i]);
+                            let installed_view = in_use@[i].initial().view;
+                            assert(previous_view.contains(installed_view));
+                            ThreadView::contains_trans(view@, previous_view, installed_view);
+                        }
+                    }
+                }
+                word += 1;
+            }
+        };
+        proof_with! { |= Tracked((view, Some((instance, private)))) }
         Ok(Self {
-            head: CachePadded::new(AtomicU64::new(pack_tagged(0, EMPTY_INDEX))),
-            next,
-            in_use: in_use.into_boxed_slice(),
+            words: in_use,
             capacity,
         })
+    }
+}
+
+#[verus_verify]
+impl FreeIndexStack {
+    /// Returns `true` if no free index is currently available.
+    #[inline]
+    #[verus_spec(empty =>
+        with Ghost(namespace): Ghost<int>, Tracked(view): Tracked<&mut ViewSeen>
+            -> observation: Ghost<AvailabilityObservation>
+        requires self.wf(namespace),
+        ensures final(view)@.contains(old(view)@),
+            observation@.during(self.identity(), self.cohort_location(), empty, old(view)@, final(view)@),
+            observation@.cohort_decodes(self.slots()),
+    )]
+    pub fn is_empty(&self) -> bool {
+        let head = padded_get(&self.head);
+        proof_decl! {
+            let ghost invoked = view@;
+            let ghost namespaces = constructor_namespaces(namespace);
+            let ghost observation;
+        }
+        let empty = {
+            proof_with! { Tracked(view), Ghost(namespaces.links) => Ghost(observation) }
+            self.lifo.is_empty(head)
+        };
+        proof! {
+            head.project_emptiness(&self.lifo, empty, invoked, view@, observation);
+        }
+        proof_with! { |= Ghost(observation) }
+        empty
     }
 
     /// Pops one free index in LIFO order, or returns `None` if the stack is empty.
     #[inline]
+    #[verus_spec(result =>
+        with Ghost(namespace): Ghost<int>, Tracked(view): Tracked<&mut ViewSeen>,
+            Tracked(access): Tracked<&mut FreeIndexAccess>, Tracked(start): Tracked<&FreeIndexStackInitial>
+            -> receipt: Tracked<FreeIndexPop>
+        requires
+            self.push_ready(namespace, *start, old(view)@),
+            old(access).valid(), old(access).id() == start.access_id(),
+        ensures
+            final(view)@.contains(old(view)@),
+            self.push_ready(namespace, *start, final(view)@),
+            self.popped(result, old(view)@, final(view)@, receipt@),
+            result.is_some() ==> {
+                let idx = result.unwrap();
+                &&& idx < self.slots()
+                &&& old(access).after_checkout(*final(access), idx, self.slots())
+                &&& receipt@.removed() == Some(idx)
+                &&& receipt@.checked_out_before() == Some(false)
+                &&& receipt@.modification_timestamp().is_some()
+                &&& receipt@.word_location() == Some(self.bitmap_word_location(idx))
+                &&& receipt@.word_log_id() == Some(self.word_log_id(idx))
+            },
+            result.is_none() ==> {
+                &&& *final(access) == *old(access)
+                &&& old(access).private() ==> old(access).all_checked_out(self.slots())
+                &&& receipt@.removed().is_none()
+                &&& receipt@.checked_out_before().is_none()
+                &&& receipt@.modification_timestamp().is_none()
+            },
+            old(access).private() ==> (result.is_some() <==> !old(access).all_checked_out(self.slots())),
+    )]
     pub fn pop(&self) -> Option<u32> {
-        let mut cur = self.head.load(Ordering::Acquire);
-        loop {
-            let (tag, idx) = unpack_tagged(cur);
-            if idx == EMPTY_INDEX {
-                return None;
-            }
-            // Reading `next[idx]` atomically avoids data races if another thread pops and
-            // re-pushes `idx`; the tagged CAS below rejects stale snapshots.
-            let next = self.next[idx as usize].load(Ordering::Relaxed);
-            let new_head = pack_tagged(tag.wrapping_add(1), next);
-            match self.head.compare_exchange_weak(
-                cur,
-                new_head,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => {
-                    let word = (idx as usize) >> 6;
-                    let mask = 1u64 << (idx & 63);
-                    self.in_use[word].fetch_or(mask, Ordering::Release);
-                    return Some(idx);
+        let head = padded_get(&self.head);
+        proof_decl! {
+            access.project_valid();
+            start.project_receipt();
+            let ghost initial_access = *access;
+            let tracked mut roster_access = access.take_roster();
+            let tracked popped_receipt;
+        }
+        let removed = {
+            proof_with! { Tracked(&mut *view), Ghost(constructor_namespaces(namespace).links), Ghost(start.headed),
+            Tracked(&start.lifo), Tracked(&start.actor_census), Tracked(&mut roster_access) => Tracked(popped_receipt) }
+            self.lifo.pop(head)
+        };
+        proof_decl! {
+            access.put_roster(roster_access);
+            let ghost mid_access = *access;
+            let ghost removed_at = view@;
+            let tracked (custody_opt, Ghost(popped)) = popped_receipt;
+            let ghost custody = custody_opt;
+            let tracked checked_out;
+        }
+        let out = {
+            proof_with! { Ghost(namespace), Tracked(view), Tracked(&mut *access), Tracked(custody_opt) => Tracked(checked_out) }
+            self.finish_checkout(removed)
+        };
+        proof_decl! {
+            let tracked (step_opt, Ghost(bitmap)) = checked_out;
+            if let Some(idx) = out {
+                initial_access.rebalance_after_checkout(mid_access, *access, idx);
+            } else {
+                if initial_access.private() {
+                    initial_access.empty_implies_all_checked_out();
                 }
-                Err(actual) => cur = actual,
+                access.eq_from_parts(initial_access);
+                assert(*access == initial_access);
+            }
+            let tracked receipt = FreeIndexPop {
+                popped, custody, removed_at, index: out, bitmap, step: step_opt,
+            };
+            receipt.project();
+        }
+        proof_with! { |= Tracked(receipt) }
+        out
+    }
+
+    /// Publish the exact removed slot to the return bitmap before handing it to the caller.
+    #[inline]
+    #[verus_spec(result =>
+        with Ghost(namespace): Ghost<int>, Tracked(view): Tracked<&mut ViewSeen>, Tracked(access): Tracked<&mut FreeIndexAccess>, Tracked(held): Tracked<Option<SlotCustody>>
+            -> receipt: Tracked<(Option<bitmap::log::BitmapStep>, Ghost<Option<WordMutation>>)>
+        requires self.wf(namespace), old(access).bitmap_valid(), self.in_use.registered(old(access).bitmap_id()), removed.is_some() == held.is_some(),
+            removed.is_some() ==> self.lifo.holds_slot(removed.unwrap(), held.unwrap(),
+                ActorPhase::Returning(removed.unwrap()), old(view)@)
+                && held.unwrap().0.payload.is_none(),
+        ensures result == removed, final(view)@.contains(old(view)@),
+            result.is_none() ==> *final(access) == *old(access),
+            result.is_some() ==> old(access).bitmap_after_checkout(*final(access), result.unwrap(), self.slots()),
+            receipt@.0.is_some() == result.is_some(),
+            receipt@.1@.is_some() == result.is_some(),
+            result.is_none() ==> final(view)@ == old(view)@,
+            result.is_some() ==> {
+                let idx = result.unwrap();
+                let mutation = receipt@.1@.unwrap();
+                let step = receipt@.0.unwrap();
+                let bit = idx & 63;
+                &&& self.witnessed_checkout(idx, old(view)@, final(view)@, mutation)
+                &&& owns_write(self.link_directory(), idx as nat, held.unwrap().0, mutation.event.store_message_view)
+                &&& step.valid(self.word_log_id(idx), self.bitmap_word_location(idx),
+                    bitmap::log::WordOp::Checkout, bit, mutation.observed,
+                    mutation.observed | (1u64 << bit), mutation.event.load_timestamp + 1)
+                &&& step.matches_history(mutation.after.hist())
+            },
+        no_unwind
+    )]
+    fn finish_checkout(&self, removed: Option<u32>) -> Option<u32> {
+        if let Some(idx) = removed {
+            proof_decl! { let tracked checked; }
+            proof_with! { Ghost(namespace), Tracked(view), Tracked(access), Tracked(held.tracked_unwrap()) => Tracked(checked) }
+            self.check_out(idx);
+            return {
+                proof_decl! { let tracked (step, Ghost(mutation)) = checked; }
+                proof_with! { |= Tracked((Some(step), Ghost(Some(mutation)))) }
+                Some(idx)
+            };
+        }
+        proof_with! { |= Tracked((None, Ghost(None))) }
+        None
+    }
+
+    #[inline]
+    #[verus_spec(
+        with Ghost(namespace): Ghost<int>, Tracked(view): Tracked<&mut ViewSeen>, Tracked(access): Tracked<&mut FreeIndexAccess>, Tracked(owner): Tracked<SlotCustody>
+            -> result: Tracked<(bitmap::log::BitmapStep, Ghost<WordMutation>)>
+        requires self.wf(namespace), old(access).bitmap_valid(), self.in_use.registered(old(access).bitmap_id()), idx < self.slots(),
+            slot_custody(owner, self.link_directory(), self.slot_actor_id(), idx as nat,
+                ActorPhase::Returning(idx), old(view)@),
+            owner.0.payload.is_none(),
+        ensures final(view)@.contains(old(view)@),
+            old(access).bitmap_after_checkout(*final(access), idx, self.slots()),
+            self.witnessed_checkout(idx, old(view)@, final(view)@, result@.1@),
+            owns_write(self.link_directory(), idx as nat, owner.0, result@.1@.event.store_message_view),
+            result@.0.valid(self.word_log_id(idx), self.bitmap_word_location(idx),
+                bitmap::log::WordOp::Checkout, idx & 63, result@.1@.observed,
+                result@.1@.observed | (1u64 << (idx & 63)), result@.1@.event.load_timestamp + 1),
+            result@.0.matches_history(result@.1@.after.hist()),
+        no_unwind
+    )]
+    #[allow(
+        clippy::unused_unit,
+        reason = "the proof attaches the physical update to the unit return"
+    )]
+    fn check_out(&self, idx: u32) {
+        let word = (idx as usize) >> 6;
+        let bit = idx & 63;
+        proof! {
+            bitmap::word_for_index(self.in_use.capacity as nat, idx, word, bit);
+            assert(self.in_use.words@[word as int].word() == word);
+            assert(self.in_use.words@[word as int].initial().access == access.bitmap_id());
+        }
+        proof_decl! { let tracked result; let tracked catalog = self.lifo.slot_actor_catalog(); let ghost previous = *access; }
+        proof_with! { Tracked(view), Tracked(owner), Tracked(catalog), Tracked(&mut *access) => Tracked(result) }
+        self.in_use.words[word].checkout(bit);
+        proof! {
+            if previous.private() {
+                previous.updated_index(*access, idx, result.1@.observed, true);
             }
         }
+        proof_with! { |= Tracked(result) }
+        ()
     }
 
     /// Returns `idx` to the stack.
     ///
-    /// Returns `true` if `idx` was checked out and is now available to [`pop`](Self::pop), or
-    /// `false` without mutating the stack if `idx >= capacity` or `idx` is already free.
+    /// Returns `true` if this call reserved a checked-out index and published it. A concurrent
+    /// [`pop`](Self::pop) may already have removed it by the time this call returns.
+    /// An out-of-range or already returned index gives `false` and leaves the stack unchanged.
     #[inline]
-    pub fn push(&self, idx: u32) -> bool {
-        if idx >= self.capacity {
-            return false;
+    #[verus_spec(accepted =>
+        with Ghost(namespace): Ghost<int>, Tracked(view): Tracked<&mut ViewSeen>, Tracked(access): Tracked<&mut FreeIndexAccess>, Tracked(start): Tracked<&FreeIndexStackInitial>
+            -> receipt: Tracked<FreeIndexPush<'a>>
+        requires self.push_ready(namespace, *start, old(view)@),
+            old(access).valid(), old(access).id() == start.access_id(),
+        ensures
+            final(view)@.contains(old(view)@), self.push_ready(namespace, *start, final(view)@),
+            self.pushed(idx, accepted, old(view)@, final(view)@, receipt@),
+            old(access).after_return(*final(access), idx, self.slots(), accepted),
+            accepted ==> idx < self.slots(),
+            receipt@.checked_out() == if idx < self.slots() { Some(accepted) } else { None },
+            receipt@.installed() == if accepted { Some(idx) } else { None },
+            receipt@.modification_timestamp().is_some() == (idx < self.slots()),
+            idx < self.slots() ==> {
+                &&& receipt@.word_location() == Some(self.bitmap_word_location(idx))
+                &&& receipt@.word_log_id() == Some(self.word_log_id(idx))
+                &&& !accepted ==> receipt@.before_bits() == receipt@.after_bits()
+            },
+    )]
+    #[allow(
+        clippy::needless_lifetimes,
+        reason = "the proof retains the successful push observation"
+    )]
+    pub fn push<'a>(&'a self, idx: u32) -> bool {
+        proof_decl! {
+            access.project_valid();
+            start.project_receipt();
+            let ghost initial_access = *access;
+            let tracked reserved;
+        }
+        let accepted = {
+            proof_with! { Ghost(namespace), Tracked(&mut *view), Tracked(&mut *access) => Tracked(reserved) }
+            self.try_return(idx)
+        };
+        proof_decl! {
+            let tracked (held_opt, step_opt, Ghost(bitmap)) = reserved;
+            let ghost mid_access = *access;
+            let ghost checked = view@;
+        }
+        if !accepted {
+            return {
+                proof_decl! {
+                    initial_access.rebalance_after_return(mid_access, *access, idx, false);
+                    let tracked failed = FreeIndexPush { bitmap, step: step_opt, checked, publication: None };
+                }
+                proof! { failed.project(); }
+                proof_with! { |= Tracked(failed) }
+                false
+            };
+        }
+        let head = padded_get(&self.head);
+        proof_decl! {
+            let tracked held = held_opt.tracked_unwrap();
+            let ghost input = held;
+            let tracked mut roster_access = access.take_roster();
+            let ghost publication;
+        }
+        proof_with! { Tracked(view), Ghost(constructor_namespaces(namespace).links), Ghost(start.headed),
+        Tracked(&start.lifo), Tracked(&start.actor_census), Tracked(held), Tracked(&mut roster_access) => Ghost(publication) }
+        self.lifo.push(head, idx);
+        proof_decl! {
+            access.put_roster(roster_access);
+            initial_access.rebalance_after_return(mid_access, *access, idx, true);
+            let tracked result = FreeIndexPush { bitmap, step: step_opt, checked, publication: Some((input, publication)) };
+        }
+        proof! { result.project(); }
+        proof_with! { |= Tracked(result) }
+        true
+    }
+
+    #[inline]
+    #[verus_spec(returned_bit =>
+        with Ghost(namespace): Ghost<int>, Tracked(view): Tracked<&mut ViewSeen>, Tracked(access): Tracked<&mut FreeIndexAccess>
+            -> evidence: Tracked<(Option<SlotCustody>, Option<bitmap::log::BitmapStep>, Ghost<Option<WordMutation>>)>
+        requires self.wf(namespace), old(access).bitmap_valid(), self.in_use.registered(old(access).bitmap_id()),
+        ensures final(view)@.contains(old(view)@),
+            old(access).bitmap_after_return(*final(access), idx, self.slots(), returned_bit),
+            evidence@.0.is_some() == returned_bit,
+            evidence@.1.is_some() == (idx < self.slots()),
+            idx < self.slots() ==> {
+                let mutation = evidence@.2@.unwrap();
+                let step = evidence@.1.unwrap();
+                let bit = idx & 63;
+                &&& step.valid(self.word_log_id(idx), self.bitmap_word_location(idx),
+                    bitmap::log::WordOp::Return, bit, mutation.observed,
+                    mutation.observed & !(1u64 << bit), mutation.event.load_timestamp + 1)
+                &&& step.matches_history(mutation.after.hist())
+            },
+            returned_bit ==> {
+                &&& self.lifo.holds_slot(idx, evidence@.0.unwrap(), ActorPhase::Reserved(idx), final(view)@)
+                &&& evidence@.0.unwrap().0.payload.is_none()
+                &&& slot_custody(evidence@.0.unwrap(), self.link_directory(), self.slot_actor_id(), idx as nat,
+                    ActorPhase::Reserved(idx), final(view)@)
+                &&& owns_write(self.link_directory(), idx as nat, evidence@.0.unwrap().0,
+                    evidence@.2@.unwrap().event.load_message_view)
+            },
+            self.witnessed_return(idx, returned_bit, old(view)@, final(view)@, evidence@.2@),
+        no_unwind
+    )]
+    fn try_return(&self, idx: u32) -> bool {
+        if idx >= self.in_use.capacity {
+            return {
+                proof_with! { |= Tracked((None, None, Ghost(None))) }
+                false
+            };
         }
         let word = (idx as usize) >> 6;
-        let mask = 1u64 << (idx & 63);
-        if (self.in_use[word].fetch_and(!mask, Ordering::AcqRel) & mask) == 0 {
-            return false;
+        let bit = idx & 63;
+        proof! {
+            bitmap::word_for_index(self.in_use.capacity as nat, idx, word, bit);
+            assert(self.in_use.words@[word as int].word() == word);
+            assert(self.in_use.words@[word as int].initial().access == access.bitmap_id());
         }
-        let mut cur = self.head.load(Ordering::Acquire);
-        loop {
-            let (tag, old_head) = unpack_tagged(cur);
-            self.next[idx as usize].store(old_head, Ordering::Relaxed);
-            let new_head = pack_tagged(tag.wrapping_add(1), idx);
-            match self.head.compare_exchange_weak(
-                cur,
-                new_head,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => return true,
-                Err(actual) => cur = actual,
+        proof_decl! { let tracked evidence; let tracked catalog = self.lifo.slot_actor_catalog(); let ghost previous = *access; }
+        let returned_bit = {
+            proof_with! { Tracked(view), Tracked(catalog), Tracked(&mut *access) => Tracked(evidence) }
+            self.in_use.words[word].try_return(bit)
+        };
+        proof_decl! { let tracked (slot_opt, step, Ghost(mutation)) = evidence; let tracked result; }
+        proof! {
+            if previous.private() {
+                previous.updated_index(*access, idx, mutation.observed, false);
             }
+            result = (slot_opt, Some(step), Ghost(Some(mutation)));
         }
-    }
-
-    /// Returns the fixed capacity of the stack.
-    #[inline]
-    pub fn capacity(&self) -> u32 {
-        self.capacity
-    }
-
-    /// Returns `true` if no free index is currently available.
-    #[inline]
-    pub fn is_empty(&self) -> bool {
-        unpack_tagged(self.head.load(Ordering::Acquire)).1 == EMPTY_INDEX
-    }
-}
-
-impl fmt::Debug for FreeIndexStack {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("FreeIndexStack")
-            .field("capacity", &self.capacity)
-            .field("is_empty", &self.is_empty())
-            .finish()
+        proof_with! { |= Tracked(result) }
+        returned_bit
     }
 }

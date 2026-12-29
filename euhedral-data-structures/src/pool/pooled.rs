@@ -102,8 +102,11 @@ impl<T> BoxReturn<T> {
                 &&& self.reset.failure.is_none()
                 &&& match attempt {
                     RecycleAttempt::NoProducer => !returned && disposal.matches(Err(self.reset_box), automatic),
-                    RecycleAttempt::OwnerClosed { closed_gate } => {
+                    RecycleAttempt::OwnerClosed { closed_gate, gate_history, read } => {
                         &&& closed_gate == origin.return_recycler().gate_location()
+                        &&& gate_history.loc() == closed_gate
+                        &&& gate_history.hist().contains_timestamp(read)
+                        &&& gate_history.hist().value(read)
                         &&& !returned
                         &&& disposal.matches(Err(self.reset_box), automatic)
                     }

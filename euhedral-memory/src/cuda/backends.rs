@@ -485,7 +485,7 @@ impl Backend for Vmm {
 
 /// Pinned host memory (`cuMemHostAlloc`), with released buffers kept by power-of-two size class up to `keep` bytes:
 /// a pinned free synchronizes the device (it waits for all queued CUDA work), so it happens only on
-/// [`PinnedHost::trim`]. Lock-free: lazy per-class pool and overflow queue.
+/// [`PinnedHost::trim`]. Cache entries are preallocated by the lock-free pool.
 pub struct PinnedHost {
     pub device: Arc<Device>,
     pub location: LocationId,

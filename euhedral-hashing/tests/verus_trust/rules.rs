@@ -10,6 +10,7 @@
 //!
 //! A trusted file may hold anything.
 
+use super::sha256::sha256;
 use super::tokens::{Token, is_ident_start};
 
 /// The `verifier::` attributes allowed in every proven file.
@@ -59,6 +60,7 @@ const ALLOWED_VSTD: &[&str] = &[
     "vstd::float::FloatBitsProperties",
     "vstd::invariant::InvariantPredicate",
     "vstd::invariant::OpenInvariantCredit",
+    "vstd::invariant::create_open_invariant_credit",
     "vstd::modes::tracked_swap",
     "vstd::multiset::Multiset",
     "vstd::multiset::group_multiset_axioms",
@@ -85,6 +87,8 @@ const ALLOWED_VSTD: &[&str] = &[
     "vstd::std_specs::iter::IteratorSpecImpl",
     "vstd::std_specs::vec::axiom_spec_len",
     "vstd::tokens::ElementToken",
+    "vstd::tokens::UniqueElementToken",
+    "vstd::tokens::UniqueValueToken",
     "vstd::tokens::ValueToken",
     "vstd::tokens::InstanceId",
     "vstd::wrapping::i64_specs::wrapping_add",
@@ -173,12 +177,21 @@ pub(super) fn proven_problems(
                 && at
                     .checked_sub(2)
                     .is_some_and(|start| allows_atomic_cas_retry(path, tokens, start));
+            let guarded_retry = attribute == "exec_allows_no_decreases_clause"
+                && at
+                    .checked_sub(6)
+                    .is_some_and(|start| allows_pool_retry_attribute(path, tokens, start));
             let prophetic = attribute == "prophetic"
                 && at.checked_sub(2).is_some_and(|start| {
                     allows_owned_write_transition(path, tokens, start)
                         || allows_collection_prophecy(path, tokens, start)
                 });
-            if !ALLOWED_VERIFIER.contains(&attribute) && !waiter_loop && !cas_retry && !prophetic {
+            if !ALLOWED_VERIFIER.contains(&attribute)
+                && !waiter_loop
+                && !cas_retry
+                && !guarded_retry
+                && !prophetic
+            {
                 add(
                     at,
                     "unchecked code",
@@ -221,9 +234,11 @@ pub(super) fn proven_problems(
                 .enumerate()
                 .all(|(k, want)| text(at + 1 + k) == *want);
             if !lint_only
-                && !at
-                    .checked_sub(2)
-                    .is_some_and(|start| allows_waiter_loop(path, tokens, start))
+                && !at.checked_sub(2).is_some_and(|start| {
+                    allows_waiter_loop(path, tokens, start)
+                        || allows_pool_retry_attribute(path, tokens, start)
+                        || allows_pool_loop_invariant(path, tokens, start)
+                })
             {
                 add(
                     at,
@@ -236,9 +251,11 @@ pub(super) fn proven_problems(
         } else if name == "verus_keep_ghost" {
             let keep_ghost = before(at, 1) == "(" && before(at, 2) == "cfg";
             if !keep_ghost
-                && !at
-                    .checked_sub(4)
-                    .is_some_and(|start| allows_waiter_loop(path, tokens, start))
+                && !at.checked_sub(4).is_some_and(|start| {
+                    allows_waiter_loop(path, tokens, start)
+                        || allows_pool_retry_attribute(path, tokens, start)
+                        || allows_pool_loop_invariant(path, tokens, start)
+                })
             {
                 add(
                     at,
@@ -442,7 +459,12 @@ fn exact_atomic_callback_loop(body: &[Token], expected: &[Token]) -> bool {
         })
 }
 
-fn method_body<'a>(tokens: &'a [Token], method: &str) -> Option<&'a [Token]> {
+/// Verus contracts can contain braces before the final no_unwind clause.
+fn method_bounds(
+    tokens: &[Token],
+    method: &str,
+    before_brace: Option<&str>,
+) -> Option<(usize, usize, usize)> {
     let mut declarations = tokens
         .windows(2)
         .enumerate()
@@ -451,8 +473,27 @@ fn method_body<'a>(tokens: &'a [Token], method: &str) -> Option<&'a [Token]> {
     if declarations.next().is_some() {
         return None;
     }
-    let open = (head + 2..tokens.len()).find(|&at| tokens[at].text == "{")?;
-    let end = close_of(tokens, open);
+    let open = (head + 2..tokens.len()).find(|&at| {
+        tokens[at].text == "{" && before_brace.is_none_or(|before| tokens[at - 1].text == before)
+    })?;
+    Some((head, open, close_of(tokens, open)))
+}
+
+pub(super) fn method_sha(
+    lines: &[&str],
+    tokens: &[Token],
+    method: &str,
+    before_brace: Option<&str>,
+) -> Option<String> {
+    let (head, _, end) = method_bounds(tokens, method, before_brace)?;
+    let source = lines
+        .get(tokens[head].line - 1..tokens[end].line)?
+        .join("\n");
+    Some(sha256(source.as_bytes()))
+}
+
+fn method_body<'a>(tokens: &'a [Token], method: &str) -> Option<&'a [Token]> {
+    let (_, open, end) = method_bounds(tokens, method, None)?;
     tokens.get(open + 1..end)
 }
 
@@ -1104,6 +1145,41 @@ fn unconditional_module_item(tokens: &[Token], head: &str, body: &str) -> bool {
     at == start && !attributed && item_body_matches(tokens, start + head.len() - 1, body)
 }
 
+fn unconditional_item_start(tokens: &[Token], head: &[Token]) -> Option<usize> {
+    let start = unique_item_start(tokens, head)?;
+    let mut at = 0;
+    let mut attributed = false;
+    while at < start {
+        let rest = &tokens[at..];
+        let matches = |prefix: &[&str]| {
+            rest.iter()
+                .take(prefix.len())
+                .map(|token| token.text.as_str())
+                .eq(prefix.iter().copied())
+        };
+        if matches(&["#", "!", "["]) {
+            if rest
+                .get(3)
+                .is_some_and(|name| matches!(name.text.as_str(), "cfg" | "cfg_attr"))
+            {
+                return None;
+            }
+            at = close_of(tokens, at + 2) + 1;
+        } else if matches(&["#", "["]) {
+            attributed = true;
+            at = close_of(tokens, at + 1) + 1;
+        } else {
+            attributed = false;
+            at = if matches!(tokens[at].text.as_str(), "(" | "[" | "{") {
+                close_of(tokens, at) + 1
+            } else {
+                at + 1
+            };
+        }
+    }
+    (at == start && !attributed).then_some(start)
+}
+
 fn unique_item_body<'a>(tokens: &'a [Token], head: &str) -> Option<&'a [Token]> {
     let head = super::tokens::tokens(head);
     let start = unique_item_start(tokens, &head)?;
@@ -1167,8 +1243,421 @@ fn allows_atomic_cas_retry(path: &str, tokens: &[Token], start: usize) -> bool {
                 && matches!(name(5), Some("add_with" | "transform" | "combine"))
                 && implementation_item(tokens, start, &["impl", "AtomicDouble", "{"])
         }
+        "euhedral-data-structures/src/pool/size_class_pool/available_slots/credits.rs" => {
+            is_declared(&["pub", "(", "super", ")", "fn"])
+                && name(5) == Some("reserve_with_progress")
+                && implementation_item(tokens, start, &["impl", "Credits", "{"])
+        }
+        "euhedral-data-structures/src/pool/size_class_pool/available_slots.rs" => {
+            is_declared(&["fn"])
+                && matches!(name(1), Some("scan_after_miss" | "claim_from_word"))
+                && implementation_item(tokens, start, &["impl", "AvailableSlots", "{"])
+        }
         _ => false,
     }
+}
+
+const TAGGED_RETRIES: &[&str] = &[
+    "current_tagged",
+    "guard_current",
+    "detach_tagged",
+    "pop_tagged",
+    "push_tagged",
+];
+
+const DETACHED_POP: &str = "euhedral-data-structures/src/pool/banked_lifo/cohort_detached/pop.rs";
+const SIZE_CLASS_SETTLE: &str = "euhedral-data-structures/src/pool/size_class_pool/settle.rs";
+const RECORD_PIN: &str = "euhedral-data-structures/src/pool/banked_lifo/pin.rs";
+const METADATA_BITMAP: &str = "euhedral-data-structures/src/pool/banked_lifo/free_ids.rs";
+pub(super) const EPOCH_ALLOCATION: &str =
+    "euhedral-data-structures/src/pool/banked_lifo/epoch_allocate.rs";
+
+/// Only the native allocation retry may omit a termination bound. Keep the inner scan bounded.
+fn epoch_retry(tokens: &[Token]) -> Option<(usize, std::ops::Range<usize>)> {
+    let implementation = super::tokens::tokens("#[verus_verify] impl BankedLifo {");
+    let owner = unconditional_item_start(tokens, &implementation)? + implementation.len() - 1;
+    let head = super::tokens::tokens(
+        "#[cfg_attr(verus_keep_ghost, verifier::exec_allows_no_decreases_clause)] pub(super) fn new_epoch(&self) -> usize {",
+    );
+    let attribute = unique_item_start(tokens, &head)?;
+    let (_, open, end) = method_bounds(tokens, "new_epoch", None)?;
+    let body = tokens.get(open + 1..end)?;
+    let retry = super::tokens::tokens(
+        "held = reservation; floor = Some(revision); misses = misses.push(progress@); } }",
+    );
+    let resume = unique_item_start(body, &retry)?;
+    (resume + retry.len() == body.len()
+        && owner < attribute
+        && end < close_of(tokens, owner)
+        && open == attribute + head.len() - 1
+        && !body
+            .iter()
+            .any(|token| matches!(token.text.as_str(), "continue" | "while"))
+        && unique_item_start(body, &super::tokens::tokens("self.try_allocate_epoch()")).is_some()
+        && unique_item_start(body, &super::tokens::tokens("self.resume_epoch_scan(")).is_some()
+        && implementation_item(tokens, attribute, &["impl", "BankedLifo", "{"])
+        && body.iter().filter(|token| token.text == "cfg_attr").count() == 1
+        && body.iter().filter(|token| token.text == "loop").count() == 1)
+        .then_some((attribute, open + 1..end))
+}
+
+pub(super) const COHORT_PUSH: &str =
+    "euhedral-data-structures/src/pool/banked_lifo/cohort_push/retry.rs";
+
+pub(super) const COHORT_POP: &str =
+    "euhedral-data-structures/src/pool/banked_lifo/cohort_remove/retry.rs";
+
+pub(super) const COHORT_DETACH: &str =
+    "euhedral-data-structures/src/pool/banked_lifo/cohort_detach/retry.rs";
+
+/// The cohort caller retries exactly one checked attempt with its returned slot custody.
+fn push_retry(tokens: &[Token]) -> Option<(usize, std::ops::Range<usize>)> {
+    let implementation = super::tokens::tokens("#[verus_verify] impl BankedLifo {");
+    let owner = unconditional_item_start(tokens, &implementation)? + implementation.len() - 1;
+    let head = super::tokens::tokens(
+        "#[cfg_attr(verus_keep_ghost, verifier::exec_allows_no_decreases_clause)] pub(in crate::pool::banked_lifo) fn push_cohort<'a>(&'a self, head: &LifoHead, slot: u32) {",
+    );
+    let attribute = unique_item_start(tokens, &head)?;
+    let (_, open, end) = method_bounds(tokens, "push_cohort", None)?;
+    let body = tokens.get(open + 1..end)?;
+    let resume = super::tokens::tokens(
+        "retries = retries.push((before, prior, attempt)); held = attempt.retry.tracked_unwrap(); } }",
+    );
+    (owner < attribute
+        && end < close_of(tokens, owner)
+        && open == attribute + head.len() - 1
+        && implementation_item(tokens, attribute, &["impl", "BankedLifo", "{"])
+        && unique_item_start(body, &resume)? + resume.len() == body.len()
+        && unique_item_start(
+            body,
+            &super::tokens::tokens("self.try_push_cohort(head, node, slot)"),
+        )
+        .is_some()
+        && !body
+            .iter()
+            .any(|token| matches!(token.text.as_str(), "continue" | "while"))
+        && body.iter().filter(|token| token.text == "cfg_attr").count() == 1
+        && body.iter().filter(|token| token.text == "loop").count() == 1)
+        .then_some((attribute, open + 1..end))
+}
+
+/// The cohort pop retries admission and detached fallback through checked single-step helpers.
+fn pop_retry(tokens: &[Token]) -> Option<(usize, std::ops::Range<usize>)> {
+    let implementation = super::tokens::tokens("#[verus_verify] impl BankedLifo {");
+    let owner = unconditional_item_start(tokens, &implementation)? + implementation.len() - 1;
+    let head = super::tokens::tokens(
+        "#[cfg_attr(verus_keep_ghost, verifier::exec_allows_no_decreases_clause)] pub(in crate::pool::banked_lifo) fn pop_cohort(&self, head: &LifoHead) -> Option<u32> {",
+    );
+    let attribute = unique_item_start(tokens, &head)?;
+    let (_, open, end) = method_bounds(tokens, "pop_cohort", None)?;
+    let body = tokens.get(open + 1..end)?;
+    let tail = super::tokens::tokens("proof_with! { |= Tracked(outcome) } Some(slot)");
+    (owner < attribute
+        && end < close_of(tokens, owner)
+        && open == attribute + head.len() - 1
+        && implementation_item(tokens, attribute, &["impl", "BankedLifo", "{"])
+        && unique_item_start(body, &tail)? + tail.len() == body.len()
+        && unique_item_start(body, &super::tokens::tokens("self.try_admit_pop(head)")).is_some()
+        && unique_item_start(
+            body,
+            &super::tokens::tokens("self.try_retry_pop(head, epoch_id)"),
+        )
+        .is_some()
+        && unique_item_start(
+            body,
+            &super::tokens::tokens("self.finish_detached_pop(head, epoch_id)"),
+        )
+        .is_some()
+        && !body
+            .iter()
+            .any(|token| matches!(token.text.as_str(), "continue" | "while"))
+        && body.iter().filter(|token| token.text == "cfg_attr").count() == 2
+        && body.iter().filter(|token| token.text == "loop").count() == 2)
+        .then_some((attribute, open + 1..end))
+}
+
+/// The cohort detach retries only through its checked single-step attempt.
+fn detach_retry(tokens: &[Token]) -> Option<(usize, std::ops::Range<usize>)> {
+    let implementation = super::tokens::tokens("#[verus_verify] impl BankedLifo {");
+    let owner = unconditional_item_start(tokens, &implementation)? + implementation.len() - 1;
+    let head = super::tokens::tokens(
+        "#[cfg_attr(verus_keep_ghost, verifier::exec_allows_no_decreases_clause)] pub(in crate::pool::banked_lifo) fn detach_cohort(&self, head: &LifoHead) -> u32 {",
+    );
+    let attribute = unique_item_start(tokens, &head)?;
+    let (_, open, end) = method_bounds(tokens, "detach_cohort", None)?;
+    let body = tokens.get(open + 1..end)?;
+    let tail = super::tokens::tokens("proof_with! { |= Tracked(outcome) } first }; } } }");
+    (owner < attribute
+        && end < close_of(tokens, owner)
+        && open == attribute + head.len() - 1
+        && implementation_item(tokens, attribute, &["impl", "BankedLifo", "{"])
+        && unique_item_start(body, &tail)? + tail.len() == body.len()
+        && unique_item_start(body, &super::tokens::tokens("self.try_detach_cohort(head)"))
+            .is_some()
+        && !body
+            .iter()
+            .any(|token| matches!(token.text.as_str(), "continue" | "while"))
+        && body.iter().filter(|token| token.text == "cfg_attr").count() == 1
+        && body.iter().filter(|token| token.text == "loop").count() == 1)
+        .then_some((attribute, open + 1..end))
+}
+
+fn allows_pool_retry_attribute(path: &str, tokens: &[Token], start: usize) -> bool {
+    if path == COHORT_PUSH {
+        return push_retry(tokens).is_some_and(|(attribute, _)| start == attribute);
+    }
+    if path == COHORT_POP {
+        return pop_retry(tokens).is_some_and(|(attribute, _)| start == attribute);
+    }
+    if path == COHORT_DETACH {
+        return detach_retry(tokens).is_some_and(|(attribute, _)| start == attribute);
+    }
+    if path == EPOCH_ALLOCATION {
+        return epoch_retry(tokens).is_some_and(|(attribute, _)| start == attribute);
+    }
+    let owner = match path {
+        "euhedral-data-structures/src/pool/banked_lifo/banks.rs" => "FastHead",
+        METADATA_BITMAP => "FreeIds",
+        RECORD_PIN => "BankedLifo",
+        _ => return false,
+    };
+    let prefix = [
+        "#",
+        "[",
+        "cfg_attr",
+        "(",
+        "verus_keep_ghost",
+        ",",
+        "verifier",
+        "::",
+        "exec_allows_no_decreases_clause",
+        ")",
+        "]",
+    ];
+    let Some(head) = tokens.get(start..start + prefix.len()) else {
+        return false;
+    };
+    if !head.iter().map(|token| token.text.as_str()).eq(prefix)
+        || !implementation_item(tokens, start, &["impl", owner, "{"])
+    {
+        return false;
+    }
+    let declaration: Vec<_> = tokens[start + prefix.len()..]
+        .iter()
+        .take(6)
+        .map(|token| token.text.as_str())
+        .collect();
+    if path == METADATA_BITMAP {
+        return declaration.starts_with(&["fn", "claim_word"]);
+    }
+    if path == RECORD_PIN {
+        return declaration == ["pub", "(", "super", ")", "fn", "try_pin_record"];
+    }
+    declaration.starts_with(&["fn", "current_tagged"])
+        || matches!(declaration.as_slice(),
+            ["pub", "(", "super", ")", "fn", method] if *method != "current_tagged" && TAGGED_RETRIES.contains(method))
+}
+
+/// These attributes attach invariants to the checked loops without changing their Rust bodies.
+fn allows_pool_loop_invariant(path: &str, tokens: &[Token], start: usize) -> bool {
+    let prefix = [
+        "#",
+        "[",
+        "cfg_attr",
+        "(",
+        "verus_keep_ghost",
+        ",",
+        "verus_spec",
+        "(",
+        "invariant",
+    ];
+    let Some(head) = tokens.get(start..start + prefix.len()) else {
+        return false;
+    };
+    if !head.iter().map(|token| token.text.as_str()).eq(prefix) {
+        return false;
+    }
+    let spec_end = close_of(tokens, start + prefix.len() - 2);
+    if path == DETACHED_POP {
+        return allows_detached_pop_loop(tokens, start, start + prefix.len(), spec_end);
+    }
+    let suffix = tokens.get(spec_end..).unwrap_or_default();
+    let suffix: Vec<_> = suffix
+        .iter()
+        .take(10)
+        .map(|token| token.text.as_str())
+        .collect();
+    if path == COHORT_PUSH {
+        return suffix.starts_with(&[")", ")", "]", "loop", "{"])
+            && push_retry(tokens).is_some_and(|(_, body)| body.contains(&start));
+    }
+    if path == COHORT_POP {
+        return suffix.starts_with(&[")", ")", "]", "loop", "{"])
+            && pop_retry(tokens).is_some_and(|(_, body)| body.contains(&start));
+    }
+    if path == COHORT_DETACH {
+        return suffix.starts_with(&[")", ")", "]", "loop", "{"])
+            && detach_retry(tokens).is_some_and(|(_, body)| body.contains(&start));
+    }
+    if path == EPOCH_ALLOCATION {
+        return suffix.starts_with(&[")", ")", "]", "loop", "{"])
+            && epoch_retry(tokens).is_some_and(|(_, body)| body.contains(&start));
+    }
+    let methods: &[&str] = match path {
+        "euhedral-data-structures/src/pool/banked_lifo/banks.rs"
+            if suffix.starts_with(&[")", ")", "]", "loop", "{"])
+                || suffix.starts_with(&[")", ")", "]", "attempt", ":", "loop", "{"]) =>
+        {
+            TAGGED_RETRIES
+        }
+        "euhedral-data-structures/src/pool/banked_lifo/link.rs"
+            if suffix.starts_with(&[")", ")", "]", "while", "index", "<", "capacity"]) =>
+        {
+            &["allocate"]
+        }
+        "euhedral-data-structures/src/pool/banked_lifo/link.rs"
+            if suffix.starts_with(&[")", ")", "]", "while", "index", "<", "bound"]) =>
+        {
+            &["chain_length"]
+        }
+        "euhedral-data-structures/src/pool/banked_lifo/epoch.rs"
+            if suffix.starts_with(&[")", ")", "]", "while", "index", "<", "count"])
+                && tokens[start + prefix.len()..spec_end]
+                    .windows(4)
+                    .any(|part| {
+                        part.iter().map(|token| token.text.as_str()).eq([
+                            "decreases",
+                            "count",
+                            "-",
+                            "index",
+                        ])
+                    }) =>
+        {
+            &["allocate"]
+        }
+        "euhedral-data-structures/src/pool/banked_lifo/record.rs"
+            if suffix.starts_with(&[")", ")", "]", "while", "index", "<", "count"]) =>
+        {
+            &["allocate"]
+        }
+        METADATA_BITMAP if suffix.starts_with(&[")", ")", "]", "loop", "{"]) => &["claim_word"],
+        RECORD_PIN if suffix.starts_with(&[")", ")", "]", "loop", "{"]) => &["try_pin_record"],
+        METADATA_BITMAP
+            if suffix.starts_with(&[")", ")", "]", "while", "index", "<", "length"]) =>
+        {
+            &["new", "take_below"]
+        }
+        SIZE_CLASS_SETTLE
+            if suffix.starts_with(&[
+                ")",
+                ")",
+                "]",
+                "while",
+                "*",
+                "next",
+                "!",
+                "=",
+                "EMPTY_INDEX",
+                "{",
+            ]) =>
+        {
+            &["drain_walk", "unwind_walk"]
+        }
+        _ => return false,
+    };
+    methods.iter().any(|method| {
+        method_body(tokens, method)
+            .is_some_and(|body| body.iter().any(|token| std::ptr::eq(token, &tokens[start])))
+    })
+}
+
+fn allows_detached_pop_loop(
+    tokens: &[Token],
+    start: usize,
+    invariant: usize,
+    spec_end: usize,
+) -> bool {
+    let Some(declaration) = tokens
+        .windows(2)
+        .position(|tokens| tokens[0].text == "fn" && tokens[1].text == "pop_detached")
+    else {
+        return false;
+    };
+    if !implementation_item(tokens, declaration, &["impl", "BankedLifo", "{"]) {
+        return false;
+    }
+    let Some(method) = method_body(tokens, "pop_detached") else {
+        return false;
+    };
+    let Some(before_attribute) = start.checked_sub(1).and_then(|at| tokens.get(at)) else {
+        return false;
+    };
+    if before_attribute.text == "]"
+        || !method
+            .iter()
+            .any(|token| std::ptr::eq(token, &tokens[start]))
+        || method
+            .iter()
+            .filter(|token| token.text == "cfg_attr")
+            .count()
+            != 1
+    {
+        return false;
+    }
+    let clauses: Vec<_> = tokens[invariant..spec_end]
+        .iter()
+        .map(|token| token.text.as_str())
+        .collect();
+    let decreases = ["decreases", "observed", ".", "rank", "(", ")", ","];
+    let Some(invariant) = clauses.strip_suffix(&decreases) else {
+        return false;
+    };
+    if invariant.is_empty() || invariant.contains(&"decreases") || invariant.contains(&"ensures") {
+        return false;
+    }
+    let Some(end) = tokens.get(spec_end..spec_end + 5) else {
+        return false;
+    };
+    if !end
+        .iter()
+        .map(|token| token.text.as_str())
+        .eq([")", ")", "]", "loop", "{"])
+    {
+        return false;
+    }
+    let open = spec_end + 4;
+    let close = close_of(tokens, open);
+    let Some(mut source) = tokens.get(open + 1..close) else {
+        return false;
+    };
+    let mut native = Vec::new();
+    while let Some(token) = source.first() {
+        let count = if matches!(token.text.as_str(), "proof" | "proof_decl" | "proof_with")
+            && source.get(1).is_some_and(|token| token.text == "!")
+            && source.get(2).is_some_and(|token| token.text == "{")
+        {
+            close_of(source, 2) + 1
+        } else {
+            native.push(token.text.as_str());
+            1
+        };
+        source = &source[count..];
+    }
+    let expected = super::tokens::tokens(
+        "let slot = current as u32;
+         let cut = (current >> 32) as u32;
+         if cut != 0 { self.install_suffix(epoch, current); }
+         let next = { self.links[slot as usize].load() };
+         let next_word = cursor(next, cut);
+         let result = { epoch.compare_cursor(current, next_word) };
+         match result {
+             Ok(_) => { return { slot }; }
+             Err(actual) => { current = actual; }
+         }",
+    );
+    native
+        .into_iter()
+        .eq(expected.iter().map(|token| token.text.as_str()))
 }
 
 /// A public wake has one checked acquisition and one consuming transition.
@@ -1311,7 +1800,7 @@ fn allows_collection_prophecy(path: &str, tokens: &[Token], start: usize) -> boo
             "inner_remaining",
             "remaining_pairs",
         ],
-        "collections/intrusive_list.rs" => &["reliable"],
+        "collections/intrusive_list/iteration.rs" => &["reliable"],
         "collections/slab/iter_mut.rs" => &["slots_later", "keeps_slot_links", "future_values"],
         "collections/verus/intrusive_list.rs" => &["selects", "reads"],
         "collections/verus/indexed_heap.rs"

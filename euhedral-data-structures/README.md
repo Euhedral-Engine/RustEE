@@ -145,7 +145,7 @@ assert_eq!(slots_by_id.remove(1), Some(first));
 - **`FreeIndexStack`**: fixed-capacity lock-free LIFO stack of dense `u32` indices in
   `0..capacity`; duplicate and out-of-bounds pushes return `false`.
 - **`SizeClassPool<const CLASSES: usize>`**: lock-free per-class LIFO pool of `u64` values with
-  lazy storage growth up to a configured entry cap and whole-class `drain_class`.
+  whole-class `drain_class`. Construction allocates storage for the configured total entry limit.
 
 ```rust
 use std::sync::Arc;

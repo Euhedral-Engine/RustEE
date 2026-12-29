@@ -1,0 +1,996 @@
+// verus: proven
+//! Affine actor permits for bounded pool operations.
+
+use verus_state_machines_macros::tokenized_state_machine;
+use vstd::prelude::*;
+use vstd::tokens::InstanceId;
+
+use super::backings::{MemberId, MemberKey};
+use super::id_model::OccupationId;
+use super::lemma_len_subset;
+use super::metadata::MetadataBinding;
+use vstd::set_lib::range_set_properties;
+
+euhedral_weak_memory::objective_tokens!(slot_actors {
+    Instance,
+    actors,
+    raw_rights,
+    direct_rights,
+    suspended,
+    raw_lanes,
+    enrolled,
+    parked,
+    heads,
+    private_count,
+    shared_access
+});
+
+verus! {
+
+pub ghost enum ActorPhase {
+    Outside(u32),
+    Reserved(u32),
+    Available(nat),
+    Enrolled(MemberKey),
+    /// A member whose record was exchanged for an epoch pin: it holds no counted record.
+    Direct(MemberKey),
+    Detached(nat, InstanceId, nat),
+    Returning(u32),
+}
+
+/// The record publication and bitmap occupation held by a raw actor right.
+pub ghost struct RawLane {
+    pub origin: (InstanceId, nat),
+    pub occupation: OccupationId,
+}
+
+impl RawLane {
+    pub open spec fn of(binding: MetadataBinding, birth: nat) -> Self {
+        Self { origin: (binding.key.refs.1, birth), occupation: binding.occupation }
+    }
+}
+
+pub ghost struct HeadRosterValue {
+    pub selector: Option<InstanceId>,
+    pub members: Set<nat>,
+}
+
+impl HeadRosterValue {
+    pub open spec fn unbound() -> Self {
+        Self { selector: None, members: Set::empty() }
+    }
+
+    pub open spec fn bound(selector: InstanceId, members: Set<nat>) -> Self {
+        Self { selector: Some(selector), members }
+    }
+}
+
+impl ActorPhase {
+    pub open spec fn for_member(member: MemberKey) -> Self {
+        Self::Enrolled(member)
+    }
+
+    #[verifier::opaque]
+    pub open spec fn holds_member(self, member: MemberKey) -> bool {
+        self == Self::Enrolled(member) || self == Self::Direct(member)
+    }
+
+    pub proof fn holds_own_member(member: MemberKey)
+        ensures Self::Enrolled(member).holds_member(member), Self::Direct(member).holds_member(member),
+    {
+        reveal(ActorPhase::holds_member);
+    }
+
+    pub proof fn holds_member_roles(self, member: MemberKey)
+        requires self.holds_member(member),
+        ensures self.can_pay_debt(), matches!(member.member, MemberId::Pop(_)) ==> self.can_sponsor_record(),
+    {
+        reveal(ActorPhase::holds_member);
+    }
+
+    pub open spec fn can_pin(self) -> bool {
+        matches!(self, Self::Reserved(_) | Self::Direct(_))
+    }
+
+    pub open spec fn can_sponsor_record(self) -> bool {
+        match self {
+            Self::Reserved(_) => true,
+            Self::Enrolled(member) => matches!(member.member, MemberId::Pop(_)),
+            Self::Direct(member) => matches!(member.member, MemberId::Pop(_)),
+            _ => false,
+        }
+    }
+
+    pub open spec fn can_pay_debt(self) -> bool {
+        matches!(self, Self::Reserved(_) | Self::Enrolled(_) | Self::Direct(_) | Self::Detached(_, _, _))
+    }
+
+    pub open spec fn can_hold_pin(self) -> bool {
+        self.can_pin() || matches!(self, Self::Returning(_))
+    }
+
+    pub open spec fn in_range(self, capacity: u32) -> bool {
+        match self {
+            Self::Outside(slot) | Self::Reserved(slot) | Self::Returning(slot) => slot < capacity,
+            Self::Available(_) | Self::Enrolled(_) | Self::Direct(_) | Self::Detached(_, _, _) => true,
+        }
+    }
+}
+
+} // verus!
+
+tokenized_state_machine! {
+    slot_actors {
+        fields {
+            #[sharding(constant)]
+            pub capacity: u32,
+            #[sharding(map)]
+            pub actors: Map<nat, ActorPhase>,
+            #[sharding(map)]
+            pub raw_rights: Map<nat, Option<RawLane>>,
+            #[sharding(set)]
+            pub direct_rights: Set<nat>,
+            #[sharding(set)]
+            pub suspended: Set<nat>,
+            #[sharding(variable)]
+            pub parked: Map<nat, nat>,
+            #[sharding(variable)]
+            pub enrolled: Map<nat, MemberKey>,
+            #[sharding(constant)]
+            pub head_count: nat,
+            #[sharding(map)]
+            pub heads: Map<nat, HeadRosterValue>,
+            #[sharding(variable)]
+            pub raw_lanes: Map<nat, RawLane>,
+            #[sharding(option)]
+            pub private_count: Option<Map<nat, nat>>,
+            #[sharding(persistent_map)]
+            pub shared_access: Map<(), ()>,
+        }
+
+        #[invariant]
+        pub fn bounded(&self) -> bool {
+            &&& self.actors.dom() == Set::<nat>::range(0, self.capacity as nat)
+            &&& forall|actor: nat| #[trigger] self.actors.dom().contains(actor) ==>
+                self.actors[actor].in_range(self.capacity)
+        }
+
+        #[invariant]
+        pub fn active_pin_roles(&self) -> bool {
+            &&& self.raw_rights.dom() == self.actors.dom().difference(self.suspended)
+            &&& forall|actor: nat| #[trigger] self.raw_rights.dom().contains(actor) ==>
+                self.raw_rights[actor].is_some() ==> self.actors[actor].can_hold_pin()
+        }
+
+        #[invariant]
+        pub fn direct_roles(&self) -> bool {
+            &&& self.suspended.subset_of(self.actors.dom())
+            &&& self.direct_rights.subset_of(self.actors.dom())
+            &&& forall|actor: nat| #[trigger] self.actors.dom().contains(actor) ==> {
+                &&& self.suspended.contains(actor) ==> (self.actors[actor] is Reserved)
+                &&& self.direct_rights.contains(actor) == match self.actors[actor] {
+                    ActorPhase::Enrolled(key) | ActorPhase::Direct(key) => matches!(key.member, MemberId::Pop(_)),
+                    _ => self.suspended.contains(actor),
+                }
+            }
+        }
+
+        #[invariant]
+        pub fn raw_lanes_match(&self) -> bool {
+            &&& self.raw_lanes.dom().subset_of(self.raw_rights.dom())
+            &&& forall|actor: nat| #[trigger] self.raw_rights.dom().contains(actor) ==> {
+                &&& self.raw_lanes.dom().contains(actor) == self.raw_rights[actor].is_some()
+                &&& self.raw_lanes.dom().contains(actor) ==> Some(self.raw_lanes[actor]) == self.raw_rights[actor]
+            }
+        }
+
+        #[invariant]
+        pub fn parked_actors(&self) -> bool {
+            &&& self.parked.dom().subset_of(self.actors.dom())
+            &&& forall|id: nat| #[trigger] self.actors.dom().contains(id) ==> {
+                match self.actors[id] {
+                    ActorPhase::Available(head) => self.parked.get(id) == Some(head),
+                    _ => self.parked.get(id).is_none(),
+                }
+            }
+        }
+
+        #[invariant]
+        pub fn enrolled_actors(&self) -> bool {
+            &&& self.enrolled.dom().subset_of(self.actors.dom())
+            &&& forall|id: nat| #[trigger] self.actors.dom().contains(id) ==> {
+                &&& self.enrolled.dom().contains(id) == match self.actors[id] {
+                    ActorPhase::Enrolled(_) => true,
+                    _ => false,
+                }
+                &&& self.enrolled.dom().contains(id) ==> self.actors[id] == ActorPhase::for_member(self.enrolled[id])
+            }
+        }
+
+        #[invariant]
+        pub fn head_rosters(&self) -> bool {
+            &&& self.heads.dom() == Set::<nat>::range(0, self.head_count)
+            &&& self.parked.values().subset_of(self.heads.dom())
+            &&& forall|head: nat| #[trigger] self.heads.dom().contains(head) ==> {
+                &&& self.heads[head].members == members_of(self.parked, head)
+                &&& self.heads[head].selector.is_none() ==> self.heads[head].members.is_empty()
+            }
+        }
+
+        #[invariant]
+        pub fn access_mode(&self) -> bool {
+            self.private_count.is_some() == !self.shared_access.dom().contains(())
+        }
+
+        #[invariant]
+        pub fn private_counts_match(&self) -> bool {
+            self.private_count.is_some() ==> {
+                let counts = self.private_count.unwrap();
+                &&& counts.dom() == self.heads.dom()
+                &&& forall|head: nat| #[trigger] counts.dom().contains(head) ==>
+                    counts[head] == self.heads[head].members.len()
+            }
+        }
+
+        init! {
+            new(capacity: u32, head_count: nat) {
+                init head_count = head_count;
+                init heads = Map::new(Set::<nat>::range(0, head_count), |_head: nat| HeadRosterValue::unbound());
+                init capacity = capacity;
+                init parked = Map::empty();
+                init enrolled = Map::empty();
+                init actors = Map::new(Set::<nat>::range(0, capacity as nat), |actor: nat| ActorPhase::Outside(actor as u32));
+                init raw_rights = Map::new(Set::<nat>::range(0, capacity as nat), |actor: nat| None);
+                init raw_lanes = Map::empty();
+                init direct_rights = Set::empty();
+                init suspended = Set::empty();
+                init private_count = Some(Map::new(Set::<nat>::range(0, head_count), |_head: nat| 0nat));
+                init shared_access = Map::empty();
+            }
+        }
+
+        transition! {
+            reserve(actor: nat, slot: u32) {
+                remove actors -= [actor => ActorPhase::Outside(slot)];
+                add actors += [actor => ActorPhase::Reserved(slot)];
+            }
+        }
+
+        transition! {
+            bind_head(head: nat, selector: InstanceId) {
+                remove heads -= [head => HeadRosterValue::unbound()];
+                add heads += [head => HeadRosterValue::bound(selector, Set::empty())];
+            }
+        }
+
+        transition! {
+            share_access(counts: Map<nat, nat>) {
+                remove private_count -= Some(counts);
+                add shared_access (union)= [() => ()];
+            }
+        }
+
+        transition! {
+            publish_private(actor: nat, slot: u32, head: nat, selector: InstanceId, members: Set<nat>, counts: Map<nat, nat>) {
+                remove heads -= [head => HeadRosterValue::bound(selector, members)];
+                add heads += [head => HeadRosterValue::bound(selector, members.insert(actor))];
+                remove private_count -= Some(counts);
+                assert(counts.dom().contains(head) && counts[head] == members.len());
+                add private_count += Some(counts.insert(head, counts[head] + 1));
+                have raw_rights >= [actor => None];
+                remove actors -= [actor => ActorPhase::Reserved(slot)];
+                add actors += [actor => ActorPhase::Available(head)];
+                update parked = pre.parked.insert(actor, head);
+            }
+        }
+
+        transition! {
+            publish_shared(actor: nat, slot: u32, head: nat, selector: InstanceId, members: Set<nat>) {
+                have shared_access >= [() => ()];
+                remove heads -= [head => HeadRosterValue::bound(selector, members)];
+                add heads += [head => HeadRosterValue::bound(selector, members.insert(actor))];
+                have raw_rights >= [actor => None];
+                remove actors -= [actor => ActorPhase::Reserved(slot)];
+                add actors += [actor => ActorPhase::Available(head)];
+                update parked = pre.parked.insert(actor, head);
+            }
+        }
+
+        transition! {
+            cancel(actor: nat, slot: u32) {
+                have raw_rights >= [actor => None];
+                remove actors -= [actor => ActorPhase::Reserved(slot)];
+                add actors += [actor => ActorPhase::Outside(slot)];
+            }
+        }
+
+        transition! {
+            grant_pop_private(actor: nat, head: nat, selector: InstanceId, members: Set<nat>, member: MemberKey, counts: Map<nat, nat>) {
+                require(match member.member { MemberId::Pop(_) => true, MemberId::Drain => false });
+                remove heads -= [head => HeadRosterValue::bound(selector, members)];
+                add heads += [head => HeadRosterValue::bound(selector, members.remove(actor))];
+                remove private_count -= Some(counts);
+                remove actors -= [actor => ActorPhase::Available(head)];
+                assert(counts.dom().contains(head) && counts[head] == members.len() && members.contains(actor) && counts[head] > 0) by {
+                    assert(pre.parked[actor] == head);
+                    assert(members_of(pre.parked, head).contains(actor));
+                    assert(members.subset_of(pre.actors.dom())) by {
+                        assert forall|id: nat| #[trigger] members.contains(id) implies pre.actors.dom().contains(id) by {
+                            assert(pre.parked.dom().contains(id));
+                        }
+                    };
+                    range_set_properties(0nat, pre.capacity as nat);
+                    lemma_len_subset(members, pre.actors.dom());
+                };
+                add private_count += Some(counts.insert(head, (counts[head] - 1) as nat));
+                update parked = pre.parked.remove(actor);
+                add actors += [actor => ActorPhase::for_member(member)];
+                update enrolled = pre.enrolled.insert(actor, member);
+                add direct_rights += set { actor };
+            }
+        }
+
+        transition! {
+            grant_pop_shared(actor: nat, head: nat, selector: InstanceId, members: Set<nat>, member: MemberKey) {
+                require(match member.member { MemberId::Pop(_) => true, MemberId::Drain => false });
+                have shared_access >= [() => ()];
+                remove heads -= [head => HeadRosterValue::bound(selector, members)];
+                add heads += [head => HeadRosterValue::bound(selector, members.remove(actor))];
+                remove actors -= [actor => ActorPhase::Available(head)];
+                update parked = pre.parked.remove(actor);
+                add actors += [actor => ActorPhase::for_member(member)];
+                update enrolled = pre.enrolled.insert(actor, member);
+                add direct_rights += set { actor };
+            }
+        }
+
+        transition! {
+            grant_batch_private(head: nat, selector: InstanceId, ids: Set<nat>, phase: ActorPhase, counts: Map<nat, nat>) {
+                require(match phase {
+                    ActorPhase::Detached(detached, history, _) => detached == head && history == selector,
+                    _ => false,
+                });
+                remove heads -= [head => HeadRosterValue::bound(selector, ids)];
+                add heads += [head => HeadRosterValue::bound(selector, Set::empty())];
+                remove private_count -= Some(counts);
+                assert(counts.dom().contains(head) && counts[head] == ids.len());
+                add private_count += Some(counts.insert(head, 0nat));
+                remove actors -= (Map::new(ids, |_id: nat| ActorPhase::Available(head)));
+                update parked = pre.parked.remove_keys(ids);
+                add actors += (Map::new(ids, |_id: nat| phase));
+            }
+        }
+
+        transition! {
+            grant_batch_shared(head: nat, selector: InstanceId, ids: Set<nat>, phase: ActorPhase) {
+                require(match phase {
+                    ActorPhase::Detached(detached, history, _) => detached == head && history == selector,
+                    _ => false,
+                });
+                have shared_access >= [() => ()];
+                remove heads -= [head => HeadRosterValue::bound(selector, ids)];
+                add heads += [head => HeadRosterValue::bound(selector, Set::empty())];
+                remove actors -= (Map::new(ids, |_id: nat| ActorPhase::Available(head)));
+                update parked = pre.parked.remove_keys(ids);
+                add actors += (Map::new(ids, |_id: nat| phase));
+            }
+        }
+
+        transition! {
+            grant_drain_batch_private(head: nat, selector: InstanceId, ids: Set<nat>, member: MemberKey, counts: Map<nat, nat>) {
+                require(member.member == MemberId::Drain);
+                remove heads -= [head => HeadRosterValue::bound(selector, ids)];
+                add heads += [head => HeadRosterValue::bound(selector, Set::empty())];
+                remove private_count -= Some(counts);
+                assert(counts.dom().contains(head) && counts[head] == ids.len());
+                add private_count += Some(counts.insert(head, 0nat));
+                remove actors -= (Map::new(ids, |_id: nat| ActorPhase::Available(head)));
+                update parked = pre.parked.remove_keys(ids);
+                add actors += (Map::new(ids, |_id: nat| ActorPhase::for_member(member)));
+                update enrolled = pre.enrolled.union_prefer_right(Map::new(ids, |_id: nat| member));
+            }
+        }
+
+        transition! {
+            grant_drain_batch_shared(head: nat, selector: InstanceId, ids: Set<nat>, member: MemberKey) {
+                require(member.member == MemberId::Drain);
+                have shared_access >= [() => ()];
+                remove heads -= [head => HeadRosterValue::bound(selector, ids)];
+                add heads += [head => HeadRosterValue::bound(selector, Set::empty())];
+                remove actors -= (Map::new(ids, |_id: nat| ActorPhase::Available(head)));
+                update parked = pre.parked.remove_keys(ids);
+                add actors += (Map::new(ids, |_id: nat| ActorPhase::for_member(member)));
+                update enrolled = pre.enrolled.union_prefer_right(Map::new(ids, |_id: nat| member));
+            }
+        }
+
+        transition! {
+            remove_ready_private(actor: nat, head: nat, selector: InstanceId, members: Set<nat>, slot: u32, counts: Map<nat, nat>) {
+                remove heads -= [head => HeadRosterValue::bound(selector, members)];
+                add heads += [head => HeadRosterValue::bound(selector, members.remove(actor))];
+                remove private_count -= Some(counts);
+                require(slot < pre.capacity);
+                remove actors -= [actor => ActorPhase::Available(head)];
+                assert(counts.dom().contains(head) && counts[head] == members.len() && members.contains(actor) && counts[head] > 0) by {
+                    assert(pre.parked[actor] == head);
+                    assert(members_of(pre.parked, head).contains(actor));
+                    assert(members.subset_of(pre.actors.dom())) by {
+                        assert forall|id: nat| #[trigger] members.contains(id) implies pre.actors.dom().contains(id) by {
+                            assert(pre.parked.dom().contains(id));
+                        }
+                    };
+                    range_set_properties(0nat, pre.capacity as nat);
+                    lemma_len_subset(members, pre.actors.dom());
+                };
+                add private_count += Some(counts.insert(head, (counts[head] - 1) as nat));
+                update parked = pre.parked.remove(actor);
+                add actors += [actor => ActorPhase::Returning(slot)];
+            }
+        }
+
+        transition! {
+            remove_ready_shared(actor: nat, head: nat, selector: InstanceId, members: Set<nat>, slot: u32) {
+                have shared_access >= [() => ()];
+                remove heads -= [head => HeadRosterValue::bound(selector, members)];
+                add heads += [head => HeadRosterValue::bound(selector, members.remove(actor))];
+                require(slot < pre.capacity);
+                remove actors -= [actor => ActorPhase::Available(head)];
+                update parked = pre.parked.remove(actor);
+                add actors += [actor => ActorPhase::Returning(slot)];
+            }
+        }
+
+        transition! {
+            checkout(actor: nat, member: MemberKey, slot: u32) {
+                require(slot < pre.capacity);
+                require(match member.member { MemberId::Pop(_) => true, MemberId::Drain => false });
+                remove direct_rights -= set { actor };
+                remove actors -= [actor => ActorPhase::Direct(member)];
+                add actors += [actor => ActorPhase::Returning(slot)];
+            }
+        }
+
+        transition! {
+            checkout_enrolled(actor: nat, member: MemberKey, slot: u32) {
+                require(slot < pre.capacity);
+                require(match member.member { MemberId::Pop(_) => true, MemberId::Drain => false });
+                remove direct_rights -= set { actor };
+                remove actors -= [actor => ActorPhase::for_member(member)];
+                add actors += [actor => ActorPhase::Returning(slot)];
+                update enrolled = pre.enrolled.remove(actor);
+            }
+        }
+
+        transition! {
+            checkout_drain(actor: nat, member: MemberKey, slot: u32) {
+                require(slot < pre.capacity && member.member == MemberId::Drain);
+                remove actors -= [actor => ActorPhase::for_member(member)];
+                add actors += [actor => ActorPhase::Returning(slot)];
+                update enrolled = pre.enrolled.remove(actor);
+            }
+        }
+
+        transition! {
+            uncount(actor: nat, member: MemberKey) {
+                remove actors -= [actor => ActorPhase::for_member(member)];
+                add actors += [actor => ActorPhase::Direct(member)];
+                update enrolled = pre.enrolled.remove(actor);
+            }
+        }
+
+        transition! {
+            take_detached(actor: nat, head: nat, selector: InstanceId, revision: nat, slot: u32) {
+                require(slot < pre.capacity);
+                have raw_rights >= [actor => None];
+                remove actors -= [actor => ActorPhase::Detached(head, selector, revision)];
+                add actors += [actor => ActorPhase::Returning(slot)];
+            }
+        }
+
+        transition! {
+            recycle(actor: nat, slot: u32) {
+                have raw_rights >= [actor => None];
+                remove actors -= [actor => ActorPhase::Returning(slot)];
+                add actors += [actor => ActorPhase::Outside(slot)];
+            }
+        }
+
+        transition! {
+            suspend_pin(actor: nat, slot: u32) {
+                have actors >= [actor => ActorPhase::Reserved(slot)];
+                remove raw_rights -= [actor => None];
+                add suspended += set { actor };
+                add direct_rights += set { actor };
+            }
+        }
+
+        transition! {
+            resume_pin(actor: nat) {
+                remove suspended -= set { actor };
+                remove direct_rights -= set { actor };
+                add raw_rights += [actor => None];
+            }
+        }
+
+        transition! {
+            start_raw_pin(actor: nat, phase: ActorPhase, lane: RawLane) {
+                have actors >= [actor => phase];
+                require(phase.can_pin());
+                remove raw_rights -= [actor => None];
+                add raw_rights += [actor => Some(lane)];
+                update raw_lanes = pre.raw_lanes.insert(actor, lane);
+            }
+        }
+
+        transition! {
+            finish_raw_pin(actor: nat, lane: RawLane) {
+                remove raw_rights -= [actor => Some(lane)];
+                add raw_rights += [actor => None];
+                update raw_lanes = pre.raw_lanes.remove(actor);
+            }
+        }
+
+        property! {
+            observed_raw_lane(actor: nat, lane: Option<RawLane>) {
+                have raw_rights >= [actor => lane];
+                assert(pre.raw_lanes.get(actor) == lane);
+            }
+        }
+
+        property! {
+            raw_lane_scope() {
+                assert(pre.raw_lanes.dom().subset_of(Set::<nat>::range(0, pre.capacity as nat)));
+                assert(forall|actor: nat| #[trigger] pre.raw_lanes.dom().contains(actor)
+                    ==> !pre.parked.dom().contains(actor));
+            }
+        }
+
+        property! {
+            lanes_uncounted_scope() {
+                assert(pre.raw_lanes.dom().disjoint(pre.enrolled.dom()));
+            }
+        }
+
+        property! {
+            enrolled_scope() {
+                assert(pre.enrolled.dom().subset_of(Set::<nat>::range(0, pre.capacity as nat)));
+                assert(pre.enrolled.dom().disjoint(pre.parked.dom()));
+            }
+        }
+
+        property! {
+            enrolled_at(actor: nat, member: MemberKey) {
+                have actors >= [actor => ActorPhase::for_member(member)];
+                assert(pre.enrolled.get(actor) == Some(member));
+            }
+        }
+
+        property! {
+            available_unenrolled(actor: nat, head: nat) {
+                have actors >= [actor => ActorPhase::Available(head)];
+                assert(!pre.enrolled.dom().contains(actor));
+            }
+        }
+
+        property! {
+            batch_unenrolled(head: nat, ids: Set<nat>) {
+                have actors >= (Map::new(ids, |_id: nat| ActorPhase::Available(head)));
+                assert(ids.disjoint(pre.enrolled.dom()));
+            }
+        }
+
+        property! {
+            candidate_unparked(actor: nat, phase: ActorPhase) {
+                have actors >= [actor => phase];
+                require(phase.can_sponsor_record());
+                assert(actor < pre.capacity && !pre.parked.dom().contains(actor));
+            }
+        }
+
+        property! {
+            payer_unparked(actor: nat, phase: ActorPhase) {
+                have actors >= [actor => phase];
+                require(phase.can_pay_debt());
+                assert(actor < pre.capacity && !pre.parked.dom().contains(actor));
+            }
+        }
+
+        #[inductive(suspend_pin)]
+        fn suspend_pin_inductive(pre: Self, post: Self, actor: nat, slot: u32) {
+            assert(post.raw_rights.dom() =~= post.actors.dom().difference(post.suspended));
+            assert(!pre.raw_lanes.dom().contains(actor));
+            assert(post.raw_lanes.dom().subset_of(post.raw_rights.dom()));
+        }
+
+        #[inductive(resume_pin)]
+        fn resume_pin_inductive(pre: Self, post: Self, actor: nat) {
+            assert(post.raw_rights.dom() =~= post.actors.dom().difference(post.suspended));
+            assert(!pre.raw_lanes.dom().contains(actor));
+            assert(post.raw_lanes.dom().subset_of(post.raw_rights.dom()));
+        }
+
+        #[inductive(checkout_drain)]
+        fn checkout_drain_inductive(pre: Self, post: Self, actor: nat, member: MemberKey, slot: u32) {
+            assert(post.actors.dom() =~= pre.actors.dom());
+        }
+
+        #[inductive(start_raw_pin)]
+        fn start_raw_pin_inductive(pre: Self, post: Self, actor: nat, phase: ActorPhase, lane: RawLane) {
+            assert(post.raw_rights.dom() =~= pre.raw_rights.dom());
+        }
+
+        #[inductive(finish_raw_pin)]
+        fn finish_raw_pin_inductive(pre: Self, post: Self, actor: nat, lane: RawLane) {
+            assert(post.raw_rights.dom() =~= pre.raw_rights.dom());
+        }
+
+        property! {
+            roster_at(head: nat, value: HeadRosterValue) {
+                have heads >= [head => value];
+                assert(value.members == members_of(pre.parked, head));
+            }
+        }
+
+        property! {
+            observe_head_count(head: nat, value: HeadRosterValue, counts: Map<nat, nat>) {
+                have heads >= [head => value];
+                have private_count >= Some(counts);
+                assert(counts.dom().contains(head) && counts[head] == value.members.len());
+            }
+        }
+
+        property! {
+            incompatible_access(counts: Map<nat, nat>) {
+                have private_count >= Some(counts);
+                have shared_access >= [() => ()];
+                assert(false);
+            }
+        }
+
+        property! {
+            available_at(actor: nat, head: nat) {
+                have actors >= [actor => ActorPhase::Available(head)];
+                assert(pre.parked.get(actor) == Some(head));
+            }
+        }
+
+        property! {
+            actor_in_range(actor: nat, phase: ActorPhase) {
+                have actors >= [actor => phase];
+                assert(actor < pre.capacity && phase.in_range(pre.capacity));
+            }
+        }
+
+        #[inductive(new)]
+        fn new_inductive(post: Self, capacity: u32, head_count: nat) {
+            assert(post.raw_rights.dom() =~= post.actors.dom().difference(post.suspended));
+            assert(post.parked.values().is_empty());
+            assert forall|head: nat| #[trigger] post.heads.dom().contains(head) implies {
+                &&& post.heads[head] == HeadRosterValue::unbound()
+                &&& members_of(post.parked, head).is_empty()
+            } by { assert(members_of(post.parked, head) =~= Set::<nat>::empty()); }
+        }
+
+        #[inductive(reserve)]
+        fn reserve_inductive(pre: Self, post: Self, actor: nat, slot: u32) {
+            assert(post.actors.dom() =~= pre.actors.dom());
+        }
+
+        #[inductive(bind_head)]
+        fn bind_head_inductive(pre: Self, post: Self, head: nat, selector: InstanceId) {
+            assert(post.heads.dom() =~= pre.heads.dom());
+        }
+
+        #[inductive(share_access)]
+        fn share_access_inductive(pre: Self, post: Self, counts: Map<nat, nat>) {}
+
+        #[inductive(publish_private)]
+        fn publish_private_inductive(pre: Self, post: Self, actor: nat, slot: u32, head: nat, selector: InstanceId, members: Set<nat>, counts: Map<nat, nat>) {
+            assert(post.actors.dom() =~= pre.actors.dom());
+            assert(post.heads.dom() =~= pre.heads.dom());
+            assert(!pre.parked.dom().contains(actor));
+            assert(!members.contains(actor));
+            assert(members.subset_of(pre.actors.dom())) by {
+                assert forall|id: nat| #[trigger] members.contains(id) implies pre.actors.dom().contains(id) by {
+                    assert(pre.parked.dom().contains(id));
+                }
+            };
+            range_set_properties(0nat, pre.capacity as nat);
+            lemma_len_subset(members, pre.actors.dom());
+            let removed = Set::<nat>::empty();
+            assert(pre.parked.remove_keys(removed) =~= pre.parked);
+            assert(pre.heads[head].members.difference(removed) =~= pre.heads[head].members);
+            assert(pre.heads[head].members == members);
+            assert(post.heads =~= pre.heads.insert(head, HeadRosterValue::bound(selector, members.insert(actor))));
+            certify_roster_change(pre, post, head, selector, removed, Some(actor));
+            assert(post.private_count.unwrap().dom() =~= post.heads.dom());
+        }
+
+        #[inductive(publish_shared)]
+        fn publish_shared_inductive(pre: Self, post: Self, actor: nat, slot: u32, head: nat, selector: InstanceId, members: Set<nat>) {
+            assert(post.actors.dom() =~= pre.actors.dom());
+            assert(post.heads.dom() =~= pre.heads.dom());
+            assert(!pre.parked.dom().contains(actor));
+            let removed = Set::<nat>::empty();
+            assert(pre.parked.remove_keys(removed) =~= pre.parked);
+            assert(pre.heads[head].members.difference(removed) =~= pre.heads[head].members);
+            assert(pre.heads[head].members == members);
+            assert(post.heads =~= pre.heads.insert(head, HeadRosterValue::bound(selector, members.insert(actor))));
+            certify_roster_change(pre, post, head, selector, removed, Some(actor));
+        }
+
+        #[inductive(cancel)]
+        fn cancel_inductive(pre: Self, post: Self, actor: nat, slot: u32) {
+            assert(post.actors.dom() =~= pre.actors.dom());
+        }
+
+        #[inductive(grant_pop_private)]
+        fn grant_pop_private_inductive(pre: Self, post: Self, actor: nat, head: nat, selector: InstanceId, members: Set<nat>, member: MemberKey, counts: Map<nat, nat>) {
+            assert(post.actors.dom() =~= pre.actors.dom());
+            assert(post.heads.dom() =~= pre.heads.dom());
+            assert(pre.parked[actor] == head);
+            assert(members.subset_of(pre.actors.dom())) by {
+                assert forall|id: nat| #[trigger] members.contains(id) implies pre.actors.dom().contains(id) by {
+                    assert(pre.parked.dom().contains(id));
+                }
+            };
+            range_set_properties(0nat, pre.capacity as nat);
+            lemma_len_subset(members, pre.actors.dom());
+            let removed = set![actor];
+            assert(post.parked =~= pre.parked.remove_keys(removed));
+            assert(pre.heads[head].members.difference(removed) =~= pre.heads[head].members.remove(actor));
+            assert(pre.heads[head].members == members);
+            assert(post.heads =~= pre.heads.insert(head, HeadRosterValue::bound(selector, members.remove(actor))));
+            certify_roster_change(pre, post, head, selector, removed, None);
+            assert(post.private_count.unwrap().dom() =~= post.heads.dom());
+        }
+
+        #[inductive(grant_pop_shared)]
+        fn grant_pop_shared_inductive(pre: Self, post: Self, actor: nat, head: nat, selector: InstanceId, members: Set<nat>, member: MemberKey) {
+            assert(post.actors.dom() =~= pre.actors.dom());
+            assert(post.heads.dom() =~= pre.heads.dom());
+            assert(pre.parked[actor] == head);
+            let removed = set![actor];
+            assert(post.parked =~= pre.parked.remove_keys(removed));
+            assert(pre.heads[head].members.difference(removed) =~= pre.heads[head].members.remove(actor));
+            assert(pre.heads[head].members == members);
+            assert(post.heads =~= pre.heads.insert(head, HeadRosterValue::bound(selector, members.remove(actor))));
+            certify_roster_change(pre, post, head, selector, removed, None);
+        }
+
+        #[inductive(grant_batch_private)]
+        fn grant_batch_private_inductive(pre: Self, post: Self, head: nat, selector: InstanceId, ids: Set<nat>, phase: ActorPhase, counts: Map<nat, nat>) {
+            assert(post.actors.dom() =~= pre.actors.dom());
+            assert(post.heads.dom() =~= pre.heads.dom());
+            assert forall|id: nat| #[trigger] post.actors.dom().contains(id) implies {
+                if ids.contains(id) {
+                    post.actors[id] == phase
+                        && post.parked.get(id).is_none()
+                } else {
+                    post.actors[id] == pre.actors[id] && post.parked.get(id) == pre.parked.get(id)
+                }
+            } by {}
+            assert(pre.heads[head].members == ids);
+            assert(pre.heads[head].members.difference(ids) =~= Set::<nat>::empty());
+            assert(post.heads =~= pre.heads.insert(head, HeadRosterValue::bound(selector, Set::empty())));
+            certify_roster_change(pre, post, head, selector, ids, None);
+            assert(post.private_count.unwrap().dom() =~= post.heads.dom());
+        }
+
+        #[inductive(grant_batch_shared)]
+        fn grant_batch_shared_inductive(pre: Self, post: Self, head: nat, selector: InstanceId, ids: Set<nat>, phase: ActorPhase) {
+            assert(post.actors.dom() =~= pre.actors.dom());
+            assert(post.heads.dom() =~= pre.heads.dom());
+            assert forall|id: nat| #[trigger] post.actors.dom().contains(id) implies {
+                if ids.contains(id) {
+                    post.actors[id] == phase
+                        && post.parked.get(id).is_none()
+                } else {
+                    post.actors[id] == pre.actors[id] && post.parked.get(id) == pre.parked.get(id)
+                }
+            } by {}
+            assert(pre.heads[head].members == ids);
+            assert(pre.heads[head].members.difference(ids) =~= Set::<nat>::empty());
+            assert(post.heads =~= pre.heads.insert(head, HeadRosterValue::bound(selector, Set::empty())));
+            certify_roster_change(pre, post, head, selector, ids, None);
+        }
+
+        #[inductive(grant_drain_batch_private)]
+        fn grant_drain_batch_private_inductive(pre: Self, post: Self, head: nat, selector: InstanceId, ids: Set<nat>, member: MemberKey, counts: Map<nat, nat>) {
+            assert(post.actors.dom() =~= pre.actors.dom());
+            assert(post.heads.dom() =~= pre.heads.dom());
+            assert forall|id: nat| #[trigger] post.actors.dom().contains(id) implies {
+                if ids.contains(id) {
+                    post.actors[id] == ActorPhase::for_member(member)
+                        && post.parked.get(id).is_none()
+                        && post.enrolled.get(id) == Some(member)
+                } else {
+                    post.actors[id] == pre.actors[id]
+                        && post.parked.get(id) == pre.parked.get(id)
+                        && post.enrolled.get(id) == pre.enrolled.get(id)
+                }
+            } by {}
+            assert(pre.heads[head].members == ids);
+            assert(pre.heads[head].members.difference(ids) =~= Set::<nat>::empty());
+            assert(post.heads =~= pre.heads.insert(head, HeadRosterValue::bound(selector, Set::empty())));
+            certify_roster_change(pre, post, head, selector, ids, None);
+            assert(post.private_count.unwrap().dom() =~= post.heads.dom());
+        }
+
+        #[inductive(grant_drain_batch_shared)]
+        fn grant_drain_batch_shared_inductive(pre: Self, post: Self, head: nat, selector: InstanceId, ids: Set<nat>, member: MemberKey) {
+            assert(post.actors.dom() =~= pre.actors.dom());
+            assert(post.heads.dom() =~= pre.heads.dom());
+            assert forall|id: nat| #[trigger] post.actors.dom().contains(id) implies {
+                if ids.contains(id) {
+                    post.actors[id] == ActorPhase::for_member(member)
+                        && post.parked.get(id).is_none()
+                        && post.enrolled.get(id) == Some(member)
+                } else {
+                    post.actors[id] == pre.actors[id]
+                        && post.parked.get(id) == pre.parked.get(id)
+                        && post.enrolled.get(id) == pre.enrolled.get(id)
+                }
+            } by {}
+            assert(pre.heads[head].members == ids);
+            assert(pre.heads[head].members.difference(ids) =~= Set::<nat>::empty());
+            assert(post.heads =~= pre.heads.insert(head, HeadRosterValue::bound(selector, Set::empty())));
+            certify_roster_change(pre, post, head, selector, ids, None);
+        }
+
+        #[inductive(remove_ready_private)]
+        fn remove_ready_private_inductive(pre: Self, post: Self, actor: nat, head: nat, selector: InstanceId, members: Set<nat>, slot: u32, counts: Map<nat, nat>) {
+            assert(post.actors.dom() =~= pre.actors.dom());
+            assert(post.heads.dom() =~= pre.heads.dom());
+            assert(pre.parked[actor] == head);
+            assert(members.subset_of(pre.actors.dom())) by {
+                assert forall|id: nat| #[trigger] members.contains(id) implies pre.actors.dom().contains(id) by {
+                    assert(pre.parked.dom().contains(id));
+                }
+            };
+            range_set_properties(0nat, pre.capacity as nat);
+            lemma_len_subset(members, pre.actors.dom());
+            let removed = set![actor];
+            assert(post.parked =~= pre.parked.remove_keys(removed));
+            assert(pre.heads[head].members.difference(removed) =~= pre.heads[head].members.remove(actor));
+            assert(pre.heads[head].members == members);
+            assert(post.heads =~= pre.heads.insert(head, HeadRosterValue::bound(selector, members.remove(actor))));
+            certify_roster_change(pre, post, head, selector, removed, None);
+            assert(post.private_count.unwrap().dom() =~= post.heads.dom());
+        }
+
+        #[inductive(remove_ready_shared)]
+        fn remove_ready_shared_inductive(pre: Self, post: Self, actor: nat, head: nat, selector: InstanceId, members: Set<nat>, slot: u32) {
+            assert(post.actors.dom() =~= pre.actors.dom());
+            assert(post.heads.dom() =~= pre.heads.dom());
+            assert(pre.parked[actor] == head);
+            let removed = set![actor];
+            assert(post.parked =~= pre.parked.remove_keys(removed));
+            assert(pre.heads[head].members.difference(removed) =~= pre.heads[head].members.remove(actor));
+            assert(pre.heads[head].members == members);
+            assert(post.heads =~= pre.heads.insert(head, HeadRosterValue::bound(selector, members.remove(actor))));
+            certify_roster_change(pre, post, head, selector, removed, None);
+        }
+
+        #[inductive(checkout)]
+        fn checkout_inductive(pre: Self, post: Self, actor: nat, member: MemberKey, slot: u32) {
+            assert(post.actors.dom() =~= pre.actors.dom());
+        }
+
+        #[inductive(checkout_enrolled)]
+        fn checkout_enrolled_inductive(pre: Self, post: Self, actor: nat, member: MemberKey, slot: u32) {
+            assert(post.actors.dom() =~= pre.actors.dom());
+        }
+
+        #[inductive(uncount)]
+        fn uncount_inductive(pre: Self, post: Self, actor: nat, member: MemberKey) {
+            assert(post.actors.dom() =~= pre.actors.dom());
+        }
+
+        #[inductive(take_detached)]
+        fn take_detached_inductive(pre: Self, post: Self, actor: nat, head: nat, selector: InstanceId, revision: nat, slot: u32) {
+            assert(post.actors.dom() =~= pre.actors.dom());
+        }
+
+        #[inductive(recycle)]
+        fn recycle_inductive(pre: Self, post: Self, actor: nat, slot: u32) {
+            assert(post.actors.dom() =~= pre.actors.dom());
+        }
+    }
+}
+
+verus! {
+
+pub(in crate::pool) type SlotActor = slot_actors::actors;
+pub(in crate::pool::banked_lifo) type DirectRight = slot_actors::direct_rights;
+pub(in crate::pool::banked_lifo) type SuspendedPin = slot_actors::suspended;
+pub(in crate::pool) type RawActorRight = slot_actors::raw_rights;
+pub(in crate::pool::banked_lifo) type EnrolledActors = slot_actors::enrolled;
+pub(in crate::pool::banked_lifo) type RawLaneCensus = slot_actors::raw_lanes;
+pub(in crate::pool) type SlotActorCatalog = slot_actors::Instance;
+
+pub(in crate::pool::banked_lifo) type HeadActors = Map<nat, (SlotActor, RawActorRight)>;
+
+pub(in crate::pool::banked_lifo) type ParkedActors = slot_actors::parked;
+pub(in crate::pool::banked_lifo) type HeadRoster = slot_actors::heads;
+
+pub open spec fn members_of(
+    census: Map<nat, nat>, head: nat,
+) -> Set<nat> {
+    census.dom().filter(|id: nat| census[id] == head)
+}
+
+proof fn certify_roster_change(
+    pre: slot_actors::State, post: slot_actors::State, head: nat, selector: InstanceId,
+    removed: Set<nat>, inserted: Option<nat>,
+)
+    requires
+        pre.head_rosters(), post.head_count == pre.head_count, pre.heads.dom().contains(head),
+        removed.subset_of(pre.heads[head].members),
+        inserted.is_some() ==> !pre.parked.dom().contains(inserted.unwrap()),
+        post.parked == if inserted.is_some() { pre.parked.remove_keys(removed).insert(inserted.unwrap(), head) }
+            else { pre.parked.remove_keys(removed) },
+        post.heads == pre.heads.insert(head, HeadRosterValue::bound(selector,
+            if inserted.is_some() { pre.heads[head].members.difference(removed).insert(inserted.unwrap()) }
+            else { pre.heads[head].members.difference(removed) })),
+    ensures post.head_rosters(),
+{
+    assert(post.heads.dom() =~= pre.heads.dom());
+    assert(post.parked.values().subset_of(post.heads.dom())) by {
+        assert forall|h: nat| #[trigger] post.parked.values().contains(h)
+            implies post.heads.dom().contains(h) by {
+            let id = choose|id: nat| post.parked.dom().contains(id) && #[trigger] post.parked[id] == h;
+            if inserted == Some(id) {
+                assert(h == head);
+            } else {
+                assert(pre.parked.dom().contains(id) && pre.parked[id] == h);
+                assert(pre.parked.values().contains(h));
+            }
+        }
+    }
+    assert forall|h: nat| #[trigger] post.heads.dom().contains(h) implies {
+        &&& post.heads[h].members == members_of(post.parked, h)
+        &&& post.heads[h].selector.is_none() ==> post.heads[h].members.is_empty()
+    } by {
+        let before = members_of(pre.parked, h);
+        let after = members_of(post.parked, h);
+        if h == head {
+            let remaining = before.difference(removed);
+            if inserted.is_some() {
+                assert(after =~= remaining.insert(inserted.unwrap()));
+            } else {
+                assert(after =~= remaining);
+            }
+        } else {
+            assert(after =~= before) by {
+                assert forall|id: nat| #[trigger] removed.contains(id) implies !before.contains(id) by {
+                    assert(pre.heads[head].members.contains(id));
+                    assert(members_of(pre.parked, head).contains(id));
+                }
+            }
+        }
+    }
+}
+
+impl slot_actors::Instance {
+    pub(in crate::pool) closed spec fn matches(self, actor: SlotActor, phase: ActorPhase) -> bool {
+        actor.instance_id() == self.id() && actor.value() == phase
+    }
+
+    pub(in crate::pool) proof fn expose(tracked &self, tracked actor: &SlotActor)
+        requires actor.instance_id() == self.id(),
+        ensures actor.key() < self.capacity(), actor.value().in_range(self.capacity()),
+    {
+        self.actor_in_range(actor.key(), actor.value(), actor);
+    }
+}
+
+} // verus!
+
+pub(in crate::pool::banked_lifo) use super::slot_actor_custody::head_actor_storage;
+pub(in crate::pool::banked_lifo) use super::slot_actor_roster::{
+    HeadActorState, RosterState, actors_accounted, registered_roster,
+};
+pub(in crate::pool) use super::slot_actor_roster::{RosterAccess, RosterInvariant};
+pub(in crate::pool::banked_lifo) use super::slot_actor_startup::fresh_permits;
+pub(in crate::pool) use super::slot_actor_startup::{InitialHeadActors, RosterStartup};

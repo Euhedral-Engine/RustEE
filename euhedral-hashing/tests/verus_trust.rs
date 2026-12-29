@@ -36,7 +36,7 @@ use rules::{
 };
 use sha256::sha256;
 use tokens::{Token, tokens};
-use workspace::{Source, members, sources, workspace};
+use workspace::{Source, members, read_source, sources, workspace};
 
 /// The folder whose proven files may name any `vstd` path: the layer that wraps vstd's invariants and atomics for the
 /// rest of the workspace.
@@ -49,6 +49,44 @@ const PLAIN_QUEUE_CALLBACKS_SHA256: &str =
     "769ea081719250d3fd80e829699c2c721a08e91168e4bd2092f5e5897480b678";
 const CALLBACK_INVOCATIONS: &str =
     "euhedral-data-structures/src/queues/plain_queue/callbacks/invocation.rs";
+
+// The method returns the same accumulator that it extends after every failed epoch scan.
+const EPOCH_RETRY_SHA256: &str = "bcc0b629e8bcd21f4806df2cdef9510a424074e944c6bcff5b6640a7a7669b6b";
+
+// Preserve the complete retry history and the exact successful attempt on return.
+const PUSH_RETRY_SHA256: &str = "560fe68e05a5785f57d70281916291e516db27752ee04811d1f07334dd2bd03c";
+
+// Preserve admission, retry, and detached fallback custody across the cohort pop loops.
+const POP_RETRY_SHA256: &str = "0844a79c2f2602edc0fb83730d7a80fb608b46ba37093c5f3f0c47ab6ae2feee";
+
+// Preserve cohort detach retry custody and empty/chain return handling.
+const DETACH_RETRY_SHA256: &str =
+    "a5bd46c709d715a4d7cc1b4591f00f738fc7f01e3f117d33f1186dfe5564629f";
+
+const SIZE_CLASS_POOL: &str = "euhedral-data-structures/src/pool/size_class_pool.rs";
+const SIZE_CLASS_CONSTRUCTION: &str =
+    "euhedral-data-structures/src/pool/size_class_pool/construction.rs";
+const SIZE_CLASS_ARRAY_ADAPTER: &str =
+    "euhedral-data-structures/src/pool/size_class_pool/construction/native.rs";
+const SIZE_CLASS_DRAIN_GUARD: &str =
+    "euhedral-data-structures/src/pool/size_class_pool/drain_guard.rs";
+// Pin the unwind drop guard, default-capacity panic boundary, and erased proof aliases as a whole.
+const SIZE_CLASS_DRAIN_GUARD_SHA256: &str =
+    "31a20e86b1924cd3181bbcde406c49197ed1cc92cc7c48719a0882103b9a7fd3";
+// The native initializer uses the checked step's exact receiver, precondition, and transition.
+// Pin the model, the step, and the adapter together. Verus still verifies the construction file.
+const SIZE_CLASS_ARRAY_SOURCES: [(&str, Label, &str); 2] = [
+    (
+        SIZE_CLASS_CONSTRUCTION,
+        Label::Proven,
+        "91b11f6640adc51cd682e6abbf055102a44e3a4532fc260a74348917e700d9d1",
+    ),
+    (
+        SIZE_CLASS_ARRAY_ADAPTER,
+        Label::Trusted,
+        "5dc613a1dbe3452d6bb275c8a8873fa5cba201a237940567f3ccf99a29d4ef48",
+    ),
+];
 
 /// What the check finds: the problems, and the file list each crate with labelled files should have.
 struct Checked {
@@ -91,6 +129,93 @@ fn check(root_manifest: &str, manifests: &[(String, String)], sources: &[Source]
                 "callback ownership: audited source differs from its pin".to_owned(),
             ));
         }
+        if source.path == rules::EPOCH_ALLOCATION
+            && (found != Label::Proven
+                || rules::method_sha(
+                    &source.text.lines().collect::<Vec<_>>(),
+                    tokens,
+                    "new_epoch",
+                    None,
+                )
+                .as_deref()
+                    != Some(EPOCH_RETRY_SHA256))
+        {
+            lines.push((
+                1,
+                "epoch retry history: the method differs from the audited accumulator and return"
+                    .to_owned(),
+            ));
+        }
+        if source.path == rules::COHORT_PUSH
+            && (found != Label::Proven
+                || rules::method_sha(
+                    &source.text.lines().collect::<Vec<_>>(),
+                    tokens,
+                    "push_cohort",
+                    None,
+                )
+                .as_deref()
+                    != Some(PUSH_RETRY_SHA256))
+        {
+            lines.push((
+                1,
+                "push retry history: the method differs from the audited accumulator and return"
+                    .to_owned(),
+            ));
+        }
+        if source.path == rules::COHORT_POP
+            && (found != Label::Proven
+                || rules::method_sha(
+                    &source.text.lines().collect::<Vec<_>>(),
+                    tokens,
+                    "pop_cohort",
+                    None,
+                )
+                .as_deref()
+                    != Some(POP_RETRY_SHA256))
+        {
+            lines.push((
+                1,
+                "pop retry loop: the method differs from the audited cohort pop loops and fallback"
+                    .to_owned(),
+            ));
+        }
+        if source.path == rules::COHORT_DETACH
+            && (found != Label::Proven
+                || rules::method_sha(
+                    &source.text.lines().collect::<Vec<_>>(),
+                    tokens,
+                    "detach_cohort",
+                    None,
+                )
+                .as_deref()
+                    != Some(DETACH_RETRY_SHA256))
+        {
+            lines.push((
+                1,
+                "detach retry loop: the method differs from the audited cohort detach loop"
+                    .to_owned(),
+            ));
+        }
+        if source.path == SIZE_CLASS_DRAIN_GUARD
+            && (found != Label::Trusted
+                || sha256(source.text.as_bytes()) != SIZE_CLASS_DRAIN_GUARD_SHA256)
+        {
+            lines.push((
+                1,
+                "size-class drain guard: audited source differs from its pin".to_owned(),
+            ));
+        }
+        if let Some((_, expected_label, expected_sha)) = SIZE_CLASS_ARRAY_SOURCES
+            .iter()
+            .find(|(path, _, _)| source.path == *path)
+            && (found != *expected_label || sha256(source.text.as_bytes()) != *expected_sha)
+        {
+            lines.push((
+                1,
+                "size-class array: audited source differs from its pin".to_owned(),
+            ));
+        }
         if source.path == CALLBACK_INVOCATIONS {
             lines.extend(callback_invocation_problems(tokens));
             if found != Label::Proven {
@@ -130,6 +255,20 @@ fn check(root_manifest: &str, manifests: &[(String, String)], sources: &[Source]
             problems.push(format!(
                 "{child}:1: callback ownership: missing callback boundary source"
             ));
+        }
+    }
+    if sources.iter().any(|source| {
+        source.path == SIZE_CLASS_POOL
+            || SIZE_CLASS_ARRAY_SOURCES
+                .iter()
+                .any(|(path, _, _)| source.path == *path)
+    }) {
+        for (path, _, _) in SIZE_CLASS_ARRAY_SOURCES {
+            if !sources.iter().any(|source| source.path == path) {
+                problems.push(format!(
+                    "{path}:1: size-class array: missing audited source"
+                ));
+            }
         }
     }
     let labelled_members: BTreeSet<String> = labelled.keys().cloned().collect();
@@ -273,6 +412,489 @@ fn proven_file(body: &str) -> Vec<String> {
 
 fn names(problems: &[String], rule: &str) -> bool {
     problems.iter().any(|p| p.contains(rule))
+}
+
+fn check_retry(path: &str, body: &str) -> Vec<String> {
+    check(
+        "",
+        &[("euhedral-data-structures".to_owned(), MANIFEST.to_owned())],
+        &[Source {
+            path: path.to_owned(),
+            member: "euhedral-data-structures".to_owned(),
+            text: format!("{PROVEN}{body}"),
+        }],
+    )
+    .problems
+}
+
+#[test]
+fn only_approved_pool_retry_loops_may_omit_their_decreases_clauses() {
+    let path = "euhedral-data-structures/src/pool/size_class_pool/available_slots/credits.rs";
+    let retry =
+        "#[verifier::exec_allows_no_decreases_clause] pub(super) fn reserve_with_progress() {}";
+    let credits = format!("impl Credits {{ {retry} }}");
+    assert!(check_retry(path, &credits).is_empty());
+    let bitmap_path = "euhedral-data-structures/src/pool/size_class_pool/available_slots.rs";
+    let scan = "impl AvailableSlots { #[verifier::exec_allows_no_decreases_clause] fn scan_after_miss() {} }";
+    assert!(check_retry(bitmap_path, scan).is_empty());
+    assert!(names(&check_retry(path, scan), "unchecked code"));
+    assert!(
+        check_retry(
+            bitmap_path,
+            &scan.replace("scan_after_miss", "claim_from_word")
+        )
+        .is_empty()
+    );
+    assert!(names(
+        &check_retry(
+            bitmap_path,
+            &scan.replace("scan_after_miss", "scan_reserved")
+        ),
+        "unchecked code"
+    ));
+    assert!(names(
+        &check_retry("euhedral-data-structures/src/other.rs", &credits),
+        "unchecked code"
+    ));
+    let banks_path = "euhedral-data-structures/src/pool/banked_lifo/banks.rs";
+    let bank = "impl FastHead { #[cfg_attr(verus_keep_ghost, verifier::exec_allows_no_decreases_clause)] pub(super) fn guard_current() {} }";
+    assert!(check_retry(banks_path, bank).is_empty());
+    let annotated_loop = bank.replace(
+        "guard_current() {}",
+        "guard_current() { #[cfg_attr(verus_keep_ghost, verus_spec(invariant self.wf()))] loop {} }",
+    );
+    assert!(check_retry(banks_path, &annotated_loop).is_empty());
+    for method in ["pop_tagged", "push_tagged", "detach_tagged"] {
+        assert!(
+            check_retry(banks_path, &annotated_loop.replace("guard_current", method)).is_empty()
+        );
+    }
+    let blind = annotated_loop.replace("pub(super) fn guard_current", "fn current_tagged");
+    assert!(check_retry(banks_path, &blind).is_empty());
+    assert!(names(
+        &check_retry(
+            banks_path,
+            &blind.replace("fn current_tagged", "pub(super) fn current_tagged")
+        ),
+        "unchecked code"
+    ));
+    assert!(names(
+        &check_retry(
+            banks_path,
+            &annotated_loop.replace("guard_current", "replace_guarded")
+        ),
+        "build switch"
+    ));
+    for wrong in [
+        annotated_loop.replace("self.wf()))]", "self.wf()), inline)]"),
+        annotated_loop.replace("invariant self", "ensures self"),
+        annotated_loop.replace("loop {}", "return"),
+    ] {
+        assert!(names(&check_retry(banks_path, &wrong), "build switch"));
+    }
+    let link_path = "euhedral-data-structures/src/pool/banked_lifo/link.rs";
+    let link = "impl NextLink { fn allocate() { #[cfg_attr(verus_keep_ghost, verus_spec(invariant index <= capacity, decreases capacity - index))] while index < capacity {} } }";
+    assert!(check_retry(link_path, link).is_empty());
+    assert!(names(
+        &check_retry(link_path, &link.replace("while index < capacity", "loop")),
+        "build switch"
+    ));
+    assert!(names(
+        &check_retry(link_path, &link.replace("fn allocate", "fn store")),
+        "build switch"
+    ));
+    let link_walk = link
+        .replace("fn allocate", "fn chain_length")
+        .replace("capacity", "bound");
+    assert!(check_retry(link_path, &link_walk).is_empty());
+    assert!(names(
+        &check_retry(
+            link_path,
+            &link_walk.replace("fn chain_length", "fn allocate")
+        ),
+        "build switch"
+    ));
+    let record_path = "euhedral-data-structures/src/pool/banked_lifo/record.rs";
+    let record = link
+        .replace("capacity", "count")
+        .replace("NextLink", "Record");
+    assert!(check_retry(record_path, &record).is_empty());
+    assert!(names(
+        &check_retry(record_path, &record.replace("fn allocate", "fn write")),
+        "build switch"
+    ));
+    assert!(names(
+        &check_retry(record_path, &record.replace("while index < count", "loop")),
+        "build switch"
+    ));
+    let epoch_path = "euhedral-data-structures/src/pool/banked_lifo/epoch.rs";
+    let epoch = record.replace("Record", "Epoch");
+    assert!(check_retry(epoch_path, &epoch).is_empty());
+    for wrong in [
+        epoch.replace("fn allocate", "fn reset"),
+        epoch.replace("while index < count", "loop"),
+        epoch.replace("decreases count - index", "decreases index"),
+    ] {
+        assert!(names(&check_retry(epoch_path, &wrong), "build switch"));
+    }
+    assert!(names(&check_retry(bitmap_path, bank), "unchecked code"));
+    let metadata_path = "euhedral-data-structures/src/pool/banked_lifo/free_ids.rs";
+    let metadata = "impl FreeIds { #[cfg_attr(verus_keep_ghost, verifier::exec_allows_no_decreases_clause)] fn claim_word() { #[cfg_attr(verus_keep_ghost, verus_spec(invariant word.wf()))] loop {} } }";
+    assert!(check_retry(metadata_path, metadata).is_empty());
+    for wrong in [
+        metadata.replace("FreeIds", "FastHead"),
+        metadata.replace("claim_word", "take_below"),
+        metadata.replace("fn claim_word", "pub(super) fn claim_word"),
+    ] {
+        assert!(names(&check_retry(metadata_path, &wrong), "unchecked code"));
+    }
+    let settle_path = "euhedral-data-structures/src/pool/size_class_pool/settle.rs";
+    let settle = "impl SizeClassPool { fn drain_walk() { #[cfg_attr(verus_keep_ghost, verus_spec(invariant chain.valid(), decreases chain.len()))] while *next != EMPTY_INDEX {} } }";
+    assert!(check_retry(settle_path, settle).is_empty());
+    assert!(
+        check_retry(
+            settle_path,
+            &settle.replace("fn drain_walk", "fn unwind_walk")
+        )
+        .is_empty()
+    );
+    for wrong in [
+        settle.replace("fn drain_walk", "fn walk_step"),
+        settle.replace("*next != EMPTY_INDEX", "*next != 0"),
+        settle.replace("while *next != EMPTY_INDEX", "loop"),
+        settle.replace(
+            "verus_spec(invariant",
+            "verus_spec(assume(false), invariant",
+        ),
+    ] {
+        assert!(names(&check_retry(settle_path, &wrong), "build switch"));
+    }
+    let pin_path = "euhedral-data-structures/src/pool/banked_lifo/pin.rs";
+    let pin = annotated_loop
+        .replace("FastHead", "BankedLifo")
+        .replace("guard_current", "try_pin_record");
+    assert!(check_retry(pin_path, &pin).is_empty());
+    for wrong in [
+        pin.replace("BankedLifo", "FastHead"),
+        pin.replace("try_pin_record", "pin"),
+        pin.replace("pub(super)", "pub(crate)"),
+    ] {
+        assert!(names(&check_retry(pin_path, &wrong), "unchecked code"));
+    }
+    assert!(names(
+        &check_retry(pin_path, &pin.replace("loop {}", "return")),
+        "build switch"
+    ));
+    let bounded_metadata = "impl FreeIds { fn take_below() { #[cfg_attr(verus_keep_ghost, verus_spec(invariant index <= length, decreases length - index))] while index < length {} } }";
+    assert!(check_retry(metadata_path, bounded_metadata).is_empty());
+    assert!(
+        check_retry(
+            metadata_path,
+            &bounded_metadata.replace("take_below", "new")
+        )
+        .is_empty()
+    );
+    assert!(names(
+        &check_retry(
+            metadata_path,
+            &bounded_metadata.replace("take_below", "release")
+        ),
+        "build switch"
+    ));
+    for wrong in [
+        bank.replace("FastHead", "BankedLifo"),
+        bank.replace("guard_current", "replace_guarded"),
+        bank.replace("pub(super)", "pub(crate)"),
+    ] {
+        assert!(names(&check_retry(banks_path, &wrong), "unchecked code"));
+    }
+    for wrong in [
+        retry.to_owned(),
+        credits.replace("Credits", "Other"),
+        credits.replace("reserve_with_progress", "return_credit"),
+        credits.replace("#[", "#!["),
+        format!("impl Credits {{ pub fn outer() {{ {retry} }} }}"),
+    ] {
+        assert!(names(&check_retry(path, &wrong), "unchecked code"));
+    }
+}
+
+#[test]
+fn the_cohort_push_retries_with_its_reserved_slot_and_returns_all_attempts() {
+    let path = rules::COHORT_PUSH;
+    let file = read_source(&workspace().join(path));
+    let retry = file.strip_prefix(PROVEN).unwrap();
+    assert!(check_retry(path, retry).is_empty());
+    for wrong in [
+        retry.replace("#[verus_verify]", ""),
+        retry.replace("impl BankedLifo", "impl Other"),
+        retry.replace("fn push_cohort", "fn bogus"),
+        retry.replace(
+            "pub(in crate::pool::banked_lifo) fn push_cohort",
+            "pub fn push_cohort",
+        ),
+        retry.replace("loop {", "loop {} loop {"),
+        retry.replace("loop {", "loop { continue;"),
+        retry.replace("self.try_push_cohort(head, node, slot)", "true"),
+        retry.replace("held = attempt.retry.tracked_unwrap();", "held = input;"),
+        format!("mod other {{ {retry} }}"),
+    ] {
+        let problems = check_retry(path, &wrong);
+        assert!(names(&problems, "unchecked code"));
+        assert!(names(&problems, "build switch"));
+    }
+    for other in [
+        rules::EPOCH_ALLOCATION,
+        "euhedral-data-structures/src/pool/banked_lifo/cohort_push/attempt.rs",
+    ] {
+        assert!(names(&check_retry(other, retry), "unchecked code"));
+    }
+    for wrong in [
+        retry.replace("Ghost(retries)", "Ghost(Seq::empty())"),
+        retry.replace(
+            "let pushed = {",
+            "let ghost retries = Seq::empty(); let pushed = {",
+        ),
+        retry.replace("if pushed {", "retries = Seq::empty(); if pushed {"),
+        retry.replace(
+            "retries = retries.push((before, prior, attempt));",
+            "retries = Seq::empty();",
+        ),
+    ] {
+        assert!(names(&check_retry(path, &wrong), "push retry history"));
+    }
+}
+
+#[test]
+fn the_cohort_pop_retries_only_through_its_checked_admission_and_detached_fallback() {
+    let path = rules::COHORT_POP;
+    let file = read_source(&workspace().join(path));
+    let retry = file.strip_prefix(PROVEN).unwrap();
+    assert!(check_retry(path, retry).is_empty());
+    for wrong in [
+        retry.replace("#[verus_verify]", ""),
+        retry.replace("impl BankedLifo", "impl Other"),
+        retry.replace("fn pop_cohort", "fn bogus"),
+        retry.replace(
+            "pub(in crate::pool::banked_lifo) fn pop_cohort",
+            "pub fn pop_cohort",
+        ),
+        retry.replace("loop {", "loop {} loop {"),
+        retry.replace("loop {", "loop { continue;"),
+        retry.replace("self.try_admit_pop(head)", "AdmitStep::Empty"),
+        retry.replace("self.try_retry_pop(head, epoch_id)", "RetryStep::Detached"),
+        retry.replace("self.finish_detached_pop(head, epoch_id)", "0"),
+        format!("mod other {{ {retry} }}"),
+    ] {
+        let problems = check_retry(path, &wrong);
+        assert!(names(&problems, "unchecked code"));
+        assert!(names(&problems, "build switch"));
+    }
+    for other in [
+        rules::COHORT_PUSH,
+        "euhedral-data-structures/src/pool/banked_lifo/cohort_remove/attempt.rs",
+    ] {
+        assert!(names(&check_retry(other, retry), "unchecked code"));
+    }
+    for wrong in [
+        retry.replace("Some(slot)", "Some(0)"),
+        retry.replace("Some(top)", "Some(0)"),
+        retry.replace("epoch_id = id;", "epoch_id = 0;"),
+    ] {
+        assert!(names(&check_retry(path, &wrong), "pop retry loop"));
+    }
+}
+
+#[test]
+fn the_cohort_detach_retries_only_through_its_checked_attempt() {
+    let path = rules::COHORT_DETACH;
+    let file = read_source(&workspace().join(path));
+    let retry = file.strip_prefix(PROVEN).unwrap();
+    assert!(check_retry(path, retry).is_empty());
+    for wrong in [
+        retry.replace("#[verus_verify]", ""),
+        retry.replace("impl BankedLifo", "impl Other"),
+        retry.replace("fn detach_cohort", "fn bogus"),
+        retry.replace(
+            "pub(in crate::pool::banked_lifo) fn detach_cohort",
+            "pub fn detach_cohort",
+        ),
+        retry.replace("loop {", "loop {} loop {"),
+        retry.replace("loop {", "loop { continue;"),
+        retry.replace("self.try_detach_cohort(head)", "DetachStep::Empty"),
+        format!("mod other {{ {retry} }}"),
+    ] {
+        let problems = check_retry(path, &wrong);
+        assert!(names(&problems, "unchecked code"));
+        assert!(names(&problems, "build switch"));
+    }
+    for other in [
+        rules::COHORT_POP,
+        "euhedral-data-structures/src/pool/banked_lifo/cohort_detach/attempt.rs",
+    ] {
+        assert!(names(&check_retry(other, retry), "unchecked code"));
+    }
+    for wrong in [
+        retry.replace("END", "0"),
+        retry.replace("first\n", "0\n"),
+        retry.replace("empty: attempt.empty", "empty: None"),
+    ] {
+        assert!(names(&check_retry(path, &wrong), "detach retry loop"));
+    }
+}
+
+#[test]
+fn only_the_charged_epoch_retry_can_omit_a_termination_bound() {
+    let path = "euhedral-data-structures/src/pool/banked_lifo/epoch_allocate.rs";
+    let source = read_source(&workspace().join(path));
+    let allocation = source.strip_prefix(PROVEN).unwrap();
+    assert!(check_retry(path, allocation).is_empty());
+    for wrong in [
+        allocation.replace("impl BankedLifo", "impl Other"),
+        allocation.replace("fn new_epoch", "fn other"),
+        allocation.replace("pub(super) fn new_epoch", "pub(crate) fn new_epoch"),
+        allocation.replace("new_epoch(&self)", "new_epoch(&mut self)"),
+        allocation.replace("loop {", "loop {} loop {"),
+        allocation.replace("loop {", "return 0"),
+        allocation.replace("self.try_allocate_epoch()", "self.try_allocate_record(1)"),
+        allocation.replace("self.resume_epoch_scan(", "self.unchecked("),
+        allocation.replace("floor = Some(revision);", "floor = None;"),
+        allocation.replace("misses = misses.push(progress@);", "misses = Seq::empty();"),
+        allocation.replace("loop {", "loop { continue;"),
+        allocation.replace("#[verus_verify]", ""),
+        format!("mod other {{ {allocation} }}"),
+    ] {
+        let problems = check_retry(path, &wrong);
+        assert!(names(&problems, "unchecked code"));
+        assert!(names(&problems, "build switch"));
+    }
+    let malformed = allocation.replace(
+        "verus_spec(\n            invariant",
+        "verus_spec(assume(false), invariant",
+    );
+    assert!(names(&check_retry(path, &malformed), "build switch"));
+    for file in [
+        "euhedral-data-structures/src/pool/banked_lifo/record_allocate.rs",
+        "euhedral-data-structures/src/pool/banked_lifo/pin.rs",
+    ] {
+        assert!(names(&check_retry(file, allocation), "unchecked code"));
+    }
+}
+
+#[test]
+fn epoch_allocation_returns_every_observed_miss() {
+    let path = rules::EPOCH_ALLOCATION;
+    let source = read_source(&workspace().join(path));
+    let allocation = source.strip_prefix(PROVEN).unwrap();
+    assert!(check_retry(path, allocation).is_empty());
+    let result = "let tracked result = (attempt.started.tracked_unwrap()";
+    for wrong in [
+        allocation.replace("Ghost(misses)", "Ghost(Seq::empty())"),
+        allocation.replace(result, &format!("misses = Seq::empty(); {result}")),
+        allocation.replace(
+            result,
+            &format!("let ghost misses = Seq::empty(); {result}"),
+        ),
+        allocation.replace("Tracked(prior)", "Tracked(None)"),
+        allocation.replace("floor = Some(revision);", "floor = None;"),
+        allocation.replace(
+            "misses.push(progress@)",
+            "misses.push((progress@.0, progress@.0))",
+        ),
+        allocation.replace(
+            "proof_with! { |= Tracked(result) }",
+            "proof_with! { |= Tracked(other) }",
+        ),
+    ] {
+        assert!(names(&check_retry(path, &wrong), "epoch retry history"));
+    }
+}
+
+#[test]
+fn size_class_array_requires_the_recorded_callback_and_contract() {
+    let root = workspace();
+    let step = read_source(&root.join(SIZE_CLASS_CONSTRUCTION));
+    let adapter = read_source(&root.join(SIZE_CLASS_ARRAY_ADAPTER));
+    let problems = |step: &str, adapter: &str| {
+        let member = "euhedral-data-structures";
+        let sources = [
+            Source {
+                path: SIZE_CLASS_CONSTRUCTION.to_owned(),
+                member: member.to_owned(),
+                text: step.to_owned(),
+            },
+            Source {
+                path: SIZE_CLASS_ARRAY_ADAPTER.to_owned(),
+                member: member.to_owned(),
+                text: adapter.to_owned(),
+            },
+        ];
+        check("", &[(member.to_owned(), MANIFEST.to_owned())], &sources).problems
+    };
+    assert!(problems(&step, &adapter).is_empty());
+    for (anchor, replacement) in [
+        (
+            "requires old(self).wf(),",
+            "requires old(self).wf() && false,",
+        ),
+        (
+            "ensures final(self).step_from(*old(self), result),",
+            "ensures true,",
+        ),
+    ] {
+        assert!(step.contains(anchor));
+        let changed = step.replacen(anchor, replacement, 1);
+        assert!(problems(&changed, &adapter).contains(&format!(
+            "{SIZE_CLASS_CONSTRUCTION}:1: size-class array: audited source differs from its pin"
+        )));
+    }
+    for (anchor, replacement) in [
+        ("builder.step()", "other.step()"),
+        (
+            "builder.step()",
+            "{ let _ = builder.step(); builder.step() }",
+        ),
+        (
+            "steps@[N as int] == *final(builder)",
+            "steps@[N as int] == *old(builder)",
+        ),
+    ] {
+        assert!(adapter.contains(anchor));
+        let changed = adapter.replacen(anchor, replacement, 1);
+        assert!(problems(&step, &changed).contains(&format!(
+            "{SIZE_CLASS_ARRAY_ADAPTER}:1: size-class array: audited source differs from its pin"
+        )));
+    }
+}
+
+#[test]
+fn size_class_drain_guard_keeps_its_pinned_unwind_boundary() {
+    let root = workspace();
+    let guard = read_source(&root.join(SIZE_CLASS_DRAIN_GUARD));
+    let check_guard = |text: &str| {
+        let member = "euhedral-data-structures";
+        let sources = [Source {
+            path: SIZE_CLASS_DRAIN_GUARD.to_owned(),
+            member: member.to_owned(),
+            text: text.to_owned(),
+        }];
+        check("", &[(member.to_owned(), MANIFEST.to_owned())], &sources).problems
+    };
+    assert!(check_guard(&guard).is_empty());
+    for (anchor, replacement) in [
+        ("self.pool.unwind_walk(&mut next);", ""),
+        ("let mut next = self.next;", "let mut next = 0;"),
+        (
+            "panic!(\"cannot construct the default size-class pool: {error}\")",
+            "loop {}",
+        ),
+    ] {
+        assert!(guard.contains(anchor));
+        let changed = guard.replacen(anchor, replacement, 1);
+        assert!(check_guard(&changed).contains(&format!(
+            "{SIZE_CLASS_DRAIN_GUARD}:1: size-class drain guard: audited source differs from its pin"
+        )));
+    }
 }
 
 #[test]
@@ -870,6 +1492,61 @@ fn the_tls_effect_audit_requires_one_advance_and_its_receipt() {
     assert!(check(next).is_empty());
     let double_advance = next.replace("let (state", "let _ = advance(); let (state");
     assert_eq!(check(&double_advance).len(), 1);
+}
+
+#[test]
+fn detached_pop_checks_only_its_ranked_native_loop() {
+    let path = "euhedral-data-structures/src/pool/banked_lifo/cohort_detached/pop.rs";
+    let check_retry = |path: &str, body: &str| {
+        proven_problems(path, &tokens(body), false, false, None)
+            .into_iter()
+            .map(|(_, problem)| problem)
+            .collect::<Vec<_>>()
+    };
+    let body = "impl BankedLifo {
+        fn pop_detached() {
+            proof_decl! { let tracked observed; }
+            #[cfg_attr(verus_keep_ghost, verus_spec(invariant observed.ready(), decreases observed.rank(),))]
+            loop {
+                let slot = current as u32;
+                let cut = (current >> 32) as u32;
+                if cut != 0 { self.install_suffix(epoch, current); }
+                let next = { self.links[slot as usize].load() };
+                let next_word = cursor(next, cut);
+                let result = { epoch.compare_cursor(current, next_word) };
+                match result {
+                    Ok(_) => { return { slot }; }
+                    Err(actual) => { current = actual; }
+                }
+            }
+        }
+    }";
+    assert!(check_retry(path, body).is_empty());
+    assert!(names(&check_retry("src/other.rs", body), "build switch"));
+    let empty_loop = format!("{}loop {{}} }} }}", body.split_once("loop {").unwrap().0);
+    assert!(names(&check_retry(path, &empty_loop), "build switch"));
+    for (from, to) in [
+        ("pop_detached()", "remove()"),
+        ("impl BankedLifo", "impl Other"),
+        (
+            "cfg_attr(verus_keep_ghost,",
+            "cfg_attr(any(verus_keep_ghost),",
+        ),
+        ("#[cfg_attr", "#[inline] #[cfg_attr"),
+        ("rank(),))]", "rank(),), inline)]"),
+        ("observed.rank()", "0"),
+        ("invariant observed.ready(),", "invariant"),
+        ("if cut != 0", "if cut == 0"),
+        (
+            "let result = { epoch.compare_cursor(current, next_word) };",
+            "let result = Ok(0);",
+        ),
+    ] {
+        assert!(
+            names(&check_retry(path, &body.replace(from, to)), "build switch"),
+            "{to}"
+        );
+    }
 }
 
 #[test]

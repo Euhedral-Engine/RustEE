@@ -516,6 +516,10 @@ impl Planner {
         Self::with_owners(locations, DEFAULT_OWNERS)
     }
 
+    /// # Panics
+    ///
+    /// Panics if there are too many locations or the free-index stack cannot be constructed for
+    /// the requested owner count.
     pub fn with_owners(
         locations: impl IntoIterator<Item = LocationSpec>,
         owners: usize,
@@ -536,11 +540,11 @@ impl Planner {
             locations.len() <= MAX_LOCATIONS,
             "at most {MAX_LOCATIONS} locations"
         );
+        let owner_count = u32::try_from(owners)
+            .unwrap_or_else(|_| panic!("Planner owner count {owners} does not fit in u32"));
+        let free_slots = FreeIndexStack::new_empty(owner_count)
+            .unwrap_or_else(|error| panic!("cannot construct Planner free owner slots: {error}"));
         let slots = (0..owners).map(|_| Slot::default()).collect();
-        let free_slots = u32::try_from(owners)
-            .ok()
-            .and_then(|n| FreeIndexStack::new_empty(n).ok())
-            .expect("Planner owner count must be less than u32::MAX");
         let orders = MpscQueue::<(GiveBackHandler, GiveBack)>::new(64);
         let orders_producer = orders.producer();
         let orders_consumer = orders.consumer();

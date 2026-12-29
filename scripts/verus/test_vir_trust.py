@@ -6,6 +6,7 @@ another crate's function, which keeps that crate's name; and on small logs writt
 
 import pathlib
 import sys
+import tempfile
 import unittest
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
@@ -24,6 +25,200 @@ def proven(path=PLANT_FILE, module=MODULE, text="fn f() {}"):
 def function(path, module, external_body=False):
     attrs = "(FunctionAttrs :is_external_body true)" if external_body else "(FunctionAttrs)"
     return f'(@ "c/src/m.rs:1:1: 1:2 (#0)" (Function :name (Fun :path {path}) :owning_module {module} :attrs {attrs}))\n'
+
+
+def root_function(crate, mode, body, source=None):
+    source = source or f"{crate}/src/m.rs"
+    return (
+        f'(@ "{source}:1:1: 1:2 (#0)" '
+        f'(Function :name (Fun :path {crate}::t%m::f) :mode {mode} :body {body}))\n'
+    )
+
+
+ROOT_FILES = {
+    crate: [vir_trust.ProvenFile(f"{crate}/src/m.rs", f"{crate}::m", "fn f() {}")]
+    for crate in ("a", "b")
+}
+
+
+class MountedProofClients(unittest.TestCase):
+    CLIENT = "tests/unit/queues/core/actual_arc_role_control.rs"
+    MOUNT = '#[cfg(verus_keep_ghost)] #[path = "../../' + CLIENT + '"] mod actual_arc_role_control;'
+    MODULE = "c::queues::actual_arc_role_control"
+
+    def setUp(self):
+        self.root = pathlib.Path(self.enterContext(tempfile.TemporaryDirectory()))
+        (self.root / "Cargo.toml").write_text('[workspace]\nmembers = ["c"]\n')
+        self.write("Cargo.toml", '[package]\nname = "c"\n')
+        self.write("verus-files.toml", f'proven = ["{self.CLIENT}"]\n')
+        self.write("src/lib.rs", "mod queues;")
+        self.write("src/queues/mod.rs", self.MOUNT)
+        self.write(self.CLIENT, "proof fn client() {}")
+
+    def write(self, relative, text):
+        path = self.root / "c" / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+        return path
+
+    def client_record(self, source, module):
+        return (
+            f'(@ "c/src/queues/../../{source}:1:1: 1:21 (#0)" (Function :name (Fun :path {module}::client) '
+            f':owning_module {module} :mode Proof :body (Block)))\n'
+        )
+
+    def nested_clients(self):
+        child = "tests/unit/queues/core/scan.rs"
+        grandchild = "tests/unit/queues/core/scan/packet.rs"
+        self.write("verus-files.toml", f'proven = ["{self.CLIENT}", "{child}", "{grandchild}"]\n')
+        self.write(self.CLIENT, "mod scan; proof fn client() {}")
+        self.write(child, "mod packet; proof fn client() {}")
+        self.write(grandchild, "proof fn client() {}")
+        proven, sourced = vir_trust.read_proven(self.root)
+        records = [
+            self.client_record(self.CLIENT, self.MODULE),
+            self.client_record(child, self.MODULE + "::scan"),
+            self.client_record(grandchild, self.MODULE + "::scan::packet"),
+        ]
+        return proven, sourced, records
+
+    def test_each_nested_client_supplies_only_its_own_body(self):
+        proven, sourced, records = self.nested_clients()
+        self.assertEqual(vir_trust.check({"c": "".join(records)}, proven, {"c"}, sourced), [])
+        for index, client in enumerate(proven["c"]):
+            for missing in ("", records[index].replace(":body (Block)", ":body None")):
+                with self.subTest(client=client.path, missing=missing):
+                    incomplete = records.copy()
+                    incomplete[index] = missing
+                    self.assertEqual(
+                        vir_trust.check({"c": "".join(incomplete)}, proven, {"c"}, sourced),
+                        [f"{client.path}: no Exec or Proof function body in its module `{client.module}`"],
+                    )
+
+    def test_nested_clients_reject_unlisted_and_inconsistent_records_even_beside_valid_bodies(self):
+        proven, sourced, records = self.nested_clients()
+        packet = records[-1]
+        for wrong in (
+            packet.replace("scan/packet.rs", "scan.rs"),
+            packet.replace("::packet::client", "::client"),
+            packet.replace("::packet::client", "::packet::"),
+            packet.replace("::packet :mode", " :mode"),
+            packet.replace("packet", "unknown"),
+        ):
+            with self.subTest(wrong=wrong):
+                problems = vir_trust.check({"c": "".join(records) + wrong}, proven, {"c"}, sourced)
+                self.assertTrue(any(": VIR function" in problem for problem in problems), problems)
+        unlisted = {"c": proven["c"][:-1]}
+        problems = vir_trust.check({"c": "".join(records)}, unlisted, {"c"}, sourced)
+        self.assertTrue(any(": VIR function" in problem for problem in problems), problems)
+
+    def test_a_mounted_stub_needs_its_own_verified_twin_body(self):
+        flat = (*vir_trust.read_proven(self.root), [self.client_record(self.CLIENT, self.MODULE)])
+        for proven, sourced, records in (flat, self.nested_clients()):
+            file = proven["c"][-1]
+            for mode in ("Exec", "Proof"):
+                record = records[-1].replace(":mode Proof", f":mode {mode}")
+                stub = record.replace("::client)", "::extra)").replace(
+                    ":body (Block)", ":attrs (FunctionAttrs :is_external_body true) :body None"
+                )
+                twin = record.replace("::client)", "::_VERUS_VERIFIED_extra)")
+                opposite = "Proof" if mode == "Exec" else "Exec"
+                mixed_twin = twin.replace(f":mode {mode}", f":mode {opposite}")
+                mixed_stub = stub.replace(f":mode {mode}", f":mode {opposite}")
+                spec_twin = twin.replace(f":mode {mode}", ":mode Spec")
+                log = "".join(records) + stub
+                with self.subTest(client=file.path, mode=mode):
+                    self.assertEqual(vir_trust.check({"c": log + twin}, proven, {"c"}, sourced), [])
+                for invalid in (
+                    "",
+                    mixed_twin,
+                    twin + mixed_twin,
+                    mixed_twin + twin,
+                    mixed_stub + twin,
+                    mixed_stub + mixed_twin,
+                    twin + spec_twin,
+                    twin + twin.replace(":body (Block)", ":body None"),
+                    twin.replace(":body (Block)", ":body None"),
+                    twin.replace(":body (Block)", ":body ()"),
+                    spec_twin,
+                    spec_twin.replace("queues/core/", "unknown/").replace(
+                        f":owning_module {file.module}", ":owning_module c::other"
+                    ),
+                    twin.replace("queues/core/", "unknown/"),
+                    twin.replace(f":owning_module {file.module}", ":owning_module c::other"),
+                    twin.replace("_VERUS_VERIFIED_extra", "_VERUS_VERIFIED_other"),
+                ):
+                    with self.subTest(client=file.path, mode=mode, invalid=invalid):
+                        problems = vir_trust.check({"c": log + invalid}, proven, {"c"}, sourced)
+                        self.assertTrue(any(problem.startswith(file.path + ":") for problem in problems), problems)
+
+    def test_the_active_mount_supplies_the_client_source_and_vir_module(self):
+        proven, sourced = vir_trust.read_proven(self.root)
+        client, = proven["c"]
+        self.assertEqual((client.path, client.module), ("c/" + self.CLIENT, self.MODULE))
+        self.assertIn(self.MODULE, sourced["c"])
+        path = "c/" + self.CLIENT
+        span = f"c/src/queues/../../{self.CLIENT}"
+        body = self.client_record(self.CLIENT, self.MODULE)
+        self.assertEqual(vir_trust.check({"c": body}, proven, {"c"}, sourced), [])
+        for wrong in (
+            "",
+            body.replace(":body (Block)", ":body None"),
+            body.replace(self.MODULE + "::client", "c::queues::other::client"),
+            body.replace(span, "c/src/queues/mod.rs"),
+        ):
+            with self.subTest(wrong=wrong):
+                unrelated = root_function("c", "Exec", "(Block)")
+                problems = vir_trust.check({"c": unrelated + wrong}, proven, {"c"}, sourced)
+                self.assertIn(f"{path}: no Exec or Proof function body in its module `{self.MODULE}`", problems)
+
+    def test_the_clients_function_name_and_owner_must_agree(self):
+        proven, sourced = vir_trust.read_proven(self.root)
+        path = "c/" + self.CLIENT
+        module = "c::t%queues::t%actual_arc_role_control"
+        for mode in ("Exec", "Proof"):
+            honest = (
+                f'(@ "{path}:1:1: 1:21 (#0)" (Function :name (Fun :path {module}::_VERUS_VERIFIED_client) '
+                f':owning_module {module} :mode {mode} :body (Block)))\n'
+            )
+            self.assertEqual(vir_trust.check({"c": honest}, proven, {"c"}, sourced), [])
+            assume = "(Block (> AssertAssume :is_assume true :expr (False) :msg None))"
+            for source, name, owner in (
+                (path, module + "::client", ""),
+                (path, module + "::client", ":owning_module c::t%queues::t%different"),
+                (path, module + "::t%nested::client", f":owning_module {module}"),
+                ("c/src/queues/mod.rs", module + "::client", f":owning_module {module}"),
+                ("c/src/queues/mod.rs", module + "::client", ":owning_module c::t%queues"),
+                ("c/src/queues/mod.rs", "c::t%queues::other", f":owning_module {module}"),
+            ):
+                with self.subTest(mode=mode, source=source, name=name, owner=owner):
+                    log = (
+                        f'(@ "{source}:1:1: 1:21 (#0)" (Function :name (Fun :path {name}) '
+                        f'{owner} :mode {mode} :body {assume}))'
+                    )
+                    problems = vir_trust.check({"c": honest + log}, proven, {"c"}, sourced)
+                    self.assertTrue(any(problem.startswith(f"{path}: VIR function") for problem in problems), problems)
+
+    def test_unmounted_inactive_mismatched_and_ambiguous_clients_are_rejected(self):
+        for declaration, problem in (
+            ("", "no module"),
+            (self.MOUNT.replace("verus_keep_ghost", "test"), "no module"),
+            (self.MOUNT.replace(self.CLIENT, "tests/unit/queues/other.rs"), "no module"),
+            (self.MOUNT + self.MOUNT.replace("mod actual_arc_role_control", "mod again"), "ambiguous module"),
+        ):
+            with self.subTest(declaration=declaration):
+                self.write("src/queues/mod.rs", declaration)
+                with self.assertRaisesRegex(ValueError, problem):
+                    vir_trust.read_proven(self.root)
+
+    def test_a_missing_or_aliased_client_is_rejected(self):
+        client = self.root / "c" / self.CLIENT
+        client.unlink()
+        with self.assertRaisesRegex(ValueError, "expected a regular proof client"):
+            vir_trust.read_proven(self.root)
+        client.symlink_to(self.root / "Cargo.toml")
+        with self.assertRaisesRegex(ValueError, "expected a regular proof client"):
+            vir_trust.read_proven(self.root)
 
 
 class VirTrust(unittest.TestCase):
@@ -67,8 +262,52 @@ class VirTrust(unittest.TestCase):
             with self.subTest(forged=forged):
                 self.assertFalse(vir_trust.is_has_resolved(vir_trust.parse(forged)[0]))
 
+    def test_tagged_chain_move_resolves_only_its_actual_payload(self):
+        module = "euhedral_data_structures::pool::banked_lifo::trusted::chain"
+        datatype = f"(Dt Path {vir_trust.CHAIN_EDIT})"
+        edit_type = f"(Typ Datatype {datatype} () ())"
+        place = f'(@@ "edit" (Place Local (VarIdent "edit" (VarIdentDisambiguate RustcId 4))) {edit_type})'
+        read = "(UnfinalizedReadKind :preliminary_kind (ReadKind Spec) :id 18446744073709551615)"
+        read_edit = f'(@@ "edit" (> ReadPlace {place} {read}) {edit_type})'
+        for variant, payload_name in (("Push", "LinkOwner"), ("Pop", "SeenLink")):
+            payload = f"(Typ Datatype (Dt Path {vir_trust.LINK_MODEL}::t%{payload_name}) () ())"
+            tested = (f'(@@ "span" (> UnaryOpr (UnaryOpr IsVariant :datatype {datatype} '
+                      f':variant "{variant}") {read_edit}) (Typ Bool))')
+            projection = (f'(@@ "span" (> ReadPlace (@@ "span" (Place Field (FieldOpr :datatype {datatype} '
+                          f':variant "{variant}" :field "0" :get_variant false :check (VariantCheck None)) '
+                          f'{place}) {payload}) {read}) {payload})')
+            resolved = f'(@@ "span" (> UnaryOpr (UnaryOpr HasResolved {payload}) {projection}) (Typ Bool))'
+            body = (f'(> AssertAssume :is_assume true :expr (@@ "span" (> Logical (LogicalOp Implies) '
+                    f'{tested} {resolved}) (Typ Bool)) :msg None)')
+
+            def uses(expression, name="impl&%5::apply", owner=module):
+                raw = f"(Function :name (Fun :path {owner}::{name}) :owning_module {owner} :body {expression})"
+                return vir_trust.uses_in_body(vir_trust.parse(raw)[0], set())
+
+            self.assertEqual(uses(body), {})
+            self.assertEqual(uses(body, name="impl&%4::lost"), {})
+            self.assertEqual(uses(body, name="impl&%5::lost"), {"assume": 1})
+            self.assertEqual(uses(body, owner=MODULE), {"assume": 1})
+            for forged in (
+                body.replace('"edit"', '"other"'),
+                body.replace(payload_name, "Other"),
+                body.replace(':field "0"', ':field "1"'),
+                body.replace(projection, projection.replace("RustcId 4", "RustcId 5")),
+                body.replace(read, "(ReadKind Move)"),
+                body.replace(":msg None", ':msg "user assumption"'),
+            ):
+                self.assertEqual(uses(forged), {"assume": 1})
+                self.assertEqual(uses(forged, name="impl&%4::lost"), {"assume": 1})
+
     def test_pool_moves_accept_only_the_inferred_enum_read_of_the_same_payload(self):
         cases = (
+            ("result::t%Result", "Ok", '"attempt"',
+             '(Typ Datatype (Dt Path euhedral_data_structures::t%pool::t%banked_lifo::t%gate::t%BankReader) () ())',
+             "euhedral_data_structures::pool::banked_lifo::banks", "impl&%1::_VERUS_VERIFIED_guard_current"),
+            ("result::t%Result", "Ok", '"current"',
+             '(Typ Datatype (Dt Tuple 2) ((Typ Int (IntRange U 64)) '
+             '(Typ Datatype (Dt Path euhedral_data_structures::t%pool::t%banked_lifo::t%gate::t%BankReader) () ())) ())',
+             "euhedral_data_structures::pool::banked_lifo::banks", "impl&%1::_VERUS_VERIFIED_pop_tagged"),
             ("option::t%Option", "Some", '"item"', '(Typ TypParam "T")',
              "euhedral_data_structures::pool::object", "impl&%7::_VERUS_VERIFIED_get_or_create"),
             ("option::t%Option", "Some", '"tmp"',
@@ -96,6 +335,8 @@ class VirTrust(unittest.TestCase):
             datatype = f"(Dt Path core::t%{kind})"
             if variant == "Some":
                 args = payload
+            elif variant == "Ok":
+                args = f"{payload} (Typ Int (IntRange U 64))"
             else:
                 args = f"(Typ Datatype (Dt Tuple 0) () ()) {payload}"
             enum_type = f"(Typ Datatype {datatype} ({args}) ())"
@@ -129,6 +370,10 @@ class VirTrust(unittest.TestCase):
             if variant == "Err":
                 wrong_ok = assumption.replace("(Typ Datatype (Dt Tuple 0) () ())", "(Typ Int (IntRange USize))")
                 self.assertEqual(uses(wrong_ok), {"assume": 1})
+            elif variant == "Ok":
+                wrong_err = assumption.replace("(Typ Int (IntRange U 64))", "(Typ Int (IntRange U 32))")
+                self.assertEqual(uses(wrong_err), {"assume": 1})
+                self.assertEqual(uses(assumption.replace(local, '"other"')), {"assume": 1})
             else:
                 self.assertEqual(uses(assumption, name="_VERUS_VERIFIED_take_with_reset"), {"assume": 1})
             for forged in (
@@ -212,16 +457,179 @@ class VirTrust(unittest.TestCase):
     def test_what_a_state_machine_writes_belongs_to_the_machine(self):
         log = function("c::t%m::t%Machine::impl&%5::value", "c::t%m::t%Machine", external_body=True)
         log += function("c::t%m::lemma", "c::t%m")
-        machine = "tokenized_state_machine!(Machine { fields {} })\nproof fn lemma() {}"
+        machine = (
+            "use verus_state_machines_macros::tokenized_state_machine;\n"
+            "tokenized_state_machine!(Machine { fields {} })\nproof fn lemma() {}"
+        )
         self.assertEqual(vir_trust.check({"c": log}, {"c": [vir_trust.ProvenFile("c/src/m.rs", "c::m", machine)]}), [])
         other = {"c": [vir_trust.ProvenFile("c/src/m.rs", "c::m", "proof fn lemma() {}")]}
         self.assertEqual(
             vir_trust.check({"c": log}, other),
             ["c/src/m.rs: `impl&%5::value` is `external_body`, which a proven file may not hold"],
         )
-        self.assertEqual(vir_trust.module_of("c", "src/m.rs"), "c::m")
-        self.assertEqual(vir_trust.module_of("c", "src/a/mod.rs"), "c::a")
-        self.assertEqual(vir_trust.module_of("c", "src/lib.rs"), "c")
+
+    def test_inactive_machine_spellings_do_not_exempt_unchecked_output(self):
+        log = function("c::t%m::lemma", "c::t%m")
+        log += function("c::t%m::t%alt::unchecked_body", "c::t%m::t%alt", external_body=True)
+        log += "(external_fn (Fun :path c::t%m::t%alt::unchecked_fn))"
+        for inert in (
+            "/* tokenized_state_machine! { alt {} } */",
+            'const DOC: &str = r#"tokenized_state_machine! { alt {} }"#;',
+            "macro_rules! never_called { () => { tokenized_state_machine! { alt {} } }; }",
+            "other_macro! { tokenized_state_machine! { alt {} } }",
+            "macro_rules! tokenized_state_machine { ($t:tt) => {} } tokenized_state_machine! { alt {} }",
+            "macro_rules! verus { ($t:tt) => {} } verus! { tokenized_state_machine! { alt {} } }",
+            "const PAIR: ((), ()) = ({}, tokenized_state_machine! { alt {} });",
+            "#[cfg(any())] tokenized_state_machine! { alt {} }",
+            "#[cfg(test)] verus_state_machines_macros::tokenized_state_machine! { alt {} }",
+            "#[cfg(test)] verus! { tokenized_state_machine! { alt {} } }",
+            "#[cfg(not(verus_keep_ghost))] mod another { tokenized_state_machine! { alt {} } }",
+            "mod other { tokenized_state_machine! { alt {} } }",
+            "unknown::tokenized_state_machine! { alt {} }",
+        ):
+            with self.subTest(inert=inert):
+                source = (
+                    "use verus_state_machines_macros::tokenized_state_machine;\n"
+                    "use vstd::prelude::*;\nproof fn lemma() {}\n" + inert
+                )
+                files = {"c": [vir_trust.ProvenFile("c/src/m.rs", "c::m", source)]}
+                self.assertEqual(
+                    vir_trust.check({"c": log}, files),
+                    [
+                        "c/src/m.rs: `unchecked_body` is `external_body`, which a proven file may not hold",
+                        "c/src/m.rs: `unchecked_fn` is `external_fn`, which a proven file may not hold",
+                    ],
+                )
+
+    def test_machine_exemption_requires_a_canonical_binding(self):
+        log = function("c::t%m::f", "c::t%m")
+        log += function("c::t%m::t%alt::unverified", "c::t%m::t%alt", external_body=True)
+        log += "(external_fn (Fun :path c::t%m::t%alt::glue))"
+        for declarations in (
+            "tokenized_state_machine! { alt {} }",
+            "use crate::other as tokenized_state_machine; tokenized_state_machine! { alt {} }",
+            "use crate::{other as tokenized_state_machine}; tokenized_state_machine! { alt {} }",
+            "use crate::helpers::*; tokenized_state_machine! { alt {} }",
+            (
+                "mod verus_state_machines_macros { pub use crate::discard as tokenized_state_machine; } "
+                "use verus_state_machines_macros::tokenized_state_machine; tokenized_state_machine! { alt {} }"
+            ),
+            (
+                "use crate::{discard as verus_state_machines_macros}; "
+                "verus_state_machines_macros::tokenized_state_machine! { alt {} }"
+            ),
+            (
+                "use crate::discard as verus; "
+                "verus! { verus_state_machines_macros::tokenized_state_machine! { alt {} } }"
+            ),
+            (
+                "use crate::{discard as vstd}; use vstd::prelude::*; "
+                "verus! { verus_state_machines_macros::tokenized_state_machine! { alt {} } }"
+            ),
+            (
+                "use crate::helpers::*; "
+                "verus! { verus_state_machines_macros::tokenized_state_machine! { alt {} } }"
+            ),
+        ):
+            with self.subTest(declarations=declarations):
+                source = "fn f() {} " + declarations + " emit_alt!();"
+                files = {"c": [vir_trust.ProvenFile("c/src/m.rs", "c::m", source)]}
+                self.assertEqual(
+                    vir_trust.check({"c": log}, files),
+                    [
+                        "c/src/m.rs: `unverified` is `external_body`, which a proven file may not hold",
+                        "c/src/m.rs: `glue` is `external_fn`, which a proven file may not hold",
+                    ],
+                )
+
+    def test_canonical_grouped_imports_remain_active_in_verus_wrappers(self):
+        source = """
+            use ::verus_state_machines_macros::{tokenized_state_machine as machine};
+            use vstd::prelude::{verus as verify};
+            #[cfg(test)] use crate::other as vstd;
+            fn f() {}
+            verify! { machine! { Example {} } }
+        """
+        log = function("c::t%m::f", "c::t%m")
+        log += function("c::t%m::t%Example::known", "c::t%m::t%Example", external_body=True)
+        files = {"c": [vir_trust.ProvenFile("c/src/m.rs", "c::m", source)]}
+        self.assertEqual(vir_trust.check({"c": log}, files), [])
+
+    def test_objective_exemption_requires_a_canonical_binding(self):
+        log = function("c::t%m::f", "c::t%m") + "(external_fn (Fun :path c::t%m::_))"
+        for declaration in (
+            "macro_rules! discard { ($($t:tt)*) => {} } use discard as objective_tokens; objective_tokens!(M { t });",
+            "use crate::{other as euhedral_weak_memory}; euhedral_weak_memory::objective_tokens!(M { t });",
+            "use crate::{other as objective_tokens}; objective_tokens!(M { t });",
+        ):
+            with self.subTest(declaration=declaration):
+                files = {"c": [vir_trust.ProvenFile("c/src/m.rs", "c::m", "fn f() {} " + declaration)]}
+                self.assertEqual(
+                    vir_trust.check({"c": log}, files),
+                    ["c/src/m.rs: `_` is `external_fn`, which a proven file may not hold"],
+                )
+
+    def test_file_backed_child_cannot_use_shadowed_canonical_macro_bindings(self):
+        log = function("c::t%m::f", "c::t%m")
+        log += function("c::t%m::t%alt::unverified", "c::t%m::t%alt", external_body=True)
+        for parent, invocation in (
+            (
+                "macro_rules! tokenized_state_machine { ($($t:tt)*) => {} }",
+                "use verus_state_machines_macros::tokenized_state_machine; tokenized_state_machine! { alt {} }",
+            ),
+            (
+                "extern crate other as verus_state_machines_macros;",
+                "::verus_state_machines_macros::tokenized_state_machine! { alt {} }",
+            ),
+        ):
+            with self.subTest(parent=parent):
+                texts = {"src/lib.rs": parent + " mod m;", "src/m.rs": "fn f() {} " + invocation}
+                inherited = {}
+                modules = vir_trust.modules_of("c", texts, inherited_rules=inherited)
+                files = {"c": [vir_trust.ProvenFile(
+                    "c/src/m.rs", modules["src/m.rs"], texts["src/m.rs"], inherited["src/m.rs"],
+                    vir_trust.crate_externs(texts["src/lib.rs"]),
+                )]}
+                self.assertEqual(
+                    vir_trust.check({"c": log}, files),
+                    ["c/src/m.rs: `unverified` is `external_body`, which a proven file may not hold"],
+                )
+
+    def test_active_machine_exemption_follows_its_inline_or_verus_scope(self):
+        source = """
+            proof fn lemma() {}
+            mod inner {
+                use vstd::prelude::*;
+                #[cfg_attr(verus_keep_ghost, cfg(not(test)))]
+                verus! {
+                    verus_state_machines_macros::tokenized_state_machine! { Example {} }
+                }
+            }
+        """
+        files = {"c": [vir_trust.ProvenFile("c/src/m.rs", "c::m", source)]}
+        log = function("c::t%m::lemma", "c::t%m")
+        log += function("c::t%m::t%inner::t%Example::known", "c::t%m::t%inner::t%Example", external_body=True)
+        log += function("c::t%m::t%Example::unrelated", "c::t%m::t%Example", external_body=True)
+        self.assertEqual(
+            vir_trust.check({"c": log}, files),
+            ["c/src/m.rs: `unrelated` is `external_body`, which a proven file may not hold"],
+        )
+
+    def test_objective_exemption_requires_an_active_invocation_in_the_owners_scope(self):
+        source = """
+            proof fn lemma() {}
+            /* objective_tokens! { Machine { Instance } } */
+            #[cfg(test)] objective_tokens! { Machine { Instance } }
+            mod inner { euhedral_weak_memory::objective_tokens! { Machine { Instance } } }
+        """
+        files = {"c": [vir_trust.ProvenFile("c/src/m.rs", "c::m", source)]}
+        log = function("c::t%m::lemma", "c::t%m")
+        log += "(external_fn (Fun :path c::t%m::t%inner::_))\n"
+        log += "(external_fn (Fun :path c::t%m::_))"
+        self.assertEqual(
+            vir_trust.check({"c": log}, files),
+            ["c/src/m.rs: `_` is `external_fn`, which a proven file may not hold"],
+        )
 
     def test_a_file_mounted_by_a_path_attribute_has_the_module_that_mounts_it(self):
         texts = {
@@ -233,10 +641,168 @@ class VirTrust(unittest.TestCase):
         self.assertEqual(modules["src/t/verus/proofs.rs"], "c::t::proofs")
         self.assertEqual(modules["src/t.rs"], "c::t")
 
+    def test_mounted_modules_keep_their_declared_paths_through_descendants_and_remounts(self):
+        texts = {
+            "src/lib.rs": "mod t;",
+            "src/t.rs": '#[path = "nested/alias/mod.rs"] mod alias;',
+            "src/nested/alias/mod.rs": "mod child;",
+            "src/nested/alias/child.rs": 'mod grand; #[path = "../next/branch.rs"] mod remounted;',
+            "src/nested/alias/child/grand/mod.rs": "mod deep;",
+            "src/nested/alias/child/grand/deep.rs": "",
+            "src/nested/next/branch.rs": "mod leaf;",
+            "src/nested/next/leaf.rs": "",
+        }
+        expected = {
+            "src/lib.rs": "c",
+            "src/t.rs": "c::t",
+            "src/nested/alias/mod.rs": "c::t::alias",
+            "src/nested/alias/child.rs": "c::t::alias::child",
+            "src/nested/alias/child/grand/mod.rs": "c::t::alias::child::grand",
+            "src/nested/alias/child/grand/deep.rs": "c::t::alias::child::grand::deep",
+            "src/nested/next/branch.rs": "c::t::alias::child::remounted",
+            "src/nested/next/leaf.rs": "c::t::alias::child::remounted::leaf",
+        }
+        self.assertEqual(vir_trust.modules_of("c", texts), expected)
+        self.assertEqual(vir_trust.modules_of("c", dict(reversed(tuple(texts.items())))), expected)
+
+    def test_only_module_declarations_map_source_files(self):
+        texts = {
+            "src/lib.rs": """
+                /* /* nested */ mod comment; */
+                const TEXT: &str = r##"#[path = "string.rs"] mod string;"##;
+                macro_rules! dormant { () => { mod macro_body; }; }
+                pub(crate) mod inner {
+                    #[allow(dead_code)]
+                    #[path = r#"elsewhere.rs"#]
+                    pub(super) mod child;
+                    mod ordinary;
+                }
+            """,
+            "src/comment.rs": "",
+            "src/string.rs": "",
+            "src/macro_body.rs": "",
+            "src/inner/elsewhere.rs": "",
+            "src/inner/ordinary.rs": "",
+        }
+        self.assertEqual(vir_trust.modules_of("c", texts), {
+            "src/lib.rs": "c",
+            "src/inner/elsewhere.rs": "c::inner::child",
+            "src/inner/ordinary.rs": "c::inner::ordinary",
+        })
+
+    def test_ambiguous_source_ownership_fails_closed(self):
+        for declaration, files in (
+            ("mod x;", ("src/x.rs", "src/x/mod.rs")),
+            ('mod x; #[path = "other.rs"] mod x;', ("src/x.rs", "src/other.rs")),
+            ('mod x; #[path = "x.rs"] mod y;', ("src/x.rs",)),
+            ('mod x {} #[path = "other.rs"] mod x;', ("src/other.rs",)),
+        ):
+            with self.subTest(declaration=declaration, files=files):
+                texts = {"src/lib.rs": declaration} | dict.fromkeys(files, "")
+                with self.assertRaisesRegex(ValueError, "ambiguous module"):
+                    vir_trust.modules_of("c", texts)
+
+    def test_inactive_modules_cannot_own_generated_proof_code(self):
+        log = function("c::t%m::f", "c::t%m")
+        log += function("c::t%m::t%alt::unchecked_body", "c::t%m::t%alt", external_body=True)
+        log += "(external_fn (Fun :path c::t%m::t%alt::unchecked_fn))"
+        for declaration, child in (
+            ("#[cfg(test)] mod alt;", ""),
+            ("#[r#cfg(test)] mod alt;", ""),
+            ("#[cfg(any())] mod alt;", ""),
+            ("#[cfg(debug_assertions)] mod alt;", ""),
+            ("#[cfg(not(verus_keep_ghost))] mod alt;", ""),
+            ("#[cfg_attr(verus_keep_ghost, cfg(test))] mod alt;", ""),
+            ("mod alt;", "#![cfg(test)]"),
+            ("mod alt;", "\ufeff#![cfg(test)]"),
+        ):
+            with self.subTest(declaration=declaration, child=child):
+                source = "fn f() {}\n" + declaration
+                texts = {"src/lib.rs": "mod m;", "src/m.rs": source, "src/m/alt.rs": child}
+                modules = vir_trust.modules_of("c", texts)
+                self.assertEqual(set(modules.values()), {"c", "c::m"})
+                files = {"c": [vir_trust.ProvenFile("c/src/m.rs", modules["src/m.rs"], source)]}
+                self.assertEqual(
+                    vir_trust.check({"c": log}, files, sourced={"c": set(modules.values())}),
+                    [
+                        "c/src/m.rs: `unchecked_body` is `external_body`, which a proven file may not hold",
+                        "c/src/m.rs: `unchecked_fn` is `external_fn`, which a proven file may not hold",
+                    ],
+                )
+
+    def test_active_proof_modules_keep_their_own_source_boundary(self):
+        source = """
+            fn f() {}
+            #[cfg(all(verus_keep_ghost, not(any(test, debug_assertions)),))]
+            #[cfg_attr(verus_keep_ghost, r#path = "active.rs")]
+            mod alt;
+            #[cfg(not(verus_keep_ghost))]
+            mod alt;
+            #[r#path = "declared.rs"]
+            mod raw_path;
+        """
+        texts = {
+            "src/lib.rs": "mod m;",
+            "src/m.rs": source,
+            "src/m/alt.rs": "",
+            "src/active.rs": "",
+            "src/declared.rs": "",
+            "src/m/raw_path.rs": "",
+        }
+        modules = vir_trust.modules_of("c", texts)
+        self.assertEqual(modules, {
+            "src/lib.rs": "c", "src/m.rs": "c::m",
+            "src/active.rs": "c::m::alt", "src/declared.rs": "c::m::raw_path",
+        })
+        log = function("c::t%m::f", "c::t%m")
+        log += function("c::t%m::t%alt::trusted_body", "c::t%m::t%alt", external_body=True)
+        log += "(external_fn (Fun :path c::t%m::t%alt::trusted_fn))"
+        files = {"c": [vir_trust.ProvenFile("c/src/m.rs", modules["src/m.rs"], source)]}
+        self.assertEqual(vir_trust.check({"c": log}, files, sourced={"c": set(modules.values())}), [])
+
+    def test_unknown_configuration_and_ambiguous_active_path_fail_closed(self):
+        for declaration, problem in (
+            ("#[cfg(custom_configuration)] mod x;", "unsupported proof configuration"),
+            ('#[cfg_attr(custom_configuration, path = "other.rs")] mod x;', "unsupported proof configuration"),
+            ('#[cfg_attr(verus_keep_ghost, path = "other.rs")] #[r#path = "x.rs"] mod x;', "ambiguous module"),
+        ):
+            with self.subTest(declaration=declaration):
+                texts = {"src/lib.rs": declaration, "src/x.rs": "", "src/other.rs": ""}
+                with self.assertRaisesRegex(ValueError, problem):
+                    vir_trust.modules_of("c", texts)
+
+    def test_unchecked_macro_output_belongs_to_its_mounted_child(self):
+        path = "src/nested/alias/child.rs"
+        texts = {
+            "src/lib.rs": "mod t;",
+            "src/t.rs": '#[path = "nested/alias/mod.rs"] mod alias;',
+            "src/nested/alias/mod.rs": "mod child;",
+            path: "unchecked_macro!();",
+        }
+        modules = vir_trust.modules_of("c", texts)
+        files = {"c": [vir_trust.ProvenFile("c/" + path, modules[path], texts[path])]}
+        log = function("c::t%t::other", "c::t%t")
+        generated = "c::t%t::t%alias::t%child"
+        log += function(generated + "::generated_body", generated, external_body=True)
+        log += "(external_fn (Fun :path " + generated + "::generated_unverified))"
+        self.assertEqual(
+            vir_trust.check({"c": log}, files, sourced={"c": set(modules.values())}),
+            [
+                "c/src/nested/alias/child.rs: `generated_body` is `external_body`, which a proven file may not hold",
+                "c/src/nested/alias/child.rs: `generated_unverified` is `external_fn`, which a proven file may not hold",
+            ],
+        )
+        log = function("c::t%unrelated::other", "c::t%unrelated")
+        log += "(external_fn (Fun :path " + generated + "::generated_unverified))"
+        self.assertEqual(
+            vir_trust.check({"c": log}, files, sourced={"c": set(modules.values())}),
+            ["c/src/nested/alias/child.rs: `generated_unverified` is `external_fn`, which a proven file may not hold"],
+        )
+
     def test_an_unverified_function_in_a_proven_file_fails_but_the_objective_check_passes(self):
         log = function("c::t%m::f", "c::t%m") + "(external_fn (Fun :path c::t%m::impl&%1::drop))\n"
         log += "(external_fn (Fun :path c::t%m::_))\n"
-        files = {"c": [vir_trust.ProvenFile("c/src/m.rs", "c::m", "fn f() {}\nx::objective_tokens!(M { t });")]}
+        files = {"c": [vir_trust.ProvenFile("c/src/m.rs", "c::m", "fn f() {}\neuhedral_weak_memory::objective_tokens!(M { t });")]}
         self.assertEqual(
             vir_trust.check({"c": log}, files),
             ["c/src/m.rs: `impl&%1::drop` is `external_fn`, which a proven file may not hold"],
@@ -259,6 +825,36 @@ class VirTrust(unittest.TestCase):
     def test_a_log_of_another_crate_fails(self):
         problems = vir_trust.check({"euhedral_hashing": PLANTED}, {})
         self.assertIn("none of the crate's functions", problems[0])
+
+    def test_roots_with_separate_exec_and_proof_bodies_pass(self):
+        logs = {"a": root_function("a", "Exec", "(Block)"), "b": root_function("b", "Proof", "(Block)")}
+        self.assertEqual(vir_trust.check(logs, ROOT_FILES, ROOT_FILES), [])
+
+    def test_roots_cannot_share_identical_vir(self):
+        shared = root_function("a", "Exec", "(Block)") + root_function("b", "Proof", "(Block)")
+        self.assertEqual(
+            vir_trust.check({"a": shared, "b": shared}, ROOT_FILES, ROOT_FILES),
+            ["b: VIR log has the same contents as a"],
+        )
+
+    def test_swapped_root_logs_do_not_prove_either_crate(self):
+        logs = {"a": root_function("b", "Exec", "(Block)"), "b": root_function("a", "Proof", "(Block)")}
+        problems = vir_trust.check(logs, ROOT_FILES, ROOT_FILES)
+        for crate in ROOT_FILES:
+            self.assertIn(f"{crate}: no Exec or Proof function body from a proven file in its VIR log", problems)
+
+    def test_imported_functions_do_not_establish_the_logging_crate(self):
+        owner = root_function("b", "Exec", "(Block)")
+        for imported in (
+            root_function("a", "Exec", "None"),
+            root_function("a", "Proof", "()"),
+            root_function("a", "Spec", "(Block)"),
+            root_function("a", "Exec", "(Block)", source="b/src/m.rs"),
+            root_function("b", "Exec", "(Block)", source="a/src/m.rs"),
+        ):
+            with self.subTest(imported=imported):
+                problems = vir_trust.check({"a": imported + owner, "b": owner}, ROOT_FILES, ROOT_FILES)
+                self.assertIn("a: no Exec or Proof function body from a proven file in its VIR log", problems)
 
     def test_the_workspace_s_verified_crates_are_found_from_their_manifests(self):
         found = vir_trust.verified_members(vir_trust.ROOT)

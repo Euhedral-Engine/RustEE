@@ -106,7 +106,7 @@
   "crate": "euhedral-data-structures",
   "seeds": 1,
   "commands": [
-   "cargo miri test -p euhedral-data-structures --lib -- --exact pool::recycler::tests::a_dropped_owner_refuses_new_returns_while_an_admitted_return_finishes pool::recycler::tests::the_last_producer_refuses_with_the_original_item_after_owner_drop pool::tests::validate_capacity_exact_boundaries",
+   "cargo miri test -p euhedral-data-structures --lib -- --exact pool::recycler::tests::a_dropped_owner_refuses_new_returns_while_an_admitted_return_finishes pool::recycler::tests::the_last_producer_refuses_with_the_original_item_after_owner_drop",
    "cargo miri test -p euhedral-data-structures --test automatic_cleanup --",
    "cargo miri test -p euhedral-data-structures --test object_pool -- --skip pooled_and_pool_auto_traits_preserve_send_and_sync_contracts --skip concurrent_returns_to_single_pool_preserve_every_identity_without_duplication --skip concurrent_checkouts_and_returns_on_shared_pool_preserve_every_identity --skip a_take_that_meets_a_held_consumer_misses_and_the_caller_constructs"
   ]
@@ -117,6 +117,33 @@
   "seeds": 16,
   "commands": [
    "cargo miri test -p euhedral-data-structures --test object_pool -- --exact pooled_and_pool_auto_traits_preserve_send_and_sync_contracts concurrent_returns_to_single_pool_preserve_every_identity_without_duplication concurrent_checkouts_and_returns_on_shared_pool_preserve_every_identity a_take_that_meets_a_held_consumer_misses_and_the_caller_constructs"
+  ]
+ },
+ {
+  "name": "data-structures: bounded LIFO rollover and size-class reuse",
+  "crate": "euhedral-data-structures",
+  "seeds": 1,
+  "commands": [
+   "cargo miri test -p euhedral-data-structures --lib -- pool::size_class_pool::",
+   "cargo miri test -p euhedral-data-structures --lib -- pool::banked_lifo::tests::",
+   "cargo miri test -p euhedral-data-structures --test size_class_pool -- --exact with_max_entries_validates_bounds lifo_per_class_isolation_and_full_u64_domain capacity_limit_refuses_untouched_and_recycling_frees_capacity drain_class_empty_full_reentrant_and_panic_recycles_all_nodes",
+   "cargo miri test -p euhedral-data-structures --test size_class_pool_alloc -- --exact size_class_pool_fills_drains_and_reuses_preallocated_storage"
+  ]
+ },
+ {
+  "name": "data-structures: size-class default construction",
+  "crate": "euhedral-data-structures",
+  "seeds": 1,
+  "commands": [
+   "cargo miri test -p euhedral-data-structures --test size_class_pool -- --exact size_class_pool_is_send_sync_default_and_debug"
+  ]
+ },
+ {
+  "name": "data-structures: size-class zero-class construction",
+  "crate": "euhedral-data-structures",
+  "seeds": 1,
+  "commands": [
+   "cargo miri test -p euhedral-data-structures --test size_class_pool -- --exact out_of_range_class_and_zero_classes_refuse_without_side_effects"
   ]
  },
  {

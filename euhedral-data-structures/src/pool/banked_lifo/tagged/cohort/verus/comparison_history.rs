@@ -1,0 +1,129 @@
+// verus: proven
+//! History evidence for a successful cohort comparison.
+
+use super::candidate_install::project_compared_root;
+use super::departure::follows_root;
+use super::{
+    CohortHeld, Key, advance_cohort, chain_at_pair, cohort_encoding, cohort_valid,
+    project_unreserved,
+};
+use crate::pool::banked_lifo::tagged::{Contents, TagPred};
+use crate::pool::banked_lifo::trusted::root_records::{
+    CohortCas, CohortRecords, exact_debt, registered_epoch, registered_publication,
+};
+use crate::pool::banked_lifo::trusted::slot_actors::registered_roster;
+use crate::pool::banked_lifo::trusted::{CohortRoots, EpochRegistration};
+use crate::pool::banked_lifo::word::UNINITIALIZED;
+use euhedral_weak_memory::atomic_weak::{AtomicPointsTo, UpdateData, store_insert_history};
+use vstd::invariant::InvariantPredicate;
+use vstd::prelude::*;
+
+verus! {
+
+/// A cohort exchange retains the selector and replaces only the cohort state and roster.
+pub(in crate::pool::banked_lifo::tagged::cohort) proof fn preserve_selector(
+    key: Key, before: Contents, after: Contents,
+)
+    requires
+        TagPred::inv(key, before),
+        before.0.0 == after.0.0,
+        before.0.1.1.0.1 == after.0.1.1.0.1,
+        before.0.1.1.1.value().inline_tip == after.0.1.1.1.value().inline_tip,
+        cohort_valid(key, after.0.1), after.0.1.1.0.1.value().is_some(),
+        after.1.0.id() == key.16.2, after.1.1.instance_id() == key.16.2, after.1.1.value().is_some(),
+        {
+            let actors = after.1.1.value().unwrap();
+            &&& actors.0.id() == key.16.0 && actors.0.capacity() == key.2
+            &&& registered_roster(actors.0, key.16.1, key.4, actors.1, actors.2)
+            &&& actors.1.dom().len() == after.0.1.1.0.0.value().unwrap().unreserved()
+        },
+    ensures TagPred::inv(key, after),
+{
+}
+
+pub(in crate::pool::banked_lifo::tagged::cohort) proof fn publish_comparison(
+    tracked roots: &CohortRoots::Instance, key: Key, before: AtomicPointsTo<u64>, after: &AtomicPointsTo<u64>,
+    tracked held: &mut CohortHeld, preceding: CohortHeld, previous: (u32, usize), next: (u32, usize),
+    expected: u64, new: u64, step: UpdateData,
+) -> (tracked compared: CohortCas)
+    requires
+        cohort_valid(key, (before, preceding)), roots.id() == key.11,
+        cohort_encoding(key.2).wf(), expected != UNINITIALIZED, new != UNINITIALIZED,
+        cohort_encoding(key.2).valid(previous.0, previous.1), cohort_encoding(key.2).word(previous.0, previous.1) == expected,
+        cohort_encoding(key.2).valid(next.0, next.1), cohort_encoding(key.2).word(next.0, next.1) == new,
+        old(held).0.1 == preceding.0.1,
+        old(held).0.0.instance_id() == key.12 && old(held).0.0.value().is_some(),
+        old(held).0.0.value().unwrap().dormant.is_some() ==>
+            old(held).0.0.value().unwrap().dormant.unwrap().covered(key.13),
+        {
+            let records = old(held).1.value();
+            let encoding = cohort_encoding(key.2);
+            let view = step.store_message_view;
+            &&& old(held).1.instance_id() == preceding.1.instance_id()
+            &&& chain_at_pair(key, old(held).0.0.value().unwrap(), records, next, view)
+            &&& records.matches(encoding, key.10.0, next.1)
+            &&& records.registered(key.10.1) && records.backing == key.13
+            &&& records.debt_registry == key.14 && records.cohort_location == key.7
+            &&& records.debts_on_head(encoding, key.10.1, key.13, key.15, key.9)
+            &&& records.publication().is_some() ==> registered_epoch(records.publication().unwrap(), key.15, key.9)
+            &&& records.snapshot(new, view).describes_debt(key.7)
+            &&& records.messages == preceding.1.value().messages
+            &&& follows_root(preceding.1.value().snapshot(expected, step.load_message_view), records.snapshot(new, view), key.9)
+            &&& (old(held).1 == preceding.1 || records.seen(view))
+            &&& records.budget_matches_pair(encoding, next, view)
+        },
+        before.hist().contains_timestamp(step.load_timestamp),
+        before.hist().get(step.load_timestamp) == Some((expected, step.load_message_view)),
+        store_insert_history(before, *after, new, step.load_timestamp + 1, step.store_message_view),
+        step.store_message_view.contains_strict(step.load_message_view),
+    ensures
+        cohort_valid(key, (*after, *final(held))),
+        final(held).0 == old(held).0,
+        final(held).1.instance_id() == roots.id(),
+        final(held).1.value() == (CohortRecords { messages: final(held).1.value().messages, ..old(held).1.value() }),
+        final(held).0.0.value().unwrap().unreserved() == next.0,
+        compared.before == before && compared.after == *after && compared.event == step,
+        compared.failed.is_none() && compared.roots.is_some(),
+        before.hist().is_max_timestamp(step.load_timestamp),
+        after.hist().is_max_timestamp(step.load_timestamp + 1),
+        {
+            let (prior, current) = compared.roots.unwrap();
+            let encoding = cohort_encoding(key.2);
+            &&& prior.instance_id() == roots.id() && prior.key() == step.load_timestamp
+            &&& current.instance_id() == roots.id() && current.key() == step.load_timestamp + 1
+            &&& prior.value() == preceding.1.value().snapshot(expected, step.load_message_view)
+            &&& current.value() == old(held).1.value().snapshot(new, step.store_message_view)
+            &&& prior.value().describes(encoding, key.10.0, previous)
+            &&& current.value().describes(encoding, key.10.0, next)
+            &&& prior.value().closure_describes(encoding, key.9, previous)
+            &&& current.value().closure_describes(encoding, key.9, next)
+            &&& prior.value().tip_describes(encoding, key.9.domain, previous)
+            &&& current.value().tip_describes(encoding, key.9.domain, next)
+            &&& prior.value().publication.is_some() ==> {
+                let record = prior.value().publication.unwrap();
+                registered_publication(record, key.10.1) && registered_epoch(record, key.15, key.9)
+                    && EpochRegistration::described_by(record)
+            }
+            &&& current.value().publication.is_some() ==> {
+                let record = current.value().publication.unwrap();
+                registered_epoch(record, key.15, key.9) && EpochRegistration::described_by(record)
+            }
+            &&& prior.value().describes_debt(key.7) && current.value().describes_debt(key.7)
+            &&& exact_debt(compared.prior_debt, prior.value(), key.14)
+        },
+{
+    let encoding = cohort_encoding(key.2);
+    let records = held.1.value();
+    records.record_match(encoding, key.10.0, new, next);
+    records.record_budget(encoding, new, next, step.store_message_view);
+    project_unreserved(key, held.0.0.value().unwrap(), records, next, step.store_message_view);
+    let tracked published = advance_cohort(roots, key, before, after, held, preceding, expected, new, step);
+    project_compared_root(key, published.0.value(), previous);
+    project_compared_root(key, published.1.value(), next);
+    let tracked prior_debt = roots.read_debt(&held.1, &published.0);
+    CohortCas {
+        before, after: *after, event: step, roots: Some((published.0, published.1)), failed: None, prior_debt,
+    }
+}
+
+} // verus!

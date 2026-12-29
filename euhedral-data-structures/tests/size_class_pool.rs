@@ -155,7 +155,7 @@ fn lifo_per_class_isolation_and_full_u64_domain() {
     }
     assert_eq!(pool.pop(0), None);
 
-    // Push across chunk boundaries (> 64 entries) into 4 independent classes.
+    // Fill four independent classes with many values.
     for round in 0..50u64 {
         for class in 0..4usize {
             let val = ((class as u64) << 32) | round;
@@ -212,7 +212,7 @@ fn drain_class_empty_full_reentrant_and_panic_recycles_all_nodes() {
     // Draining an empty class is a no-op.
     pool.drain_class(0, |_| panic!("empty drain should not invoke closure"));
 
-    // Push 70 items across two chunks: 68 in class 0, 2 in class 1.
+    // Fill both classes before draining one of them.
     for i in 0..68u64 {
         assert_eq!(pool.push(0, i), Ok(()));
     }
@@ -271,7 +271,7 @@ fn concurrent_push_pop_and_drain_class_preserve_every_value_once() {
     const DRAINERS: usize = 2;
     const ITEMS_PER_PRODUCER: usize = if cfg!(miri) { 40 } else { 4_000 };
     const TOTAL_ITEMS: usize = PRODUCERS * ITEMS_PER_PRODUCER;
-    // Tight capacity forces heavy node recycling across chunk boundaries.
+    // Tight capacity forces frequent node reuse.
     const MAX_ENTRIES: usize = 96;
 
     let pool = SizeClassPool::<CLASSES>::with_max_entries(MAX_ENTRIES).unwrap();

@@ -1,0 +1,292 @@
+# Size-class pool admission and slot ownership
+
+The capacity check includes entries reserved by in-flight pushes. A push can
+reserve an entry before the entry is visible to a pop. A return publishes the
+slot to the allocation bitmap before restoring its capacity credit. Capacity
+credits and bitmap bits are fungible. An earlier reservation can claim a
+newly returned bit while the corresponding credit is still pending.
+
+The [accounting model](../../src/pool/size_class_pool/available_slots/credits/verus/model.rs)
+partitions capacity among available credits, unclaimed reservations, pending
+credits, and held slots. The [count proof](../../src/pool/size_class_pool/available_slots/credits.rs)
+connects acquisition and return receipts to a machine-issued call right and
+one read-modify-write. The caller can issue distinct reserve and return
+rights from the startup receipt before dispatching operations. A return
+right has no slot until the bitmap release supplies that slot's pending
+credit. Each count transition consumes one right and advances the
+machine's timestamp to the same new message as the atomic. A zero-to-zero
+CAS confirms exhaustion in the count's modification order. Returning a
+credit consumes the pending return for the same slot. [Class admission](../../src/pool/size_class_pool/available_slots.rs)
+checks the class before taking a credit and passes the rejected value back
+unchanged. A valid class without capacity returns the full receipt. Successful
+admission carries both the reservation receipt and ownership of the claimed slot.
+
+A full receipt requires more issued calls than the initial capacity plus any
+still-unspent issued calls. Each grant spends one call and one credit.
+Restoring a credit spends another call. Twice the number of grants plus
+outstanding calls and available credits cannot exceed the initial capacity
+plus issued calls. Two grants against one initial slot require at least
+three calls, or at least four when an earlier invalid-class call remains
+unspent.
+
+The [admission clients](../../tests/unit/pool/size_class_pool/admission.rs)
+start from the real constructor. Invalid limits fail construction before
+admission runs. With two independent class arguments and two reserve calls,
+a valid first call gets an in-range slot, and a valid second call gets a
+distinct in-range slot when either the first class was invalid or capacity
+exceeds one. An invalid class is rejected before touching credits, including
+every class in a pool with no heads, leaving its issued call unspent so a
+following valid call still succeeds on a single-slot pool and a third valid
+call refuses when capacity is one. All refusals return the input unchanged.
+A separate client writes the same payload into two simultaneously held slots
+and reads it back from both distinct published slots. Neither value has
+reached a class head yet.
+
+In the [bitmap word proof](../../src/pool/size_class_pool/available_slots/credits/physical_word.rs),
+return publishes the previous owner's view. Each remembered timestamp is the
+last transition that set that slot's bit from zero to one, or the initial
+timestamp before its first return. The next claimant acquires at least that
+view through the word's RMW chain and receives an exclusive, proof-only slot
+lease. A return also supplies a persistent publication receipt. The lease
+and any receipt for the same pool and slot establish that the acquired view
+contains the return's view. The accounting model relates those capabilities
+through the slot's current publication, which cannot change while a lease
+is held. This handoff works even before the count reflects the return.
+The [bit operations](../../src/pool/size_class_pool/available_slots/bits.rs)
+exclude the unused tail bits from the initial bitmap.
+
+A read-only sweep can miss a word. A fallback sweep samples each word at its
+actual latest RMW point. Verus checks the visited range and the contradiction
+between a stable missed sweep and the reservation's free-bit obligation.
+Per-location observation receipts tie failed strong CAS results to strictly
+later observations, even when a failed CAS may read a historical entry. A
+miss requires a zero observation on the same word. When the initial sample
+was nonzero, the zero receipt follows the sample in modification order.
+The three retry loops use the [audited partial-correctness exceptions](../../../docs/verus/trust-checks.md).
+The progress argument uses those observations and the scheduling condition
+that an executing operation takes steps. In a stable interval a word retry
+cannot keep failing and a complete fallback sweep finds a free slot. Under
+interference the retry evidence establishes other operations changing the
+count or bitmap. Verus checks the safety contracts and the evidence used by
+this argument. The argument from that evidence to lock-free progress is manual.
+
+## Construction
+
+Construction rejects unsupported limits before asking for shared banked
+storage. A storage failure returns the requested limit. On success, all
+classes start empty and refer to the same link directory. The proof keeps
+the original full map of link permissions outside the heads. Each head
+returns the exact map, including the case with zero classes. The
+constructor then passes the map to the slot bitmap and carries forward the
+covering view. It takes each slot actor and its idle raw-pin right from
+the shared banked catalog and parks them with the slot. The startup
+receipt holds the remaining banked metadata readiness and the admission
+issuer at call zero.
+
+The class heads remain an inline fixed array. The
+[array initializer](../../src/pool/size_class_pool/construction/native.rs)
+uses the standard library's ordered calls and supplies a proof transcript
+of each callback and its exact returned head. The
+[checked constructor](../../src/pool/size_class_pool/construction.rs)
+composes the step contracts into the final ownership, view, and array facts.
+The source audit pins the adapter, the checked step, and the predicates that
+connect them.
+
+The constructor binds one actor-roster right to each physical head in
+class index order. Every roster starts empty, and its selector refers to
+the pool's shared banked storage and link namespace. The checked lookup
+binds a class index to that selector. The startup receipt retains the
+shared actor census for the head operations.
+
+## Physical values
+
+Every entry has a preallocated Relaxed atomic value word. Construction
+initializes each word to zero, then puts its exclusive permission in the
+allocation bitmap while its bit is free. Each bit also receives the link
+permission for the same index from the empty stack's startup owner map.
+The bitmap's initial messages cover both initialized words. Allocation
+reserves the bitmap before reserving the values.
+
+Claiming a bit transfers both permissions with the exclusive slot lease.
+The same acquire reserves the actor for that slot and transfers its idle
+raw-pin right. Actor phases name the physical slot while actor keys
+identify the matching raw-pin right. The acquire observes the last return's
+view or, on first use, the initialization view. The slot owner writes through the physical word
+permission and records the new value, timestamp, and publishing thread's
+view. Loading through that same permission in a view that covers the
+write returns exactly the recorded value. No other write can intervene
+while that permission is held. The value write hands the same link
+permission, reserved actor, and idle right onward with the published
+value lease. Recycling requires both permissions for the same index in
+the same pool directory, together with a returning actor for that slot
+and its idle right. The release switches the actor to outside and parks
+the custody at the free bit. Its message covers the last writes, including
+when draining a detached slot without reading its value during unwinding.
+
+The [physical value operations](../../src/pool/size_class_pool/value_slots.rs)
+are shared by push, pop, and drain. The remaining
+[class stack](banked-lifo.md) obligation is to move the exact published
+value lease together with the link for its index. Push takes both at
+insertion. Pop returns both once with a view covering their writes. Detach
+transfers each pair to the detached chain exactly once. The drain guard
+holds each pair until it is returned, including if the callback unwinds.
+These obligations also apply when the head changes representation while
+an operation is delayed.
+
+## Paired custody
+
+The [custody model](../../src/pool/size_class_pool/proof/verus/custody.rs)
+has two sides. The class stack carries the published value of each index
+as an opaque payload beside its own link owner; the payload holds no link
+owner, because the stack already holds that one. Pushing a payload requires
+that it records the value just written and that the index is not already in
+the chain; it becomes the new top. Popping gives back exactly the top
+payload, seen at the popper's view. Detaching moves the whole chain, in
+order, and leaves the stack empty. After a pop or detach the pool joins each
+payload with the link owner handed out for the same index, which forms a
+pair: the value lease and the link permission of one index, both held at the
+chain's view, with the link's successor naming the next index. The pool
+holds pairs, one for each index of a detached chain, and the stack never
+does. No step splits a pair or yields it twice. The chain-level join (a
+whole payload chain with the stack's whole link chain) is not modeled; the
+pool's proofs start from the joined chain.
+
+The [pop and drain proofs](../../src/pool/size_class_pool/settle.rs) take the
+joined pair and its returning actor, which the pool forms from the class
+stack's payload and link owner. A pop reads the value
+recorded in the pair's lease, then returns the slot with the next preissued
+right. One drain step takes the top pair of the detached chain, reads its
+value, loads its successor through the pair's link permission, and returns
+the slot, in that order. The callback runs after the step, so the cursor
+already names the next pair when the callback runs. Each step returns the
+receipt for the slot it popped, and the remaining chain keeps its other pairs.
+Plain pop and drain call these proofs in place of the same operations in the
+same order.
+
+The [drain walk](../../src/pool/size_class_pool/settle.rs) repeats the drain
+step while the cursor names a pair. Every pair of the detached chain is
+read and returned once, in chain order, and each return leaves its receipt.
+The cursor names the first pair not yet returned at each loop head, and the
+proof asserts that again directly before each callback call. Code placed
+between that assertion and the call is outside what the proof can see, so the
+cursor during the callback rests on those two lines being adjacent. The callback
+is called after the slot return, with the value recorded in the pair, and
+the proof states that `call_ensures(f, (receipt@.values[k],), ())` holds for
+every index `k` of the detached chain in chain order. A call that is skipped
+leaves its entry unproven.
+Verus does not count calls of a mutable closure, so a second call of the
+callback for the same pair is not excluded by the proof; that rests on the
+single call in the source. The proof assumes the callback may be called
+with every value, which a plain closure meets.
+
+The unwind walk, in the same file, is what the drain guard runs when the
+callback unwinds. It starts at the first pair not yet returned and returns
+each remaining pair once, in chain order: load the successor through the
+pair's link, then return the slot with the next right. It reads no value
+and runs no callback. The guard's `Drop` is one call to it. Two steps of
+this are not proven and rest on plain code: the handoff from an unwinding
+drain walk to the guard (the walk consumes the chain, the actors and the
+rights and states no postcondition for an unwind, so the guard's cursor
+`next` and its continued custody are not tied to the walk), and the start of
+the guard's walk in `Drop`, which reads the guard's cursor as the first pair
+not yet returned.
+
+A refused push holds no slot. The [slot admission](../../src/pool/size_class_pool/value_slots.rs)
+states that an error returns the pushed value itself. A class out of range
+leaves the pusher's view unchanged and hands back its reserved call, and a
+full pool leaves a receipt of the refusal. Neither grants a checkout, and
+the value write and the class stack push both need one, so a refused push
+publishes nothing.
+
+## End-to-end public operations and value vault
+
+The [dispatch module](../../src/pool/size_class_pool/dispatch.rs) verifies
+the full public `SizeClassPool` entry points: `new`, `Default::default`,
+`push`, `pop`, and `drain_class`. Only `Display`, `Error`, `Debug`, and
+static assertions remain in
+[pool operations](../../src/pool/size_class_pool/operations.rs), while the
+unwind `Drop` for `DrainGuard`, `panic_default_pool`, and the erased native
+proof aliases live in the pinned trusted file
+[drain guard](../../src/pool/size_class_pool/drain_guard.rs).
+
+To keep `BankedLifo` free of any dependency on `SizeClassPool`, the banked
+stack carries only a generic per-slot
+[attachment receipt](../../src/pool/banked_lifo/dispatch/proof/verus/attachment.rs)
+(`SlotAttachment`) tagged with an optional attachment instance ID and the
+owning head's `actor_ordinal` (class index). `BankedLifo::push`,
+`BankedLifo::pop`, and `BankedLifo::detach` (across both the tagged path
+and cohort rollover/retry) preserve per-slot attachment isolation per head.
+
+Inside `SizeClassPool`, the
+[value vault](../../src/pool/size_class_pool/proof/verus/vault.rs) holds an
+objective invariant coupling the pool's `slot_attachment` instance,
+per-slot `PublishedValue` storage (`vault_storage`), and a publication and
+withdrawal history (`value_history`):
+
+- `push` reserves a slot, writes the physical `u64` value, deposits the
+  `PublishedValue` into the vault to mint a linear `SlotAttachment` for
+  `(slot, class)` and a persistent `ValuePublication` (carrying a unique
+  publication stamp), and pushes `(slot, attachment)` onto `heads[class]`.
+- `pop` pops `(slot, attachment)` from `heads[class]`, withdraws the exact
+  `PublishedValue` for `(slot, class)` from the vault together with an
+  exclusive linear `WithdrawnEntry` for that stamp, reads the value through
+  the published lease, and recycles the slot with one preissued return right.
+- `drain_class` detaches the full chain from `heads[class]`, withdraws
+  every detached slot's `PublishedValue` and `WithdrawnEntry` in chain order
+  to form a `PairChain`, and runs `drain_walk` so every detached value is
+  read, recycled, and passed to the callback `f` in chain order.
+- Each `WithdrawnEntry` is backed by a unique stamp token in `value_history`,
+  so two distinct withdrawals (`pop` or `drain_class`) have distinct stamps
+  (`WithdrawnEntry::distinct_from`) and every withdrawal matches its
+  originating push's `(class, value, slot, stamp)` (`agrees_with_publication`).
+- The constructor issues one `SizeClassPoolAccess` permission paired with
+  the private head roster counts and live per-class slot map. In private
+  mode, `SizeClassPoolAccess` tracks the exact live slots and values per
+  class, proving empty pop, class isolation, full-capacity refusal
+  (`live_bound`), slot reuse, and duplicate-value draining. Calling
+  `SizeClassPoolAccess::share` permanently transitions the permission into
+  shared concurrent mode, where distinct withdrawals still prove distinct
+  publication stamps and exact class/value agreement.
+
+- `SizeClassPool::MAX_ENTRIES` is a dual-mode constant equal to the open
+  specification `SizeClassPool::supported_entries()`, so external callers can
+  prove `with_max_entries` rejects `0`, `usize::MAX`, and any request above
+  `MAX_ENTRIES` with `SizeClassPoolCapacityError { requested }`.
+- `Availability` tracks exact credit conservation across grants, refusals, and
+  completed return timestamps. `pop` and `drain_class` establish
+  `credit_seen` on each return timestamp, and `push` records every earlier seen
+  return before its admission timestamp, letting callers prove slot reuse past
+  initial capacity via `return_recorded`, `distinct_return_timestamps`,
+  `recycled_refusal_bound`, and `unspent_recycled_refusal_bound`. In private
+  mode, `drain_class` requires only `access.class_count(class)` return rights.
+
+[External public clients](../../tests/unit/pool/size_class_pool/public_clients.rs)
+start strictly from public constructors (`with_max_entries`, `new`, `default`)
+with only public imports from `crate::pool::size_class_pool` and prove
+capacity-limit rejection (`0`, `usize::MAX`, `req > MAX_ENTRIES`),
+private round-trip across two classes (`0u64` and `u64::MAX`), invalid-class
+refusal, full-capacity refusal (`max_entries == 1`), zero-class behavior
+(`CLASSES == 0`), true 1-slot reuse after both `pop` and `drain_class`,
+duplicate-value draining, and shared concurrent distinct withdrawals across
+pops and drains.
+
+Remaining gaps: multi-element LIFO ordering in private mode beyond
+single-element and duplicate-value sets, system-wide lock-free progress,
+and runtime unwind handoff into `DrainGuard::drop` remain outside the
+current Verus model.
+
+## Drain return rights
+
+The caller uses the startup issuer to preissue a batch of independent
+return rights. The batch holds one right for each call ID between its
+cursor and its end. An empty path can return the whole batch unchanged.
+A single-slot caller can use its existing return call as a one-entry batch.
+[Return rights](../../src/pool/size_class_pool/proof/verus/mod.rs)
+
+The checked slot return takes the next right along with the slot's
+published value, link owner, returning actor, and idle raw-pin right.
+It runs the existing bitmap release and credit update, then returns the
+receipt for that slot and call ID with the untouched suffix of rights.
+The detached-chain walk and its unwind guard supply the slot custody
+when those operations are composed with this return.
+[Slot return proof](../../src/pool/size_class_pool/return_slot.rs)

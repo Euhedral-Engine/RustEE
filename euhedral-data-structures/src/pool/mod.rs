@@ -7,7 +7,10 @@
 
 #![forbid(unsafe_code)]
 
+mod banked_lifo;
 mod capacity;
+#[path = "../../tests/unit/pool/free_index_stack/public_clients.rs"]
+mod free_index_public_clients;
 pub mod free_index_stack;
 mod object;
 mod pooled;
@@ -16,6 +19,9 @@ mod recycler;
 mod return_drop;
 mod return_gate;
 pub mod size_class_pool;
+#[path = "../../tests/unit/pool/size_class_pool/public_clients.rs"]
+mod size_class_public_clients;
+mod trusted;
 mod verus;
 
 pub use capacity::{MAX_CAPACITY, PoolCapacityError};
@@ -25,24 +31,12 @@ pub use pooled::Pooled;
 pub use recycler::PoolRecycler;
 pub use size_class_pool::{SizeClassPool, SizeClassPoolCapacityError};
 
-const EMPTY_INDEX: u32 = u32::MAX;
-
-#[inline]
-const fn pack_tagged(tag: u32, idx: u32) -> u64 {
-    ((tag as u64) << 32) | (idx as u64)
-}
-
-#[inline]
-const fn unpack_tagged(packed: u64) -> (u32, u32) {
-    ((packed >> 32) as u32, packed as u32)
-}
+use banked_lifo::END as EMPTY_INDEX;
 
 use std::error::Error;
 use std::fmt;
 use std::ops::{Deref, DerefMut};
 
-#[cfg(all(test, not(loom)))]
-use self::capacity::validate_capacity;
 use self::object::CheckoutBuffer;
 use self::recycler::ReturnOwner;
 use self::return_drop::{Reset, recycle_outcome};
@@ -228,7 +222,3 @@ impl<T> Drop for Pooled<T> {
 #[cfg(doctest)]
 #[doc = include_str!("README.md")]
 struct ReadmeDoctests;
-
-#[cfg(all(test, not(loom)))]
-#[path = "../../tests/unit/pool.rs"]
-mod tests;

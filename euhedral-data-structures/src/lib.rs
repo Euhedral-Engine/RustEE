@@ -9,6 +9,7 @@
 //! out producer and consumer handles, a *single* role has at most one live handle and takes `&mut self`,
 //! and a *multi* role is `Clone`. The public API is entirely safe.
 
+#![cfg_attr(verus_keep_ghost, feature(proc_macro_hygiene))]
 #![cfg_attr(
     test,
     allow(
