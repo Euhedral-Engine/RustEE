@@ -441,3 +441,30 @@ fn overlapping_owner_requests_can_take_the_fresh_slot_and_the_returned_slot() {
     assert_eq!(planner.priority_of(second), Some(Priority(3)));
     assert_eq!(planner.priority_of(original), None);
 }
+
+#[test]
+fn an_owner_slot_stays_distinct_after_crossing_the_32_bit_generation_boundary() {
+    let planner = Planner::with_owners([], 2);
+    let spec = OwnerSpec::new("owner", Priority(1), Scope::Process);
+    let stale = planner.open_owner(spec.clone());
+    assert!(planner.end_owner(stale).is_clean());
+
+    planner
+        .slot(stale)
+        .generation
+        .store(u64::from(u32::MAX), Ordering::Relaxed);
+    let last_u32 = planner.open_owner(spec.clone());
+    assert!(planner.end_owner(last_u32).is_clean());
+    let current = planner.open_owner(spec);
+    let child =
+        planner.open_owner(OwnerSpec::new("child", Priority(2), Scope::Process).child_of(current));
+
+    assert_eq!(current.slot, stale.slot);
+    assert_eq!(current.generation, u64::from(u32::MAX) + 1);
+    assert_eq!(planner.priority_of(stale), None);
+    assert_eq!(planner.priority_of(last_u32), None);
+    assert!(planner.end_owner(stale).is_clean());
+    assert_eq!(planner.priority_of(child), Some(Priority(2)));
+    assert!(planner.end_owner(current).is_clean());
+    assert_eq!(planner.priority_of(child), None);
+}
