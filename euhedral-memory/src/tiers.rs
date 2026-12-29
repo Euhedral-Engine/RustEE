@@ -486,7 +486,8 @@ struct Cell {
     /// Packed `(generation: u32 << 32) | (cancelled: 1 << 2) | (state: 2 bits)` so state
     /// transitions, generation checks, and cancellation commit in one atomic CAS.
     control: AtomicU64,
-    owner: AtomicU64,
+    owner_slot: AtomicU32,
+    owner_generation: AtomicU64,
     priority: AtomicU16,
     home: AtomicU16,
     location: AtomicU16,
@@ -505,7 +506,8 @@ impl Cell {
     fn new() -> Self {
         Cell {
             control: AtomicU64::new(pack_control(0, FREE, false)),
-            owner: AtomicU64::new(0),
+            owner_slot: AtomicU32::new(0),
+            owner_generation: AtomicU64::new(0),
             priority: AtomicU16::new(0),
             home: AtomicU16::new(NO_LOCATION),
             location: AtomicU16::new(NO_LOCATION),
@@ -553,10 +555,9 @@ impl Cell {
     }
 
     fn owner(&self) -> OwnerId {
-        let p = self.owner.load(Ordering::Acquire);
         OwnerId {
-            slot: (p >> 32) as u32,
-            generation: p as u32,
+            slot: self.owner_slot.load(Ordering::Acquire),
+            generation: self.owner_generation.load(Ordering::Acquire),
         }
     }
 
@@ -1234,10 +1235,9 @@ impl Mover {
         };
         let c = &self.cells[index as usize];
         let generation = c.generation();
-        c.owner.store(
-            (u64::from(owner.slot) << 32) | u64::from(owner.generation),
-            Ordering::Release,
-        );
+        c.owner_slot.store(owner.slot, Ordering::Release);
+        c.owner_generation
+            .store(owner.generation, Ordering::Release);
         c.priority.store(priority.0, Ordering::Release);
         c.home.store(home.0, Ordering::Release);
         c.location
@@ -1692,8 +1692,7 @@ impl Mover {
             cancelled,
         };
         if let Some(h) = handler {
-            let owner_hash =
-                mix_with_zero_check((u64::from(owner.slot) << 32) | u64::from(owner.generation));
+            let owner_hash = owner.routing_hash();
             *frame.header_mut() = FrameHeader::new(owner_hash);
             frame.stepper_mut().set_ready(h, done);
             if let Err(mut frame) = self.ready_frames.offer(frame) {

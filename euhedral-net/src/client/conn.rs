@@ -2596,17 +2596,20 @@ impl<P: RetryPolicy> ClientConnSource<P> {
             self.close_conn_graceful(state);
         }
 
-        state.counters.inc_calls_completed();
-        let draining = self.deliver_terminal(
-            h1_call.call.delivery,
-            ClientResponseEvent::Complete { trailers },
-        );
+        // A follow-up submitted from the terminal handler reaches the same coordinator inbox.
         state.post_coord(CoordEvent::H1CallDone {
             conn_id: state.conn_id,
             call_id,
             release,
-            draining_delivery: draining,
+            draining_delivery: None,
         });
+        state.counters.inc_calls_completed();
+        if let Some(delivery) = self.deliver_terminal(
+            h1_call.call.delivery,
+            ClientResponseEvent::Complete { trailers },
+        ) {
+            state.post_coord(CoordEvent::AttachDrainingDelivery { call_id, delivery });
+        }
     }
 
     fn restart_h1_call(

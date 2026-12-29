@@ -1086,3 +1086,93 @@ fn give_backs_downstream_slot_completion_and_second_attach_contract() {
     assert_eq!(late.upstreams.load(Ordering::Acquire), 0);
     assert!(late.errors.lock().unwrap().is_empty());
 }
+
+#[test]
+fn scratch_reuses_every_returned_offset_beyond_the_default_cache_capacity() {
+    use euhedral_memory::ScratchArena;
+
+    const PIECES: u64 = 65_537;
+    const PIECE_BYTES: u64 = 256;
+    const BYTES: u64 = PIECES * PIECE_BYTES;
+    let planner = two_locations();
+    let device = planner
+        .location(LocationKind::Device { ordinal: 0 })
+        .unwrap();
+    let owner = planner.open_owner(OwnerSpec::new("scratch", Priority(100), Scope::Plan(1)));
+    let claim = planner.claim(owner, device, BYTES, "scratch").unwrap();
+    let arena = ScratchArena::new(0, BYTES, claim);
+
+    for _ in 0..2 {
+        let leases: Vec<_> = (0..PIECES)
+            .map(|_| arena.alloc(PIECE_BYTES).expect("every piece fits"))
+            .collect();
+        let mut offsets: Vec<_> = leases.iter().map(|lease| lease.offset()).collect();
+        offsets.sort_unstable();
+        assert!(offsets.into_iter().eq((0..PIECES).map(|i| i * PIECE_BYTES)));
+        assert!(arena.alloc(PIECE_BYTES).is_none());
+    }
+}
+
+#[test]
+fn scratch_refuses_a_size_that_cannot_round_up() {
+    use euhedral_memory::ScratchArena;
+
+    let planner = two_locations();
+    let device = planner
+        .location(LocationKind::Device { ordinal: 0 })
+        .unwrap();
+    let owner = planner.open_owner(OwnerSpec::new("scratch", Priority(100), Scope::Plan(1)));
+    let claim = planner.claim(owner, device, 256, "scratch").unwrap();
+    let arena = ScratchArena::new(0, 256, claim);
+
+    assert!(arena.alloc(u64::MAX).is_none());
+    assert_eq!(arena.alloc(256).unwrap().offset(), 0);
+}
+
+#[test]
+fn a_refused_owner_spec_can_open_after_an_owner_returns_its_slot() {
+    let planner = Planner::with_owners([], 1);
+    let live = planner.open_owner(OwnerSpec::new("live", Priority(10), Scope::Plan(1)));
+    let requested = OwnerSpec::new("requested", Priority(20), Scope::Plan(2));
+    let refused = planner.try_open_owner(requested).unwrap_err();
+
+    assert_eq!(refused.name, "requested");
+    assert_eq!(refused.priority, Priority(20));
+    assert_eq!(refused.scope, Scope::Plan(2));
+    assert!(planner.end_owner(live).is_clean());
+
+    let reopened = planner.try_open_owner(refused).unwrap();
+    assert_ne!(reopened, live);
+    assert_eq!(planner.priority_of(reopened), Some(Priority(20)));
+}
+
+#[test]
+fn a_scratch_arena_can_end_at_the_largest_address() {
+    use euhedral_memory::ScratchArena;
+
+    let planner = two_locations();
+    let device = planner
+        .location(LocationKind::Device { ordinal: 0 })
+        .unwrap();
+    let owner = planner.open_owner(OwnerSpec::new("scratch", Priority(100), Scope::Plan(1)));
+    let claim = planner.claim(owner, device, 512, "scratch").unwrap();
+    let arena = ScratchArena::new(u64::MAX - 511, 512, claim);
+    let first = arena.alloc(256).unwrap();
+    let last = arena.alloc(256).unwrap();
+    assert_eq!(first.address(), u64::MAX - 511);
+    assert_eq!(last.address(), u64::MAX - 255);
+}
+
+#[test]
+#[should_panic(expected = "exceeds u64")]
+fn a_scratch_arena_refuses_an_unrepresentable_last_address() {
+    use euhedral_memory::ScratchArena;
+
+    let planner = two_locations();
+    let device = planner
+        .location(LocationKind::Device { ordinal: 0 })
+        .unwrap();
+    let owner = planner.open_owner(OwnerSpec::new("scratch", Priority(100), Scope::Plan(1)));
+    let claim = planner.claim(owner, device, 512, "scratch").unwrap();
+    ScratchArena::new(u64::MAX - 510, 512, claim);
+}

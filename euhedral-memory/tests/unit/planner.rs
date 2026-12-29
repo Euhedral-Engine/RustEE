@@ -2,8 +2,14 @@ use std::sync::OnceLock;
 
 use super::*;
 
+type OwnerHook = OnceLock<Arc<dyn Fn(OwnerId) + Send + Sync>>;
+
 #[derive(Default)]
 pub(super) struct Hooks {
+    before_pin_cas: OwnerHook,
+    after_pin_cas: OwnerHook,
+    before_owner_retire: OwnerHook,
+    before_owner_slot_take: OnceLock<Arc<dyn Fn(&'static str) + Send + Sync>>,
     pub(super) after_order_offer: OnceLock<Arc<dyn Fn() + Send + Sync>>,
     pub(super) on_graph_slot_live: OnceLock<Arc<dyn Fn(usize) + Send + Sync>>,
     tree_visits: AtomicU64,
@@ -11,6 +17,30 @@ pub(super) struct Hooks {
 }
 
 impl Hooks {
+    pub(super) fn on_before_pin_cas(&self, owner: OwnerId) {
+        if let Some(hook) = self.before_pin_cas.get() {
+            hook(owner);
+        }
+    }
+
+    pub(super) fn on_after_pin_cas(&self, owner: OwnerId) {
+        if let Some(hook) = self.after_pin_cas.get() {
+            hook(owner);
+        }
+    }
+
+    pub(super) fn on_before_owner_retire(&self, owner: OwnerId) {
+        if let Some(hook) = self.before_owner_retire.get() {
+            hook(owner);
+        }
+    }
+
+    pub(super) fn on_before_owner_slot_take(&self, name: &'static str) {
+        if let Some(hook) = self.before_owner_slot_take.get() {
+            hook(name);
+        }
+    }
+
     pub(super) fn on_after_order_offer(&self) {
         if let Some(hook) = self.after_order_offer.get() {
             hook();
@@ -370,4 +400,199 @@ fn child_graph_discards_slot_recycled_mid_snapshot_without_ending_new_owner() {
         "unrelated owner reusing a recycled slot must not be ended by end_scope"
     );
     assert!(p2.end_owner(scope_bystander).is_clean());
+}
+
+#[test]
+fn overlapping_owner_requests_can_take_the_fresh_slot_and_the_returned_slot() {
+    use euhedral_data_structures::sync::LifecycleMutex;
+    use std::sync::mpsc::channel;
+    use std::time::Duration;
+
+    let planner = Planner::with_owners([], 2);
+    let original = planner.open_owner(OwnerSpec::new("original", Priority(1), Scope::Process));
+    let (arrived, waiting) = channel();
+    let (resume_first, first_ready) = channel();
+    let (resume_second, second_ready) = channel();
+    let first_ready = LifecycleMutex::new(first_ready);
+    let second_ready = LifecycleMutex::new(second_ready);
+    let deadline = Duration::from_secs(10);
+    let installed = planner
+        .hooks
+        .before_owner_slot_take
+        .set(Arc::new(move |name| {
+            arrived.send(name).unwrap();
+            let ready = match name {
+                "first" => &first_ready,
+                "second" => &second_ready,
+                _ => panic!("unexpected owner request: {name}"),
+            };
+            ready
+                .lock()
+                .recv_timeout(deadline)
+                .expect("owner request was never released");
+        }));
+    assert!(installed.is_ok());
+
+    let (first, second) = std::thread::scope(|scope| {
+        let first = scope
+            .spawn(|| planner.open_owner(OwnerSpec::new("first", Priority(2), Scope::Process)));
+        let second = scope
+            .spawn(|| planner.open_owner(OwnerSpec::new("second", Priority(3), Scope::Process)));
+        let mut requests = [
+            waiting
+                .recv_timeout(deadline)
+                .expect("first request never reached admission"),
+            waiting
+                .recv_timeout(deadline)
+                .expect("second request never reached admission"),
+        ];
+        requests.sort_unstable();
+        assert_eq!(requests, ["first", "second"]);
+        assert!(planner.end_owner(original).is_clean());
+        resume_first.send(()).unwrap();
+        let first = first.join().unwrap();
+        resume_second.send(()).unwrap();
+        (
+            first,
+            second
+                .join()
+                .expect("second outstanding request failed despite the returned slot"),
+        )
+    });
+
+    assert_eq!(planner.priority_of(first), Some(Priority(2)));
+    assert_eq!(planner.priority_of(second), Some(Priority(3)));
+    assert_eq!(planner.priority_of(original), None);
+}
+
+#[test]
+fn an_owner_slot_stays_distinct_after_crossing_the_32_bit_generation_boundary() {
+    let planner = Planner::with_owners([], 2);
+    let spec = OwnerSpec::new("owner", Priority(1), Scope::Process);
+    let stale = planner.open_owner(spec.clone());
+    assert!(planner.end_owner(stale).is_clean());
+
+    planner
+        .slot(stale)
+        .generation
+        .store(u64::from(u32::MAX), Ordering::Relaxed);
+    let last_u32 = planner.open_owner(spec.clone());
+    assert!(planner.end_owner(last_u32).is_clean());
+    let current = planner.open_owner(spec);
+    let child =
+        planner.open_owner(OwnerSpec::new("child", Priority(2), Scope::Process).child_of(current));
+
+    assert_eq!(current.slot, stale.slot);
+    assert_eq!(current.generation, u64::from(u32::MAX) + 1);
+    assert_eq!(planner.priority_of(stale), None);
+    assert_eq!(planner.priority_of(last_u32), None);
+    assert!(planner.end_owner(stale).is_clean());
+    assert_eq!(planner.priority_of(child), Some(Priority(2)));
+    assert!(planner.end_owner(current).is_clean());
+    assert_eq!(planner.priority_of(child), None);
+}
+
+fn owner_gate(
+    hook: &OwnerHook,
+    matches: impl Fn(OwnerId) -> bool + Send + Sync + 'static,
+) -> (std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
+    use euhedral_data_structures::sync::LifecycleMutex;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::mpsc::channel;
+
+    let (arrived, waiting) = channel();
+    let (resume, ready) = channel();
+    let ready = LifecycleMutex::new(ready);
+    let used = AtomicBool::new(false);
+    assert!(
+        hook.set(Arc::new(move |candidate| {
+            if matches(candidate) && !used.swap(true, Ordering::Relaxed) {
+                arrived.send(()).unwrap();
+                ready
+                    .lock()
+                    .recv_timeout(std::time::Duration::from_secs(10))
+                    .expect("owner operation was never released");
+            }
+        }))
+        .is_ok()
+    );
+    (waiting, resume)
+}
+
+#[test]
+fn an_outstanding_retirement_cannot_end_the_replacement_owner() {
+    use std::time::Duration;
+
+    let planner = Planner::with_owners([], 1);
+    let old = planner.open_owner(OwnerSpec::new("old", Priority(1), Scope::Process));
+    let (paused, resume) = owner_gate(&planner.hooks.before_owner_retire, move |candidate| {
+        candidate == old
+    });
+    let replacement = std::thread::scope(|scope| {
+        let retirement = scope.spawn(|| planner.end_owner(old));
+        paused
+            .recv_timeout(Duration::from_secs(10))
+            .expect("retirement never reached its LIVE change");
+        assert!(planner.end_owner(old).is_clean());
+        let replacement =
+            planner.try_open_owner(OwnerSpec::new("replacement", Priority(2), Scope::Process));
+        resume.send(()).unwrap();
+        assert!(retirement.join().unwrap().is_clean());
+        replacement.unwrap_or_else(|spec| planner.try_open_owner(spec).unwrap())
+    });
+
+    assert_eq!(planner.priority_of(replacement), Some(Priority(2)));
+    assert!(planner.end_owner(replacement).is_clean());
+    assert!(
+        planner
+            .try_open_owner(OwnerSpec::new("reused", Priority(3), Scope::Process))
+            .is_ok()
+    );
+}
+
+#[test]
+fn a_stale_claim_returns_the_last_temporary_pin_after_a_replacement_ends() {
+    use std::time::Duration;
+
+    let planner = Planner::with_owners(
+        [LocationSpec {
+            kind: LocationKind::HostPageable,
+            capacity: 1,
+            reserve: 0,
+        }],
+        1,
+    );
+    let location = LocationId(0);
+    let old = planner.open_owner(OwnerSpec::new("old", Priority(1), Scope::Process));
+    let stale_claim = move |candidate| {
+        candidate == old && std::thread::current().name() == Some("stale planner claim")
+    };
+    let (before, resume_before) = owner_gate(&planner.hooks.before_pin_cas, stale_claim);
+    let (after, resume_after) = owner_gate(&planner.hooks.after_pin_cas, stale_claim);
+    std::thread::scope(|scope| {
+        let claim = std::thread::Builder::new()
+            .name("stale planner claim".into())
+            .spawn_scoped(scope, || planner.claim(old, location, 1, "stale"))
+            .unwrap();
+        before
+            .recv_timeout(Duration::from_secs(10))
+            .expect("stale claim never reached the pin CAS");
+        assert!(planner.end_owner(old).is_clean());
+        let replacement =
+            planner.open_owner(OwnerSpec::new("replacement", Priority(2), Scope::Process));
+        resume_before.send(()).unwrap();
+        after
+            .recv_timeout(Duration::from_secs(10))
+            .expect("stale claim never acquired its temporary pin");
+        assert!(planner.end_owner(replacement).is_clean());
+        resume_after.send(()).unwrap();
+        assert!(claim.join().unwrap().is_err());
+    });
+
+    assert_eq!(planner.free(location), 1);
+    assert!(
+        planner
+            .try_open_owner(OwnerSpec::new("reused", Priority(3), Scope::Process))
+            .is_ok()
+    );
 }

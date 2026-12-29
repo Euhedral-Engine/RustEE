@@ -673,3 +673,9 @@ fn station_fires_on_complete_once_and_at_once_when_registered_late() {
     assert!(owner.on_complete(count(&fired)).is_ok());
     assert_eq!(fired.load(Ordering::SeqCst), 2, "registered after: at once");
 }
+
+impl<T: Drive> Station<T> {
+    pub(crate) fn take_pending_test_event(&self) -> Option<T::Event> {
+        self.inbox.enter().events.poll()
+    }
+}

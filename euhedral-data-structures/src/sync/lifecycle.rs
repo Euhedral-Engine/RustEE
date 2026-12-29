@@ -40,12 +40,14 @@ mod locks;
 mod specifications;
 
 #[cfg(debug_assertions)]
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 #[cfg(debug_assertions)]
 use std::io::Write;
 use std::marker::PhantomData;
 #[cfg(debug_assertions)]
 use std::panic::Location;
+#[cfg(debug_assertions)]
+use std::rc::Rc;
 #[cfg(debug_assertions)]
 use std::sync::PoisonError;
 #[cfg(debug_assertions)]
@@ -55,8 +57,77 @@ use std::thread::ThreadId;
 
 #[cfg(debug_assertions)]
 thread_local! {
-    /// How many hot scopes the current thread is inside.
-    static DEPTH: Cell<u32> = const { Cell::new(0) };
+    static LIVE_SCOPES: Cell<*const ScopeStack> = const { Cell::new(std::ptr::null()) };
+    static CACHED_SCOPES: RefCell<Option<Rc<ScopeStack>>> = const { RefCell::new(None) };
+}
+
+#[cfg(debug_assertions)]
+#[derive(Default)]
+struct ScopeStack(RefCell<Vec<(usize, bool)>>);
+
+#[cfg(debug_assertions)]
+impl Drop for ScopeStack {
+    fn drop(&mut self) {
+        LIVE_SCOPES.set(std::ptr::null());
+    }
+}
+
+#[cfg(debug_assertions)]
+struct ScopeEntry {
+    stack: Rc<ScopeStack>,
+    id: usize,
+}
+
+// Scope entries expose no mutable state. Their private borrows end before caller code runs.
+#[cfg(debug_assertions)]
+impl std::panic::UnwindSafe for ScopeEntry {}
+
+#[cfg(debug_assertions)]
+impl std::panic::RefUnwindSafe for ScopeEntry {}
+
+#[cfg(debug_assertions)]
+impl ScopeEntry {
+    fn open(hot: bool) -> Self {
+        let ptr = LIVE_SCOPES.get();
+        let stack = if ptr.is_null() {
+            let ptr = Rc::into_raw(Rc::new(ScopeStack::default()));
+            LIVE_SCOPES.set(ptr);
+            // SAFETY: This takes back the strong reference created by into_raw.
+            let stack = unsafe { Rc::from_raw(ptr) };
+            // During TLS teardown, the live guards keep the stack alive.
+            let _ = CACHED_SCOPES.try_with(|cached| *cached.borrow_mut() = Some(stack.clone()));
+            stack
+        } else {
+            // SAFETY: The cached stack or a guard owns this Rc on this thread.
+            // The final owner clears the pointer before its allocation is freed.
+            unsafe {
+                Rc::increment_strong_count(ptr);
+                Rc::from_raw(ptr)
+            }
+        };
+        let id = {
+            let mut scopes = stack.0.borrow_mut();
+            let id = scopes.last().map_or(0, |&(id, _)| {
+                id.checked_add(1).expect("hot scope identity exhausted")
+            });
+            scopes.push((id, hot));
+            id
+        };
+        Self { stack, id }
+    }
+
+    fn close(&self) {
+        let mut scopes = self.stack.0.borrow_mut();
+        if scopes.last().is_some_and(|&(last, _)| last == self.id) {
+            scopes.pop();
+            return;
+        }
+        let index = scopes
+            .iter()
+            .rposition(|&(live, _)| live == self.id)
+            .expect("closing a scope that is not open");
+        scopes.remove(index);
+    }
 }
 
 /// The installed violation hook, or `None` for the default (print and abort). Read only when a violation happens.
@@ -132,7 +203,9 @@ pub struct HotScope;
 /// Keeps one hot scope open; dropping it closes the scope.
 #[must_use = "the scope closes when the guard drops"]
 pub struct HotGuard {
-    // The depth is the current thread's: the guard stays on it.
+    #[cfg(debug_assertions)]
+    entry: ScopeEntry,
+    // The scope belongs to the current thread.
     _thread: PhantomData<*const ()>,
 }
 
@@ -140,8 +213,8 @@ pub struct HotGuard {
 #[must_use = "the scopes return when the guard drops"]
 pub struct ColdGuard {
     #[cfg(debug_assertions)]
-    saved: u32,
-    // The depth is the current thread's: the guard stays on it.
+    entry: ScopeEntry,
+    // The scope belongs to the current thread.
     _thread: PhantomData<*const ()>,
 }
 
@@ -149,9 +222,9 @@ impl HotScope {
     /// Opens a hot scope on this thread.
     #[inline]
     pub fn enter() -> HotGuard {
-        #[cfg(debug_assertions)]
-        DEPTH.with(|depth| depth.set(depth.get() + 1));
         HotGuard {
+            #[cfg(debug_assertions)]
+            entry: ScopeEntry::open(true),
             _thread: PhantomData,
         }
     }
@@ -161,7 +234,7 @@ impl HotScope {
     pub fn leave() -> ColdGuard {
         ColdGuard {
             #[cfg(debug_assertions)]
-            saved: DEPTH.with(|depth| depth.replace(0)),
+            entry: ScopeEntry::open(false),
             _thread: PhantomData,
         }
     }
@@ -171,7 +244,9 @@ impl HotScope {
     pub fn active() -> bool {
         #[cfg(debug_assertions)]
         {
-            DEPTH.with(|depth| depth.get() > 0)
+            // SAFETY: A non-null pointer belongs to a live Rc on this thread.
+            unsafe { LIVE_SCOPES.get().as_ref() }
+                .is_some_and(|stack| stack.0.borrow().last().is_some_and(|&(_, hot)| hot))
         }
         #[cfg(not(debug_assertions))]
         {
@@ -282,10 +357,7 @@ impl Drop for HotGuard {
     #[inline]
     fn drop(&mut self) {
         #[cfg(debug_assertions)]
-        DEPTH.with(|depth| {
-            debug_assert!(depth.get() > 0, "a hot scope closed twice");
-            depth.set(depth.get().saturating_sub(1));
-        });
+        self.entry.close();
     }
 }
 
@@ -293,7 +365,7 @@ impl Drop for ColdGuard {
     #[inline]
     fn drop(&mut self) {
         #[cfg(debug_assertions)]
-        DEPTH.with(|depth| depth.set(self.saved));
+        self.entry.close();
     }
 }
 

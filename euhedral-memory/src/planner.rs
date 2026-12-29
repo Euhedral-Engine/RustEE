@@ -128,7 +128,15 @@ impl OwnerSpec {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct OwnerId {
     pub slot: u32,
-    pub generation: u32,
+    pub generation: u64,
+}
+
+impl OwnerId {
+    pub(crate) fn routing_hash(self) -> u64 {
+        use euhedral_hashing::hasher_api::{combine, mix_with_zero_check};
+
+        mix_with_zero_check(combine(u64::from(self.slot), self.generation))
+    }
 }
 
 /// What a claim could not get.
@@ -317,7 +325,6 @@ impl Loc {
 /// `state` bits: 1 = live (opened and not ended); the rest counts claims and pins (<< 1).
 const LIVE: u64 = 1;
 const ONE: u64 = 2;
-const NO_PARENT: u64 = u64::MAX;
 const NO_SLOT: u32 = u32::MAX;
 
 /// One-pass child adjacency list over the live prefix `0..n` of `Planner::slots`.
@@ -328,16 +335,16 @@ struct ChildGraph {
     n: usize,
     first_child: Vec<u32>,
     next_sibling: Vec<u32>,
-    slot_gen: Vec<u32>,
-    slot_parent: Vec<u64>,
+    slot_gen: Vec<u64>,
+    slot_parent: Vec<Option<OwnerId>>,
 }
 
 impl ChildGraph {
     fn build(planner: &Planner, n: usize, scope_filter: Option<Scope>) -> (Self, Vec<OwnerId>) {
         let mut first_child = vec![NO_SLOT; n];
         let mut next_sibling = vec![NO_SLOT; n];
-        let mut slot_gen = vec![0u32; n];
-        let mut slot_parent = vec![NO_PARENT; n];
+        let mut slot_gen = vec![0u64; n];
+        let mut slot_parent = vec![None; n];
         let mut roots = Vec::new();
         // Walk backwards so prepending onto `first_child[p]` leaves each parent's children in
         // strictly ascending slot-index order.
@@ -351,7 +358,7 @@ impl ChildGraph {
             }
             #[cfg(test)]
             planner.hooks.on_graph_slot_live(i);
-            let parent = s.parent.load(Ordering::Acquire);
+            let parent = s.parent();
             let matches_scope = scope_filter.is_some_and(|target| s.scope() == target);
             // Discard the snapshot if the slot was recycled between the two generation loads so a
             // newly opened owner in the same slot is never paired with stale parent/scope fields.
@@ -366,8 +373,8 @@ impl ChildGraph {
                     generation,
                 });
             }
-            if parent != NO_PARENT {
-                let p_slot = (parent >> 32) as usize;
+            if let Some(parent) = parent {
+                let p_slot = parent.slot as usize;
                 if p_slot < n && p_slot != i {
                     next_sibling[i] = first_child[p_slot];
                     first_child[p_slot] = i as u32;
@@ -389,12 +396,13 @@ impl ChildGraph {
 }
 
 struct Slot {
-    generation: AtomicU32,
+    generation: AtomicU64,
     state: AtomicU64,
     priority: AtomicU16,
     scope_kind: AtomicU32,
     scope_id: AtomicU64,
-    parent: AtomicU64,
+    parent_slot: AtomicU32,
+    parent_generation: AtomicU64,
     name_ptr: AtomicPtr<u8>,
     name_len: AtomicUsize,
     /// `Arc<dyn Fn(GiveBack)>` boxed, or null: set at open, cleared at recycle (when nothing can read it).
@@ -407,12 +415,13 @@ struct Slot {
 impl Default for Slot {
     fn default() -> Self {
         Slot {
-            generation: AtomicU32::new(0),
+            generation: AtomicU64::new(0),
             state: AtomicU64::new(0),
             priority: AtomicU16::new(0),
             scope_kind: AtomicU32::new(0),
             scope_id: AtomicU64::new(0),
-            parent: AtomicU64::new(NO_PARENT),
+            parent_slot: AtomicU32::new(NO_SLOT),
+            parent_generation: AtomicU64::new(0),
             name_ptr: AtomicPtr::new(std::ptr::null_mut()),
             name_len: AtomicUsize::new(0),
             handler: AtomicPtr::new(std::ptr::null_mut()),
@@ -446,36 +455,20 @@ impl Slot {
         }
     }
 
+    fn parent(&self) -> Option<OwnerId> {
+        let slot = self.parent_slot.load(Ordering::Acquire);
+        (slot != NO_SLOT).then(|| OwnerId {
+            slot,
+            generation: self.parent_generation.load(Ordering::Acquire),
+        })
+    }
+
     fn is(&self, id: OwnerId) -> bool {
         self.generation.load(Ordering::Acquire) == id.generation
     }
 
     fn live(&self) -> bool {
         self.state.load(Ordering::Acquire) & LIVE != 0
-    }
-
-    /// Pins a live slot of generation `generation` (as a claim does): it cannot be recycled until unpinned.
-    fn pin(&self, generation: u32) -> bool {
-        let mut s = self.state.load(Ordering::Acquire);
-        loop {
-            if s & LIVE == 0 || self.generation.load(Ordering::Acquire) != generation {
-                return false;
-            }
-            match self
-                .state
-                .compare_exchange_weak(s, s + ONE, Ordering::AcqRel, Ordering::Acquire)
-            {
-                Ok(_) => {
-                    // A slot recycled and reopened between the check and the CAS is another owner: let it go.
-                    if self.generation.load(Ordering::Acquire) == generation {
-                        return true;
-                    }
-                    self.state.fetch_sub(ONE, Ordering::AcqRel);
-                    return false;
-                }
-                Err(now) => s = now,
-            }
-        }
     }
 
     /// Drops a pin; true when the slot is now ended and unpinned (the caller recycles it, exactly once).
@@ -489,7 +482,7 @@ impl Slot {
 pub struct Planner {
     locations: Box<[Loc]>,
     slots: Box<[Slot]>,
-    fresh: AtomicU32,
+    used_slot_bound: AtomicU32,
     free_slots: FreeIndexStack,
     /// Multi-producer end of the unbounded give-back order queue; its sole consumer lives in [`GiveBacks`].
     orders: Producer<(GiveBackHandler, GiveBack), Multi>,
@@ -542,7 +535,7 @@ impl Planner {
         );
         let owner_count = u32::try_from(owners)
             .unwrap_or_else(|_| panic!("Planner owner count {owners} does not fit in u32"));
-        let free_slots = FreeIndexStack::new_empty(owner_count)
+        let free_slots = FreeIndexStack::new_full(owner_count)
             .unwrap_or_else(|error| panic!("cannot construct Planner free owner slots: {error}"));
         let slots = (0..owners).map(|_| Slot::default()).collect();
         let (_, orders_producer, orders_consumer) =
@@ -550,7 +543,7 @@ impl Planner {
         Arc::new_cyclic(|weak| Planner {
             locations,
             slots,
-            fresh: AtomicU32::new(0),
+            used_slot_bound: AtomicU32::new(0),
             free_slots,
             orders: orders_producer,
             orders_pending: AtomicU64::new(0),
@@ -602,29 +595,35 @@ impl Planner {
     /// Opens an owner. Panics when every slot is held (raise `with_owners`): owners are bounded so the planner never
     /// allocates on a claim path.
     pub fn open_owner(&self, spec: OwnerSpec) -> OwnerId {
-        let index = match self.free_slots.pop() {
-            Some(i) => i,
-            None => {
-                let i = self.fresh.fetch_add(1, Ordering::AcqRel);
-                assert!(
-                    (i as usize) < self.slots.len(),
-                    "the planner's {} owner slots are all held",
-                    self.slots.len()
-                );
-                i
-            }
+        self.try_open_owner(spec).unwrap_or_else(|_| {
+            panic!(
+                "the planner's {} owner slots are all held",
+                self.slots.len()
+            )
+        })
+    }
+
+    /// Opens an owner or returns the unchanged spec when every slot is held.
+    pub fn try_open_owner(&self, spec: OwnerSpec) -> Result<OwnerId, OwnerSpec> {
+        #[cfg(test)]
+        self.hooks.on_before_owner_slot_take(spec.name);
+        let Some(index) = self.free_slots.pop() else {
+            return Err(spec);
         };
         let s = &self.slots[index as usize];
-        // The slot is not live and nobody pins it (it was fresh or recycled): write its fields, then publish.
+        // The free index belongs to this opener until it publishes LIVE.
+        self.used_slot_bound.fetch_max(index + 1, Ordering::AcqRel);
         let generation = s.generation.load(Ordering::Acquire);
         s.priority.store(spec.priority.0, Ordering::Release);
         let (kind, id) = spec.scope.pack();
         s.scope_kind.store(u32::from(kind), Ordering::Release);
         s.scope_id.store(id, Ordering::Release);
-        s.parent.store(
-            spec.parent.map_or(NO_PARENT, |p| {
-                (u64::from(p.slot) << 32) | u64::from(p.generation)
-            }),
+        s.parent_slot.store(
+            spec.parent.map_or(NO_SLOT, |parent| parent.slot),
+            Ordering::Release,
+        );
+        s.parent_generation.store(
+            spec.parent.map_or(0, |parent| parent.generation),
             Ordering::Release,
         );
         s.name_ptr
@@ -635,10 +634,10 @@ impl Planner {
             .map_or(std::ptr::null_mut(), |h| Box::into_raw(Box::new(h)));
         s.handler.store(handler, Ordering::Release);
         s.state.store(LIVE, Ordering::Release);
-        OwnerId {
+        Ok(OwnerId {
             slot: index,
             generation,
-        }
+        })
     }
 
     fn priority(&self, owner: OwnerId) -> Priority {
@@ -648,8 +647,8 @@ impl Planner {
     /// Elastic bytes at `location` held by live owners of priority below `priority`, less what is already ordered.
     fn reclaimable(&self, location: LocationId, priority: Priority) -> u64 {
         let l = usize::from(location.0);
-        let n = self.fresh.load(Ordering::Acquire) as usize;
-        self.slots[..n.min(self.slots.len())]
+        let n = self.used_slot_bound.load(Ordering::Acquire) as usize;
+        self.slots[..n]
             .iter()
             .filter(|s| s.live() && s.priority.load(Ordering::Acquire) < priority.0)
             .map(|s| {
@@ -669,6 +668,36 @@ impl Planner {
         }
     }
 
+    /// Pins the live generation, or releases the temporary pin if the slot was reused.
+    fn pin(&self, owner: OwnerId) -> bool {
+        let slot = self.slot(owner);
+        let mut state = slot.state.load(Ordering::Acquire);
+        loop {
+            if state & LIVE == 0 || !slot.is(owner) {
+                return false;
+            }
+            #[cfg(test)]
+            self.hooks.on_before_pin_cas(owner);
+            match slot.state.compare_exchange(
+                state,
+                state + ONE,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    #[cfg(test)]
+                    self.hooks.on_after_pin_cas(owner);
+                    if slot.is(owner) {
+                        return true;
+                    }
+                    self.unpin(owner.slot);
+                    return false;
+                }
+                Err(now) => state = now,
+            }
+        }
+    }
+
     /// Accounts `bytes` already taken from the location to `owner` (pinning its slot), as a claim.
     fn make_claim(
         self: &Arc<Self>,
@@ -678,7 +707,7 @@ impl Planner {
         elastic: bool,
     ) -> Option<Claim> {
         let s = self.slot(owner);
-        if !s.pin(owner.generation) {
+        if !self.pin(owner) {
             return None;
         }
         let l = usize::from(location.0);
@@ -767,7 +796,7 @@ impl Planner {
             });
         }
         let l = usize::from(location.0);
-        let n = (self.fresh.load(Ordering::Acquire) as usize).min(self.slots.len());
+        let n = self.used_slot_bound.load(Ordering::Acquire) as usize;
         let mut holders: Vec<(u16, u64, u32)> = (0..n)
             .filter_map(|i| {
                 let s = &self.slots[i];
@@ -788,7 +817,10 @@ impl Planner {
             let s = &self.slots[index as usize];
             let generation = s.generation.load(Ordering::Acquire);
             // Pinned while its handler is read and cloned: the slot cannot be recycled (and its handler freed) meanwhile.
-            if !s.pin(generation) {
+            if !self.pin(OwnerId {
+                slot: index,
+                generation,
+            }) {
                 continue;
             }
             let take = has.min(left);
@@ -819,10 +851,7 @@ impl Planner {
                     queued = false;
                 }
             }
-            self.unpin(OwnerId {
-                slot: index,
-                generation,
-            });
+            self.unpin(index);
             if queued {
                 left -= take;
                 orders.push(order);
@@ -898,14 +927,16 @@ impl Planner {
         if !s.is(owner) || !s.live() {
             return report;
         }
-        let packed = (u64::from(owner.slot) << 32) | u64::from(owner.generation);
-        let n = (self.fresh.load(Ordering::Acquire) as usize).min(self.slots.len());
+        let n = self.used_slot_bound.load(Ordering::Acquire) as usize;
         // Leaf owners are common; avoid allocating the adjacency list when no child exists.
         let has_child = (0..n).any(|i| {
             #[cfg(test)]
             self.record_tree_visit();
             let c = &self.slots[i];
-            c.live() && c.parent.load(Ordering::Acquire) == packed
+            let generation = c.generation.load(Ordering::Acquire);
+            c.live()
+                && c.parent() == Some(owner)
+                && c.generation.load(Ordering::Acquire) == generation
         });
         if !has_child {
             self.end_single(owner, &mut report);
@@ -919,13 +950,15 @@ impl Planner {
     }
 
     fn end_single(&self, owner: OwnerId, report: &mut LeakReport) {
-        let s = self.slot(owner);
-        if !s.is(owner) {
+        if !self.pin(owner) {
             return;
         }
-        // Take the live bit; whoever drops the last claim (or we, if none) recycles the slot.
+        let s = self.slot(owner);
+        #[cfg(test)]
+        self.hooks.on_before_owner_retire(owner);
         let before = s.state.fetch_and(!LIVE, Ordering::AcqRel);
         if before & LIVE == 0 {
+            self.unpin(owner.slot);
             return;
         }
         for (l, held) in s.held.iter().enumerate().take(self.locations.len()) {
@@ -939,9 +972,7 @@ impl Planner {
                 });
             }
         }
-        if before == LIVE {
-            self.free_slot(owner.slot);
-        }
+        self.unpin(owner.slot);
     }
 
     fn end_tree_with_graph(
@@ -964,14 +995,13 @@ impl Planner {
         stack.push((root, graph.first_child[root_idx]));
         while let Some((node, next_child)) = stack.last_mut() {
             let node_id = *node;
-            let packed = (u64::from(node_id.slot) << 32) | u64::from(node_id.generation);
             let mut descended = false;
             while *next_child != NO_SLOT {
                 let child_slot = *next_child as usize;
                 *next_child = graph.next_sibling[child_slot];
                 #[cfg(test)]
                 self.record_tree_visit();
-                if visited[child_slot] || graph.slot_parent[child_slot] != packed {
+                if visited[child_slot] || graph.slot_parent[child_slot] != Some(node_id) {
                     continue;
                 }
                 let child_id = OwnerId {
@@ -997,7 +1027,7 @@ impl Planner {
     /// Ends every live owner of `scope` (and their descendants).
     pub fn end_scope(&self, scope: Scope) -> LeakReport {
         let mut report = LeakReport::default();
-        let n = (self.fresh.load(Ordering::Acquire) as usize).min(self.slots.len());
+        let n = self.used_slot_bound.load(Ordering::Acquire) as usize;
         let has_match = (0..n).any(|i| {
             #[cfg(test)]
             self.record_tree_visit();
@@ -1016,9 +1046,9 @@ impl Planner {
         report
     }
 
-    fn unpin(&self, owner: OwnerId) {
-        if self.slot(owner).unpin_raw() {
-            self.free_slot(owner.slot);
+    fn unpin(&self, index: u32) {
+        if self.slots[index as usize].unpin_raw() {
+            self.free_slot(index);
         }
     }
 
@@ -1037,7 +1067,8 @@ impl Planner {
             drop(unsafe { Box::from_raw(h) });
         }
         s.generation.fetch_add(1, Ordering::AcqRel);
-        let _ = self.free_slots.push(index);
+        let returned = self.free_slots.push(index);
+        debug_assert!(returned, "an ended owner slot must return once");
     }
 
     pub fn snapshot(&self) -> Snapshot {
@@ -1055,7 +1086,7 @@ impl Planner {
             })
             .collect();
         let mut owners = Vec::new();
-        let n = (self.fresh.load(Ordering::Acquire) as usize).min(self.slots.len());
+        let n = self.used_slot_bound.load(Ordering::Acquire) as usize;
         for s in &self.slots[..n] {
             if !s.live() {
                 continue;
@@ -1074,7 +1105,7 @@ impl Planner {
     /// location above its baseline use, is reported.
     pub fn check_baseline(&self, baseline: &Snapshot) -> LeakReport {
         let mut report = LeakReport::default();
-        let n = (self.fresh.load(Ordering::Acquire) as usize).min(self.slots.len());
+        let n = self.used_slot_bound.load(Ordering::Acquire) as usize;
         for s in &self.slots[..n] {
             if s.live() || s.state.load(Ordering::Acquire) == 0 {
                 continue;
@@ -1280,7 +1311,7 @@ impl Drop for Claim {
     fn drop(&mut self) {
         self.planner
             .release(self.owner, self.location, self.bytes, self.elastic);
-        self.planner.unpin(self.owner);
+        self.planner.unpin(self.owner.slot);
     }
 }
 
@@ -1398,9 +1429,7 @@ impl GiveBacks {
     }
 
     fn frame(handler: GiveBackHandler, order: GiveBack) -> FrameBox {
-        let id = euhedral_hashing::hasher_api::mix_with_zero_check(
-            (u64::from(order.owner.slot) << 32) | u64::from(order.owner.generation),
-        );
+        let id = order.owner.routing_hash();
         RunnableFrame::new(id, Arc::new(move || handler(order.clone()))).into_box()
     }
 
