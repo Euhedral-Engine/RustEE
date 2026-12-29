@@ -6,6 +6,7 @@ use crate::pool::banked_lifo::cohort_admission::proof::verus::system::{
 };
 use crate::pool::banked_lifo::fast::FastHead;
 use crate::pool::banked_lifo::gate::traffic::{Entry, balance, entered, physical, rises};
+use crate::pool::banked_lifo::trusted::gate_model::HeadLoss;
 use crate::pool::banked_lifo::trusted::tags::{LatestSample, MarkObservation};
 use crate::pool::banked_lifo::word::CLOSED;
 use euhedral_weak_memory::atomic_weak::{AtomicHistory, AtomicPointsTo};
@@ -16,7 +17,8 @@ use vstd::prelude::*;
 verus! {
 
 pub(in crate::pool::banked_lifo) type Reading = (nat, u64);
-pub(in crate::pool::banked_lifo) type Loss = (Entry, Reading, Reading);
+pub(in crate::pool::banked_lifo) type Miss = (Reading, HeadLoss);
+pub(in crate::pool::banked_lifo) type Loss = (Entry, Reading, Reading, Option<HeadLoss>);
 pub(in crate::pool::banked_lifo) type Prefix = Seq<Loss>;
 pub(in crate::pool::banked_lifo) type Readers = (Prefix, Option<Entry>);
 
@@ -77,8 +79,9 @@ impl FastHead {
     #[verifier::opaque]
     pub(in crate::pool::banked_lifo) open spec fn reader_prefix(self, prefix: Prefix) -> bool {
         forall|i: int| 0 <= i < prefix.len() ==> {
-            let (entry, first, last) = #[trigger] prefix[i];
+            let (entry, first, last, loss) = #[trigger] prefix[i];
             &&& self.took_reader(entry)
+            &&& loss.is_some() ==> loss.unwrap().observed(self.tagged.loc(), first, last)
             &&& first.0 < last.0 && first.1 != last.1
             &&& i > 0 ==> prefix[i-1].2.0 <= first.0
             &&& i <= first.0
@@ -90,28 +93,31 @@ impl FastHead {
     }
 
     pub(in crate::pool::banked_lifo) proof fn reader_changed(
-        self, row: Readers, first: MarkObservation, last: Reading, view: ThreadView,
+        self, row: Readers, first: MarkObservation, last: Reading, view: ThreadView, loss: Option<HeadLoss>,
     ) -> (next: Prefix)
         requires
             self.readers(row), row.1.is_some(), minimum(row.0) <= first.element().0 < last.0,
             first.instance_id() == self.tagged.history_id(), first.element().1.word != last.1,
             observed(self.tagged.loc(), view, last.0),
+            loss.is_some() ==> loss.unwrap().observed(self.tagged.loc(), (first.element().0, first.element().1.word), last),
+            loss.is_some() ==> loss.unwrap().exited == view,
         ensures
-            next == row.0.push((row.1.unwrap(), (first.element().0, first.element().1.word), last)),
+            next == row.0.push((row.1.unwrap(), (first.element().0, first.element().1.word), last, loss)),
             self.reader_prefix(next), minimum(next) == last.0,
             observed(self.tagged.loc(), view, minimum(next)),
     {
         reveal(FastHead::reader_prefix);
         let old = row.0;
         let low = (first.element().0, first.element().1.word);
-        let next = old.push((row.1.unwrap(), low, last));
+        let next = old.push((row.1.unwrap(), low, last, loss));
         if old.len() > 0 {
             assert(old.last().1.0 < old.last().2.0);
             assert(old.len()-1 <= old.last().1.0);
         }
         assert forall|i: int| 0 <= i < next.len() implies {
-            let (entry, first, last) = #[trigger] next[i];
+            let (entry, first, last, loss) = #[trigger] next[i];
             &&& self.took_reader(entry)
+            &&& loss.is_some() ==> loss.unwrap().observed(self.tagged.loc(), first, last)
             &&& first.0 < last.0 && first.1 != last.1
             &&& i > 0 ==> next[i-1].2.0 <= first.0
             &&& i <= first.0
@@ -151,7 +157,7 @@ impl FastHead {
 /// The selector timestamps on either side of a retry must straddle a real change.
 pub(in crate::pool::banked_lifo) open spec fn changed(row: Readers, cut: nat) -> bool {
     exists|i: int| 0 <= i < row.0.len() && {
-        let (_, first, last) = #[trigger] row.0[i];
+        let (_, first, last, _) = #[trigger] row.0[i];
         cut <= first.0 < last.0 && first.1 != last.1
     }
 }
@@ -188,7 +194,7 @@ pub(in crate::pool::banked_lifo) open spec fn missing(
 
 pub(in crate::pool::banked_lifo) open spec fn ordered(row: Readers) -> bool {
     forall|i: int| 0 <= i < row.0.len() ==> {
-        let (_, first, last) = #[trigger] row.0[i];
+        let (_, first, last, _) = #[trigger] row.0[i];
         &&& i <= first.0 < last.0 && first.1 != last.1
         &&& i > 0 ==> row.0[i-1].2.0 <= first.0
     }

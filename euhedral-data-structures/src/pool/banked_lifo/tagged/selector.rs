@@ -634,6 +634,8 @@ impl TaggedHead {
                     &&& receipt@.5.single == actor_edit.incoming && receipt@.5.batch.is_none()
                     &&& receipt@.5.access == actor_edit.access
                     &&& actual != expected
+                    &&& observation@.2.weak == Some(false)
+                    &&& observation@.2.success_order == Ordering::AcqRel && observation@.2.failure_order == Some(Ordering::Acquire)
                     &&& earlier.element().0 < observation@.2.load_timestamp
                     &&& observation@.0.hist().contains_timestamp(earlier.element().0)
                     &&& observation@.0.hist().value(earlier.element().0) == expected

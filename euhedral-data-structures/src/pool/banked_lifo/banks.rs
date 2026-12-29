@@ -287,8 +287,8 @@ impl FastHead {
                             assert(fresh != expected);
                             assert(selector.element().0 < stamp.element().0);
                             self.tagged.selected_stamp(fresh, stamp, vs@);
-                            ledger.retry((selector.element().0, expected), (stamp.element().0, fresh));
-                            let next = self.reader_changed(active, selector, (stamp.element().0, fresh), vs@);
+                            ledger.retry((selector.element().0, expected), (stamp.element().0, fresh), None);
+                            let next = self.reader_changed(active, selector, (stamp.element().0, fresh), vs@, None);
                             assert(prior.is_prefix_of(next));
                             prefix = next;
                         }
@@ -481,8 +481,8 @@ impl FastHead {
                 proof! {
                     assert(admission.element().0 < sample.update.load_timestamp);
                     self.tagged.selected_stamp(confirmed, sample.stamp, after);
-                    ledger.retry((admission.element().0, word), (sample.stamp.element().0, confirmed));
-                    prefix = self.reader_changed(row@, admission, (sample.stamp.element().0, confirmed), after);
+                    ledger.retry((admission.element().0, word), (sample.stamp.element().0, confirmed), None);
+                    prefix = self.reader_changed(row@, admission, (sample.stamp.element().0, confirmed), after, None);
                     readers::carry(self.tagged.loc(), after, vs@, readers::minimum(prefix));
                 }
                 continue;
@@ -532,8 +532,9 @@ impl FastHead {
                 };
             }
             proof! {
-                ledger.retry((stamp.element().0, word), changed_at.4@.unwrap());
-                prefix = self.reader_changed(row@, stamp, changed_at.4@.unwrap(), after_change);
+                let (actual, loss) = changed_at.4@.unwrap();
+                ledger.retry((stamp.element().0, word), actual, Some(loss));
+                prefix = self.reader_changed(row@, stamp, actual, after_change, Some(loss));
                 readers::carry(self.tagged.loc(), after_change, vs@, readers::minimum(prefix));
             }
         }
@@ -543,7 +544,7 @@ impl FastHead {
         with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(stamp): Tracked<MarkObservation>,
             Tracked(seen): Tracked<SeenLink>, Ghost(read_view): Ghost<ThreadView>, Tracked(authority): Tracked<&RosterInvariant>,
             Tracked(access): Tracked<&mut RosterAccess>
-            -> result: Tracked<(Option<TaggedMutation>, ChainEditResult, TaggedActorEffect, Option<Closure>, Ghost<Option<readers::Reading>>)>
+            -> result: Tracked<(Option<TaggedMutation>, ChainEditResult, TaggedActorEffect, Option<Closure>, Ghost<Option<readers::Miss>>)>
         requires
             self.wf(), self.uses_roster(*authority), self.ready_for_pop(_reader, expected, stamp),
             self.tagged.selected(expected, stamp, old(vs)@),
@@ -555,7 +556,9 @@ impl FastHead {
             final(vs)@.contains(old(vs)@),
             changed == result@.0.is_some(),
             !changed ==> {
-                let actual = result@.4@.unwrap();
+                let (actual, loss) = result@.4@.unwrap();
+                &&& loss.entered == old(vs)@ && loss.exited == final(vs)@
+                &&& loss.observed(self.tagged.loc(), (stamp.element().0, expected), actual)
                 &&& result@.4@.is_some() && actual.1 != expected
                 &&& stamp.element().0 < actual.0
                 &&& readers::observed(self.tagged.loc(), final(vs)@, actual.0)

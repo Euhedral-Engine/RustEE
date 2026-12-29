@@ -233,8 +233,11 @@ entry into the prefix with the observed selector pair. Each pending
 count failure and each returned report checks the complete ordered
 prefix against the gate ledger. A completed tagged pop has one last
 entry. A handoff to the cohort has none. A failed validation observes
-two different selector words at increasing timestamps. The next
-pair starts no earlier than the preceding pair ended. Unless a pair
+two different selector words at increasing timestamps. After a lost
+removal comparison, the reader keeps the earlier selector and the
+word the comparison read, including the tag and slot. Both belong
+to the same selector history. The next pair starts no earlier than
+the preceding pair ended. Unless a pair
 starts at or after `c`, there are at most `c + 1` entries per
 invocation. Same-word selector samples do not justify a retry.
 

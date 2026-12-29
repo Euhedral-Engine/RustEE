@@ -491,7 +491,23 @@ pub(in crate::pool::banked_lifo) tracked struct HeadLoss {
 }
 
 impl HeadLoss {
+    /// A failed comparison reports the word it read. Both selector
+    /// observations belong to the same unmodified physical history.
+    #[verifier::opaque]
+    pub(in crate::pool::banked_lifo) open spec fn observed(
+        self, loc: CellId, first: (nat, u64), last: (nat, u64),
+    ) -> bool {
+        &&& self.during(loc, self.entered, self.exited)
+        &&& last == (self.event.load_timestamp, self.actual)
+        &&& first.0 < last.0 && first.1 != last.1
+        &&& self.before.hist().contains_timestamp(first.0)
+        &&& self.before.hist().value(first.0) == first.1
+        &&& self.before.hist().get(last.0) == Some((last.1, self.event.load_message_view))
+    }
+
     pub(in crate::pool::banked_lifo) open spec fn during(self, loc: CellId, invoked: ThreadView, returned: ThreadView) -> bool {
+        &&& self.event.weak == Some(false)
+        &&& self.event.success_order == Ordering::AcqRel && self.event.failure_order == Some(Ordering::Acquire)
         &&& self.before.loc() == loc
         &&& self.after.loc() == loc
         &&& update_fail(self.before, self.after, self.entered, self.exited, self.actual, Ordering::Acquire,

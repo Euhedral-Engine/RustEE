@@ -372,7 +372,7 @@ proof fn identify_reader_event(head: LifoHead, popped: Popped) -> (event: (Optio
     let end = log.last().1.at();
     if changed(row, 0) {
         let i = choose|i: int| 0 <= i < row.0.len() && {
-            let (_, first, last) = #[trigger] row.0[i];
+            let (_, first, last, _) = #[trigger] row.0[i];
             0 <= first.0 < last.0 && first.1 != last.1
         };
         return (None, i as nat);

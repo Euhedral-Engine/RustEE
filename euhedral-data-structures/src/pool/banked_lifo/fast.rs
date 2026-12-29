@@ -483,7 +483,7 @@ impl FastHead {
     #[verus_spec(changed =>
         with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(dependency): Tracked<Option<DependentRead<'_>>>,
             Tracked(edit): Tracked<ChainEdit>, Tracked(actor_edit): Tracked<TaggedActorEdit<'_>>, Tracked(earlier): Tracked<&MarkObservation>
-            -> replaced: Tracked<(Option<TaggedMutation>, ChainEditResult, TaggedActorEffect, Option<Closure>, Ghost<Option<(nat, u64)>>)>
+            -> replaced: Tracked<(Option<TaggedMutation>, ChainEditResult, TaggedActorEffect, Option<Closure>, Ghost<Option<super::banks::readers::Miss>>)>
         requires
             self.wf(), tag(expected) < FROZEN, slot == END || slot < self.capacity(),
             self.tagged.selected(expected, *earlier, old(vs)@),
@@ -500,7 +500,9 @@ impl FastHead {
             final(vs)@.contains(old(vs)@),
             changed == replaced@.0.is_some(),
             !changed ==> {
-                let actual = replaced@.4@.unwrap();
+                let (actual, loss) = replaced@.4@.unwrap();
+                &&& loss.entered == old(vs)@ && loss.exited == final(vs)@
+                &&& loss.observed(self.tagged.loc(), (earlier.element().0, expected), actual)
                 &&& replaced@.4@.is_some() && actual.1 != expected
                 &&& earlier.element().0 < actual.0
                 &&& super::banks::readers::observed(self.tagged.loc(), final(vs)@, actual.0)
@@ -557,7 +559,16 @@ impl FastHead {
             proof_decl! {
                 let ghost actual = (receipt.0@.2.load_timestamp, result.unwrap_err());
                 assert(receipt.0@.0.get_timestamp(vs@).is_some());
-                let tracked finished = (None, receipt.3, receipt.5, None, Ghost(Some(actual)));
+                let ghost loss = HeadLoss {
+                    actual: result.unwrap_err(), before: receipt.0@.0, after: receipt.0@.1,
+                    event: receipt.0@.2, entered: caller, exited: vs@,
+                };
+                assert(loss.observed(self.tagged.loc(), (earlier.element().0, expected), actual)) by {
+                    reveal(HeadLoss::observed);
+                    ThreadView::contains_refl(caller);
+                    ThreadView::contains_refl(vs@);
+                }
+                let tracked finished = (None, receipt.3, receipt.5, None, Ghost(Some((actual, loss))));
             }
             return {
                 proof_with! { |= Tracked(finished) }

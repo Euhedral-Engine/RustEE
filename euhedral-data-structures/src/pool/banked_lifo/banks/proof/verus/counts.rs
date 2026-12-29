@@ -7,7 +7,7 @@ use crate::pool::banked_lifo::fast::FastHead;
 use crate::pool::banked_lifo::gate::traffic::{Entry, physical, retiring};
 use crate::pool::banked_lifo::tagged::tag;
 use crate::pool::banked_lifo::trusted::gate_model::{
-    GateRefusal, SwitchAttempt, all_settled, within_call,
+    GateRefusal, HeadLoss, SwitchAttempt, all_settled, within_call,
 };
 use crate::pool::banked_lifo::trusted::refs_history::CountObservation;
 use crate::pool::banked_lifo::trusted::tags::{LatestSample, MarkObservation, covers_updates};
@@ -68,14 +68,16 @@ impl Ledger {
         self.arrivals = (self.arrivals.0, Some(entry));
     }
 
-    pub(in crate::pool::banked_lifo) proof fn retry(tracked &mut self, first: Reading, last: Reading)
+    pub(in crate::pool::banked_lifo) proof fn retry(
+        tracked &mut self, first: Reading, last: Reading, loss: Option<HeadLoss>,
+    )
         requires old(self).arrivals.1.is_some(), first.0 < last.0, first.1 != last.1,
         ensures
-            final(self).arrivals == (old(self).arrivals.0.push((old(self).arrivals.1.unwrap(), first, last)), None),
+            final(self).arrivals == (old(self).arrivals.0.push((old(self).arrivals.1.unwrap(), first, last, loss)), None),
             final(self).visits == old(self).visits,
             final(self).rows == old(self).rows, final(self).totals == old(self).totals,
     {
-        self.arrivals = (self.arrivals.0.push((self.arrivals.1.unwrap(), first, last)), None);
+        self.arrivals = (self.arrivals.0.push((self.arrivals.1.unwrap(), first, last, loss)), None);
     }
 
     pub(in crate::pool::banked_lifo) open spec fn exact(self, raw: Seq<Seq<Raw>>) -> bool {
