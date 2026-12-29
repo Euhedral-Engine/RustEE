@@ -1762,8 +1762,8 @@ pub(super) fn scoped_pop_returns_the_last_successful_push(
     ensures
         out.0.is_ok() == (install@.0 > 0),
         install@.0 <= 2,
-        install@.0 == 2 ==> out.1.0.is_some(),
-        out.1.0.is_some() ==> out.1 == if install@.0 == 0 {
+        out.1.0.is_some(),
+        out.1 == if install@.0 == 0 {
             (Some(top.2), Some(bottom.2), None)
         } else if install@.0 == 1 || install@.1 > 0 {
             (Some(incoming), Some(top.2), Some(bottom.2))
@@ -1825,55 +1825,72 @@ pub(super) fn a_push_can_overtake_an_admitted_pop(
         } else { (0nat, 0nat, 0u64) };
         assert(accepted.is_ok() == (installed.revision > 0));
         assert(installed.revision <= 2);
+        // A miss needs an empty available order at the actual sample.
+        // A push alone can only extend the initial pair.
+        if first.is_none() {
+            assert(taken.edits == 0 && taken.orders[0].len() == 0);
+            assert(both.observation().revision == both.observation().edits);
+            assert(taken.revision <= 1);
+            assert(group.observation().orders[0] =~= seq![top.0 as u32, bottom.0 as u32]);
+            if taken.revision == 0 {
+                assert(taken.orders == group.observation().orders);
+            } else {
+                assert(installed.revision == 1);
+                assert(installed.prior == group.observation().orders);
+                assert(installed.prior.dom().contains(0nat) && installed.orders.dom().contains(0nat));
+                assert(installed.orders[0].drop_first() == installed.prior[0]);
+                assert(taken.orders == installed.orders);
+            }
+            assert(false);
+        }
+        assert(first.is_some());
         if installed.revision == 2 {
             assert(first.is_some() && taken.revision == 1);
         }
         let ghost takes_push = installed.revision == 1 || installed.reserved_prefix > 0;
-        if first.is_some() {
-            assert forall |entry: (nat, nat, u64)|
-                #[trigger] tally(live, (0, Some(entry))) == tally(initial, (0, Some(entry)))
-                    + (if accepted.is_ok() && entry == fresh { 1int } else { 0int })
-                    - (if entry == actual { 1int } else { 0int }) by {
-                let key = (0nat, Some(entry));
-                assert(tally(live, key) == both.balance()(key));
-                assert(both.balance()(key) == joined.balance()(key) + writer.changes()(key));
-            }
-            if installed.revision == 1 {
-                // The push edits first. Admission then takes one from this
-                // three-entry class, leaving the original pair available.
-                assert(taken.revision == 2 && installed.prior == group.observation().orders);
-                assert(installed.prior.dom().contains(0nat) && installed.orders.dom().contains(0nat));
-                assert(installed.prior[0].contains(top.0 as u32));
-                assert(installed.prior[0].contains(bottom.0 as u32));
-                assert(installed.orders[0].drop_first() == installed.prior[0]);
-                assert(remaining.order(0) == taken.orders[0]);
-                assert(remaining.order(0) =~= seq![top.0 as u32, bottom.0 as u32]);
-                assert(!remaining.order(0).contains(slot));
-            } else {
-                assert(taken.revision == 1);
-                assert(taken.prior[0] =~= seq![top.0 as u32, bottom.0 as u32]);
-                assert(taken.orders[0] =~= seq![bottom.0 as u32]);
-                if accepted.is_ok() {
-                    assert(installed.prior[0] =~= seq![bottom.0 as u32]);
-                    assert(installed.orders[0].len() == 2);
-                    assert(installed.orders[0].drop_first() == installed.prior[0]);
-                    assert(installed.orders[0].drop_first()[0] == bottom.0 as u32);
-                    assert(installed.orders[0][1] == bottom.0 as u32);
-                    assert(installed.prior[0].contains(bottom.0 as u32));
-                    assert(slot != bottom.0 as u32);
-                    assert(remaining.order(0) == installed.orders[0]);
-                    if installed.reserved_prefix > 0 {
-                        assert(installed.orders[0][0] != slot);
-                        assert(!installed.orders[0].contains(slot));
-                    }
-                } else {
-                    assert(accepted == Err(incoming));
-                    assert(remaining.order(0) =~= seq![bottom.0 as u32]);
-                    assert(!remaining.order(0).contains(top.0 as u32));
-                }
-            }
-            assert(remaining.class_count(0) == if accepted.is_ok() { 2nat } else { 1nat });
+        assert forall |entry: (nat, nat, u64)|
+            #[trigger] tally(live, (0, Some(entry))) == tally(initial, (0, Some(entry)))
+                + (if accepted.is_ok() && entry == fresh { 1int } else { 0int })
+                - (if entry == actual { 1int } else { 0int }) by {
+            let key = (0nat, Some(entry));
+            assert(tally(live, key) == both.balance()(key));
+            assert(both.balance()(key) == joined.balance()(key) + writer.changes()(key));
         }
+        if installed.revision == 1 {
+            // The push edits first. Admission then takes one from this
+            // three-entry class, leaving the original pair available.
+            assert(taken.revision == 2 && installed.prior == group.observation().orders);
+            assert(installed.prior.dom().contains(0nat) && installed.orders.dom().contains(0nat));
+            assert(installed.prior[0].contains(top.0 as u32));
+            assert(installed.prior[0].contains(bottom.0 as u32));
+            assert(installed.orders[0].drop_first() == installed.prior[0]);
+            assert(remaining.order(0) == taken.orders[0]);
+            assert(remaining.order(0) =~= seq![top.0 as u32, bottom.0 as u32]);
+            assert(!remaining.order(0).contains(slot));
+        } else {
+            assert(taken.revision == 1);
+            assert(taken.prior[0] =~= seq![top.0 as u32, bottom.0 as u32]);
+            assert(taken.orders[0] =~= seq![bottom.0 as u32]);
+            if accepted.is_ok() {
+                assert(installed.prior[0] =~= seq![bottom.0 as u32]);
+                assert(installed.orders[0].len() == 2);
+                assert(installed.orders[0].drop_first() == installed.prior[0]);
+                assert(installed.orders[0].drop_first()[0] == bottom.0 as u32);
+                assert(installed.orders[0][1] == bottom.0 as u32);
+                assert(installed.prior[0].contains(bottom.0 as u32));
+                assert(slot != bottom.0 as u32);
+                assert(remaining.order(0) == installed.orders[0]);
+                if installed.reserved_prefix > 0 {
+                    assert(installed.orders[0][0] != slot);
+                    assert(!installed.orders[0].contains(slot));
+                }
+            } else {
+                assert(accepted == Err(incoming));
+                assert(remaining.order(0) =~= seq![bottom.0 as u32]);
+                assert(!remaining.order(0).contains(top.0 as u32));
+            }
+        }
+        assert(remaining.class_count(0) == if accepted.is_ok() { 2nat } else { 1nat });
         let ghost before = startup;
         let tracked rights = pool.issue_return_rights(base, &mut startup, 2);
         pool.ready_after_update(cap, base, view@, before, startup);
@@ -1884,54 +1901,52 @@ pub(super) fn a_push_can_overtake_an_admitted_pop(
         pool.pop(0)
     };
     proof_decl! {
-        if first.is_some() {
-            assert(second.is_some());
-            assert(remaining.ordered(0));
-            if accepted.is_err() {
-                assert(!remaining.class_slots(0).contains(top.0));
-                assert(tally(live, (0, Some(top))) == 0);
-                assert(actual == top);
-                assert(first == Some(top.2));
-                assert(tally(live, (0, Some(bottom))) == 1);
-                assert(remaining.order(0)[0] == bottom.0 as u32);
-                assert(second_receipt.entry.unwrap().slot() == bottom.0 as u32);
-                assert(live[bottom.0] == (bottom.1, 0nat, bottom.2));
-                assert(second_receipt.entry.unwrap().stamp() == bottom.1);
-                assert(second == Some(bottom.2));
-                assert(access.order(0).len() == 0);
-                assert(access.class_count(0) == 0);
+        assert(second.is_some());
+        assert(remaining.ordered(0));
+        if accepted.is_err() {
+            assert(!remaining.class_slots(0).contains(top.0));
+            assert(tally(live, (0, Some(top))) == 0);
+            assert(actual == top);
+            assert(first == Some(top.2));
+            assert(tally(live, (0, Some(bottom))) == 1);
+            assert(remaining.order(0)[0] == bottom.0 as u32);
+            assert(second_receipt.entry.unwrap().slot() == bottom.0 as u32);
+            assert(live[bottom.0] == (bottom.1, 0nat, bottom.2));
+            assert(second_receipt.entry.unwrap().stamp() == bottom.1);
+            assert(second == Some(bottom.2));
+            assert(access.order(0).len() == 0);
+            assert(access.class_count(0) == 0);
+        } else {
+            if takes_push {
+                assert(!remaining.class_slots(0).contains(slot as nat));
+                assert(tally(live, (0, Some(fresh))) == 0);
+                assert(actual == fresh);
+                assert(tally(live, (0, Some(top))) == 1);
+                assert(remaining.class_slots(0).contains(top.0));
+                assert(remaining.order(0).contains(top.0 as u32));
+                assert(remaining.order(0)[0] == top.0 as u32);
+                assert(second_receipt.entry.unwrap().stamp() == top.1);
+                assert(second == Some(top.2));
             } else {
-                if takes_push {
-                    assert(!remaining.class_slots(0).contains(slot as nat));
-                    assert(tally(live, (0, Some(fresh))) == 0);
-                    assert(actual == fresh);
+                assert(installed.orders[0][0] == slot);
+                if actual != top {
                     assert(tally(live, (0, Some(top))) == 1);
                     assert(remaining.class_slots(0).contains(top.0));
                     assert(remaining.order(0).contains(top.0 as u32));
-                    assert(remaining.order(0)[0] == top.0 as u32);
-                    assert(second_receipt.entry.unwrap().stamp() == top.1);
-                    assert(second == Some(top.2));
-                } else {
-                    assert(installed.orders[0][0] == slot);
-                    if actual != top {
-                        assert(tally(live, (0, Some(top))) == 1);
-                        assert(remaining.class_slots(0).contains(top.0));
-                        assert(remaining.order(0).contains(top.0 as u32));
-                        assert(top.0 == slot as nat);
-                        // Recycling the same physical slot cannot keep the older stamp.
-                        assert(writer.changes()((0, Some(fresh))) == 1);
-                        assert(top.1 < joined.first_stamp());
-                        assert(both.balance()((0, Some(top))) == 0);
-                        assert(false);
-                    }
-                    assert(tally(live, (0, Some(fresh))) == 1);
-                    assert(second_receipt.entry.unwrap().stamp() == fresh.1);
-                    assert(second == Some(incoming));
+                    assert(top.0 == slot as nat);
+                    // Recycling the same physical slot cannot keep the older stamp.
+                    assert(writer.changes()((0, Some(fresh))) == 1);
+                    assert(top.1 < joined.first_stamp());
+                    assert(both.balance()((0, Some(top))) == 0);
+                    assert(false);
                 }
-                assert(removed.entry.unwrap().stamp() == if takes_push { fresh.1 } else { top.1 });
-                assert(tally(live, (0, Some(bottom))) == 1);
-                assert(access.order(0) =~= seq![bottom.0 as u32]);
+                assert(tally(live, (0, Some(fresh))) == 1);
+                assert(second_receipt.entry.unwrap().stamp() == fresh.1);
+                assert(second == Some(incoming));
             }
+            assert(removed.entry.unwrap().stamp() == if takes_push { fresh.1 } else { top.1 });
+            assert(tally(live, (0, Some(bottom))) == 1);
+            assert(access.order(0) =~= seq![bottom.0 as u32]);
         }
         let tracked last_receipt;
     }
@@ -1940,15 +1955,13 @@ pub(super) fn a_push_can_overtake_an_admitted_pop(
         pool.pop(0)
     };
     proof! {
-        if first.is_some() {
-            if accepted.is_ok() {
-                assert(last == Some(bottom.2));
-                assert(last_receipt.entry.unwrap().stamp() == bottom.1);
-            } else {
-                assert(last.is_none());
-            }
-            assert(access.order(0).len() == 0);
+        if accepted.is_ok() {
+            assert(last == Some(bottom.2));
+            assert(last_receipt.entry.unwrap().stamp() == bottom.1);
+        } else {
+            assert(last.is_none());
         }
+        assert(access.order(0).len() == 0);
     }
     proof_decl! { let ghost edit = (installed.revision, installed.reserved_prefix); }
     proof_with! { |= Ghost(edit) }
