@@ -181,8 +181,12 @@ impl ScratchArena {
     ///
     /// # Panics
     ///
-    /// Panics if the arena's return metadata cannot be reserved.
+    /// Panics if the last byte has no representable address or return metadata cannot be reserved.
     pub fn new(base: u64, bytes: u64, claim: Claim) -> Arc<Self> {
+        assert!(
+            base.checked_add(bytes.saturating_sub(1)).is_some(),
+            "scratch arena range at {base:#x} with {bytes} bytes exceeds u64"
+        );
         let entries = usize::try_from((bytes / SCRATCH_MIN).max(1))
             .expect("scratch arena entry count does not fit in usize");
         let classes = SizeClassPool::with_max_entries(entries).unwrap_or_else(|error| {
