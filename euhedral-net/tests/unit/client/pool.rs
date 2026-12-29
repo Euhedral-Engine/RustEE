@@ -1372,3 +1372,17 @@ fn a_foreign_waiter_id_leaves_both_pools_unchanged() {
     assert_eq!(first.cancel_waiter(first_id), Some(101));
     assert_eq!(second.cancel_waiter(second_id), Some(202));
 }
+
+#[test]
+fn the_pool_issuer_counter_never_reuses_an_id_after_exhaustion() {
+    use super::next_pool_id;
+    use std::sync::atomic::AtomicU64;
+
+    let counter = AtomicU64::new(u64::MAX - 1);
+    assert_eq!(next_pool_id(&counter), u64::MAX - 1);
+    assert_eq!(next_pool_id(&counter), u64::MAX);
+
+    for _ in 0..2 {
+        assert!(std::panic::catch_unwind(|| next_pool_id(&counter)).is_err());
+    }
+}
