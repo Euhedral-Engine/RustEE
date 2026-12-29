@@ -2206,3 +2206,320 @@ pub(super) fn a_push_can_overtake_an_admitted_pop(
     proof_with! { |= Ghost(edit) }
     (accepted, (first, second, last))
 }
+
+/// One pop and one whole-class drain race without a writer. If the pop
+/// reserves first, it takes the top and the callback gets the suffix. If
+/// the drain reserves first, the callback gets everything. Joining the
+/// workers also accounts for the original stamps of equal-valued entries.
+#[verus_verify(spinoff_prover)]
+#[verus_spec(result =>
+    with Ghost(cap): Ghost<usize>, Ghost(base): Ghost<int>, Tracked(current): Tracked<ViewSeen>,
+        Tracked(start): Tracked<SizeClassPoolInitial>, Tracked(held): Tracked<SizeClassPoolAccess>
+        -> delivered: Ghost<Seq<u64>>
+    requires
+        class < CLASSES, pool.ready(cap, base, current@, start), pool.can_issue_credit(base, start),
+        held.valid(), held.private(), held.vault_id() == pool.vault_id(),
+        held.roster_id() == pool.slot_actor_id(), held.classes() == CLASSES as nat,
+        held.capacity() == pool.slots(),
+        held.class_count(class as nat) > 0 ==> held.ordered(class as nat),
+    ensures
+        delivered@.len() + (result.is_some() as int) == held.class_count(class as nat),
+        result matches Some(item) ==> {
+            let slot = held.order(class as nat)[0] as nat;
+            &&& held.live_entries().dom().contains(slot)
+            &&& held.live_entries()[slot].2 == item
+        },
+        forall|i: int| 0 <= i < held.order(class as nat).len() ==>
+            held.live_entries().dom().contains((#[trigger] held.order(class as nat)[i]) as nat),
+        forall|i: int| 0 <= i < delivered@.len() ==>
+            #[trigger] delivered@[i] == held.live_entries()[
+                held.order(class as nat)[i + (result.is_some() as int)] as nat
+            ].2,
+)]
+pub(super) fn a_pop_and_a_drain_share_the_original_class<const CLASSES: usize>(
+    pool: &SizeClassPool<CLASSES>,
+    class: usize,
+) -> Option<u64> {
+    proof_decl! {
+        let ghost c = class as nat;
+        let ghost initial = held.live_entries();
+        let ghost order = held.order(c);
+        let tracked mut startup = start;
+        let tracked mut view = current;
+        let tracked mut peer = current;
+        let ghost before = startup;
+        let tracked rights = pool.issue_return_rights(base, &mut startup, 1);
+        pool.ready_after_update(cap, base, view@, before, startup);
+        let ghost before = startup;
+        let tracked all = pool.issue_return_rights(base, &mut startup, pool.slots());
+        pool.ready_after_update(cap, base, view@, before, startup);
+        let tracked (group, mut reader) = held.start_scope().fork();
+        let tracked (group, mut drainer) = group.fork();
+        let tracked popped;
+        let tracked batch;
+    }
+    let result = {
+        proof_with! {
+            Ghost(cap), Ghost(base), Tracked(&mut view), Tracked(&startup),
+            Tracked(&mut reader), Tracked(rights) => Tracked(popped)
+        }
+        pool.pop(class)
+    };
+    let sink = verus_exec_expr! { |_v: u64| {} };
+    {
+        proof_with! {
+            Ghost(cap), Ghost(base), Tracked(&mut peer), Tracked(&startup),
+            Tracked(&mut drainer), Tracked(all) => Tracked(batch)
+        }
+        pool.drain_class(class, sink);
+    }
+    proof_decl! {
+        let ghost read = reader.observation();
+        let ghost drain = drainer.observation();
+        let ghost count = batch.order.len();
+        let ghost offset = result.is_some() as int;
+        let tracked joined = group.join(drainer);
+        let tracked both = joined.join(reader);
+        let tracked after = both.finish();
+        let ghost live = after.live_entries();
+        let ghost last = both.observation();
+        assert(group.observation().orders[c] == order);
+        assert(joined.observation().orders == drain.orders);
+        assert(last.revision == read.edits + drain.edits);
+        assert(last.revision >= read.revision && last.revision >= drain.revision);
+        assert(read.edits == offset);
+        assert(drain.edits == if count == 0 { 0nat } else { 1nat });
+        assert(drain.orders.dom().contains(c) && drain.orders[c].len() == 0);
+        if result.is_some() {
+            if count > 0 {
+                assert(read.author != drain.author);
+                assert(read.revision != drain.revision);
+                if drain.revision == 1 {
+                    assert(read.revision == 2 && read.prior == drain.orders);
+                    assert(false);
+                }
+                assert(read.revision == 1 && drain.revision == 2);
+                assert(drain.prior == read.orders);
+                assert(batch.order == read.orders[c]);
+            } else {
+                assert(read.revision == 1);
+                if drain.revision == 0 {
+                    assert(drain.orders == read.prior);
+                    assert(false);
+                }
+                assert(read.orders == drain.orders);
+                assert(batch.order =~= read.orders[c]);
+            }
+            assert(read.prior[c] == order);
+            assert(order.len() > 0 && batch.order == order.drop_first());
+        } else {
+            if count > 0 {
+                assert(drain.revision == 1);
+                assert(drain.prior[c] == order);
+            } else {
+                assert(drain.revision == 0 && drain.orders[c] == order);
+            }
+            assert(batch.order =~= order);
+        }
+        assert(after.order(c).len() == 0);
+        assert(order.len() == count + offset);
+        assert(both.balance()((c, None)) == held.class_count(c) - count - offset);
+        assert(tally(live, (c, None)) == both.balance()((c, None)));
+        assert(after.class_count(c) == both.balance()((c, None)));
+        if held.class_count(c) > 0 {
+            assert(held.ordered(c));
+            assert(held.class_count(c) == order.len());
+        }
+        assert(both.balance()((c, None)) == 0);
+        assert(after.class_count(c) == 0);
+        after.class_count_zero_iff_empty(c);
+        assert(after.class_slots(c).is_empty());
+        let ghost taken = if result.is_some() {
+            (popped.entry.unwrap().slot() as nat, popped.entry.unwrap().stamp(), result.unwrap())
+        } else { (0nat, 0nat, 0u64) };
+        assert forall|entry: (nat, nat, u64)|
+            #[trigger] tally(live, (c, Some(entry))) == tally(initial, (c, Some(entry)))
+                - (if result.is_some() && entry == taken { 1int } else { 0int })
+                - (if batch.entries.dom().contains(entry.0)
+                    && batch.entries[entry.0].stamp() == entry.1
+                    && batch.entries[entry.0].value() == entry.2 { 1int } else { 0int }) by {
+            let key = (c, Some(entry));
+            assert(tally(live, key) == both.balance()(key));
+            assert(both.balance()(key) == joined.balance()(key) + reader.changes()(key));
+            assert(joined.balance()(key) == group.balance()(key) + drainer.changes()(key));
+        }
+        if result.is_some() {
+            assert(tally(live, (c, Some(taken))) >= 0);
+            assert(tally(initial, (c, Some(taken))) == 1);
+            assert(tally(live, (c, Some(taken))) == 0);
+            assert(held.class_slots(c).contains(taken.0));
+            assert(order.contains(taken.0 as u32));
+            if batch.entries.dom().contains(taken.0) {
+                let e = batch.entries[taken.0];
+                let other = (taken.0, e.stamp(), e.value());
+                assert(tally(live, (c, Some(other))) >= 0);
+                assert(tally(initial, (c, Some(other))) == 1);
+                assert(other == taken);
+                assert(false);
+            }
+            assert(!batch.entries.dom().contains(taken.0));
+            assert(!batch.order.contains(taken.0 as u32));
+            let i = choose|i: int| 0 <= i < order.len() && order[i] == taken.0 as u32;
+            if i > 0 {
+                assert(batch.order[i - 1] == taken.0 as u32);
+                assert(batch.order.contains(taken.0 as u32));
+            }
+            assert(order[0] as nat == taken.0);
+            assert(result == Some(initial[order[0] as nat].2));
+            assert(popped.entry.unwrap().stamp() == initial[order[0] as nat].0);
+        }
+        assert forall|i: int| 0 <= i < count implies {
+            let slot = order[i + offset] as nat;
+            &&& initial.dom().contains(slot)
+            &&& initial[slot].0 == batch.entries[slot].stamp()
+            &&& initial[slot].1 == c
+            &&& #[trigger] batch.delivered[i] == initial[slot].2
+        } by {
+            assert(batch.order[i] == order[i + offset]);
+            let slot = batch.order[i] as nat;
+            let item = batch.entries[slot];
+            assert(batch.entries.dom().contains(slot));
+            assert(item.value() == batch.delivered[i]);
+            let entry = (slot, item.stamp(), item.value());
+            assert(tally(live, (c, Some(entry))) >= 0);
+            assert(tally(initial, (c, Some(entry))) == 1);
+        }
+        let ghost values = batch.delivered;
+        assert forall|i: int| 0 <= i < order.len() implies
+            initial.dom().contains((#[trigger] order[i]) as nat) by {
+            if i >= offset {
+                assert(0 <= i - offset < count);
+                assert(batch.delivered[i - offset] == initial[order[i] as nat].2);
+            } else {
+                assert(order[0] as nat == taken.0);
+                assert(tally(initial, (c, Some(taken))) == 1);
+            }
+        }
+        assert forall|i: int| 0 <= i < values.len() implies
+            #[trigger] values[i] == initial[order[i + offset] as nat].2 by {
+            assert(batch.delivered[i] == initial[order[i + offset] as nat].2);
+        }
+    }
+    proof_with! { |= Ghost(values) }
+    result
+}
+
+/// Seed a new class with any sequence that fits, then race an independent
+/// pop against a full drain. The pop followed by every callback is the
+/// reverse of the input. No distinctness assumption applies to the values.
+#[verus_verify(spinoff_prover)]
+#[verus_spec(item =>
+    with Ghost(base): Ghost<int>, Tracked(initial): Tracked<ViewSeen>
+        -> delivered: Ghost<Seq<u64>>
+    requires values@.len() <= SizeClassPool::<1>::DEFAULT_MAX_ENTRIES,
+    ensures
+        values@.len() == (item.is_some() as int) + delivered@.len(),
+        item matches Some(x) ==> values@.len() > 0 && x == values@[values@.len() - 1],
+        forall|i: int| 0 <= i < delivered@.len() ==>
+            #[trigger] delivered@[i] == values@[delivered@.len() - 1 - i],
+)]
+pub(super) fn shared_withdrawals_reverse_the_input(values: &[u64]) -> Option<u64> {
+    proof_decl! { let tracked created; }
+    let pool = {
+        proof_with! { Ghost(base), Tracked(initial) => Tracked(created) }
+        SizeClassPool::<1>::new()
+    };
+    proof_decl! {
+        let ghost cap = SizeClassPool::<1>::DEFAULT_MAX_ENTRIES;
+        let tracked (mut view, mut startup) = created;
+        pool.project_started(cap, base, view@, startup);
+        let ghost before = startup;
+        let tracked mut access = startup.take_access();
+        pool.ready_after_take_access(cap, base, view@, before, startup);
+        assert(access.class_slots(0) =~= Set::empty());
+        access.class_count_zero_iff_empty(0);
+    }
+    let mut i = 0usize;
+    #[verus_spec(
+        invariant
+            i <= values@.len() <= cap,
+            pool.slots() == cap,
+            pool.ready(cap, base, view@, startup), pool.can_issue_credit(base, startup),
+            startup.credit_calls() == i,
+            access.valid(), access.private(), access.classes() == 1,
+            access.vault_id() == pool.vault_id(), access.roster_id() == pool.slot_actor_id(),
+            access.capacity() == pool.slots(), access.class_count(0) == i,
+            i > 0 ==> access.ordered(0),
+            forall|j: int| 0 <= j < i ==> {
+                let slot = (#[trigger] access.order(0)[j]) as nat;
+                &&& access.live_entries().dom().contains(slot)
+                &&& access.live_entries()[slot].2 == values@[i - 1 - j]
+            },
+        decreases values@.len() - i
+    )]
+    while i < values.len() {
+        proof_decl! {
+            let ghost before = startup;
+            let tracked call = pool.issue_credit(base, &mut startup, CreditRequest::Reserve);
+            pool.ready_after_update(cap, base, view@, before, startup);
+            let ghost prior = access;
+            let tracked receipt;
+        }
+        let accepted = {
+            proof_with! {
+                Ghost(cap), Ghost(base), Tracked(&mut view), Tracked(&startup),
+                Tracked(&mut access), Tracked(call) => Tracked(receipt)
+            }
+            pool.push(0, values[i])
+        };
+        proof! {
+            if accepted.is_err() {
+                pool.refusal_bound(base, &startup, receipt.credit.tracked_borrow());
+                assert(false);
+            }
+            assert(accepted == Ok(()));
+            let slot = receipt.slot.unwrap();
+            assert(access.order(0) == seq![slot] + prior.order(0));
+            assert(access.class_count(0) == i + 1);
+            assert forall|j: int| 0 <= j <= i implies {
+                let key = (#[trigger] access.order(0)[j]) as nat;
+                &&& access.live_entries().dom().contains(key)
+                &&& access.live_entries()[key].2 == values@[i - j]
+            } by {
+                if j > 0 {
+                    let key = access.order(0)[j] as nat;
+                    assert(key == prior.order(0)[j - 1] as nat);
+                    assert(prior.live_entries().dom().contains(key));
+                    assert(key != slot as nat);
+                }
+            }
+        }
+        i += 1;
+    }
+    proof_decl! {
+        let ghost before = access;
+        let ghost callbacks;
+    }
+    let item = {
+        proof_with! {
+            Ghost(cap), Ghost(base), Tracked(view), Tracked(startup), Tracked(access) => Ghost(callbacks)
+        }
+        a_pop_and_a_drain_share_the_original_class(&pool, 0)
+    };
+    proof! {
+        let offset = item.is_some() as int;
+        assert(values@.len() == offset + callbacks.len());
+        if item.is_some() {
+            assert(before.live_entries()[before.order(0)[0] as nat].2 == values@[values@.len() - 1]);
+            assert(item == Some(values@[values@.len() - 1]));
+        }
+        assert forall|j: int| 0 <= j < callbacks.len() implies
+            #[trigger] callbacks[j] == values@[callbacks.len() - 1 - j] by {
+            let slot = before.order(0)[j + offset] as nat;
+            assert(callbacks[j] == before.live_entries()[slot].2);
+            assert(before.live_entries()[slot].2 == values@[values@.len() - 1 - (j + offset)]);
+        }
+    }
+    proof_with! { |= Ghost(callbacks) }
+    item
+}
