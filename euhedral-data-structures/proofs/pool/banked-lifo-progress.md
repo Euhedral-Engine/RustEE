@@ -389,13 +389,15 @@ is at most the revision sampled under the word permission. A terminal
 miss still covers the retries. A winning claim strictly exceeds their
 count because it includes the winning edit.
 
-For the record bitmap, each of the two retry paths also checks the
-actual sampled revision against the grants held by that inventory.
-The word can retry at most `2*N*(5*C + 3 + 4*N)` times by the last
-checked loss, including when the worker never returns. The count and
+Both bitmaps check the actual sampled revision against the grants
+held by that inventory on each of the two retry paths.
+Let `N` count all invocations entered in the same catalog by the
+read at the last checked loss, and let `C` be capacity. One scan
+can retry that word at most `2*N*(5*C + 3 + 4*N)` times through
+that loss, including when the call never returns. The count and
 its catalog totals travel with the last physical conflict through
-the rest of that word's scan. Epoch allocations still use the
-complete-history argument below.
+the rest of that word's scan. This bound needs no history supplied
+by the caller.
 
 Apply the [invocation bound](../../src/pool/banked_lifo/cohort_admission/proof/verus/execution.rs)
 to each prefix with `n = W + d`. Even a worker waiting inside a scan can
@@ -562,7 +564,7 @@ catalog permits one initial binding per head and bounds `S` by `C`.
 Thus more than `9 * C + 2 + 8 * (W + d)` changes force more than `d`
 responses without a separate startup parameter.
 
-## Cohort losses on one worker
+## Cohort losses in one invocation
 
 A successful cohort root comparison for push, admission, drain, removal
 or clear changes the encoded pair of available count and record index.
@@ -584,7 +586,7 @@ losses charged to the cohort word. A newly failed push can pause
 before the next prefix check. The completed push includes all losses
 in the prefix checked before its final attempt.
 
-## Record reservations and responses
+## Record and epoch reservations
 
 [Dispatch](../../src/pool/banked_lifo/verus/slot_actors.rs) assigns one
 allocation position to each invocation entering the stack. The position
@@ -594,8 +596,10 @@ A bitmap miss inside a retry loop returns the grant before the
 next attempt. Every retry that retains a charge must account for a distinct
 cohort change. A pending or final attempt needs one more position.
 
-Let `N = W + d`. Each worker can therefore use at most `5*C + 3 + 4*N`
-positions. Each [successful record claim](../../src/pool/banked_lifo/free_ids/verus/inventory/proposal_operations.rs)
+At each catalog read, `N` is the sum of unfinished calls and
+recorded responses. With width at most `W` and at most `d`
+responses, `N <= W + d`. Each dispatched invocation can use at
+most `5*C + 3 + 4*N` positions. Each [successful record claim](../../src/pool/banked_lifo/free_ids/verus/inventory/proposal_operations.rs)
 moves one grant into the inventory. A worker paused before its comparison
 can hold a grant without yet adding a claim. A miss can return that grant,
 but a successful claim leaves it with the inventory even after rejection,
@@ -618,8 +622,39 @@ For example, at capacity 70, with at most two pending calls, more
 than 4,102 attempts imply more than three responses by the read.
 The retained pop checks the same bound before each retry attempt.
 Its earlier admission loop has a separate root-loss bound. These
-bounds apply to one worker at a time. Several workers can all lose
-to a single successful comparison.
+bounds apply to one dispatched invocation at a time. Several calls
+can all lose to a single successful comparison. A thread can make
+many calls, including nested ones. The response thresholds here
+and in the epoch example include earlier or unrelated responses in
+the same catalog. They do not require four new completions during
+the push.
+
+A push that reads the empty encoding and reserves a record also
+[claims an epoch](../../src/pool/banked_lifo/epoch_allocate.rs).
+Its position supplies one grant for each inventory. If the record
+scan misses, the worker can refund both grants. After claiming the
+record it carries the epoch grant through every failed scan and
+spends it once at the successful bitmap comparison. A push into a
+nonempty cohort and a pop never spend their epoch grants. If a
+second push wins the head comparison, the losing proposal still
+counts in both inventories. A stalled worker can hold an unused
+grant or leave an occupied position behind.
+
+The epoch inventory therefore satisfies the same revision bound
+as the record inventory. Consecutive failed scans cover disjoint
+revision intervals, so one epoch loop can miss at most
+`2*N*(5*C + 3 + 4*N)` times by its last checked loss. This prefix
+bound holds before the push installs a head or returns. In the
+[free-index client](../../tests/unit/pool/free_index_stack/public_clients.rs)
+a completed push exposes each attempt's empty observation and
+candidate publication. When both occurred, its receipt identifies
+the epoch claim and whether that candidate won. At capacity 70,
+more than 3,730 failed scans in one such attempt with at most two
+outstanding calls require at least four responses at the last scan
+check. The client checks this implication without requiring rollover
+or contention on a fresh stack. The epoch observation and the
+earlier record observation are separate. Never add measurements
+from different reads or different heads.
 
 ## From changing words to completed operations
 

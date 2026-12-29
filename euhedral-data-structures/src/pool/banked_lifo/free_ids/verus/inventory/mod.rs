@@ -5,7 +5,7 @@ use core::sync::atomic::Ordering;
 
 use crate::pool::banked_lifo::trusted::lemma_len_subset;
 use crate::pool::banked_lifo::trusted::slot_actors::{
-    RecordGrant, SlotActorCatalog, TransferCounts, claim_limit, slot_actors,
+    EpochGrant, RecordGrant, SlotActorCatalog, TransferCounts, claim_limit, slot_actors,
 };
 use euhedral_weak_memory::atomic_weak::{
     AtomicPointsTo, UpdateData, group_view_history, update_success,
@@ -569,10 +569,10 @@ verus! {
 
 type AnchorBudget = (InstanceId, int, InstanceId);
 type ProposalRegistry = (InstanceId, InstanceId, InstanceId);
-type InventoryKey = (InstanceId, nat, Seq<CellId>, Option<AnchorBudget>, Option<ProposalRegistry>);
+type InventoryKey = (InstanceId, nat, Seq<CellId>, Option<AnchorBudget>, Option<ProposalRegistry>, InstanceId);
 type InventoryState = (
     bitmap_inventory::current,
-    ((Option<EpochAnchors>, Option<ProposalState>), (Map<nat, RejectedHandoff>, Option<RecordGrant>)),
+    ((Option<EpochAnchors>, Option<ProposalState>), (Map<nat, RejectedHandoff>, (Option<RecordGrant>, Option<EpochGrant>))),
 );
 
 /// The reverse direction matters at a missed scan. No occupied generation
@@ -607,9 +607,9 @@ impl InvariantPredicate<InventoryKey, InventoryState> for InventoryPred {
         &&& proposals.is_some() ==> {
             let ledger = proposals.unwrap();
             let registration = key.4.unwrap();
-            &&& if state.1.1.1.is_some() {
-                &&& state.1.1.1.unwrap().instance_id() == registration.0
-                &&& state.1.1.1.unwrap().count() == current.value().births.len()
+            &&& if state.1.1.1.0.is_some() {
+                &&& state.1.1.1.0.unwrap().instance_id() == registration.0
+                &&& state.1.1.1.0.unwrap().count() == current.value().births.len()
             } else { current.value().births.len() == 0 }
             &&& ProposalCustody::wf(ledger)
             &&& ProposalCustody::registry(ledger) == (key.0, registration.0, registration.1)
@@ -621,6 +621,10 @@ impl InvariantPredicate<InventoryKey, InventoryState> for InventoryPred {
         &&& anchors.is_some() ==> {
             let ledger = anchors.unwrap();
             let budget = key.3.unwrap();
+            &&& if state.1.1.1.1.is_some() {
+                &&& state.1.1.1.1.unwrap().instance_id() == key.5
+                &&& state.1.1.1.1.unwrap().count() == current.value().births.len()
+            } else { current.value().births.len() == 0 }
             &&& ledger.0.inventory() == key.0
             &&& ledger.0.budget() == budget.0 && ledger.0.limit() == budget.1
             &&& ledger.0.id() == budget.2 && ledger.1.instance_id() == budget.2
@@ -801,6 +805,8 @@ impl Inventory {
 
     pub closed spec fn proposal_registry(&self) -> Option<ProposalRegistry> { self.invariant.constant().4 }
 
+    pub closed spec fn claim_catalog(&self) -> InstanceId { self.invariant.constant().5 }
+
     pub open spec fn accepts_charge(&self, charge: Option<epoch_charges::slots>) -> bool {
         &&& charge.is_some() == self.anchor_budget().is_some()
         &&& charge.is_some() ==> {
@@ -826,7 +832,8 @@ impl Inventory {
     }
 
     pub closed spec fn valid(&self) -> bool {
-        &&& self.invariant.constant() == (self.id(), self.capacity(), self.locations(), self.anchor_budget(), self.proposal_registry())
+        &&& self.invariant.constant() == (self.id(), self.capacity(), self.locations(), self.anchor_budget(), self.proposal_registry(), self.claim_catalog())
+        &&& self.proposal_registry().is_some() ==> self.proposal_registry().unwrap().0 == self.claim_catalog()
         &&& self.anchor_budget().is_some() != self.proposal_registry().is_some()
         &&& self.genesis.instance_id() == self.id()
         &&& self.genesis.key() == 0 && self.genesis.value() == InventorySnapshot::initial()
@@ -867,7 +874,7 @@ impl Inventory {
     pub proof fn new(
         tracked machine: bitmap_inventory::Instance, tracked current: bitmap_inventory::current,
         tracked genesis: bitmap_inventory::samples, locations: Seq<CellId>, namespace: int,
-        anchor_budget: Option<(InstanceId, int)>, sponsors: Option<(InstanceId, InstanceId)>,
+        anchor_budget: Option<(InstanceId, int, InstanceId)>, sponsors: Option<(InstanceId, InstanceId)>,
     ) -> (tracked inventory: Self)
         requires
             current.instance_id() == machine.id(), current.value() == InventorySnapshot::initial(),
@@ -880,23 +887,25 @@ impl Inventory {
             inventory.namespace() == namespace, inventory.locations() == locations,
             inventory.anchor_budget().is_some() == anchor_budget.is_some(),
             inventory.proposal_registry().is_some() == sponsors.is_some(),
+            inventory.claim_catalog() == if sponsors.is_some() { sponsors.unwrap().0 } else { anchor_budget.unwrap().2 },
             sponsors.is_some() ==> {
                 let registration = inventory.proposal_registry().unwrap();
                 (registration.0, registration.1) == sponsors.unwrap()
             },
             anchor_budget.is_some() ==> {
                 let registered = inventory.anchor_budget().unwrap();
-                (registered.0, registered.1) == anchor_budget.unwrap()
+                (registered.0, registered.1) == (anchor_budget.unwrap().0, anchor_budget.unwrap().1)
             },
     {
         let tracked anchors = if anchor_budget.is_some() {
-            let (budget, limit) = anchor_budget.unwrap();
+            let (budget, limit, _) = anchor_budget.unwrap();
             let tracked (Tracked(model), Tracked(anchors), _, _) = epoch_anchors::epoch_anchors::Instance::new(
                 machine.id(), budget, limit, Map::tracked_empty());
             assert(current.value().occupations =~= anchors.value().map_values(|anchor: EpochAnchor| anchor.birth));
             assert(anchors_match(anchors.value(), current.value()));
             Some((model, anchors))
         } else { None };
+        let catalog = if sponsors.is_some() { sponsors.unwrap().0 } else { anchor_budget.unwrap().2 };
         let anchor_budget = if anchors.is_some() {
             let model = anchors.unwrap().0;
             Some((model.budget(), model.limit(), model.id()))
@@ -910,8 +919,8 @@ impl Inventory {
             Some((catalog, backing, ProposalCustody::id(proposals.unwrap())))
         } else { None };
         let tracked invariant = ObjectiveInvariant::new(
-            (machine.id(), machine.capacity(), locations, anchor_budget, sponsor_registry),
-            (current, ((anchors, proposals), (Map::tracked_empty(), None))), namespace);
+            (machine.id(), machine.capacity(), locations, anchor_budget, sponsor_registry, catalog),
+            (current, ((anchors, proposals), (Map::tracked_empty(), (None, None)))), namespace);
         Self { machine, invariant, genesis }
     }
 
@@ -924,7 +933,7 @@ impl Inventory {
         requires
             self.valid(), sample.instance_id() == self.id(), sample.key() > 0,
             prior.instance_id() == catalog.id(),
-            self.proposal_registry().is_some(), self.proposal_registry().unwrap().0 == catalog.id(),
+            self.claim_catalog() == catalog.id(),
         ensures
             prior.element().0.len() <= counts.entered,
             prior.element().3 * (catalog.capacity() as nat) <= counts.startup <= catalog.capacity() as nat,
@@ -945,7 +954,11 @@ impl Inventory {
             }
             lemma_len_subset(sample.value().births.dom(), now.births.dom());
             assert(now.births.len() > 0);
-            totals = catalog.funded(state.1.1.1.tracked_borrow(), prior);
+            totals = if self.anchor_budget().is_some() {
+                catalog.funded_epochs(state.1.1.1.1.tracked_borrow(), prior)
+            } else {
+                catalog.funded(state.1.1.1.0.tracked_borrow(), prior)
+            };
             assert(sample.value().births.len() <= totals.entered * claim_limit(catalog.capacity(), totals.entered));
         });
         assert(2 * (totals.entered * claim_limit(catalog.capacity(), totals.entered))

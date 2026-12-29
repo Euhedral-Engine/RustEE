@@ -4,7 +4,7 @@
 use core::sync::atomic::Ordering;
 
 #[cfg(verus_keep_ghost)]
-use crate::pool::banked_lifo::trusted::slot_actors::PaidActor;
+use crate::pool::banked_lifo::trusted::slot_actors::BitmapFunding;
 use euhedral_weak_memory::atomic_weak::*;
 use euhedral_weak_memory::invariant::ObjectiveInvariant;
 use vstd::cell::CellId;
@@ -388,21 +388,23 @@ impl FreeWord {
     #[verus_spec(out =>
         with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(ready): Tracked<&IdStart::ready>,
             Tracked(inventory): Tracked<&Inventory>, Tracked(charge): Tracked<Option<epoch_charges::slots>>,
-            Tracked(previous_read): Tracked<&ObservedWord>, Tracked(sponsor): Tracked<Option<PaidActor>>,
+            Tracked(previous_read): Tracked<&ObservedWord>, Tracked(sponsor): Tracked<BitmapFunding>,
             Tracked(backing): Tracked<Option<&BackingInvariant>>
             -> receipt: Tracked<(
                 Option<IdLease>, Ghost<(AtomicPointsTo<u64>, AtomicPointsTo<u64>, UpdateData)>,
                 Option<MetadataVacancy>, Option<bitmap_inventory::samples>, Option<epoch_charges::slots>,
-                Option<EpochAnchorNumber>, ObservedWord, Option<CandidateLoan>, Option<PaidActor>,
+                Option<EpochAnchorNumber>, ObservedWord, Option<CandidateLoan>, Option<BitmapFunding>,
             )>
         requires self.wf(), self.matches_inventory(inventory), inventory.accepts_charge(charge),
-            sponsor.is_some() == charge.is_none(), backing.is_some() == sponsor.is_some(),
-            sponsor.is_some() ==> {
-                &&& CandidateLoan::accepts(sponsor.unwrap().0) && sponsor.unwrap().1.count() == 1
-                    &&& sponsor.unwrap().1.instance_id() == sponsor.unwrap().0.instance_id() && inventory.proposal_registry().is_some()
-                &&& inventory.proposal_registry().unwrap().0 == sponsor.unwrap().0.instance_id()
+            sponsor.0.is_some() == charge.is_none(), backing.is_some() == sponsor.0.is_some(),
+            sponsor.1.is_some() == charge.is_some(), sponsor.2.id() == inventory.claim_catalog(),
+            sponsor.1.is_some() ==> sponsor.1.unwrap().count() == 1 && sponsor.1.unwrap().instance_id() == sponsor.2.id(),
+            sponsor.0.is_some() ==> {
+                &&& CandidateLoan::accepts(sponsor.0.unwrap().0) && sponsor.0.unwrap().1.count() == 1
+                    &&& sponsor.0.unwrap().1.instance_id() == sponsor.0.unwrap().0.instance_id() && inventory.proposal_registry().is_some()
+                &&& inventory.proposal_registry().unwrap().0 == sponsor.0.unwrap().0.instance_id()
                 &&& backing.unwrap().constant().1 == inventory.proposal_registry().unwrap().1
-                &&& backing.unwrap().constant().2 == sponsor.unwrap().0.instance_id()
+                &&& backing.unwrap().constant().2 == sponsor.0.unwrap().0.instance_id()
                 &&& backing.unwrap().namespace() != self.namespace()
                 &&& backing.unwrap().namespace() != inventory.namespace()
             },
@@ -429,9 +431,9 @@ impl FreeWord {
                     &&& previous_read.count() < receipt@.3.unwrap().key()
                     &&& receipt@.3.unwrap().value().counted()
                     &&& receipt@.0.is_some() && receipt@.4.is_none()
-                    &&& receipt@.7.is_some() == sponsor.is_some() && receipt@.8.is_none()
-                    &&& sponsor.is_some() ==> {
-                        &&& receipt@.7.unwrap().issued(sponsor.unwrap().0, lease, receipt@.3.unwrap())
+                    &&& receipt@.7.is_some() == sponsor.0.is_some() && receipt@.8.is_none()
+                    &&& sponsor.0.is_some() ==> {
+                        &&& receipt@.7.unwrap().issued(sponsor.0.unwrap().0, lease, receipt@.3.unwrap())
                         &&& receipt@.7.unwrap().belongs_to(inventory.id(), inventory.proposal_registry())
                     }
                     &&& inventory.owns_number(lease, receipt@.5) && lease.census_matches()
@@ -452,11 +454,11 @@ impl FreeWord {
                     &&& receipt@.3.unwrap().key() == receipt@.3.unwrap().value().revision
                     &&& receipt@.3.unwrap().value().change == Some(InventoryChange {
                         word: self.word_index(), bit, available: false, prior: expected, before, after, event,
-                        record_sponsor: CandidateLoan::sponsor_origin(sponsor),
+                        record_sponsor: CandidateLoan::sponsor_origin(sponsor.0),
                         entered: old(vs)@, returned: final(vs)@,
                     })
                 },
-                Err(actual) => receipt@.7.is_none() && receipt@.8 == sponsor && receipt@.0.is_none() && receipt@.2.is_none() && receipt@.3.is_none()
+                Err(actual) => receipt@.7.is_none() && receipt@.8 == Some(sponsor) && receipt@.0.is_none() && receipt@.2.is_none() && receipt@.3.is_none()
                     && receipt@.5.is_none() && actual != expected && receipt@.4 == charge
                     && receipt@.6.view == final(vs)@ && receipt@.6.measured(self.inventory_id())
                     && load_timestamp_in_view(receipt@.6.point, old(vs)@, receipt@.6.view, receipt@.6.at())
@@ -512,20 +514,20 @@ impl FreeWord {
                         prefix_mask_bits(self.inventory_capacity(), self.word_index(), bit);
                         let change = InventoryChange {
                             word: self.word_index(), bit, available: false, prior: expected, before, after: point, event,
-                            record_sponsor: CandidateLoan::sponsor_origin(sponsor),
+                            record_sponsor: CandidateLoan::sponsor_origin(sponsor.0),
                             entered: caller, returned: vs@,
                         };
-                        let ghost sponsor_actor = sponsor;
+                        let ghost sponsor_actor = sponsor.0;
                         let tracked (bitmap, observed, occupation, census, anchor, number, proposal) = if charge.is_some() {
                             let tracked (bitmap, observed, occupation, census, anchor, number) =
-                                inventory.reserve_epoch(credit, bitmap, change, charge.tracked_unwrap());
+                                inventory.reserve_epoch(credit, bitmap, change, charge.tracked_unwrap(), sponsor.1.tracked_unwrap());
                             (bitmap, observed, occupation, census, Some(anchor), Some(number), None)
                         } else {
                             let tracked backing = *backing.tracked_borrow();
                             let tracked reserved;
                             open_atomic_invariant_in_proof!(backing_credit => backing.inner() => registered => {
                                 BackingPred::opened(backing.constant(), &registered);
-                                let tracked (actor, grant, _) = sponsor.tracked_unwrap();
+                                let tracked (actor, grant) = sponsor.0.tracked_unwrap();
                                 reserved = inventory.reserve(credit, bitmap, change, actor, grant, &mut registered);
                             });
                             let tracked (bitmap, observed, occupation, census, proposal) = reserved;
@@ -586,7 +588,7 @@ impl FreeWord {
                         revision = None;
                         retained_charge = charge;
                         loan = None;
-                        returned_sponsor = sponsor;
+                        returned_sponsor = Some(sponsor);
                         anchor_number = None;
                         state = (point, (free, (stamps, (ready, (bitmap, writes)))));
                     }

@@ -21,6 +21,7 @@ pub(in crate::pool::banked_lifo) tracked struct FirstPush {
     pub ghost census: crate::pool::banked_lifo::tagged::census::CohortCensus,
     pub ghost reserved: ThreadView,
     pub ghost retries: Seq<(WordObservation, WordObservation)>,
+    pub ghost epoch_counts: Option<crate::pool::banked_lifo::trusted::slot_actors::TransferCounts>,
     pub ghost last_scan: ThreadView,
     pub ghost link: Option<LinkPublication>,
     pub ghost before_release: ThreadView,

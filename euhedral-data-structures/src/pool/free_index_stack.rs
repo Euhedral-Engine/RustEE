@@ -297,6 +297,44 @@ impl FreeIndexStack {
         progress::outside_growth(receipt.publication.unwrap().1, index, event)
     }
 
+    /// Whether the indexed attempt sampled an empty root and published
+    /// a candidate. When both hold, report the epoch revision, installation
+    /// outcome, failed scans and catalog totals after the last such scan.
+    pub closed spec fn epoch_attempt(
+        &self, receipt: FreeIndexPush<'_>, index: nat,
+    ) -> (bool, bool, Option<(nat, bool, nat, Option<TransferCounts>)>) {
+        progress::epoch_attempt(self.lifo, receipt.publication.unwrap().1, index)
+    }
+
+    pub proof fn account_epoch(
+        &self, namespace: int, idx: u32, invoked: ThreadView, returned: ThreadView,
+        receipt: FreeIndexPush<'_>, index: nat,
+    )
+        requires self.wf(namespace), self.pushed(idx, true, invoked, returned, receipt),
+        ensures ({
+            let attempts = self.pin_losses(receipt, 0).0;
+            let (empty, birth, epoch) = self.epoch_attempt(receipt, index);
+            &&& epoch.is_some() == (empty && birth)
+            &&& index + 1 == attempts ==> birth
+            &&& index >= attempts ==> !empty && !birth
+            &&& epoch.is_some() ==> {
+                let (at, installed, misses, counts) = epoch.unwrap();
+                &&& at > 0 && installed == (index + 1 == attempts)
+                &&& counts.is_some() == (misses > 0)
+                &&& counts.is_some() ==> {
+                    let observed = counts.unwrap();
+                    let n = observed.entered;
+                    &&& observed.bounded()
+                    &&& misses <= 2 * n * (5 * self.slots() + 3 + 4 * n)
+                }
+            }
+        }),
+    {
+        let (input, pushed) = receipt.publication.unwrap();
+        progress::account_epoch(self.lifo, padded_inner(self.head), pushed, index, idx,
+            input, receipt.checked, returned);
+    }
+
     /// The catalog read just before the successful cohort attempt.
     pub closed spec fn retry_read(&self, receipt: FreeIndexPush<'_>) -> Option<TransferCounts> {
         progress::retry_read(receipt.publication.unwrap().1)

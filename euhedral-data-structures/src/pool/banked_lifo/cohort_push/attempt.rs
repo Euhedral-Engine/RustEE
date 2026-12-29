@@ -125,18 +125,18 @@ impl BankedLifo {
         if expected == self.empty() {
             proof_decl! {
                 let tracked calls = self.slot_actor_catalog();
-                let tracked mut grant = cursor.pay(calls, &accounting.1);
+                let tracked (mut grant, mut epoch) = cursor.pay(calls, &accounting.1);
                 let ghost active = super::super::cohort_admission::proof::verus::execution::start_push(
                     *self, *head, history, entered, super::super::pin::growth::pending(attempts));
                 let tracked result;
             }
             let pushed = {
-                proof_with! { Tracked(&mut grant), Tracked(&mut *view), Tracked(ready), Tracked(roster), Tracked(input),
+                proof_with! { Tracked(&mut epoch), Tracked(&mut grant), Tracked(&mut *view), Tracked(ready), Tracked(roster), Tracked(input),
                 Tracked(&initial.stored), Tracked(Some(floor)), Ghost(link_ns), Tracked(access),
                 Ghost(active) => Tracked(result) }
                 self.try_first_push(head, node, slot, expected)
             };
-            proof! { cursor.settle(calls, grant); }
+            proof! { cursor.settle(calls, grant, epoch); }
             proof_decl! {
                 let tracked delay = if pushed {
                     None
@@ -239,7 +239,7 @@ impl BankedLifo {
         }
         proof_decl! {
             let tracked calls = self.slot_actor_catalog();
-            let tracked mut grant = cursor.pay(calls, &accounting.1);
+            let tracked (mut grant, epoch) = cursor.pay(calls, &accounting.1);
             let tracked result;
             reveal(CohortPin::push_validation);
             let tracked observed = validated.sample.tracked_borrow().message.clone();
@@ -254,7 +254,7 @@ impl BankedLifo {
             Tracked(owner), Tracked(actor), Tracked(floor), Ghost(link_ns), Tracked(access) => Tracked(result) }
             self.try_extend_push(head, node, slot, expected, available, id)
         };
-        proof! { cursor.settle(calls, grant); }
+        proof! { cursor.settle(calls, grant, epoch); }
         proof_decl! {
             let tracked delay = if pushed {
                 None

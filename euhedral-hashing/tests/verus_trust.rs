@@ -58,7 +58,7 @@ const CALLBACK_INVOCATIONS: &str =
     "euhedral-data-structures/src/queues/plain_queue/callbacks/invocation.rs";
 
 // The method returns the same accumulator that it extends after every failed epoch scan.
-const EPOCH_RETRY_SHA256: &str = "7ddb6553d1406ebfc755b97059b496a85c56849b8c8e617eb0da8da5e9053c97";
+const EPOCH_RETRY_SHA256: &str = "b5852efeb7881ec5a0c067011d066e577bbade0a8454462e22f4330d498c2fb2";
 
 // Preserve the complete retry history and the exact successful attempt on return.
 const PUSH_RETRY_SHA256: &str = "bc6693c9097b1f122c5e0a7dcdbec6826d66ec137f6ab2aee56d7c2d7c2456da";

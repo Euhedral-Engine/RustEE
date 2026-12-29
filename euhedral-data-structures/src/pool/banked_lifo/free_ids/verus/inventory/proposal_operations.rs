@@ -251,12 +251,12 @@ impl Inventory {
                 self.machine.reserve(change, word.value().3, word, &mut state.0);
             assert(!before.births.dom().contains(before.revision + 1));
             assert(state.0.value().births.len() == before.births.len() + 1);
-            if state.1.1.1.is_some() {
-                let tracked mut held = state.1.1.1.tracked_take();
+            if state.1.1.1.0.is_some() {
+                let tracked mut held = state.1.1.1.0.tracked_take();
                 held.join(grant);
-                state.1.1.1 = Some(held);
+                state.1.1.1.0 = Some(held);
             } else {
-                state.1.1.1 = Some(grant);
+                state.1.1.1.0 = Some(grant);
             }
             self.machine.word_agrees(word.key(), word.value(), &word, &state.0);
             let tracked authority = claims.remove(observed.key());

@@ -58,6 +58,7 @@ impl BankedLifo {
             && receipt.retry.unwrap().1 == input.1
         &&& receipt.settlement.is_some() == receipt.allocation.claim.is_some()
         &&& receipt.epoch_revision.is_some() == receipt.settlement.is_some()
+        &&& self.epoch_paid(receipt.retries.len(), receipt.epoch_counts)
         &&& receipt.epoch_revision.is_some() ==> {
             let epoch = receipt.epoch_revision.unwrap();
             &&& epoch.instance_id() == self.free_epochs.inventory_id()
@@ -161,7 +162,8 @@ impl BankedLifo {
 impl BankedLifo {
     #[inline(always)]
     #[verus_spec(pushed =>
-        with Tracked(grant): Tracked<&mut crate::pool::banked_lifo::trusted::slot_actors::RecordGrant>,
+        with Tracked(epoch_grant): Tracked<&mut crate::pool::banked_lifo::trusted::slot_actors::EpochGrant>,
+            Tracked(grant): Tracked<&mut crate::pool::banked_lifo::trusted::slot_actors::RecordGrant>,
             Tracked(view): Tracked<&mut ViewSeen>, Tracked(ready): Tracked<&BankedReady>,
             Tracked(authority): Tracked<&RosterInvariant>, Tracked(input): Tracked<SlotCustody>,
             Tracked(earlier): Tracked<&CohortRoots::messages>,
@@ -170,6 +172,7 @@ impl BankedLifo {
             Ghost(active): Ghost<super::super::cohort_admission::proof::verus::execution::Call>
             -> receipt: Tracked<FirstPush>
         requires
+            old(epoch_grant).instance_id() == self.slot_actor_id(), old(epoch_grant).count() == 1,
             old(grant).instance_id() == self.slot_actor_id(), old(grant).count() == 1,
             active.starting(*self, *head),
             head.uses(self, link_ns), head.record_operations_ready(self, *ready),
@@ -187,6 +190,8 @@ impl BankedLifo {
             floor.is_some() ==> self.encoding.physical_bound(1) > 0
                 && floor.unwrap().instance_id() == self.free_records.inventory_id(),
         ensures
+            final(epoch_grant).instance_id() == self.slot_actor_id(), final(epoch_grant).count() == final(grant).count(),
+            self.epoch_paid(receipt@.retries.len(), receipt@.epoch_counts),
             final(grant).instance_id() == self.slot_actor_id(),
             final(grant).count() == if receipt@.miss.is_some() { 1nat } else { 0nat },
             final(view)@.contains(old(view)@),
@@ -264,7 +269,7 @@ impl BankedLifo {
                     epoch_revision: None,
                     miss: Some(miss), failed: None,
                     census: snapshot.1,
-                    allocation, reserved, retries: Seq::empty(), last_scan: reserved, link: None, before_release: reserved, retired: None,
+                    allocation, reserved, retries: Seq::empty(), epoch_counts: None, last_scan: reserved, link: None, before_release: reserved, retired: None,
                     compared_from: reserved, settlement: None, handoff: None, revision: None,
                     retry: Some((owner, attempt.2.tracked_unwrap(), idle)),
                 };
@@ -280,10 +285,11 @@ impl BankedLifo {
             let ghost waiting = active.reserve(*self, *head, claim.revision,
                 (actor.instance_id(), actor.key()), charge.element());
             self.project_record_at(proposed);
+            let tracked fee = epoch_grant.split(1);
             let tracked started;
         }
         let epoch = {
-            proof_with! { Tracked(&mut *view), Tracked(ready), Tracked(charge), Ghost(waiting) => Tracked(started) }
+            proof_with! { Tracked(&mut *view), Tracked(ready), Tracked(charge), Ghost(waiting), Tracked(fee) => Tracked(started) }
             self.new_epoch()
         };
         proof_decl! {
@@ -345,7 +351,7 @@ impl BankedLifo {
                 epoch_revision: Some(started.0.revision),
                 miss: None, failed: settled.comparison.failed,
                     census: snapshot.1,
-                allocation, reserved, retries: started.2@, last_scan: started.1@, link, before_release, retired, compared_from, settlement, retry,
+                allocation, reserved, retries: started.2@, epoch_counts: started.3@, last_scan: started.1@, link, before_release, retired, compared_from, settlement, retry,
                 revision: settled.revision, handoff: settled.handoff,
             };
         }
