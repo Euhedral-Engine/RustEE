@@ -617,6 +617,35 @@ impl<T, S: SlotStorage<T>> PartitionedConsumer<T, Multi, S> {
         (result, Ghost(Some((index, polled.0, polled.1))), Tracked(Some(receipt)), Tracked(rights))
     }
 
+    /// The next read starts after every earlier read in this scan.
+    /// Extending the history keeps each earlier visit and its original front.
+    proof fn extend_polled_prefix(
+        &self, visits: Seq<PollEvent<T, Consumer<T, Multi, S>>>,
+        before: ThreadView, prior: ThreadView, after: ThreadView,
+        fronts: Option<&Map<int, MpOfferReceipt<T, S>>>, receipts: Map<int, PartitionPoll<T, S>>,
+        event: PollEvent<T, Consumer<T, Multi, S>>, receipt: PartitionPoll<T, S>,
+    )
+        requires
+            visits.len() < self.consumer_partitions().len(),
+            self.polled_prefix(self, visits, before, prior, fronts, receipts),
+            self.polled_partition(self, visits.len() as int, event.2, prior, after,
+                entry(fronts, visits.len() as int), Some(receipt)),
+        ensures
+            after.contains(before),
+            self.polled_prefix(self, visits.push(event), before, after, fronts,
+                receipts.insert(visits.len() as int, receipt)),
+    {
+        hide(PartitionPoll::observed);
+        ThreadView::contains_refl(after);
+        ThreadView::contains_trans(after, prior, before);
+        ThreadView::contains_trans(receipt.before, prior, before);
+        let extended = receipts.insert(visits.len() as int, receipt);
+        assert forall |i: int| 0 <= i < visits.len() implies
+            after.contains(#[trigger] extended[i].after) by {
+            ThreadView::contains_trans(after, prior, receipts[i].after);
+        }
+    }
+
     #[inline]
     fn poll_in_order(
         &self,
@@ -640,6 +669,7 @@ impl<T, S: SlotStorage<T>> PartitionedConsumer<T, Multi, S> {
         // Scanning appends the already proved visit without inspecting its internal protocol.
         hide(PartitionPoll::observed);
         hide(PartitionedConsumer::returned_prefix);
+        hide(PartitionedConsumer::polled_prefix);
         proof {
             Multi::permits_shared_ownership();
             self.consumer_view();
@@ -655,6 +685,9 @@ impl<T, S: SlotStorage<T>> PartitionedConsumer<T, Multi, S> {
         let ghost configured = self.consumer_partitions();
         let ghost mut visits = Seq::<PollEvent<T, Consumer<T, Multi, S>>>::empty();
         proof {
+            assert(self.polled_prefix(self, visits, old(view)@, view@, fronts, receipts)) by {
+                reveal(PartitionedConsumer::polled_prefix);
+            }
             assert(self.returned_prefix(idle, rights, extra, visits, receipts)) by {
                 reveal(PartitionedConsumer::returned_prefix);
             }
@@ -666,6 +699,7 @@ impl<T, S: SlotStorage<T>> PartitionedConsumer<T, Multi, S> {
                 self.returned_prefix(idle, rights, extra, visits, receipts),
                 self.poll_access(rights, extra),
                 self.visible_entries(fronts, old(view)@),
+                view@.contains(old(view)@),
                 self.polled_prefix(self, visits, old(view)@, view@, fronts, receipts),
                 index == visits.len() <= len,
                 len == configured.len(),
@@ -696,23 +730,18 @@ impl<T, S: SlotStorage<T>> PartitionedConsumer<T, Multi, S> {
                 index, Tracked(&mut *view), Tracked(front), Tracked(extra), Tracked(rights), Tracked(&mut *history),
             );
             proof {
+                self.extend_polled_prefix(
+                    visits, old(view)@, prior_seen, view@, fronts, receipts, observation.unwrap(), receipt.unwrap(),
+                );
                 self.extend_returned_prefix(
                     idle, prior_rights, next, extra, visits, receipts, observation.unwrap(), receipt.unwrap(),
                 );
                 rights = next;
                 let prior_visits = visits;
-                let ghost prior_reads = receipts;
                 receipts.tracked_insert(index as int, receipt.tracked_unwrap());
                 visits = visits.push(observation.unwrap());
                 assert(poll_effects(visits) =~= poll_effects(prior_visits) + poll_effect(observation));
                 assert(history.events() =~= prior + poll_effects(visits));
-                ThreadView::contains_refl(view@);
-                ThreadView::contains_trans(view@, prior_seen, old(view)@);
-                ThreadView::contains_trans(receipts[index as int].before, prior_seen, old(view)@);
-                assert forall |i: int| 0 <= i < prior_visits.len() implies
-                    view@.contains(#[trigger] receipts[i].after) by {
-                    ThreadView::contains_trans(view@, prior_seen, prior_reads[i].after);
-                }
                 assert(self.polled_prefix(self, visits, old(view)@, view@, fronts, receipts));
                 assert(self.returned_prefix(idle, rights, extra, visits, receipts));
             }
