@@ -266,3 +266,20 @@ fn a_thread_local_destructor_can_enter_and_suspend_hot_scopes() {
         [true, false, true, true, false],
     );
 }
+
+#[cfg(debug_assertions)]
+#[test]
+fn deep_suspension_preserves_guard_order_when_inline_scopes_close_first() {
+    let mut outer: Vec<_> = (0..8).map(|_| HotScope::enter()).collect();
+    let cold = HotScope::leave();
+    drop(outer.remove(0));
+    assert!(!HotScope::active());
+
+    let nested = HotScope::enter();
+    drop(cold);
+    assert!(HotScope::active());
+    drop(outer);
+    assert!(HotScope::active());
+    drop(nested);
+    assert!(!HotScope::active());
+}

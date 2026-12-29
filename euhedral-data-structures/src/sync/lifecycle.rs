@@ -57,8 +57,52 @@ use std::thread::ThreadId;
 
 #[cfg(debug_assertions)]
 thread_local! {
+    static INLINE_SCOPES: RefCell<InlineScopes> = const { RefCell::new(InlineScopes {
+        entries: [(0, false); 8],
+        len: 0,
+    }) };
     static LIVE_SCOPES: Cell<*const ScopeStack> = const { Cell::new(std::ptr::null()) };
     static CACHED_SCOPES: RefCell<Option<Rc<ScopeStack>>> = const { RefCell::new(None) };
+}
+
+#[cfg(debug_assertions)]
+struct InlineScopes {
+    entries: [(usize, bool); 8],
+    len: usize,
+}
+
+#[cfg(debug_assertions)]
+impl InlineScopes {
+    fn push(&mut self, hot: bool) -> Option<usize> {
+        if self.len == self.entries.len() {
+            return None;
+        }
+        let id = next_scope_id(&self.entries[..self.len]);
+        self.entries[self.len] = (id, hot);
+        self.len += 1;
+        Some(id)
+    }
+
+    fn remove(&mut self, id: usize) {
+        let index = scope_index(&self.entries[..self.len], id);
+        self.entries.copy_within(index + 1..self.len, index);
+        self.len -= 1;
+    }
+}
+
+#[cfg(debug_assertions)]
+fn next_scope_id(scopes: &[(usize, bool)]) -> usize {
+    scopes.last().map_or(0, |&(id, _)| {
+        id.checked_add(1).expect("hot scope identity exhausted")
+    })
+}
+
+#[cfg(debug_assertions)]
+fn scope_index(scopes: &[(usize, bool)], id: usize) -> usize {
+    scopes
+        .iter()
+        .rposition(|&(live, _)| live == id)
+        .expect("closing a scope that is not open")
 }
 
 #[cfg(debug_assertions)]
@@ -74,7 +118,7 @@ impl Drop for ScopeStack {
 
 #[cfg(debug_assertions)]
 struct ScopeEntry {
-    stack: Rc<ScopeStack>,
+    overflow: Option<Rc<ScopeStack>>,
     id: usize,
 }
 
@@ -89,6 +133,13 @@ impl std::panic::RefUnwindSafe for ScopeEntry {}
 impl ScopeEntry {
     fn open(hot: bool) -> Self {
         let ptr = LIVE_SCOPES.get();
+        // SAFETY: A non-null pointer belongs to a live Rc on this thread.
+        let has_overflow =
+            unsafe { ptr.as_ref() }.is_some_and(|stack| !stack.0.borrow().is_empty());
+        if !has_overflow && let Some(id) = INLINE_SCOPES.with_borrow_mut(|scopes| scopes.push(hot))
+        {
+            return Self { overflow: None, id };
+        }
         let stack = if ptr.is_null() {
             let ptr = Rc::into_raw(Rc::new(ScopeStack::default()));
             LIVE_SCOPES.set(ptr);
@@ -107,25 +158,23 @@ impl ScopeEntry {
         };
         let id = {
             let mut scopes = stack.0.borrow_mut();
-            let id = scopes.last().map_or(0, |&(id, _)| {
-                id.checked_add(1).expect("hot scope identity exhausted")
-            });
+            let id = next_scope_id(&scopes);
             scopes.push((id, hot));
             id
         };
-        Self { stack, id }
+        Self {
+            overflow: Some(stack),
+            id,
+        }
     }
 
     fn close(&self) {
-        let mut scopes = self.stack.0.borrow_mut();
-        if scopes.last().is_some_and(|&(last, _)| last == self.id) {
-            scopes.pop();
+        let Some(stack) = &self.overflow else {
+            INLINE_SCOPES.with_borrow_mut(|scopes| scopes.remove(self.id));
             return;
-        }
-        let index = scopes
-            .iter()
-            .rposition(|&(live, _)| live == self.id)
-            .expect("closing a scope that is not open");
+        };
+        let mut scopes = stack.0.borrow_mut();
+        let index = scope_index(&scopes, self.id);
         scopes.remove(index);
     }
 }
@@ -246,7 +295,14 @@ impl HotScope {
         {
             // SAFETY: A non-null pointer belongs to a live Rc on this thread.
             unsafe { LIVE_SCOPES.get().as_ref() }
-                .is_some_and(|stack| stack.0.borrow().last().is_some_and(|&(_, hot)| hot))
+                .and_then(|stack| stack.0.borrow().last().map(|&(_, hot)| hot))
+                .unwrap_or_else(|| {
+                    INLINE_SCOPES.with_borrow(|scopes| {
+                        scopes.entries[..scopes.len]
+                            .last()
+                            .is_some_and(|&(_, hot)| hot)
+                    })
+                })
         }
         #[cfg(not(debug_assertions))]
         {
