@@ -419,6 +419,39 @@ fn completing_cancels_queued_chains_and_held_ones_when_they_return() {
 }
 
 #[test]
+fn cancellation_completes_and_propagates_a_queued_input_drop_panic() {
+    struct Input(bool);
+
+    impl Drop for Input {
+        fn drop(&mut self) {
+            assert!(!self.0, "queued input drop failed");
+        }
+    }
+
+    let mut runner = PipelineRunner::new(&PipelineFrame::<Input>::builder(), drop, true);
+    let source = runner.delegate();
+    let first = runner.submit(Input(true)).ok().unwrap();
+    let second = runner.submit(Input(false)).ok().unwrap();
+    let seen = Arc::new(AtomicUsize::new(0));
+    assert!(
+        source
+            .on_complete(seeing_outcomes(vec![first.clone(), second.clone()], &seen))
+            .is_ok()
+    );
+
+    let failure =
+        panic::catch_unwind(AssertUnwindSafe(|| runner.control().complete())).unwrap_err();
+    assert_eq!(
+        failure.downcast_ref::<&str>(),
+        Some(&"queued input drop failed")
+    );
+    assert_eq!(seen.load(Ordering::SeqCst), 0b11 + 1);
+    assert_eq!(first.take().unwrap().status(), Status::Cancelled);
+    assert_eq!(second.take().unwrap().status(), Status::Cancelled);
+    assert_eq!(runner.size(), 0);
+}
+
+#[test]
 fn cancellation_returns_before_front_publication_and_discards_both_chains_once() {
     struct Input {
         id: usize,

@@ -179,6 +179,7 @@ struct Shared {
     source: Arc<QueueSource>,
     kill_switch: Arc<AtomicBool>,
     admission: AtomicU64,
+    cancellation_ready: AtomicBool,
 }
 
 impl Shared {
@@ -223,22 +224,22 @@ impl Shared {
     /// counts as a chain until then, so the source ends after the last running chain and this drop,
     /// whichever is later.
     fn kill(&self) {
-        // Sequentially consistent, as a volatile write is: a drain that holds the queue reads it
-        // after letting go, and the kill's own claim attempt must not both miss it.
         self.kill_switch.store(true, Ordering::SeqCst);
         self.admission.fetch_add(1, Ordering::AcqRel);
         self.close_admission();
         let closed = panic::catch_unwind(AssertUnwindSafe(|| self.source.close_unfired()));
-        self.cancel_queued(&self.source);
-        self.chain_finished();
-        if let Err(panic) = closed {
+        // The holder checks this after it releases the claim. If it misses the store,
+        // the cancellation attempt below can claim the released queue.
+        self.cancellation_ready.store(true, Ordering::SeqCst);
+        let cancelled = panic::catch_unwind(AssertUnwindSafe(|| self.cancel_queued(&self.source)));
+        let finished = panic::catch_unwind(AssertUnwindSafe(|| self.chain_finished()));
+        if let Err(panic) = closed.and(cancelled).and(finished) {
             panic::resume_unwind(panic);
         }
     }
 
     fn cancel_queued(&self, source: &QueueSource) {
-        // Closed publishers signal a drain that has already passed their slot.
-        if self.kill_switch.load(Ordering::SeqCst) && source.is_complete() {
+        if self.cancellation_ready.load(Ordering::SeqCst) {
             source.discard_queued(drop);
         }
     }
@@ -296,6 +297,7 @@ impl<I: Send + 'static> PipelineRunner<I, Option<I>> {
             source: source.clone(),
             kill_switch: Arc::new(AtomicBool::new(false)),
             admission: AtomicU64::new(0),
+            cancellation_ready: AtomicBool::new(false),
         });
         let owner: Arc<dyn Owner> = shared.clone();
         source.set_owner(Arc::downgrade(&owner));

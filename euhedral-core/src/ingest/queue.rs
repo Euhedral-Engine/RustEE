@@ -136,7 +136,8 @@ impl QueueSource {
         if self.entries.is_closed()
             && let Some(owner) = self.owner()
         {
-            self.published_after_close.store(true, Ordering::SeqCst);
+            // Chain racing publications so the consumer's swap acquires every signaled slot.
+            self.published_after_close.swap(true, Ordering::SeqCst);
             owner.drain_finished(self);
         }
         Ok(())

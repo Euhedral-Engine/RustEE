@@ -664,53 +664,70 @@ fn a_discard_from_the_tail_of_a_pull_during_a_kill_serves_no_request() {
 }
 
 #[test]
-fn a_frame_published_behind_a_held_cancellation_drain_is_discarded_once() {
+fn concurrent_publications_behind_a_held_cancellation_drain_are_discarded_once() {
     let counts = Arc::new(LifecycleCounts::default());
     let dropped = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let source = QueueSource::new(NonZeroUsize::new(2).unwrap(), 64, Ending::Gracefully);
+    let source = QueueSource::new(NonZeroUsize::new(3).unwrap(), 64, Ending::Gracefully);
     let owner: Arc<dyn Owner> = Arc::new(Discarding);
     source.set_owner(Arc::downgrade(&owner));
     let frame = |id| LifecycleFrame::with_dropped_ids(id, &counts, &dropped);
 
-    assert!(source.offer_to(1, frame(1)).is_ok());
+    assert!(source.offer_to(2, frame(2)).is_ok());
     thread::scope(|scope| {
         let guard = std::time::Duration::from_secs(10);
         let (admitted, admitted_rx) = std::sync::mpsc::channel();
-        let (resume, resume_rx) = std::sync::mpsc::channel();
         let (published, published_rx) = std::sync::mpsc::channel();
-        let pending = frame(0);
-        let queue = &source;
-        let publisher = scope.spawn(move || {
-            queue
-                .publish(pending, |producer, pending| {
-                    admitted.send(()).unwrap();
-                    resume_rx
-                        .recv_timeout(guard)
-                        .expect("the cancellation drain did not reach the second partition");
-                    producer.offer_to(0, pending)
-                })
-                .unwrap();
-            let _ = published.send(());
-        });
-        let mut resume = Some(resume);
-        admitted_rx
-            .recv_timeout(guard)
-            .expect("the publisher did not enter before close");
+        let (resumes, publishers): (Vec<_>, Vec<_>) = (0..2)
+            .map(|partition| {
+                let (resume, resume_rx) = std::sync::mpsc::channel();
+                let admitted = admitted.clone();
+                let published = published.clone();
+                let pending = frame(partition as u64);
+                let queue = &source;
+                let publisher = scope.spawn(move || {
+                    queue
+                        .publish(pending, |producer, pending| {
+                            admitted.send(()).unwrap();
+                            resume_rx
+                                .recv_timeout(guard)
+                                .expect("the cancellation drain did not reach the last partition");
+                            producer.offer_to(partition, pending)
+                        })
+                        .unwrap();
+                    published.send(()).unwrap();
+                });
+                (resume, publisher)
+            })
+            .unzip();
+        for _ in 0..2 {
+            admitted_rx
+                .recv_timeout(guard)
+                .expect("a publisher did not enter before close");
+        }
         source.close();
+        let mut resumes = Some(resumes);
         source.discard_queued(|frame| {
-            if frame.header().id_hash() == 1 {
-                // Partition zero has already been drained when this offer publishes.
-                resume.take().unwrap().send(()).unwrap();
-                published_rx
-                    .recv_timeout(guard)
-                    .expect("the publisher did not return while the drain held the queue");
+            if frame.header().id_hash() == 2 {
+                // Both publishers fill partitions that this drain has already passed.
+                for resume in resumes.take().unwrap() {
+                    resume.send(()).unwrap();
+                }
+                for _ in 0..2 {
+                    published_rx
+                        .recv_timeout(guard)
+                        .expect("a publisher did not return while the drain held the queue");
+                }
             }
             drop(frame);
         });
-        publisher.join().unwrap();
+        for publisher in publishers {
+            publisher.join().unwrap();
+        }
     });
-    assert_eq!(*dropped.lock().unwrap(), [1, 0]);
-    counts.assert_plainly_dropped(2);
+    let mut ids = dropped.lock().unwrap().clone();
+    ids.sort_unstable();
+    assert_eq!(ids, [0, 1, 2]);
+    counts.assert_plainly_dropped(3);
     assert_eq!(source.size(), 0);
 }
 
