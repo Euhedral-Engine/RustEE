@@ -1062,6 +1062,28 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
         self.bounded_chunk.borrow().tracked_borrow().tail_word_ref()
     }
 
+    /// The writer addresses the cells owned by the first allocation. Its
+    /// chunk pointer still has exactly the write made at construction.
+    pub(in crate::queues) closed spec fn fixed_writer_ring(&self) -> bool {
+        &&& self.bounded_spsc_attached()
+        &&& self.has_bounded_chunk()
+        &&& self.bounded_meta_opt() matches Some(meta)
+        && self.bounded_lease().binds(meta.binding.pointer())
+        && self.bounded_lease().chunk_value().slot_values() == meta.binding.slot_values()
+        && self.bounded_tail_word().loc() == self.tail_chunk_loc()
+        && self.bounded_tail_word().hist().is_singleton(
+            self.bounded_tail_stamp(), (meta.binding.pointer(), self.bounded_tail_view()),
+        )
+    }
+
+    pub(in crate::queues) proof fn establish_fixed_writer_ring(&self)
+        requires self.spsc_attached(), self.bounded_capacity().is_some(),
+        ensures self.fixed_writer_ring(),
+    {
+        let meta = self.bounded_meta_opt().unwrap();
+        self.expose_bounded_tail(meta.binding.pointer(), meta.binding.slot_values());
+    }
+
     pub(in crate::queues) proof fn expose_bounded_tail(
         &self, pointer: *mut Chunk<T, S>, slots: Seq<S>,
     )

@@ -649,7 +649,7 @@ fn growing_spsc_tagged_poll_peek_drain_clear_and_batch(discard: bool) {
 
     // QueuedBatch::of + QueuedBatch::next, drain_all, and clear (returning empty witness).
     let mut batch = {
-        proof_with! { Tracked(&mut c_view) }
+        proof_with! { Tracked(&mut c_view), Tracked(None) => _ }
         QueuedBatch::of(&consumer)
     };
     proof_decl! {
@@ -658,7 +658,7 @@ fn growing_spsc_tagged_poll_peek_drain_clear_and_batch(discard: bool) {
         let tracked _b_emp;
     }
     let _b_item = {
-        proof_with! { Tracked(&mut c_view) => (Tracked(_b_deq), Tracked(_b_emp), _, _) }
+        proof_with! { Tracked(&mut c_view), Tracked(None) => (Tracked(_b_deq), Tracked(_b_emp), _, _) }
         batch.next(&mut consumer)
     };
     proof_decl! {

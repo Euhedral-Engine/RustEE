@@ -6,7 +6,7 @@ use vstd::prelude::*;
 #[cfg(verus_keep_ghost)]
 mod proof;
 #[cfg(verus_keep_ghost)]
-pub(super) use proof::verus::{counts, readers, selectors};
+pub(super) use proof::verus::{counts, intervals, readers, selectors};
 
 #[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::thread_view::{ThreadView, ViewSeen, group_thread_view_axioms};

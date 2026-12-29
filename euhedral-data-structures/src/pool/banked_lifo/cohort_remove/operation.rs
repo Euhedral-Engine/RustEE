@@ -126,9 +126,11 @@ impl BankedLifo {
             Tracked(counter): Tracked<Option<&ReferenceCount>>, Tracked(commit): Tracked<Option<&DebtCommitted>>,
             Ghost(actor): Ghost<Option<nat>>, Tracked(sponsor): Tracked<SlotActor>,
             Tracked(roster): Tracked<&RosterInvariant>, Ghost(link_ns): Ghost<int>,
-            Tracked(previous_scan): Tracked<Option<&crate::pool::banked_lifo::trusted::inventory::bitmap_inventory::samples>>
+            Tracked(previous_scan): Tracked<Option<&crate::pool::banked_lifo::trusted::inventory::bitmap_inventory::samples>>,
+            Tracked(journal): Tracked<&mut crate::pool::banked_lifo::pin::growth::PopJournal>
             -> receipt: Tracked<CohortRemoval>
         requires
+            old(journal).pending.0.is_none(),
             head.uses(self, link_ns), self.record_allocation_shape(), self.owns_debt_registry(),
             previous_scan.is_some() ==> previous_scan.unwrap().instance_id() == self.free_records.inventory_id(),
             self.epoch_storage_started(*ready), self.free_records.started(ready.record_registration().0),
@@ -198,6 +200,8 @@ impl BankedLifo {
                     ==> receipt@.settlement.discharged().unwrap().value().actor() == Some(sponsor)
             },
             final(view)@.contains(old(view)@),
+            final(journal).rows == old(journal).rows,
+            final(journal).pending == (receipt@.proposed, old(journal).pending.1),
             receipt@.actor == Some(sponsor),
             receipt@.transferred_candidate.is_some() == receipt@.retainer.is_some(),
             receipt@.retainer.is_some() ==> {
@@ -540,6 +544,7 @@ impl BankedLifo {
             assert(CohortRecords::proposed_root(self.encoding, (available, id), (available, proposed),
                 self.free_records.start_id(), CohortAction::Remove, Some(candidate), view@, self.backing_id()));
             let ghost proposed_origin = Some(((candidate.0.instance_id(), candidate.0.key()), candidate.0.value()));
+            journal.published(proposed_origin.unwrap());
             let tracked dependency = if pinned.is_some() {
                 Some(RootDependency::raw(*counter.tracked_borrow(), pinned.tracked_borrow(), 1))
             } else { None };

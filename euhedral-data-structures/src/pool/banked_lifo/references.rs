@@ -36,7 +36,7 @@ use super::trusted::create_open_invariant_credit;
 use super::trusted::id_model::IdLease;
 #[cfg(verus_keep_ghost)]
 use super::trusted::refs_history::{
-    CountObservation, PinUpdate, apply_ref_update, history_bounded, initial_ref_region,
+    CountObservation, PinHistory, PinUpdate, apply_ref_update, history_bounded, initial_ref_region,
     preserve_history_bound, publish_region,
 };
 #[cfg(verus_keep_ghost)]
@@ -685,11 +685,13 @@ impl ReferenceCount {
                             };
                             root_key.check_unit(&structural);
                             let tracked hold = BackingPred::hold_root(&mut registered, permit, root_key, structural);
-                            budget = RootBudget { available, hold: Some(hold), escrow };
+                            budget = RootBudget { published: point, available, hold: Some(hold), escrow };
                         } else {
-                            budget = RootBudget { available: Some(units), hold: None, escrow };
+                            budget = RootBudget { published: point, available: Some(units), hold: None, escrow };
                         }
+                        super::pin::growth::seal_publication(point, root);
                         assert(budget.describes(root.value(), root.key(), backing.constant().1, (count - 1) as u32, vs@));
+                        super::pin::growth::published(self, point.hist(), root);
                         published = (budget, root, DebtDraft { original, ticket });
                         BackingPred::project_rejected_census(registered);
                         let prior_raw = BackingPred::raw_accounts(registered);
@@ -750,11 +752,13 @@ impl ReferenceCount {
 
     #[inline]
     #[verus_spec(value =>
-        with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(source): Tracked<&RootPinSource>
+        with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(source): Tracked<&RootPinSource>,
+            Tracked(history): Tracked<&PinHistory>
             -> sampled: Tracked<(Ghost<(AtomicPointsTo<u64>, AtomicPointsTo<u64>, UpdateData)>,
                 CountObservation, Option<RootZeroProgress>)>
-        requires source.ready(self, old(vs)@),
+        requires source.ready(self, old(vs)@), history.valid(self.history_id(), self.loc()),
         ensures
+            history.counted(sampled@.0@.0.hist()),
             final(vs)@.contains(old(vs)@),
             sampled@.0@.0.loc() == self.loc(), sampled@.0@.1.loc() == self.loc(),
             sampled@.0@.2.success_order == Ordering::Relaxed,
@@ -793,6 +797,7 @@ impl ReferenceCount {
                 value = word;
                 proof {
                     assert(word | 0u64 == word) by (bit_vector);
+                    history.confirm(self.log.borrow(), &writes, before, state.value().region);
                     let tracked progress = if word == 0 {
                         let step = PinUpdate { before, after: point, event, entered, returned: vs@ };
                         Some(source.head.zero_requires_root_change(
@@ -831,10 +836,13 @@ impl ReferenceCount {
     #[verus_spec(result =>
         with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(catalog): Tracked<&SlotActorCatalog>,
              Tracked(actor): Tracked<&SlotActor>, Tracked(raw): Tracked<RawActorRight>,
-             Tracked(backing): Tracked<&BackingInvariant>, Tracked(previous): Tracked<&CountObservation>
+             Tracked(backing): Tracked<&BackingInvariant>, Tracked(previous): Tracked<&CountObservation>,
+             Tracked(history): Tracked<&mut PinHistory>
             -> observed: Tracked<(Option<ReferenceUnits>, Ghost<(AtomicPointsTo<u64>, AtomicPointsTo<u64>, UpdateData)>,
                 CountObservation, Option<RawActorRight>)>
         requires
+            old(history).valid(self.history_id(), self.loc()), old(vs)@.contains(previous.view),
+            super::banks::intervals::upper(old(history).windows) <= previous.at(),
             previous.witnessed(self.history_id(), self.loc()), previous.count() == expected,
             self.wf(), 0 < expected <= pin_limit(self.slot_catalog().1),
             backing.namespace() != self.namespace(),
@@ -843,6 +851,16 @@ impl ReferenceCount {
             actor.instance_id() == catalog.id(), actor.value().can_pin(),
             raw.instance_id() == catalog.id(), raw.key() == actor.key(), raw.value().is_none(),
         ensures
+            final(history).valid(self.history_id(), self.loc()),
+            final(history).counted(observed@.1@.0.hist()),
+            result.is_ok() ==> *final(history) == *old(history),
+            result.is_err() ==> {
+                let (before, after, event) = observed@.1@;
+                let loss = PinUpdate { before, after, event, entered: old(vs)@, returned: final(vs)@ };
+                &&& final(history).windows.len() == old(history).windows.len() + 1
+                &&& super::banks::intervals::upper(final(history).windows) == observed@.2.at()
+                &&& final(history).losses == old(history).losses.push(loss)
+            },
             observed@.0.is_some() == result.is_ok(),
             observed@.3 == if result.is_ok() { None } else { Some(raw) },
             observed@.2.count() <= pin_limit(self.slot_catalog().1),
@@ -892,6 +910,7 @@ impl ReferenceCount {
             open_atomic_invariant!(self.invariant.borrow().inner() => contents => {
                 let tracked (mut point, (mut state, (mut writes, (mut rejected, mut account)))) = contents;
                 let ghost before = point;
+                let ghost entered = vs@;
                 let (out, Ghost(event)) = self.atomic.compare_exchange(
                     expected, next, Ordering::AcqRel, Ordering::Relaxed, Tracked(vs), Tracked(&mut point),
                 );
@@ -899,6 +918,7 @@ impl ReferenceCount {
                 proof {
                     self.log.borrow().recall(previous.receipt.element(), &writes, &previous.receipt);
                     if out.is_ok() {
+                        history.confirm(self.log.borrow(), &writes, before, state.value().region);
                         let old_region = state.value().region;
                         let region = apply_ref_update(before, point, old_region, expected, next, event);
                         let old_model = state.value();
@@ -986,6 +1006,15 @@ impl ReferenceCount {
                         &writes, before, event.load_timestamp, word, event.load_message_view, vs@);
                     assert(before.hist().value(event.load_timestamp) == word);
                     assert(word <= pin_limit(self.slot_catalog().1));
+                    if out.is_err() {
+                        self.observe_count_change(previous, &observation, entered);
+                        let tracked prior = CountObservation {
+                            receipt: previous.receipt.clone(), point: previous.point, view: previous.view,
+                        };
+                        let loss = PinUpdate { before, after: point, event, entered, returned: vs@ };
+                        history.lost(self.history_id(), self.loc(), prior, &observation, loss);
+                        history.confirm(self.log.borrow(), &writes, before, state.value().region);
+                    }
                     evidence = (before, point, event);
                     contents = (point, (state, (writes, (rejected, account))));
                 }

@@ -8,6 +8,7 @@ use super::system::{
     reports_edits, reserved, retry_limit, successful, system_progress, through, wrote,
 };
 use crate::pool::banked_lifo::cohort_admission::AdmissionLoss;
+use crate::pool::banked_lifo::pin::growth::{self, TrialRow};
 use crate::pool::banked_lifo::trusted::inventory::bitmap_inventory;
 use crate::pool::banked_lifo::trusted::root_records::CohortMessage;
 use crate::pool::banked_lifo::{BankedLifo, LifoHead};
@@ -20,6 +21,7 @@ verus! {
 /// A receipt keeps that reservation even if its slot has been reused.
 pub(in crate::pool::banked_lifo) ghost struct Call {
     pub head: LifoHead,
+    pub trials: Seq<TrialRow>,
     pub admission: Admissions,
     pub attempts: (Flights, Map<nat, CohortMessage>),
     pub immediate: Option<Candidate>,
@@ -105,6 +107,11 @@ proof fn account_births(rows: Seq<CallRow>, sample: Samples, epoch: bool)
 }
 
 impl Call {
+    pub(in crate::pool::banked_lifo) open spec fn covers_trials(self, stack: BankedLifo) -> bool {
+        &&& growth::records(&stack, self.trials)
+        &&& self.trials.len() <= retries(self.attempts.0) + 2
+    }
+
     pub(in crate::pool::banked_lifo) open spec fn valid(self, stack: BankedLifo) -> bool {
         &&& self.head.has_admission(self.admission, self.admission.3.is_some())
         &&& stack.bounds_delays(&self.head, self.attempts, retries(self.attempts.0))
@@ -387,13 +394,14 @@ impl Call {
 /// selector and bitmap loss from this invocation.
 pub(in crate::pool::banked_lifo) proof fn start_push(
     stack: BankedLifo, head: LifoHead, attempts: (Flights, Map<nat, CohortMessage>),
-    entered: euhedral_weak_memory::thread_view::ThreadView,
+    entered: euhedral_weak_memory::thread_view::ThreadView, trials: Seq<TrialRow>,
 ) -> (active: Call)
     requires stack.bounds_delays(&head, attempts, retries(attempts.0)),
-    ensures active.starting(stack, head), active.attempts == attempts,
+        trials.len() == retries(attempts.0), growth::records(&stack, trials),
+    ensures active.starting(stack, head), active.attempts == attempts, active.trials == trials, active.covers_trials(stack),
 {
     Call {
-        head, admission: (Map::empty(), Map::empty(), entered, None), attempts,
+        head, admission: (Map::empty(), Map::empty(), entered, None), attempts, trials,
         immediate: None, current: None, installation: None, returned: false,
     }
 }
@@ -403,6 +411,7 @@ impl Call {
         &&& self.valid(stack) && self.head == head && !self.returned
         &&& self.current.is_none() && self.immediate.is_none()
         &&& self.admission.3.is_none() && self.installation.is_none()
+        &&& self.covers_trials(stack) && self.trials.len() == retries(self.attempts.0)
     }
 
     pub(in crate::pool::banked_lifo) open spec fn awaiting_epoch(self, stack: BankedLifo, slot: int) -> bool {
@@ -410,6 +419,7 @@ impl Call {
         &&& self.current.is_some() && self.current.unwrap().1.is_none() && self.current.unwrap().3.is_none()
         &&& slot == 2 * stack.capacity() + self.current.unwrap().2.1
         &&& self.admission.3.is_none() && self.installation.is_none()
+        &&& self.covers_trials(stack) && self.trials.len() == retries(self.attempts.0)
     }
 
     pub(in crate::pool::banked_lifo) proof fn reserve(
@@ -451,6 +461,8 @@ impl Call {
             pending.valid(stack), !pending.returned, pending.installation.is_none(),
             pending.current == Some((self.current.unwrap().0, epoch, self.current.unwrap().2, Some(scans))),
             pending.attempts == self.attempts,
+            pending.trials == self.trials, pending.covers_trials(stack),
+            pending.trials.len() == retries(pending.attempts.0),
             pending.epochs(vacancy(stack))[1] == scans,
             !omitted(stack, seq![pending]) ==> steps(stack, seq![pending]) <= retry_limit(1),
     {

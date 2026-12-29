@@ -273,6 +273,76 @@ entrants, including suspended ones.
 The count bound does not establish that a selector eventually stops
 changing.
 
+## Record pins across proposals
+
+A [pin attempt](../../src/pool/banked_lifo/pin.rs) starts from a
+relaxed count observation. A failed strong comparison supplies both
+the expected positive count and a later, different count. The
+[observation intervals](../../src/pool/banked_lifo/banks/proof/verus/intervals.rs)
+of that attempt are ordered and can share only their endpoints.
+The count history contains a change from a positive count inside
+each interval. A zero-to-zero sample cannot pay for a failed
+comparison. Timestamps can have gaps after a zero. A gap has weight
+zero in the accounting, and the transition out of a positive count
+has a physical successor.
+
+Each proposal row can supply one new record generation and one
+successful pin. A rejected proposal still supplies its count birth.
+A pin that lost head validation still supplies its successful count
+increment. For a stack with capacity `C`, a new generation supplies
+between one and `C + 1` references. A successful pin adds one
+reference. Every decrease consumes at least one. For each count
+history through the comparison there are at most
+
+```
+(C + 1) * births + 2 * successful pins
+```
+
+changes from a positive count, including the pin increments
+themselves. The [matching proof](../../src/pool/banked_lifo/pin/proof/verus.rs)
+uses record identity, timestamp, stored count and message view for a
+birth. A pin must match both messages and the strong update on that
+same counter. One row cannot pay for two different rises of one
+kind in that history. A paused owner keeps its reference and the
+bound needs no eventual release.
+
+A push waiting for a new epoch still reports every prior proposal
+in retry order. On a pop the pin and publication steps record their
+own observations before the caller reports the attempt. The last
+proposal of a successful root removal must match the identity and
+publication installed by its winning comparison. Immediate removal
+uses an existing reference. A retained retry that replaces a record
+must report its successful pin on that record. The winning branch
+retains the whole sequence separately. An immediate win has one row.
+A retained win has an admission row, a row for each retry and a
+winning row. The successful pin uses the generation's publication
+message and the same physical count. That count stays positive from
+the generation's birth through the pin's load, so reuse of the index
+cannot transfer a pin across generations.
+
+[Across calls](../../src/pool/banked_lifo/pin/proof/verus/aggregate.rs),
+let `P` be the number of supplied proposal rows. A cohort push
+contributes its retries and its winning or pending row. Pop can also
+contribute an immediate removal before retained retries. Tagged
+completions, empty admissions and detach supply no pin rows.
+Therefore `P` is at most the measured cohort retries plus two per
+entry. With the complete cohort histories above and `d` returns,
+`P <= L(W + d) + 2*(W + d)`. Across those rows there are at most
+`(C + 3) * P * P` failed pin comparisons unless a row identifies a
+physical rise with no matching birth or pin in the supplied rows.
+An unmatched rise can coexist with the numerical bound.
+
+A [public push and checkout](../../src/pool/free_index_stack.rs)
+project both counts and any unmatched rise. The fallback push
+identifies its own count store in the final proposal row. For a
+live execution the supplied rows must include all heads sharing
+the table, even proposals paused after publishing a count or
+taking a pin. At each comparison failure the partial row can join
+the enclosing operation's prefix without any later outcome. The
+summed theorem counts the comparisons actually recorded in its
+input rows. The caller must supply the full trace at the selected
+cutoff.
+
 ## Other retry paths
 
 The remaining loops have local bounds or interference witnesses.
@@ -307,14 +377,9 @@ interference ends.
   [root validation](banked-lifo-records.md) proves that the latest
   selector conflicts with the sampled occupation and publication.
   Otherwise its live structural reference would exclude that zero.
-  Each candidate has finitely many pins, releases and predecessor
-  payments outside these comparisons. The same finite-prefix argument
+* The finite-prefix argument
   for [claim_word](../../src/pool/banked_lifo/free_ids/proof/verus/progress.rs)
-  charges failed bitmap operations to actual value changes. Once
-  the number of candidates is bounded, each pin attempt either loses
-  to a count change, takes a reference that can be released once,
-  or sees zero. Other count changes come from the finite set
-  of charges, releases and transitions of those candidates.
+  charges failed bitmap operations to actual value changes.
 * The [cohort push](../../src/pool/banked_lifo/cohort_push/retry.rs),
   [pop](../../src/pool/banked_lifo/cohort_remove/retry.rs),
   [detach](../../src/pool/banked_lifo/cohort_detach/retry.rs) and
