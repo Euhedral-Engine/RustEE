@@ -9,5 +9,6 @@ the initial order.
 
 The bounds and state transitions use the [stack and bitset proof](../../src/collections/verus/index_pool.rs).
 Acquire, release, and reset keep both backing vectors at fixed lengths. The
-proof relies on Verus's standard `Vec` specifications. The Rust tests exercise
-the compiled allocation paths, including release and reset on a clone.
+proof relies on Verus's standard `Vec` specifications. The [native check](../../tests/unit/collections/index_pool.rs)
+records the free vector's capacity, exhausts the pool, releases two
+indices and checks their reuse in reverse order at the same capacity.

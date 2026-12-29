@@ -138,6 +138,8 @@ pops.
 
 Remaining gaps: system-wide lock-free progress remains a separate obligation.
 
-The existing native integration tests exercise construction, word
-boundaries, duplicate and invalid returns, LIFO order, and concurrent
-index reuse.
+The [native stack checks](../../tests/free_index_stack.rs) exercise both
+zero-capacity constructors, ascending removal across word boundaries and
+LIFO reuse. A [reader rollover check](../../tests/unit/pool/banked_lifo.rs)
+holds a reader on each bank and checks that the cohort path can still
+return all four indices in order.

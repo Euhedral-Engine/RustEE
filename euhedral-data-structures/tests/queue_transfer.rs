@@ -2,6 +2,7 @@
 
 use euhedral_data_structures::queues::{MpmcQueue, Sink, SpscQueue};
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::Arc;
 
 #[test]
 fn a_transfer_moves_elements_in_order_up_to_the_limit() {
@@ -11,11 +12,49 @@ fn a_transfer_moves_elements_in_order_up_to_the_limit() {
     }
     let mut sink = Vec::new();
 
-    assert_eq!(consumer.drain_to(&mut sink, 4), 4);
+    let mut inspected = Vec::new();
+    let moved = consumer.drain_to_inspect(&mut sink, |item| inspected.push(*item), 4);
+    assert_eq!(moved, 4);
+    assert_eq!(inspected, [0, 1, 2, 3]);
 
     assert_eq!(sink, [0, 1, 2, 3]);
     assert_eq!(source.size_long(), 6);
     assert_eq!(consumer.poll(), Some(4));
+}
+
+#[test]
+fn a_bounded_drain_publishes_room_after_the_callback_returns() {
+    macro_rules! check {
+        ($queue:ident) => {{
+            let (_, producer, consumer) = &mut $queue::bounded_with_handles(1);
+            let original = Arc::new(0);
+            producer.offer(Arc::clone(&original)).unwrap();
+            let first = Arc::new(1);
+            let second = Arc::new(2);
+            let mut items = vec![Arc::clone(&first), Arc::clone(&second)];
+
+            let drained = consumer.drain(
+                |item| {
+                    let returned = producer.offer(item).unwrap_err();
+                    assert!(Arc::ptr_eq(&returned, &original));
+                    assert_eq!(producer.fill(&mut items), 0);
+                },
+                1,
+            );
+
+            assert_eq!(drained, 1);
+            assert_eq!(items.len(), 2);
+            assert!(Arc::ptr_eq(&items[0], &first));
+            assert!(Arc::ptr_eq(&items[1], &second));
+            assert_eq!(producer.fill(&mut items), 1);
+            assert!(Arc::ptr_eq(&consumer.poll().unwrap(), &first));
+            assert_eq!(items.len(), 1);
+            assert!(Arc::ptr_eq(&items[0], &second));
+        }};
+    }
+
+    check!(SpscQueue);
+    check!(MpmcQueue);
 }
 
 #[test]

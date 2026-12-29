@@ -16,5 +16,5 @@ constant matching the open `maximum_entry_limit()` specification and verified at
 compile time against the layout-derived table limit in the
 [representation boundary](../../src/collections/u32_slot_map_support.rs), which
 preserves slot order when converting the backing vector to a boxed slice.
-Runtime tests exercise the allocation behavior, invalid constructor limits, and
-hash distribution.
+The constructor contract covers invalid entry limits. Runtime checks
+exercise allocation behavior and hash distribution.

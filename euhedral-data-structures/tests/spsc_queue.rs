@@ -29,6 +29,51 @@ impl Drop for Tracked {
 }
 
 #[test]
+#[should_panic(expected = "capacity must be positive")]
+fn a_bounded_queue_needs_room_for_at_least_one_element() {
+    SpscQueue::<i32>::bounded(0);
+}
+
+#[test]
+fn the_last_handle_drops_only_items_still_in_the_queue() {
+    let dropped = Arc::new(Mutex::new(Vec::new()));
+    let (queue, mut producer, mut consumer) = SpscQueue::bounded_with_handles(2);
+    assert!(producer.offer(Tracked::new(0, &dropped)).is_ok());
+    assert!(producer.offer(Tracked::new(1, &dropped)).is_ok());
+    let taken = consumer.poll().unwrap();
+    assert_eq!(taken.id, 0);
+    drop(queue);
+    drop(producer);
+    assert!(dropped.lock().unwrap().is_empty());
+
+    std::thread::spawn(move || drop(consumer)).join().unwrap();
+
+    assert_eq!(*dropped.lock().unwrap(), [1]);
+    drop(taken);
+    assert_eq!(*dropped.lock().unwrap(), [1, 0]);
+}
+
+#[test]
+fn the_pool_reuses_its_retired_chunks_at_rest() {
+    let (queue, mut producer, mut consumer) = SpscQueue::with_pool_and_handles(4, 2);
+    for value in 0..9 {
+        producer.offer(value).unwrap();
+    }
+    let allocated = queue.chunks_allocated();
+    assert!(allocated > 0);
+    consumer.clear();
+    assert_eq!(queue.pooled_chunks(), 2);
+
+    for value in 9..18 {
+        producer.offer(value).unwrap();
+    }
+    assert_eq!(queue.chunks_allocated(), allocated);
+    for value in 9..18 {
+        assert_eq!(consumer.poll(), Some(value));
+    }
+}
+
+#[test]
 fn elements_come_out_in_order_across_many_chunk_rollovers() {
     let (queue, mut producer, mut consumer) = SpscQueue::with_pool_and_handles(4, 2);
     for value in 0..40u64 {
@@ -204,11 +249,11 @@ fn the_single_roles_can_be_reacquired_after_their_owner_unwinds() {
 
     assert!(queue.try_producer().is_none());
     assert!(queue.try_consumer().is_none());
-    let unwound = catch_unwind(AssertUnwindSafe(move || {
+    let owner = std::thread::spawn(move || {
         let (_producer, _consumer) = (producer, consumer);
         panic!("unwind through both handles");
-    }));
-    assert!(unwound.is_err());
+    });
+    assert!(owner.join().is_err());
 
     let mut producer = queue
         .try_producer()
