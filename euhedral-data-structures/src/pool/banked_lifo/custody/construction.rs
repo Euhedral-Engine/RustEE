@@ -250,7 +250,7 @@ impl BankedLifo {
             Tracked(actors): Tracked<Option<SlotActorPermits>>
             -> built: Tracked<(Map<nat, LinkOwner>, ViewSeen, Ghost<InitialHeadActors>)>
         requires self.head_input(owners, initial@, link_ns, full), epoch_ns.0 != epoch_ns.1,
-            full ==> self.attachment().is_none(),
+            full ==> self.attachment().is_none() && ordinal == 0,
             self.slot_actor_capacity() == self.capacity(), old(rosters).catalog() == self.slot_actor_id(),
             old(rosters).unbound(), old(rosters).pending().contains(ordinal), actors.is_some() == full,
             full ==> self.fresh_slot_actors(actors.unwrap()),

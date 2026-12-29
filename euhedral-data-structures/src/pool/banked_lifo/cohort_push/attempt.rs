@@ -100,7 +100,7 @@ impl BankedLifo {
             reveal(BankedLifo::reserved_candidate);
             let ghost entered = view@;
             let tracked initial;
-            let ghost log = self.count_delays(head, prefix, super::super::trusted::create_open_invariant_credit());
+            let ghost (log, counts) = self.sample_delays(head, prefix, super::super::trusted::create_open_invariant_credit());
             let ghost history = (*prefix, log);
         }
         let (expected, available, id) = {
@@ -148,7 +148,7 @@ impl BankedLifo {
                     }
                 };
                 let tracked attempt = PushAttempt {
-                    initial, history, delay, sampled, pair, pin: None, checked: sampled, first: Some(result),
+                    initial, history, counts, delay, sampled, pair, pin: None, checked: sampled, first: Some(result),
                     clear: None, extension: None, retry: result.retry,
                 };
             }
@@ -186,7 +186,7 @@ impl BankedLifo {
                     self.compare_delay(head, *prefix, &initial, &read.message, read.before, sampled, entered, returned, None)
                 };
                 let tracked attempt = PushAttempt {
-                    initial, history, delay: Some(delay), sampled, pair, pin, checked, first: None, clear: None, extension: None,
+                    initial, history, counts, delay: Some(delay), sampled, pair, pin, checked, first: None, clear: None, extension: None,
                     retry: Some((owner, actor, validated.idle.tracked_unwrap())),
                 };
             }
@@ -219,7 +219,7 @@ impl BankedLifo {
                         root.cas.before, sampled, root.entered, root.compared, None)
                 };
                 let tracked attempt = PushAttempt {
-                    initial, history, delay: Some(delay), sampled, pair, pin, checked, first: None, clear: Some(cleared), extension: None,
+                    initial, history, counts, delay: Some(delay), sampled, pair, pin, checked, first: None, clear: Some(cleared), extension: None,
                     retry: Some((owner, cleared.actors.0, cleared.actors.1)),
                 };
             }
@@ -262,7 +262,7 @@ impl BankedLifo {
                 }
             };
             let tracked attempt = PushAttempt {
-                initial, history, delay, sampled, pair, pin, checked, first: None, clear: None, extension: Some(result), retry: result.retry,
+                initial, history, counts, delay, sampled, pair, pin, checked, first: None, clear: None, extension: Some(result), retry: result.retry,
             };
         }
         proof_with! { |= Tracked(attempt) }

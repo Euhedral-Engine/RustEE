@@ -5,6 +5,7 @@ use super::system::EpochLoop;
 use crate::pool::banked_lifo::trusted::CohortRoots;
 use crate::pool::banked_lifo::trusted::inventory::bitmap_inventory;
 use crate::pool::banked_lifo::trusted::root_records::{CohortCas, CohortMessage, CohortSample};
+use crate::pool::banked_lifo::trusted::slot_actors::TransferCounts;
 use crate::pool::banked_lifo::{BankedLifo, LifoHead};
 use core::sync::atomic::Ordering::Acquire;
 use euhedral_weak_memory::atomic_weak::{
@@ -178,8 +179,13 @@ impl LifoHead {
             if i != n { assert(old(losses).dom().contains(i)); }
         }
         assert(self.awaiting_admission(*losses, after));
-        let observed = self.fast.tagged.record_losses(losses, credit);
+        let (observed, high, counts) = self.fast.tagged.record_losses(losses, credit);
         count_interval(*losses, observed, n);
+        assert(losses.dom().contains(n));
+        assert(observed.get(loss.1.key()) == Some(loss.1.value()));
+        assert(observed.dom().contains(loss.1.key()));
+        count_edits(observed, loss.1.key(), high);
+        assert(losses.len() <= 5 * self.fast.tagged.capacity() + 1 + 4 * (counts.unfinished + counts.returned));
         observed
     }
 }
@@ -398,15 +404,49 @@ impl BankedLifo {
             self.bounds_delays(head, (*prefix, log), retries(*prefix)),
         opens_invariants [head.fast.tagged.namespace()]
     {
-        let log = head.fast.tagged.record_losses(&prefix.0, credit);
+        self.sample_delays(head, prefix, credit).0
+    }
+
+    pub(in crate::pool::banked_lifo) proof fn sample_delays(
+        tracked &self, tracked head: &LifoHead, tracked prefix: &Flights, tracked credit: OpenInvariantCredit,
+    ) -> (sample: (Map<nat, CohortMessage>, TransferCounts))
+        requires
+            self.free_records.wf(), head.fast.tagged.wf(), self.ordered_prefix(head, *prefix),
+        ensures
+            self.bounds_delays(head, (*prefix, sample.0), retries(*prefix)),
+            charged_roots(prefix.0, sample.0, sample.1, head.fast.tagged.capacity() as nat),
+        opens_invariants [head.fast.tagged.namespace()]
+    {
+        let (log, high, counts) = head.fast.tagged.record_losses(&prefix.0, credit);
         if prefix.0.len() > 0 {
-            count_interval(prefix.0, log, (prefix.0.len() - 1) as nat);
+            let i = (prefix.0.len() - 1) as nat;
+            count_interval(prefix.0, log, i);
+            let last = prefix.0[i].1.key();
+            assert(prefix.0.dom().contains(i));
+            assert(log.get(last) == Some(prefix.0[i].1.value()));
+            assert(log.dom().contains(last));
+            count_edits(log, last, high);
         }
         if prefix.1.is_some() {
             let tracked pair = prefix.1.tracked_borrow();
             self.free_records.inventory().count_changes(&pair.0, &pair.1);
         }
-        log
+        (log, counts)
+    }
+}
+
+/// A worker can lose repeatedly, but its ordered loss intervals cannot
+/// charge the same physical change twice.
+pub(in crate::pool::banked_lifo) open spec fn charged_roots(
+    losses: Map<nat, AdmissionLoss>, log: Map<nat, CohortMessage>, counts: TransferCounts, capacity: nat,
+) -> bool {
+    let n = losses.len();
+    &&& counts.bounded() && counts.startup <= capacity
+    &&& n > 0 ==> {
+        let last = losses[(n-1) as nat].1.key();
+        let first = losses[0nat].0.key();
+        &&& n + edits_to(log, first) <= edits_to(log, last)
+        &&& edits_to(log, last) <= capacity + 1 + 4 * (counts.startup + counts.entered)
     }
 }
 

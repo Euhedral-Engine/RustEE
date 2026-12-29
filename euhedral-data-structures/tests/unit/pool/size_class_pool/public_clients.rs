@@ -99,6 +99,14 @@ pub(super) fn private_round_trip_class_isolation_and_reuse() -> Option<(
         }
         assert(push_zero == Ok(()));
         let tracked pub1 = p1_receipt.publication.tracked_unwrap();
+        let ghost sample = pub1.head().unwrap();
+        assert(sample.charged(6) && sample.ordinal == 0);
+        assert(sample.selector.loc() == pool.class_head_identity(0).0);
+        assert(sample.root.loc() == pool.class_cohort(0));
+        assert(sample.edits() > 0 && sample.calls.unfinished > 0);
+        sample.force_returns(6, sample.calls.unfinished, sample.calls.returned);
+        assert(sample.edits() + sample.root_edits()
+            <= 8 + 8 * (sample.calls.startup + sample.calls.unfinished + sample.calls.returned));
         let ghost slot1 = p1_receipt.slot.unwrap();
         access.unique_class_entry(0, slot1 as nat);
 

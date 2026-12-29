@@ -391,9 +391,15 @@ impl TaggedHead {
         new: u64,
     ) -> Result<u64, u64> {
         proof_decl! {
-            assert(proposal_loan.is_some() ==> expected != new) by {
-                if proposal_loan.is_some() && expected == new {
-                    cohort_encoding(self.capacity()).same_word(previous, next);
+            assert(expected != new) by {
+                if expected == new {
+                    let encoding = cohort_encoding(self.capacity());
+                    encoding.same_word(previous, next);
+                    assert(action.allows(encoding, previous, next));
+                    match action {
+                        CohortAction::Push | CohortAction::Remove | CohortAction::Clear => assert(next.1 != previous.1),
+                        CohortAction::Admit | CohortAction::Drain => assert(next.0 != previous.0),
+                    }
                 }
             }
             let tracked evidence;
@@ -539,6 +545,7 @@ impl TaggedHead {
                         assert(actors.1.roster().unwrap().1.dom().len() == next.0);
                         evidence = (comparison, None, retired, None, Some(effect), None, committed, Ghost(recovered_right), actor_effect, None, hold);
                         contents = ((tagged, (point, held)), actors);
+                        super::verus::comparison_history::charge_comparison(key, action, previous_contents, contents);
                         preserve_selector(key, previous_contents, contents);
                     } else {
                         assert(observed_message(records.value(), before, step.load_timestamp));

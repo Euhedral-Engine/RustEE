@@ -10,6 +10,8 @@ mod predecessors;
 mod raw_lanes;
 mod survivors;
 
+use crate::pool::banked_lifo::banks::selectors::changes;
+use crate::pool::banked_lifo::cohort_admission::progress::{covers, edits_to, same_selector};
 use crate::pool::banked_lifo::cohort_admission::{AdmissionLoss, recorded_losses};
 use crate::pool::banked_lifo::tagged::cohort::verus::departure::{
     EpochDeparture, recover_departure,
@@ -21,6 +23,7 @@ use crate::pool::banked_lifo::tagged::{CohortHeld, CohortState, TaggedHead, coho
 use crate::pool::banked_lifo::trusted::debt_calls::DebtCommitted;
 use crate::pool::banked_lifo::trusted::root_records::{CohortMessage, exact_debt};
 use crate::pool::banked_lifo::trusted::slot_actor_roster::registered_roster;
+use crate::pool::banked_lifo::trusted::slot_actors::{HeadRoster, RosterAccess, TransferCounts};
 use crate::pool::banked_lifo::trusted::{CohortRoots, HeldActors, SlotActor};
 use crate::pool::banked_lifo::word::UNINITIALIZED;
 use crate::pool::trusted::history::{contiguous, last_of};
@@ -34,7 +37,74 @@ use census::{ActivePin, CensusSource, CohortCensus};
 
 verus! {
 
+/// Every comparison that changes the logical root changes the physical
+/// word at the same timestamp. Reusing a position cannot hide a change.
+proof fn count_root_changes(
+    point: AtomicPointsTo<u64>, log: Map<nat, CohortMessage>, first: nat, last: nat, at: nat,
+)
+    requires
+        at <= last, covers(log, first, last),
+        forall|i: nat| #[trigger] log.dom().contains(i) ==> log[i].word == point.hist().value(i),
+        forall|i: nat| first < i <= last && #[trigger] log[i].word == log[(i-1) as nat].word
+            ==> same_selector(log[(i-1) as nat], log[i]),
+    ensures edits_to(log, at) == changes(point.hist(), first, at).len(),
+    decreases at,
+{
+    let current = changes(point.hist(), first, at);
+    if at <= first { assert(current =~= Set::empty()); }
+    if at > 0 {
+        let prior = (at - 1) as nat;
+        count_root_changes(point, log, first, last, prior);
+        let old = changes(point.hist(), first, prior);
+        if at <= first {
+            assert(!log.dom().contains(prior));
+            assert(old =~= Set::empty());
+        } else {
+            assert(log.dom().contains(prior) && log.dom().contains(at));
+            if log[prior].word == log[at].word {
+                assert(same_selector(log[prior], log[at]));
+                assert(current =~= old);
+            } else {
+                assert(!old.contains(at));
+                assert(current =~= old.insert(at));
+            }
+        }
+    }
+}
+
 impl TaggedHead {
+    pub(in crate::pool::banked_lifo::tagged::cohort::sample) proof fn private_count(
+        tracked &self, tracked access: &RosterAccess, tracked ticket: &HeadRoster,
+        state: CohortState, word: u64, at: nat,
+    )
+        requires
+            self.wf(), cohort_valid(self.invariant@.constant(), state),
+            state.0.hist().is_max_timestamp(at), state.0.hist().value(at) == word, word != UNINITIALIZED,
+            access.valid(), access.private(), access.id() == self.actor_registration().0,
+            ticket.instance_id() == access.id(), ticket.key() == self.actor_registration().1,
+            ticket.value().members.len() == state.1.0.0.value().unwrap().unreserved(),
+        ensures
+            forall|count: u32, id: usize| cohort_encoding(self.capacity()).valid(count, id)
+                && #[trigger] cohort_encoding(self.capacity()).word(count, id) == word
+                ==> access.count(self.actor_registration().1) == count,
+            forall|id: usize| cohort_encoding(self.capacity()).valid(0, id)
+                && #[trigger] cohort_encoding(self.capacity()).word(0, id) == word
+                ==> access.count(self.actor_registration().1) == 0,
+    {
+        let encoding = cohort_encoding(self.capacity());
+        let pair = sampled_availability(self.invariant@.constant(), state, word, at);
+        access.observe_count(self.actor_registration().1, ticket);
+        assert forall|count: u32, id: usize| encoding.valid(count, id)
+            && #[trigger] encoding.word(count, id) == word
+            implies access.count(self.actor_registration().1) == count by {
+            encoding.same_word((count, id), pair);
+        }
+        if pair.0 == 0 {
+            assert(ticket.value().members.is_empty());
+            access.observe_empty(self.actor_registration().1, ticket);
+        }
+    }
+
     proof fn check_loss_endpoints(
         tracked &self, point: AtomicPointsTo<u64>, tracked state: &CohortHeld,
         tracked losses: &Map<nat, AdmissionLoss>, remaining: Set<nat>,
@@ -90,17 +160,23 @@ impl TaggedHead {
     /// endpoints come from the same head's persistent message ledger.
     pub(in crate::pool::banked_lifo) proof fn record_losses(
         tracked &self, tracked losses: &Map<nat, AdmissionLoss>, tracked credit: OpenInvariantCredit,
-    ) -> (log: Map<nat, CohortMessage>)
+    ) -> (read: (Map<nat, CohortMessage>, nat, TransferCounts))
         requires
             self.wf(),
             forall|i: nat| #[trigger] losses.dom().contains(i) ==>
                 losses[i].0.instance_id() == self.record_log_id()
                 && losses[i].1.instance_id() == self.record_log_id(),
-        ensures recorded_losses(*losses, log),
+        ensures
+            recorded_losses(*losses, read.0),
+            forall|i: nat| #[trigger] read.0.dom().contains(i) ==> i <= read.1,
+            read.2.bounded(), read.2.startup <= self.capacity() as nat,
+            edits_to(read.0, read.1) <= self.capacity() as nat + 1 + 2 * (read.2.published + read.2.withdrawn),
         opens_invariants [self.namespace()]
     {
         let tracked invariant = self.invariant.borrow();
         let ghost result;
+        let ghost through;
+        let ghost counts;
         open_atomic_invariant_in_proof!(credit => invariant.inner() => contents => {
             let tracked ((tagged, (point, held)), actors) = contents;
             self.check_loss_endpoints(point, &held, losses, losses.dom());
@@ -112,9 +188,22 @@ impl TaggedHead {
                     assert(point.hist().contains_timestamp(at) == (first <= at <= last));
                 }
             }
+            let tracked roster = actors.0.read(&actors.1);
+            counts = roster.0.at_retry(&roster.2);
+            through = last;
+            assert forall|i: nat| #[trigger] result.dom().contains(i) implies
+                result[i].word == point.hist().value(i) by {
+                assert(point.hist().contains_timestamp(i));
+            }
+            assert forall|i: nat| first < i <= last && #[trigger] result[i].word == result[(i-1) as nat].word
+                implies same_selector(result[(i-1) as nat], result[i]) by {
+                assert(result.dom().contains(i));
+                assert(result.dom().contains((i-1) as nat));
+            }
+            count_root_changes(point, result, first, last, last);
             contents = ((tagged, (point, held)), actors);
         });
-        result
+        (result, through, counts)
     }
 
 

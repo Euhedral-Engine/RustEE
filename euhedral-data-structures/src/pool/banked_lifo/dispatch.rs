@@ -524,7 +524,7 @@ impl BankedLifo {
         with Tracked(view): Tracked<&mut ViewSeen>, Ghost(link_ns): Ghost<int>, Ghost(initial): Ghost<ThreadView>,
             Tracked(ready): Tracked<&BankedReady>, Tracked(roster): Tracked<&RosterInvariant>, Tracked(input): Tracked<SlotCustody>,
             Tracked(access): Tracked<&mut RosterAccess>
-            -> result: Ghost<Pushed<'a>>
+            -> result: Tracked<(Ghost<Pushed<'a>>, super::trusted::tags::MarkObservation)>
         requires
             head.uses(self, link_ns), head.record_operations_ready(self, *ready), head.census_ready(self, *roster),
             old(access).valid(), old(access).id() == self.slot_actor_id(),
@@ -535,7 +535,8 @@ impl BankedLifo {
             final(view)@.contains(old(view)@),
             old(access).advanced(*final(access), head.actor_ordinal(), 1int),
             old(access).installed(*final(access), head.actor_ordinal(), slot),
-            witnessed_push(result@, self, head, slot, input, old(view)@, final(view)@), installed_slot(result@) == slot,
+            witnessed_push(result@.0@, self, head, slot, input, old(view)@, final(view)@),
+            installed_slot(result@.0@) == slot, head.progress_mark(result@.0@, result@.1),
     )]
     #[allow(
         clippy::unused_unit,
@@ -574,14 +575,22 @@ impl BankedLifo {
                     };
                 }
                 proof_decl! { let ghost result = Pushed { route, tagged, checked, fallback: Some(path) }; }
-                proof! { project_installation(result, self, head, slot, original, invoked, view@); }
-                proof_with! { |= Ghost(result) }
+                proof_decl! {
+                    project_installation(result, self, head, slot, original, invoked, view@);
+                    let tracked mark = tagged.2.tracked_unwrap();
+                    head.identify_mark(result, mark, invoked);
+                }
+                proof_with! { |= Tracked((Ghost(result), mark)) }
                 ()
             };
         }
         proof_decl! { let ghost result = Pushed { route, tagged: selected.0, checked, fallback: None }; }
-        proof! { project_installation(result, self, head, slot, original, invoked, view@); }
-        proof_with! { |= Ghost(result) }
+        proof_decl! {
+            project_installation(result, self, head, slot, original, invoked, view@);
+            let tracked mark = selected.0.0.tracked_unwrap().published;
+            head.identify_mark(result, mark, invoked);
+        }
+        proof_with! { |= Tracked((Ghost(result), mark)) }
         ()
     }
 

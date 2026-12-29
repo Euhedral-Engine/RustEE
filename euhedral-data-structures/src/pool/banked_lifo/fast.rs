@@ -119,6 +119,7 @@ impl FastHead {
             top(chain.order) == slot,
             catalog.capacity() == capacity, old(rosters).catalog() == catalog.id(), old(rosters).unbound(),
             old(rosters).pending().contains(ordinal), actors.is_some() ==> fresh_permits(*catalog, actors.unwrap()),
+            actors.is_some() ==> ordinal == 0,
             chain.order.len() == if actors.is_some() { capacity as nat } else { 0nat },
         ensures
             head.wf(), head.tagged.record_registry() == registry.0, head.tagged.registered_records() == registry.1,
@@ -493,6 +494,8 @@ impl FastHead {
             -> replaced: Tracked<(Option<TaggedMutation>, ChainEditResult, TaggedActorEffect, Option<Closure>, Ghost<Option<super::banks::readers::Miss>>, MarkObservation)>
         requires
             self.wf(), tag(expected) < FROZEN, slot == END || slot < self.capacity(),
+            !matches!(edit, ChainEdit::Preserve),
+            matches!(edit, ChainEdit::Detach) ==> expected as u32 != END,
             self.tagged.selected(expected, *earlier, old(vs)@),
             actor_edit.accepts(edit, self.tagged.actor_registration().0, self.capacity(), self.tagged.namespace(), slot),
             dependency.is_some() ==> self.tagged.valid_dependency(expected, dependency.unwrap()),

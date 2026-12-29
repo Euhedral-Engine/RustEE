@@ -385,6 +385,12 @@ pub(in crate::pool::banked_lifo) proof fn move_cohort_actors(
         moved.0.1.roster().is_some(), moved.0.1.lease().is_none(),
         moved.0.1.closure() == actors.1.closure(),
         ({
+            let before = actors.1.roster().unwrap().2.value().transfers;
+            let after = moved.0.1.roster().unwrap().2.value().transfers;
+            if matches!(action, CohortAction::Remove | CohortAction::Clear) { before == after }
+            else { before < after }
+        }),
+        ({
             let held = moved.0.1.roster().unwrap();
             &&& held.0.id() == registration.0 && held.0.capacity() == encoding.capacity()
             &&& registered_roster(held.0, registration.1, selector, held.1, held.2)
@@ -453,6 +459,7 @@ pub(in crate::pool::banked_lifo) proof fn apply_cohort_actors(
     ensures
         final(ledger).0 == old(ledger).0 && final(ledger).1.instance_id() == old(ledger).1.instance_id(),
         applied.0.0 == actors.0, records_order(applied.0, ordinal, order), final(enrolled).instance_id() == old(enrolled).instance_id(),
+        applied.0.2.value().transfers > actors.2.value().transfers,
         applied.1.enrolled == Some((old(enrolled).value(), final(enrolled).value())),
         registered_roster(applied.0.0, ordinal, selector, applied.0.1, applied.0.2),
         action == CohortAction::Push ==> access.installed(applied.1.access.unwrap(), ordinal, published_slot),

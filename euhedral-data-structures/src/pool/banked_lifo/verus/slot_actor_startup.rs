@@ -152,6 +152,7 @@ impl RosterStartup {
         tracked &mut self, tracked catalog: &SlotActorCatalog, ordinal: nat, selector: InstanceId, full: bool,
     ) -> (tracked result: (HeadRoster, slot_actors::orders, slot_actors::closures, slot_actors::seeds))
         requires old(self).unbound(), old(self).catalog() == catalog.id(), old(self).pending().contains(ordinal),
+            full ==> ordinal == 0,
         ensures
             final(self).unbound(), final(self).catalog() == old(self).catalog(),
             final(self).pending() == old(self).pending().remove(ordinal), final(self).parked() == old(self).parked(),
@@ -160,7 +161,7 @@ impl RosterStartup {
             result.1.instance_id() == catalog.id() && result.1.key() == ordinal,
             result.1.value().len() == 0,
             result.2.instance_id() == catalog.id(), result.2.key() == ordinal, result.2.value().is_none(),
-            result.0.value() == HeadRosterValue::bound(selector, Set::empty()),
+            result.0.value() == HeadRosterValue::bound(0, selector, Set::empty()),
             result.3.instance_id() == catalog.id(), result.3.count() == if full { catalog.capacity() as nat } else { 0nat },
     {
         let tracked right = self.heads.remove(ordinal);
@@ -175,6 +176,7 @@ impl RosterStartup {
         requires
             old(self).unbound(), old(self).catalog() == catalog.id(), old(self).pending().contains(ordinal),
             permits.is_some() ==> fresh_permits(*catalog, permits.unwrap()),
+            permits.is_some() ==> ordinal == 0,
             initial.len() == if permits.is_some() { catalog.capacity() as nat } else { 0nat },
         ensures
             final(self).unbound(), final(self).catalog() == old(self).catalog(),

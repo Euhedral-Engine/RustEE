@@ -3,6 +3,7 @@
 
 use super::{Detached, Popped, Pushed, SlotCustody};
 use crate::pool::banked_lifo::banks::readers::{changed, missing, recorded, turnover};
+pub use crate::pool::banked_lifo::banks::turns::HeadChanges;
 use crate::pool::banked_lifo::banks::{selectors, turns};
 use crate::pool::banked_lifo::cohort_admission::progress::no_delays;
 use crate::pool::banked_lifo::cohort_admission::proof::verus::execution::{
@@ -26,7 +27,7 @@ pub(in crate::pool) use crate::pool::banked_lifo::trusted::slot_actors::{
     Invocation, Operation, slot_actors::invocations as InvocationRight,
     slot_actors::observations as TransferSample,
 };
-use crate::pool::banked_lifo::trusted::tags::HeadMark;
+use crate::pool::banked_lifo::trusted::tags::{HeadMark, MarkObservation};
 use crate::pool::banked_lifo::trusted::{RawActorRight, SlotActor};
 use crate::pool::banked_lifo::word::CLOSED;
 use crate::pool::banked_lifo::{BankedLifo, LifoHead};
@@ -40,6 +41,59 @@ use vstd::prelude::*;
 verus! {
 
 broadcast use group_view_history;
+
+impl LifoHead {
+    pub(in crate::pool) closed spec fn progress_mark(self, pushed: Pushed, stamp: MarkObservation) -> bool {
+        let (switches, losses, rank) = selector_retries(pushed);
+        &&& stamp.instance_id() == self.selector_identity().1
+        &&& stamp.element().1 == selected(pushed)
+        &&& rank > 0 && switches + losses <= rank
+    }
+
+    pub(in crate::pool::banked_lifo::dispatch) proof fn identify_mark(
+        self, pushed: Pushed, stamp: MarkObservation, entered: ThreadView,
+    )
+        requires
+            self.routed(pushed.tagged, pushed.route, entered, pushed.checked),
+            stamp.instance_id() == self.fast.tagged.history_id(),
+            stamp == if pushed.fallback.is_some() { pushed.tagged.2.unwrap() } else { pushed.tagged.0.unwrap().published },
+            pushed.tagged.0.is_some() == pushed.fallback.is_none(),
+            pushed.tagged.1.is_none(),
+            stamp.element().1.publication.is_some() || crate::pool::banked_lifo::tagged::tag(stamp.element().1.word)
+                == crate::pool::banked_lifo::word::COHORT,
+        ensures self.progress_mark(pushed, stamp),
+    {
+        self.project_selector_identity();
+        reveal(crate::pool::banked_lifo::fast::FastHead::path);
+        reveal(selectors::authentic);
+        turns::positive(stamp.element().1, self.fast.tagged.loc());
+    }
+
+    /// Read both physical histories under their shared guard before
+    /// the public caller closes its invocation in the actor catalog.
+    pub(in crate::pool) proof fn progress(
+        tracked &self, lifo: &BankedLifo, ns: int,
+        pushed: Pushed, tracked mark: &MarkObservation,
+        tracked active: &InvocationRight, tracked credit: vstd::invariant::OpenInvariantCredit,
+    ) -> (sample: HeadChanges)
+        requires
+            self.uses(lifo, ns), self.progress_mark(pushed, *mark),
+            active.instance_id() == lifo.slot_actor_id(), active.value().result.is_none(),
+        ensures
+            sample.selector.loc() == self.selector_identity().0, sample.root.loc() == self.cohort_location(),
+            sample.catalog == lifo.slot_actor_id(), sample.ordinal == self.actor_ordinal(),
+            sample.charged(lifo.capacity() as nat), sample.invocation == active.key(),
+            sample.retries == selector_retries(pushed),
+        opens_invariants [self.cohort_namespace()]
+    {
+        self.project_cohort(lifo, ns);
+        self.project_cohort_namespace();
+        self.project_selector_identity();
+        self.project_cohort_location();
+        self.project_actor_ordinal();
+        self.fast.tagged.progress(mark, selector_retries(pushed), active, credit)
+    }
+}
 
 spec fn selected(pushed: Pushed) -> HeadMark {
     if pushed.fallback.is_some() {
@@ -251,6 +305,10 @@ proof fn pin_ordinal(
     }
 }
 
+pub(in crate::pool) closed spec fn retry_read(pushed: Pushed) -> Option<TransferCounts> {
+    if pushed.fallback.is_some() { Some(pushed.fallback.unwrap().installed.counts) } else { None }
+}
+
 pub(in crate::pool) proof fn bound_pin(
     stack: BankedLifo, head: LifoHead, pushed: Pushed, index: nat,
     slot: u32, input: SlotCustody, invoked: ThreadView, returned: ThreadView,
@@ -262,6 +320,14 @@ pub(in crate::pool) proof fn bound_pin(
         &&& outside.is_some() ==> outside_growth(pushed, index, outside.unwrap())
         &&& failures <= (stack.capacity() + 3) * attempts || outside.is_some()
         &&& index >= attempts ==> failures == 0 && outside.is_none()
+        &&& retry_read(pushed).is_some() == selector_step(head, pushed).5
+        &&& retry_read(pushed).is_some() ==> {
+            let counts = retry_read(pushed).unwrap();
+            let (_, edits, initial, claims) = crate::pool::banked_lifo::dispatch::publication_delays(pushed);
+            &&& counts.bounded()
+            &&& edits <= 5 * stack.capacity() + 1 + 4 * counts.entered
+            &&& attempts <= edits + initial + 2 * claims + 1
+        }
         &&& attempts == if selector_step(head, pushed).5 { crate::pool::banked_lifo::dispatch::publication_delays(pushed).0 + 1 } else { 0nat }
     }),
 {

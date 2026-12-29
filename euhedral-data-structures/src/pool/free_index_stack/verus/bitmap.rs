@@ -410,6 +410,7 @@ pub(in crate::pool) ghost struct WordMutation {
 
 /// The reservation is linked to the selector publication and unique bitmap modification step.
 pub tracked struct FreeIndexPush<'a> {
+    pub(in crate::pool) ghost progress: Option<crate::pool::banked_lifo::dispatch::progress::HeadChanges>,
     pub(in crate::pool) tracked done: crate::pool::banked_lifo::dispatch::progress::InvocationRight,
     pub(in crate::pool) ghost bitmap: Option<WordMutation>,
     pub(in crate::pool) tracked step: Option<log::BitmapStep>,
@@ -418,6 +419,14 @@ pub tracked struct FreeIndexPush<'a> {
 }
 
 impl FreeIndexPush<'_> {
+    pub closed spec fn entry(self) -> nat { self.done.key() }
+
+    /// A read under the physical head guard after successful publication
+    /// and before this invocation recorded its response.
+    pub closed spec fn head(self) -> Option<crate::pool::banked_lifo::dispatch::progress::HeadChanges> {
+        self.progress
+    }
+
     /// Cohort attempts that failed, selector edits, initial occupied
     /// records and new claims in this call's observation intervals.
     pub closed spec fn publication_delays(self) -> (nat, nat, nat, nat) {
@@ -436,6 +445,7 @@ impl FreeIndexPush<'_> {
 
     pub(in crate::pool) proof fn project(self)
         ensures
+            self.head() == self.progress, self.entry() == self.done.key(),
             self.installed() == if self.publication.is_some() {
                 Some(installed_slot(self.publication.unwrap().1))
             } else { None },

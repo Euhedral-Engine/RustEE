@@ -7,7 +7,8 @@ use super::{
     CohortHeld, Key, advance_cohort, chain_at_pair, cohort_encoding, cohort_valid,
     project_unreserved, recover_chain,
 };
-use crate::pool::banked_lifo::tagged::{Contents, TagPred};
+use crate::pool::banked_lifo::tagged::{Contents, TagPred, charged_cohort, cohort_changes};
+use crate::pool::banked_lifo::trusted::active_chain::RootChain;
 use crate::pool::banked_lifo::trusted::root_records::{
     CohortAction, CohortCas, CohortRecords, RootProposal, exact_debt, registered_epoch,
     registered_publication,
@@ -99,6 +100,39 @@ pub(in crate::pool::banked_lifo::tagged::cohort) proof fn recover_predecessor(
     ThreadView::contains_trans(install.finished, install.entered, proposal.unwrap().0.value().view);
 }
 
+/// A push or admission pays for this change and at most one unit
+/// of future work. A removal and a clear spend that earlier payment.
+pub(in crate::pool::banked_lifo::tagged::cohort) proof fn charge_comparison(
+    key: Key, action: CohortAction, before: Contents, after: Contents,
+)
+    requires
+        TagPred::inv(key, before),
+        after.0.1.1.0.1.value().is_some(),
+        cohort_changes(key.8, after.0.1.0) <= cohort_changes(key.8, before.0.1.0) + 1,
+        before.0.1.1.0.0.value().unwrap().applied(action, after.0.1.1.0.0.value().unwrap()),
+        action == CohortAction::Clear ==> before.0.1.1.1.value().closure.is_some(),
+        matches!(action, CohortAction::Remove | CohortAction::Clear | CohortAction::Push)
+            ==> after.0.1.1.1.value().closure.is_none(),
+        ({
+            let prior = before.1.1.roster().unwrap().2.value().transfers;
+            let next = after.1.1.roster().unwrap().2.value().transfers;
+            if matches!(action, CohortAction::Remove | CohortAction::Clear) { prior == next }
+            else { prior < next }
+        }),
+    ensures
+        charged_cohort(key, after.0.1, after.1.1.roster().unwrap().2.value().transfers),
+{
+    reveal(RootChain::applied);
+    let old_order = before.0.1.1.0.0.value().unwrap().order();
+    let new_order = after.0.1.1.0.0.value().unwrap().order();
+    match action {
+        CohortAction::Push => assert(new_order.len() == old_order.len() + 1),
+        CohortAction::Admit | CohortAction::Drain => assert(new_order == old_order),
+        CohortAction::Remove => assert(new_order.len() + 1 == old_order.len()),
+        CohortAction::Clear => assert(new_order.len() == 0),
+    }
+}
+
 /// A cohort exchange retains the selector and replaces only the cohort state and roster.
 pub(in crate::pool::banked_lifo::tagged::cohort) proof fn preserve_selector(
     key: Key, before: Contents, after: Contents,
@@ -106,9 +140,12 @@ pub(in crate::pool::banked_lifo::tagged::cohort) proof fn preserve_selector(
     requires
         TagPred::inv(key, before),
         before.0.0 == after.0.0,
+        before.1.1.roster().unwrap().2.value().transfers
+            <= after.1.1.roster().unwrap().2.value().transfers,
         before.0.1.1.0.1 == after.0.1.1.0.1,
         before.0.1.1.1.value().inline_tip == after.0.1.1.1.value().inline_tip,
         cohort_valid(key, after.0.1), after.0.1.1.0.1.value().is_some(),
+        charged_cohort(key, after.0.1, after.1.1.roster().unwrap().2.value().transfers),
         after.1.0.id() == key.16.2, after.1.1.instance_id() == key.16.2, after.1.1.roster().is_some(),
         after.1.1.closing_at(after.0.1.0, cohort_encoding(key.2), last_of(after.0.1.0, key.8)),
         after.1.1.covers(key.13, key.16.1, after.0.1.1.1.value().root, after.0.1.1.1.value().publication()),
@@ -161,6 +198,7 @@ pub(in crate::pool::banked_lifo::tagged::cohort) proof fn publish_comparison(
     ensures
         cohort_valid(key, (*after, *final(held))),
         last_of(*after, key.8) == step.load_timestamp + 1,
+        cohort_changes(key.8, *after) <= cohort_changes(key.8, before) + 1,
         final(held).0 == old(held).0,
         final(held).1.instance_id() == roots.id(),
         final(held).1.value() == (CohortRecords { messages: final(held).1.value().messages, ..old(held).1.value() }),

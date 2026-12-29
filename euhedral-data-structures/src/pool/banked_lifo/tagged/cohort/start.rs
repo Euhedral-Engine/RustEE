@@ -144,6 +144,7 @@ impl TaggedHead {
                         let last = last_of(before, first);
                         advance(before, point, first, last, UNINITIALIZED, word, step);
                         last_is_unique(point, first, last + 1);
+                        super::super::turns::extend_history(before, point, first, last);
                         let selector_last = last_of(tagged, self.invariant@.constant().1);
                         let frozen_tip = ledger.value().marks[selector_last].successor;
                         let tracked chain = self.take_frozen_chain(&mut stored, &ledger, &stamp, &trace,

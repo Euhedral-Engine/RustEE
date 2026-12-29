@@ -297,6 +297,11 @@ impl FreeIndexStack {
         progress::outside_growth(receipt.publication.unwrap().1, index, event)
     }
 
+    /// The catalog read just before the successful cohort attempt.
+    pub closed spec fn retry_read(&self, receipt: FreeIndexPush<'_>) -> Option<TransferCounts> {
+        progress::retry_read(receipt.publication.unwrap().1)
+    }
+
     pub proof fn account_pin(
         &self, namespace: int, idx: u32, invoked: ThreadView, returned: ThreadView,
         receipt: FreeIndexPush<'_>, index: nat,
@@ -304,6 +309,14 @@ impl FreeIndexStack {
         requires self.wf(namespace), self.pushed(idx, true, invoked, returned, receipt),
         ensures ({
             let (attempts, failures) = self.pin_losses(receipt, index);
+            &&& self.retry_read(receipt).is_some() == self.selector_change(receipt).5
+            &&& self.retry_read(receipt).is_some() ==> {
+                let counts = self.retry_read(receipt).unwrap();
+                let (_, edits, initial, claims) = receipt.publication_delays();
+                &&& counts.bounded()
+                &&& edits <= 5 * self.slots() + 1 + 4 * counts.entered
+                &&& attempts <= edits + initial + 2 * claims + 1
+            }
             &&& attempts == if self.selector_change(receipt).5 { receipt.publication_delays().0 + 1 } else { 0nat }
             &&& outside.is_some() == (exists|event: (bool, nat)| #[trigger] self.outside_growth(receipt, index, event))
             &&& outside.is_some() ==> self.outside_growth(receipt, index, outside.unwrap())
@@ -2428,6 +2441,15 @@ impl FreeIndexStack {
             final(view)@.contains(old(view)@), self.push_ready(namespace, *start, final(view)@),
             self.pushed(idx, accepted, old(view)@, final(view)@, receipt@),
             self.completed_push(idx, accepted, receipt@),
+            receipt@.head().is_some() == accepted,
+            accepted ==> {
+                let sample = receipt@.head().unwrap();
+                &&& sample.catalog == self.slot_actor_id() && sample.ordinal == 0
+                &&& sample.selector.loc() == self.identity().0 && sample.root.loc() == self.cohort_location()
+                &&& sample.charged(self.slots() as nat)
+                &&& sample.invocation == receipt@.entry()
+                &&& sample.retries == self.selector_retries(receipt@)
+            },
             old(access).after_return(*final(access), idx, self.slots(), accepted),
             accepted ==> idx < self.slots(),
             receipt@.checked_out() == if idx < self.slots() { Some(accepted) } else { None },
@@ -2466,7 +2488,7 @@ impl FreeIndexStack {
                 proof_decl! {
                     initial_access.rebalance_after_return(mid_access, *access, idx, false);
                     let tracked done = invocation.close(calls, 0);
-                    let tracked failed = FreeIndexPush { done, bitmap, step: step_opt, checked, publication: None };
+                    let tracked failed = FreeIndexPush { progress: None, done, bitmap, step: step_opt, checked, publication: None };
                 }
                 proof! { failed.project(); }
                 proof_with! { |= Tracked(failed) }
@@ -2480,12 +2502,15 @@ impl FreeIndexStack {
             let tracked held = (link, reserved_actor, raw);
             let ghost input = held;
             let tracked mut roster_access = access.take_roster();
-            let ghost publication;
+            let tracked pushed;
         }
         proof_with! { Tracked(view), Ghost(constructor_namespaces(namespace).links), Ghost(start.headed),
-        Tracked(&start.lifo), Tracked(&start.actor_census), Tracked(held), Tracked(&mut roster_access) => Ghost(publication) }
+        Tracked(&start.lifo), Tracked(&start.actor_census), Tracked(held), Tracked(&mut roster_access) => Tracked(pushed) }
         self.lifo.push(head, idx);
         proof_decl! {
+            let ghost sample = head.progress(
+                &self.lifo, constructor_namespaces(namespace).links, pushed.0@, &pushed.1, &launched, create_open_invariant_credit(),
+            );
             access.put_roster(roster_access);
             if initial_access.private() {
                 access.project_bitmap();
@@ -2495,7 +2520,8 @@ impl FreeIndexStack {
             }
             initial_access.rebalance_after_return(mid_access, *access, idx, true);
             let tracked done = launched.close(calls, 1);
-            let tracked result = FreeIndexPush { done, bitmap, step: step_opt, checked, publication: Some((input, publication)) };
+            let ghost publication = pushed.0@;
+            let tracked result = FreeIndexPush { progress: Some(sample), done, bitmap, step: step_opt, checked, publication: Some((input, publication)) };
         }
         proof! { result.project(); }
         proof_with! { |= Tracked(result) }

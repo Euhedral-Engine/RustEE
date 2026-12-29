@@ -191,6 +191,12 @@ pub(in crate::pool::banked_lifo::tagged::cohort) proof fn settle_compared_actors
     ensures
         BackingPred::inv(backing_key, *final(backing)),
         moved.0.0 == actors.0 && moved.0.1.instance_id() == key.16.2,
+        ({
+            let before = actors.1.roster().unwrap().2.value().transfers;
+            let after = moved.0.1.roster().unwrap().2.value().transfers;
+            if matches!(action, CohortAction::Remove | CohortAction::Clear) { before == after }
+            else { before < after }
+        }),
         moved.0.1.roster().is_some(), moved.0.1.covers(key.13, key.16.1, records.value().root, records.value().publication()),
         moved.0.1.closure().value().is_some() ==> {
             let role = moved.0.1.closure().value().unwrap();
