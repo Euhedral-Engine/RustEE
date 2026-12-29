@@ -582,9 +582,16 @@ impl NvencEncoder {
         }
     }
 
-    /// Non-blocking poll of submitted inputs whose lane retirement marker has completed, appending
-    /// `(tag, Instant::now())` pairs to `out` for driving
+    /// Polls reusable inputs without waiting for GPU work and appends
+    /// `(tag, Instant::now())` pairs to `out` for
     /// [`EncodeSession::mark_input_consumed`](crate::EncodeSession::mark_input_consumed).
+    ///
+    /// While the device is healthy, an input becomes reusable after its bitstream is locked
+    /// and its mapping is released. Any recorded CUDA marker must also complete. If NVENC
+    /// accepted an input whose marker could not be recorded, successful lock and cleanup
+    /// still make it reusable.
+    ///
+    /// Use [`try_poll_input_consumed`](Self::try_poll_input_consumed) to receive cleanup errors.
     pub fn poll_input_consumed(&mut self, out: &mut Vec<(u64, Instant)>) -> usize {
         self.poll_input_consumed_at(Instant::now(), out)
     }
