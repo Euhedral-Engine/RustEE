@@ -38,6 +38,7 @@ pub open spec fn delivered_prefix<T, C: FnMut(T)>(
     &&& forall|i: int| 0 <= i < calls.len() ==> {
         let call = #[trigger] calls[i];
         &&& call.1 == original[i]
+        &&& call.0 == consume && call.2 == consume
         &&& call.0 == if i == 0 { consume } else { calls[i - 1].2 }
         &&& call_ensures(call.0, (call.1,), ())
     }
@@ -64,7 +65,7 @@ pub open spec fn observed_drain<T, C: FnMut(T), S: FnMut(&T) -> bool>(
         &&& forall|i: int| 0 <= i < checked.len() ==> {
             let entry = #[trigger] checked[i];
             i < original.len() && entry.1 == original[i] && entry.2 == (i == count)
-                && stop_observation(entry)
+                && entry.0 == stop.unwrap() && stop_observation(entry)
                 && entry.0 == if i == 0 { stop.unwrap() } else { checked[i - 1].3 }
                 && (entry.2 ==> count < limit)
         }
@@ -601,12 +602,15 @@ impl<T> PlainQueue<T> {
                 total <= original.len(),
                 self.contents() == original.skip(total as int),
                 callbacks.supplied() == (consume, stop),
+                callbacks.consumer() == consume,
+                callbacks.predicate() == stop,
                 callbacks.delivered() == original.take(total as int),
                 callbacks.has_predicate() == stop.is_some(),
                 callbacks.checked().len() == if stop.is_some() { total as nat } else { 0 },
                 forall|i: int| 0 <= i < callbacks.checked().len() ==> {
                     let entry = #[trigger] callbacks.checked()[i];
-                    i < original.len() && entry.1 == original[i] && !entry.2 && stop_observation(entry)
+                    i < original.len() && entry.1 == original[i] && !entry.2
+                        && entry.0 == stop.unwrap() && stop_observation(entry)
                         && entry.0 == if i == 0 { stop.unwrap() } else { callbacks.checked()[i - 1].3 }
                 },
                 limit == 0 || callbacks.ready(),
@@ -617,6 +621,7 @@ impl<T> PlainQueue<T> {
                 forall|i: int| 0 <= i < callbacks.deliveries().len() ==> {
                     let call = #[trigger] callbacks.deliveries()[i];
                     &&& call.1 == original[i]
+                    &&& call.0 == consume && call.2 == consume
                     &&& call.0 == if i == 0 { consume } else { callbacks.deliveries()[i - 1].2 }
                     &&& call_ensures(call.0, (call.1,), ())
                 },

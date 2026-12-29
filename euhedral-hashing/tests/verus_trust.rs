@@ -55,7 +55,7 @@ const PLAIN_QUEUE: &str = "euhedral-data-structures/src/queues/plain_queue.rs";
 const PLAIN_QUEUE_CALLBACKS: &str = "euhedral-data-structures/src/queues/plain_queue/callbacks.rs";
 // Verus checks each history transition. The pin covers closure ownership across the entire interface.
 const PLAIN_QUEUE_CALLBACKS_SHA256: &str =
-    "769ea081719250d3fd80e829699c2c721a08e91168e4bd2092f5e5897480b678";
+    "d16eba9dfcd9a90c9c97dcf013183f8ab795d5e386f7e49163632d7b41f640c9";
 const CALLBACK_INVOCATIONS: &str =
     "euhedral-data-structures/src/queues/plain_queue/callbacks/invocation.rs";
 

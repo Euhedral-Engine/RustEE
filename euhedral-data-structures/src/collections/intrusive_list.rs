@@ -228,6 +228,7 @@ impl ListLink {
 ///
 /// # Structural invariant checks
 ///
+/// - Equality includes identity. Use [`is_empty`](Self::is_empty) to check for an empty list.
 /// - Each `ListHead` has a distinct identity. Each linked node holds its identity until unlinked,
 ///   relabeled by [`append`](Self::append), or dropped. A retained link keeps that identity live
 ///   after its head is dropped.
@@ -260,7 +261,7 @@ pub struct ListHead {
 
 impl PartialEq for ListHead {
     fn eq(&self, other: &Self) -> (same: bool)
-        ensures same == self.spec_eq(other),
+        ensures same == self.spec_eq(other), same ==> self.identity() == other.identity(),
     {
         self.head == other.head && self.tail == other.tail && self.len == other.len && self.id == other.id
     }
@@ -282,6 +283,14 @@ impl ListHead {
     /// The identity remains reserved while any linked node retains it.
     pub closed spec fn identity(&self) -> Loc {
         self.id.generation()
+    }
+
+    /// Borrows this head's share of its identity while allocating another head.
+    pub proof fn identity_witness(tracked &self) -> (tracked witness: &FracGhost<()>)
+        ensures witness.id() == self.identity(),
+    {
+        use_type_invariant(self);
+        self.authority.borrow()
     }
 
     fn allocate_head(Tracked(retained): Tracked<Option<&FracGhost<()>>>) -> (list: Self)
