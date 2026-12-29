@@ -68,8 +68,7 @@ impl BankedLifo {
             final(view)@.contains(old(view)@),
             match step {
                 DetachStep::Empty => {
-                    &&& *final(access) == *old(access)
-                    &&& old(access).private() ==> old(access).count(head.fast.tagged.actor_registration().1) == 0
+                    &&& old(access).after_empty(*final(access), head.fast.tagged.actor_registration().1)
                     &&& outcome@.empty.is_some()
                     &&& outcome@.chain.is_none()
                     &&& outcome@.actors.is_none()
@@ -119,7 +118,7 @@ impl BankedLifo {
             self.record_allocation_range(*ready);
             self.epoch_allocation_range(*ready);
             let ghost entered = view@;
-            let tracked mut probe = if access.private() { Some(access.take_out()) } else { None };
+            let tracked mut probe = Some(access.take_out());
             let tracked initial;
         }
         let expected = {
@@ -129,10 +128,8 @@ impl BankedLifo {
         let (available, id) = self.encoding.unpack(expected);
         proof! {
             reveal(TaggedHead::sampled_access);
-            if probe.is_some() {
-                assert(cohort_encoding(head.fast.tagged.capacity()).word(available, id) == expected);
-                access.put_back(probe.tracked_unwrap());
-            }
+            assert(cohort_encoding(head.fast.tagged.capacity()).word(available, id) == expected);
+            access.put_back(probe.tracked_unwrap());
         }
         if available == 0 {
             return {

@@ -1586,7 +1586,7 @@ impl SizeClassPoolAccess {
         self, next: Self, class: nat, order: Seq<u32>, entries: Map<nat, WithdrawnEntry>,
     ) -> bool {
         &&& self.drained(next, class, order.len(), entries)
-        &&& order.len() == 0 ==> self == next
+        &&& order.len() == 0 ==> self.after_empty(next, class)
         &&& self.scoped() && order.len() > 0 ==> {
             &&& self.observation().withdrawn(next.observation(), class, order.len(), self.participant())
             &&& next.observation().prior[class] == order
@@ -1887,8 +1887,9 @@ impl SizeClassPoolAccess {
         }
     }
 
-    pub(in crate::pool::size_class_pool) proof fn drain_empty(self, class: nat)
-        ensures self.drained(self, class, 0, Map::empty()),
+    pub(in crate::pool::size_class_pool) proof fn drain_empty(self, next: Self, class: nat)
+        requires self.after_empty(next, class),
+        ensures self.drained(next, class, 0, Map::empty()),
     {
         empty_drain(self.changes(), class);
     }

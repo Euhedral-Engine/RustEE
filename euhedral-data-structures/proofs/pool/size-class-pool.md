@@ -353,7 +353,10 @@ The constructor clients use different worker permissions to publish
 equal values, then join before checking two positive pops and a positive
 drain. A separate writer, reader and drainer account for one publication
 across their public calls and a final idle drain. Their combined removal
-count is exactly one, with the same stamp and value.
+count is exactly one, with the same stamp and value. The idle drain
+can take the entry only if both the pop and the earlier drain saw
+revision zero. If the drainer follows the writer's publication, one of
+those two operations takes the entry and the idle drain is empty.
 
 ## Order within a class
 
@@ -380,7 +383,7 @@ that its slot was absent from the previous available order and that this
 order remains a suffix. If the slot is still available immediately after
 the push, it must be first.
 
-When a scoped pop returns `None` for a valid class, the worker records
+When a scoped pop or drain finds a valid class empty, the worker records
 the current revision and the empty available order at its atomic check.
 The tagged path confirms the candidate empty selector. The cohort path
 samples zero available entries, even if a pending pop still owns a
@@ -435,7 +438,7 @@ handoff into `DrainGuard::drop` remains outside the current Verus model.
 
 The caller uses the startup issuer to preissue a batch of independent
 return rights. The batch holds one right for each call ID between its
-cursor and its end. An empty path can return the whole batch unchanged.
+cursor and its end. An empty drain returns the whole batch unchanged.
 A single-slot caller can use its existing return call as a one-entry batch.
 [Return rights](../../src/pool/size_class_pool/proof/verus/mod.rs)
 
