@@ -1075,6 +1075,19 @@ impl<T, S: SlotStorage<T>> LiveKey<T, S> {
         }
     }
 
+    /// The chunk pointer has only its initial write. The lease owns the
+    /// original slot array, including any padding beyond the requested size.
+    pub(in crate::queues) open spec fn fixed_storage(self) -> bool {
+        &&& self.words.bounded()
+        &&& self.first_slots.len() == self.slots
+        &&& self.bounded_chunk matches Some(word)
+            && word.loc() == self.chunk_loc
+            && word.hist().is_singleton(self.first_gen, (self.first_pointer, word.hist().thread_view(self.first_gen)))
+        &&& self.bounded_lease matches Some(lease)
+            && lease.binds(self.first_pointer)
+            && lease.chunk_value().slot_values() == self.first_slots
+    }
+
     pub(in crate::queues) open spec fn observer_ready(self, obs: CycleObserver, view: ThreadView) -> bool {
         &&& obs.token.instance_id() == self.cycle.id()
         &&& (0 as real) < obs_weight(obs.token) <= (1 as real)
@@ -4418,6 +4431,44 @@ pub(in crate::queues) proof fn distinct_pub_positions<T, S: SlotStorage<T>>(
         parts = state.pack();
     });
     out
+}
+
+/// A bounded queue has one chunk word and one generation. Authenticate the
+/// individual publication and relate its cells to the first allocation.
+#[verifier::spinoff_prover]
+pub(in crate::queues) proof fn bounded_publication<T, S: SlotStorage<T>>(
+    tracked shared: &LiveShared<T, S>,
+    tracked credit: OpenInvariantCredit,
+    tracked receipt: &PubReceipt<T>,
+)
+    requires
+        shared.constant().words.bounded(),
+        observations::pub_issued(*receipt, shared.constant().pub_log),
+    ensures
+        receipt.1@.1 == shared.constant().first_gen,
+        shared.constant().fixed_storage(),
+    opens_invariants [shared.namespace()]
+{
+    open_atomic_invariant_in_proof!(credit => shared.objective().inner() => parts => {
+        let ghost key = shared.constant();
+        let tracked state = LiveState::unpack(parts);
+        reveal(live_inv);
+        reveal(pub_valid);
+        reveal(gen_entry_valid_fields);
+        observations::authenticate_pub(&state.pub_log, &state.pub_log_inst, receipt, state.pub_table@);
+        let ghost position = receipt.1@.0;
+        let ghost entry = GenEntry::from_parts(state.generations[key.first_gen]);
+        assert(state.ledger@.generation_at(state.tails@.tip()) == key.first_gen);
+        assert(state.generations.contains_key(key.first_gen));
+        assert(gen_entry_valid(key, state, key.first_gen));
+        assert(entry.fixed@.key.first == 0);
+        assert(0 <= position);
+        publication_generation(key, state, position);
+        assert(state.pub_table@[position].0 == key.first_gen);
+        assert(key.bounded_lease == Some(entry.fixed@.owner.1@));
+        assert(entry.fixed@.owner.1@.chunk_value().slot_values() == key.first_slots);
+        parts = state.pack();
+    });
 }
 
 /// Carries the same publication to the marker check without consuming the caller's receipt.

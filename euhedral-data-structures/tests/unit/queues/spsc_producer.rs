@@ -240,6 +240,8 @@ fn bounded_spsc_handles_preserve_order_refusal_and_suffix(a: u64, b: u64, c: u64
         assert(r0.unwrap().ticket() == 0 && r0.unwrap().item() == a);
         assert(producer.spsc_ticket() == 1);
         producer.same_handle_preserves_producer(&fresh, &queue);
+        producer.bounded_writer_storage(&fresh, p_view@);
+        assert(producer.same_bounded_storage(&fresh));
     }
 
     let mut vec: Vec<u64> = Vec::new();
@@ -260,6 +262,8 @@ fn bounded_spsc_handles_preserve_order_refusal_and_suffix(a: u64, b: u64, c: u64
     };
     proof! {
         producer.same_handle_preserves_producer(&first, &queue);
+        producer.bounded_writer_storage(&first, p_view@);
+        assert(producer.same_bounded_storage(&first));
         queue.bounded_spsc_window(&producer, &consumer, p_view@, _c_view@, create_open_invariant_credit());
         assert(taken == 2);
         assert(producer.full_observation() == Some((6int, 0int)));
@@ -285,6 +289,8 @@ fn bounded_spsc_handles_preserve_order_refusal_and_suffix(a: u64, b: u64, c: u64
     };
     proof! {
         producer.same_handle_preserves_producer(&filled, &queue);
+        producer.bounded_writer_storage(&filled, p_view@);
+        assert(producer.same_bounded_storage(&filled));
         queue.bounded_spsc_window(&producer, &consumer, p_view@, _c_view@, create_open_invariant_credit());
         assert(result == Err(d) && refused.is_none());
         assert(producer.full_observation() == Some((6int, 0int)));

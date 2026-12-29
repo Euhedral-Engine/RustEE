@@ -28,6 +28,12 @@ head, tail, and epoch words. A successful offer updates the published
 tail. A refusal hands back the original item, writer, and cache. The
 handle regains custody in either case.
 
+The [writer's chunk](../../src/queues/core/assembly.rs) keeps the single
+pointer write made at construction. Its lease binds the pointer to the
+original slot array. The [producer](../../src/queues/queue/role_types.rs)
+retains that same lease across a successful offer, a short fill and a
+refusal. Neither wrapping the cursor nor reusing a slot adds capacity.
+
 The [public checkout clients](../../tests/unit/queue_checkout.rs)
 exercise startup with a joined view, checkout with the resulting view,
 and unattached startup. The [bounded offer clients](../../tests/unit/queues/bounded_activation.rs)
