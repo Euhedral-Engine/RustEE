@@ -18,7 +18,7 @@ fn reader_knows_latest(a: &PAtomicWeakU64, Tracked(pt): Tracked<&AtomicPointsTo<
         exists|t: nat| #[trigger] pt.hist().contains_timestamp(t) && pt.hist().value(t) == 1,
 {
     let tracked mut vs = vs;
-    let (v, Tracked(_acq), Ghost(_ld)) = a.load(Ordering::Acquire, Tracked(&mut vs), Tracked(pt));
+    let (v, Ghost(_ld)) = a.load(Ordering::Acquire, Tracked(&mut vs), Tracked(pt));
     assert(v == 1);
 }
 

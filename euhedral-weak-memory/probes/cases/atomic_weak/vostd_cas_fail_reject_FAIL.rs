@@ -13,16 +13,12 @@ verus! {
 fn failed_compare_exchange_is_consistent() {
     let (atomic, Tracked(mut pt), Tracked(mut view), Ghost(_ts)) = PAtomicWeakUsize::new(0);
     let ghost history = pt.hist();
-    proof_decl! {
-        let tracked release_view = ReleaseViewSeen::new();
-    }
-    let (result, Tracked(_acquire_view), Ghost(update)) = atomic.compare_exchange(
+    let (result, Ghost(update)) = atomic.compare_exchange(
         5,
         6,
         Ordering::Relaxed,
         Ordering::Relaxed,
         Tracked(&mut view),
-        Tracked(release_view),
         Tracked(&mut pt),
     );
     if let Err(_) = result {

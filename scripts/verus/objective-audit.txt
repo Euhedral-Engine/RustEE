@@ -5,8 +5,6 @@ euhedral-weak-memory/src/atomic_weak.rs LoadData objective
 euhedral-weak-memory/src/atomic_weak.rs StoreData objective
 euhedral-weak-memory/src/atomic_weak.rs UpdateData objective
 euhedral-weak-memory/src/invariant.rs ObjectiveInvariant objective
-euhedral-weak-memory/src/thread_view.rs AcquireViewSeen negative
-euhedral-weak-memory/src/thread_view.rs ReleaseViewSeen negative
 euhedral-weak-memory/src/thread_view.rs ThreadView objective
 euhedral-weak-memory/src/thread_view.rs ViewAt objective
 euhedral-weak-memory/src/thread_view.rs ViewSeen negative
@@ -75,7 +73,7 @@ vstd/seq.rs SeqInner objective
 vstd/seq.rs Seq objective
 vstd/set.rs Set objective
 vstd/shared.rs Shared objective
-vstd/simple_pptr.rs PointsTo negative
+vstd/simple_pptr.rs PointsTo contains-negative
 vstd/state_machine_internal.rs NoCopy objective
 vstd/state_machine_internal.rs SyncSendIfSyncSend objective
 vstd/std_specs/alloc.rs ExGlobal objective

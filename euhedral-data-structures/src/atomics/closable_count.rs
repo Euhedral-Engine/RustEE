@@ -20,11 +20,6 @@ broadcast use group_view_history;
 /// The sign bit of the count: set once the count is closed.
 pub(crate) const CLOSED: i64 = i64::MIN;
 
-/// The release view the count's read-modify-writes publish: none beyond their own, as the count carries no data.
-proof fn no_release() -> (tracked release: ReleaseViewSeen) {
-    ReleaseViewSeen::new()
-}
-
 /// A thread-safe count of entries that can be closed. [`enter`](Self::enter) adds one and reports whether the
 /// count was open; [`leave`](Self::leave) takes entries off. Once closed it stays closed;
 /// [`count`](Self::count) still reports the entries not yet left.
@@ -282,7 +277,6 @@ impl ClosableCount {
         proof_decl! {
             let tracked mut entry: Option<CountMachine::entries_multiset> = None;
             let tracked mut state: Option<CountMachine::joined> = None;
-            let tracked rel = no_release();
         }
         let before: i64;
         let atomic = padded_get(&self.atomic);
@@ -294,11 +288,10 @@ impl ClosableCount {
             let ghost old_pt = pt;
             let ghost old_slog = slog.value();
             proof { axiom_fewer_than_max_entries(&count); }
-            let (b, Tracked(_acq), Ghost(up)) = atomic.fetch_add_wrapping(
+            let (b, Ghost(up)) = atomic.fetch_add_wrapping(
                 1,
                 Ordering::AcqRel,
                 Tracked(vs),
-                Tracked(rel),
                 Tracked(&mut pt),
             );
             before = b;
@@ -361,7 +354,6 @@ impl ClosableCount {
     pub fn leave(&self, entries: u64) {
         proof_decl! { let tracked mut receipt: Option<CountMachine::left> = None; }
         if entries > 0 {
-            proof_decl! { let tracked rel = no_release(); }
             let before: i64;
             let atomic = padded_get(&self.atomic);
             open_atomic_invariant!(self.inv.borrow().inner() => g => {
@@ -372,11 +364,10 @@ impl ClosableCount {
                 let ghost old_pt = pt;
                 let ghost old_slog = slog.value();
                 proof { self.instance.borrow().count_covers(held.multiset(), &count, &held); }
-                let (b, Tracked(_acq), Ghost(up)) = atomic.fetch_sub_wrapping(
+                let (b, Ghost(up)) = atomic.fetch_sub_wrapping(
                     entries as i64,
                     Ordering::AcqRel,
                     Tracked(vs),
-                    Tracked(rel),
                     Tracked(&mut pt),
                 );
                 before = b;
@@ -434,7 +425,6 @@ impl ClosableCount {
     pub fn close(&self) {
         proof_decl! {
             let tracked mut witness: Option<CountMachine::closed_at> = None;
-            let tracked rel = no_release();
         }
         let atomic = padded_get(&self.atomic);
         open_atomic_invariant!(self.authority.borrow().inner() => authority => {
@@ -446,11 +436,10 @@ impl ClosableCount {
                 let ghost old_pt = pt;
                 let ghost old_slog = slog.value();
                 #[allow(unused_variables, reason = "read by the proof only")]
-                let (b, Tracked(_acq), Ghost(up)) = atomic.fetch_or(
+                let (b, Ghost(up)) = atomic.fetch_or(
                     CLOSED,
                     Ordering::SeqCst,
                     Tracked(vs),
-                    Tracked(rel),
                     Tracked(&mut pt),
                 );
                 proof {
@@ -513,7 +502,6 @@ impl ClosableCount {
             let tracked mut witness: Option<CountMachine::closed_at> = None;
             let tracked mut state: Option<CountMachine::state_at> = None;
             let tracked mut spent: Result<CountMachine::closed_if_empty, CountMachine::close_if_empty_rights> = Err(right);
-            let tracked rel = no_release();
         }
         let ok: Result<i64, i64>;
         let atomic = padded_get(&self.atomic);
@@ -533,13 +521,12 @@ impl ClosableCount {
                     lemma_logged_means_closed(old_pt, log.value(), self.first(), tm, sw);
                 }
             }
-            let (res, Tracked(_acq), Ghost(up)) = atomic.compare_exchange(
+            let (res, Ghost(up)) = atomic.compare_exchange(
                 0,
                 CLOSED,
                 Ordering::SeqCst,
                 Ordering::SeqCst,
                 Tracked(vs),
-                Tracked(rel),
                 Tracked(&mut pt),
             );
             ok = res;
@@ -629,7 +616,7 @@ impl ClosableCount {
                     pt.get_timestamp_monotonic(old_vs, s.1);
                 }
             }
-            let (x, Tracked(_acq), Ghost(ld)) = atomic.load(
+            let (x, Ghost(ld)) = atomic.load(
                 Ordering::Acquire,
                 Tracked(vs),
                 Tracked(&pt),
@@ -699,7 +686,7 @@ impl ClosableCount {
                     pt.get_timestamp_monotonic(old_vs, s.1);
                 }
             }
-            let (x, Tracked(_acq), Ghost(ld)) = atomic.load(
+            let (x, Ghost(ld)) = atomic.load(
                 Ordering::SeqCst,
                 Tracked(vs),
                 Tracked(&pt),
