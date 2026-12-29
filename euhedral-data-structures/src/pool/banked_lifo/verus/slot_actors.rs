@@ -121,6 +121,8 @@ pub ghost struct OrderObservation {
     pub revision: nat,
     /// Revision at the edit or a later check made while holding the removed link.
     pub checked: nat,
+    /// Links already promised to admitted members at this head before the edit.
+    pub reserved_prefix: nat,
     pub orders: Map<nat, Seq<u32>>,
     pub prior: Map<nat, Seq<u32>>,
     pub author: nat,
@@ -179,6 +181,7 @@ impl OrderObservation {
         &&& next.orders == next.prior.insert(head, next.orders[head])
         &&& next.orders[head].len() == next.prior[head].len() + 1
         &&& next.orders[head].drop_first() == next.prior[head]
+        &&& (next.orders[head][0] == slot) == (next.reserved_prefix == 0)
     }
 }
 
@@ -952,7 +955,7 @@ tokenized_state_machine! {
                 remove private_count -= Some(counts);
                 remove private_order -= Some(let orders);
                 update order_log = Map::empty().insert(0nat, (0nat, orders, orders));
-                add joined_order += Some(OrderObservation { edits: 0, revision: 0, checked: 0, orders, prior: orders, author: 0 });
+                add joined_order += Some(OrderObservation { edits: 0, revision: 0, checked: 0, reserved_prefix: 0, orders, prior: orders, author: 0 });
                 add group += Some((0nat, |key: nat| counts[key] as int));
             }
         }
@@ -1041,7 +1044,7 @@ tokenized_state_machine! {
         }
 
         transition! {
-            edit_order_scoped(head: nat, old_order: Seq<u32>, next: Seq<u32>, worker: nat, balance: Balance<nat>, seen: OrderObservation) {
+            edit_order_scoped(head: nat, old_order: Seq<u32>, next: Seq<u32>, reserved_prefix: nat, worker: nat, balance: Balance<nat>, seen: OrderObservation) {
                 remove last_seen -= [worker => seen];
                 have workers >= [worker => balance];
                 remove orders -= [head => old_order];
@@ -1051,7 +1054,7 @@ tokenized_state_machine! {
                 assert seen.revision == r ==> seen.orders == before;
                 update order_log = pre.order_log.insert(r + 1, (worker, before, before.insert(head, next)));
                 add last_seen += [worker => OrderObservation {
-                    prior: before, author: worker,
+                    prior: before, author: worker, reserved_prefix,
                     edits: seen.edits + 1, revision: r + 1, checked: r + 1, orders: before.insert(head, next),
                 }];
                 assert before.dom().contains(head) && before[head] == old_order;
@@ -1085,11 +1088,11 @@ tokenized_state_machine! {
         }
 
         #[inductive(edit_order_scoped)]
-        fn edit_order_scoped_inductive(pre: Self, post: Self, head: nat, old_order: Seq<u32>, next: Seq<u32>, worker: nat, balance: Balance<nat>, seen: OrderObservation) {
+        fn edit_order_scoped_inductive(pre: Self, post: Self, head: nat, old_order: Seq<u32>, next: Seq<u32>, reserved_prefix: nat, worker: nat, balance: Balance<nat>, seen: OrderObservation) {
             assert(!pre.workers.dom().is_empty());
             assert(pre.group.is_some());
             let v = OrderObservation {
-                prior: pre.orders, author: worker,
+                prior: pre.orders, author: worker, reserved_prefix,
                 edits: seen.edits + 1, revision: pre.revision() + 1, checked: pre.revision() + 1, orders: pre.orders.insert(head, next),
             };
             assert(post.orders =~= v.orders);

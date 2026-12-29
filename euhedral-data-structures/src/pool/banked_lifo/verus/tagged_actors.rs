@@ -155,7 +155,7 @@ pub(in crate::pool::banked_lifo) proof fn apply_tagged_actors(
 {
     let tracked (catalog, mut parked, ticket, ordered) = actors;
     let tracked mut access = access;
-    let tracked recorded = access.record_order(ordinal, ordered, order);
+    let tracked recorded = access.record_order(ordinal, ordered, order, 0);
     if matches!(edit, ChainEdit::Push(_)) {
         assert(order.drop_first() =~= prior);
     }

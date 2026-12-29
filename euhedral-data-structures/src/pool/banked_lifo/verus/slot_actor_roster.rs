@@ -64,7 +64,7 @@ impl RosterGroup {
         ensures
             group.valid(), group.active() == 0, group.id() == source.id(),
             group.head_count() == source.head_count(),
-            group.observation() == (OrderObservation { edits: 0, revision: 0, checked: 0, orders: source.orders(), prior: source.orders(), author: 0 }),
+            group.observation() == (OrderObservation { edits: 0, revision: 0, checked: 0, reserved_prefix: 0, orders: source.orders(), prior: source.orders(), author: 0 }),
             forall|head: nat| head < source.head_count() ==> #[trigger] group.balance()(head) == source.count(head),
     {
         let tracked RosterAccess { instance, private, orders, .. } = source;
@@ -269,7 +269,7 @@ impl RosterAccess {
     }
 
     pub(in crate::pool::banked_lifo) proof fn record_order(
-        tracked &mut self, head: nat, tracked stored: slot_actors::orders, order: Seq<u32>,
+        tracked &mut self, head: nat, tracked stored: slot_actors::orders, order: Seq<u32>, reserved_prefix: nat,
     ) -> (tracked next: slot_actors::orders)
         requires
             old(self).valid(), stored.instance_id() == old(self).id(), stored.key() == head,
@@ -286,6 +286,7 @@ impl RosterAccess {
                 &&& observed.author == old(self).participant()
                 &&& observed.prior.dom().contains(head)
                 &&& observed.prior[head] == stored.value()
+                &&& observed.reserved_prefix == reserved_prefix
                 &&& observed.orders == observed.prior.insert(head, order)
                 &&& prior.revision + 1 == observed.revision ==> observed.prior == prior.orders
             },
@@ -311,7 +312,7 @@ impl RosterAccess {
             tracked_swap(&mut taken, &mut self.seen);
             let tracked seen = taken.tracked_unwrap();
             let tracked (_, _, Tracked(next), _, Tracked(seen), _) = self.instance.edit_order_scoped(
-                head, stored.value(), order, worker.key(), worker.value(), seen.value(), worker, stored, seen,
+                head, stored.value(), order, reserved_prefix, worker.key(), worker.value(), seen.value(), worker, stored, seen,
             );
             self.seen = Some(seen);
             next
