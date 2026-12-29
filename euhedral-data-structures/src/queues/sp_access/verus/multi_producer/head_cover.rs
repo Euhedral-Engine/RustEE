@@ -9,7 +9,7 @@
 //! discharges the append premise of `head_append_keeps` when it publishes a head.
 
 use euhedral_weak_memory::atomic_weak::{
-    AtomicPointsTo, group_view_history, load_timestamp_in_view, store_insert_history,
+    AtomicPointsTo, UpdateData, group_view_history, load_timestamp_in_view, store_insert_history,
 };
 use euhedral_weak_memory::thread_view::ThreadView;
 use vstd::prelude::*;
@@ -23,7 +23,10 @@ use super::{MpEpochHistory, MpTailHistory, ResizeClaim};
 use crate::queues::queue_utils::RESIZING;
 use crate::queues::sp_access::verus::HeadRight;
 use crate::queues::sp_access::verus::TicketEvidence;
-use crate::queues::verus::sp_credit::TICKET_PERIOD;
+use crate::queues::verus::sp_credit::{TICKET_PERIOD, represents};
+use crate::queues::verus::ticket_period::{
+    exact_observed_head_distance, same_position_before_recurrence, unsigned_ticket_distance,
+};
 
 verus! {
 
@@ -962,55 +965,108 @@ pub(in crate::queues) proof fn covering_live_in_view(
     covering
 }
 
+/// Record the grant strictly above the logical write that the successful
+/// comparison read. A later chunk installation may already be in history.
+#[verifier::spinoff_prover]
+pub(in crate::queues) proof fn record_live_renewal(
+    tracked epochs: &mut MpEpochHistory, tails: MpTailHistory, tail: AtomicPointsTo<i64>,
+    prior: AtomicPointsTo<i64>, updated: AtomicPointsTo<i64>, head: HeadRight,
+    window: i64, sample: TicketEvidence, observed: TicketEvidence, before: ThreadView,
+    next: i64, event: UpdateData,
+)
+    requires
+        tails.valid(tail), old(epochs).valid(prior), head.valid(),
+        coherent(tails, tail, *old(epochs), prior, window as int),
+        head_covered_live(tails, tail, *old(epochs), prior, window as int, head),
+        0 < window, window % 2 == 0,
+        sample.recorded(prior, before),
+        observed.recorded(head.word(), before),
+        head.positions().contains_key(observed.observation().stamp),
+        represents(observed.observation().ticket, head.positions()[observed.observation().stamp]),
+        represents(next, head.positions()[observed.observation().stamp] + window),
+        unsigned_ticket_distance(sample.observation().ticket, observed.observation().ticket) < window as u64,
+        prior.hist().get_value(event.load_timestamp) == Some(sample.observation().ticket),
+        prior.get_timestamp(before) matches Some(floor) && floor <= event.load_timestamp,
+        store_insert_history(prior, updated, next, event.load_timestamp + 1, event.store_message_view),
+        old(epochs).positions()[event.load_timestamp]
+            - head.positions()[observed.observation().stamp] < TICKET_PERIOD,
+    ensures
+        final(epochs).valid(updated),
+        old(epochs).positions().contains_key(event.load_timestamp),
+        final(epochs).installed() == old(epochs).installed(),
+        final(epochs).tip() == if old(epochs).tip() < event.load_timestamp + 1 {
+            event.load_timestamp + 1
+        } else { old(epochs).tip() },
+        final(epochs).positions() == old(epochs).positions().insert(
+            event.load_timestamp + 1, head.positions()[observed.observation().stamp] + window,
+        ),
+        old(epochs).positions()[sample.observation().stamp] < head.positions()[observed.observation().stamp] + window,
+        next != sample.observation().ticket,
+{
+    let current = sample.observation().ticket;
+    let position = head.positions()[observed.observation().stamp] + window;
+    renewal_distance_live(
+        tails, tail, *epochs, prior, head, window as int, current,
+        sample.observation().stamp, observed, before, event.load_timestamp, next,
+    );
+    renewal_fits_from_head_live(tails, tail, *epochs, prior, head, window as int, before, observed, current);
+    epochs.record_renewal(prior, updated, before, sample, next, event, position);
+}
+
+/// A successful renewal can insert before a later install. It must move
+/// forward from the write that the comparison actually matched. The sampled
+/// epoch can have the same bits at an earlier position.
+#[verifier::spinoff_prover]
 pub(in crate::queues) proof fn renewal_distance_live(
     tails: MpTailHistory, tail: AtomicPointsTo<i64>, epochs: MpEpochHistory,
     epoch: AtomicPointsTo<i64>, head: HeadRight, window: int, current: i64, epoch_stamp: nat,
-    head_read: TicketEvidence, later: ThreadView,
+    head_read: TicketEvidence, later: ThreadView, read: nat, next: i64,
 )
     requires
         tails.valid(tail), epochs.valid(epoch), head.valid(),
         coherent(tails, tail, epochs, epoch, window),
         head_covered_live(tails, tail, epochs, epoch, window, head),
         head_read.recorded(head.word(), later),
+        0 < window < TICKET_PERIOD,
+        represents(head_read.observation().ticket, head.positions()[head_read.observation().stamp]),
+        represents(next, head.positions()[head_read.observation().stamp] + window),
+        unsigned_ticket_distance(current, head_read.observation().ticket) < window,
         epoch.hist().get_value(epoch_stamp) == Some(current),
-        epochs.before_recurrence(epoch_stamp),
-        epoch.get_timestamp(later) matches Some(floor) && epoch_stamp <= floor,
+        epoch.hist().get_value(read) == Some(current),
+        epoch.get_timestamp(later) matches Some(floor) && epoch_stamp <= floor <= read,
         head.positions().contains_key(head_read.observation().stamp),
-        epochs.positions()[epochs.tip()] - head.positions()[head_read.observation().stamp]
-            < TICKET_PERIOD,
+        epochs.positions()[read] - head.positions()[head_read.observation().stamp] < TICKET_PERIOD,
     ensures
-        forall |read: nat| #[trigger] epoch.hist().get_value(read) == Some(current)
-            && (epoch.get_timestamp(later) matches Some(floor) && floor <= read)
-            && !epoch.hist().contains_timestamp(read + 1)
-            ==> 0 <= epochs.positions()[epoch_stamp] - head.positions()[head_read.observation().stamp]
-                < TICKET_PERIOD,
+        epochs.positions().contains_key(read),
+        epochs.positions()[epoch_stamp] <= epochs.positions()[read],
+        0 <= epochs.positions()[read] - head.positions()[head_read.observation().stamp] < window,
+        next != current,
 {
     epochs.positions_cover(epoch);
-    tails.positions_cover(tail);
-    let head_stamp = head_read.observation().stamp;
-    assert forall |read: nat| #[trigger] epoch.hist().get_value(read) == Some(current)
-        && (epoch.get_timestamp(later) matches Some(floor) && floor <= read)
-        && !epoch.hist().contains_timestamp(read + 1)
-        implies 0 <= epochs.positions()[epoch_stamp] - head.positions()[head_stamp]
-            < TICKET_PERIOD by {
-        assert(epoch.hist().contains_timestamp(read));
-        let covering = covering_live_in_view(tails, tail, epochs, epoch, window, head, later, head_read);
-        let credit = choose |c: nat| #![trigger epochs.positions()[c]]
-            epochs.positions().contains_key(c)
-            && tails.positions()[covering] <= epochs.positions()[c]
-            && seen_by(epoch, later, c);
-        assert(credit <= read);
-        assert(epochs.positions().contains_key(read));
-        if credit < read {
-            assert(epochs.positions()[credit] <= epochs.positions()[read]);
-        }
-        epoch_value_fixes_position_from(epochs, epoch, current, epoch_stamp, read);
-        assert(epoch.hist().contains_timestamp(epoch_stamp));
-        assert(epoch_stamp <= epochs.tip());
-        if epoch_stamp < epochs.tip() {
-            assert(epochs.positions()[epoch_stamp] <= epochs.positions()[epochs.tip()]);
-        }
-    };
+    assert(epoch.hist().contains_timestamp(read));
+    assert(epoch.hist().contains_timestamp(epoch_stamp));
+    if epoch_stamp < read {
+        assert(epochs.positions()[epoch_stamp] <= epochs.positions()[read]);
+    }
+    let covering = covering_live_in_view(tails, tail, epochs, epoch, window, head, later, head_read);
+    let credit = choose |c: nat| #![trigger epochs.positions()[c]]
+        epochs.positions().contains_key(c)
+        && tails.positions()[covering] <= epochs.positions()[c]
+        && seen_by(epoch, later, c);
+    assert(credit <= read);
+    if credit < read {
+        assert(epochs.positions()[credit] <= epochs.positions()[read]);
+    }
+    // The comparison can match a different write of the same bits.
+    // Measure the grant from that write and the head used to compute it.
+    let h = head.positions()[head_read.observation().stamp];
+    let matched = epochs.positions()[read];
+    assert(h <= matched);
+    assert(represents(current, matched));
+    exact_observed_head_distance(current, head_read.observation().ticket, matched, h);
+    if next == current {
+        same_position_before_recurrence(current, matched, h + window);
+    }
 }
 
 #[verifier::spinoff_prover]

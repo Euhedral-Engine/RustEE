@@ -21,7 +21,7 @@ use super::super::verus::multi_producer::cycle_budget::{
 };
 #[cfg(verus_keep_ghost)]
 use super::super::verus::multi_producer::head_cover::{
-    renewal_distance_live, renewal_fits_from_head_live, view_covers_tail, view_covers_tail_seen,
+    record_live_renewal, view_covers_tail, view_covers_tail_seen,
 };
 #[cfg(verus_keep_ghost)]
 use super::super::verus::multi_producer::live::{
@@ -56,8 +56,7 @@ use crate::queues::verus::sp_credit::{
 };
 #[cfg(verus_keep_ghost)]
 use crate::queues::verus::ticket_period::{
-    bounded_full_distance, exact_observed_head_distance, same_position_before_recurrence,
-    unsigned_ticket_distance,
+    bounded_full_distance, same_position_before_recurrence, unsigned_ticket_distance,
 };
 #[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::atomic_weak::{StoreData, UpdateData, group_view_history, update_fail};
@@ -196,10 +195,6 @@ impl QueueWord {
                 proof {
                     if witness.is_some() { state.auth.tracked_borrow().agree(witness.tracked_borrow()); }
                     authenticate_observer(key, &state, obs, before);
-                    let epoch_stamp = sample.epoch.1@.0.observation().stamp;
-                    let head_stamp = head_read.1@.0.observation().stamp;
-                    observer_period_bounds(key, &state, obs, epoch_stamp);
-                    observer_period_bounds(key, &state, obs, head_stamp);
                     ThreadView::contains_trans(before, sample.chunk.1@.2, sample.tail.1@.0.observation().seen);
                     observations::authenticate_word(
                         &state.epoch_reads, &state.epoch_reads_inst, &sample.epoch,
@@ -209,14 +204,7 @@ impl QueueWord {
                         &state.head_reads, &state.head_reads_inst, head_read,
                         head_right.word(), head_right.positions(), before,
                     );
-                    renewal_distance_live(
-                        state.tails@, state.tail, state.epochs@, state.epoch, head_right, window as int,
-                        current, epoch_stamp, head_read.1@.0, before,
-                    );
-                    renewal_fits_from_head_live(
-                        state.tails@, state.tail, state.epochs@, state.epoch, head_right, window as int,
-                        before, head_read.1@.0, current,
-                    );
+                    observer_period_bounds(key, &state, obs, head_read.1@.0.observation().stamp);
                 }
                 let tracked mut epoch = state.epoch;
                 let tracked mut epochs = MpEpochHistory::with_epoch(state.epochs, &epoch);
@@ -236,10 +224,17 @@ impl QueueWord {
                     match res {
                         Ok(_) => {
                             assert(prior_state.epoch.hist().get_value(up.load_timestamp) == Some(current));
-                            exact_observed_head_distance(current, head, sample.epoch.1@.1, head_read.1@.1);
-                            epochs.record_renewal(
-                                prior_state.epoch, state.epoch, before, sample.epoch.1@.0,
-                                next, up, head_read.1@.1 + window,
+                            prior_state.epochs@.positions_cover(prior_state.epoch);
+                            let pos = prior_state.epochs@.positions()[up.load_timestamp];
+                            let tip = prior_state.epochs@.tip();
+                            assert(up.load_timestamp <= tip);
+                            if up.load_timestamp < tip {
+                                assert(pos <= prior_state.epochs@.positions()[tip]);
+                            }
+                            record_live_renewal(
+                                &mut epochs, prior_state.tails@, prior_state.tail, prior_state.epoch,
+                                state.epoch, head_right, window, sample.epoch.1@.0, head_read.1@.0,
+                                before, next, up,
                             );
                             if witness.is_some()
                                 && sees_latest(prior_state.epoch, before, prior_state.epochs@.tip())
@@ -265,18 +260,7 @@ impl QueueWord {
                                 assert(witness.unwrap()@.epoch.hist().is_max_timestamp(up.load_timestamp + 1));
                                 assert(sees_latest(witness.unwrap()@.epoch, view@, up.load_timestamp + 1));
                             }
-                            coherent_epoch_bounds(
-                                prior_state.tails@, prior_state.tail, prior_state.epochs@, prior_state.epoch,
-                                window as int, sample.epoch.1@.0.observation().stamp,
-                            );
-                            same_position_before_recurrence(current, sample.tail.1@.1, sample.epoch.1@.1);
-                            assert(sample.tail.1@.1 == sample.epoch.1@.1);
-                            assert(sample.tail.1@.1 < head_read.1@.1 + window);
-                            assert(next != current) by {
-                                if next == current {
-                                    same_position_before_recurrence(current, sample.tail.1@.1, head_read.1@.1 + window);
-                                }
-                            };
+                            assert(sample.epoch.1@.1 < head_read.1@.1 + window);
                             assert(state.epoch.hist().get(up.load_timestamp + 1) == Some((next, up.store_message_view)));
                             assert(ev.recorded(state.epoch, view@));
                             let tracked er = register_epoch_read(key, &mut state, ev);
@@ -433,7 +417,6 @@ impl QueueWord {
                 proof {
                     if witness.is_some() { state.auth.tracked_borrow().agree(witness.tracked_borrow()); }
                     authenticate_observer(key, &state, obs, before);
-                    observer_period_bounds(key, &state, obs, tail_stamp);
                     ThreadView::contains_trans(before, sample.chunk.1@.2, sample.tail.1@.0.observation().seen);
                     observations::authenticate_word(
                         &state.tail_reads, &state.tail_reads_inst, &sample.tail,
@@ -443,16 +426,11 @@ impl QueueWord {
                         &state.epoch_reads, &state.epoch_reads_inst, &sample.epoch,
                         state.epoch, state.epochs@.positions(), before,
                     );
-                    coherent_epoch_bounds(
-                        state.tails@, state.tail, state.epochs@, state.epoch, key.words.window() as int, epoch_stamp,
-                    );
-                    same_position_before_recurrence(current, sample.tail.1@.1, sample.epoch.1@.1);
+                    observer_period_bounds(key, &state, obs, tail_stamp);
+                    assert(state.tails@.before_recurrence(tail_stamp));
                 }
                 let tracked mut tail = state.tail;
                 let tracked mut progress = MpTailHistory::with_tail(state.tails, &tail);
-                proof {
-                    progress.observed_before_recurrence(tail, sample.tail.1@.0, before);
-                }
                 let (res, Ghost(up)) = self.0.compare_exchange(
                     current, frozen_val, Ordering::AcqRel, Ordering::Relaxed,
                     Tracked(&mut *view), Tracked(&mut tail),
@@ -469,6 +447,13 @@ impl QueueWord {
                         assert(prior_state.tail.hist().get_value(up.load_timestamp) == Some(current));
                         assert(prior_state.tail.hist().contains_timestamp(up.load_timestamp));
                         progress.update_is_current(prior_state.tail, state.tail, frozen_val, up);
+                        progress.match_tail_read(prior_state.tail, sample.tail.1@.0, before, up.load_timestamp);
+                        assert(tail_stamp == up.load_timestamp);
+                        coherent_epoch_bounds(
+                            prior_state.tails@, prior_state.tail, prior_state.epochs@, prior_state.epoch,
+                            key.words.window() as int, epoch_stamp,
+                        );
+                        same_position_before_recurrence(current, l, sample.epoch.1@.1);
                         assert(RESIZING == 1) by (compute);
                         assert(current <= i64::MAX - 1 && (current | 1) == current + 1) by (bit_vector)
                             requires current & 1 == 0;

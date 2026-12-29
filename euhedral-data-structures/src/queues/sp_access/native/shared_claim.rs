@@ -179,6 +179,10 @@ impl QueueWord {
                 proof {
                     state.tail = tail;
                     let operation = _event@;
+                    if status.is_ok() {
+                        assert(prior_tail.hist().contains_timestamp(operation.load_timestamp));
+                        progress.update_is_current(prior_tail, state.tail, next, operation);
+                    }
                     let tracked won = Self::record_claim::<SINGLE>(
                         prior_tail, state.tail, state.epoch, &mut progress, state.epochs@,
                         before, view@, sample.tail.1@.0, sample.epoch.1@.0, key.words,
