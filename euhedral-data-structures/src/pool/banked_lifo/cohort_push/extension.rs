@@ -45,7 +45,8 @@ broadcast use {group_view_history, group_thread_view_axioms};
 impl BankedLifo {
     #[inline(always)]
     #[verus_spec(id =>
-        with Tracked(grant): Tracked<&mut crate::pool::banked_lifo::trusted::slot_actors::RecordGrant>,
+        with Tracked(rise): Tracked<crate::pool::banked_lifo::trusted::slot_actors::RiseGrant>,
+            Tracked(grant): Tracked<&mut crate::pool::banked_lifo::trusted::slot_actors::RecordGrant>,
             Tracked(view): Tracked<&mut ViewSeen>, Tracked(ready): Tracked<&BankedReady>,
             Tracked(mark): Tracked<&MarkObservation>, Tracked(observed): Tracked<&CohortRoots::messages>,
             Tracked(source): Tracked<&RecordSupport>, Tracked(count): Tracked<Option<&ReferenceCount>>,
@@ -55,6 +56,7 @@ impl BankedLifo {
             Ghost(link_ns): Ghost<int>
         -> receipt: Tracked<(Ghost<RecordAllocation>, Option<(CandidateLoan, RootProposal, &'a ReferenceCount)>, Option<SlotActor>, Ghost<ThreadView>, Option<Map<nat, WordObservation>>)>
         requires
+            rise.instance_id() == self.slot_actor_id(), rise.count() == 1,
             old(grant).instance_id() == self.slot_actor_id(), old(grant).count() == 1,
             head.uses(self, link_ns), self.record_allocation_shape(), self.epoch_storage_started(*ready),
             self.free_records.started(ready.record_registration().0),
@@ -256,7 +258,7 @@ impl BankedLifo {
             let ghost wrote = view@;
         }
         // The candidate may be pinned speculatively, but only the winning root can pay its debt.
-        proof_with! { Tracked(view), Tracked(claim.vacancy), Tracked(records), Tracked(claim.bit),
+        proof_with! { Tracked(rise), Tracked(view), Tracked(claim.vacancy), Tracked(records), Tracked(claim.bit),
         Tracked(origin), Tracked(Some(epochs)) => Tracked(published) }
         self.write_record(proposed, slot, epoch, following, previous);
         proof_decl! {

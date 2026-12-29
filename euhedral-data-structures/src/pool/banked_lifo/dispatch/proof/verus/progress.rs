@@ -272,6 +272,12 @@ pub(in crate::pool) closed spec fn pin_losses(pushed: Pushed, index: nat) -> (na
     (attempts.len(), if index < attempts.len() && pin.is_some() { pin.unwrap().failures } else { 0 })
 }
 
+pub(in crate::pool) closed spec fn pin_payment(pushed: Pushed, index: nat) -> Option<TransferCounts> {
+    let attempts = push_attempts(pushed);
+    let pin = attempts[index as int].record_pin();
+    if index < attempts.len() && pin.is_some() { pin.unwrap().history.payment } else { None }
+}
+
 pub(in crate::pool) closed spec fn outside_growth(pushed: Pushed, index: nat, event: (bool, nat)) -> bool {
     let attempts = push_attempts(pushed);
     let pin = attempts[index as int].record_pin();
@@ -382,6 +388,7 @@ pub(in crate::pool) proof fn bound_pin(
         &&& outside.is_some() ==> outside_growth(pushed, index, outside.unwrap())
         &&& failures <= (stack.capacity() + 3) * attempts || outside.is_some()
         &&& index >= attempts ==> failures == 0 && outside.is_none()
+        &&& TransferCounts::funds_pin(pin_payment(pushed, index), stack.capacity(), failures)
         &&& retry_read(pushed).is_some() == selector_step(head, pushed).5
         &&& retry_read(pushed).is_some() ==> {
             let counts = retry_read(pushed).unwrap();
@@ -420,6 +427,7 @@ proof fn bound_trial(stack: BankedLifo, pushed: Pushed, index: nat) -> (outside:
         &&& outside.is_some() ==> outside_growth(pushed, index, outside.unwrap())
         &&& failures <= (stack.capacity() + 3) * attempts || outside.is_some()
         &&& index >= attempts ==> failures == 0 && outside.is_none()
+        &&& TransferCounts::funds_pin(pin_payment(pushed, index), stack.capacity(), failures)
     }),
 {
     let attempts = push_attempts(pushed);
@@ -429,6 +437,8 @@ proof fn bound_trial(stack: BankedLifo, pushed: Pushed, index: nat) -> (outside:
         assert forall|e: (bool, nat)| !(#[trigger] outside_growth(pushed, index, e)) by {}
         return None;
     }
+    reveal(crate::pool::banked_lifo::trusted::refs_history::PinHistory::funded);
+    reveal(crate::pool::banked_lifo::trusted::refs_history::PinHistory::valid);
     let raw = step.record_pin().unwrap();
     let event = growth::bound(raw, proposals(pushed));
     if event.is_some() {
@@ -451,6 +461,10 @@ pub(in crate::pool) closed spec fn removal_losses(popped: Popped, index: nat) ->
     (pop_rows(popped).len(), growth::pop_losses(pop_rows(popped), index))
 }
 
+pub(in crate::pool) closed spec fn removal_payment(popped: Popped, index: nat) -> Option<TransferCounts> {
+    growth::pop_payment(pop_rows(popped), index)
+}
+
 pub(in crate::pool) closed spec fn missing_removal(
     stack: BankedLifo, popped: Popped, index: nat, e: (bool, nat),
 ) -> bool {
@@ -468,6 +482,7 @@ pub(in crate::pool) proof fn bound_removal_pin(
         &&& n == 0 <==> result.is_none() || visits(popped).2
         &&& outside.is_some() == (exists|e: (bool, nat)| #[trigger] missing_removal(stack, popped, index, e))
         &&& outside.is_some() ==> missing_removal(stack, popped, index, outside.unwrap())
+        &&& TransferCounts::funds_pin(removal_payment(popped, index), stack.capacity(), losses)
         &&& losses <= (stack.capacity() + 3) * n || outside.is_some()
         &&& index >= n ==> losses == 0 && outside.is_none()
     }),

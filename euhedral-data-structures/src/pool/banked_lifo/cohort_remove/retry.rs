@@ -31,7 +31,7 @@ impl BankedLifo {
             Tracked(access): Tracked<&mut RosterAccess>
             -> outcome: Tracked<CohortPop>
         requires
-            counter.valid(self.slot_actor_id()), counter.used() == 0,
+            counter.valid(self.slot_actor_id()), counter.used() == 0, counter.visits() == 0,
             self.cohort_pop_ready(head, *ready, *cohort, *mark, *roster, link_ns, old(view)@),
             old(access).valid(), old(access).id() == self.slot_actor_id(),
         ensures
@@ -86,11 +86,13 @@ impl BankedLifo {
             invariant_except_break
                 captured.len() == 0,
                 cursor.valid(self.slot_actor_id()), cursor.index() == counter.index(), cursor.used() == 0,
+                cursor.visits() == 0,
                 *access == *old(access),
                 access.valid(), access.id() == self.slot_actor_id(),
             ensures
                 pins.matches(self, captured), captured.len() == 1,
                 cursor.valid(self.slot_actor_id()), cursor.index() == counter.index(), cursor.used() <= 1,
+                cursor.visits() <= 1,
                 head.has_admission(admissions, true),
                 immediate.is_some() ==> self.reserved_candidate(immediate.unwrap()),
                 retained_opt.is_some() && retained_opt.unwrap().valid(self, head, epoch_id, view@),
@@ -185,6 +187,7 @@ impl BankedLifo {
                 state.valid(self, head, epoch_id, view@),
                 self.ordered_prefix(head, prefix),
                 cursor.valid(self.slot_actor_id()), cursor.index() == counter.index(), cursor.used() <= prefix.0.len() + 1,
+                cursor.visits() <= attempts + 1,
                 super::super::cohort_admission::progress::retries(prefix) == attempts,
             ensures
                 pins.matches(self, captured), captured.len() == attempts + 2,

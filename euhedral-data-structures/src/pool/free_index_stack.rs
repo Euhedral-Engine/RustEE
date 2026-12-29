@@ -263,6 +263,11 @@ impl FreeIndexStack {
         progress::pin_losses(receipt.publication.unwrap().1, index)
     }
 
+    /// The same catalog at the indexed attempt's last failed comparison.
+    pub closed spec fn pin_read(&self, receipt: FreeIndexPush<'_>, index: nat) -> Option<TransferCounts> {
+        progress::pin_payment(receipt.publication.unwrap().1, index)
+    }
+
     /// The fallback proposal's count publication, its timestamp, the
     /// matching proposal ordinal and the checked match against that row.
     pub closed spec fn matched_birth(&self, receipt: FreeIndexPush<'_>)
@@ -359,6 +364,7 @@ impl FreeIndexStack {
             &&& attempts == if self.selector_change(receipt).5 { receipt.publication_delays().0 + 1 } else { 0nat }
             &&& outside.is_some() == (exists|event: (bool, nat)| #[trigger] self.outside_growth(receipt, index, event))
             &&& outside.is_some() ==> self.outside_growth(receipt, index, outside.unwrap())
+            &&& TransferCounts::funds_pin(self.pin_read(receipt, index), self.slots(), failures)
             &&& failures <= (self.slots() + 3) * attempts || outside.is_some()
             &&& index >= attempts ==> failures == 0 && outside.is_none()
         }),
@@ -386,6 +392,10 @@ impl FreeIndexStack {
         progress::removal_losses(checkout.popped, index)
     }
 
+    pub closed spec fn pop_pin_read(&self, checkout: FreeIndexPop, index: nat) -> Option<TransferCounts> {
+        progress::removal_payment(checkout.popped, index)
+    }
+
     pub closed spec fn outside_pop_growth(&self, checkout: FreeIndexPop, index: nat, e: (bool, nat)) -> bool {
         progress::missing_removal(self.lifo, checkout.popped, index, e)
     }
@@ -400,6 +410,7 @@ impl FreeIndexStack {
             &&& n == 0 <==> result.is_none() || self.reader_visits(checkout).2
             &&& outside.is_some() == (exists|e: (bool, nat)| #[trigger] self.outside_pop_growth(checkout, index, e))
             &&& outside.is_some() ==> self.outside_pop_growth(checkout, index, outside.unwrap())
+            &&& TransferCounts::funds_pin(self.pop_pin_read(checkout, index), self.slots(), losses)
             &&& losses <= (self.slots() + 3) * n || outside.is_some()
             &&& index >= n ==> losses == 0 && outside.is_none()
         }),

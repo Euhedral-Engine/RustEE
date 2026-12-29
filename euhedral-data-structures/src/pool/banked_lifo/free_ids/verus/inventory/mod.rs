@@ -929,19 +929,21 @@ impl Inventory {
     pub(in crate::pool::banked_lifo) proof fn funded_sample(
         tracked &self, tracked credit: OpenInvariantCredit, tracked sample: &bitmap_inventory::samples,
         tracked catalog: &SlotActorCatalog, tracked prior: &slot_actors::observations,
-    ) -> (counts: TransferCounts)
+    ) -> (tracked result: (Ghost<TransferCounts>, slot_actors::observations))
         requires
             self.valid(), sample.instance_id() == self.id(), sample.key() > 0,
             prior.instance_id() == catalog.id(),
             self.claim_catalog() == catalog.id(),
         ensures
-            prior.element().0.len() <= counts.entered,
-            prior.element().3 * (catalog.capacity() as nat) <= counts.startup <= catalog.capacity() as nat,
-            counts.bounded(), sample.value().counted(), sample.value().revision == sample.key(),
-            sample.value().births.len() <= counts.entered * claim_limit(catalog.capacity(), counts.entered),
-            sample.key() <= 2 * counts.entered * claim_limit(catalog.capacity(), counts.entered),
+            result.1.instance_id() == catalog.id(), result.1.element().0.len() == result.0@.entered,
+            prior.element().0.len() <= result.0@.entered,
+            prior.element().3 * (catalog.capacity() as nat) <= result.0@.startup <= catalog.capacity() as nat,
+            result.0@.bounded(), sample.value().counted(), sample.value().revision == sample.key(),
+            sample.value().births.len() <= result.0@.entered * claim_limit(catalog.capacity(), result.0@.entered),
+            sample.key() <= 2 * result.0@.entered * claim_limit(catalog.capacity(), result.0@.entered),
         opens_invariants [self.namespace()]
     {
+        let tracked receipt;
         let ghost totals;
         open_atomic_invariant_in_proof!(credit => self.invariant.inner() => state => {
             self.machine.earlier_sample(sample.key(), sample.value(), &state.0, sample);
@@ -954,16 +956,17 @@ impl Inventory {
             }
             lemma_len_subset(sample.value().births.dom(), now.births.dom());
             assert(now.births.len() > 0);
-            totals = if self.anchor_budget().is_some() {
+            receipt = if self.anchor_budget().is_some() {
                 catalog.funded_epochs(state.1.1.1.1.tracked_borrow(), prior)
             } else {
                 catalog.funded(state.1.1.1.0.tracked_borrow(), prior)
             };
+            totals = receipt.totals(*catalog);
             assert(sample.value().births.len() <= totals.entered * claim_limit(catalog.capacity(), totals.entered));
         });
         assert(2 * (totals.entered * claim_limit(catalog.capacity(), totals.entered))
             == 2 * totals.entered * claim_limit(catalog.capacity(), totals.entered)) by (nonlinear_arith);
-        totals
+        (Ghost(totals), receipt)
     }
 
     pub(in crate::pool::banked_lifo) proof fn checked_interval(

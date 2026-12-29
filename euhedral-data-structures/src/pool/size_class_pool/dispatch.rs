@@ -61,7 +61,7 @@ impl<const CLASSES: usize> SizeClassPool<CLASSES> {
             paid.0.value() == invocation.value().authorized(idx),
             self.slots.checked_out(idx, paid.1, view),
             paid.1.lease == claimed.lease, paid.1.link == claimed.link,
-            paid.2.valid(invocation.instance_id()), paid.2.index() == invocation.key(), paid.2.used() == 0,
+            paid.2.valid(invocation.instance_id()), paid.2.index() == invocation.key(), paid.2.used() == 0, paid.2.visits() == 0,
     {
         let tracked SlotCheckout { lease, link, actors } = claimed;
         let tracked (launched, actor, counter) = invocation.authorize_push(self.lifo.slot_actor_catalog(), actors.actor, idx);
@@ -366,7 +366,7 @@ impl<const CLASSES: usize> SizeClassPool<CLASSES> {
             self.ready(max_entries, base, old(view)@, *startup),
             self.slots.checked_out(idx, checkout, old(view)@),
             active.instance_id() == self.slot_actor_id(), active.value().result.is_none(),
-            counter.valid(self.slot_actor_id()), counter.index() == active.key(), counter.used() == 0,
+            counter.valid(self.slot_actor_id()), counter.index() == active.key(), counter.used() == 0, counter.visits() == 0,
             active.value().banked, active.value().slot == Some(idx),
             old(access).valid(),
             old(access).vault_id() == self.vault_id(),

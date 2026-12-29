@@ -162,7 +162,8 @@ impl BankedLifo {
 impl BankedLifo {
     #[inline(always)]
     #[verus_spec(pushed =>
-        with Tracked(epoch_grant): Tracked<&mut crate::pool::banked_lifo::trusted::slot_actors::EpochGrant>,
+        with Tracked(rise): Tracked<crate::pool::banked_lifo::trusted::slot_actors::RiseGrant>,
+            Tracked(epoch_grant): Tracked<&mut crate::pool::banked_lifo::trusted::slot_actors::EpochGrant>,
             Tracked(grant): Tracked<&mut crate::pool::banked_lifo::trusted::slot_actors::RecordGrant>,
             Tracked(view): Tracked<&mut ViewSeen>, Tracked(ready): Tracked<&BankedReady>,
             Tracked(authority): Tracked<&RosterInvariant>, Tracked(input): Tracked<SlotCustody>,
@@ -172,6 +173,7 @@ impl BankedLifo {
             Ghost(active): Ghost<super::super::cohort_admission::proof::verus::execution::Call>
             -> receipt: Tracked<FirstPush>
         requires
+            rise.instance_id() == self.slot_actor_id(), rise.count() == 1,
             old(epoch_grant).instance_id() == self.slot_actor_id(), old(epoch_grant).count() == 1,
             old(grant).instance_id() == self.slot_actor_id(), old(grant).count() == 1,
             active.starting(*self, *head),
@@ -309,7 +311,7 @@ impl BankedLifo {
             let tracked origin = RetainOrigin::Lifetime(&lifetime);
             let tracked published;
         }
-        proof_with! { Tracked(&mut *view), Tracked(claim.vacancy), Tracked(records), Tracked(claim.bit),
+        proof_with! { Tracked(rise), Tracked(&mut *view), Tracked(claim.vacancy), Tracked(records), Tracked(claim.bit),
         Tracked(&origin), Tracked(Some(epochs)) => Tracked(published) }
         self.write_record(proposed, slot, epoch, 1, NO_DEBT);
         proof_decl! {
