@@ -3314,11 +3314,8 @@ impl<Q: Send + Sync + 'static, L: Timeline + ?Sized + 'static> Run<Q, L> {
         })
     }
 
-    /// The lane the quantum's retirement is armed on, and the others it used join. A quantum that used a lane retires
-    /// on one it used, so its completion never waits behind work on a lane it never touched: its home lane when it used
-    /// that (or when the `abandoned` hook of an unsubmitted stage may enqueue on the home lane, which the
-    /// retirement must then cover), else the lowest lane it used that has control. With no lane used, or none with
-    /// control, the home lane.
+    /// Prefers a controlled home lane when the quantum used it or an abandoned hook may enqueue there.
+    /// Otherwise uses the lowest used lane with control, falling back to the home timeline for marker polling.
     fn choose_retire_lane(&self, used: u64) -> LaneId {
         let home = self.home();
         let lanes = &self.core.runtime.lanes;

@@ -30,8 +30,8 @@ use euhedral_gpu::{
 };
 use euhedral_graph::{
     Clock, ControlError, DEFAULT_RETRY_BACKSTOP, EdgeKind, GraphRuntime, LaneControl, LaneId,
-    QuantumOutcome, RetireSlot, Stage, StageCx, StageError, StageGraph, StageGraphSpec, StageSpec,
-    Submitted, Timeline,
+    LanePool, Marker, QuantumOutcome, QueueId, RetireSlot, Stage, StageCx, StageError, StageGraph,
+    StageGraphSpec, StageSpec, Submitted, Timeline,
 };
 
 fn lanes(gpu: &Arc<euhedral_gpu::cuda::CudaGpu>, count: usize) -> SharedLanes<CudaQueue> {
@@ -82,8 +82,24 @@ fn owned_stream_handles_only_query_while_shared_lanes_submit() {
         gpu.record_on(&[&query], &mut hold, |_| panic!("owned query ran capture")),
         Err(GpuError::Invalid(_))
     ));
+    assert!(matches!(
+        query.confirm_retired(700),
+        Some(ControlError::Invalid(_))
+    ));
+    assert!(gpu.poisoned().is_none());
+    #[cfg(feature = "test-hooks")]
+    assert!(
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| query.raw_stream_for_tests()))
+            .is_err()
+    );
+
     drop(stream);
     assert!(query.control().is_none());
+    assert!(matches!(
+        query.confirm_retired(700),
+        Some(ControlError::Invalid(_))
+    ));
+    assert!(gpu.poisoned().is_none());
     assert_eq!(query.completed(), marker.value);
 
     let shared = lanes(&gpu, 1);
@@ -205,6 +221,155 @@ impl LatticeReceiver for Collect {
 
 fn run_frame(frame: FrameBox) {
     DefaultExecutor::new().run(frame);
+}
+
+#[derive(Debug)]
+struct ObservedLane {
+    queue: Arc<CudaQueue>,
+    visible: AtomicBool,
+    refused_waits: AtomicUsize,
+}
+
+impl Timeline for ObservedLane {
+    fn id(&self) -> QueueId {
+        self.queue.id()
+    }
+
+    fn name(&self) -> &str {
+        self.queue.name()
+    }
+
+    fn completed(&self) -> u64 {
+        if self.visible.load(Ordering::Acquire) {
+            self.queue.completed()
+        } else {
+            0
+        }
+    }
+
+    fn issued(&self) -> u64 {
+        self.queue.issued()
+    }
+
+    fn control(&self) -> Option<&dyn LaneControl> {
+        self.queue.control().map(|_| self as &dyn LaneControl)
+    }
+}
+
+impl LaneControl for ObservedLane {
+    fn await_marker(&self, marker: Marker) -> Result<(), ControlError> {
+        let result = self.queue.await_marker(marker);
+        if matches!(result, Err(ControlError::Invalid(_))) {
+            self.refused_waits.fetch_add(1, Ordering::Relaxed);
+        }
+        result
+    }
+
+    fn notify_retired(&self, slot: &Arc<RetireSlot>) -> Result<(), ControlError> {
+        self.queue.notify_retired(slot)
+    }
+
+    fn confirm_retired(&self, status: i32) -> Option<ControlError> {
+        self.queue.confirm_retired(status)
+    }
+}
+
+struct PreSubmitted(Marker);
+
+impl Stage<(), ObservedLane> for PreSubmitted {
+    fn run(&self, _: &(), _: &StageCx<'_, ObservedLane>) -> Result<Submitted, StageError> {
+        Ok(Submitted::marker(self.0))
+    }
+}
+
+#[test]
+fn query_home_uses_shared_retirement_then_falls_back_on_foreign_marker() {
+    let Some(gpu) = gpu() else { return };
+    let options = [StreamOptions::default()];
+    let mut owned = gpu
+        .open_lanes_at(LaneId(0), &["owned"], &options)
+        .unwrap()
+        .pop()
+        .unwrap();
+    let shared = gpu
+        .open_shared_lanes_at(LaneId(1), &["shared"], &options)
+        .unwrap()
+        .pop()
+        .unwrap();
+    let owned_marker = owned.mark().unwrap();
+    let shared_marker = shared.mark().unwrap();
+    let home = Arc::new(ObservedLane {
+        queue: owned.shared(),
+        visible: AtomicBool::new(false),
+        refused_waits: AtomicUsize::new(0),
+    });
+    let other = Arc::new(ObservedLane {
+        queue: shared,
+        visible: AtomicBool::new(true),
+        refused_waits: AtomicUsize::new(0),
+    });
+    let lanes = Arc::new(LanePool::typed(vec![home.clone(), other.clone()]).unwrap());
+
+    let mut spec = StageGraphSpec::new();
+    spec.stage(StageSpec {
+        name: "owned",
+        lanes: vec![LaneId(0)],
+    });
+    spec.stage(StageSpec {
+        name: "shared",
+        lanes: vec![LaneId(1)],
+    });
+    let completed = Arc::new(AtomicBool::new(false));
+    let observed = completed.clone();
+    let graph = StageGraph::new_unattached(
+        spec,
+        vec![
+            Arc::new(PreSubmitted(owned_marker)),
+            Arc::new(PreSubmitted(shared_marker)),
+        ],
+        GraphRuntime {
+            lanes,
+            clock: Clock::wall(),
+            retries: Arc::default(),
+            retry_backstop: DEFAULT_RETRY_BACKSTOP,
+        },
+        move |(), outcome| {
+            assert!(matches!(outcome, QuantumOutcome::Completed));
+            observed.store(true, Ordering::Release);
+        },
+    )
+    .unwrap();
+    let (_, tx, rx) = MpmcQueue::<FrameBox>::bounded_with_handles(64);
+    let source = graph.source().unwrap();
+    source.clone().add_downstream(Arc::new(Collect(tx)));
+    let _ = graph.start((), None::<euhedral_graph::ExternalEdge>, Some(0));
+    let inside = ClaimCell::new(());
+    let step = || {
+        if let Some(frame) = rx
+            .poll()
+            .or_else(|| common::refill_alone(&*source, &inside))
+        {
+            run_frame(frame);
+        }
+    };
+
+    assert!(
+        wait_until(Duration::from_secs(5), || {
+            step();
+            other.refused_waits.load(Ordering::Relaxed) != 0
+        }),
+        "the shared lane did not refuse the foreign marker"
+    );
+    assert!(!completed.load(Ordering::Acquire));
+
+    home.visible.store(true, Ordering::Release);
+    assert!(
+        wait_until(Duration::from_secs(5), || {
+            step();
+            completed.load(Ordering::Acquire)
+        }),
+        "the graph did not finish after both lane markers became visible"
+    );
 }
 
 /// What a quantum works on: a device word, and the host word its last stage copies it to.

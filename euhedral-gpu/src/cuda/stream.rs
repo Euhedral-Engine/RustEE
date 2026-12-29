@@ -144,10 +144,9 @@ impl Drop for SpanEvents {
     }
 }
 
-/// The shared side of a CUDA stream: what the pool holds, and what any worker submits to (it is the
-/// stream's [`Lane`](crate::Lane)). Query methods read the marker ring's atomics and ask the driver whether an event
-/// completed; they never wait and take no lock. It owns the driver stream, which is destroyed (after its work) when the
-/// last handle goes.
+/// Thread-safe CUDA timeline and, for a shared lane, its submitter.
+/// A handle from an owned stream supports queries. The last handle destroys the driver stream
+/// after its work ends.
 #[derive(Debug)]
 pub struct CudaQueue {
     pub(crate) gpu: Arc<CudaGpu>,
@@ -194,9 +193,11 @@ impl CudaQueue {
         FAIL_NEXT_RECORD.set(true);
     }
 
-    /// The lane's own driver stream (test hook).
+    /// Returns the raw stream for a shared lane. Panics on an owned stream's query handle.
     #[cfg(feature = "test-hooks")]
     pub fn raw_stream_for_tests(&self) -> CuStream {
+        self.check_shared_submission()
+            .expect("raw stream requires a shared lane");
         self.raw
     }
 

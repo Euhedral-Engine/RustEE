@@ -223,6 +223,9 @@ impl LaneControl for CudaQueue {
     }
 
     fn confirm_retired(&self, status: i32) -> Option<ControlError> {
+        if let Err(err) = self.check_shared_submission() {
+            return Some(control_error(err));
+        }
         let poisoned = || {
             self.gpu
                 .poison

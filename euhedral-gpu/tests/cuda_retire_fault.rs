@@ -1,5 +1,5 @@
 //! Verifies the CUDA retirement device-error contract on a real device: every retirement armed behind a faulting
-//! kernel (an owned stream's slot, an owned stream's continuation, and a shared lane's slot) arrives exactly once
+//! kernel (an owned stream's slot and continuation) arrives exactly once
 //! carrying the driver's non-zero device fault status rather than hanging unanswered.
 //!
 //! A sticky device fault poisons the CUDA context for the rest of the process, so this file holds a single test and
