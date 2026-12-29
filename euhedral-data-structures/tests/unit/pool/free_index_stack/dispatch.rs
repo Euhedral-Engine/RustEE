@@ -78,7 +78,7 @@ pub(super) fn index_return(stack: &FreeIndexStack, idx: u32) -> Result<bool, u64
         Err(word) => {
             proof_decl! { let tracked prepared; }
             proof_with! { Tracked(view), Ghost(constructor_namespaces(namespace).links),
-            Tracked(pushed), Ghost(Some(idx)) => Tracked(prepared) }
+            Tracked((pushed.0, pushed.1)), Ghost(Some(idx)) => Tracked(prepared) }
             stack.lifo.start_cohort(head, word);
             proof_decl! { let tracked receipt = (reserved.2, Ghost(acquired), Some(prepared.0), prepared.1, Some(prepared.2)); }
             proof_with! { |= Tracked(receipt) }

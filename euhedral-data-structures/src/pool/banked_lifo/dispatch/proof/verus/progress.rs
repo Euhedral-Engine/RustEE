@@ -3,7 +3,7 @@
 
 use super::{Detached, Popped, Pushed, SlotCustody};
 use crate::pool::banked_lifo::banks::readers::{changed, missing, recorded, turnover};
-use crate::pool::banked_lifo::banks::selectors;
+use crate::pool::banked_lifo::banks::{selectors, turns};
 use crate::pool::banked_lifo::cohort_admission::progress::no_delays;
 use crate::pool::banked_lifo::cohort_admission::proof::verus::execution::{
     Call, completed_pair, identify_event, omitted, outside_event, steps, vacancy,
@@ -50,6 +50,88 @@ pub(in crate::pool) closed spec fn selector_step(
     (prior, next, step, entered, exited, pushed.fallback.is_some(), n, outside)
 }
 
+pub(in crate::pool) closed spec fn selector_retries(pushed: Pushed) -> (nat, nat, nat) {
+    (pushed.route.0.len(), pushed.route.1.len(), turns::rank(selected(pushed)))
+}
+
+pub(in crate::pool) closed spec fn missing_selector(
+    head: LifoHead, pushed: Pushed, at: nat,
+) -> bool {
+    turns::missing(head.selector_identity(), selected(pushed), seq![pushed.tagged.0], at)
+}
+
+pub(in crate::pool) proof fn count_selector(
+    lifo: BankedLifo, head: LifoHead, pushed: Pushed, idx: u32, input: SlotCustody,
+    invoked: ThreadView, returned: ThreadView,
+) -> (unreported: Option<nat>)
+    requires witnessed_push(pushed, &lifo, &head, idx, input, invoked, returned),
+    ensures ({
+        let (switches, losses, rank) = selector_retries(pushed);
+        &&& switches + losses <= rank
+        &&& rank <= 3 || unreported.is_some()
+        &&& unreported.is_some() ==> missing_selector(head, pushed, unreported.unwrap())
+        &&& unreported.is_none() ==> forall|at: nat| !(#[trigger] missing_selector(head, pushed, at))
+    }),
+{
+    head.project_selector_identity();
+    let mark = selected(pushed);
+    let id = head.selector_identity();
+    reveal(crate::pool::banked_lifo::fast::FastHead::path);
+    assert(crate::pool::banked_lifo::cohort_admission::proof::verus::system::outstanding(
+        seq![0nat], Map::empty(), 1));
+    let gap = turns::account(id, mark, seq![pushed.tagged.0], seq![0nat], Map::empty(), 1);
+    if gap.is_none() {
+        assert forall|at: nat| !(#[trigger] missing_selector(head, pushed, at)) by {
+            assert(!turns::missing(id, mark, seq![pushed.tagged.0], at));
+        }
+    }
+    gap
+}
+
+spec fn last_read(popped: Popped) -> HeadMark {
+    let step = popped.tagged;
+    if step.0.is_some() { step.0.unwrap().published.element().1 }
+    else if step.1.is_some() { step.1.unwrap().stamp.element().1 }
+    else { step.2.unwrap().element().1 }
+}
+
+pub(in crate::pool) closed spec fn reader_rank(popped: Popped) -> (nat, nat, nat) {
+    (popped.readers.attempts.len(), popped.readers.ledger.closed, turns::rank(last_read(popped)))
+}
+
+pub(in crate::pool) closed spec fn missing_reader(
+    head: LifoHead, popped: Popped, at: nat,
+) -> bool {
+    turns::missing(head.selector_identity(), last_read(popped), seq![popped.tagged.0], at)
+}
+
+pub(in crate::pool) proof fn count_reader(
+    lifo: BankedLifo, head: LifoHead, popped: Popped, result: Option<u32>, custody: Option<SlotCustody>,
+    invoked: ThreadView, returned: ThreadView,
+) -> (unreported: Option<nat>)
+    requires witnessed_pop(popped, &lifo, &head, result, custody, invoked, returned),
+    ensures ({
+        let (switches, closed, rank) = reader_rank(popped);
+        &&& switches + closed + visits(popped).1 <= rank
+        &&& rank <= 3 || unreported.is_some()
+        &&& unreported.is_some() ==> missing_reader(head, popped, unreported.unwrap())
+        &&& unreported.is_none() ==> forall|at: nat| !(#[trigger] missing_reader(head, popped, at))
+    }),
+{
+    head.project_selector_identity();
+    let mark = last_read(popped);
+    let id = head.selector_identity();
+    assert(crate::pool::banked_lifo::cohort_admission::proof::verus::system::outstanding(
+        seq![0nat], Map::empty(), 1));
+    let gap = turns::account(id, mark, seq![popped.tagged.0], seq![0nat], Map::empty(), 1);
+    if gap.is_none() {
+        assert forall|at: nat| !(#[trigger] missing_reader(head, popped, at)) by {
+            assert(!turns::missing(id, mark, seq![popped.tagged.0], at));
+        }
+    }
+    gap
+}
+
 pub(in crate::pool) proof fn account_selector(
     lifo: BankedLifo, head: LifoHead, pushed: Pushed, idx: u32, input: SlotCustody,
     invoked: ThreadView, returned: ThreadView,
@@ -59,7 +141,7 @@ pub(in crate::pool) proof fn account_selector(
         let (before, after, step, entered, exited, fallback, changes, outside) = selector_step(head, pushed);
         let old = before.hist().value(step.load_timestamp);
         let new = after.hist().value(step.load_timestamp + 1);
-        &&& changes == 1 && !outside
+        &&& changes == 1 && !outside && selector_retries(pushed).2 > 0
         &&& before.loc() == head.selector_identity().0 && after.loc() == head.selector_identity().0
         &&& step.weak == Some(false) && step.success_order == Ordering::AcqRel
         &&& step.failure_order == Some(Ordering::Acquire)
@@ -86,6 +168,7 @@ pub(in crate::pool) proof fn account_selector(
     let (_, prior, next, step, entered, exited) = mark.publication.unwrap();
     assert(next.hist().value(step.load_timestamp + 1) == mark.word);
     assert(prior.hist().contains_timestamp(step.load_timestamp));
+    turns::positive(mark, identity.0);
     if pushed.fallback.is_some() {
         ThreadView::contains_trans(returned, pushed.checked, step.store_message_view);
     }
@@ -315,9 +398,11 @@ pub(in crate::pool::banked_lifo::dispatch) proof fn account_push(
 
 {
     if pushed.fallback.is_some() {
-        let path = pushed.fallback.unwrap();
-        path.installed.check_row(&stack, &head, slot, path.held, path.before, returned, true);
-        growth::append_pending(&stack, growth::pending(path.retries), path.installed.row());
+        assert(publication(head, pushed, returned).covers_trials(stack)) by {
+            let path = pushed.fallback.unwrap();
+            path.installed.check_row(&stack, &head, slot, path.held, path.before, returned, true);
+            growth::append_pending(&stack, growth::pending(path.retries), path.installed.row());
+        }
         if pushed.fallback.unwrap().installed.first.is_some() {
             account_first(stack, head, pushed, slot, input, invoked, returned);
         } else {

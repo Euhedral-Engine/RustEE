@@ -45,6 +45,13 @@ pub(super) fn private_empty_word_boundary_reuse()
         let event = stack.account_reader_delays(namespace, first_pop, entered, view@, pop_empty_receipt);
         let (lost, outside) = stack.reader_delays(pop_empty_receipt);
         let (visits, retries, tagged) = stack.reader_visits(pop_empty_receipt);
+        let gap = stack.count_reader(first_pop, entered, view@, pop_empty_receipt);
+        let (switches, closed, changes) = stack.reader_rank(pop_empty_receipt);
+        assert(switches + closed + retries <= changes);
+        assert(changes <= 3 || gap.is_some());
+        if gap.is_some() {
+            assert(stack.missing_reader_edit(pop_empty_receipt, gap.unwrap()));
+        }
         assert(visits == retries + if tagged { 1nat } else { 0nat });
         if event.is_some() && event.unwrap().0.is_none() {
             assert(event.unwrap().1 < retries);
@@ -79,6 +86,14 @@ pub(super) fn private_empty_word_boundary_reuse()
     proof! {
         assert(bottom);
         stack.account_selector_change(3, prior, view@, accepted);
+        let omitted = stack.count_selector(3, prior, view@, accepted);
+        let (switches, losses, total) = stack.selector_retries(accepted);
+        assert(total > 0);
+        assert(switches + losses <= total);
+        assert(total <= 3 || omitted.is_some());
+        if omitted.is_some() {
+            assert(stack.missing_selector(accepted, omitted.unwrap()));
+        }
         let gain = stack.account_pin(namespace, 3, prior, view@, accepted, 0);
         let (proposals, losses) = stack.pin_losses(accepted, 0);
         assert(proposals == if stack.selector_change(accepted).5 { accepted.publication_delays().0 + 1 } else { 0nat });

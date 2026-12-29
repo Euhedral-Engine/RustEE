@@ -7,7 +7,11 @@ use euhedral_weak_memory::atomic_weak::*;
 use euhedral_weak_memory::invariant::ObjectiveInvariant;
 use vstd::cell::CellId;
 use vstd::invariant::InvariantPredicate;
+#[cfg(verus_keep_ghost)]
+use vstd::invariant::OpenInvariantCredit;
 use vstd::open_atomic_invariant;
+#[cfg(verus_keep_ghost)]
+use vstd::open_atomic_invariant_in_proof;
 use vstd::prelude::*;
 use vstd::tokens::InstanceId;
 
@@ -16,7 +20,8 @@ use crate::pool::trusted::history::{advance, contiguous, last_is_unique, last_of
 
 #[cfg(verus_keep_ghost)]
 use super::trusted::gate_model::{
-    Activation, Closure, Departure, GateRefusal, ReaderLease, Reopened, Reopening, carries_floor,
+    Activation, Closure, Departure, GateRefusal, Opening, ReaderLease, Reopened, Reopening, Sealed,
+    acquired, carries_floor,
 };
 
 #[cfg(verus_keep_ghost)]
@@ -155,6 +160,31 @@ impl BankReader<'_> {
     }
 }
 
+/// Every write since an active gate's opening is an open count.
+/// Readers may enter or leave while publication of the selector stalls.
+spec fn open_counts(history: AtomicHistory<u64>, opening: Opening, first: nat, last: nat) -> bool {
+    forall|t: nat| first <= t <= last && (opening.is_none() || opening.unwrap().1 <= t)
+        ==> #[trigger] history.value(t) < CLOSED
+}
+
+proof fn reader_change(before: AtomicPointsTo<u64>, after: AtomicPointsTo<u64>,
+    opening: Opening, first: nat, last: nat, step: UpdateData)
+    requires
+        contiguous(before.hist(), first, last),
+        open_counts(before.hist(), opening, first, last),
+        store_insert_history(before, after, after.hist().value(last + 1), last + 1, step.store_message_view),
+        after.hist().value(last + 1) < CLOSED,
+    ensures open_counts(after.hist(), opening, first, last + 1),
+{
+    assert forall|t: nat| first <= t <= last+1 && (opening.is_none() || opening.unwrap().1 <= t)
+        implies #[trigger] after.hist().value(t) < CLOSED by {
+        if t <= last {
+            assert(before.hist().contains_timestamp(t));
+            assert(after.hist().value(t) == before.hist().value(t));
+        }
+    }
+}
+
 struct GatePred;
 
 impl InvariantPredicate<Key, Contents> for GatePred {
@@ -166,6 +196,8 @@ impl InvariantPredicate<Key, Contents> for GatePred {
         &&& writes.value() == pt.hist().0
         &&& pt.loc() == key.0
         &&& state.instance_id() == key.1
+        &&& state.value().last == time
+        &&& !state.value().closed ==> open_counts(pt.hist(), state.value().opening, key.2, time)
         &&& traffic::physical(pt.hist(), key.2, time)
         &&& pt.hist().value(key.2) == key.5.hist().value(key.2)
         &&& state.value().pristine ==> key.6
@@ -210,6 +242,7 @@ impl BankGate {
         let key = self.invariant@.constant();
         &&& key.0 == self.atomic.loc()
         &&& key.1 == self.instance@.id()
+        &&& key.0 == self.instance@.counter()
         &&& key.5.loc() == key.0
         &&& traffic::physical(key.5.hist(), key.2, key.2)
         &&& key.5.hist().value(key.2) == if key.3.2 == 0 { 0u64 } else { CLOSED }
@@ -252,6 +285,31 @@ impl BankGate {
         self.instance@.id()
     }
 
+    /// Tie a closed load (or failed comparison) to this physical
+    /// counter. Any activation still held by the selector must have
+    /// opened strictly after this closed message.
+    pub(super) proof fn closed_read(tracked &self, tracked observed: &CountObservation,
+        tracked ledger: &mut Ledger, tracked credit: OpenInvariantCredit) -> (tracked sealed: Sealed)
+        requires self.wf(), observed.witnessed(self.count_id(), self.loc()), observed.count() & CLOSED != 0,
+        ensures sealed.instance_id() == self.id(), sealed.element() == (observed.at(), self.loc()),
+            *final(ledger) == (Ledger { closed: old(ledger).closed + 1, ..*old(ledger) }),
+        opens_invariants [self.namespace()]
+    {
+        let tracked seen;
+        open_atomic_invariant_in_proof!(credit => self.invariant.borrow().inner() => held => {
+            let tracked (pt, (state, (_, (log, writes)))) = &held;
+            log.recall(observed.receipt.element(), writes, &observed.receipt);
+            let time = observed.at();
+            assert(pt.hist().contains_timestamp(time));
+            assert(pt.hist().value(time) == observed.count());
+            let value = observed.count();
+            assert(value >= CLOSED) by (bit_vector) requires value & CLOSED != 0,;
+            seen = self.instance.borrow().observe_closed(time, state);
+        });
+        ledger.closed = ledger.closed + 1;
+        seen
+    }
+
     pub(super) proof fn model(tracked &self) -> (tracked model: GateModel::Instance)
         ensures model.id() == self.id(),
     {
@@ -273,7 +331,7 @@ impl BankGate {
             gate.reserved() == reserve, reserve ==> gate.first_reader(activation@.1),
             activation@.0.is_some() == !closed,
             activation@.0.is_some() ==> activation@.0.unwrap().instance_id() == gate.id()
-                && activation@.0.unwrap().value() == (0nat, false),
+                && activation@.0.unwrap().value() == (0nat, false, None),
 
     )]
     pub(super) fn new(closed: bool) -> Self {
@@ -281,8 +339,8 @@ impl BankGate {
         let gate = verus_exec_expr! {{
             let value = if closed { CLOSED } else { 0 };
             let (atomic, Tracked(pt), Tracked(view), Ghost(timestamp)) = PAtomicWeakU64::new(value);
-            let tracked (Tracked(instance), Tracked(state), _, Tracked(ticket), _, Tracked(startup)) =
-                GateModel::Instance::initialize(closed, reserve);
+            let tracked (Tracked(instance), Tracked(state), _, Tracked(ticket), _, _, Tracked(startup)) =
+                GateModel::Instance::initialize(closed, reserve, timestamp, atomic.loc());
             let tracked (Tracked(log), Tracked(writes), _) = CountLog::initialize(timestamp, view@, value);
             let ghost key: Key = (atomic.loc(), instance.id(), timestamp, head, log.id(), pt, reserve);
             proof {
@@ -361,6 +419,7 @@ impl BankGate {
                 &&& after.hist().value(self.first()) == 0 && after.hist().value(self.first() + 1) == 1
                 &&& before.hist().get(self.first()) == after.hist().get(self.first())
             },
+            final(ledger).closed == old(ledger).closed,
             out.is_ok() ==> old(ledger).wins(refusal@.2@.unwrap(), *final(ledger)),
             out.is_ok() ==> refusal@.2@.unwrap().3 == old(vs)@ && refusal@.2@.unwrap().4 == final(vs)@,
             held.is_some() ==> out == Err(1u64) && refusal@.1.unwrap().at() == self.first() + 1,
@@ -444,6 +503,7 @@ impl BankGate {
                             ThreadView::contains_trans(vs@, step.store_message_view, view);
                         }
                         assert(!state.value().closed);
+                        reader_change(prior, pt, state.value().opening, first, last, step);
                         self.instance.borrow().open_retirement(&state);
                         let admission = (state.value().generation, state.value().previous_retirement);
                         let tracked token = self.instance.borrow().enter(admission, &mut state);
@@ -497,6 +557,8 @@ impl BankGate {
                 && outcome@.1.unwrap().during(self.loc(), old(vs)@, final(vs)@),
             outcome@.0.is_some() ==> outcome@.0.unwrap().activation.instance_id() == self.id()
                 && !outcome@.0.unwrap().activation.value().1
+                && outcome@.0.unwrap().activation.value().2 == Some((outcome@.0.unwrap().step.after, outcome@.0.unwrap().step.event.load_timestamp + 1))
+                && acquired(outcome@.0.unwrap().activation.value().2, final(vs)@)
                 && outcome@.0.unwrap().step.generation == outcome@.0.unwrap().activation.value().0
                 && outcome@.0.unwrap().step.during(self.loc(), old(vs)@, final(vs)@),
             outcome@.0.is_some() && outcome@.0.unwrap().floor.is_some() ==>
@@ -540,7 +602,7 @@ impl BankGate {
                             ThreadView::contains_trans(vs@, step.store_message_view, view);
                         }
                         let tracked activation = self.instance.borrow().reopen(
-                            state.value().generation, &mut state,
+                            state.value().generation, pt, &mut state,
                         );
                         let tracked retired_head = match &retired {
                             Some(stamp) => Some(FrozenObservation {
@@ -717,6 +779,9 @@ impl BankGate {
                     contiguous_is_max(pt.hist(), first, last + 1);
                     ThreadView::contains_refl(invoked);
                     ThreadView::contains_refl(vs@);
+                    if !state.value().closed {
+                        reader_change(prior, pt, state.value().opening, first, last, step);
+                    }
                     self.instance.borrow().leave(admission, &mut state, lease);
                     departed = Departure {
                         admission, before: prior, after: pt, event: step, entered: invoked, exited: vs@,

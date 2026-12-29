@@ -32,6 +32,7 @@ pub(in crate::pool::banked_lifo) type Failures = Seq<Seq<Probe>>;
 pub(in crate::pool::banked_lifo) type Raw = (CountObservation, CountObservation, GateRefusal);
 
 pub(in crate::pool::banked_lifo) tracked struct Ledger {
+    pub ghost closed: nat,
     pub ghost visits: nat,
     pub ghost arrivals: Readers,
     pub ghost totals: (nat, nat),
@@ -40,11 +41,11 @@ pub(in crate::pool::banked_lifo) tracked struct Ledger {
 
 impl Ledger {
     pub(in crate::pool::banked_lifo) proof fn new() -> (tracked out: Self)
-        ensures out.totals == (0nat, 0nat), out.rows == seq![Seq::<Raw>::empty(), Seq::<Raw>::empty()],
+        ensures out.closed == 0, out.totals == (0nat, 0nat), out.rows == seq![Seq::<Raw>::empty(), Seq::<Raw>::empty()],
             out.explains(empty()), out.covers((Seq::empty(), None)),
     {
         reveal(matched);
-        Ledger { visits: 0, arrivals: (Seq::empty(), None), totals: (0, 0), rows: seq![Seq::empty(), Seq::empty()] }
+        Ledger { closed: 0, visits: 0, arrivals: (Seq::empty(), None), totals: (0, 0), rows: seq![Seq::empty(), Seq::empty()] }
     }
 
     /// The count advances at the successful gate CAS. A failed validation
@@ -55,6 +56,7 @@ impl Ledger {
     }
 
     pub(in crate::pool::banked_lifo) open spec fn wins(self, entry: Entry, next: Self) -> bool {
+        &&& next.closed == self.closed
         &&& next.arrivals == (self.arrivals.0, Some(entry))
         &&& next.visits == self.visits + 1
         &&& next.rows == self.rows && next.totals == self.totals
@@ -74,7 +76,7 @@ impl Ledger {
         requires old(self).arrivals.1.is_some(), first.0 < last.0, first.1 != last.1,
         ensures
             final(self).arrivals == (old(self).arrivals.0.push((old(self).arrivals.1.unwrap(), first, last, loss)), None),
-            final(self).visits == old(self).visits,
+            final(self).closed == old(self).closed, final(self).visits == old(self).visits,
             final(self).rows == old(self).rows, final(self).totals == old(self).totals,
     {
         self.arrivals = (self.arrivals.0.push((self.arrivals.1.unwrap(), first, last, loss)), None);
@@ -107,6 +109,7 @@ pub(in crate::pool::banked_lifo) open spec fn matched(raw: Seq<Seq<Raw>>, totals
 impl Ledger {
     #[verifier::opaque]
     pub(in crate::pool::banked_lifo) open spec fn after(self, b: int, event: Raw, next: Self) -> bool {
+        &&& next.closed == self.closed
         &&& next.arrivals == self.arrivals && next.visits == self.visits
         &&& next.rows == self.rows.update(b, self.rows[b].push(event))
         &&& next.totals == if b == 0 { (self.totals.0 + 1, self.totals.1) }
@@ -115,7 +118,7 @@ impl Ledger {
 
     pub(in crate::pool::banked_lifo) proof fn record(tracked &mut self, bank: int, event: Raw)
         requires old(self).rows.len() == 2, 0 <= bank < 2,
-        ensures old(self).after(bank, event, *final(self)),
+        ensures old(self).after(bank, event, *final(self)), final(self).closed == old(self).closed,
     {
         reveal(Ledger::after);
         self.rows = self.rows.update(bank, self.rows[bank].push(event));

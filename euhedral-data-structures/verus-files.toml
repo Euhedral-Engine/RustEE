@@ -54,6 +54,7 @@ proven = [
     "src/pool/banked_lifo/banks/proof/verus/mod.rs",
     "src/pool/banked_lifo/banks/proof/verus/readers.rs",
     "src/pool/banked_lifo/banks/proof/verus/selectors.rs",
+    "src/pool/banked_lifo/banks/proof/verus/turns.rs",
     "src/pool/banked_lifo/cohort_admission.rs",
     "src/pool/banked_lifo/cohort_admission/proof.rs",
     "src/pool/banked_lifo/cohort_admission/proof/verus/execution.rs",
