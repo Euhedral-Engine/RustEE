@@ -238,6 +238,330 @@ fn an_unpublished_first_ticket_stops_reads_until_its_owner_publishes() {
     }
 }
 
+/// The first producer in the successor pauses while a later item is
+/// published. Following the link cannot consume either ticket early.
+#[verus_verify(spinoff_prover)]
+fn a_delayed_successor_preserves_the_head_across_a_link() {
+    use crate::queues::sp_access::verus::multi_producer::live::authenticate_pub_unique;
+    use crate::queues::{MpscQueue, Single};
+
+    proof_decl! {
+        Single::requires_exclusive_ownership();
+        Multi::permits_shared_ownership();
+        assert(pow2(0) == 1) by { reveal(vstd::arithmetic::power::pow); }
+        lemma_pow2_unfold(1);
+        assert(pow2(1) == 2);
+        rounded_power_of_two(2, 1);
+        assert(INCREMENT == 2 && RESIZING == 1) by (compute);
+        let tracked start;
+        let tracked reader;
+    }
+    let (queue, first, mut consumer) = {
+        proof_with! { Ghost(false) => (_, Tracked(reader), Tracked(start), _) }
+        MpscQueue::<u64>::new_with_handles(2)
+    };
+    let peer = queue.producer();
+    let core = first.mp_core();
+    proof_decl! {
+        let tracked (session, mut budget, obs, head, mut view) =
+            queue.start_live_mp_growing(0, start);
+        session.bind_producer(&queue, &first);
+        session.bind_producer(&queue, &peer);
+        session.bind_consumer(&queue, &consumer);
+        let ghost base = view@;
+        let tracked front;
+    }
+    let seeded = {
+        proof_with! {
+            Tracked(&session), Tracked(&obs), Tracked(&mut budget), Tracked(&mut view) => Tracked(front)
+        }
+        peer.offer(7u64)
+    };
+    proof_decl! {
+        assert(seeded == Ok(()));
+        session.consumer_head_ready_monotonic(&head, base, view@);
+        session.offer_position_budget_bound(
+            create_open_invariant_credit(), &head, &budget, &front, 7u64, view@,
+        );
+        assert(front.slot_position() == 0);
+        let ghost posted = view@;
+        ThreadView::join_contains(reader@, posted);
+        view = reader.join(view);
+        consumer.mp_attached_later(reader@, view@);
+        session.visible_offer(&consumer, &front, 7u64, view@);
+        let ghost before = consumer;
+        let ghost joined = view@;
+    }
+    {
+        let initial = {
+            proof_with! { Tracked(&mut view), Tracked(Some(&front)) => (_, _, _) }
+            consumer.peek()
+        };
+        proof! {
+            assert(initial.is_some() && *initial->Some_0 == 7u64);
+            assert(consumer.mp_consumed() == 0);
+        }
+    }
+    proof_decl! {
+        session.bind_same_consumer(&before, &consumer);
+        session.expose_consumer_publications(&consumer);
+        ThreadView::contains_trans(view@, joined, posted);
+        session.visible_offer(&consumer, &front, 7u64, view@);
+        front.expose_visible(&consumer, view@);
+        session.observer_ready_monotonic(&obs, posted, view@);
+        session.consumer_head_ready_monotonic(&head, posted, view@);
+        let tracked mut first_budget = budget.split_for(&session, 2);
+        session.open_producer_call(&first, &obs, &first_budget, view@);
+        let tracked shared = session.shared.borrow();
+        let tracked ring = match &session.ring {
+            Some(r) => Some(r.borrow()),
+            None => None,
+        };
+        let tracked mut witness: LiveWitness<u64, crate::queues::TaggedSlot<u64>> = None;
+        let tracked mut writer = view;
+        let ghost entered = writer@;
+        let tracked reservation;
+        let tracked bound;
+        let tracked tail_read;
+    }
+    // SAFETY: The multi-producer queue uses a shared reservation protocol.
+    let claim = unsafe {
+        proof_with! {
+            Tracked(shared), Tracked(ring), Tracked(&obs.inner), Tracked(None), Tracked(None),
+            Tracked(&mut first_budget.inner), Tracked(&mut witness), Tracked(&mut writer)
+                => (Tracked(reservation), Tracked(bound), Tracked(tail_read), _)
+        }
+        core.mp_reserve::<true>(INCREMENT)
+    };
+    let (chunk, ticket) = match claim {
+        Reservation::Reserved { chunk, tail, .. } => (chunk, tail),
+        Reservation::Full => {
+            proof! { assert(false); }
+            return;
+        }
+    };
+    proof_decl! {
+        let tracked batch = reservation.tracked_unwrap();
+        let ghost p = batch.0.interval().2 / 2;
+        assert(batch.4.contains_key(p));
+        pending_position(
+            shared, create_open_invariant_credit(), batch.4.tracked_borrow(p),
+            Some(front.pub_receipt.tracked_borrow()),
+        );
+        session.reservation_budget_bound(
+            create_open_invariant_credit(), &head, &budget, tail_read.tracked_borrow(), entered,
+        );
+        assert(p == 1);
+        session.pending_chunk_order(
+            create_open_invariant_credit(), &consumer, entered, &head, &budget,
+            &front, 7u64, batch.4.tracked_borrow(1),
+        );
+        let ghost successor = batch.4[1].2.1@.0;
+        assert(batch.1@ == successor);
+        assert(front.generation() < successor);
+        let ghost reserved_at = writer@;
+        ThreadView::contains_trans(reserved_at, entered, posted);
+        session.observer_ready_monotonic(&obs, entered, reserved_at);
+        session.consumer_head_ready_monotonic(&head, entered, reserved_at);
+        consumer.mp_attached_later(entered, reserved_at);
+        view = writer;
+        let tracked second;
+    }
+    let accepted = {
+        proof_with! { Tracked(&session), Tracked(&obs), Tracked(&mut budget), Tracked(&mut view) => Tracked(second) }
+        peer.offer(22u64)
+    };
+    proof_decl! {
+        assert(accepted == Ok(()));
+        assert(session.published_offer(&second, 22u64));
+        ThreadView::contains_refl(view@);
+        session.visible_offer(&consumer, &second, 22u64, view@);
+        second.expose_visible(&consumer, view@);
+        pending_position(
+            shared, create_open_invariant_credit(), batch.4.tracked_borrow(1),
+            Some(second.pub_receipt.tracked_borrow()),
+        );
+        session.fifo_order_offer_offer(create_open_invariant_credit(), &front, 7u64, &second, 22u64);
+        session.consumer_head_ready_monotonic(&head, reserved_at, view@);
+        session.offer_position_budget_bound(
+            create_open_invariant_credit(), &head, &budget, &second, 22u64, view@,
+        );
+        assert(second.slot_position() == 2);
+        let ghost sent = view@;
+        consumer.mp_attached_later(reserved_at, sent);
+        ThreadView::contains_trans(sent, reserved_at, posted);
+        session.visible_offer(&consumer, &front, 7u64, sent);
+        let ghost held = consumer;
+    }
+    let seed = {
+        proof_with! { Tracked(&mut view), Tracked(Some(&front)) => (_, _, _, _, _) }
+        consumer.poll()
+    };
+    proof_decl! {
+        assert(seed == Some(7u64) && consumer.mp_consumed() == 1);
+        session.bind_same_consumer(&held, &consumer);
+        session.expose_consumer_publications(&consumer);
+        session.visible_offer(&consumer, &second, 22u64, view@);
+        let ghost before_peek = view@;
+        let ghost at_link = consumer;
+        let tracked peek;
+    }
+    {
+        let seen = {
+            proof_with! { Tracked(&mut view), Tracked(Some(&second)) => (_, _, Tracked(peek)) }
+            consumer.peek()
+        };
+        proof! {
+            if seen.is_some() {
+                let tracked pub_at = peek.tracked_borrow().publication(&at_link, before_peek, view@);
+                pending_position(
+                    shared, create_open_invariant_credit(), batch.4.tracked_borrow(1), Some(pub_at),
+                );
+                assert(false);
+            }
+            assert(seen.is_none() && peek.unwrap().unavailable());
+            assert(peek.unwrap().position() == Some(1int) && consumer.mp_consumed() == 1);
+        }
+    }
+    proof_decl! {
+        session.bind_same_consumer(&at_link, &consumer);
+        session.expose_consumer_publications(&consumer);
+        ThreadView::contains_trans(view@, before_peek, sent);
+        session.visible_offer(&consumer, &second, 22u64, view@);
+        let ghost before_poll = view@;
+        let ghost at_gap = consumer;
+        let tracked poll;
+    }
+    let taken = {
+        proof_with! { Tracked(&mut view), Tracked(Some(&second)) => (_, _, _, _, Tracked(poll)) }
+        consumer.poll()
+    };
+    proof_decl! {
+        if taken.is_some() {
+            let tracked pub_at = poll.tracked_borrow().publication(&at_gap, before_poll, view@);
+            pending_position(
+                shared, create_open_invariant_credit(), batch.4.tracked_borrow(1), Some(pub_at),
+            );
+            assert(false);
+        }
+        assert(taken.is_none() && poll.unwrap().unavailable());
+        assert(poll.unwrap().position() == Some(1int) && consumer.mp_consumed() == 1);
+        session.bind_same_consumer(&at_gap, &consumer);
+        let ghost before_drain = view@;
+        let ghost prior = consumer;
+        let tracked empty;
+        let tracked readings;
+        let tracked released;
+    }
+    let count = {
+        proof_with! {
+            Tracked(&mut view), Tracked(None)
+            => (_, _, _, Tracked(readings), Tracked(released), Tracked(empty))
+        }
+        consumer.drain(|_x: u64| {}, 2)
+    };
+    proof_decl! {
+        session.bind_same_consumer(&prior, &consumer);
+        if count > 0 {
+            let tracked d = readings.tracked_borrow(0);
+            session.bind_dequeue(&consumer, d);
+            session.expose_dequeued_publication(d);
+            pending_position(shared, create_open_invariant_credit(), batch.4.tracked_borrow(1), Some(&d.receipt));
+            assert(false);
+        }
+        assert(count == 0 && consumer.mp_consumed() == 1);
+        assert(empty.unwrap().position() == Some(1int) && released.unwrap().position() == 2);
+        ThreadView::contains_trans(view@, before_drain, before_poll);
+        ThreadView::contains_trans(view@, before_poll, sent);
+        let ghost after_drain = view@;
+        let tracked event;
+    }
+    // SAFETY: This producer still owns the entire single-slot reservation.
+    let posted = unsafe {
+        proof_with! { Tracked(shared), Tracked(batch), Tracked(&mut writer) => Tracked(event) }
+        core.mp_publish_offer(chunk, ticket, 11u64)
+    };
+    proof_decl! {
+        assert(posted == Ok(()));
+        ThreadView::contains_trans(writer@, reserved_at, entered);
+        ThreadView::contains_trans(writer@, reserved_at, shared.constant().base);
+        if obs.inner.anchor.is_some() {
+            ThreadView::contains_trans(writer@, reserved_at, obs.inner.anchor.unwrap().1@.0.observation().seen);
+        }
+        assert(event.auth.0.1@.1 == successor);
+        let tracked earlier = session.close_offer_call(
+            &obs, &first_budget, entered, writer@, Some(event), bound, tail_read, None, posted, 11u64,
+        );
+        assert(session.published_offer(&earlier, 11u64));
+        assert(earlier.slot_position() == 1 && earlier.generation() == successor);
+        ThreadView::join_contains(after_drain, writer@);
+        view = view.join(writer);
+        ThreadView::contains_trans(view@, after_drain, sent);
+        consumer.mp_attached_later(after_drain, view@);
+        session.visible_offer(&consumer, &earlier, 11u64, view@);
+        let ghost joined = view@;
+        let ghost resumed = consumer;
+    }
+    {
+        let seen = {
+            proof_with! { Tracked(&mut view), Tracked(Some(&earlier)) => (_, _, _) }
+            consumer.peek()
+        };
+        proof! {
+            assert(seen.is_some() && *seen->Some_0 == 11u64);
+            assert(consumer.mp_consumed() == 1);
+        }
+    }
+    proof_decl! {
+        session.bind_same_consumer(&resumed, &consumer);
+        ThreadView::contains_trans(view@, joined, sent);
+        ThreadView::contains_trans(view@, joined, writer@);
+        session.visible_offer(&consumer, &earlier, 11u64, view@);
+        session.visible_offer(&consumer, &second, 22u64, view@);
+        session.expose_consumer_publications(&consumer);
+        earlier.expose_visible(&consumer, view@);
+        let tracked borrowed = consumer.borrow_mp_held_receipt(view@);
+        authenticate_pub_unique(
+            shared, create_open_invariant_credit(), borrowed, earlier.pub_receipt.tracked_borrow(),
+        );
+        assert(borrowed.1@.1 == successor && borrowed.1@.3 == 11u64);
+        let tracked mut pubs = MpPublications::empty();
+        pubs.include(create_open_invariant_credit(), &consumer, &earlier, view@);
+        pubs.include(create_open_invariant_credit(), &consumer, &second, view@);
+        let ghost visible = view@;
+        let ghost after_peek = consumer;
+        let tracked receipts;
+        let ghost trace;
+        let tracked next;
+        let tracked miss;
+    }
+    let delivered_count = {
+        proof_with! {
+            Tracked(&mut view), Tracked(Some(&pubs))
+            => (_, Ghost(trace), _, Tracked(receipts), Tracked(next), Tracked(miss))
+        }
+        consumer.drain(|_x: u64| {}, 2)
+    };
+    proof! {
+        if delivered_count < 2 {
+            assert(pubs.visible(&after_peek, 1 + delivered_count as int, visible));
+            assert(false);
+        }
+        assert(delivered_count == 2 && consumer.mp_consumed() == 3);
+        assert(next.unwrap().position() == 6 && miss.is_none());
+        session.bind_same_consumer(&after_peek, &consumer);
+        let tracked a = receipts.tracked_borrow(0);
+        let tracked b = receipts.tracked_borrow(1);
+        session.bind_dequeue(&consumer, a);
+        session.bind_dequeue(&consumer, b);
+        session.dequeued_matches_offer(create_open_invariant_credit(), a, &earlier, 11u64);
+        session.dequeued_matches_offer(create_open_invariant_credit(), b, &second, 22u64);
+        assert(a.position() == 1 && b.position() == 2);
+        assert(a.generation() == successor && front.generation() < a.generation());
+        assert(trace.deliveries[0].1 == 11u64 && trace.deliveries[1].1 == 22u64);
+    }
+}
+
 /// Hold one input vector open across its reservations. A two-slot chunk
 /// grants one value per reservation. For two or more inputs a peer wins
 /// the second position with an offer or the next two with a fill.
