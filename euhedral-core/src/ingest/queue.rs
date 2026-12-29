@@ -128,6 +128,8 @@ impl QueueSource {
         }
         let entered = Leaving::new(&self.entries);
         entered.add(1);
+        #[cfg(test)]
+        tests::run_before_offer_hook();
         offer(&self.producer, frame)?;
         entered.keep();
         // A forced close does not wait for publishers: a frame queued as the sink closes is seen either by
@@ -299,12 +301,18 @@ impl QueueSource {
         panicked: &mut Option<Box<dyn Any + Send>>,
     ) {
         let removed = Leaving::new(&self.entries);
-        consumer.drain_all(|frame| {
+        let deliver = |frame| {
             removed.add(1);
             if let Err(panic) = panic::catch_unwind(AssertUnwindSafe(|| consume(frame))) {
                 panicked.get_or_insert(panic);
             }
-        });
+        };
+        #[cfg(test)]
+        if let Some(visible) = tests::discard_visible_prefix() {
+            consumer.drain_while(deliver, |_| false, visible);
+            return;
+        }
+        consumer.drain_all(deliver);
     }
 
     /// Drops every queued frame plainly. A drain that holds the queue drops them when it lets go,
@@ -677,7 +685,7 @@ impl IngestSink for QueueIngestSink {
 
 #[cfg(test)]
 #[path = "../../tests/unit/ingest/queue.rs"]
-mod tests;
+pub(super) mod tests;
 
 #[cfg(test)]
 #[path = "../../tests/unit/ingest/queue/race.rs"]
