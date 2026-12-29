@@ -78,6 +78,13 @@ struct ScopeEntry {
     id: usize,
 }
 
+// Scope entries expose no mutable state. Their private borrows end before caller code runs.
+#[cfg(debug_assertions)]
+impl std::panic::UnwindSafe for ScopeEntry {}
+
+#[cfg(debug_assertions)]
+impl std::panic::RefUnwindSafe for ScopeEntry {}
+
 #[cfg(debug_assertions)]
 impl ScopeEntry {
     fn open(hot: bool) -> Self {
