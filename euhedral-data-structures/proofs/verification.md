@@ -17,8 +17,9 @@ REAL_CARGO="$(command -v cargo)" CARGO="$PWD/scripts/verus/route_vir.py" \
 ```
 
 One release build produces two kinds of evidence. The console log gives
-the number of functions verified in each crate. The verifier's intermediate
-representation (VIR) records what happened to each function. Calling
+the verification count for each crate. The verifier's intermediate
+representation (VIR) identifies declarations, bodies and their source
+locations. The solver reports aggregate results for each crate. Calling
 `cargo-verus` directly lets the [Cargo wrapper](../../scripts/verus/route_vir.py)
 give each crate a separate log directory.
 
@@ -36,8 +37,12 @@ python3 -I scripts/verus/vir_trust.py "$work/vir"
 
 The first audit requires a positive verification count and zero errors
 for each crate. It also rejects diagnostics about automatically selected
-quantifier triggers. The second checks coverage of the files labeled
-`proven` and flags unchecked bodies and assumptions.
+quantifier triggers. The second matches supported named definitions and
+method macro invocations in active `proven` sources against their VIR
+bodies. It also flags unchecked bodies and assumptions outside the
+[allowed cases](../../docs/verus/trust-checks.md#release-coverage).
+Only Verus checks the proof obligations. Neither audit judges whether
+a specification captures the intended behavior.
 
 ## Check the proof boundaries
 

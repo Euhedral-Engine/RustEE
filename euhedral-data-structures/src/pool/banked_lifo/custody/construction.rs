@@ -162,11 +162,11 @@ impl BankedLifo {
     ) -> Result<Self, StorageError> {
         proof_decl! {
             let tracked (Tracked(budget), Tracked(mut charges)) = epoch_charges::Instance::new(epoch_count as int);
-            let tracked (Tracked(catalog), Tracked(actors), Tracked(raw_rights), _, _, Tracked(parked), Tracked(enrolled), Tracked(heads), Tracked(raw_census), Tracked(private_count), _) =
+            let tracked (Tracked(catalog), Tracked(actors), Tracked(raw_rights), _, _, Tracked(parked), Tracked(enrolled), Tracked(heads), _, _, Tracked(raw_census), Tracked(private_count), _, _, _, Tracked(orders), Tracked(private_order), _, _) =
                 SlotActorCatalog::new(capacity, head_count);
-            let tracked backing = BackingPred::initialize(budget.id(), super::super::trusted::startup::backing_namespace(record_ns, epoch_ns),
+            let tracked (backing, debt_start) = BackingPred::initialize(budget.id(), super::super::trusted::startup::backing_namespace(record_ns, epoch_ns),
                 catalog.clone(), raw_census, enrolled);
-            let tracked head_start = RosterStartup::new(heads, parked, private_count, catalog.clone());
+            let tracked head_start = RosterStartup::new(heads, parked, private_count, catalog.clone(), orders.into_map(), private_order);
             let tracked (Tracked(epoch_ids), Tracked(epoch_unstarted), _) = IdStart::Instance::new();
             let tracked epoch_permit = epoch_unstarted.tracked_unwrap();
             let ghost epoch_registry = epoch_ids.id();
@@ -215,7 +215,7 @@ impl BankedLifo {
         }
         let links = linked.unwrap();
         proof_decl! {
-            let tracked debts = DebtCustody::initialize(free_records.start_id(), backing.constant().1, debt_ns);
+            let tracked debts = DebtCustody::initialize(free_records.start_id(), backing.constant().1, debt_ns, debt_start);
         }
         let lifo = verus_exec_expr! { Self {
             encoding,
@@ -269,8 +269,11 @@ impl BankedLifo {
             head.started(self, built@.1@, owners, link_ns, head_ns, epoch_ns, full),
             final(rosters).unbound(), final(rosters).catalog() == self.slot_actor_id(),
             final(rosters).pending() == old(rosters).pending().remove(ordinal),
+            final(rosters).access_state().order(ordinal).len() == if full { self.capacity() as nat } else { 0nat },
+            forall|i: int| 0 <= i < final(rosters).access_state().order(ordinal).len() ==>
+                #[trigger] final(rosters).access_state().order(ordinal)[i] == i,
             old(rosters).access_state().advanced(final(rosters).access_state(), ordinal,
-                if full { self.capacity() as nat } else { 0nat }),
+                if full { self.capacity() as int } else { 0int }),
             head.actor_ordinal() == ordinal,
             built@.2@.bound(self.slot_actor_id(), ordinal, head.selector_identity().1,
                 if full { self.capacity() as nat } else { 0nat }),

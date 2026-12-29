@@ -600,6 +600,52 @@ impl<const CLASSES: usize> SizeClassPool<CLASSES> {
         &&& startup.initial_access().starts(self.vault_id(), self.slot_actor_id(), max_entries as nat, CLASSES as nat)
     }
 
+    pub closed spec fn has_default_startup(&self) -> bool {
+        &&& self.slots() == Self::DEFAULT_MAX_ENTRIES
+        &&& self.default_startup@.is_some()
+        &&& {
+            let start = self.default_startup@.unwrap();
+            self.started(Self::DEFAULT_MAX_ENTRIES, 0, start.0@, start.1)
+        }
+    }
+
+    pub proof fn take_default_startup(tracked &mut self) -> (tracked start: (ViewSeen, SizeClassPoolInitial))
+        requires old(self).has_default_startup(),
+        ensures
+            !final(self).has_default_startup(),
+            final(self).started(Self::DEFAULT_MAX_ENTRIES, 0, start.0@, start.1),
+            final(self).slots() == Self::DEFAULT_MAX_ENTRIES,
+    {
+        let ghost before = *self;
+        let tracked start = self.default_startup.borrow_mut().tracked_take();
+        self.preserve_default_startup(before, start.0@, start.1);
+        start
+    }
+
+    pub(super) proof fn preserve_default_startup(
+        &self, prior: Self, view: ThreadView, startup: SizeClassPoolInitial,
+    )
+        requires
+            prior.started(Self::DEFAULT_MAX_ENTRIES, 0, view, startup),
+            self.heads == prior.heads, self.lifo == prior.lifo,
+            self.slots == prior.slots, self.vault == prior.vault,
+        ensures
+            self.started(Self::DEFAULT_MAX_ENTRIES, 0, view, startup),
+            self.slots() == Self::DEFAULT_MAX_ENTRIES,
+            self.default_startup@.is_some() && self.default_startup@.unwrap().0@ == view
+                && self.default_startup@.unwrap().1 == startup ==> self.has_default_startup(),
+    {
+        assert forall|i: nat| i < CLASSES implies #[trigger] self.class_head_ready(i, 0) by {
+            assert(prior.class_head_ready(i, 0));
+        };
+        assert forall|i: nat| i < CLASSES implies #[trigger] self.class_starts_empty(i, 0, view, startup) by {
+            assert(prior.class_starts_empty(i, 0, view, startup));
+        };
+        assert forall|i: nat| i < CLASSES implies #[trigger] self.class_record_operations_ready(i, startup) by {
+            assert(prior.class_record_operations_ready(i, startup));
+        };
+    }
+
     /// Projects readiness and initial access facts from `started`.
     pub proof fn project_started(
         &self, max_entries: usize, base: int, view: ThreadView, startup: SizeClassPoolInitial,
@@ -657,6 +703,8 @@ impl<const CLASSES: usize> SizeClassPool<CLASSES> {
             self.slots.slot_actor_id() == self.slot_actor_id(),
             self.head_at(class).uses(&self.lifo, class_link_namespace(base)),
             self.head_at(class).actor_ordinal() == class,
+            self.head_at(class).cohort_namespace() == base + 8,
+            self.vault@.history_id() == self.vault_id(),
             self.head_at(class).record_operations_ready(&self.lifo, startup.banked()),
             self.head_at(class).census_ready(&self.lifo, startup.actor_census()),
             self.head_at(class).inline_visible(startup.head_view(class)),
@@ -956,6 +1004,7 @@ impl<const CLASSES: usize> SizeClassPool<CLASSES> {
                 lifo,
                 slots,
                 vault: Tracked(vault),
+                default_startup: Tracked(None),
             }
         };
         proof_decl! {

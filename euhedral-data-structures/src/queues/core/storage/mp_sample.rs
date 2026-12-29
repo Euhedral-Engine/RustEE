@@ -15,7 +15,7 @@ use crate::queues::chunk::raw_owner::ChunkLease;
 use crate::queues::sp_access::verus::ResizeClaim;
 #[cfg(verus_keep_ghost)]
 use crate::queues::sp_access::verus::multi_producer::cycle_budget::{
-    CycleBudgetTok, budget_count, budget_id,
+    CycleBudgetTok, budget_count, budget_id, obs_floor,
 };
 #[cfg(verus_keep_ghost)]
 use crate::queues::sp_access::verus::multi_producer::live::{
@@ -208,6 +208,8 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                 Some((tail, epoch, chunk)) => {
                     let s = sample@.unwrap();
                     &&& shared.constant().sample_ready(s, *obs, final(view)@)
+                    &&& s.tail.1@.0.observation().seen.contains(old(view)@)
+                    &&& s.tail.1@.1 - obs_floor(obs.token) < crate::queues::verus::sp_credit::TICKET_PERIOD
                     &&& tail == s.tail.1@.0.observation().ticket
                     &&& epoch == s.epoch.1@.0.observation().ticket
                     &&& chunk == s.chunk.1@.1
@@ -295,7 +297,8 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             shared.constant().sample_ready(sample, *obs, old(view)@),
             self.tail_counter().loc() == shared.constant().words.tail(),
             budget_id(*old(budget)) == shared.constant().cycle.id(),
-            budget_count(*old(budget)) >= wanted as nat,
+            budget_count(*old(budget)) >= wanted as nat
+                || !SINGLE && sample.epoch.1@.1 - sample.tail.1@.1 <= budget_count(*old(budget)) as int,
             chunk == sample.chunk.1@.1,
             tail == sample.tail.1@.0.observation().ticket,
             limit == sample.epoch.1@.0.observation().ticket,
@@ -314,6 +317,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                 Some((pointer, start, count)) => {
                     &&& pointer == chunk && start == tail
                     &&& 0 < count <= wanted && count % 2 == 0
+                    &&& !SINGLE ==> count <= sample.epoch.1@.1 - sample.tail.1@.1
                     &&& count == if SINGLE {
                         INCREMENT
                     } else if wanted < vstd::wrapping::i64_specs::wrapping_sub(limit, tail) {
@@ -378,6 +382,13 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                     proof_with! { |= (Tracked(None), Tracked(None), Tracked(None), Ghost(None)) }
                     None
                 };
+            }
+            proof_decl! {
+                if sample.epoch.1@.1 - sample.tail.1@.1 <= i64::MAX {
+                    crate::queues::verus::sp_credit::exact_ticket_distance(
+                        tail, limit, sample.tail.1@.1, sample.epoch.1@.1,
+                    );
+                }
             }
             mp_min_count(wanted, room)
         };

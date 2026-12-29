@@ -59,8 +59,13 @@ observers, and cycle budgets in `PartitionedMpAccess` (paired with
 two counter units per in-range offer and leaving all budgets untouched on
 out-of-bounds offers. Multi-consumer peeks forward the caller's `FnOnce`
 callback directly via `Consumer::peek_with` and `Consumer::peek_with_inner`,
-preserving non-`Copy` callbacks unchanged across empty partitions and proving
-`call_ensures` on any returned result.
+preserving non-`Copy` callbacks unchanged across misses. The callback runs on
+the actual item at the winning position. Each visit records the publication and
+release view on a hit, or distinguishes an unavailable front from a refused
+claim on a miss. An exclusive checkout rules out a refused claim. It keeps
+each acquired position unchanged and returns untouched rights for the remaining
+partitions. Without that checkout, another consumer can take the observed item
+before the next call.
 
 Each drain visit consumes only the available FIFO prefix of that partition.
 An unpublished front item, a matching stop item, or a busy multi-consumer
@@ -68,57 +73,113 @@ role can end the visit and leave budget for later partitions.
 
 A [targeted drain](../../src/queues/partitioned/targeted.rs) records the actual
 consumer, requested budget, and callback arguments sent to that consumer.
-Poll records each attempt and returns the first successful result. A poll
-request is created only for an in-range partition and consumed by its poll. Checked
-poll, peek, clear, and targeted drain calls refuse an absent partition before
-dispatch. A poll or peek can miss a partition whose front slot is still
-unpublished. A multi-consumer attempt can also miss a busy partition.
-A queue-wide single-consumer peek checks in order and reads again
-from the first partition that reported a value. A multi-consumer peek passes
-the supplied callback forward unchanged across misses. Queue-wide drains,
+Poll, peek, clear, and targeted drain calls refuse an absent partition before
+dispatch.
+
+A successful single-producer offer advances just the selected writer.
+The next offer there uses the next ticket in the same publication registry.
+A missing index leaves every writer unchanged.
+
+A poll scan stops at its first hit. Each [visit](../../src/queues/verus/partitioned.rs)
+identifies the partition's consumer, its position if acquired, and the views
+before and after the operation. A hit carries the actual item and its publication
+release. A miss carries either the observation of a vacant front slot or a
+refused multi-consumer claim. A single consumer keeps its publication registry and advances its cursor
+exactly once on a hit. A miss leaves the position unchanged. The scan leaves every unvisited
+handle unchanged. When a caller supplies a visible multi-producer publication
+for an acquired position, the poll must return that item. A later publication
+in the same partition cannot satisfy a gap at the front.
+
+By default a multi-consumer poll can compete for each claim. At construction
+a verified caller can instead keep the exclusive rights for all partitions.
+The rights start at position zero. A clone or a fresh consumer of the same
+queue can use them only with the corresponding map. A poll with those rights
+cannot lose a claim. A miss preserves that position, a hit advances it by one,
+and unvisited rights are returned unchanged. A caller may relinquish the
+exclusive rights and use the resulting shared passes for later polls.
+
+A peek can also miss an unpublished slot or a busy consumer claim.
+A single consumer joins the caller's view with its checkout view at each
+visited partition. A queue-wide peek checks the partitions in order and
+borrows the first available item a second time. Both reads observe the
+same position and value. The cursor stays at that position, and the
+checkout view covers the publication. A later poll can use the retained
+single-writer ticket or the multi-producer release from that read even
+after the producer's receipt is gone.
+
+A multi-consumer peek passes the supplied callback forward unchanged across misses. Queue-wide drains,
 polls and peeks can move to another partition after a miss while preserving
 FIFO in each partition.
 
-Queue-wide size is a saturating sum of sampled partition sizes. At rest it
-counts items up to that limit when each partition is within its
-[idle-size bounds](sizing-and-indexing.md#idle-queue-size). During concurrent activity, the samples can
-come from different times, and a nonzero sample can include an unpublished
-reservation. The emptiness report checks whether each size estimate is zero.
-The pool limit a partition reports is a proven read of the limit its recycler
-stores, which the constructors set to the requested value.
-The sampled queue and value pairs are ghost values that the verified loop
-builds from what the concurrent queue's sampling functions return, but a
-verified body can build such a pair itself, so the proof does not yet rule out
-a size or emptiness answer that never read a partition. This stays open: a
-queue reference without a role holds no right to read the counters, so no
-sample can be created from one until a shared invariant covers them.
+For size and emptiness queries, each visited partition contributes its head and tail observations
+and the view after both loads. The next visit starts in that view. A
+targeted query outside the configured range leaves the view unchanged.
+The total saturates at the largest `u64`, and an emptiness scan stops
+at the first nonzero sample. With activity on other threads these samples
+can describe different moments, even within one partition. A nonzero
+sample can include an unpublished reservation.
+
+A caller that holds [idle positions](sizing-and-indexing.md#idle-queue-size) within
+the distance bound for every partition gets the exact count at each
+visit. The aggregate is the same saturating sum of those counts. A
+targeted query needs evidence only for its selected partition. At startup
+the unspent reservation budgets suffice for the multi-producer queues.
+After an offer, the receipt names the actual publication, start view
+and completion view. The caller can combine that receipt with the
+selected single reader and the remaining reservation budget.
+
+The pool limit a partition reports is the value its recycler stores.
+The constructor sets that value to the requested limit.
+
 Readiness decisions in poll, peek and
 drain come from the selected consumer's actual operation.
 
-Single-consumer clear records a clear of every configured partition in order.
+A single consumer clears each partition in index order. Each
+[receipt](../../src/queues/verus/cleared.rs) records the discarded FIFO
+prefix and the observation that stopped it. The next partition inherits
+the previous view, and the final checkout covers all discarded releases.
+A [three-partition caller](../../tests/unit/partitioned_queue_client.rs)
+passes the release of an offer to the middle queue. Its retained producer
+credits bound the discarded counts to zero, one and zero. The middle
+receipt identifies the offered item.
+
+A [targeted call](../../tests/unit/queues/partitioned/clear.rs) leaves
+every other consumer unchanged. An absent index leaves even the checkout
+view unchanged. The single-writer example holds the writer across a
+targeted clear and matches the two discarded tickets on opposite sides
+of a link.
+
 Multi-consumer clear [claims the partitions in order](../../src/queues/queue/consumer_claims.rs).
-It can start clearing only after acquiring every requested claim. On a
-refusal, the guard releases precisely the acquired prefix without dispatching
-a clear. The guard also releases those claims during unwinding. Its
-[concurrent boundary](../../src/queues/queue/consumer_claims/trusted.rs) supplies
-the [native release right](concurrent-consumers.md) from a successful
-atomic acquisition. It associates that right with the partition, releases
-it through the native claim, and drains one queue under its exclusive claim. The
-proof records release and discard at those operations and checks their
-complete ordered sequences. Acquisition stores each claim in the guard as
-it succeeds. Normal completion and refusal explicitly release through the
-same checked routine used by Drop. A discard requires a full claim set.
-The multi-consumer receipt ties every release to the acquired timestamp
-of that flag. The checked store observes it as the latest locked write.
-A later use of the same flag cannot supply the release for an earlier claim.
-Before dispatch, a clear names the destination history, its next event index
-and whether it covers one or all partitions. Recording that event consumes
-the receipt's append permission. The caller retains the drain or refusal
-evidence. An individual clear also requires membership in the history.
-The underlying multi-consumer discard and unwind dispatch remain trusted in
-[the consumer-claim boundary](../../src/queues/queue/consumer_claims/trusted.rs).
-Single consumers hold no claim and prove `clear_single` directly through
-`Consumer::clear`.
+The guard retains the original reader position of every successful claim.
+If a later claim fails, it releases just the acquired prefix. Each release
+returns exactly the position acquired on that partition. The caller can
+check this equality even with a nonempty prefix and no discarded items.
+
+After all claims succeed, the guard drains one [FIFO prefix](../../src/queues/verus/cleared.rs)
+per partition. Its first position is the acquired head and its end is the
+position returned by the release. The checked release store observes the
+acquisition timestamp as the latest locked write on that flag. A later use
+of the same flag cannot supply the release for an earlier claim. The
+[claim adapter](../../src/queues/queue/consumer_claims/trusted.rs) checks the
+callback through the core drain. Normal completion and refusal release
+explicitly. The native one-element slice, empty guard disposal and dispatch
+of the destructor on unwind remain trusted.
+
+An exclusive reservation for each partition rules out a failed claim.
+A caller may use that map with a clone and recover each reservation at its
+own next position. A targeted clear consumes only the selected reservation.
+An absent index returns it unchanged. A [two-partition caller](../../tests/unit/partitioned_queue_client.rs)
+uses a visible multi-producer publication to force the discard on one
+partition while the other releases at zero. A [single-producer caller](../../tests/unit/queues/partitioned/clear.rs)
+holds the selected writer stationary across a clear and checks both items
+across a link.
+
+Before dispatch, a clear names its destination history, the next event
+index and whether it covers one or all partitions. Recording that event
+consumes this receipt's append permission. The caller retains the drain
+or refusal evidence. An individual clear also requires membership in the
+history. These receipts describe the recorded attempt. They do not count
+independent attempts made through other shared handles.
 
 Each concurrent offer proves it returns a refused item intact and succeeds on
 every in-range unbounded partition (yielding an `SpscEnqueue` or

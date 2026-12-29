@@ -64,6 +64,7 @@ impl QueueWord {
             },
         ensures
             shared.constant().tail_read_ok(receipt@, *obs),
+            receipt@.1@.1 - obs_floor(obs.token) < TICKET_PERIOD,
             receipt@.1@.0.observation().ticket == value,
             receipt@.1@.0.observation().seen == final(view)@,
             final(view)@.contains(old(view)@),
@@ -101,6 +102,10 @@ impl QueueWord {
                     state.tails@.positions_cover(state.tail);
                     assert(state.tail.hist().contains_timestamp(read.timestamp));
                     assert(state.tails@.positions().contains_key(read.timestamp));
+                    assert(read.timestamp <= state.tails@.tip());
+                    if read.timestamp < state.tails@.tip() {
+                        assert(state.tails@.positions()[read.timestamp] < state.tails@.positions()[state.tails@.tip()]);
+                    }
                     if value & RESIZING == 0 {
                         coherent_tail_even(
                             state.tails@, state.tail, state.epochs@, state.epoch,

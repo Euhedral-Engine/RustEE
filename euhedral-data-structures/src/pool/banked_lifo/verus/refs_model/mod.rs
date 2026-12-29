@@ -33,7 +33,11 @@ euhedral_weak_memory::objective_tokens!(ref_model {
     zero,
     root_candidates,
     debt_drafts,
+    unpaid,
+    account_births,
+    acknowledged,
     escrow_rights,
+    converted,
     rejections,
     coverage_updates,
     retired
@@ -49,6 +53,7 @@ verus! {
 broadcast use {group_multiset_axioms, group_view_history, group_thread_view_axioms};
 
 pub ghost struct RefState {
+    pub paid: bool,
     pub region: RefRegion,
     pub count: nat,
     pub start_view: ThreadView,
@@ -276,8 +281,16 @@ tokenized_state_machine! {
             pub root_candidates: Map<nat, RecordPublication>,
             #[sharding(map)]
             pub debt_drafts: Map<nat, RecordPublication>,
+            #[sharding(set)]
+            pub unpaid: Set<nat>,
+            #[sharding(set)]
+            pub account_births: Set<nat>,
+            #[sharding(persistent_set)]
+            pub acknowledged: Set<nat>,
             #[sharding(map)]
             pub escrow_rights: Map<nat, ()>,
+            #[sharding(persistent_set)]
+            pub converted: Set<nat>,
             #[sharding(map)]
             pub rejections: Map<nat, RejectedCoverage>,
             #[sharding(map)]
@@ -290,6 +303,15 @@ tokenized_state_machine! {
             pub exchanges: Map<nat, DebtResult>,
             #[sharding(persistent_set)]
             pub retired: Set<(nat, bool)>,
+        }
+
+        #[invariant]
+        pub fn payment_status(&self) -> bool {
+            &&& self.unpaid.disjoint(self.acknowledged)
+            &&& forall|birth: nat| #[trigger] self.account_births.contains(birth) ==> birth <= self.state.region.first
+            &&& forall|birth: nat| #[trigger] self.unpaid.contains(birth) ==> birth <= self.state.region.first
+            &&& forall|birth: nat| #[trigger] self.acknowledged.contains(birth) ==> birth <= self.state.region.first
+            &&& self.state.paid ==> self.acknowledged.contains(self.state.region.first)
         }
 
         #[invariant]
@@ -401,6 +423,8 @@ tokenized_state_machine! {
 
         #[invariant]
         pub fn unused_escrow(&self) -> bool {
+            &&& forall|birth: nat| #[trigger] self.converted.contains(birth)
+                ==> birth <= self.state.region.first && !self.escrow_rights.dom().contains(birth)
             &&& forall|at: nat| #[trigger] self.escrow_rights.dom().contains(at) ==> at <= self.state.region.first
             &&& self.escrow_rights.dom().contains(self.state.region.first) ==> !self.state.escrowed
             &&& forall|birth: nat| #[trigger] self.rejections.dom().contains(birth) ==>
@@ -451,8 +475,9 @@ tokenized_state_machine! {
                 init record = record;
                 init state = RefState { region: RefRegion { first, last: first }, count: 0, start_view: view, lease: None, publication: None, units: Multiset::empty(), taking_debt: None, attempts: Map::empty(),
                     birth_count: 0, raw: Map::empty(), raw_units: Map::empty(), escrowed: false, rejected: false,
-                    zero_rejection: None, coverage_updated: None };
+                    paid: false, zero_rejection: None, coverage_updated: None };
                 init escrow_rights = Map::empty();
+                init converted = Set::empty();
                 init rejections = Map::empty();
                 init coverage_updates = Map::empty();
                 init raw_rights = Map::empty();
@@ -462,6 +487,9 @@ tokenized_state_machine! {
                 init publications = Map::empty();
                 init root_candidates = Map::empty();
                 init debt_drafts = Map::empty();
+                init unpaid = Set::empty();
+                init account_births = Set::empty();
+                init acknowledged = Set::empty();
                 init consumed = Map::empty();
                 init exchanges = Map::empty();
                 init retired = Set::empty();
@@ -482,12 +510,14 @@ tokenized_state_machine! {
                 add publications (union)= [at => made];
                 add root_candidates += [at => made];
                 add debt_drafts += [at => made];
+                add unpaid += set { at };
+                add account_births += set { at };
                 add escrow_rights += [at => ()];
                 update state = RefState {
                     region: RefRegion { first: at, last: at }, count, start_view: message,
                     lease: Some(lease), publication: Some(made), units: introduced, taking_debt: None, attempts: pre.state.attempts,
                     birth_count: count, raw: Map::empty(), raw_units: Map::empty(), escrowed: false, rejected: false,
-                    zero_rejection: None, coverage_updated: None,
+                    paid: false, zero_rejection: None, coverage_updated: None,
                 };
             }
         }
@@ -506,6 +536,14 @@ tokenized_state_machine! {
                     range_set_properties(0nat, pre.slot_catalog.1 as nat);
                     lemma_len_subset(pre.state.raw.dom(), range);
                 };
+            }
+        }
+
+        property! {
+            unused_not_converted(birth: nat) {
+                have escrow_rights >= [birth => ()];
+                have converted >= set { birth };
+                assert(false);
             }
         }
 
@@ -616,6 +654,7 @@ tokenized_state_machine! {
                 require(pre.state.raw.dom().contains(actor) && unit.raw == Some(actor));
                 require(unit.birth == pre.state.region.first);
                 remove escrow_rights -= [unit.birth => ()];
+                add converted (union)= set { unit.birth };
                 withdraw raw_rights -= [actor => pre.state.raw[actor]];
                 remove refs -= { unit };
                 let released = RefUnit { raw: None, ..unit };
@@ -670,7 +709,7 @@ tokenized_state_machine! {
                     region, count: 0, start_view: message, lease: None, publication: None,
                     units: Multiset::empty(), taking_debt: None, attempts: pre.state.attempts,
                     birth_count: 0, raw: Map::empty(), raw_units: Map::empty(), escrowed: false, rejected: false,
-                    zero_rejection, coverage_updated: None,
+                    paid: false, zero_rejection, coverage_updated: None,
                 };
             }
         }
@@ -748,6 +787,40 @@ tokenized_state_machine! {
                     ..pre.state
                 };
             }
+        }
+
+        transition! {
+            acknowledge(birth: nat, call: nat, winner: DebtResult) {
+                have exchanges >= [call => winner];
+                require(winner.birth == birth && winner.value != NO_DEBT as u64);
+                require(pre.state.region.first == birth);
+                remove unpaid -= set { birth };
+                add acknowledged (union)= set { birth };
+                update state = RefState { paid: true, ..pre.state };
+            }
+        }
+
+        transition! {
+            observe_acknowledgment(birth: nat) {
+                require(pre.state.region.first == birth && pre.state.paid);
+                add acknowledged (union)= set { birth };
+            }
+        }
+
+        property! {
+            excludes_unpaid(birth: nat) {
+                have unpaid >= set { birth };
+                have acknowledged >= set { birth };
+                assert(false);
+            }
+        }
+
+        #[inductive(acknowledge)]
+        fn acknowledge_inductive(pre: Self, post: Self, birth: nat, call: nat, winner: DebtResult) {}
+
+        #[inductive(observe_acknowledgment)]
+        fn observe_acknowledgment_inductive(pre: Self, post: Self, birth: nat) {
+            assert(post.acknowledged =~= pre.acknowledged);
         }
 
         property! {
@@ -995,7 +1068,7 @@ impl ZeroReferenceCount {
         requires
             old(self).can_return(occupation, Some(old(backing).0.id())),
             BackingPred::well_formed(*old(backing), old(backing).0.id()),
-            sample.instance_id() == occupation.inventory, sample.value().valid(),
+            sample.key() == sample.value().revision, sample.instance_id() == occupation.inventory, sample.value().valid(),
             sample.value().changed_birth == Some(occupation.birth),
             sample.value().change.is_some() && sample.value().change.unwrap().available,
             sample.value().change.unwrap().index() == occupation.index,
@@ -1006,9 +1079,9 @@ impl ZeroReferenceCount {
             final(self).retirement_returned.is_some() == old(self).receipt.value().2.is_some(),
             pin.is_some() == old(self).rejected_birth().is_some(),
             pin.is_some() ==> old(self).idle_final_right(pin.unwrap()),
-            final(backing).1.1.1.value() == if pin.is_some() {
-                old(backing).1.1.1.value().remove(pin.unwrap().key())
-            } else { old(backing).1.1.1.value() },
+            final(backing).1.1.1.0.value() == if pin.is_some() {
+                old(backing).1.1.1.0.value().remove(pin.unwrap().key())
+            } else { old(backing).1.1.1.0.value() },
             final(self).retirement_returned.is_some() ==> {
                 let returned = final(self).retirement_returned.unwrap();
                 &&& returned.instance_id() == old(backing).0.id()
@@ -1030,9 +1103,14 @@ impl ZeroReferenceCount {
                 &mut backing.1.0, row, inventory_return);
             let lane = row.value().lane();
             let actor = pin.key();
-            backing.1.1.0.0.observed_raw_lane(actor, Some(lane), &pin, &backing.1.1.1);
+            backing.1.1.0.0.observed_raw_lane(actor, Some(lane), &pin, &backing.1.1.1.0);
             assert(census.1.get(actor) == Some(lane));
-            let tracked idle = backing.1.1.0.0.finish_raw_pin(actor, lane, pin, &mut backing.1.1.1);
+            let prior = BackingPred::raw_accounts(*backing);
+            let tracked idle = backing.1.1.0.0.finish_raw_pin(actor, lane, pin, &mut backing.1.1.1.0);
+            let ghost slot = Ghost(lane.occupation);
+            backing.1.1.1.1.1.tracked_insert(slot, sample.clone());
+            prior.returned(BackingPred::lane_accounts(*backing), actor, slot, *sample);
+            BackingPred::restore_raw(*backing);
             let next = BackingPred::rejected_census(*backing);
             assert(next.0.remove(row.key()) =~= census.0.remove(row.key()));
             assert(next.1.remove(idle.key()) =~= census.1.remove(idle.key()));
@@ -1064,7 +1142,32 @@ impl ZeroReferenceCount {
 }
 
 pub(in crate::pool::banked_lifo) type RootPublication = ref_model::root_candidates;
-pub(in crate::pool::banked_lifo) type DebtDraft = ref_model::debt_drafts;
+/// Keep the original draft permanently in custody. The second right
+/// leaves with the first exchange that takes this birth's obligation.
+pub tracked struct DebtDraft {
+    pub tracked original: ref_model::debt_drafts,
+    pub tracked ticket: ref_model::unpaid,
+}
+
+impl DebtDraft {
+    pub open spec fn key(self) -> nat { self.original.key() }
+    pub open spec fn instance_id(self) -> InstanceId { self.original.instance_id() }
+    pub open spec fn value(self) -> RecordPublication { self.original.value() }
+    pub open spec fn paired(self) -> bool {
+        self.ticket.instance_id() == self.instance_id() && self.ticket.element() == self.key()
+    }
+}
+
+pub tracked struct DebtAcknowledgment {
+    pub tracked model: ref_model::Instance,
+    pub tracked paid: ref_model::acknowledged,
+}
+
+impl DebtAcknowledgment {
+    pub open spec fn matches(self, key: (InstanceId, nat)) -> bool {
+        self.model.id() == key.0 && self.paid.instance_id() == key.0 && self.paid.element() == key.1
+    }
+}
 pub(in crate::pool::banked_lifo) type EscrowRight = ref_model::escrow_rights;
 pub type RejectedBirth = ref_model::rejections;
 pub type CoverageUpdate = ref_model::coverage_updates;

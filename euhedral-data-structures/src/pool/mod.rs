@@ -13,6 +13,8 @@ mod capacity;
 mod free_index_public_clients;
 pub mod free_index_stack;
 mod object;
+#[path = "../../tests/unit/pool/object/public_clients.rs"]
+mod object_public_clients;
 mod pooled;
 mod queue_boundary;
 mod recycler;

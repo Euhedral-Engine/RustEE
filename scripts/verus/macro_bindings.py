@@ -114,7 +114,7 @@ def crate_externs(text):
 
 
 def source_macro_calls(text, module, outer_rules=(), externs=()):
-    """Yield active, canonically bound macro items and the source span of a simple generic machine."""
+    """Yield active, canonically bound macro items and the source span of a supported state machine."""
     text = text.removeprefix("\ufeff")
     offsets = []
     tokens = list(source_tokens(text, offsets))
@@ -156,13 +156,15 @@ def source_macro_calls(text, module, outer_rules=(), externs=()):
             elif kind == "macro" and body not in wrappers and (macro := bindings.resolve(name)):
                 first, end = body
                 span = None
-                if (
-                    macro == "tokenized_state_machine" and first + 5 < end
+                simple = first + 2 < end and tokens[first + 1] == "{" and ends[first + 1] == end - 1
+                generic = (
+                    first + 5 < end
                     and tokens[first + 1] == "<" and IDENTIFIER.fullmatch(tokens[first + 2])
                     and tokens[first] != "_" and tokens[first + 2] != "_"
                     and tokens[first + 3:first + 5] == [">", "{"]
                     and ends[first + 4] == end - 1
-                ):
+                )
+                if macro == "tokenized_state_machine" and (simple or generic):
                     # The compiler spans the complete call from the first path token through the closing delimiter.
                     span = f"{location(offsets[macro_starts[first]])}: {location(offsets[end] + 1)}"
                 yield owner, macro, tokens[first:min(first + 2, end)], span

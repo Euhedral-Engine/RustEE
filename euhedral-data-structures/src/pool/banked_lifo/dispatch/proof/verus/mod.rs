@@ -17,6 +17,7 @@ use vstd::set_lib::range_set_properties;
 use vstd::tokens::InstanceId;
 
 pub(in crate::pool) mod attachment;
+pub(in crate::pool) mod progress;
 
 verus! {
 

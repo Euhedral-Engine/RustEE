@@ -84,6 +84,29 @@ impl<T, P: Role, S: SlotStorage<T>> PartitionedProducer<T, P, S> {
     {}
 }
 
+impl<T, S: SlotStorage<T>> PartitionedProducer<T, Single, S> {
+    /// Only the selected writer can advance. An absent index leaves every writer untouched.
+    pub open spec fn offered_to(&self, next: &Self, partition: usize, item: T) -> bool {
+        let before = self.live_producers();
+        let after = next.live_producers();
+        let k = partition as int;
+        &&& after.len() == before.len()
+        &&& (forall |i: int| 0 <= i < before.len() && i != k ==> #[trigger] after[i] == before[i])
+        &&& (k < before.len() ==> {
+            let ticket = before[k].spsc_ticket();
+            &&& after[k].spsc_ticket() == ticket + 1
+            &&& after[k].spsc_registry() == before[k].spsc_registry()
+            &&& (forall |t: int| t != ticket ==>
+                #[trigger] after[k].enqueued_ticket(t) == before[k].enqueued_ticket(t))
+            &&& after[k].enqueued_ticket(ticket) matches Some(issued)
+                && issued.registry() == before[k].spsc_registry()
+                && issued.ticket() == ticket
+                && issued.item() == item
+                && next.checkout_view().contains(issued.published_view())
+        })
+    }
+}
+
 pub open spec fn observed_offer<T, P: Role, S: SlotStorage<T>>(
     configured: Seq<Producer<T, P, S>>,
     partition: usize,
@@ -118,6 +141,7 @@ impl<T, S: SlotStorage<T>> PartitionedProducer<T, Single, S> {
             final(history).matches(old(history).identity(), old(history).handles()),
             final(history).events() == old(history).events() + offer_effect(out.1@),
             observed_offer(old(self).producer_partitions(), partition, item, out.0, out.1@),
+            old(self).offered_to(final(self), partition, item),
             partition < old(self).producer_partitions().len() ==> {
                 &&& out.0 == Ok(())
                 &&& receipt@ matches Some(enq)
@@ -211,6 +235,7 @@ impl<T, S: SlotStorage<T>> PartitionedProducer<T, Single, S> {
             out.1@.unwrap().0 as int
                 == seed as int * old(self).producer_partitions().len() / 0x1_0000_0000_0000_0000,
             observed_offer(old(self).producer_partitions(), out.1@.unwrap().0, item, out.0, out.1@),
+            old(self).offered_to(final(self), out.1@.unwrap().0, item),
             out.0 == Ok(()),
             receipt@ matches Some(enq)
                 && enq.item() == item
@@ -246,6 +271,7 @@ impl<T, S: SlotStorage<T>> PartitionedProducer<T, Single, S> {
             final(history).matches(old(history).identity(), old(history).handles()),
             final(history).events() == old(history).events() + offer_effect(out.0@),
             observed_offer(old(self).producer_partitions(), partition, item, result, out.0@),
+            old(self).offered_to(final(self), partition, item),
             partition < old(self).producer_partitions().len() ==> {
                 &&& result == Ok(())
                 &&& out.1@ matches Some(enq)
@@ -287,6 +313,7 @@ impl<T, S: SlotStorage<T>> PartitionedProducer<T, Single, S> {
             out.0@.unwrap().0 as int
                 == seed as int * old(self).producer_partitions().len() / 0x1_0000_0000_0000_0000,
             observed_offer(old(self).producer_partitions(), out.0@.unwrap().0, item, result, out.0@),
+            old(self).offered_to(final(self), out.0@.unwrap().0, item),
             result == Ok(()),
             out.1@ matches Some(enq)
                 && enq.item() == item
@@ -325,6 +352,7 @@ impl<T, S: SlotStorage<T>> PartitionedProducer<T, Single, S> {
             out.0@.1.unwrap().0 as int
                 == out.0@.0 as int * old(self).producer_partitions().len() / 0x1_0000_0000_0000_0000,
             observed_offer(old(self).producer_partitions(), out.0@.1.unwrap().0, item, result, out.0@.1),
+            old(self).offered_to(final(self), out.0@.1.unwrap().0, item),
             result == Ok(()),
             out.1@ matches Some(enq)
                 && enq.item() == item
@@ -382,6 +410,8 @@ impl<T, S: SlotStorage<T>> PartitionedProducer<T, Multi, S> {
                 &&& receipt@ matches Some(r)
                     && final(mp).sessions[partition as int].published_offer(&r, item)
                     && 0 <= r.slot_position()
+                    && r.started_at() == old(view)@
+                    && r.completed_at() == final(view)@
                     && r.item() == Some(item)
             },
             forall|i: int| i != partition as int ==>
@@ -473,6 +503,8 @@ impl<T, S: SlotStorage<T>> PartitionedProducer<T, Multi, S> {
             receipt@ matches Some(r)
                 && final(mp).sessions[out.1@.unwrap().0 as int].published_offer(&r, item)
                 && 0 <= r.slot_position()
+                && r.started_at() == old(view)@
+                && r.completed_at() == final(view)@
                 && r.item() == Some(item),
         opens_invariants any
     )]
@@ -545,6 +577,8 @@ impl<T, S: SlotStorage<T>> PartitionedProducer<T, Multi, S> {
                 &&& out.1@ matches Some(r)
                     && final(mp).sessions[partition as int].published_offer(&r, item)
                     && 0 <= r.slot_position()
+                    && r.started_at() == old(view)@
+                    && r.completed_at() == final(view)@
                     && r.item() == Some(item)
             },
             forall|i: int| i != partition as int ==>
@@ -601,6 +635,8 @@ impl<T, S: SlotStorage<T>> PartitionedProducer<T, Multi, S> {
             out.1@ matches Some(r)
                 && final(mp).sessions[out.0@.unwrap().0 as int].published_offer(&r, item)
                 && 0 <= r.slot_position()
+                && r.started_at() == old(view)@
+                && r.completed_at() == final(view)@
                 && r.item() == Some(item),
         opens_invariants any
     )]
@@ -648,6 +684,8 @@ impl<T, S: SlotStorage<T>> PartitionedProducer<T, Multi, S> {
             out.1@ matches Some(r)
                 && final(mp).sessions[out.0@.1.unwrap().0 as int].published_offer(&r, item)
                 && 0 <= r.slot_position()
+                && r.started_at() == old(view)@
+                && r.completed_at() == final(view)@
                 && r.item() == Some(item),
         opens_invariants any
     )]

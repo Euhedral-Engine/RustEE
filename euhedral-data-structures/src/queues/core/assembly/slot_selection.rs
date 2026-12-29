@@ -837,6 +837,17 @@ trait UnifiedSlotStep<T, S: SlotStorage<T>> {
                 ))
             },
         ensures
+            core.consumer_mode() is LiveMp && old(active).mp.unwrap().cursor.visible_front(
+                core.mp_live_shared().constant(), old(view)@,
+            ) ==> !(step matches Some(None)),
+            core.consumer_mode() is LiveMp && (step matches Some(None)) ==> {
+                let cursor = final(active).mp.unwrap().cursor;
+                &&& cursor.vacancy matches Some(read)
+                &&& read.observed(core.mp_live_shared().constant())
+                &&& read.position() == old(active).mp.unwrap().cursor.head_tok@.gen_consumed
+                &&& read.observed_from().contains(old(view)@)
+                &&& read.observed_at() == final(view)@
+            },
             final(view)@.contains(old(view)@),
             unified_front_ticket(core, *final(active), *final(reader))
                 == unified_front_ticket(core, *old(active), *old(reader)),
@@ -1129,6 +1140,17 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                 &&& ret.link_slot as int == slot_idx as int
             },
         ensures
+            self.consumer_mode() is LiveMp && mp_cursor.unwrap().visible_front(
+                self.mp_live_shared().constant(), old(view)@,
+            ) ==> found.is_some(),
+            self.consumer_mode() is LiveMp && found.is_none() ==> {
+                let cursor = final(active).mp.unwrap().cursor;
+                &&& cursor.vacancy matches Some(read)
+                &&& read.observed(self.mp_live_shared().constant())
+                &&& read.position() == orig_ticket
+                &&& read.observed_from().contains(old(view)@)
+                &&& read.observed_at() == final(view)@
+            },
             final(view)@.contains(old(view)@),
             unified_consumer_active(
                 self, *final(active), *final(reader), final(view)@,
@@ -1258,6 +1280,9 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                 });
             } else {
                 let tracked fcur = out_mp_cursor.tracked_unwrap();
+                if fcur.expected.is_some() && link_view.contains(fcur.expected.unwrap().1@.4) {
+                    ThreadView::contains_trans(after_advance, link_view, fcur.expected.unwrap().1@.4);
+                }
                 active.mp = Some(MpActiveFront { cursor: fcur, held: None });
             }
             let tracked mut out_empty: Option<EmptyObservation> = None;
@@ -1286,6 +1311,9 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                         let tracked e = empty_map.tracked_remove(0);
                         ThreadView::contains_trans(e.observed_from(), after_advance, link_view);
                         out_empty = Some(e);
+                    } else {
+                        let read = active.mp.unwrap().cursor.vacancy.unwrap();
+                        ThreadView::contains_trans(read.observed_from(), after_advance, link_view);
                     }
                 }
                 None
@@ -1301,7 +1329,8 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
     ///
     /// # Safety
     ///
-    /// The caller owns the sole active single-consumer cursor.
+    /// Hold the sole consumer cursor under the handoff and borrowing rules of
+    /// [`sc_poll`](Self::sc_poll). Keep the selected front live until the borrow ends.
     #[inline]
     #[allow(
         clippy::manual_map,
@@ -1323,6 +1352,17 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                 old(active).mp.unwrap().cursor.head_tok@.head_pos
                     == 2 * old(active).mp.unwrap().cursor.head_tok@.gen_consumed,
         ensures
+            self.consumer_mode() is LiveMp && old(active).mp.unwrap().cursor.visible_front(
+                self.mp_live_shared().constant(), old(view)@,
+            ) ==> found.is_some(),
+            self.consumer_mode() is LiveMp && found.is_none() ==> {
+                let cursor = final(active).mp.unwrap().cursor;
+                &&& cursor.vacancy matches Some(read)
+                &&& read.observed(self.mp_live_shared().constant())
+                &&& read.position() == old(active).mp.unwrap().cursor.head_tok@.gen_consumed
+                &&& read.observed_from().contains(old(view)@)
+                &&& read.observed_at() == final(view)@
+            },
             final(view)@.contains(old(view)@),
             unified_consumer_active(
                 self, *final(active), *final(reader), final(view)@,
@@ -1428,6 +1468,12 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             );
             let ghost slot_idx = idx as int;
             let ghost iter_view = view@;
+            if mode is LiveMp {
+                let cur = active.mp.unwrap().cursor;
+                if cur.expected.is_some() && start_view.contains(cur.expected.unwrap().1@.4) {
+                    ThreadView::contains_trans(iter_view, start_view, cur.expected.unwrap().1@.4);
+                }
+            }
             let ghost iter_slots = unified_active_slots(self, *active);
 
             let tracked mut spsc_cursor_rest: Option<(
@@ -1606,6 +1652,9 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                     let tracked proto = self.borrow_mp_protocol();
                     let ghost key = proto.shared@.constant();
                     let tracked cur_ref = mp_cursor_opt.tracked_borrow();
+                    if cur_ref.expected.is_some() && iter_view.contains(cur_ref.expected.unwrap().1@.4) {
+                        ThreadView::contains_trans(view@, iter_view, cur_ref.expected.unwrap().1@.4);
+                    }
                     ThreadView::contains_trans(view@, iter_view, key.base);
                     ThreadView::contains_trans(view@, iter_view, cur_ref.head_tok@.head_view);
                     ThreadView::contains_trans(view@, iter_view, cur_ref.give.unwrap()@.view);
@@ -1640,6 +1689,9 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                     let tracked mut le = link_empty.tracked_unwrap();
                     ThreadView::contains_trans(le.observed_from(), iter_view, start_view);
                     out_empty = Some(le);
+                } else if mode is LiveMp && next.is_none() {
+                    let read = active.mp.unwrap().cursor.vacancy.unwrap();
+                    ThreadView::contains_trans(read.observed_from(), iter_view, start_view);
                 }
             }
             if let Some(next_ptr) = next {

@@ -19,6 +19,7 @@ pub ghost struct StackState {
     pub generation: nat,
     pub pushed: Seq<usize>,
     pub origins: Map<usize, Provenance>,
+    pub fields: Map<usize, Loc>,
     pub linked: Set<Loc>,
     pub sealed: Option<(Sealed, nat, nat)>,
 }
@@ -27,6 +28,7 @@ pub ghost struct SealRecord {
     pub generation: nat,
     pub pushed: Seq<usize>,
     pub origins: Map<usize, Provenance>,
+    pub fields: Map<usize, Loc>,
     pub reason: Sealed,
     pub stamp: nat,
     pub winner: nat,
@@ -38,7 +40,7 @@ tokenized_state_machine!(StackOrder {
         pub current: StackState,
 
         #[sharding(persistent_set)]
-        pub admissions: Set<(nat, usize, Provenance)>,
+        pub admissions: Set<(nat, usize, Provenance, Loc)>,
 
         #[sharding(set)]
         pub offers: Set<(usize, Loc)>,
@@ -62,7 +64,7 @@ tokenized_state_machine!(StackOrder {
     init! {
         open() {
             init current = StackState {
-                generation: 0, pushed: Seq::empty(), origins: Map::empty(), linked: Set::empty(), sealed: None
+                generation: 0, pushed: Seq::empty(), origins: Map::empty(), fields: Map::empty(), linked: Set::empty(), sealed: None
             };
             init admissions = Set::empty();
             init offers = Set::empty();
@@ -102,10 +104,11 @@ tokenized_state_machine!(StackOrder {
             update current = StackState {
                 pushed: pre.current.pushed.push(address),
                 origins: pre.current.origins.insert(address, origin),
+                fields: pre.current.fields.insert(address, link),
                 linked: pre.current.linked.insert(link),
                 ..pre.current
             };
-            add admissions (union)= set { (pre.current.generation, address, origin) };
+            add admissions (union)= set { (pre.current.generation, address, origin, link) };
         }
     }
 
@@ -128,7 +131,8 @@ tokenized_state_machine!(StackOrder {
             require pre.current.sealed.is_none();
             update current = StackState { sealed: Some((reason, stamp, attempt)), ..pre.current };
             add seals (union)= set { SealRecord {
-                generation: pre.current.generation, pushed: pre.current.pushed, origins: pre.current.origins, reason, stamp, winner: attempt,
+                generation: pre.current.generation, pushed: pre.current.pushed, origins: pre.current.origins,
+                fields: pre.current.fields, reason, stamp, winner: attempt,
             } };
             add winners += set { pre.current.generation };
         }
@@ -138,7 +142,8 @@ tokenized_state_machine!(StackOrder {
         observe_seal(reason: Sealed, stamp: nat, attempt: nat) {
             require pre.current.sealed == Some((reason, stamp, attempt));
             let recorded = SealRecord {
-                generation: pre.current.generation, pushed: pre.current.pushed, origins: pre.current.origins, reason, stamp, winner: attempt,
+                generation: pre.current.generation, pushed: pre.current.pushed, origins: pre.current.origins,
+                fields: pre.current.fields, reason, stamp, winner: attempt,
             };
             add seals (union)= set { recorded };
         }
@@ -149,7 +154,7 @@ tokenized_state_machine!(StackOrder {
             require pre.outstanding.is_empty();
             require pre.current.sealed.is_some() || pre.current.pushed.len() == 0;
             update current = StackState {
-                generation: pre.current.generation + 1, pushed: Seq::empty(), origins: Map::empty(), linked: Set::empty(), sealed: None,
+                generation: pre.current.generation + 1, pushed: Seq::empty(), origins: Map::empty(), fields: Map::empty(), linked: Set::empty(), sealed: None,
             };
         }
     }
@@ -166,7 +171,8 @@ tokenized_state_machine!(StackOrder {
         seal_is_current(record: SealRecord) {
             have seals >= set { record };
             assert record.generation == pre.current.generation
-                ==> pre.current.sealed == Some((record.reason, record.stamp, record.winner));
+                ==> pre.current.sealed == Some((record.reason, record.stamp, record.winner))
+                    && pre.current.pushed == record.pushed && pre.current.origins == record.origins && pre.current.fields == record.fields;
         }
     }
 
@@ -185,11 +191,12 @@ tokenized_state_machine!(StackOrder {
     }
 
     property! {
-        matches_seal(generation: nat, address: usize, origin: Provenance, seal: SealRecord) {
-            have admissions >= set { (generation, address, origin) };
+        matches_seal(generation: nat, address: usize, origin: Provenance, link: Loc, seal: SealRecord) {
+            have admissions >= set { (generation, address, origin, link) };
             have seals >= set { seal };
             assert generation == seal.generation
-                ==> seal.pushed.contains(address) && seal.origins.dom().contains(address) && seal.origins[address] == origin;
+                ==> seal.pushed.contains(address) && seal.origins.dom().contains(address) && seal.origins[address] == origin
+                    && seal.fields.dom().contains(address) && seal.fields[address] == link;
         }
     }
 
@@ -215,9 +222,11 @@ tokenized_state_machine!(StackOrder {
     #[invariant]
     pub fn current_admissions(&self) -> bool {
         &&& self.current.origins.dom() =~= self.current.pushed.to_set()
-        &&& forall|address: usize, origin: Provenance|
-            #[trigger] self.admissions.contains((self.current.generation, address, origin))
+        &&& self.current.fields.dom() =~= self.current.pushed.to_set()
+        &&& forall|address: usize, origin: Provenance, link: Loc|
+            #[trigger] self.admissions.contains((self.current.generation, address, origin, link))
             <==> self.current.origins.dom().contains(address) && self.current.origins[address] == origin
+                && self.current.fields.dom().contains(address) && self.current.fields[address] == link
     }
 
     #[invariant]
@@ -227,7 +236,7 @@ tokenized_state_machine!(StackOrder {
 
     #[invariant]
     pub fn no_future_admission(&self) -> bool {
-        forall|generation: nat, address: usize, origin: Provenance| #[trigger] self.admissions.contains((generation, address, origin))
+        forall|generation: nat, address: usize, origin: Provenance, link: Loc| #[trigger] self.admissions.contains((generation, address, origin, link))
             ==> generation <= self.current.generation
     }
 
@@ -239,10 +248,11 @@ tokenized_state_machine!(StackOrder {
     #[invariant]
     pub fn current_seal(&self) -> bool {
         &&& forall|seal: SealRecord| #[trigger] self.seals.contains(seal) && seal.generation == self.current.generation
-            ==> self.current.sealed == Some((seal.reason, seal.stamp, seal.winner)) && self.current.pushed == seal.pushed && self.current.origins == seal.origins
+            ==> self.current.sealed == Some((seal.reason, seal.stamp, seal.winner)) && self.current.pushed == seal.pushed && self.current.origins == seal.origins && self.current.fields == seal.fields
         &&& self.current.sealed.is_some() ==> self.seals.contains(SealRecord {
             generation: self.current.generation, pushed: self.current.pushed,
-            origins: self.current.origins, reason: self.current.sealed.unwrap().0, stamp: self.current.sealed.unwrap().1, winner: self.current.sealed.unwrap().2,
+            origins: self.current.origins, fields: self.current.fields,
+            reason: self.current.sealed.unwrap().0, stamp: self.current.sealed.unwrap().1, winner: self.current.sealed.unwrap().2,
         })
     }
 
@@ -269,10 +279,11 @@ tokenized_state_machine!(StackOrder {
 
     #[invariant]
     pub fn every_admission_precedes_its_seal(&self) -> bool {
-        forall|seal: SealRecord, address: usize, origin: Provenance|
-            #![trigger self.seals.contains(seal), self.admissions.contains((seal.generation, address, origin))]
-            self.seals.contains(seal) && self.admissions.contains((seal.generation, address, origin))
+        forall|seal: SealRecord, address: usize, origin: Provenance, link: Loc|
+            #![trigger self.seals.contains(seal), self.admissions.contains((seal.generation, address, origin, link))]
+            self.seals.contains(seal) && self.admissions.contains((seal.generation, address, origin, link))
                 ==> seal.pushed.contains(address) && seal.origins.dom().contains(address) && seal.origins[address] == origin
+                    && seal.fields.dom().contains(address) && seal.fields[address] == link
     }
 
     #[inductive(open)]

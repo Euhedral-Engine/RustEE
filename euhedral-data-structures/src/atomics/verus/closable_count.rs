@@ -18,6 +18,7 @@ pub(crate) use vstd::open_atomic_invariant_in_proof;
 use vstd::prelude::*;
 pub(crate) use vstd::resource::Loc;
 use vstd::resource::ghost_var::GhostVar;
+use vstd::resource::ghost_var::GhostVarAuth;
 
 verus! {
 
@@ -587,11 +588,11 @@ pub(crate) proof fn lemma_or_closed(v: i64)
     assert((v | i64::MIN) == (if v < 0 { v } else { (v + i64::MIN) as i64 })) by (bit_vector);
 }
 
-// What the invariant holds about the atomic. `K` is the atomic's location, the machine's instance and
-// the first timestamp of its history. `V` is the atomic's permission and the machine's variable parts.
-pub(crate) type K = (vstd::cell::CellId, vstd::tokens::InstanceId, nat);
+// What the invariant holds about the atomic. `HistoryKey` is the atomic's location, the machine's instance and
+// the first timestamp of its history. `HistoryParts` is the atomic's permission and the machine's variable parts.
+pub(crate) type HistoryKey = (vstd::cell::CellId, vstd::tokens::InstanceId, nat);
 
-pub(crate) type V = (
+pub(crate) type HistoryParts = (
     AtomicPointsTo<i64>,
     (
         CountMachine::closed,
@@ -599,7 +600,7 @@ pub(crate) type V = (
     ),
 );
 
-pub(crate) struct Pred;
+pub(crate) struct HistoryPred;
 
 // The history has a message for every timestamp from `t0` to `tm`, and none else.
 pub open spec fn contiguous(h: AtomicHistory<i64>, t0: nat, tm: nat) -> bool {
@@ -813,7 +814,7 @@ pub(crate) proof fn lemma_logged_means_closed(
 }
 
 pub(crate) proof fn lemma_inv_intro(
-    k: K,
+    k: HistoryKey,
     tracked pt: &AtomicPointsTo<i64>,
     tracked closed: &CountMachine::closed,
     tracked count: &CountMachine::count,
@@ -835,13 +836,13 @@ pub(crate) proof fn lemma_inv_intro(
         states_total(pt.hist(), slog.value()),
         states_match(pt.hist(), slog.value()),
     ensures
-        Pred::inv(k, (*pt, (*closed, (*count, (*log, *slog))))),
+        HistoryPred::inv(k, (*pt, (*closed, (*count, (*log, *slog))))),
 {
 }
 
 // A modification adds one message at `tm + 1` and one state for it, and keeps everything else.
 pub(crate) proof fn lemma_modify(
-    k: K,
+    k: HistoryKey,
     old_pt: AtomicPointsTo<i64>,
     old_slog: Set<(nat, bool, nat)>,
     tracked pt: &AtomicPointsTo<i64>,
@@ -870,7 +871,7 @@ pub(crate) proof fn lemma_modify(
         slog.value() == old_slog.insert((((tm + 1) as nat), closed.value(), count.value())),
         log_ok(*pt, log.value()),
     ensures
-        Pred::inv(k, (*pt, (*closed, (*count, (*log, *slog))))),
+        HistoryPred::inv(k, (*pt, (*closed, (*count, (*log, *slog))))),
 {
     let tn = (tm + 1) as nat;
     lemma_extend(old_pt.hist(), pt.hist(), k.2, tm, pt.hist().value(tn), mv);
@@ -900,8 +901,8 @@ pub(crate) proof fn lemma_modify(
 }
 
 
-impl InvariantPredicate<K, V> for Pred {
-    open spec fn inv(k: K, v: V) -> bool {
+impl InvariantPredicate<HistoryKey, HistoryParts> for HistoryPred {
+    open spec fn inv(k: HistoryKey, v: HistoryParts) -> bool {
         let (pt, (closed, (count, (log, slog)))) = v;
         &&& pt.loc() == k.0
         &&& closed.instance_id() == k.1
@@ -918,6 +919,27 @@ impl InvariantPredicate<K, V> for Pred {
         &&& log_ok(pt, log.value())
         &&& states_total(pt.hist(), slog.value())
         &&& states_match(pt.hist(), slog.value())
+    }
+}
+
+/// The cursor records the newest modification while there is just one update stream.
+/// Giving up that stream leaves the same history evidence for arbitrary shared calls.
+pub(crate) type CountAuthority = GhostVarAuth<Option<(nat, bool, nat)>>;
+pub(crate) type K = (HistoryKey, Loc);
+pub(crate) type V = (HistoryParts, CountAuthority);
+pub(crate) struct Pred;
+
+impl InvariantPredicate<K, V> for Pred {
+    open spec fn inv(k: K, v: V) -> bool {
+        let (history, authority) = v;
+        &&& HistoryPred::inv(k.0, history)
+        &&& authority.id() == k.1
+        &&& authority@.is_some() ==> {
+            let (stamp, closed, count) = authority@.unwrap();
+            &&& contiguous(history.0.hist(), k.0.2, stamp)
+            &&& closed == history.1.0.value()
+            &&& count == history.1.1.0.value()
+        }
     }
 }
 

@@ -19,6 +19,8 @@ impl ListHead {
         with Ghost(projection): Ghost<LinkProjection<S::Item>>
         requires old(store).valid_slots(), projection.selects(link),
         ensures final(store).valid_slots(),
+            !appended ==> *final(self) == *old(self) && *final(other) == *old(other)
+                && final(store).slots() == old(store).slots(),
             if appended && old(self).spec_len() == 0 && old(other).spec_len() > 0 {
                 final(self).identity() == old(other).identity() && final(other).identity() == old(self).identity()
             } else {
@@ -74,6 +76,7 @@ impl ListHead {
                 &&& Self::preserves_other_slots(old(store).slots(), final(store).slots(), old(self).order())
                 &&& final(self).writes_own_links(old(store).slots(), final(store).slots(), projection)
             },
+            !cleared ==> *final(self) == *old(self) && final(store).slots() == old(store).slots(),
             cleared ==> final(self).order().len() == 0,
     )]
     pub fn clear<S: SlotStore + ?Sized>(

@@ -8,7 +8,7 @@ use super::super::trusted::create_open_invariant_credit;
 #[cfg(verus_keep_ghost)]
 use super::super::trusted::gate_model::publish_bank;
 #[cfg(verus_keep_ghost)]
-use super::super::trusted::slot_actors::{RosterAccess, registered_roster};
+use super::super::trusted::slot_actors::{RosterAccess, records_order, registered_roster};
 #[cfg(verus_keep_ghost)]
 use super::super::trusted::tagged_actors::{
     TaggedActorEdit, TaggedActorEffect, apply_tagged_actors,
@@ -46,6 +46,64 @@ verus! {
 broadcast use group_view_history;
 
 impl TaggedHead {
+    /// The selector has already been observed in this thread. Later
+    /// differences at the same location require a later physical write.
+    pub(in crate::pool::banked_lifo) closed spec fn selected(
+        &self, word: u64, stamp: MarkObservation, view: ThreadView,
+    ) -> bool {
+        &&& stamp.instance_id() == self.history_id() && stamp.element().1.word == word
+        &&& exists|point: AtomicPointsTo<u64>| point.loc() == self.loc()
+            && (#[trigger] point.get_timestamp(view)).is_some()
+            && stamp.element().0 <= point.get_timestamp(view).unwrap()
+    }
+
+    proof fn remember_selection(
+        &self, stamp: MarkObservation, point: AtomicPointsTo<u64>, view: ThreadView,
+    )
+        requires
+            stamp.instance_id() == self.history_id(), point.loc() == self.loc(),
+            point.get_timestamp(view).is_some(), stamp.element().0 <= point.get_timestamp(view).unwrap(),
+        ensures self.selected(stamp.element().1.word, stamp, view),
+    {
+    }
+
+    pub(in crate::pool::banked_lifo) proof fn carry_selection(
+        &self, word: u64, stamp: MarkObservation, before: ThreadView, after: ThreadView,
+    )
+        requires self.selected(word, stamp, before), after.contains(before),
+        ensures self.selected(word, stamp, after), stamp.element().1.word == word,
+    {
+        let point = choose|point: AtomicPointsTo<u64>| point.loc() == self.loc()
+            && (#[trigger] point.get_timestamp(before)).is_some()
+            && stamp.element().0 <= point.get_timestamp(before).unwrap();
+        point.get_timestamp_monotonic(after, before);
+        self.remember_selection(stamp, point, after);
+    }
+
+    proof fn later_selection(
+        tracked &self, tracked earlier: &MarkObservation, tracked ledger: &StampLog::ledger,
+        point: AtomicPointsTo<u64>, before: ThreadView, after: ThreadView, at: nat,
+        last: nat, tracked recent: &Recent,
+    )
+        requires
+            self.wf(), self.selected(earlier.element().1.word, *earlier, before),
+            point.loc() == self.loc(), ledger.instance_id() == self.history_id(),
+            tags::valid(ledger.value(), point.hist(), last, generations(*recent)),
+            load_timestamp_in_view(point, before, after, at),
+            point.hist().value(at) != earlier.element().1.word,
+        ensures
+            earlier.element().0 < at,
+            point.hist().contains_timestamp(earlier.element().0),
+            point.hist().value(earlier.element().0) == earlier.element().1.word,
+    {
+        let clock = choose|clock: AtomicPointsTo<u64>| clock.loc() == self.loc()
+            && (#[trigger] clock.get_timestamp(before)).is_some()
+            && earlier.element().0 <= clock.get_timestamp(before).unwrap();
+        clock.get_timestamp_loc(point, before);
+        self.stamp_log.borrow().observed(earlier.element().0, earlier.element().1, ledger, earlier);
+        assert(ledger.value().marks.dom().contains(earlier.element().0));
+    }
+
     proof fn guarded_generation(
         tracked &self,
         tracked guard: &ReadGuard<'_>,
@@ -150,20 +208,22 @@ impl TaggedHead {
             },
             actor_edit.accepts(edit, self.actor_registration().0, self.capacity(), self.namespace(), new as u32),
             actors.1.instance_id() == actors.0.id(),
-            actors.1.value().is_some(),
+            actors.1.roster().is_some(), actors.1.lease().is_none(),
             {
-                let roster = actors.1.value().unwrap();
+                let roster = actors.1.roster().unwrap();
                 &&& roster.0.id() == self.actor_registration().0 && roster.0.capacity() == self.capacity()
                 &&& registered_roster(roster.0, self.actor_registration().1, self.history_id(), roster.1, roster.2)
+                &&& records_order(roster, self.actor_registration().1, stored.value().unwrap().order)
                 &&& roster.1.dom().len() == stored.value().unwrap().order.len()
             },
         ensures
             changed.0.instance_id() == stored.instance_id(), changed.0.value().is_some(),
             changed.1.0 == actors.0 && changed.1.1.instance_id() == actors.1.instance_id(),
-            changed.1.1.value().is_some(),
+            changed.1.1.roster().is_some(), changed.1.1.lease().is_none(),
+            changed.1.1.closure() == actors.1.closure(),
             {
                 let chain = changed.0.value().unwrap();
-                let roster = changed.1.1.value().unwrap();
+                let roster = changed.1.1.roster().unwrap();
                 let successor = chain.top_publication();
                 &&& chain.valid(self.directory(), published) && top(chain.order) == new as u32
                 &&& chain.attached(self.attachment(), self.actor_registration().1, published)
@@ -175,6 +235,7 @@ impl TaggedHead {
                 }
                 &&& roster.0.id() == self.actor_registration().0 && roster.0.capacity() == self.capacity()
                 &&& registered_roster(roster.0, self.actor_registration().1, self.history_id(), roster.1, roster.2)
+                &&& records_order(roster, self.actor_registration().1, chain.order)
                 &&& roster.1.dom().len() == chain.order.len()
             },
             changed.2.describes(edit, true, expected as u32, self.directory(), published),
@@ -185,12 +246,13 @@ impl TaggedHead {
                     self.attachment(), self.actor_registration().1, published),
                 _ => true,
             },
-            changed.3.describes(edit, self.actor_registration().0, self.capacity(),
-                self.actor_registration().1, self.history_id(), revision, expected as u32,
-                if changed.2.chain.is_some() { changed.2.chain.unwrap().order.len() } else { 0nat },
+            changed.3.committed(edit, self.actor_registration().0, self.capacity(),
+                self.actor_registration().1, self.history_id(), revision, expected as u32, new as u32,
+                if changed.2.chain.is_some() { changed.2.chain.unwrap().order } else { Seq::empty() },
                 actor_edit.access),
         opens_invariants actor_edit.namespaces()
     {
+        reveal(TaggedActorEffect::committed);
         let tracked mut stored = stored;
         let tracked mut actors = actors;
         let shape = stored.value().unwrap();
@@ -202,6 +264,10 @@ impl TaggedHead {
         let tracked (applied, effect) = chain.apply(edit, self.directory(), caller, published, new as u32);
         match original_edit {
             ChainEdit::Push(owner) => {
+                if shape.order.contains(new as u32) {
+                    let i = choose|i: int| 0 <= i < shape.order.len() && shape.order[i] == new as u32;
+                    assert(applied.order[i + 1] != applied.order[0]);
+                }
                 OwnedChain::attached_after_push(
                     shape, applied, owner, new as u32, self.attachment(), self.actor_registration().1, caller, published,
                 );
@@ -220,19 +286,19 @@ impl TaggedHead {
             let tracked authority = actor_edit.authority.tracked_unwrap();
             let tracked access = actor_edit.access.tracked_unwrap();
             let tracked (storage, mut roster) = actors;
-            let tracked held = storage.take(roster.value().unwrap(), &mut roster);
+            let tracked (held, closure) = storage.take(&mut roster);
             let tracked applied_actors;
             open_atomic_invariant_in_proof!(credit => authority.inner() => ledger => {
                 applied_actors = apply_tagged_actors(original_edit, self.actor_registration().1,
-                    self.history_id(), revision, expected as u32, new as u32, held, &mut ledger,
+                    self.history_id(), revision, expected as u32, new as u32, shape.order, applied.order, held, &mut ledger,
                     actor_edit.incoming, access);
             });
             let tracked (next_actors, changed) = applied_actors;
-            storage.put(next_actors, &mut roster, next_actors);
+            storage.put(&mut roster, next_actors, closure);
             actors = (storage, roster);
             actor_effect = changed;
         }
-        assert(actors.1.value().unwrap().1.dom().len() == applied.order.len());
+        assert(actors.1.roster().unwrap().1.dom().len() == applied.order.len());
         applied.publish_top(self.directory(), published);
         self.chain_storage.borrow().put(applied, &mut stored, applied.owners);
         (stored, actors, effect, actor_effect)
@@ -301,9 +367,11 @@ impl TaggedHead {
 
     #[inline]
     #[verus_spec(word =>
-        with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(guard): Tracked<Option<ReadGuard<'_>>>
+        with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(guard): Tracked<Option<ReadGuard<'_>>>,
+            Tracked(earlier): Tracked<Option<&MarkObservation>>
             -> receipt: Tracked<(Ghost<(AtomicPointsTo<u64>, LoadData)>, MarkObservation)>
         requires self.wf(), guard.is_some() ==> self.valid_guard(guard.unwrap(), old(vs)@),
+            earlier.is_some() ==> self.selected(earlier.unwrap().element().1.word, *earlier.unwrap(), old(vs)@),
         ensures ({
             let observation = receipt@.0;
             let mark = receipt@.1.element().1;
@@ -314,6 +382,9 @@ impl TaggedHead {
             &&& load_acquire(observation@.0, old(vs)@, final(vs)@, word, observation@.1.timestamp, observation@.1.message_view)
             &&& receipt@.1.instance_id() == self.history_id()
             &&& receipt@.1.element().0 == observation@.1.timestamp
+            &&& self.selected(word, receipt@.1, final(vs)@)
+            &&& earlier.is_some() && earlier.unwrap().element().1.word != word ==>
+                earlier.unwrap().element().0 < observation@.1.timestamp
             &&& mark.word == word
             &&& mark.revision <= observation@.1.timestamp
             &&& mark.generation.is_some() == (tag(word) < FROZEN)
@@ -347,6 +418,13 @@ impl TaggedHead {
                     let mark = ledger.value().marks[event.timestamp];
                     mark.preserve_links(event.message_view, vs@);
                     stamp = self.stamp_log.borrow().observe(event.timestamp, mark, ledger);
+                    self.remember_selection(stamp, *pt, vs@);
+                    if let Some(previous) = earlier {
+                        if previous.element().1.word != word {
+                            let last = last_of(*pt, self.invariant@.constant().1);
+                            self.later_selection(previous, ledger, *pt, before, vs@, event.timestamp, last, recent);
+                        }
+                    }
                     if let Some(guard) = &guard {
                         if mark.generation.is_some() && tags::active_key(mark).0 == guard.bank {
                             let last = last_of(*pt, self.invariant@.constant().1);
@@ -363,19 +441,27 @@ impl TaggedHead {
 
     #[inline]
     #[verus_spec(word =>
-        with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(access): Tracked<Option<&RosterAccess>>
+        with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(check): Tracked<Option<(&RosterAccess, &MarkObservation)>>
             -> observation: Tracked<LatestSample>
         requires
             self.wf(),
-            access.is_some() ==> access.unwrap().valid() && access.unwrap().id() == self.actor_registration().0,
+            check.is_some() ==> {
+                let (access, earlier) = check.unwrap();
+                &&& access.valid() && access.id() == self.actor_registration().0
+                &&& self.selected(earlier.element().1.word, *earlier, old(vs)@)
+            },
         ensures
             in_range(word, self.capacity()),
             final(vs)@.contains(old(vs)@),
             observation@.witnessed(self.loc(), self.history_id(), word, old(vs)@, final(vs)@),
+            tags::covers_updates(observation@.before.hist(), final(vs)@),
             self.observes(word, observation@.stamp, final(vs)@),
+            self.selected(word, observation@.stamp, final(vs)@),
             observation@.stamp.element().1.cohort_view.is_some() == (tag(word) == COHORT),
-            access.is_some() && access.unwrap().private() && tag(word) < FROZEN && word as u32 == END ==>
-                access.unwrap().count(self.actor_registration().1) == 0,
+            check.is_some() && check.unwrap().1.element().1.word != word ==>
+                check.unwrap().1.element().0 < observation@.update.load_timestamp,
+            check.is_some() && check.unwrap().0.private() && tag(word) < FROZEN && word as u32 == END ==>
+                check.unwrap().0.count(self.actor_registration().1) == 0,
         opens_invariants [self.namespace()]
         no_unwind
     )]
@@ -388,6 +474,7 @@ impl TaggedHead {
             open_atomic_invariant!(self.invariant.borrow().inner() => contents => {
                 let tracked (((mut pt, ((design, mut ledger), stored)), cohort), mut actors) = contents;
                 let ghost before = pt;
+                let ghost caller = vs@;
                 let (word, Ghost(step)) = self.atomic.fetch_or(
                     0, Ordering::Acquire, Tracked(vs), Tracked(&mut pt),
                 );
@@ -397,6 +484,8 @@ impl TaggedHead {
                     let last = last_of(before, first);
                     assert(word | 0u64 == word) by (bit_vector);
                     advance(before, pt, first, last, word, word, step);
+                    tags::preserve_updates(before, pt, step, word);
+                    tags::acquire_updates(before.hist(), step.store_message_view, vs@);
                     last_is_unique(pt, first, last + 1);
                     let previous = ledger.value();
                     let mark = previous.marks[last];
@@ -407,15 +496,18 @@ impl TaggedHead {
                         stored.value().unwrap().preserve_view(self.directory(), step.load_message_view, step.store_message_view);
                         stored.value().unwrap().preserve_attached(self.attachment(), self.actor_registration().1, step.load_message_view, step.store_message_view);
                     }
-                    if tag(word) < FROZEN && word as u32 == END {
-                        if let Some(acc) = access {
+                    if let Some((acc, earlier)) = check {
+                        if word != earlier.element().1.word {
+                            self.later_selection(earlier, &ledger, before, caller, vs@, step.load_timestamp, last, &design.1);
+                        }
+                        if tag(word) < FROZEN && word as u32 == END {
                             if acc.private() {
                                 let tracked (storage, mut roster) = actors;
-                                let tracked held = storage.take(roster.value().unwrap(), &mut roster);
+                                let tracked (held, closure) = storage.take(&mut roster);
                                 assert(stored.value().unwrap().order.len() == 0);
                                 assert(held.1.dom().is_empty());
                                 acc.observe_empty(self.actor_registration().1, &held.2);
-                                storage.put(held, &mut roster, held);
+                                storage.put(&mut roster, held, closure);
                                 actors = (storage, roster);
                             }
                         }
@@ -425,6 +517,7 @@ impl TaggedHead {
                     self.stamp_log.borrow().append(tags::append(previous, last + 1, mark, false), &mut ledger);
                     let tracked stamp = self.stamp_log.borrow().observe(last + 1, mark, &ledger);
                     mark.preserve_links(step.store_message_view, vs@);
+                    self.remember_selection(stamp, pt, vs@);
                     observation = LatestSample { stamp, before, after: pt, update: step };
                     contents = (((pt, ((design, ledger), stored)), cohort), actors);
                 }
@@ -434,15 +527,18 @@ impl TaggedHead {
         proof_with! { |= Tracked(observation) }
         word
     }
+}
 
+impl TaggedHead {
     #[inline]
+    #[verus_verify(rlimit(20))]
     #[verus_spec(result =>
         with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(input): Tracked<Option<Activation>>,
             Tracked(dependency): Tracked<Option<DependentRead<'_>>>, Tracked(edit): Tracked<ChainEdit>,
-            Tracked(actor_edit): Tracked<TaggedActorEdit<'_>>
+            Tracked(actor_edit): Tracked<TaggedActorEdit<'_>>, Tracked(earlier): Tracked<&MarkObservation>
             -> receipt: Tracked<(Ghost<(AtomicPointsTo<u64>, AtomicPointsTo<u64>, UpdateData, HeadMark)>, Option<Activation>, Option<FrozenObservation>, ChainEditResult, Option<TaggedMutation>, TaggedActorEffect)>
         requires
-            self.wf(),
+            self.wf(), self.selected(expected, *earlier, old(vs)@),
             in_range(new, self.capacity()),
             valid_step(self.banks(), expected, new, input),
             actor_edit.accepts(edit, self.actor_registration().0, self.capacity(), self.namespace(), new as u32),
@@ -488,9 +584,9 @@ impl TaggedHead {
                             self.attachment(), self.actor_registration().1, observation@.2.store_message_view),
                         _ => true,
                     })
-                    &&& receipt@.5.describes(edit, self.actor_registration().0, self.capacity(), self.actor_registration().1,
-                        self.history_id(), observation@.2.load_timestamp + 1, expected as u32,
-                        if edited.chain.is_some() { edited.chain.unwrap().order.len() } else { 0nat },
+                    &&& receipt@.5.committed(edit, self.actor_registration().0, self.capacity(), self.actor_registration().1,
+                        self.history_id(), observation@.2.load_timestamp + 1, expected as u32, new as u32,
+                        if edited.chain.is_some() { edited.chain.unwrap().order } else { Seq::empty() },
                         actor_edit.access)
                     &&& loaded == expected
                     &&& observation@.3.word == expected
@@ -515,6 +611,9 @@ impl TaggedHead {
                     &&& receipt@.5.single == actor_edit.incoming && receipt@.5.batch.is_none()
                     &&& receipt@.5.access == actor_edit.access
                     &&& actual != expected
+                    &&& earlier.element().0 < observation@.2.load_timestamp
+                    &&& observation@.0.hist().contains_timestamp(earlier.element().0)
+                    &&& observation@.0.hist().value(earlier.element().0) == expected
                     &&& in_range(actual, self.capacity())
                     &&& update_fail(observation@.0, observation@.1, old(vs)@, final(vs)@, actual, Ordering::Acquire, observation@.2)
                     &&& returned == input
@@ -561,6 +660,7 @@ impl TaggedHead {
                                 &ledger, before, last, generations(recent));
                         }
                         advance(before, pt, first, last, expected, new, step);
+                        tags::preserve_updates(before, pt, step, new);
                         last_is_unique(pt, first, last + 1);
                         let old_known = generations(recent);
                         let previous = ledger.value();
@@ -628,6 +728,7 @@ impl TaggedHead {
                             frozen = None;
                         }
                     } else {
+                        self.later_selection(earlier, &ledger, before, caller, vs@, step.load_timestamp, last, &recent);
                         returned = input;
                         frozen = None;
                         edited = ChainEditResult::lost(edit);

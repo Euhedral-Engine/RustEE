@@ -98,6 +98,7 @@ impl Epoch {
             output@.1.is_some() ==> {
                 let chain = output@.1.unwrap();
                 &&& top(chain.order) == result
+                &&& chain.order == drain.unwrap().0.order()
                 &&& chain.order.len() == drain.unwrap().0.cut()
                 &&& chain.order.len() == observed.binding.value().cut
                 &&& chain.valid(observed.binding.value().directory, final(vs)@)
@@ -214,6 +215,7 @@ impl Epoch {
             output@.1.is_some() ==> {
                 let chain = output@.1.unwrap();
                 &&& top(chain.order) == output@.0.value().1
+                &&& chain.order == drain.unwrap().0.order()
                 &&& chain.order.len() == drain.unwrap().0.cut()
                 &&& chain.order.len() == observed.binding.value().cut
                 &&& chain.valid(observed.binding.value().directory, final(vs)@)

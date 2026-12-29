@@ -92,7 +92,8 @@ pub broadcast group prepare_callbacks {
 
 #[verifier::prophetic]
 pub open spec fn stop_observation<T, S: FnMut(&T) -> bool>(observed: (S, T, bool, S)) -> bool {
-    exists|value: &T| *value == observed.1 && #[trigger] call_ensures(observed.0, (value,), observed.2)
+    &&& observed.0 == observed.3
+    &&& exists|value: &T| *value == observed.1 && #[trigger] call_ensures(observed.0, (value,), observed.2)
 }
 
 #[inline]
@@ -132,6 +133,7 @@ pub(super) fn invoke_consumer<T, C: FnMut(T), S>(
     ensures
         final(history).supplied() == old(history).supplied(),
         consume_ready(*final(callback)),
+        *final(callback) == *old(callback),
         final(history).deliveries() == old(history).deliveries().push((*old(callback), item, *final(callback))),
         final(history).checked() == old(history).checked(),
         final(history).delivered() == old(history).delivered().push(item),

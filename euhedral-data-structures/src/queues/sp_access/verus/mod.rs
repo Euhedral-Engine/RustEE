@@ -1,7 +1,7 @@
 // verus: proven
 //! Checked queue access state, partitioned by role and atomic history.
 
-mod consumer;
+pub(in crate::queues) mod consumer;
 mod entry;
 mod history;
 pub(in crate::queues) mod multi_producer;
@@ -10,7 +10,9 @@ mod specifications;
 
 pub(in crate::queues) use consumer::{
     BoundaryHead, ConsumerPosition, HeadCursor, HeadFloor, HeadParts, HeadRight, HeadSample,
+    SizeWord, latest_position, reads_position,
 };
+pub use consumer::{IdleSize, MpFillWindow, SizeObservation};
 pub(in crate::queues) use entry::{
     EntryCache, EntryParts, EntryPublication, EntryRight, EntryWrite,
 };

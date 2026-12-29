@@ -5,11 +5,12 @@ use crate::queues::chunk::compact_allocation::compact_payload_word;
 use crate::queues::chunk::compact_payload::CompactRead;
 use crate::queues::chunk::compact_payload::physical as compact;
 use crate::queues::chunk::tagged_allocation::tagged_vacancy;
+use crate::queues::chunk::tagged_payload::ReadableValue;
 use crate::queues::chunk::tagged_payload::physical as tagged;
 use crate::queues::chunk::{CompactPointer, EMPTY, FULL, PointerSlot, TaggedSlot};
 use crate::queues::core::assembly::activation::physical::physical_cells;
 use crate::queues::verus::bounded_physical::terminal::{
-    TerminalParts, held_cell, prepare_terminal, prepare_terminal_claimed, terminal_valid,
+    TerminalParts, held_cell, prepare_terminal, prepare_terminal_claimed, scannable, terminal_valid,
 };
 use crate::queues::verus::bounded_physical::{
     PhysicalInterval, PhysicalKey, PhysicalParts, PhysicalReader, agrees_with_window,
@@ -35,7 +36,36 @@ pub(in crate::queues::chunk) type CompactKey<T> = PhysicalKey<compact::Publicati
 pub tracked struct TaggedTerminal<T> {
     pub(super) ghost key: TaggedKey<T>,
     pub(super) tracked state: TaggedParts<T>,
+    pub(super) tracked held: Option<TaggedHeld<T>>,
 }
+
+pub(in crate::queues::chunk) type TaggedHeld<T> = (Ghost<int>, ViewAt<ReadableValue<T>>);
+
+pub(in crate::queues::chunk) open spec fn tagged_ticket<T>(held: Option<TaggedHeld<T>>) -> Option<int> {
+    match held {
+        Some((ticket, _)) => Some(ticket@),
+        None => None,
+    }
+}
+
+/// A peek keeps the only right to read this ticket's initialized cell.
+pub(in crate::queues::chunk) open spec fn tagged_held_matches<T>(
+    slots: Seq<TaggedSlot<T>>, key: TaggedKey<T>, state: TaggedParts<T>, held: Option<TaggedHeld<T>>, seen: ThreadView,
+) -> bool {
+    match held {
+        None => true,
+        Some((ticket, read)) => {
+            let i = key.index(ticket@);
+            &&& held_cell(key, state, ticket@)
+            &&& seen.contains(read.thread_view())
+            &&& i < slots.len()
+            &&& read.value().matches(&slots[i as int], state.0[i].0)
+            &&& read.value().receipt().timestamp == state.3@.0[i].1.stamp
+            &&& read.value().receipt().message_view == state.3@.0[i].1.message
+        },
+    }
+}
+
 
 /// The readable value of the ticket a reader claimed and did not take, with that ticket.
 #[allow(dead_code, reason = "the terminal permissions are erased")]
@@ -116,11 +146,11 @@ pub(in crate::queues::chunk) open spec fn remaining_from<R, E, V>(
 /// One scanned cell leaves the remaining cells, and with it its right or vacancy.
 pub(in crate::queues::chunk) proof fn advance_scan<R,E,V>(
     key: PhysicalKey<R,E,V>, before: TerminalParts<R,E,V>, after: TerminalParts<R,E,V>,
-    index: usize, seen: ThreadView, held: Option<int>,
+    index: usize, seen: ThreadView, held: Option<int>, link: spec_fn(V) -> bool,
 )
     requires
         remaining_from(key, before, index as int, held), index < key.window.cells.len(),
-        terminal_valid(key, before, seen, held),
+        scannable(key, before, seen, held, link),
         after.0 == before.0.remove(index), after.3 == before.3,
         before.3@.0.contains_key(index) ==> held != Some(before.3@.0[index].0),
         if before.3@.0.contains_key(index) {
@@ -157,11 +187,11 @@ pub(in crate::queues::chunk) proof fn advance_scan<R,E,V>(
 /// The held ticket's cell leaves the remaining cells; its right was never among them.
 pub(in crate::queues::chunk) proof fn advance_held<R,E,V>(
     key: PhysicalKey<R,E,V>, before: TerminalParts<R,E,V>, after: TerminalParts<R,E,V>,
-    index: usize, seen: ThreadView, held: int,
+    index: usize, seen: ThreadView, held: int, link: spec_fn(V) -> bool,
 )
     requires
         remaining_from(key, before, index as int, Some(held)), index < key.window.cells.len(),
-        terminal_valid(key, before, seen, Some(held)),
+        scannable(key, before, seen, Some(held), link),
         before.3@.0.contains_key(index), before.3@.0[index].0 == held,
         after.0 == before.0.remove(index), after.1 == before.1, after.2 == before.2, after.3 == before.3,
     ensures remaining_from(key, after, index + 1, None),
@@ -236,6 +266,7 @@ pub(in crate::queues::chunk) proof fn prepare_complete_claimed<R: Objective, E: 
         terminal_valid(key, state, seen, Some(reader@.ticket - 1)),
         remaining_from(key, state, 0, Some(reader@.ticket - 1)),
         state.1 == Window::from_parts(parts.0).rights,
+        state.3@.0 == parts.1.1.0@,
         held_cell(key, state, reader@.ticket - 1),
         reader@.claim.unwrap().history == (key.claim_history)(state.0[key.index(reader@.ticket - 1)].0),
 {

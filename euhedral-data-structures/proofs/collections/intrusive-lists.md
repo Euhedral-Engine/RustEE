@@ -21,15 +21,19 @@ mutable borrow back to its original slot without changing other slots.
 A link selector must return normally, select the same field throughout an
 operation, and limit writes to the returned borrow. The proof checks the
 selector's call preconditions and accounts for its writeback. Each operation
-requires the store's `valid_slots` and `projection.selects(link)`, that the
-selector picks the link field of the slot it is given. No verified code calls
-the list, so the caller supplies both; the proof does not derive them from the
-store. The public
-proof contracts preserve the head's identity during unary operations and
+requires a valid store and a selector that picks the specified link field.
+A [verified caller](../../tests/unit/collections_client.rs) derives both
+conditions for two lists in one slab. The second head refuses to unlink
+the first list's middle node, leaving both its own head and all slots
+unchanged. The owner then removes that node and pops the two endpoints.
+
+Equality includes the head's identity. Two independently created empty
+heads compare unequal. Use `is_empty()` to test for an empty list.
+The contracts preserve the head's identity during unary operations and
 record the exchange on append into an empty head. A verified caller can
 use an unchanged slot's frame or carry another list's consistency through
-an update to disjoint slots. Double-ended iteration yields the exact slot order when the store and selector agree
-with the list. Its lower size hint is zero and its upper bound is the
+an update to disjoint slots. Double-ended iteration yields the exact slot
+order when the store and selector agree with the list. Its lower size hint is zero and its upper bound is the
 remaining recorded length. On a mismatched store, iteration can yield a
 recorded slot before stopping in that direction.
 

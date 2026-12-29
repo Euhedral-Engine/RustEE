@@ -7,6 +7,12 @@ permission. A write callback's result and final mutable reference value agree
 with the returned proof state. Each access supplies the view for the next handoff,
 and `get` is proven `no_unwind`.
 
+The [handoff proof](../../tests/unit/sync/owned/handoff.rs) starts with a
+new cell. Its owner stores a value and splits permission between two readers.
+Both the copy and callback reads return the stored value. Recombining the
+shares requires a view covering both reads. The next write callback returns
+the old value and the following read returns the replacement.
+
 Plain Rust callers establish the ordering required by the safety contract.
 During a write, access goes through the callback's reference, including access
 on the same thread. The [raw cell boundary](../../src/sync/owned/trusted.rs) translates

@@ -37,8 +37,8 @@ fn register_with_view(
         slot,
         callback,
         order,
-        view,
-        (ticket, site),
+        (view, ticket, site),
+        verus_exec_expr! { Tracked(&mut (ViewSeen::new(), None, None)) },
     );
     registration::finish_registration(
         hook.protocol.fired.progress(),

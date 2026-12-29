@@ -206,6 +206,7 @@ impl<T: CompactPointer> PointerSlot<T> {
     /// # Safety
     ///
     /// The sole consumer must keep this slot's word live and immutable for the borrow.
+    /// Its handoff must include all previous clears and its acquire must see the publication.
     #[inline(always)]
     #[allow(
         dead_code,
@@ -222,7 +223,11 @@ impl<T: CompactPointer> PointerSlot<T> {
     )]
     pub(in crate::queues) unsafe fn peek_retained<'a>(&'a self) -> &'a T {
         proof_decl! { let tracked (point, readable) = held.borrow(self, reader, view@); }
-        proof_with! { Tracked(readable), Tracked(point), Tracked(view) }
-        self.peek_payload()
+        // SAFETY: The retained reader keeps the ordered handoff and
+        // publication. Its lease prevents a clear while the borrow is live.
+        unsafe {
+            proof_with! { Tracked(readable), Tracked(point), Tracked(view) }
+            self.peek_payload()
+        }
     }
 }

@@ -51,6 +51,7 @@ impl BankedLifo {
             self.debt_settlement_input(id, held, amount, commit, old(vs)@),
             self.free_records.started(*records), self.free_epochs.started(*epochs),
             sponsor.instance_id() == self.slot_actor_id() && sponsor.value().can_pay_debt(),
+            commit.is_some() ==> sponsor.value().may_pay(commit.unwrap().key()),
         ensures
             final(vs)@.contains(old(vs)@),
             id == FIRST_EPOCH ==> result@.0 == held,
@@ -89,7 +90,7 @@ impl BankedLifo {
                     subject: None, checked: None, exchanged: None, birth_read: None,
                     predecessor: None, decremented: None, returned: None, discharged: None,
                 };
-                    let tracked receipt = DebtSettlementReceipt::issue(self, trace, started, vs@, None, None);
+                    let tracked receipt = DebtSettlementReceipt::issue(self, trace, started, vs@, None, None, None);
                 }
                 proof_with! { |= Tracked((held, receipt, sponsor)) }
                 ()
@@ -109,11 +110,20 @@ impl BankedLifo {
         };
         proof_decl! { let ghost check = Some((checked.0@.0, checked.0@.1, before, vs@)); }
         if before == NO_DEBT as u64 {
+            proof! {
+                if commit.is_some() {
+                    self.project_record_at(id);
+                    let initial = units.publication.value().fields.debt;
+                    assert(initial.point.hist().contains_timestamp(initial.last));
+                    assert(checked.0@.1.timestamp > initial.last);
+                    assert(checked.2.is_some() && checked.2.unwrap().matches(commit.unwrap().key()));
+                }
+            }
             return {
                 proof_decl! { let ghost trace = DebtSettlement {
                     subject, checked: check, exchanged: None, birth_read: None, predecessor, decremented: None, returned: None, discharged: None,
                 };
-                    let tracked receipt = DebtSettlementReceipt::issue(self, trace, started, vs@, None, None);
+                    let tracked receipt = DebtSettlementReceipt::issue(self, trace, started, vs@, checked.2, None, None);
                 }
                 proof_with! { |= Tracked((original, receipt, sponsor)) }
                 ()
@@ -166,7 +176,7 @@ impl BankedLifo {
             }
             proof_decl! { let ghost entered = vs@; let tracked released; }
             proof! { born = Some((birth_read.0, birth_read.1, birth, entered)); }
-            proof_with! { Tracked(&mut *vs), Tracked(None), Tracked(records), Tracked(epochs), Ghost(None), Tracked(None), Tracked(paid.2), Tracked(None) => Tracked(released) }
+            proof_with! { Tracked(&mut *vs), Tracked(None), Tracked(records), Tracked(epochs), Ghost(None), Tracked(None), Tracked(paid.2), Tracked(None), Tracked(None) => Tracked(released) }
             self.release_record(debt, birth as u64 + 1);
             proof_decl! {
                 let tracked discharge_credit = create_open_invariant_credit();
@@ -199,7 +209,7 @@ impl BankedLifo {
             let ghost trace = DebtSettlement {
                 subject, checked: check, exchanged: exchange, birth_read: born, predecessor, decremented, returned, discharged,
             };
-            let tracked receipt = DebtSettlementReceipt::issue(self, trace, started, vs@, discharged, bitmap);
+            let tracked receipt = DebtSettlementReceipt::issue(self, trace, started, vs@, Some(paid.5), discharged, bitmap);
         }
         proof_decl! { let tracked returned = available_actor.tracked_unwrap(); }
         proof_with! { |= Tracked((updated, receipt, returned)) }

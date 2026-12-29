@@ -25,6 +25,8 @@ mod role_checkout;
 mod rules;
 #[path = "verus_trust/sha256.rs"]
 mod sha256;
+#[path = "verus_trust/sink_dispatch.rs"]
+mod sink_dispatch;
 #[path = "verus_trust/tokens.rs"]
 mod tokens;
 #[path = "verus_trust/workspace.rs"]
@@ -53,22 +55,22 @@ const PLAIN_QUEUE: &str = "euhedral-data-structures/src/queues/plain_queue.rs";
 const PLAIN_QUEUE_CALLBACKS: &str = "euhedral-data-structures/src/queues/plain_queue/callbacks.rs";
 // Verus checks each history transition. The pin covers closure ownership across the entire interface.
 const PLAIN_QUEUE_CALLBACKS_SHA256: &str =
-    "769ea081719250d3fd80e829699c2c721a08e91168e4bd2092f5e5897480b678";
+    "d16eba9dfcd9a90c9c97dcf013183f8ab795d5e386f7e49163632d7b41f640c9";
 const CALLBACK_INVOCATIONS: &str =
     "euhedral-data-structures/src/queues/plain_queue/callbacks/invocation.rs";
 
 // The method returns the same accumulator that it extends after every failed epoch scan.
-const EPOCH_RETRY_SHA256: &str = "bcc0b629e8bcd21f4806df2cdef9510a424074e944c6bcff5b6640a7a7669b6b";
+const EPOCH_RETRY_SHA256: &str = "7ddb6553d1406ebfc755b97059b496a85c56849b8c8e617eb0da8da5e9053c97";
 
 // Preserve the complete retry history and the exact successful attempt on return.
-const PUSH_RETRY_SHA256: &str = "560fe68e05a5785f57d70281916291e516db27752ee04811d1f07334dd2bd03c";
+const PUSH_RETRY_SHA256: &str = "71c67a607d4a816e757e14885ab0c638de244538e282239c5dfd298763b03403";
 
 // Preserve admission, retry, and detached fallback custody across the cohort pop loops.
-const POP_RETRY_SHA256: &str = "0844a79c2f2602edc0fb83730d7a80fb608b46ba37093c5f3f0c47ab6ae2feee";
+const POP_RETRY_SHA256: &str = "41d33f8c3970c76ed103a409e56fe1311b805bf9889edf368b8a7df732f85977";
 
 // Preserve cohort detach retry custody and empty/chain return handling.
 const DETACH_RETRY_SHA256: &str =
-    "a5bd46c709d715a4d7cc1b4591f00f738fc7f01e3f117d33f1186dfe5564629f";
+    "fcc1d22c7552c956c8eb57bdb890118b4be5208a42e7709a23d20c66fa545891";
 
 const COMPACT_POINTER_SOURCE: &str = "euhedral-data-structures/src/queues/chunk.rs";
 const COMPACT_POINTER_CONTRACT_SHA256: &str =
@@ -111,7 +113,7 @@ const SIZE_CLASS_ARRAY_SOURCES: [(&str, Label, &str); 2] = [
     (
         SIZE_CLASS_CONSTRUCTION,
         Label::Proven,
-        "91b11f6640adc51cd682e6abbf055102a44e3a4532fc260a74348917e700d9d1",
+        "93803461b59cea5194ddf1b1bd2634af85de88b2b062816946ea52a59a0c98b0",
     ),
     (
         SIZE_CLASS_ARRAY_ADAPTER,
@@ -124,6 +126,62 @@ const SIZE_CLASS_ARRAY_SOURCES: [(&str, Label, &str); 2] = [
 struct Checked {
     problems: Vec<String>,
     lists: BTreeMap<String, String>,
+}
+
+struct ProofMount {
+    host: &'static str,
+    client: &'static str,
+    module: &'static str,
+}
+
+const PROOF_MOUNTS: &[ProofMount] = &[
+    ProofMount {
+        host: "euhedral-data-structures/src/queues/core.rs",
+        client: "euhedral-data-structures/tests/unit/queues/core/pending.rs",
+        module: "#[cfg(verus_keep_ghost)]\n#[path = \"../../tests/unit/queues/core/pending.rs\"]\nmod pending;",
+    },
+    ProofMount {
+        host: "euhedral-data-structures/src/queues/partitioned.rs",
+        client: "euhedral-data-structures/tests/unit/queues/partitioned/clear.rs",
+        module: "#[cfg(verus_keep_ghost)]\n#[path = \"../../tests/unit/queues/partitioned/clear.rs\"]\nmod clear;",
+    },
+];
+
+#[derive(Clone, Copy)]
+struct TestMounts {
+    unit_test_line: Option<usize>,
+    proof_path_token: Option<usize>,
+}
+
+/// Check the literal as well as the token position because tokenization drops string contents.
+fn proof_mount(
+    source: &Source,
+    body: &[Token],
+    sources: &[Source],
+    expected: &ProofMount,
+) -> Option<usize> {
+    if source.path != expected.host || label(&source.text).0 != Label::Proven {
+        return None;
+    }
+    let mut clients = sources.iter().filter(|s| s.path == expected.client);
+    let client = clients.next()?;
+    if clients.next().is_some() || label(&client.text).0 != Label::Proven {
+        return None;
+    }
+    let mount = tokens(expected.module);
+    let start = rules::unconditional_item_start(body, &mount)?;
+    let line = body[start].line;
+    let exact = source
+        .text
+        .lines()
+        .skip(line - 1)
+        .take(3)
+        .eq(expected.module.lines());
+    if !exact || !rules::unconditional_private_module(body, expected.module) {
+        return None;
+    }
+    let offset = mount.iter().position(|token| token.text == "path")?;
+    Some(start + offset)
 }
 
 /// Checks `sources` against their labels and the manifests (`manifests`: (member, text) for every member) against the
@@ -148,13 +206,32 @@ fn check(root_manifest: &str, manifests: &[(String, String)], sources: &[Source]
             tokens,
         ));
         lines.extend(sync_trust_problems(&source.path, tokens));
+        let proof_path_token = PROOF_MOUNTS
+            .iter()
+            .find(|expected| source.path == expected.host)
+            .and_then(|expected| {
+                let mount = proof_mount(source, tokens, sources, expected);
+                if mount.is_none() {
+                    lines.push((
+                        1,
+                        format!(
+                            "proof client {} must be mounted exactly once with its proven label",
+                            expected.client
+                        ),
+                    ));
+                }
+                mount
+            });
         match found {
             Label::Proven => lines.extend(proven_problems(
                 &source.path,
                 tokens,
                 is_ghost_only(&source.path, &ghost),
                 !source.path.starts_with(VSTD_EXEMPT),
-                unit_test_mount(source),
+                Some(TestMounts {
+                    unit_test_line: unit_test_mount(source),
+                    proof_path_token,
+                }),
             )),
             Label::Plain => lines.extend(plain_problems(tokens)),
             Label::Trusted => {}
@@ -398,21 +475,17 @@ fn synchronization_user_dispatch_allows_arbitrary_invariant_effects_and_unwind()
     let functions: &[(&str, &[&str])] = &[
         ("box_lease.rs", &["allocate"]),
         ("sync/mailbox/boxes.rs", &["dispose"]),
+        ("sync/mailbox/checked.rs", &["replace", "take", "destroy"]),
         (
-            "sync/mailbox/checked.rs",
-            &[
-                "replace",
-                "take",
-                "destroy",
-                "check_value_handoffs",
-                "check_zst_handoffs",
-            ],
+            "../tests/unit/sync/mailbox/publication.rs",
+            &["check_value_handoffs", "check_zst_handoffs"],
         ),
         ("sync/mailbox/protocol.rs", &["publish_stop"]),
         ("sync/take_all/raw.rs", &["borrow_link"]),
+        ("sync/take_all/checked.rs", &["next_owned", "push"]),
         (
-            "sync/take_all/checked.rs",
-            &["next_owned", "push", "check_handoff"],
+            "../tests/unit/sync/take_all/ownership.rs",
+            &["check_handoff"],
         ),
         (
             "sync/completion_hook/registration.rs",
@@ -508,6 +581,68 @@ fn the_committed_file_lists_match_the_labels() {
 const PROVEN: &str = concat!("// verus", ": proven\n");
 const TRUSTED: &str = concat!("// verus", ": trusted\n");
 const MANIFEST: &str = "[package]\nname = \"c\"\n[dependencies]\nvstd = \"=1.0.0\"\n";
+
+#[test]
+fn the_queue_proof_clients_keep_their_private_proven_mounts() {
+    for expected in PROOF_MOUNTS {
+        check_proof_mount(expected);
+    }
+}
+
+fn check_proof_mount(expected: &ProofMount) {
+    let module = expected.module;
+    let declaration = module.lines().last().unwrap();
+    let filename = expected.client.rsplit('/').next().unwrap();
+    let checked = |path: &str, body: &str, client: Option<&str>| {
+        let member = "euhedral-data-structures".to_owned();
+        let mut sources = vec![Source {
+            path: path.to_owned(),
+            member: member.clone(),
+            text: format!("{PROVEN}{body}"),
+        }];
+        if let Some(text) = client {
+            sources.push(Source {
+                path: expected.client.to_owned(),
+                member: member.clone(),
+                text: text.to_owned(),
+            });
+        }
+        check("", &[(member, MANIFEST.to_owned())], &sources).problems
+    };
+    let clean = checked(expected.host, module, Some(PROVEN));
+    assert!(
+        !names(&clean, "proof client") && !names(&clean, "other source"),
+        "{clean:?}"
+    );
+    for changed in [
+        module.replace(declaration, "mod renamed;"),
+        module.replace(declaration, &format!("pub {declaration}")),
+        module.replace(filename, "other.rs"),
+        module.replace(filename, &format!("subdir/{filename}")),
+        module.replace("verus_keep_ghost", "test"),
+        module.replace("#[cfg(verus_keep_ghost)]\n", ""),
+        format!("mod inner {{\n{module}\n}}"),
+        format!("{module}\n{module}"),
+        String::new(),
+    ] {
+        let problems = checked(expected.host, &changed, Some(PROVEN));
+        assert!(names(&problems, "proof client"), "{changed}: {problems:?}");
+    }
+    for client in [None, Some(TRUSTED), Some("")] {
+        assert!(names(
+            &checked(expected.host, module, client),
+            "proof client"
+        ));
+    }
+    assert!(names(
+        &checked(
+            "euhedral-data-structures/src/queues/other.rs",
+            module,
+            Some(PROVEN)
+        ),
+        "other source"
+    ));
+}
 
 /// The problems of a one-crate workspace `c` with `manifest` and `files` (path below `c/`, text).
 fn problems_of(root_manifest: &str, manifest: &str, files: &[(&str, &str)]) -> Vec<String> {
@@ -707,23 +842,17 @@ fn only_approved_pool_retry_loops_may_omit_their_decreases_clauses() {
         assert!(names(&check_retry(metadata_path, &wrong), "unchecked code"));
     }
     let settle_path = "euhedral-data-structures/src/pool/size_class_pool/settle.rs";
-    let settle = "impl SizeClassPool { fn drain_walk() { #[cfg_attr(verus_keep_ghost, verus_spec(invariant chain.valid(), decreases chain.len()))] while *next != EMPTY_INDEX {} } }";
+    let source = read_source(&workspace().join(settle_path));
+    let settle = source.strip_prefix(PROVEN).unwrap();
+    assert!(settle.contains("fn drain_walk"));
+    assert!(settle.contains("fn unwind_walk"));
     assert!(check_retry(settle_path, settle).is_empty());
-    assert!(
-        check_retry(
-            settle_path,
-            &settle.replace("fn drain_walk", "fn unwind_walk")
-        )
-        .is_empty()
-    );
     for wrong in [
-        settle.replace("fn drain_walk", "fn walk_step"),
+        settle.replace("fn drain_walk", "fn other_walk"),
+        settle.replace("fn unwind_walk", "fn other_walk"),
         settle.replace("*next != EMPTY_INDEX", "*next != 0"),
         settle.replace("while *next != EMPTY_INDEX", "loop"),
-        settle.replace(
-            "verus_spec(invariant",
-            "verus_spec(assume(false), invariant",
-        ),
+        settle.replace("invariant\n", "assume(false), invariant\n"),
     ] {
         assert!(names(&check_retry(settle_path, &wrong), "build switch"));
     }
@@ -795,6 +924,14 @@ fn the_cohort_push_retries_with_its_reserved_slot_and_returns_all_attempts() {
         retry.replace("loop {", "loop { continue;"),
         retry.replace("self.try_push_cohort(head, node, slot)", "true"),
         retry.replace("held = attempt.retry.tracked_unwrap();", "held = input;"),
+        retry.replace(
+            "prefix = self.record_delay(head, prefix, attempt.delay.tracked_unwrap());",
+            "",
+        ),
+        retry.replace(
+            "self.record_delay(head, prefix,",
+            "self.record_delay(head, original,",
+        ),
         format!("mod other {{ {retry} }}"),
     ] {
         let problems = check_retry(path, &wrong);
@@ -858,6 +995,7 @@ fn the_cohort_pop_retries_only_through_its_checked_admission_and_detached_fallba
         retry.replace("Some(slot)", "Some(0)"),
         retry.replace("Some(top)", "Some(0)"),
         retry.replace("epoch_id = id;", "epoch_id = 0;"),
+        retry.replace("attempts: history", "attempts: no_delays()"),
     ] {
         assert!(names(&check_retry(path, &wrong), "pop retry loop"));
     }
@@ -896,6 +1034,7 @@ fn the_cohort_detach_retries_only_through_its_checked_attempt() {
         retry.replace("END", "0"),
         retry.replace("first\n", "0\n"),
         retry.replace("empty: attempt.empty", "empty: None"),
+        retry.replace("losses, observed, before", "Map::empty(), observed, before"),
     ] {
         assert!(names(&check_retry(path, &wrong), "detach retry loop"));
     }
@@ -948,6 +1087,7 @@ fn epoch_allocation_returns_every_observed_miss() {
     let result = "let tracked result = (attempt.started.tracked_unwrap()";
     for wrong in [
         allocation.replace("Ghost(misses)", "Ghost(Seq::empty())"),
+        allocation.replace("Some(result.0.revision)", "None"),
         allocation.replace(result, &format!("misses = Seq::empty(); {result}")),
         allocation.replace(
             result,
@@ -1052,6 +1192,34 @@ fn size_class_drain_guard_keeps_its_pinned_unwind_boundary() {
         assert!(check_guard(&changed).contains(&format!(
             "{SIZE_CLASS_DRAIN_GUARD}:1: size-class drain guard: audited source differs from its pin"
         )));
+    }
+}
+
+#[test]
+fn size_class_drain_forwards_each_returned_value_once() {
+    let root = workspace();
+    for (file, operation, call) in [
+        (
+            "dispatch",
+            "drain_class",
+            "self.drain_walk(&mut guard.next, f);",
+        ),
+        ("settle", "drain_walk", "deliver(&mut f, value);"),
+        ("settle", "deliver", "callback(value);"),
+    ] {
+        let path = format!("euhedral-data-structures/src/pool/size_class_pool/{file}.rs");
+        let source = read_source(&root.join(&path));
+        let check = |text: &str| pool_effect_problems(&path, &tokens(text));
+        assert!(check(&source).is_empty());
+        assert_eq!(source.matches(call).count(), 1);
+        for replacement in [String::new(), call.repeat(2), "callback(0);".to_owned()] {
+            let changed = source.replacen(call, &replacement, 1);
+            assert!(
+                check(&changed)
+                    .iter()
+                    .any(|(_, reason)| reason.contains(operation))
+            );
+        }
     }
 }
 
@@ -1246,26 +1414,33 @@ fn a_collection_prophecy_belongs_to_its_listed_spec() {
         )
         .problems
     };
-    let path = "queues/partition_traversal.rs";
-    let declaration = "#[verifier::prophetic] spec fn future_partitions() -> bool { true }";
-    assert!(check_source(path, declaration).is_empty());
-    for invalid in [
-        declaration.replace("future_partitions", "unlisted"),
-        declaration.replace("spec fn", "fn"),
-        declaration.replace("spec fn", "proof fn"),
-        declaration.replace("#[verifier", "#![verifier"),
+    for (path, name) in [
+        ("queues/partition_traversal.rs", "future_partitions"),
+        (
+            "queues/queue/role_types/single_consumer.rs",
+            "checked_prefix",
+        ),
     ] {
-        assert!(
-            names(&check_source(path, &invalid), "unchecked code"),
-            "{invalid}"
-        );
+        let declaration = format!("#[verifier::prophetic] spec fn {name}() -> bool {{ true }}");
+        assert!(check_source(path, &declaration).is_empty());
+        for invalid in [
+            declaration.replace(name, "unlisted"),
+            declaration.replace("spec fn", "fn"),
+            declaration.replace("spec fn", "proof fn"),
+            declaration.replace("#[verifier", "#![verifier"),
+        ] {
+            assert!(
+                names(&check_source(path, &invalid), "unchecked code"),
+                "{invalid}"
+            );
+        }
+        assert!(names(
+            &check_source("queues/other.rs", &declaration),
+            "unchecked code"
+        ));
+        let assumption = declaration.replace("{ true }", "{ assume(false); true }");
+        assert!(names(&check_source(path, &assumption), "assumption"));
     }
-    assert!(names(
-        &check_source("queues/other.rs", declaration),
-        "unchecked code"
-    ));
-    let assumption = declaration.replace("{ true }", "{ assume(false); true }");
-    assert!(names(&check_source(path, &assumption), "assumption"));
 }
 
 #[test]
@@ -1560,7 +1735,36 @@ fn native_pool_drop_impls_are_required_in_every_build() {
         }
     }
     let disabled = format!("#![cfg(any())]\n{source}");
-    assert_eq!(pool_effect_problems(path, &tokens(&disabled)).len(), 3);
+    assert_eq!(pool_effect_problems(path, &tokens(&disabled)).len(), 5);
+}
+
+#[test]
+fn both_object_pool_defaults_always_delegate_to_the_verified_constructor() {
+    let path = "euhedral-data-structures/src/pool/mod.rs";
+    let source = read_source(&workspace().join(path));
+    assert!(pool_effect_problems(path, &tokens(&source)).is_empty());
+    for owner in ["SinglePool", "SharedPool"] {
+        let implementation = format!(
+            "impl<T> Default for {owner}<T> {{\n    fn default() -> Self {{\n        Self::new()\n    }}\n}}"
+        );
+        assert_eq!(source.matches(&implementation).count(), 1);
+        for replacement in [
+            String::new(),
+            implementation.replace("Self::new()", "Self::with_capacity(1)"),
+            format!("{implementation}\n{implementation}"),
+            format!("#[cfg(debug_assertions)]\n{implementation}"),
+            format!("#[cfg_attr(debug_assertions, cfg(any()))]\n{implementation}"),
+            format!("const _: () = {{ {implementation} }};"),
+            format!("macro_rules! disabled {{ () => {{ {implementation} }}; }}"),
+        ] {
+            let problems = pool_effect_problems(
+                path,
+                &tokens(&source.replace(&implementation, &replacement)),
+            );
+            assert_eq!(problems.len(), 1, "{owner}: {replacement}");
+            assert!(problems[0].1.contains(&format!("{owner}::default")));
+        }
+    }
 }
 
 #[test]
@@ -1597,11 +1801,60 @@ fn check_object_pool_checkout_dispatch(path: &str, checkout: &str) {
         assert_eq!(failures.len(), 1);
         assert!(failures[0].1.contains(pool) && failures[0].1.contains("get_or_create"));
     }
-    let poll = "verus_exec_expr!(poll(&self.consumer, &self.access, Tracked(read)))";
+    let poll = "verus_exec_expr!(poll(
+            &self.consumer,
+            &self.access,
+            Tracked(read),
+            Tracked(extra),
+            Tracked(idle)
+        ))";
     assert_eq!(source.matches(poll).count(), 1);
-    let failures = check(&source.replace(poll, "(None, Ghost(None), Tracked(None))"));
+    let failures =
+        check(&source.replace(poll, "(None, Ghost(None), Tracked(None), Tracked(None))"));
     assert_eq!(failures.len(), 1);
     assert!(failures[0].1.contains("SharedPool<T>") && failures[0].1.contains("take"));
+}
+
+#[test]
+fn object_pool_boundary_forwards_the_acceptance_and_disposal_receipts() {
+    let path = "euhedral-data-structures/src/pool/queue_boundary.rs";
+    let source = read_source(&workspace().join(path));
+    let check = |body: &str| pool_effect_problems(path, &tokens(body));
+    assert!(check(&source).is_empty());
+    for (original, replacement, method) in [
+        (
+            "(result, Ghost(observed), remaining, Tracked(transfer))",
+            "(result, Ghost(observed), remaining, Tracked(None))",
+            "offer",
+        ),
+        (
+            "(result, Ghost(observed), remaining, Tracked(transfer))",
+            "(Ok(()), Ghost(observed), remaining, Tracked(transfer))",
+            "offer",
+        ),
+        (
+            "    (item, observed, owned, next_idle)\n",
+            "    (None, observed, owned, next_idle)\n",
+            "poll",
+        ),
+        (
+            "    (observed, retired)\n",
+            "    (observed, Tracked(Seq::tracked_empty()))\n",
+            "clear_single",
+        ),
+        (
+            "(cleared, Ghost(observed), batch, retired)",
+            "(cleared, Ghost(observed), batch, Tracked(Seq::tracked_empty()))",
+            "clear_shared_batch",
+        ),
+    ] {
+        let source = source.replace("\r\n", "\n");
+        let modified = source.replace(original, replacement);
+        assert_ne!(source, modified);
+        let failures = check(&modified);
+        assert_eq!(failures.len(), 1, "{method}");
+        assert!(failures[0].1.contains(method));
+    }
 }
 
 #[test]
@@ -2483,6 +2736,12 @@ fn compact_slots_borrow_only_their_existing_words() {
             "slot word access: borrow_word_for_peek",
         ),
         (
+            "euhedral-data-structures/src/queues/chunk/compact_payload.rs",
+            "pub(super) unsafe fn peek_payload<'a>",
+            "pub(super) fn peek_payload<'a>",
+            "compact peek requires an ordered handoff",
+        ),
+        (
             "euhedral-data-structures/src/queues/chunk/slot_link.rs",
             "&self.atomic, marker, Tracked(point), Tracked(view), Tracked(staged)",
             "&self.atomic, core::ptr::null_mut(), Tracked(point), Tracked(view), Tracked(staged)",
@@ -2923,6 +3182,31 @@ fn teardown_only_gates_the_decreasing_loop_specification() {
                 .iter()
                 .any(|(_, problem)| problem.contains("build switch"))
         );
+    }
+}
+
+#[test]
+fn both_adder_defaults_keep_the_platform_query_and_its_fallback() {
+    for name in ["padded_long_adder", "padded_double_adder"] {
+        let path = format!("euhedral-data-structures/src/atomics/{name}.rs");
+        let source = fs::read_to_string(workspace().join(&path)).unwrap();
+        let check = |body: &str| {
+            atomic_effect_problems(&path, &tokens(body))
+                .iter()
+                .any(|(_, problem)| problem.contains("platform result"))
+        };
+        assert!(!check(&source), "{path}");
+        for (before, after) in [
+            ("super::parallelism::available_stripes()", "Some(3)"),
+            ("detected.unwrap_or(1)", "detected.unwrap_or(2)"),
+            ("cursors, detected);", "cursors, Some(length));"),
+            ("Self::new()", "Self::with_length(1)"),
+        ] {
+            assert!(
+                check(&source.replace(before, after)),
+                "{path} accepted {after}"
+            );
+        }
     }
 }
 
@@ -3599,6 +3883,7 @@ fn queue_cleanup_keeps_owning_arc_dispatch_and_native_recovery() {
     const LEAF: &str = "euhedral-data-structures/src/queues/chunk/retirement/slots.rs";
     const CORE_DROP: &str = "euhedral-data-structures/src/queues/core/trusted_drop.rs";
     const RECOVERY: &str = "euhedral-data-structures/src/queues/chunk/raw_owner.rs";
+    const TRAVERSAL: &str = "euhedral-data-structures/src/queues/core/storage/reclamation.rs";
     let (_, _, sources) = read_workspace();
     for (path, before, after, diagnostic) in [
         (
@@ -3766,9 +4051,33 @@ fn queue_cleanup_keeps_owning_arc_dispatch_and_native_recovery() {
         ),
         (
             CORE_DROP,
-            "chunk = next;",
-            "std::mem::forget(_boxed); chunk = next;",
+            "unsafe { self.consumer.reclaim_remaining() };",
+            "",
             "cleanup effects",
+        ),
+        (
+            TRAVERSAL,
+            "chunk = next;",
+            "std::mem::forget(recovered); chunk = next;",
+            "queue allocation traversal",
+        ),
+        (
+            TRAVERSAL,
+            "verus_exec_expr! { recovered.install_terminal(Tracked(terminal), Tracked(synchronized)) };",
+            "",
+            "queue allocation traversal",
+        ),
+        (
+            TRAVERSAL,
+            "decreases order.len() - index",
+            "decreases order.len()",
+            "queue allocation traversal",
+        ),
+        (
+            TRAVERSAL,
+            "self.read_chunk()",
+            "std::ptr::null_mut()",
+            "queue allocation traversal",
         ),
         (
             RECOVERY,

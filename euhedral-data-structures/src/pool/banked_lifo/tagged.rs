@@ -2,6 +2,8 @@
 //! Shared tagged-head state and construction.
 
 #[cfg(verus_keep_ghost)]
+use super::dispatch::{OrderObservation, RosterAccess, slot_attachment};
+#[cfg(verus_keep_ghost)]
 use super::encoding::Encoding;
 use super::trusted::MetadataKey;
 #[cfg(verus_keep_ghost)]
@@ -19,6 +21,8 @@ use super::trusted::{
     Published, RootChainStorage, StampLog,
 };
 #[cfg(verus_keep_ghost)]
+use super::trusted::{LinkOwner, owns_write};
+#[cfg(verus_keep_ghost)]
 use super::word::END;
 #[cfg(verus_keep_ghost)]
 use super::word::{COHORT, FROZEN};
@@ -31,8 +35,14 @@ use euhedral_weak_memory::invariant::ObjectiveInvariant;
 use euhedral_weak_memory::thread_view::{ThreadView, ViewSeen};
 use vstd::cell::CellId;
 use vstd::invariant::InvariantPredicate;
+#[cfg(verus_keep_ghost)]
+use vstd::invariant::OpenInvariantCredit;
+#[cfg(verus_keep_ghost)]
+use vstd::open_atomic_invariant_in_proof;
 use vstd::prelude::*;
 use vstd::tokens::InstanceId;
+#[cfg(verus_keep_ghost)]
+use vstd::tokens::UniqueValueToken;
 
 mod cohort;
 #[cfg(verus_keep_ghost)]
@@ -42,10 +52,12 @@ pub(super) use cohort::census;
 mod selector;
 
 #[cfg(verus_keep_ghost)]
-use cohort::verus::{cohort_record_history, cohort_valid, observed_message};
+use cohort::verus::{chain_at_pair, cohort_record_history, cohort_valid, observed_message};
 
 #[cfg(verus_keep_ghost)]
-use super::trusted::slot_actors::{InitialHeadActors, head_actor_storage, registered_roster};
+use super::trusted::slot_actors::{
+    InitialHeadActors, head_actor_storage, records_order, registered_roster,
+};
 
 verus! {
 
@@ -128,18 +140,24 @@ struct TagPred;
 impl InvariantPredicate<Key, Contents> for TagPred {
     closed spec fn inv(key: Key, contents: Contents) -> bool {
         let (((pt, (((permit, recent), ledger), stored)), cohort), held_actors) = contents;
-        let actors = held_actors.1.value().unwrap();
+        let actors = held_actors.1.roster().unwrap();
         let history = pt.hist();
         let last = last_of(pt, key.1);
         &&& pt.loc() == key.0
         &&& contiguous(history, key.1, last)
+        &&& tags::covers_updates(history, history.thread_view(last))
         &&& ledger.instance_id() == key.4
         &&& stored.instance_id() == key.6
         &&& cohort_valid(key, cohort)
         &&& held_actors.0.id() == key.16.2 && held_actors.1.instance_id() == key.16.2
-        &&& held_actors.1.value().is_some()
+        &&& held_actors.1.roster().is_some()
+        &&& held_actors.1.closing_at(cohort.0, cohort_encoding(key.2), last_of(cohort.0, key.8))
+        &&& held_actors.1.covers(key.13, key.16.1,
+            if stored.value().is_some() { None } else { cohort.1.1.value().root }, cohort.1.1.value().publication())
         &&& actors.0.id() == key.16.0 && actors.0.capacity() == key.2
         &&& registered_roster(actors.0, key.16.1, key.4, actors.1, actors.2)
+        &&& records_order(actors, key.16.1, if stored.value().is_some() { stored.value().unwrap().order }
+            else { cohort.1.0.0.value().unwrap().available_order() })
         &&& actors.1.dom().len() == if stored.value().is_some() { stored.value().unwrap().order.len() }
             else { cohort.1.0.0.value().unwrap().unreserved() }
         &&& stored.value().is_some() == cohort.1.0.1.value().is_none()
@@ -228,6 +246,223 @@ pub(super) open spec fn valid_step(ids: BankIds, old: u64, new: u64, input: Opti
 
 pub(super) open spec fn in_range(word: u64, capacity: u32) -> bool {
     (word as u32) < capacity || word as u32 == END
+}
+
+proof fn project_suffix(
+    order: Seq<u32>, shape: OwnedChain, view: ThreadView, head: nat,
+    tracked owners: &Map<nat, LinkOwner>, tracked attachment: &slot_attachment::Instance,
+    tracked live: &slot_attachment::attached,
+)
+    requires
+        *owners == shape.owners, shape.order.no_duplicates(),
+        forall|at: int| 0 <= at < shape.order.len() ==> (#[trigger] shape.order[at]) < END,
+        shape.attached(Some(attachment.id()), head, view),
+        forall|slot: nat| #[trigger] owners.dom().contains(slot) <==> slot < END && shape.order.contains(slot as u32),
+        live.instance_id() == attachment.id(),
+        order.len() <= shape.order.len(),
+        order == shape.order.skip(shape.order.len() - order.len()),
+    ensures
+        order.no_duplicates(),
+        forall|i: int| 0 <= i < order.len() ==> {
+            let slot = (#[trigger] order[i]) as nat;
+            &&& live.value().dom().contains(slot)
+            &&& live.value()[slot].1 == head
+        },
+{
+    let offset = shape.order.len() - order.len();
+    assert forall|i: int, j: int| 0 <= i < order.len() && 0 <= j < order.len() && i != j implies
+        #[trigger] order[i] != #[trigger] order[j] by {
+        assert(order[i] == shape.order[i + offset]);
+        assert(order[j] == shape.order[j + offset]);
+    }
+    if !(forall|i: int| 0 <= i < order.len() ==> {
+        let slot = (#[trigger] order[i]) as nat;
+        &&& live.value().dom().contains(slot)
+        &&& live.value()[slot].1 == head
+    }) {
+        let i = choose|i: int| 0 <= i < order.len() && {
+            let slot = (#[trigger] order[i]) as nat;
+            !live.value().dom().contains(slot) || live.value()[slot].1 != head
+        };
+        let slot = order[i] as nat;
+        assert(order[i] == shape.order[i + offset]);
+        assert(shape.order.contains(order[i]));
+        assert(slot < END && owners.dom().contains(slot));
+        assert(shape.owners[slot].attached_to(Some(attachment.id()), slot, head, view));
+        let tracked ticket = owners.tracked_borrow(slot).payload.tracked_borrow();
+        attachment.identify(slot, ticket.value(), live, ticket);
+        assert(false);
+    }
+}
+
+proof fn exclude_removed(
+    directory: LinkDirectory, order: Seq<u32>, shape: OwnedChain, view: ThreadView,
+    tracked owners: &Map<nat, LinkOwner>, slot: u32, tracked held: Option<LinkOwner>, returned: ThreadView,
+) -> (tracked out: Option<LinkOwner>)
+    requires
+        *owners == shape.owners, shape.valid(directory, view),
+        order.len() <= shape.order.len(),
+        order == shape.order.skip(shape.order.len() - order.len()),
+        held.is_some() ==> owns_write(directory, slot as nat, held.unwrap(), returned),
+    ensures
+        out == held, held.is_some() ==> !order.contains(slot),
+        order.no_duplicates(),
+        forall|i: int| 0 <= i < order.len() ==> directory.dom().contains((#[trigger] order[i]) as nat),
+{
+    let offset = shape.order.len() - order.len();
+    assert forall|i: int, j: int| 0 <= i < order.len() && 0 <= j < order.len() && i != j implies
+        #[trigger] order[i] != #[trigger] order[j] by {
+        assert(order[i] == shape.order[i + offset]);
+        assert(order[j] == shape.order[j + offset]);
+    }
+    assert forall|i: int| 0 <= i < order.len() implies directory.dom().contains((#[trigger] order[i]) as nat) by {
+        assert(order[i] == shape.order[i + offset]);
+    }
+    if held.is_some() && order.contains(slot) {
+        let tracked mut owner = held.tracked_unwrap();
+        let i = choose|i: int| 0 <= i < order.len() && order[i] == slot;
+        assert(shape.order[i + shape.order.len() - order.len()] == slot);
+        assert(shape.order.contains(slot));
+        assert(owners.dom().contains(slot as nat));
+        let tracked other = owners.tracked_borrow(slot as nat);
+        assert(owns_write(directory, slot as nat, *other, view));
+        assert(owner.write.instance_id() == other.write.instance_id());
+        owner.write.unique(&other.write);
+        assert(false);
+        return Some(owner);
+    }
+    held
+}
+
+impl TaggedHead {
+    /// Check the available suffix against the link held after the physical removal.
+    /// A concurrent edit can change this suffix after the count reservation.
+    pub(super) proof fn inspect_removed(
+        tracked &self, tracked access: &mut RosterAccess, slot: u32,
+        tracked held: Option<LinkOwner>, returned: ThreadView, tracked credit: OpenInvariantCredit,
+    ) -> (tracked out: Option<LinkOwner>)
+        requires
+            self.wf(), old(access).valid(), old(access).scoped() || old(access).private(),
+            old(access).id() == self.actor_registration().0,
+            held.is_some() ==> owns_write(self.directory(), slot as nat, held.unwrap(), returned),
+        ensures
+            out == held,
+            old(access).private() ==> {
+                let order = old(access).order(self.actor_registration().1);
+                &&& *final(access) == *old(access)
+                &&& order.no_duplicates()
+                &&& forall|i: int| 0 <= i < order.len() ==> self.directory().dom().contains((#[trigger] order[i]) as nat)
+                &&& held.is_some() ==> !order.contains(slot)
+            },
+            old(access).same_mode(*final(access)), old(access).changes() == final(access).changes(),
+            old(access).scoped() ==> ({
+                let checked = final(access).observation().checked;
+                let seen = old(access).observation();
+                &&& seen.revision <= checked
+                &&& final(access).observation() == (OrderObservation { checked, ..seen })
+                &&& held.is_some() && seen.revision == checked ==> !seen.orders[self.actor_registration().1].contains(slot)
+            }),
+        opens_invariants [self.namespace()]
+    {
+        let key = self.invariant@.constant();
+        let head = key.16.1;
+        let tracked restored;
+        open_atomic_invariant_in_proof!(credit => self.invariant.borrow().inner() => contents => {
+            let tracked ((tagged, cohort), (storage, stored)) = contents;
+            let tracked actors = storage.read(&stored);
+            let order = actors.3.value();
+            if access.scoped() {
+                access.inspect_order(head, &actors.3);
+            } else {
+                access.observe_order(head, &actors.3);
+            }
+            let tracked (point, (ledger, mut links)) = tagged;
+            let tracked (root, ((mut rooted, started), records)) = cohort;
+            if links.value().is_some() {
+                let ghost chain = links.value().unwrap();
+                let view = point.hist().thread_view(last_of(point, key.1));
+                let tracked owners = self.chain_storage.borrow().take(chain, &mut links);
+                assert(chain.order.skip(0) =~= order);
+                restored = exclude_removed(key.5, order, chain, view, &owners, slot, held, returned);
+                self.chain_storage.borrow().put(chain, &mut links, owners);
+            } else if order.len() > 0 {
+                let ghost shape = rooted.value().unwrap();
+                let view = root.hist().thread_view(last_of(root, key.8));
+                let word = root.hist().value(last_of(root, key.8));
+                let encoding = cohort_encoding(key.2);
+                assert(word != UNINITIALIZED);
+                let pair = choose|p: (u32, usize)| encoding.valid(p.0, p.1)
+                    && #[trigger] encoding.word(p.0, p.1) == word && chain_at_pair(key, shape, records.value(), p, view);
+                assert(shape.active.is_some());
+                let tracked current = self.rooted_chain.borrow().take(shape, &mut rooted);
+                let tracked chain = &current.active.tracked_borrow().chain;
+                restored = exclude_removed(key.5, order, *chain, view, &chain.owners, slot, held, returned);
+                self.rooted_chain.borrow().put(shape, &mut rooted, current);
+            } else {
+                restored = held;
+            }
+            contents = (((point, (ledger, links)), (root, ((rooted, started), records))), (storage, stored));
+        });
+        restored
+    }
+}
+
+impl TaggedHead {
+    pub(super) proof fn project_order(
+        tracked &self, tracked access: &RosterAccess, tracked attachment: &slot_attachment::Instance,
+        tracked live: &slot_attachment::attached, tracked credit: OpenInvariantCredit,
+    )
+        requires
+            self.wf(), access.valid(), access.private(), access.id() == self.actor_registration().0,
+            self.attachment() == Some(attachment.id()), live.instance_id() == attachment.id(),
+        ensures
+            ({
+                let head = self.actor_registration().1;
+                let order = access.order(head);
+                &&& order.no_duplicates()
+                &&& order.len() == access.count(head)
+                &&& forall|i: int| 0 <= i < order.len() ==> {
+                    let slot = (#[trigger] order[i]) as nat;
+                    &&& live.value().dom().contains(slot)
+                    &&& live.value()[slot].1 == head
+                }
+            }),
+        opens_invariants [self.namespace()]
+    {
+        let key = self.invariant@.constant();
+        let head = key.16.1;
+        let order = access.order(head);
+        open_atomic_invariant_in_proof!(credit => self.invariant.borrow().inner() => contents => {
+            let tracked ((tagged, cohort), (storage, stored)) = contents;
+            let tracked actors = storage.read(&stored);
+            access.observe_order(head, &actors.3);
+            access.observe_count(head, &actors.2);
+            let tracked (point, (ledger, mut links)) = tagged;
+            let tracked (root, ((mut rooted, started), records)) = cohort;
+            if links.value().is_some() {
+                let ghost chain = links.value().unwrap();
+                let view = point.hist().thread_view(last_of(point, key.1));
+                let tracked owners = self.chain_storage.borrow().take(chain, &mut links);
+                assert(chain.order.skip(0) =~= order);
+                project_suffix(order, chain, view, head, &owners, attachment, live);
+                self.chain_storage.borrow().put(chain, &mut links, owners);
+            } else if order.len() > 0 {
+                let ghost shape = rooted.value().unwrap();
+                let view = root.hist().thread_view(last_of(root, key.8));
+                let word = root.hist().value(last_of(root, key.8));
+                let encoding = cohort_encoding(key.2);
+                assert(word != UNINITIALIZED);
+                let pair = choose|p: (u32, usize)| encoding.valid(p.0, p.1)
+                    && #[trigger] encoding.word(p.0, p.1) == word && chain_at_pair(key, shape, records.value(), p, view);
+                assert(shape.active.is_some());
+                let tracked current = self.rooted_chain.borrow().take(shape, &mut rooted);
+                let tracked chain = &current.active.tracked_borrow().chain;
+                project_suffix(order, *chain, view, head, &chain.owners, attachment, live);
+                self.rooted_chain.borrow().put(shape, &mut rooted, current);
+            }
+            contents = (((point, (ledger, links)), (root, ((rooted, started), records))), (storage, stored));
+        });
+    }
 }
 
 impl TaggedHead {
@@ -387,6 +622,7 @@ impl TaggedHead {
             init.matches(atomic, capacity),
             init.chain.attached(attachment, ordinal, init.point.hist().thread_view(init.time)),
             actors.bound(actor_catalog, ordinal, init.identity(), init.chain.order.len()), actors.capacity() == capacity,
+            actors.order() == init.chain.order,
             forall|slot: nat| #[trigger] init.directory.dom().contains(slot) ==> slot < capacity,
             inline.registered(pending), pristine(pending), inline.identity.birth.is_none(), pending.covered(backing),
             inline.domain == (init.directory, capacity),
@@ -415,6 +651,7 @@ impl TaggedHead {
                 assert forall|at: nat| #[trigger] pt.hist().contains_timestamp(at)
                     <==> time <= at <= time by {}
                 last_is_unique(pt, time, time);
+                tags::first_update(pt.hist(), time);
                 assert(contiguous(cohort_point.hist(), cohort_first, cohort_first));
                 last_is_unique(cohort_point, cohort_first, cohort_first);
                 chain.publish_top(directory, pt.hist().thread_view(time));
@@ -453,8 +690,8 @@ impl TaggedHead {
                 }
                 assert(cohort_record_history(cohort_point, records.value(), cohort_first, inline));
             }
-            let tracked roster = actors.into_state(actor_catalog, ordinal, stamp_log.id(), chain.order.len());
-            let tracked (Tracked(actor_custody), Tracked(held_actors)) = head_actor_storage::Instance::initialize(roster, Some(roster));
+            let tracked (roster, closure) = actors.into_state(actor_catalog, ordinal, stamp_log.id(), chain.order.len());
+            let tracked (actor_custody, held_actors) = head_actor_storage::Instance::initialize(roster, closure);
             let tracked invariant = Inv::new(
                 (atomic.loc(), time, capacity, banks, stamp_log.id(), directory, chain_storage.id(), cohort.loc(), cohort_first, inline, registry, record_roots.id(), rooted_chain.id(), backing, debt, epochs, (actor_catalog, ordinal, actor_custody.id(), attachment)),
                 (((pt, (((Some(active), ((Some(published), None), (None, None))), ledger), stored)),

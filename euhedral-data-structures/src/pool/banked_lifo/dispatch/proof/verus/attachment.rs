@@ -48,6 +48,13 @@ tokenized_state_machine! {
             }
         }
 
+        property! {
+            identify(slot: nat, value: (nat, nat, ThreadView)) {
+                have tickets >= [slot => value];
+                assert(pre.attached.dom().contains(slot) && pre.attached[slot] == value);
+            }
+        }
+
         #[inductive(initialize)]
         fn initialize_inductive(post: Self) {}
 

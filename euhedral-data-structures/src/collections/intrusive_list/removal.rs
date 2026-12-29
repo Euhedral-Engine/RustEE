@@ -101,6 +101,7 @@ impl ListHead {
             old(self).consistent(old(store).slots(), projection) ==> unlinked == old(self).order().contains(slot),
             unlinked ==> final(self).order() == old(self).order_without(slot),
             !old(self).owns_slot(old(store).slots(), projection, slot) ==> !unlinked,
+            !unlinked ==> *final(self) == *old(self) && final(store).slots() == old(store).slots(),
     )]
     pub fn unlink<S: SlotStore + ?Sized>(
         &mut self,

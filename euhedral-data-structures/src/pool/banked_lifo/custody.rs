@@ -84,7 +84,7 @@ use euhedral_weak_memory::thread_view::{ViewSeen, group_thread_view_axioms};
 mod construction;
 mod retirement;
 #[cfg(verus_keep_ghost)]
-pub(super) use retirement::{DebtPaymentDone, DebtReleaseSeal};
+pub(super) use retirement::{DebtPaymentDone, DebtReleaseSeal, RootRetirement};
 mod revalidation;
 mod settlement;
 #[cfg(verus_keep_ghost)]
@@ -778,7 +778,7 @@ impl BankedLifo {
         self.prepare_cohort(head, tagged);
         proof_decl! { let ghost before = vs@; let tracked evidence; }
         let word = {
-            proof_with! { Tracked(&mut *vs), Tracked(&ready), Tracked(None), Tracked(None), Ghost(arbitrary()), Tracked(None), Tracked(None) => Tracked(evidence) }
+            proof_with! { Tracked(&mut *vs), Tracked(&ready), Tracked(None), Tracked(None), Ghost(arbitrary()), Tracked(None), Tracked(None), Tracked(None) => Tracked(evidence) }
             head.fast.tagged.current()
         };
         let (available, _id) = self.encoding.unpack(word);
@@ -1173,7 +1173,7 @@ impl BankedLifo {
             published@.2.value().view == final(vs)@,
             published@.3.instance_id() == published@.2.instance_id(),
             published@.3.key() == published@.2.key(),
-            published@.3.value() == published@.2.value(),
+            published@.3.value() == published@.2.value(), published@.3.paired(),
             published@.0.describes(published@.2.value(), published@.2.key(), self.backing_id(), available, final(vs)@),
             published@.2.value().epoch == origin.identity(),
             published@.2.value().epoch_reset == origin.reset(),

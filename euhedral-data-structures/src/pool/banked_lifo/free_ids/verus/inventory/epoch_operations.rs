@@ -50,6 +50,7 @@ impl Inventory {
         let tracked result;
         open_atomic_invariant_in_proof!(credit => self.invariant.inner() => state => {
             state.0.value().advance_directory(change, self.capacity(), self.locations());
+            state.0.value().record_issue(self.proposal_registry(), self.capacity(), self.locations(), change);
             self.machine.word_agrees(word.key(), word.value(), &word, &state.0);
             let tracked prior = self.machine.sample_current(&state.0);
             assert(!prior.value().occupied.contains(change.index()));
@@ -57,9 +58,9 @@ impl Inventory {
                 self.machine.reserve(change, word, &mut state.0);
             self.machine.word_agrees(word.key(), word.value(), &word, &state.0);
             let occupation = OccupationId { inventory: self.id(), index: bit.key(), birth: bit.value() };
-            let tracked mut anchors = state.1.0.tracked_take();
+            let tracked mut anchors = state.1.0.0.tracked_take();
             let tracked (lease, number) = epoch_anchors::claim(&mut anchors, &prior, &observed, occupation, charge);
-            state.1.0 = Some(anchors);
+            state.1.0.0 = Some(anchors);
             result = (word, observed, bit, census, lease, number);
         });
         result
@@ -95,15 +96,16 @@ impl Inventory {
         let tracked result;
         open_atomic_invariant_in_proof!(credit => self.invariant.inner() => state => {
             state.0.value().advance_directory(change, self.capacity(), self.locations());
+            state.0.value().record_issue(self.proposal_registry(), self.capacity(), self.locations(), change);
             self.machine.census_at(census.key(), census.value(), &census, &state.0);
             let tracked prior = self.machine.sample_current(&state.0);
             let id = OccupationId { inventory: self.id(), index: occupation.key(), birth: occupation.value() };
             let tracked (Tracked(word), Tracked(observed)) =
                 self.machine.retire(change, occupation.value(), word, occupation, census, &mut state.0);
             self.machine.word_agrees(word.key(), word.value(), &word, &state.0);
-            let tracked mut anchors = state.1.0.tracked_take();
+            let tracked mut anchors = state.1.0.0.tracked_take();
             let tracked charge = epoch_anchors::retire(&mut anchors, &prior, &observed, id, lease, number);
-            state.1.0 = Some(anchors);
+            state.1.0.0 = Some(anchors);
             result = (word, observed, charge);
         });
         result
@@ -125,7 +127,7 @@ impl Inventory {
         let tracked result;
         open_atomic_invariant_in_proof!(credit => self.invariant.inner() => state => {
             let tracked sample = self.machine.sample_current(&state.0);
-            let tracked anchors = state.1.0.tracked_borrow();
+            let tracked anchors = state.1.0.0.tracked_borrow();
             let charges = epoch_anchors::charge_map(anchors, &sample, requester);
             result = (sample, Ghost(charges));
         });
@@ -141,7 +143,7 @@ impl Inventory {
         opens_invariants [self.namespace()]
     {
         open_atomic_invariant_in_proof!(credit => self.invariant.inner() => state => {
-            let tracked anchors = state.1.0.tracked_borrow();
+            let tracked anchors = state.1.0.0.tracked_borrow();
             epoch_anchors::distinguish(anchors, bit.anchor.tracked_borrow(), number, incoming);
         });
     }
@@ -160,9 +162,9 @@ impl Inventory {
     {
         let tracked result;
         open_atomic_invariant_in_proof!(credit => self.invariant.inner() => state => {
-            let tracked mut anchors = state.1.0.tracked_take();
+            let tracked mut anchors = state.1.0.0.tracked_take();
             result = epoch_anchors::transfer(&mut anchors, bit.anchor.tracked_borrow(), number, replacement);
-            state.1.0 = Some(anchors);
+            state.1.0.0 = Some(anchors);
         });
         result
     }

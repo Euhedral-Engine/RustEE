@@ -45,6 +45,13 @@ before entry and credit reuse afterward.
   the exact credit for its Acquire sample. A positive result publishes
   the calculated epoch and keeps the accepted sample as its next
   origin. A refusal leaves the epoch and cached origin intact.
+- A failed bounded offer and a short fill retain the acquired head and
+  the writer's logical tail. Their distance is twice the requested
+  capacity, even if the ring has extra slots. Space may become available
+  after the sample. A successful offer or a complete fill clears the
+  previous refusal. The [bounded client](../../tests/unit/queues/spsc_producer.rs)
+  borrows both handles to prove the accepted prefix and the exact suffix
+  left with the caller.
 - Initialization binds the producer's tail and epoch histories to the
   queue's head and configured window. The producer reads the latest
   tail and epoch writes when its view covers both timestamps. A
@@ -126,14 +133,20 @@ recycling end-to-end inside Verus.
 Both native slot layouts dispatch through the checked
 [tag operations](../../src/queues/chunk/slot_link.rs) and unified SPSC slot
 operations in [spsc_ops.rs](../../src/queues/chunk/spsc_ops.rs) and
-[spsc_consumer.rs](../../src/queues/chunk/spsc_consumer.rs). Compact peek keeps
-the word history borrowed while the pointer word is shared; Core orders writes
-before and after the borrow through the slot and role handoffs. The compact
+[spsc_consumer.rs](../../src/queues/chunk/spsc_consumer.rs). [Compact peek](slot-payload-ownership.md)
+borrows the word history for the returned reference's lifetime. Each
+front acquire carries the earlier slot messages. The slot and role
+handoffs must order native writes around the borrow. The compact
 pointer contract permits shared access in place while preserving the word,
 provenance, and ownership for removal. Exclusive slot cleanup consumes the tag
 history before borrowing the same word mutably. The native rotation is
-source-audited alongside the Verus proof. Exclusive `Core::drop` destruction
-still walks the native pointer chain outside Verus.
+source-audited alongside the Verus proof. The
+[exclusive cleanup loop](automatic-cleanup.md#walking-the-last-owners-chain)
+verifies each successor read under final ownership. The
+[returned roles](automatic-cleanup.md#growing-single-producer-cleanup)
+supply the allocation and slot rights for the remaining chain, including
+any front held by a peek. The native boundary must establish exclusive
+ownership, two free flags and visibility of their releases.
 
 At renewal, the caller establishes that the latest logical head is
 at or below the producer's exhausted tail. That bound applies at

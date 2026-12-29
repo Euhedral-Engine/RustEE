@@ -19,6 +19,9 @@ verus! {
 
 pub(in crate::pool::banked_lifo) tracked struct PushAttempt<'a> {
     pub tracked initial: CohortSample,
+    pub ghost history: (crate::pool::banked_lifo::cohort_admission::progress::Flights,
+        Map<nat, crate::pool::banked_lifo::trusted::root_records::CohortMessage>),
+    pub tracked delay: Option<crate::pool::banked_lifo::cohort_admission::progress::Delay>,
     pub ghost sampled: ThreadView,
     pub ghost pair: (u32, usize),
     pub ghost pin: Option<CohortPin<'a>>,
@@ -113,7 +116,7 @@ impl PushAttempt<'_> {
         let expected = lifo.encoding.word(available, id);
         let floor = &self.initial.census.unwrap().records();
         let node = &lifo.links@[slot as int];
-        &&& self.first.is_some() ==> lifo.first_push_result(head, node, slot, expected, original, Some(floor),
+        &&& self.first.is_some() ==> lifo.first_push_result(head, node, slot, expected, original, self.initial.stored, Some(floor),
             self.sampled, finished, pushed, self.first.unwrap())
         &&& self.extension.is_some() ==> lifo.extended_push_result(head, node, slot, expected, available, id,
             self.pin.unwrap(), original.0, original.1, floor, self.checked, finished, pushed, self.extension.unwrap())

@@ -615,7 +615,9 @@ proof fn stable_sweep_has_a_free_word(
         state.reserved != 0,
         words.len() == misses.len(),
         forall|i: int| 0 <= i < misses.len() ==> inspected(#[trigger] misses[i], i, words[i].read_id()),
-    ensures exists|i: int| 0 <= i < misses.len() && (#[trigger] misses[i]).1.time() > misses[i].0.time,
+    ensures exists|i: int| 0 <= i < misses.len()
+        && (#[trigger] misses[i]).1.time() > misses[i].0.time
+        && misses[i].0.bits != 0 && misses[i].1.value() == 0,
 {
     reserved_has_free_bit(state);
     let slot = choose|idx: nat| idx < state.capacity
@@ -920,7 +922,8 @@ impl AvailableSlots {
                         && state.partition() && state.valid_slots() && state.bits_are_ownership()
                         && state.reserved != 0
                     implies exists|i: int| 0 <= i < misses.len()
-                        && (#[trigger] misses[i]).1.time() > misses[i].0.time by {
+                        && (#[trigger] misses[i]).1.time() > misses[i].0.time
+                        && misses[i].0.bits != 0 && misses[i].1.value() == 0 by {
                     stable_sweep_has_a_free_word(state, misses, self.words@);
                 }
             }

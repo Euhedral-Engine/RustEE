@@ -195,6 +195,8 @@ impl<R, E, V> Life<R, E, V> {
         assert(seen_at(before.points[slot], seen, self.empties[slot]));
         assert(seen_at(before.points[slot], start, self.empties[slot]));
         release_into_empty(before.points[slot], point, self.empties[slot], self.key.empty, start, after, word, store);
+        before.points[slot].preserves_prefix(point, self.empties[slot], self.floor,
+            word, store.timestamp, store.message_view);
         let tracked SlotRight { mark, .. } = right;
         let tracked mut auth = self.marks.tracked_remove(position);
         let tracked mut var = mark;
@@ -324,6 +326,8 @@ impl<R, E, V> Life<R, E, V> {
         assert(seen_at(before.points[slot], seen, self.empties[slot]));
         assert(seen_at(before.points[slot], start, self.empties[slot]));
         release_into_empty(before.points[slot], point, self.empties[slot], self.key.empty, start, after, word, store);
+        before.points[slot].preserves_prefix(point, self.empties[slot], self.floor,
+            word, store.timestamp, store.message_view);
         let tracked LinkRight { mark, .. } = right;
         let tracked mut auth = self.marks.tracked_remove(position);
         let tracked mut var = mark;
@@ -532,6 +536,8 @@ impl<R, E, V> Life<R, E, V> {
                 full_before.points[slot].get_timestamp_monotonic(start, seen);
                 release_into_empty(full_before.points[slot], point, self.empties[slot],
                     self.key.empty, start, after, word, store);
+                full_before.points[slot].preserves_prefix(point, self.empties[slot], self.floor,
+                    word, store.timestamp, store.message_view);
                 let tracked SlotRight { mark, .. } = right;
                 let tracked mut auth = self.marks.tracked_remove(position);
                 let tracked mut var = mark;

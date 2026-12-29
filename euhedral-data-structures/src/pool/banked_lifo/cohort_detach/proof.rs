@@ -1,6 +1,7 @@
 // verus: proven
 //! Proof state and actor-checkout lemmas for cohort drain.
 
+use super::super::cohort_admission::proof::verus::system::{Admissions, Success};
 use super::super::cohort_remove::CohortEmptySample;
 use super::super::trusted::backings::{
     BackingInvariant, BackingPred, BackingState, MemberId, MemberKey, SettledBacking,
@@ -31,12 +32,15 @@ pub(in crate::pool) open spec fn returning_actors(
 }
 
 pub(super) tracked struct DetachAttempt {
+    pub ghost admission_cas: Option<Success>,
+    pub tracked loss: Option<super::super::cohort_admission::AdmissionLoss>,
     pub tracked empty: Option<CohortEmptySample>,
     pub tracked chain: Option<OwnedChain>,
     pub tracked actors: Option<Map<nat, (SlotActor, RawActorRight)>>,
 }
 
 pub(in crate::pool::banked_lifo) tracked struct CohortDetach {
+    pub ghost admissions: Admissions,
     pub tracked empty: Option<CohortEmptySample>,
     pub tracked chain: Option<OwnedChain>,
     pub tracked actors: Option<Map<nat, (SlotActor, RawActorRight)>>,

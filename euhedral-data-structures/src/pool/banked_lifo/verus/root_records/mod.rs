@@ -231,7 +231,7 @@ impl RootBudget {
         registry: InstanceId, available: u32, view: ThreadView,
     ) -> (tracked backed: (&'a ReferenceUnits, Ghost<u64>))
         requires
-            self.describes(publication, birth, registry, available, view), BackingPred::well_formed(*backing, registry),
+            self.describes(publication, birth, registry, available, view), BackingPred::moving_well(*backing, registry),
         ensures
             backed.0.acquired_for(publication.binding.key, view, backed.1@),
             backed.0.birth == birth, backed.0.publication.value() == publication,
@@ -346,7 +346,7 @@ impl CohortRecords {
             let (right, budget, draft) = proposal.unwrap();
             &&& budget.describes(right.value(), right.key(), backing, next.0, view)
             &&& draft.instance_id() == right.instance_id() && draft.key() == right.key()
-            &&& draft.value() == right.value()
+            &&& draft.paired() && draft.value() == right.value()
             &&& right.value().fields.debt.point.hist().get_value(right.value().fields.debt.last) ==
                 Some(if action == CohortAction::Push && previous.1 != encoding.empty_id() {
                     previous.1 as u64

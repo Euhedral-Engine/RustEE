@@ -1,6 +1,7 @@
 // verus: proven
 //! Growing single-producer / single-consumer slot ledger and unified SPSC invariant.
 
+pub(in crate::queues) mod cleanup;
 pub(in crate::queues) mod consumer;
 pub(in crate::queues) mod handoff;
 
@@ -286,6 +287,7 @@ impl<R, E, V> GrowingSpscParts<R, E, V> {
             Self::from_parts(tuple).writer_meta == tuple.1.1.1.1.0.0,
             Self::from_parts(tuple).reader == tuple.1.1.1.0.0,
             Self::from_parts(tuple).reader_meta == tuple.1.1.1.1.0.1,
+            Self::from_parts(tuple).journal == tuple.1.1.1.1.1.1.0,
     {}
 }
 
@@ -379,11 +381,13 @@ pub(in crate::queues) open spec fn growing_life_valid<R, E, V>(
         let idx = lf.key.index(t);
         &&& t < w.end
         &&& lf.records[t] matches Some(rec)
+        &&& (w.seen.contains(lf.message(t).unwrap().message)
+            || lf.floor.contains(lf.message(t).unwrap().message))
         &&& parts.journal.1.contains_key(t)
         &&& key.registry matches Some(reg)
         &&& (g > rgen ==> lf.message(t).unwrap().message.contains(parts.handoff_meta@[(g - 1) as nat].link_view))
         &&& if g == rgen && parts.front_republished == Some(t) {
-            stored_matches_item(parts.journal.1[t], reg, t, lf.key.cells[idx as int], rec, key.same_item)
+            stored_matches_item(parts.journal.1[t], reg, t, lf.key.cells[idx as int], rec, key.same_item, lf.message(t).unwrap().message)
         } else {
             stored_matches(parts.journal.1[t], reg, Publication {
                 ticket: t,
@@ -853,6 +857,35 @@ proof fn chain_first_monotone<R: Objective, E: Objective, V>(
     }
 }
 
+/// A loaned item precedes the idle writer, including across a chain of chunks.
+pub(in crate::queues) proof fn claimed_before_writer<R: Objective, E: Objective, V>(
+    key: GrowingSpscKey<R, V>, parts: GrowingSpscParts<R, E, V>,
+)
+    requires
+        growing_spsc_valid(key, parts),
+        !parts.writer@.reserved,
+        parts.reader@.claimed(),
+    ensures parts.reader@.ticket <= parts.writer@.end,
+{
+    let rgen = parts.reader_meta@.generation;
+    let wgen = parts.writer_meta@.generation;
+    let rl = life_of(parts, rgen);
+    let wl = life_of(parts, wgen);
+    assert(growing_life_valid(key, parts, rgen));
+    assert(growing_life_valid(key, parts, wgen));
+    assert(parts.reader@.loaned());
+    assert(rl.hold() is Loaned);
+    assert(rl.state(rl.consumed) is Loaned);
+    if rgen < wgen {
+        let next = (rgen + 1) as nat;
+        assert(rl.frozen == Some(life_of(parts, next).key.first));
+        assert(rl.state(rl.frozen.unwrap()) is Linked);
+        assert(rl.consumed < rl.frozen.unwrap());
+        chain_first_monotone(key, parts, next, wgen);
+        assert(life_of(parts, next).key.first <= wl.key.first);
+    }
+}
+
 /// Orders `LINK` release views monotonically along the live chain of linked chunks.
 pub(in crate::queues) proof fn chain_link_views_monotone<R: Objective, E: Objective, V>(
     key: GrowingSpscKey<R, V>, parts: GrowingSpscParts<R, E, V>, lo: nat, hi: nat,
@@ -1067,6 +1100,7 @@ pub(in crate::queues) proof fn prepare_growing_spsc<R: Objective, E: Objective, 
             &&& front_history(points[i], empties[i], vacancy, None)
             &&& seen_at(points[i], initial, empties[i])
             &&& initial.contains(points[i].hist().thread_view(empties[i]))
+            &&& points[i].covers_messages(empties[i], initial)
         },
     ensures
         growing_spsc_valid(out.0@, out.1),
@@ -1277,7 +1311,7 @@ pub(in crate::queues) proof fn growing_claim_slot<R: Objective, E: Objective, V>
                 &&& key.registry matches Some(reg)
                 &&& (g > rgen ==> wl.message(t).unwrap().message.contains(parts.handoff_meta@[(g - 1) as nat].link_view))
                 &&& if g == rgen && parts.front_republished == Some(t) {
-                    stored_matches_item(parts.journal.1[t], reg, t, wl.key.cells[ti as int], rec, key.same_item)
+                    stored_matches_item(parts.journal.1[t], reg, t, wl.key.cells[ti as int], rec, key.same_item, wl.message(t).unwrap().message)
                 } else {
                     stored_matches(parts.journal.1[t], reg, Publication {
                         ticket: t, cell: wl.key.cells[ti as int], message: wl.message(t).unwrap(), payload: rec,
@@ -1484,7 +1518,7 @@ pub(in crate::queues) proof fn growing_publish_slot<R: Objective, E: Objective, 
                 &&& key.registry matches Some(r)
                 &&& (g > rgen ==> wl.message(t).unwrap().message.contains(parts.handoff_meta@[(g - 1) as nat].link_view))
                 &&& if g == rgen && parts.front_republished == Some(t) {
-                    stored_matches_item(parts.journal.1[t], r, t, wl.key.cells[ti as int], rec, key.same_item)
+                    stored_matches_item(parts.journal.1[t], r, t, wl.key.cells[ti as int], rec, key.same_item, wl.message(t).unwrap().message)
                 } else {
                     stored_matches(parts.journal.1[t], r, Publication {
                         ticket: t, cell: wl.key.cells[ti as int], message: wl.message(t).unwrap(), payload: rec,
@@ -1516,7 +1550,7 @@ pub(in crate::queues) proof fn growing_publish_slot<R: Objective, E: Objective, 
                 &&& key.registry matches Some(r)
                 &&& (g > rgen ==> lf.message(t).unwrap().message.contains(parts.handoff_meta@[(g - 1) as nat].link_view))
                 &&& if g == rgen && parts.front_republished == Some(t) {
-                    stored_matches_item(parts.journal.1[t], r, t, lf.key.cells[ti as int], rec, key.same_item)
+                    stored_matches_item(parts.journal.1[t], r, t, lf.key.cells[ti as int], rec, key.same_item, lf.message(t).unwrap().message)
                 } else {
                     stored_matches(parts.journal.1[t], r, Publication {
                         ticket: t, cell: lf.key.cells[ti as int], message: lf.message(t).unwrap(), payload: rec,
@@ -1681,7 +1715,7 @@ pub(in crate::queues) proof fn growing_begin_grow<R: Objective, E: Objective, V>
                 &&& key.registry matches Some(reg)
                 &&& (g > rgen ==> wl.message(t).unwrap().message.contains(parts.handoff_meta@[(g - 1) as nat].link_view))
                 &&& if g == rgen && parts.front_republished == Some(t) {
-                    stored_matches_item(parts.journal.1[t], reg, t, wl.key.cells[ti as int], rec, key.same_item)
+                    stored_matches_item(parts.journal.1[t], reg, t, wl.key.cells[ti as int], rec, key.same_item, wl.message(t).unwrap().message)
                 } else {
                     stored_matches(parts.journal.1[t], reg, Publication {
                         ticket: t, cell: wl.key.cells[ti as int], message: wl.message(t).unwrap(), payload: rec,
@@ -2011,7 +2045,7 @@ pub(in crate::queues) proof fn growing_link_and_advance<R: Objective, E: Objecti
                 &&& key.registry matches Some(r)
                 &&& (g > rgen ==> wl.message(t).unwrap().message.contains(parts.handoff_meta@[(g - 1) as nat].link_view))
                 &&& if g == rgen && parts.front_republished == Some(t) {
-                    stored_matches_item(parts.journal.1[t], r, t, wl.key.cells[ti as int], rec, key.same_item)
+                    stored_matches_item(parts.journal.1[t], r, t, wl.key.cells[ti as int], rec, key.same_item, wl.message(t).unwrap().message)
                 } else {
                     stored_matches(parts.journal.1[t], r, Publication {
                         ticket: t, cell: wl.key.cells[ti as int], message: wl.message(t).unwrap(), payload: rec,

@@ -16,6 +16,8 @@ mod head;
 mod history;
 mod operations;
 mod protocol;
+#[path = "../../tests/unit/sync/mailbox/publication.rs"]
+mod publication;
 #[cfg(verus_keep_ghost)]
 #[path = "mailbox/verus/state.rs"]
 mod state;
@@ -58,7 +60,7 @@ pub use checked::{Publication, Published, Recheck, Retired};
 #[cfg(verus_keep_ghost)]
 pub use handoff::{capture_claim, stopped_at_final_release};
 #[cfg(verus_keep_ghost)]
-pub use head::{Action, Completed, Ticket};
+pub use head::{Action, Completed, Cursor, Ticket};
 #[cfg(verus_keep_ghost)]
 pub use history::Exchange;
 #[cfg(verus_keep_ghost)]

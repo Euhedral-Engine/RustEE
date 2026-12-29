@@ -304,6 +304,22 @@ pub(in crate::pool::banked_lifo::tagged) tracked struct CensusAnchor {
 }
 
 impl CensusAnchor {
+    /// Seal a census against the current message while the same head
+    /// invariant is open, without another read of the executable head.
+    pub(in crate::pool::banked_lifo::tagged) proof fn current(
+        key: Key, state: CohortState, tracked message: &CohortRoots::messages,
+    ) -> (tracked anchor: Self)
+        requires
+            cohort_valid(key, state),
+            message.instance_id() == key.11,
+            message.key() == last_of(state.0, key.8),
+            state.1.1.value().messages.get(message.key()) == Some(message.value()),
+            message.value().word != UNINITIALIZED,
+        ensures anchor.root() == *message,
+    {
+        Self { root: *message }
+    }
+
     pub(in crate::pool::banked_lifo::tagged) closed spec fn root(self) -> CohortRoots::messages {
         self.root
     }
@@ -347,6 +363,8 @@ pub(in crate::pool::banked_lifo::tagged) proof fn advance_cohort(
         step.store_message_view.contains_strict(step.load_message_view),
     ensures
         cohort_valid(key, (*after, *final(held))),
+        last_of(before, key.8) == step.load_timestamp,
+        last_of(*after, key.8) == step.load_timestamp + 1,
         final(held).0 == old(held).0,
         observed.0.instance_id() == roots.id() && observed.0.key() == step.load_timestamp,
         observed.1.instance_id() == roots.id() && observed.1.key() == step.load_timestamp + 1,

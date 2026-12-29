@@ -8,7 +8,7 @@ use crate::queues::verus::bounded_spsc::BoundedKey;
 use core::sync::atomic::Ordering;
 use euhedral_weak_memory::atomic_weak::{
     AtomicPointsTo, LoadData, StoreData, group_view_history, load_acquire, store_insert_history,
-    store_timestamp_in_view,
+    store_relaxed, store_timestamp_in_view,
 };
 use euhedral_weak_memory::thread_view::ThreadView;
 use vstd::prelude::*;
@@ -81,6 +81,7 @@ impl<V> FrontRead<V> {
             &&& self.empty < self.read.timestamp
             &&& self.read.timestamp == full.stamp &&& self.read.message_view == full.message
             &&& after.contains(full.message)
+            &&& self.point.covers_messages(full.stamp, after)
         }
     }
 }
@@ -124,6 +125,40 @@ pub(in crate::queues) open spec fn front_history<V>(
                 && empty < stamp ==> stamp == full.stamp
         },
     }
+}
+
+/// The earlier consumer handoff covers the vacancy. The front acquire adds the publication.
+pub(in crate::queues) proof fn visible_front<V>(
+    point: AtomicPointsTo<V>, empty: nat, vacancy: V, message: FrontMessage<V>,
+    floor: ThreadView, seen: ThreadView,
+)
+    requires
+        front_history(point, empty, vacancy, Some(message)),
+        point.covers_messages(empty, floor),
+        seen.contains(floor), seen.contains(message.message),
+    ensures point.covers_messages(message.stamp, seen),
+{
+    point.covers_next(empty, floor, message.stamp, seen);
+}
+
+/// The next reader inherits the entire view after the relaxed clear through the handoff.
+pub(in crate::queues) proof fn clear_visible_front<V>(
+    prior: AtomicPointsTo<V>, next: AtomicPointsTo<V>, empty: nat, vacancy: V, message: FrontMessage<V>,
+    floor: ThreadView, start: ThreadView, after: ThreadView, clear: StoreData,
+)
+    requires
+        front_history(prior, empty, vacancy, Some(message)),
+        prior.covers_messages(empty, floor),
+        start.contains(floor), start.contains(message.message),
+        store_relaxed(
+            prior, next, start, after, vacancy, clear.timestamp, clear.message_view),
+        next.hist().is_max_timestamp(clear.timestamp),
+    ensures next.covers_messages(clear.timestamp, after),
+{
+    visible_front(prior, empty, vacancy, message, floor, start);
+    assert(next.hist().contains_timestamp(message.stamp));
+    assert(message.stamp < clear.timestamp);
+    prior.covers_retirement(next, message.stamp, start, after, vacancy, clear.timestamp, clear.message_view);
 }
 
 /// The currently selected cell may still yield the preceding EMPTY.
@@ -185,6 +220,8 @@ pub(in crate::queues) proof fn record_front_reacquire<V>(
     assert(full.stamp <= read.timestamp);
     assert(prior.point.hist().contains_timestamp(read.timestamp));
     assert(read.timestamp <= full.stamp);
+    ThreadView::contains_trans(after, before, prior.after);
+    prior.point.covers_later(full.stamp, prior.after, after);
     FrontRead { before, after, word, read, ..prior }
 }
 

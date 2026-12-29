@@ -6,6 +6,7 @@ mod entry;
 mod mp_batch;
 mod mp_publish;
 mod mp_sample;
+mod reclamation;
 
 use super::{Config, QueueWord};
 #[cfg(verus_keep_ghost)]

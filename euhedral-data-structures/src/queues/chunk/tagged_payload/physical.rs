@@ -71,6 +71,8 @@ pub(in crate::queues) closed spec fn tagged_parked_front_valid<T>(
     &&& entry.claim.record().cell == entry.point.loc()
     &&& entry.claim.record().payload.0.value().value() == entry.readable.item()
     &&& (!entry.was_republished ==> entry.claim.record().message == entry.message)
+    &&& entry.message.message.contains(entry.claim.record().message.message)
+    &&& entry.claim.ready(entry.message.message)
     &&& entry.readable.matches(&slots[entry.index as int], entry.point)
     &&& entry.readable.receipt().timestamp == entry.message.stamp
     &&& entry.readable.receipt().message_view == entry.message.message
@@ -120,6 +122,8 @@ pub(in crate::queues::chunk) proof fn prove_tagged_parked_front<T>(
         entry.claim.record().cell == entry.point.loc(),
         entry.claim.record().payload.0.value().value() == entry.readable.item(),
         (!entry.was_republished ==> entry.claim.record().message == entry.message),
+        entry.message.message.contains(entry.claim.record().message.message),
+        entry.claim.ready(entry.message.message),
         entry.readable.matches(&slots[entry.index as int], entry.point),
         entry.readable.receipt().timestamp == entry.message.stamp,
         entry.readable.receipt().message_view == entry.message.message,
@@ -156,6 +160,8 @@ pub(in crate::queues::chunk) proof fn tagged_parked_front_facts<T>(
         entry.claim.record().cell == entry.point.loc(),
         entry.claim.record().payload.0.value().value() == entry.readable.item(),
         (!entry.was_republished ==> entry.claim.record().message == entry.message),
+        entry.message.message.contains(entry.claim.record().message.message),
+        entry.claim.ready(entry.message.message),
         entry.readable.matches(&slots[entry.index as int], entry.point),
         entry.readable.receipt().timestamp == entry.message.stamp,
         entry.readable.receipt().message_view == entry.message.message,
@@ -485,6 +491,15 @@ impl<T> TaggedBoundedState<T> {
         &self.slots
     }
 
+    /// Recover the queue's physical interval after the last borrow ends.
+    pub(in crate::queues::chunk) proof fn into_slots(tracked self)
+        -> (tracked out: PhysicalInvariant<PublicationParts<T>, Vacancy<T>, u8>)
+        requires self.matches_physical_slots(),
+        ensures out.is_bounded(), out.constant() == self.shared_key(), out.namespace() == self.namespace(),
+    {
+        self.slots
+    }
+
     pub(in crate::queues::chunk) proof fn borrow_slots_physical<'a>(
         tracked &'a self,
     ) -> (tracked shared: &'a PhysicalInvariant<PublicationParts<T>, Vacancy<T>, u8>)
@@ -670,7 +685,7 @@ impl<T> TaggedQuiescent<T> {
         let ghost window = Window::from_parts(self.parts.0);
         assert(window.rights.contains_key(t));
         let tracked stored = self.journal.1.tracked_borrow(t);
-        assert(stored.1@.ticket == t);
+        assert(stored.1.0@.ticket == t);
         stored_agrees_with(stored, &offer.publication);
     }
 

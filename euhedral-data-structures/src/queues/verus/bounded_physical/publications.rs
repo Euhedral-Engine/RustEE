@@ -38,7 +38,7 @@ pub(in crate::queues) open spec fn active_matches<R, E, V>(
             stored_matches_item(
                 active.1[ticket], registry_id, ticket,
                 key.window.cells[key.index(ticket) as int],
-                window.rights[ticket].0, key.same_item,
+                window.rights[ticket].0, key.same_item, messages[key.index(ticket)].1.message,
             )
         } else {
             stored_matches(active.1[ticket], registry_id, snapshot(key, window, messages, ticket))
@@ -87,7 +87,7 @@ pub(in crate::queues) proof fn record_released<R: Objective, E: Objective, V>(
             stored_matches_item(
                 pending[ticket], registry_id, ticket,
                 key.window.cells[key.index(ticket) as int],
-                recent.rights[ticket].0, key.same_item,
+                recent.rights[ticket].0, key.same_item, after.1.1.0@[key.index(ticket)].1.message,
             )
         } else {
             stored_matches(pending[ticket], registry_id, snapshot(key, recent, after.1.1.0@, ticket))
@@ -122,6 +122,7 @@ pub(super) proof fn record_claimed<R: Objective, E: Objective, V>(
     ensures
         active_matches(key, Window::from_parts(after.0), after.1.1.0@, out.0, registry_id),
         registry_empties(out.0.0) == registry_empties(active.0),
+        out.1.ready(record.message.message),
         out.1.record() == record, out.1.registry() == registry_id,
 {
     let tracked (registry, mut pending) = active;
@@ -160,10 +161,12 @@ pub(super) proof fn record_claimed_spsc<R: Objective, E: Objective, V>(
         out.1.registry() == registry_id,
         out.1.record().ticket == ticket,
         out.1.record().cell == key.window.cells[key.index(ticket) as int],
+        out.1.ready(before.1.1.0@[key.index(ticket)].1.message),
         ({
             let older = Window::from_parts(before.0);
             if older.republished == Some(ticket) {
-                (key.same_item)(out.1.record().payload, older.rights[ticket].0)
+                &&& (key.same_item)(out.1.record().payload, older.rights[ticket].0)
+                &&& before.1.1.0@[key.index(ticket)].1.message.contains(out.1.record().message.message)
             } else {
                 out.1.record() == snapshot(key, older, before.1.1.0@, ticket)
             }
@@ -176,7 +179,7 @@ pub(super) proof fn record_claimed_spsc<R: Objective, E: Objective, V>(
     let tracked claim = if older.republished == Some(ticket) {
         claim_publication_item(
             stored, registry_id, ticket, key.window.cells[key.index(ticket) as int],
-            older.rights[ticket].0, key.same_item,
+            older.rights[ticket].0, key.same_item, before.1.1.0@[key.index(ticket)].1.message,
         )
     } else {
         claim_publication(stored, registry_id, snapshot(key, older, before.1.1.0@, ticket))
@@ -200,6 +203,7 @@ pub(super) proof fn record_unclaimed<R: Objective, E: Objective, V>(
         claim.registry() == registry_id,
         claim.record().ticket == ticket,
         claim.record().cell == key.window.cells[key.index(ticket) as int],
+        claim.ready(after.1.1.0@[key.index(ticket)].1.message),
         ({
             let older = Window::from_parts(before.0);
             let recent = Window::from_parts(after.0);
@@ -212,7 +216,8 @@ pub(super) proof fn record_unclaimed<R: Objective, E: Objective, V>(
             &&& (forall |other: int| #[trigger] older.rights.contains_key(other) ==>
                 after.1.1.0@[key.index(other)] == before.1.1.0@[key.index(other)])
             &&& if recent.republished == Some(ticket) {
-                (key.same_item)(claim.record().payload, recent.rights[ticket].0)
+                &&& (key.same_item)(claim.record().payload, recent.rights[ticket].0)
+                &&& after.1.1.0@[index].1.message.contains(claim.record().message.message)
             } else {
                 recent.republished.is_none()
                     && claim.record() == snapshot(key, recent, after.1.1.0@, ticket)
@@ -233,7 +238,7 @@ pub(super) proof fn record_unclaimed<R: Objective, E: Objective, V>(
             stored_matches_item(
                 pending[t], registry_id, t,
                 key.window.cells[key.index(t) as int],
-                recent.rights[t].0, key.same_item,
+                recent.rights[t].0, key.same_item, after.1.1.0@[key.index(t)].1.message,
             )
         } else {
             stored_matches(pending[t], registry_id, snapshot(key, recent, after.1.1.0@, t))

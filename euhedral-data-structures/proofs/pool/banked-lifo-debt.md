@@ -26,6 +26,25 @@ An exchange for the permanent inline record carries no counted
 predecessor to release.
 [Debt settlement](../../src/pool/banked_lifo/custody/settlement.rs)
 
+## Observing a winner
+
+Each publication creates one unpaid ticket for its reference counter and
+birth. The commitment holds that ticket until a helper exchanges the
+predecessor for `NO_DEBT`. The winning exchange consumes the ticket and
+acknowledges the same birth. A losing exchange or a relaxed read of the
+later empty value can recover the acknowledgment. An initially empty
+word carries no evidence of an exchange.
+[Reference history](../../src/pool/banked_lifo/verus/refs_model/mod.rs)
+
+A push or removal can use this receipt when sampling the record bitmap
+before proposing a replacement. If the root still names the same
+publication, the committed references have left the outstanding debt.
+The winner may still be paused before the decrement. Its actor holds
+the payment position in the backing registry until the checkout ends.
+A reused index has a different birth and the earlier acknowledgment
+cannot settle its debt.
+[Allocation census](../../src/pool/banked_lifo/tagged/cohort/sample.rs)
+
 ## Evidence carried by Clear and Remove
 
 The receipt starts at the operation's incoming view. A counted record's
@@ -166,7 +185,11 @@ that member's second position at the sample.
 [Surviving references](../../src/pool/banked_lifo/tagged/cohort/sample/proof/verus/survivors.rs)
 
 An actor returned to the Remove caller is distinct from actors in
-payment custody while the caller holds it. Complete coverage of
-surviving members, global position exclusivity, total quota, and the
-public pop retry, inline, and epoch-mismatch paths remain open.
+payment custody while the caller holds it. An installed record
+retains its selected role, an actual outstanding predecessor obligation,
+or a surviving member or raw reference. A paid unit requires its own
+debit or matching winning discharge. A later reservation of the same
+physical index has a different birth. These assignments let the
+[allocation guard](../../src/pool/banked_lifo/verus/quota.rs)
+count the occupied records without charging a member twice.
 [Snapshot records and reference counts](banked-lifo-records.md)

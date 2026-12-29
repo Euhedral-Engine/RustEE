@@ -4,8 +4,8 @@
 mod verus;
 
 pub use verus::{
-    DrainReceipt, PopReceipt, PushReceipt, ReturnRights, SizeClassPoolAccess, ValuePublication,
-    WithdrawnEntry, class_slots_of,
+    DrainReceipt, LedgerKey, PopReceipt, PopSource, PushReceipt, ReturnRights, SizeClassPoolAccess,
+    SizeClassPoolGroup, ValuePublication, WithdrawnEntry, class_slots_of, tally,
 };
 pub(super) use verus::{
     PairChain, SlotPair, ValueVault, actors_after_pop, actors_ready, chain_values,

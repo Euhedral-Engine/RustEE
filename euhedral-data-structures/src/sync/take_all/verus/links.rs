@@ -1,7 +1,8 @@
 // verus: proven
 //! Exclusive link ownership and the exact intrusive chain.
 
-use super::LinkWord;
+use super::{LinkWord, Linked};
+use crate::box_lease::BoxLease;
 use euhedral_weak_memory::thread_view::{ThreadView, ViewAt, ViewSeen};
 use vstd::prelude::*;
 use vstd::resource::Loc;
@@ -14,19 +15,64 @@ pub ghost struct LinkBinding<N> {
     pub cell: Loc,
 }
 
-pub type LinkLease<N> = (Ghost<LinkBinding<N>>, ViewAt<FracGhost<LinkWord<N>>>);
+/// The owner of the actual allocation travels with the field permission.
+/// Its pointer and cell are projections of that allocation, never caller-chosen labels.
+#[verifier::reject_recursive_types(N)]
+pub tracked struct NodeLease<N> {
+    tracked live: BoxLease<N>,
+}
+
+impl<N: Linked> NodeLease<N> {
+    pub closed spec fn pointer(&self) -> *mut N { self.live.pointer() }
+    pub closed spec fn value(&self) -> N { self.live.value() }
+    pub closed spec fn initialized_at(&self) -> ThreadView { self.live.initialized_at() }
+
+    /// A node's address and selector come from its live storage.
+    pub(crate) proof fn from_storage(tracked live: BoxLease<N>) -> (tracked owner: Self)
+        ensures
+            owner.pointer() == live.pointer(),
+            owner.value() == live.value(),
+            owner.initialized_at() == live.initialized_at(),
+    {
+        Self { live }
+    }
+
+    /// The allocator recovers the original permission only after the list gives it back.
+    pub(crate) proof fn into_storage(tracked self) -> (tracked live: BoxLease<N>)
+        ensures
+            live.pointer() == self.pointer(),
+            live.value() == self.value(),
+            live.initialized_at() == self.initialized_at(),
+    {
+        self.live
+    }
+}
+
+impl<N: Linked> View for NodeLease<N> {
+    type V = LinkBinding<N>;
+
+    open spec fn view(&self) -> LinkBinding<N> {
+        LinkBinding { node: self.pointer(), cell: self.value().link_id() }
+    }
+}
+
+pub type LinkLease<N> = (Ghost<LinkBinding<N>>, (ViewAt<FracGhost<LinkWord<N>>>, ViewAt<NodeLease<N>>));
 pub type ChainLeases<N> = Map<usize, LinkLease<N>>;
 pub type TakenLinks<N> = (Ghost<(Seq<usize>, Map<usize, *mut N>)>, ChainLeases<N>, ViewSeen);
 
-pub open spec fn owns_link<N>(lease: LinkLease<N>) -> bool {
-    lease.0@.cell == lease.1.value().id() && lease.1.value().frac() == 1real
+pub open spec fn owns_link<N: Linked>(lease: LinkLease<N>) -> bool {
+    &&& lease.0@ == lease.1.1.value()@
+    &&& lease.0@.cell == lease.1.0.value().id()
+    &&& lease.1.0.thread_view().contains(lease.1.1.thread_view())
+    &&& lease.1.0.value().frac() == 1real
+    &&& lease.1.0.thread_view().contains(lease.1.1.value().initialized_at())
 }
 
 pub open spec fn next_pointer<N>(lease: LinkLease<N>) -> *mut N {
-    lease.1.value()@.0
+    lease.1.0.value()@.0
 }
 
-pub open spec fn entry_matches<N>(
+pub open spec fn entry_matches<N: Linked>(
     leases: ChainLeases<N>,
     nodes: Seq<usize>,
     index: int,
@@ -40,10 +86,10 @@ pub open spec fn entry_matches<N>(
     &&& lease.0@.node == pointers[nodes[index]]
     &&& lease.0@.node.addr() == nodes[index]
     &&& next_pointer(lease) == (if index == 0 { null } else { pointers[nodes[index - 1]] })
-    &&& ready.contains(lease.1.thread_view())
+    &&& ready.contains(lease.1.0.thread_view())
 }
 
-pub open spec fn chain_matches<N>(
+pub open spec fn chain_matches<N: Linked>(
     leases: ChainLeases<N>,
     nodes: Seq<usize>,
     pointers: Map<usize, *mut N>,
@@ -55,7 +101,7 @@ pub open spec fn chain_matches<N>(
         ==> entry_matches(leases, nodes, index, pointers, null, ready)
 }
 
-pub proof fn chain_visible_at<N>(
+pub proof fn chain_visible_at<N: Linked>(
     leases: ChainLeases<N>,
     nodes: Seq<usize>,
     pointers: Map<usize, *mut N>,
@@ -69,11 +115,11 @@ pub proof fn chain_visible_at<N>(
     assert forall|index: int| 0 <= index < nodes.len()
         implies #[trigger] entry_matches(leases, nodes, index, pointers, null, later) by {
         assert(entry_matches(leases, nodes, index, pointers, null, earlier));
-        ThreadView::contains_trans(later, earlier, leases[nodes[index]].1.thread_view());
+        ThreadView::contains_trans(later, earlier, leases[nodes[index]].1.0.thread_view());
     }
 }
 
-pub proof fn add_link<N>(
+pub proof fn add_link<N: Linked>(
     leases: ChainLeases<N>,
     nodes: Seq<usize>,
     pointers: Map<usize, *mut N>,
@@ -90,7 +136,7 @@ pub proof fn add_link<N>(
         new.0@.node.addr() == address,
         next_pointer(new) == (if nodes.len() == 0 { null } else { pointers[nodes.last()] }),
         published.contains(earlier),
-        published.contains(new.1.thread_view()),
+        published.contains(new.1.0.thread_view()),
     ensures chain_matches(
         leases.insert(address, new), nodes.push(address), pointers.insert(address, new.0@.node), null, published,
     ),
@@ -113,7 +159,7 @@ pub proof fn add_link<N>(
     }
 }
 
-pub proof fn remove_last_link<N>(
+pub proof fn remove_last_link<N: Linked>(
     leases: ChainLeases<N>,
     nodes: Seq<usize>,
     pointers: Map<usize, *mut N>,

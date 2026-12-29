@@ -54,6 +54,7 @@ pub(in crate::queues) open spec fn selection_completed<S: FrontWord>(
         &&& Some(claim.registry()) == key.registry
         &&& claim.record().ticket == read.ticket
         &&& claim.record().cell == read.point.loc()
+        &&& claim.ready(read.publication.unwrap().message)
         &&& claim.record().message == read.publication.unwrap()
         &&& claim.record().payload == evidence.0.unwrap()
         &&& (key.records)(read.index, evidence.0.unwrap(), read.point, read.publication.unwrap())

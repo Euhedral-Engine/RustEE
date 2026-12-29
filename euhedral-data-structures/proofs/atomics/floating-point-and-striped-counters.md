@@ -20,6 +20,15 @@ describe one observation or exchange per slot. Each fill and reduction
 receipt connects the caller's starting view through every visited slot to
 the final view. A traversal of an empty array leaves the view unchanged.
 
+With [exclusive word permissions](padded-integer-atomics.md), the
+[striped callers](../../tests/unit/atomics/ordered_adders.rs) derive the
+minimum, maximum, wrapping sum returned by a reset, and zero sum afterward
+from two earlier indexed writes. The reset proof reads each remaining
+slot at its original value before replacing it. A one-stripe caller
+recovers an arbitrary thread-selected addition. Another fills a stripe
+with a NaN payload and derives a positive-zero sum and cleared word.
+Shared reductions can still interleave with writers.
+
 - The integer sum wraps, and its mean accumulates into an exact i128 sum
   before rounding the conversion and division.
 - Floating-point reductions skip nonfinite observations. Sum and mean
@@ -58,12 +67,20 @@ the recorded atomic and callback call sites in traversal and retry loops.
 The [cold platform query](../../src/atomics/parallelism.rs) provides an optional
 positive count within the padded layout limit. That bound is trusted and
 no code checks it: it holds when the platform reports fewer than 2^30 CPUs.
-The checked constructors select one stripe when the query reports
-failure. Fixed storage, element traversal, and atomics allocate no
+The constructor returns the query result in an erased receipt. Verus
+checks that the width equals the reported count on success and one on
+failure. The source audit ties the receipt to the platform call and
+checks that both default implementations delegate to this constructor. Fixed storage, element traversal, and atomics allocate no
 additional memory in steady state.
+
+The native boundaries include the platform query, TLS initialization,
+arithmetic and bit conversion contracts, and panics on invalid indices.
+The [array caller](../../tests/unit/atomics/ordered_arrays.rs) proves
+bitwise comparison and replacement for arbitrary input encodings under
+the bit conversion contracts.
 
 The [native tests](../../tests/padding.rs) check signed zero, subnormal
 addition, ties to even, overflow and an invalid sum. Invalid indices must
-panic before invoking the update callback. A deterministic TLS test in
-`tests/unit/atomics/thread_random.rs` checks both the recorded state change and
-the stream output and remains in CI's Miri coverage.
+panic before invoking the update callback. A [thread-local stream
+test](../../tests/unit/atomics/thread_random.rs) checks both the recorded
+state change and stream output under Miri.

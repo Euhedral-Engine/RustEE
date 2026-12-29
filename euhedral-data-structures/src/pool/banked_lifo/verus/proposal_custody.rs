@@ -5,14 +5,15 @@ use super::super::free_ids::{CandidateLoan, FreeIds};
 use super::super::tagged::TaggedHead;
 use super::CohortRoots;
 use super::backings::{
-    BackingPred, BackingState, FirstPosition, FirstPositionKind, FirstPositionTicket,
+    AccountIdentity, BackingPred, BackingState, FirstPosition, FirstPositionKind,
+    FirstPositionTicket, RecordAccount,
 };
 use super::id_model::{IdRelease, OccupationId};
 use super::inventory::{InventorySnapshot, Revision, bitmap_inventory};
 use super::refs_model::{RawRetainer, RecordDecrement};
-use super::rejected_records::{RejectedHandoff, covers_handoff};
+use super::rejected_records::{RejectedHandoff, RejectedKey, RejectedRecord, covers_handoff};
 use super::root_records::CohortCas;
-use super::slot_actors::{ParkedActors, SlotActorCatalog};
+use super::slot_actors::{ParkedActors, RawLane, SlotActorCatalog};
 use super::{SlotActor, UniqueKeyValueToken};
 use euhedral_weak_memory::thread_view::ThreadView;
 use verus_state_machines_macros::tokenized_state_machine;
@@ -33,6 +34,7 @@ pub ghost struct InstalledOccupation {
     pub occupation: OccupationId,
     pub publication: CohortRoots::messages,
     pub claim: bitmap_inventory::proposal_claims,
+    pub identity: AccountIdentity,
 }
 
 impl InstalledOccupation {
@@ -40,6 +42,8 @@ impl InstalledOccupation {
         &&& self.occupation.inventory == inventory && self.occupation.index == index
         &&& self.publication.value().publication.is_some()
         &&& self.publication.value().publication.unwrap().binding.occupation == self.occupation
+        &&& self.identity.value().0 == self.occupation
+        &&& self.publication.value().identity == Some(self.identity.value().1)
     }
 }
 
@@ -63,7 +67,7 @@ tokenized_state_machine! {
             #[sharding(variable)]
             pub installed: Map<nat, InstalledOccupation>,
             #[sharding(storage_map)]
-            pub installed_rights: Map<nat, bitmap_inventory::proposal_claims>,
+            pub installed_rights: Map<nat, (bitmap_inventory::proposal_claims, AccountIdentity)>,
         }
 
         #[invariant]
@@ -98,9 +102,10 @@ tokenized_state_machine! {
         pub fn installed_registration(&self) -> bool {
             &&& self.installed_rights.dom() == self.installed.dom()
             &&& forall|index: nat| #[trigger] self.installed.dom().contains(index) ==> {
-                let right = self.installed_rights[index];
+                let (right, identity) = self.installed_rights[index];
                 let root = self.installed[index];
                 &&& root.names(self.inventory, index) && root.claim == right
+                &&& root.identity == identity && identity.instance_id() == self.backing
                 &&& right.instance_id() == self.inventory && right.key() == root.occupation.birth
                 &&& right.value().0 == root.occupation.index && right.value().1 == self.catalog
             }
@@ -175,7 +180,9 @@ tokenized_state_machine! {
                 require(pre.installed.dom().contains(index));
                 let right = pre.installed[index].claim;
                 assert(right.instance_id() == pre.inventory && right.key() == pre.installed[index].occupation.birth);
-                guard installed_rights >= [index => right];
+                let identity = pre.installed[index].identity;
+                assert(identity.instance_id() == pre.backing);
+                guard installed_rights >= [index => (right, identity)];
             }
         }
 
@@ -186,7 +193,8 @@ tokenized_state_machine! {
                 require(root.names(pre.inventory, index) && root.claim == right);
                 require(right.instance_id() == pre.inventory && right.key() == root.occupation.birth);
                 require(right.value().0 == index && right.value().1 == pre.catalog);
-                deposit installed_rights += [index => right];
+                require(root.identity.instance_id() == pre.backing);
+                deposit installed_rights += [index => (right, root.identity)];
                 update installed = pre.installed.insert(index, root);
             }
         }
@@ -195,7 +203,7 @@ tokenized_state_machine! {
             retire_root(occupation: OccupationId) {
                 let index = occupation.index;
                 require(pre.installed.dom().contains(index) && pre.installed[index].occupation == occupation);
-                withdraw installed_rights -= [index => pre.installed[index].claim];
+                withdraw installed_rights -= [index => (pre.installed[index].claim, pre.installed[index].identity)];
                 update installed = pre.installed.remove(index);
             }
         }
@@ -258,9 +266,28 @@ pub(in crate::pool::banked_lifo) tracked struct ProposalSample {
     ghost pending: Map<nat, OccupationId>,
     ghost positions: Map<(nat, nat), OccupationId>,
     ghost installed: Map<nat, InstalledOccupation>,
+    ghost accounts: Map<nat, RecordAccount>,
 }
 
 impl ProposalSample {
+    pub(in crate::pool::banked_lifo) open spec fn has_role(
+        self, index: nat, rejected: Map<RejectedKey, RejectedRecord>,
+    ) -> bool {
+        let records = self.records();
+        let occupation = OccupationId {
+            inventory: records.instance_id(), index, birth: records.value().occupations[index],
+        };
+        ||| self.installed().dom().contains(index) && self.installed()[index].occupation == occupation
+        ||| exists|key: RejectedKey| #[trigger] rejected.dom().contains(key)
+            && rejected[key].binding.occupation == occupation
+        ||| exists|actor: nat| #[trigger] self.positions().dom().contains((actor, 0nat))
+            && self.positions()[(actor, 0nat)] == occupation
+    }
+
+    pub(in crate::pool::banked_lifo) open spec fn complete(self, rejected: Map<RejectedKey, RejectedRecord>) -> bool {
+        forall|index: nat| #[trigger] self.records().value().occupied.contains(index) ==> self.has_role(index, rejected)
+    }
+
     pub(in crate::pool::banked_lifo) closed spec fn records(self) -> bitmap_inventory::samples { self.records }
 
     pub(in crate::pool::banked_lifo) closed spec fn book(self) -> InstanceId { self.book }
@@ -273,11 +300,32 @@ impl ProposalSample {
 
     pub(in crate::pool::banked_lifo) closed spec fn installed(self) -> Map<nat, InstalledOccupation> { self.installed }
 
+    pub(in crate::pool::banked_lifo) closed spec fn accounts(self) -> Map<nat, RecordAccount> { self.accounts }
+
+    pub(in crate::pool::banked_lifo) open spec fn lane_at(
+        self, index: nat, actor: nat, lanes: Map<nat, RawLane>,
+    ) -> bool {
+        let role = self.installed()[index];
+        &&& lanes.dom().contains(actor)
+        &&& lanes[actor].occupation == role.occupation
+        &&& Some(lanes[actor].origin) == role.publication.value().identity
+    }
+
+    pub(in crate::pool::banked_lifo) open spec fn accounts_raw(self, lanes: Map<nat, RawLane>) -> bool {
+        forall|index: nat| #[trigger] self.installed().dom().contains(index) ==> {
+            let serial = self.installed()[index].identity.value().2;
+            forall|actor: nat| #[trigger] self.accounts()[serial].raw.contains(actor) ==> self.lane_at(index, actor, lanes)
+        }
+    }
+
     pub(in crate::pool::banked_lifo) open spec fn installed_at_revision(self) -> bool {
         forall|index: nat| #[trigger] self.installed().dom().contains(index) ==> {
             let role = self.installed()[index];
             &&& role.names(self.records().instance_id(), index)
             &&& Revision::of(self.records()).has_occupation(role.occupation)
+            &&& self.accounts().dom().contains(role.identity.value().2)
+            &&& self.accounts()[role.identity.value().2].occupation == role.occupation
+            &&& Some(self.accounts()[role.identity.value().2].publication) == role.publication.value().identity
         }
     }
 
@@ -452,6 +500,44 @@ impl ProposalCustody {
         }
     }
 
+    /// The claim still held by the physical bitmap identifies the same
+    /// publication in the backing ledger, even if the payer has stalled.
+    proof fn installed_accounts(
+        tracked state: &ProposalState, tracked backing: &BackingState, ids: Set<nat>,
+    )
+        requires
+            Self::wf(*state), backing.0.id() == Self::registry(*state).2,
+            backing.1.0.instance_id() == backing.0.id(),
+            backing.1.1.1.1.0.instance_id() == backing.0.id(), ids.subset_of(Self::installed(*state).dom()),
+        ensures forall|index: nat| #[trigger] ids.contains(index) ==> {
+            let role = Self::installed(*state)[index];
+            let rows = backing.1.1.1.1.0.value().accounts;
+            &&& backing.1.1.1.1.0.value().identifies(role.identity)
+            &&& rows.dom().contains(role.identity.value().2)
+            &&& rows[role.identity.value().2].occupation == role.identity.value().0
+            &&& rows[role.identity.value().2].publication == role.identity.value().1
+        },
+        decreases ids.len(),
+    {
+        if !ids.is_empty() {
+            let id = ids.choose();
+            let tracked held = state.0.installed_at(id, &state.1.1);
+            backing.0.account_at(held.1.key(), held.1.value(), &backing.1.0, &backing.1.1.1.1.0, &held.1);
+            let rest = ids.remove(id);
+            Self::installed_accounts(state, backing, rest);
+            assert forall|index: nat| #[trigger] ids.contains(index) implies {
+                let role = Self::installed(*state)[index];
+                let rows = backing.1.1.1.1.0.value().accounts;
+                &&& backing.1.1.1.1.0.value().identifies(role.identity)
+            &&& rows.dom().contains(role.identity.value().2)
+                &&& rows[role.identity.value().2].occupation == role.identity.value().0
+                &&& rows[role.identity.value().2].publication == role.identity.value().1
+            } by {
+                if index != id { assert(rest.contains(index)); }
+            }
+        }
+    }
+
     pub(in crate::pool::banked_lifo) proof fn sampled_positions(
         tracked state: &ProposalState, tracked backing: &BackingState, tracked catalog: &SlotActorCatalog, tracked parked: &ParkedActors,
         tracked sample: bitmap_inventory::samples, tracked proposal: Option<&SponsoredProposal>,
@@ -461,6 +547,7 @@ impl ProposalCustody {
             proposal.is_some() ==> Self::owns(*state, *proposal.unwrap()),
             backing.0.id() == Self::registry(*state).2 && backing.1.0.instance_id() == backing.0.id(),
             sample.instance_id() == Self::registry(*state).0,
+            backing.1.1.1.1.0.instance_id() == backing.0.id(),
             Self::installed_live(*state, sample.value()),
         ensures
             sampled.records() == sample,
@@ -468,12 +555,16 @@ impl ProposalCustody {
             sampled.pending() == Self::active(*state).map_values(|row: (OccupationId, (FirstPositionTicket, bitmap_inventory::proposal_claims))| row.0),
             sampled.projects(catalog.capacity()),
             sampled.installed() == Self::installed(*state),
+            sampled.accounts() == backing.1.1.1.1.0.value().accounts,
+            forall|index: nat| #[trigger] sampled.installed().dom().contains(index)
+                ==> backing.1.1.1.1.0.value().identifies(sampled.installed()[index].identity),
             sampled.in_first_positions(backing.1.0.value().first_positions),
             proposal.is_some() ==> sampled.holds(*proposal.unwrap()),
     {
         if proposal.is_some() {
             Self::observe(state, proposal.tracked_unwrap());
         }
+        Self::installed_accounts(state, backing, Self::installed(*state).dom());
         let active = Self::active(*state);
         Self::sponsor_scope(state, backing, catalog, parked, active.dom());
         let billable = active.dom().filter(|actor: nat| Revision::of(sample).has_occupation(active[actor].0));
@@ -505,20 +596,23 @@ impl ProposalCustody {
         assert(occupations.dom() == active.dom());
         ProposalSample {
             records: sample, book: Self::id(*state), parked: parked.value(), pending: occupations, positions,
-            installed: Self::installed(*state),
+            installed: Self::installed(*state), accounts: backing.1.1.1.1.0.value().accounts,
         }
     }
 
     proof fn collect(tracked state: &mut ProposalState, tracked backing: &mut BackingState, tracked proposal: SponsoredProposal)
         -> (tracked sponsor: (SlotActor, bitmap_inventory::proposal_claims))
         requires Self::wf(*old(state)), Self::owns(*old(state), proposal),
-            BackingPred::well_formed(*old(backing), Self::registry(*old(state)).2),
+            BackingPred::moving_well(*old(backing), Self::registry(*old(state)).2),
         ensures
+            final(backing).1.1.1.1.0.value().moving == old(backing).1.1.1.1.0.value().moving,
             Self::wf(*final(state)), Self::registry(*final(state)) == Self::registry(*old(state)),
             Self::id(*final(state)) == Self::id(*old(state)),
             Self::active(*final(state)) == Self::active(*old(state)).remove(proposal.actor().key()),
             sponsor.0 == proposal.actor(), sponsor.0.instance_id() == Self::registry(*old(state)).1,
-            BackingPred::well_formed(*final(backing), Self::registry(*old(state)).2), final(backing).0 == old(backing).0,
+            sponsor.0.instance_id() == old(backing).0.catalog(), sponsor.0.value().can_pay_debt(),
+            sponsor.0.value().can_sponsor_record(),
+            BackingPred::moving_well(*final(backing), Self::registry(*old(state)).2), final(backing).0 == old(backing).0,
             sponsor.1.instance_id() == Self::registry(*old(state)).0,
             sponsor.1.instance_id() == proposal.occupation().inventory,
             sponsor.1.key() == proposal.occupation().birth,
@@ -540,16 +634,19 @@ impl ProposalCustody {
     }
 
     pub(in crate::pool::banked_lifo) proof fn install(
-        tracked state: &mut ProposalState, tracked backing: &mut BackingState, tracked proposal: SponsoredProposal, head: &TaggedHead,
+        tracked state: &mut ProposalState, tracked backing: &mut BackingState, tracked proposal: SponsoredProposal, tracked identity: AccountIdentity, head: &TaggedHead,
         cas: CohortCas, entered: ThreadView, returned: ThreadView, snapshot: InventorySnapshot,
     ) -> (tracked actor: SlotActor)
         requires
             Self::wf(*old(state)), Self::owns(*old(state), proposal),
-            BackingPred::well_formed(*old(backing), Self::registry(*old(state)).2),
+            BackingPred::moving_well(*old(backing), Self::registry(*old(state)).2),
             CandidateLoan::installed_occupation(proposal.occupation(), head, cas, entered, returned),
+            identity.instance_id() == old(backing).0.id(), identity.value().0 == proposal.occupation(),
+            cas.roots.unwrap().1.value().identity == Some(identity.value().1),
             Self::installed_live(*old(state), snapshot),
             snapshot.occupations.get(proposal.occupation().index) == Some(proposal.occupation().birth),
         ensures
+            final(backing).1.1.1.1.0.value().moving == old(backing).1.1.1.1.0.value().moving,
             Self::installed_live(*final(state), snapshot),
             Self::installed(*final(state)).dom() ==
                 Self::installed(*old(state)).dom().insert(proposal.occupation().index),
@@ -560,7 +657,9 @@ impl ProposalCustody {
             Self::wf(*final(state)), Self::registry(*final(state)) == Self::registry(*old(state)),
             Self::id(*final(state)) == Self::id(*old(state)),
             Self::active(*final(state)) == Self::active(*old(state)).remove(proposal.actor().key()),
-            actor == proposal.actor(), BackingPred::well_formed(*final(backing), Self::registry(*old(state)).2),
+            actor.instance_id() == old(backing).0.catalog(), actor.value().can_pay_debt(),
+            actor.value().can_sponsor_record(),
+            actor == proposal.actor(), BackingPred::moving_well(*final(backing), Self::registry(*old(state)).2),
             final(backing).0 == old(backing).0,
     {
         let ghost occupation = proposal.occupation();
@@ -572,16 +671,16 @@ impl ProposalCustody {
             assert(snapshot.occupations.get(index) == Some(installed.occupation.birth));
             assert(installed.occupation == occupation);
             let tracked prior = state.0.installed_at(index, &state.1.1);
-            assert(prior.instance_id() == right.instance_id() && prior.key() == right.key());
-            right.unique(prior);
+            assert(prior.0.instance_id() == right.instance_id() && prior.0.key() == right.key());
+            right.unique(&prior.0);
             assert(false);
         }
-        let root = InstalledOccupation { occupation, publication: cas.roots.unwrap().1, claim: right };
+        let root = InstalledOccupation { occupation, publication: cas.roots.unwrap().1, claim: right, identity };
         assert(root.names(state.0.inventory(), index));
         assert(right.instance_id() == state.0.inventory());
         assert(right.key() == root.occupation.birth);
         assert(right.value().0 == index && right.value().1 == state.0.catalog());
-        state.0.install_root(root, right, &mut state.1.1, right);
+        state.0.install_root(root, right, &mut state.1.1, (right, identity));
         actor
     }
 

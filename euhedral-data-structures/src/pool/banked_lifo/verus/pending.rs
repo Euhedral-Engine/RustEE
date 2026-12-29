@@ -29,6 +29,7 @@ pub ghost struct PendingState {
     pub pops: Set<nat>,
     pub cut: Option<u32>,
     pub suffix: Option<u32>,
+    pub suffix_order: Seq<u32>,
     pub binding: Option<PendingBindingData>,
     pub seal: Option<(nat, u32)>,
     pub suffix_notice: Option<(nat, u32)>,
@@ -97,7 +98,7 @@ tokenized_state_machine! {
             #[sharding(set)]
             pub pops: Set<nat>,
             #[sharding(option)]
-            pub drain: Option<u32>,
+            pub drain: Option<(u32, Seq<u32>)>,
             #[sharding(set)]
             pub support_rights: Set<MemberId>,
             #[sharding(persistent_set)]
@@ -113,7 +114,9 @@ tokenized_state_machine! {
         #[invariant]
         pub fn membership(&self) -> bool {
             &&& self.state.pops == self.pops
-            &&& self.state.suffix == self.drain
+            &&& self.drain == if self.state.suffix.is_some() {
+                Some((self.state.suffix.unwrap(), self.state.suffix_order))
+            } else { None }
             &&& self.support_rights == self.state.support_ids()
             &&& self.state.binding == self.binding
             &&& self.state.seal == self.seal
@@ -140,7 +143,7 @@ tokenized_state_machine! {
                 init identity = identity;
                 init domain = domain;
                 init state = PendingState {
-                    next: 0, pops: Set::empty(), cut: None, suffix: None,
+                    next: 0, pops: Set::empty(), cut: None, suffix: None, suffix_order: Seq::empty(),
                     binding: None, seal: None, suffix_notice: None,
                 };
                 init pops = Set::empty();
@@ -171,13 +174,13 @@ tokenized_state_machine! {
         }
 
         transition! {
-            close_for_drain(cut: u32) {
+            close_for_drain(cut: u32, order: Seq<u32>) {
                 require(pre.state.cut.is_none() && cut > 0);
-                add drain += Some(cut);
+                add drain += Some((cut, order));
                 assert(pre.state.suffix.is_none());
                 assert(!pre.state.support_ids().contains(MemberId::Drain));
                 add support_rights += set { MemberId::Drain };
-                update state = PendingState { cut: Some(cut), suffix: Some(cut), ..pre.state };
+                update state = PendingState { cut: Some(cut), suffix: Some(cut), suffix_order: order, ..pre.state };
             }
         }
 
@@ -191,8 +194,8 @@ tokenized_state_machine! {
         }
 
         transition! {
-            take_suffix(cut: u32) {
-                remove drain -= Some(cut);
+            take_suffix(cut: u32, order: Seq<u32>) {
+                remove drain -= Some((cut, order));
                 remove support_rights -= set { MemberId::Drain };
                 add spent (union)= set { MemberId::Drain };
                 update state = PendingState { suffix: None, ..pre.state };
@@ -216,9 +219,9 @@ tokenized_state_machine! {
         }
 
         property! {
-            observe_drain(cut: u32) {
-                have drain >= Some(cut);
-                assert(pre.state.suffix == Some(cut));
+            observe_drain(cut: u32, order: Seq<u32>) {
+                have drain >= Some((cut, order));
+                assert(pre.state.suffix == Some(cut) && pre.state.suffix_order == order);
             }
         }
 
@@ -299,7 +302,7 @@ tokenized_state_machine! {
         }
 
         #[inductive(close_for_drain)]
-        fn close_for_drain_inductive(pre: Self, post: Self, cut: u32) {
+        fn close_for_drain_inductive(pre: Self, post: Self, cut: u32, order: Seq<u32>) {
             assert(post.support_rights =~= post.state.support_ids());
         }
 
@@ -310,7 +313,7 @@ tokenized_state_machine! {
         }
 
         #[inductive(take_suffix)]
-        fn take_suffix_inductive(pre: Self, post: Self, cut: u32) {
+        fn take_suffix_inductive(pre: Self, post: Self, cut: u32, order: Seq<u32>) {
             assert(post.support_rights =~= post.state.support_ids());
             assert(post.spent =~= pre.spent.insert(MemberId::Drain));
         }
@@ -364,7 +367,9 @@ impl DrainEntitlement {
 
     pub(in crate::pool::banked_lifo) closed spec fn instance(self) -> InstanceId { self.ticket.instance_id() }
 
-    pub(in crate::pool::banked_lifo) closed spec fn cut(self) -> u32 { self.ticket.value() }
+    pub(in crate::pool::banked_lifo) closed spec fn cut(self) -> u32 { self.ticket.value().0 }
+
+    pub(in crate::pool::banked_lifo) closed spec fn order(self) -> Seq<u32> { self.ticket.value().1 }
 }
 
 impl PendingEpoch {
@@ -377,6 +382,8 @@ impl PendingEpoch {
     pub(in crate::pool::banked_lifo) closed spec fn pending(self) -> nat { self.state.value().pops.len() }
 
     pub(in crate::pool::banked_lifo) closed spec fn cut(self) -> Option<u32> { self.state.value().cut }
+
+    pub(in crate::pool::banked_lifo) closed spec fn suffix_order(self) -> Seq<u32> { self.state.value().suffix_order }
 
     pub(in crate::pool::banked_lifo) closed spec fn suffix(self) -> Option<u32> { self.state.value().suffix }
 
@@ -520,9 +527,10 @@ impl PendingEpoch {
         (PendingPop { ticket, epoch: self.epoch(), domain: self.domain() }, issue)
     }
 
-    pub(in crate::pool::banked_lifo) proof fn close_for_drain(tracked &mut self, cut: u32) -> (tracked issued: (DrainEntitlement, MemberIssue))
+    pub(in crate::pool::banked_lifo) proof fn close_for_drain(tracked &mut self, cut: u32, order: Seq<u32>) -> (tracked issued: (DrainEntitlement, MemberIssue))
         requires old(self).wf(), old(self).cut().is_none(), cut > 0,
         ensures
+            final(self).suffix_order() == order, issued.0.order() == order,
             final(self).owns_drain(issued.0), final(self).epoch() == old(self).epoch(), issued.0.cut() == cut,
             issued.1.instance_id() == final(self).instance(), issued.1.element() == MemberId::Drain,
             !old(self).support_ids().contains(MemberId::Drain),
@@ -535,7 +543,7 @@ impl PendingEpoch {
     {
         self.model.observe_open(&self.state);
         let ghost before = self.support_ids();
-        let tracked (Tracked(ticket), Tracked(issue)) = self.model.close_for_drain(cut, &mut self.state);
+        let tracked (Tracked(ticket), Tracked(issue)) = self.model.close_for_drain(cut, order, &mut self.state);
         assert(self.support_ids() =~= before.insert(MemberId::Drain));
         (DrainEntitlement { ticket, epoch: self.epoch(), domain: self.domain() }, issue)
     }
@@ -557,9 +565,9 @@ impl PendingEpoch {
 
     pub(in crate::pool::banked_lifo) proof fn observe_drain(tracked &self, tracked drain: &DrainEntitlement)
         requires self.owns_drain(*drain),
-        ensures self.suffix() == Some(drain.cut()), self.support_ids().contains(MemberId::Drain),
+        ensures self.suffix() == Some(drain.cut()), self.suffix_order() == drain.order(), self.support_ids().contains(MemberId::Drain),
     {
-        self.model.observe_drain(drain.cut(), &self.state, &drain.ticket);
+        self.model.observe_drain(drain.cut(), drain.order(), &self.state, &drain.ticket);
         self.state.value().support_contains(MemberId::Drain);
     }
 
@@ -572,6 +580,7 @@ impl PendingEpoch {
             final(self).pending() + 1 == old(self).pending(),
             final(self).instance() == old(self).instance(), final(self).domain() == old(self).domain(),
             final(self).cut() == old(self).cut(), final(self).suffix() == old(self).suffix(),
+            final(self).suffix_order() == old(self).suffix_order(),
             final(self).binding() == old(self).binding(), final(self).sealed() == old(self).sealed(),
             final(self).installed() == old(self).installed(),
             final(self).supports() == old(self).supports(),
@@ -604,7 +613,7 @@ impl PendingEpoch {
     {
         let ghost before = self.support_ids();
         self.observe_drain(&drain);
-        let tracked spent = self.model.take_suffix(drain.cut(), &mut self.state, drain.ticket, issue);
+        let tracked spent = self.model.take_suffix(drain.cut(), drain.order(), &mut self.state, drain.ticket, issue);
         assert(self.support_ids() =~= before.remove(MemberId::Drain));
         spent
     }
@@ -616,6 +625,7 @@ impl PendingEpoch {
         &&& self.pending() == before.pending()
         &&& self.cut() == before.cut()
         &&& self.suffix() == before.suffix()
+        &&& self.suffix_order() == before.suffix_order()
         &&& self.support_ids() == before.support_ids()
     }
 

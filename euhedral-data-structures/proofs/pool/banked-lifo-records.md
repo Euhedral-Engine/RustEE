@@ -67,9 +67,10 @@ stamp after later root changes, so its slot read uses the immutable
 frozen selector.
 
 Release verification covers the underlying sample, pin, and cleanup
-operations. The failure path reports the physical zero counter RMW. Its
-connection to root interference still needs a proof across the count and
-root invariants.
+operations. At a zero count confirmation the pin proof obtains a
+later selector message. A still-selected occupation would retain its
+structural reference. The selector identity comparison includes the
+occupation and publication even if the same word reappears.
 [Root sampling and revalidation](../../src/pool/banked_lifo/tagged/cohort/sample.rs)
 
 When a discarded proposal has a surviving speculative pin, the rejection
@@ -140,9 +141,10 @@ using its idle raw lane. If the new head names an available record and
 the pin succeeds, the actor reads that record's epoch. When the index
 matches, the two live references establish the same epoch generation.
 Removal uses the publication and predecessor debt that the pin
-revalidated. This covers one such attempt given startup and charge
-rights. Other exits, the enclosing loops, and coverage of every
-outstanding predecessor and surviving reference remain open.
+revalidated. A changed epoch moves the retained pop to its detached
+path. The same actor and lifetime return to the next attempt after
+a failed comparison. The [billing rules](banked-lifo-debt.md) account
+for the predecessor and surviving references.
 
 A [nonempty push](../../src/pool/banked_lifo/cohort_push/extend.rs)
 uses the predecessor revalidated after pinning. The earlier availability
@@ -167,13 +169,14 @@ that installs the claim. Push parks its sponsoring actor and Remove
 recovers its sponsoring actor during that comparison. The bitmap's
 Release RMW withdraws the installed claim for that generation. A
 later claim at the same index has a fresh generation. The same-revision
-sample captures the installed roles with the proposal book. No holder
-is yet shown to find its installed role in that capture.
+sample captures the installed roles with the proposal book. The
+guarded census checks each selected assignment and tracks displaced
+charges through member and predecessor payments or raw custody.
 [Candidate installation](../../src/pool/banked_lifo/tagged/cohort/verus/candidate_install.rs)
 
-The positive-row bound rules out a stable miss when the same snapshot
-accounts for every occupied record outside the structural root.
-The classification of installed records into structural, predecessor,
-and retiring payers remains open. The push loop records each miss.
-The pop loop and the system-wide progress argument still need composition.
+The actual guarded [quota calculation](../../src/pool/banked_lifo/verus/quota.rs)
+accounts for every occupied record in that revision. All three
+record allocation paths use the resulting bound. A miss establishes
+a selector conflict or a bitmap change. The [system bound](banked-lifo-progress.md)
+counts those changes over all invocations sharing the inventory.
 [Shared rejected record coverage](../../src/pool/banked_lifo/verus/rejected_records.rs)

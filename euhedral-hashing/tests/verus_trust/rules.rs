@@ -10,6 +10,7 @@
 //!
 //! A trusted file may hold anything.
 
+use super::TestMounts;
 use super::head_release;
 use super::sha256::sha256;
 use super::tokens::{Token, is_ident_start};
@@ -212,8 +213,9 @@ pub(super) fn proven_problems(
     tokens: &[Token],
     ghost_only: bool,
     listed_vstd: bool,
-    unit_test_mount: Option<usize>,
+    mounts: Option<TestMounts>,
 ) -> Vec<(usize, String)> {
+    let unit_test_mount = mounts.and_then(|m| m.unit_test_line);
     let text = |at: usize| tokens.get(at).map_or("", |t| t.text.as_str());
     let before = |at: usize, back: usize| at.checked_sub(back).map_or("", text);
     let machine = machine_ranges(tokens);
@@ -413,7 +415,8 @@ pub(super) fn proven_problems(
         } else if (name == "path"
             && before(at, 1) == "["
             && text(at + 1) == "="
-            && unit_test_mount.map(|line| line + 1) != Some(token.line))
+            && unit_test_mount.map(|line| line + 1) != Some(token.line)
+            && mounts.and_then(|m| m.proof_path_token) != Some(at))
             || (name.starts_with("include") && text(at + 1) == "!")
         {
             add(
@@ -459,8 +462,8 @@ pub(super) fn atomic_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usize
         };
     }
 
-    const LOAD_STRIPE: &str = "let (value, Ghost(receipt)) = self.array.logical_slot(idx).load(Ordering::Acquire, Tracked(&mut *view));";
-    const LOAD_FLOAT_STRIPE: &str = "let (value, Ghost(receipt)) = self.array.logical_slot(idx).load_with(Ordering::Acquire, Tracked(&mut *view));";
+    const LOAD_STRIPE: &str = "let (value, Ghost(receipt)) = self.array.logical_slot(idx).load(Ordering::Acquire, Tracked(&mut *view), Tracked(&mut *cursors));";
+    const LOAD_FLOAT_STRIPE: &str = "let (value, Ghost(receipt)) = self.array.logical_slot(idx).load_with(Ordering::Acquire, Tracked(&mut *view), Tracked(&mut *cursors));";
     if matches!(file, "atomic_long.rs" | "atomic_double.rs") {
         return atomic_callback_problems(tokens, file == "atomic_double.rs");
     }
@@ -469,13 +472,13 @@ pub(super) fn atomic_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usize
         "padded_atomic_long_array.rs" => &[(
             "fill_with",
             &[
-                "let Ghost(receipt) = self.logical_slot(idx).store(value, order, Tracked(&mut *view));",
+                "let Ghost(receipt) = self.logical_slot(idx).store(value, order, Tracked(&mut *view), Tracked(&mut *cursors));",
             ],
         )],
         "padded_atomic_double_array.rs" => &[(
             "fill_with",
             &[
-                "let Ghost(receipt) = self.logical_slot(idx).store_with(value, order, Tracked(&mut *view));",
+                "let Ghost(receipt) = self.logical_slot(idx).store_with(value, order, Tracked(&mut *view), Tracked(&mut *cursors));",
             ],
         )],
         "padded_long_adder.rs" => &[
@@ -486,7 +489,7 @@ pub(super) fn atomic_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usize
             (
                 "sum_and_reset",
                 &[
-                    "let (value, Ghost(receipt)) = self.array.logical_slot(idx).swap(0, Ordering::SeqCst, Tracked(&mut *view));",
+                    "let (value, Ghost(receipt)) = self.array.logical_slot(idx).swap(0, Ordering::SeqCst, Tracked(&mut *view), Tracked(&mut *cursors));",
                 ],
             ),
         ],
@@ -498,12 +501,20 @@ pub(super) fn atomic_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usize
             (
                 "sum_and_reset",
                 &[
-                    "let (value, Ghost(receipt)) = self.array.logical_slot(idx).swap_with(0.0, Ordering::SeqCst, Tracked(&mut *view));",
+                    "let (value, Ghost(receipt)) = self.array.logical_slot(idx).swap_with(0.0, Ordering::SeqCst, Tracked(&mut *view), Tracked(&mut *cursors));",
                 ],
             ),
         ],
         _ => return Vec::new(),
     };
+    let sized = matches!(file, "padded_long_adder.rs" | "padded_double_adder.rs");
+    let sizing = (sized && !adder_uses_reported_width(tokens)).then(|| {
+        (
+            1,
+            "atomic effects: the adder must keep the platform result and use one stripe on failure"
+                .to_owned(),
+        )
+    });
     methods
         .iter()
         .filter(|(method, effects)| {
@@ -515,23 +526,52 @@ pub(super) fn atomic_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usize
                 format!("atomic effects: {method} must use the recorded primitive sites in order"),
             )
         })
+        .chain(sizing)
         .collect()
+}
+
+/// The returned stripe count is meaningful only if the receipt keeps the actual query result.
+fn adder_uses_reported_width(tokens: &[Token]) -> bool {
+    let exact_body = |name, expected| {
+        method_bounds(tokens, name, None)
+            .is_some_and(|(_, open, _)| item_body_matches(tokens, open, expected))
+    };
+    exact_body(
+        "new",
+        "let detected = super::parallelism::available_stripes();
+         let length = detected.unwrap_or(1);
+         proof_decl! { let tracked access; }
+         let adder = {
+             proof_with! { Ghost(namespace), Ghost(padding), Ghost(ordered) => Tracked(access) }
+             Self::with_length(length)
+         };
+         proof_decl! {
+             let tracked (view, cursors) = access;
+             let tracked sized = (view, cursors, detected);
+         }
+         proof_with! { |= Tracked(sized) }
+         adder }",
+    ) && exact_body(
+        "default",
+        "proof_with! { Ghost(0), Ghost(1), Ghost(false) => _ }
+         Self::new() }",
+    )
 }
 
 fn atomic_callback_problems(tokens: &[Token], float: bool) -> Vec<(usize, String)> {
     let (load, exchange, witness) = if float {
         (
-            "let (word, Ghost(load)) = self.bits.load(load_order, Tracked(&mut *view));
+            "let (word, Ghost(load)) = self.bits.load(load_order, Tracked(&mut *view), Tracked(&mut *cursors));
              let previous = f64::from_bits(word);",
             "self.bits.compare_exchange::<WEAK>(word, next.to_bits(), Ordering::SeqCst,
-                Ordering::SeqCst, Tracked(&mut *view),)",
+                Ordering::SeqCst, Tracked(&mut *view), Tracked(&mut *cursors),)",
             "FloatCallbackWitness",
         )
     } else {
         (
-            "let (previous, Ghost(load)) = self.load(load_order, Tracked(&mut *view));",
+            "let (previous, Ghost(load)) = self.load(load_order, Tracked(&mut *view), Tracked(&mut *cursors));",
             "self.compare_exchange::<WEAK>(previous, next, Ordering::SeqCst,
-                failure_order, Tracked(&mut *view),)",
+                failure_order, Tracked(&mut *view), Tracked(&mut *cursors),)",
             "CallbackWitness",
         )
     };
@@ -706,6 +746,29 @@ fn exact_effect_sites(body: &[Token], effects: &[&str]) -> bool {
     count_calls(body) == covered
 }
 
+/// The walk forwards each slot once. Its only build switch is the checked loop contract.
+fn one_delivery_per_step(tokens: &[Token]) -> bool {
+    let Some(body) = method_body(tokens, "drain_walk") else {
+        return false;
+    };
+    let attribute = super::tokens::tokens("#[cfg_attr(verus_keep_ghost, verus_spec(invariant");
+    let Some(start) = unique_item_start(body, &attribute) else {
+        return false;
+    };
+    let end = close_of(body, start + 1);
+    let native = super::tokens::tokens(
+        "while *next != EMPTY_INDEX {
+            let value = { self.walk_step(next) };
+            { deliver(&mut f, value); }
+        }
+        ()",
+    );
+    executable_pool_tokens(&body[..start]).next().is_none()
+        && body.get(end + 1..).is_some_and(|rest| {
+            executable_pool_tokens(rest).eq(native.iter().map(|token| token.text.as_str()))
+        })
+}
+
 /// Check the native destructor dispatch and the pool's narrow cleanup and queue call sites.
 pub(super) fn pool_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usize, String)> {
     let Some(file) = path.strip_prefix("euhedral-data-structures/src/pool/") else {
@@ -759,6 +822,21 @@ pub(super) fn pool_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usize, 
                      self.get_or_create_with_reset(init, Reset(reset))
                  } }"),
         ];
+        let defaults = [
+            ("SinglePool", "impl<T> Default for SinglePool<T> {"),
+            ("SharedPool", "impl<T> Default for SharedPool<T> {"),
+        ];
+        let default_problems = defaults
+            .iter()
+            .filter(|(_, head)| {
+                !unconditional_module_item(tokens, head, "fn default() -> Self { Self::new() } }")
+            })
+            .map(|(name, _)| {
+                (
+                    1,
+                    format!("object pool effects: {name}::default must use Self::new"),
+                )
+            });
         let drop_problems = drops
             .iter()
             .filter(|(_, head, body)| !unconditional_module_item(tokens, head, body))
@@ -771,23 +849,49 @@ pub(super) fn pool_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usize, 
         let delegate_problems = delegates.iter()
             .filter(|(_, head, body)| !one_pool_item(tokens, head, body))
             .map(|(name, _, _)| (1, format!("object pool effects: {name} must delegate exactly once to the checked operation")));
-        return drop_problems.chain(delegate_problems).collect();
+        return drop_problems
+            .chain(default_problems)
+            .chain(delegate_problems)
+            .collect();
     }
 
     let methods: &[(&str, &str)] = match file {
+        "size_class_pool/dispatch.rs" => &[(
+            "drain_class",
+            "let Some(head) = self.find_class_head(class) else { return { () }; };
+             let next = { self.lifo.detach(head) };
+             let mut guard = DrainGuard { pool: self, next };
+             { self.drain_walk(&mut guard.next, f); }
+             ()",
+        )],
+        "size_class_pool/settle.rs" => {
+            let mut problems = required_effects(
+                tokens,
+                &[("deliver", "callback(value);")],
+                "size-class drain",
+            );
+            if !one_delivery_per_step(tokens) {
+                problems.push((
+                    1,
+                    "size-class drain: drain_walk must deliver each returned value once".to_owned(),
+                ));
+            }
+            return problems;
+        }
         "queue_boundary.rs" => &[
             (
                 "bounded_pair",
-                "proof {
+                "proof! {
                     assert(MAX_CAPACITY < MAX_SIZE) by (compute);
                 }
-                let (consumer, producer, shared, fresh) =
-                    Queue::<T, Multi, C>::bounded_mp_pair(capacity, Ghost(namespace));
+                let (consumer, producer, shared, fresh) = {
+                    Queue::<T, Multi, C>::bounded_mp_pair(capacity, namespace)
+                };
                 (consumer, producer, QueueAccess { shared }, fresh)",
             ),
             (
                 "offer",
-                "let (result, Ghost(transfer), Ghost(refused), remaining) = producer.offer_bounded_tagged(
+                "let (result, Tracked(transfer), Ghost(refused), remaining) = producer.offer_bounded_tagged(
                     item, Tracked(_access.shared.borrow().borrow()), Tracked(shared), Tracked(owned),
                 );
                 let ghost observed = OfferObservation {
@@ -798,7 +902,7 @@ pub(super) fn pool_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usize, 
                     transfer,
                     refused,
                 };
-                (result, Ghost(observed), remaining)",
+                (result, Ghost(observed), remaining, Tracked(transfer))",
             ),
             (
                 "refill",
@@ -814,30 +918,32 @@ pub(super) fn pool_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usize, 
             ),
             (
                 "poll",
-                "let (item, observed, owned, Ghost(empty_read)) = consumer.poll_bounded_tagged(
-                    Tracked(_access.shared.borrow().borrow()), Tracked(read),
+                "let tracked mut current = ViewSeen::new();
+                let (item, observed, owned, Ghost(empty_read), next_idle) = consumer.poll_bounded_tagged(
+                    Tracked(_access.shared.borrow().borrow()), Tracked(read), Tracked(extra),
+                    Tracked(&mut current), Tracked(idle),
                 );
                 proof {
                     if let Some(witness) = empty_read {
                         assert(_access.witnesses_empty_front(witness, observed@.unwrap().stopped));
                     }
                 }
-                (item, observed, owned)",
+                (item, observed, owned, next_idle)",
             ),
             (
                 "clear_single",
-                "let (observed, Ghost(empty_read)) = consumer.clear_bounded(
+                "let (observed, Ghost(empty_read), retired) = consumer.clear_bounded(
                     Tracked(_access.shared.borrow().borrow()), Tracked(read),
                 );
                 proof {
                     assert(_access.witnesses_empty_front(empty_read, observed@.stopped));
                 }
-                observed",
+                (observed, retired)",
             ),
             (
                 "clear_shared_batch",
-                "let (cleared, batch, Ghost(empty_read)) = consumer.clear_bounded_single(
-                    Tracked(_access.shared.borrow().borrow()), Tracked(read),
+                "let (cleared, batch, Ghost(empty_read), retired) = consumer.clear_bounded_single(
+                    Tracked(_access.shared.borrow().borrow()), Tracked(read), Tracked(extra),
                 );
                 let ghost observed = SharedClear {
                     queue: consumer_id(*consumer),
@@ -850,7 +956,7 @@ pub(super) fn pool_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usize, 
                         assert(_access.witnesses_empty_front(witness, batch@.unwrap().stopped));
                     }
                 }
-                (cleared, Ghost(observed), batch)",
+                (cleared, Ghost(observed), batch, retired)",
             ),
         ],
         "recycler/native.rs" => &[
@@ -893,7 +999,7 @@ pub(super) fn pool_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usize, 
                 live.queue.gate.close(); ()
             } else { () }"),
             ("offer", "let queue = self.live_queue();
-                let (result, _observed, _remaining) = verus_exec_expr!(offer(
+                let (result, _observed, _remaining, _accepted) = verus_exec_expr!(offer(
                     &queue.producer, item, &queue.access, Tracked(shared), Tracked(owned)
                 ));
                 result"),
@@ -906,7 +1012,7 @@ pub(super) fn pool_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usize, 
             }"),
             ("try_recycle_with_producer", "let accepted = { producer.gate.accepts_return() };
                 if accepted {
-                    let (result, _offered, _remaining) = verus_exec_expr!(offer(
+                    let (result, _offered, _remaining, _accepted) = verus_exec_expr!(offer(
                         &producer.producer, item, &producer.access, Tracked(credential), Tracked(owned)
                     ));
                     result
@@ -932,7 +1038,7 @@ pub(super) fn pool_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usize, 
                     let result = vec_pop_reserved(&mut self.buffer.0);
                     result"),
                 ("clear", "clear_vec(&mut self.buffer.0);
-                    let _observed = verus_exec_expr!(clear_single(&mut self.consumer, &self.access, Tracked(read)));
+                    let (_observed, _retired) = verus_exec_expr!(clear_single(&mut self.consumer, &self.access, Tracked(read)));
                     ()"),
             ], single_header));
             let shared_header = "#[verus_verify] impl<T> SharedPool<T> {";
@@ -940,10 +1046,10 @@ pub(super) fn pool_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usize, 
             problems.extend(required_effects(shared, &[
                 factory,
                 ("close", "let Self { mut producer, consumer: _consumer, .. } = self; producer.close(); ()"),
-                ("take", "let (item, _observed, _owned) =
-                    verus_exec_expr!(poll(&self.consumer, &self.access, Tracked(read))); item"),
-                ("clear", "let (cleared, _claims, _batch) =
-                    verus_exec_expr!(clear_shared_batch(&self.consumer, &self.access, Tracked(read)));
+                ("take", "let (item, _observed, _owned, _next_idle) =
+                    verus_exec_expr!(poll(&self.consumer, &self.access, Tracked(read), Tracked(extra), Tracked(idle))); item"),
+                ("clear", "let (cleared, _claims, _batch, _retired) =
+                    verus_exec_expr!(clear_shared_batch(&self.consumer, &self.access, Tracked(read), Tracked(extra)));
                     cleared"),
             ], shared_header));
             let boxed_entries = [
@@ -1057,6 +1163,12 @@ fn slot_word_problems(path: &str, tokens: &[Token]) -> Vec<(usize, String)> {
         if tokens.iter().filter(|token| token.text == name).count() != sites {
             problems.push((1, format!("slot word access: unexpected use of {name}")));
         }
+    }
+    if path == COMPACT
+        && method_bounds(tokens, "peek_payload", None)
+            .is_none_or(|(at, _, _)| at == 0 || tokens[at - 1].text != "unsafe")
+    {
+        problems.push((1, "compact peek requires an ordered handoff".to_owned()));
     }
     match path {
         BYTE => problems.extend(required_effects(
@@ -1240,7 +1352,8 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
     let expected_terminal_install_sites = usize::from(
         file == "queues/chunk/assembly/retirement.rs"
             || file == "queues/chunk/tagged_payload/bounded_teardown.rs"
-            || file == "queues/chunk/compact_payload/bounded_teardown.rs",
+            || file == "queues/chunk/compact_payload/bounded_teardown.rs"
+            || file == "queues/core/storage/reclamation.rs",
     );
     if terminal_install_sites != expected_terminal_install_sites {
         problems.push((
@@ -1625,11 +1738,7 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
                 "impl<T, S: SlotStorage<T>> Drop for Core<T, S> {",
                 "fn drop(&mut self) {
                     Self::retire_arc_adoption(self);
-                    let mut chunk = unsafe { self.consumer.read_chunk() };
-                    while !chunk.is_null() {
-                        let (_boxed, next) = unsafe { crate::queues::chunk::raw_owner::reclaim_chunk(chunk) };
-                        chunk = next;
-                    }
+                    unsafe { self.consumer.reclaim_remaining() };
                 } }",
             ),
             (
@@ -1674,7 +1783,7 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
             } }",
         )],
         "sync/take_all/raw.rs" => &[(
-            "impl<N> Drop for Access<'_, N> {",
+            "impl<N: Linked> Drop for Access<'_, N> {",
             "#[inline(always)]
             fn drop(&mut self) {
                 self.close();
@@ -1919,7 +2028,7 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
                     "publish_slot",
                     "{ self.publish_payload(value); } verus_exec_expr! { Tracked(published) }",
                 ),
-                ("peek_slot", "self.peek_payload()"),
+                ("peek_slot", "unsafe { self.peek_payload() }"),
                 (
                     "take_slot",
                     "let value = { self.take_payload() };
@@ -2978,6 +3087,23 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
             }
         }
     }
+    if file == "queues/core/storage/reclamation.rs" {
+        let native = native_queue_ring_tokens(path, tokens);
+        problems.extend(required_effects(
+            &native,
+            &[(
+                "reclaim_remaining",
+                "let mut chunk = unsafe { self.read_chunk() };
+                 while chunk.addr() != 0 {
+                     let (mut recovered, next) = unsafe { reclaim_chunk(chunk) };
+                     verus_exec_expr! { recovered.install_terminal(Tracked(terminal), Tracked(synchronized)) };
+                     chunk = next;
+                 }
+                 ()",
+            )],
+            "queue allocation traversal",
+        ));
+    }
     if file == "queues/chunk/raw_owner.rs" {
         problems.extend(required_effects(
             tokens,
@@ -3863,7 +3989,7 @@ pub(super) fn unconditional_private_module(tokens: &[Token], declaration: &str) 
     })
 }
 
-fn unconditional_module_item(tokens: &[Token], head: &str, body: &str) -> bool {
+pub(super) fn unconditional_module_item(tokens: &[Token], head: &str, body: &str) -> bool {
     let head = super::tokens::tokens(head);
     unconditional_item_start(tokens, &head)
         .is_some_and(|start| item_body_matches(tokens, start + head.len() - 1, body))
@@ -4430,7 +4556,7 @@ fn push_retry(tokens: &[Token]) -> Option<(usize, std::ops::Range<usize>)> {
     let (_, open, end) = method_bounds(tokens, "push_cohort", None)?;
     let body = tokens.get(open + 1..end)?;
     let resume = super::tokens::tokens(
-        "retries = retries.push((before, prior, attempt)); held = attempt.retry.tracked_unwrap(); } }",
+        "retries = retries.push((before, prior, attempt)); prefix = self.record_delay(head, prefix, attempt.delay.tracked_unwrap()); held = attempt.retry.tracked_unwrap(); } }",
     );
     (owner < attribute
         && end < close_of(tokens, owner)
@@ -4929,6 +5055,13 @@ fn chunk_teardown_loop_start(path: &str, tokens: &[Token], start: usize) -> Opti
             &["decreases", "snapshot", ".", "end", "(", ")", "-", "ticket"],
             &[")", ")", "]", "while", "at", "!", "=", "tail", "{"],
         ),
+        "euhedral-data-structures/src/queues/core/storage/reclamation.rs" => (
+            &["reclaim_remaining"],
+            &["decreases", "order", ".", "len", "(", ")", "-", "index"],
+            &[
+                ")", ")", "]", "while", "chunk", ".", "addr", "(", ")", "!", "=", "0", "{",
+            ],
+        ),
         "euhedral-data-structures/src/queues/chunk/retirement/slots.rs" => (
             &["drop_tagged_slice", "drop_compact_slice"],
             &["decreases", "original", ".", "len", "(", ")", "-", "index"],
@@ -5047,6 +5180,7 @@ fn allows_collection_prophecy(path: &str, tokens: &[Token], start: usize) -> boo
         "queues/partition_traversal.rs" => &["future_partitions", "ready"],
         "queues/partitioned/drains.rs" => &["future_partitions", "ready", "callbacks_ready"],
         "queues/plain_queue.rs" => &["delivered_prefix", "observed_drain"],
+        "queues/queue/role_types/single_consumer.rs" => &["checked_prefix"],
         "queues/vec_prefix.rs" => &["restored"],
         "queues/plain_queue/callbacks.rs" => &["ready"],
         "queues/plain_queue/callbacks/invocation.rs" => {

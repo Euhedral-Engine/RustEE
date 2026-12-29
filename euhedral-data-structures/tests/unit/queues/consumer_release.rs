@@ -60,7 +60,7 @@ fn an_issued_single_consumer_can_release_its_exact_role<P: Role>(queue: &Queue<u
 #[verus_verify]
 fn an_unbounded_constructor_allows_checkout_and_release_from_an_empty_view() {
     let queue = {
-        proof_with! { => _ }
+        proof_with! { Ghost(false) => (_, _) }
         SpscQueue::<u64>::new(4)
     };
     proof_decl! { let tracked view = ViewSeen::new(); }
@@ -266,7 +266,7 @@ fn the_initial_compact_reader_keeps_its_receipt_through_adoption_and_reissue<T: 
     proof! { assert(3 < MAX_SIZE) by (compute); }
     proof_decl! { let tracked startup; let tracked _producer_view; let tracked mut view; }
     let (queue, _producer, mut handle) = {
-        proof_with! { => (Tracked(_producer_view), Tracked(view), Tracked(startup)) }
+        proof_with! { Ghost(false) => (Tracked(_producer_view), Tracked(view), Tracked(startup), _) }
         PointerSpscQueue::<T>::bounded_with_handles(3)
     };
     {

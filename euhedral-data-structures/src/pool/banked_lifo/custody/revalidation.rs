@@ -174,7 +174,7 @@ impl BankedLifo {
         if id == FIRST_EPOCH {
             proof_decl! { let tracked sample; let ghost entered = vs@; }
             let observed = {
-                proof_with! { Tracked(vs), Tracked(cohort), Tracked(floor), Tracked(None), Ghost((available, id)), Tracked(None), Tracked(None) => Tracked(sample) }
+                proof_with! { Tracked(vs), Tracked(cohort), Tracked(floor), Tracked(None), Ghost((available, id)), Tracked(None), Tracked(None), Tracked(None) => Tracked(sample) }
                 head.fast.tagged.current()
             };
             proof_decl! {
@@ -229,7 +229,7 @@ impl BankedLifo {
         let observed = {
             proof_with! {
                 Tracked(&mut *vs), Tracked(cohort), Tracked(floor), Tracked(Some((self.backing.borrow(), dependency))),
-                Ghost((available, id)), Tracked(None), Tracked(None) => Tracked(sample)
+                Ghost((available, id)), Tracked(None), Tracked(None), Tracked(None) => Tracked(sample)
             }
             head.fast.tagged.current()
         };
@@ -252,7 +252,7 @@ impl BankedLifo {
             let tracked released;
         }
         proof_with! {
-            Tracked(vs), Tracked(pin.units), Tracked(records), Tracked(epochs), Ghost(Some(actor.key())), Tracked(None), Tracked(None), Tracked(None) => Tracked(released)
+            Tracked(vs), Tracked(pin.units), Tracked(records), Tracked(epochs), Ghost(Some(actor.key())), Tracked(None), Tracked(None), Tracked(None), Tracked(None) => Tracked(released)
         }
         self.release_record(id, 1);
         proof_decl! {

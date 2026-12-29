@@ -10,6 +10,11 @@ Reserve preserves the values and vacancy order. It succeeds without growing
 storage when the occupied count plus the request fits the reserved slots.
 Clear leaves no live slots.
 
+A [verified caller](../../tests/unit/collections_client.rs) fills a slab,
+removes two values, edits the survivor, and fills both vacancies in
+reverse removal order. The survivor keeps its edit and its slot. The
+first insertion after a clear reuses index zero.
+
 The [free-list proofs](../../src/collections/verus/slab.rs) use Verus's vector
 sequence model and the [Rust replacement contract](../../src/collections/verus/std_specs.rs).
 The [vector capacity boundary](../../src/collections/vec_support.rs) specifies

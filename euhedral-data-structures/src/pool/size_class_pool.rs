@@ -7,6 +7,7 @@
 
 #[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::thread_view::ThreadView;
+use euhedral_weak_memory::thread_view::ViewSeen;
 use vstd::prelude::*;
 
 use super::EMPTY_INDEX;
@@ -34,8 +35,8 @@ pub use available_slots::{CreditCall, CreditReceipt, CreditRequest, SlotReturn};
 pub use construction::{SizeClassPoolInitial, class_link_namespace};
 #[cfg(verus_keep_ghost)]
 pub use proof::{
-    DrainReceipt, PopReceipt, PushReceipt, ReturnRights, SizeClassPoolAccess, ValuePublication,
-    WithdrawnEntry, class_slots_of,
+    DrainReceipt, LedgerKey, PopReceipt, PushReceipt, ReturnRights, SizeClassPoolAccess,
+    SizeClassPoolGroup, ValuePublication, WithdrawnEntry, class_slots_of, tally,
 };
 
 verus! {
@@ -60,6 +61,8 @@ pub struct SizeClassPool<const CLASSES: usize> {
     slots: ValueSlots,
     #[allow(dead_code, reason = "value vault is used only in proofs")]
     vault: Tracked<drain_guard::ValueVault>,
+    #[allow(dead_code, reason = "Default cannot return proof rights separately")]
+    default_startup: Tracked<Option<(ViewSeen, construction::SizeClassPoolInitial)>>,
 }
 
 const MAX_CLASS_ENTRIES: usize = SizeClassPool::<0>::MAX_ENTRIES;

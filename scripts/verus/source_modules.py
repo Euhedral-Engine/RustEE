@@ -19,6 +19,7 @@ PROOF_CFG = {
     "verus_keep_ghost": True,
     "test": False,
     "debug_assertions": False,
+    "doc": False,
     "loom": False,
 }
 

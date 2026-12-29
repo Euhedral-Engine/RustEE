@@ -103,6 +103,13 @@ impl FreeRoles {
         self.reader matches Some(r) ==> r.1.1.is_none()
     }
 
+    pub(in crate::queues) proof fn without_receipt(tracked &self)
+        requires self.parking().is_none(),
+        ensures self.reader_unparked(),
+    {
+        use_type_invariant(self);
+    }
+
     /// The reader the flag holds, if any, has no unified SPSC front parked outside the flag.
     pub(in crate::queues) closed spec fn reader_front_unparked(&self) -> bool {
         self.reader matches Some(r) ==> !r.1.0@.front_parked
@@ -122,6 +129,35 @@ impl FreeRoles {
         &&& self.startup matches Some(s) ==> view.contains(s)
     }
 
+    /// Keep the parked producer cursor until final withdrawal authenticates its share.
+    pub(in crate::queues) proof fn into_writer_state(tracked self, tracked view: ViewSeen) -> (tracked out: WriterState)
+        requires self.visible_in(view@), !self.locked(), self.holds_writer_role(),
+        ensures
+            self.has_writer(),
+            out == self.writer().unwrap().value(), out.valid(),
+            out.writer().id() == self.writer_id(), out.writer()@.end == self.writer_end(),
+            view@.contains(out.required_view()), view@.contains(out.writer()@.seen),
+            out.cursor_park() matches Some(t) ==> t@ matches Some((pv, _)) && view@.contains(pv),
+    {
+        use_type_invariant(&self);
+        let tracked w = self.writer.tracked_unwrap();
+        let ghost seen = w.value().writer()@.seen;
+        if self.latest.contains(w.thread_view()) {
+            ThreadView::contains_trans(view@, self.latest, w.thread_view());
+        } else {
+            ThreadView::contains_trans(view@, self.startup.unwrap(), w.thread_view());
+        }
+        ThreadView::contains_trans(view@, w.thread_view(), w.value().required_view());
+        if w.value().cursor_park().is_some() {
+            ThreadView::contains_trans(w.value().required_view(), seen.join(w.value().startup()), seen);
+        }
+        ThreadView::contains_trans(view@, w.value().required_view(), seen);
+        if let Some(t) = w.value().cursor_park() {
+            ThreadView::contains_trans(view@, w.value().required_view(), t@.unwrap().0);
+        }
+        w.into_inner(view)
+    }
+
     /// The idle writer, for a destructor whose view includes the flag's last write.
     pub(in crate::queues) proof fn into_writer(tracked self, tracked view: ViewSeen) -> (tracked out: PhysicalWriter)
         requires self.visible_in(view@), !self.locked(), self.holds_writer_role(),
@@ -129,19 +165,7 @@ impl FreeRoles {
             self.has_writer(),
             out.id() == self.writer_id(), !out@.reserved, view@.contains(out@.seen), out@.end == self.writer_end(),
     {
-        use_type_invariant(&self);
-        let tracked w = self.writer.tracked_unwrap();
-        let ghost seen = w.value().writer()@.seen;
-        ThreadView::contains_trans(view@, w.thread_view(), w.value().required_view());
-        if self.latest.contains(w.thread_view()) {
-            ThreadView::contains_trans(view@, self.latest, w.thread_view());
-        } else {
-            ThreadView::contains_trans(view@, self.startup.unwrap(), w.thread_view());
-        }
-        ThreadView::contains_trans(view@, w.value().required_view(), seen);
-        let tracked state = w.into_inner(view);
-        let tracked (writer, _entry) = state.into_parts();
-        writer
+        self.into_writer_state(view).into_parts().0
     }
 
     /// Recover the reader and, for a claimed front, the receipt for its parked readable.
@@ -180,7 +204,7 @@ impl FreeRoles {
         requires self.visible_in(view@), !self.locked(), self.holds_reader_role(), self.reader_unparked(),
         ensures
             self.has_idle_reader(),
-            out.id() == self.reader_id(), !out@.claimed(), !out@.parked, !out@.taken,
+            out.id() == self.reader_id(), !out@.claimed(), !out@.parked, !out@.taken, out@.at_published_head(),
             !out@.front_parked == self.reader_front_unparked(),
             view@.contains(out@.seen), out@.ticket == self.first(),
     {
@@ -211,11 +235,13 @@ pub(in crate::queues) open spec fn withdrawn(
     }
     &&& roles.writer() matches Some(w) ==> {
         &&& w.value().valid()
+        &&& roles.writer_id() == w.value().writer().id()
         &&& before.writer_head() == Some(w.value().head())
         &&& enrollment matches Some(e) ==> e@ == Some(w.value().writer().id())
     }
     &&& roles.reader() matches Some(r) ==> {
         &&& before.reader_head() == Some(r.0.0@)
+        &&& roles.reader_id() == r.1.0.id()
         &&& parked_reader_matches(r, before.id(), roles.parking())
         &&& enrollment matches Some(e) ==> e@ == Some(r.1.0.id()) && e.parking_id() == roles.parking()
     }

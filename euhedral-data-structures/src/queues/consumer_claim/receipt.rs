@@ -71,6 +71,22 @@ impl FlagReleased {
         &&& self.view_tok.element() == (self.store().timestamp, self.store().message_view)
     }
 
+    /// The signaled head and its view stay in the release log. A caller can retain
+    /// that observation while returning the separate exclusive checkout.
+    pub(in crate::queues) proof fn copy_observation(tracked &self) -> (tracked copy: Self)
+        ensures
+            copy.history() == self.history(),
+            copy.store() == self.store(),
+            copy.spsc_progress() == self.spsc_progress(),
+    {
+        use_type_invariant(self);
+        Self {
+            flag: self.flag, role: self.role, cell: self.cell, acquired: self.acquired,
+            store: self.store, history: self.history.clone(), entry: self.entry.clone(),
+            view_tok: self.view_tok.clone(),
+        }
+    }
+
     pub(super) proof fn borrow_view_tok(tracked &self) -> (tracked tok: &ReleaseViewToken)
         ensures
             tok.instance_id() == self.history(),

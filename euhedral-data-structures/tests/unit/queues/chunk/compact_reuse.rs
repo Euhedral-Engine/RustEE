@@ -1,5 +1,5 @@
 // verus: proven
-//! A capacity-one compact queue wraps from its second physical slot to its first.
+//! A capacity-one compact queue peeks each publication before clearing and reusing its slot.
 
 use crate::queues::chunk::compact_payload::physical::{
     CompactBoundedState, CompactCommit, PublicationParts, packed_item,
@@ -30,8 +30,9 @@ broadcast use {group_view_history, group_thread_view_axioms};
         Tracked(writer): Tracked<PhysicalWriter>, Tracked(reader): Tracked<&mut PhysicalReader>,
         Tracked(producer): Tracked<RoleRight>, Tracked(consumer): Tracked<&RoleRight>,
         Tracked(seen): Tracked<&mut ViewSeen>
-        -> events: (Tracked<RoleRight>, Tracked<PhysicalWriter>, Ghost<(CompactCommit<T>, SlotClear<*mut u8>)>)
+        -> events: (Tracked<RoleRight>, Tracked<PhysicalWriter>, Ghost<(CompactCommit<T>, SlotClear<*mut u8>, ThreadView)>)
     requires
+        !core.without_bounded_protocol(), *protocol == core.compact_bounded_protocol(),
         protocol.matches_core(core), protocol.window_key().cells.len() == 2,
         writer.id() == protocol.writer_id(), old(reader).id() == protocol.reader_id(),
         old(reader)@.at_published_head(), !old(reader)@.republished, !old(reader)@.front_parked, !old(reader)@.parked,
@@ -66,7 +67,10 @@ broadcast use {group_view_history, group_thread_view_axioms};
         final(seen)@.contains(old(seen)@), final(seen)@.contains(events.1@@.seen),
         ({
             let i = old(reader)@.ticket % 2;
-            let (published, cleared) = events.2@;
+            let (published, cleared, borrowed_at) = events.2@;
+            &&& borrowed_at.contains(old(reader)@.seen)
+            &&& borrowed_at.contains(published.history().release.message_view)
+            &&& cleared.after.contains(borrowed_at)
             &&& published.appends(protocol.slot_values(), i as usize, item, old(seen)@, published.history().release.message_view)
             &&& cleared.emptied.loc() == published.history().after.loc()
             &&& cleared.emptied.loc() == protocol.window_key().cells[i]
@@ -126,11 +130,51 @@ fn compact_turn<T: CompactPointer>(core: &Core<T, PointerSlot<T>>, tail: i64, it
         => (Tracked(cursor), Ghost(head_read)) }
         core.bounded_front_slot::<PublicationParts<T>, (), *mut u8>()
     };
+    proof_decl! {
+        let ghost observed;
+        let tracked held;
+        let ghost prior_view = seen@;
+        let tracked claim_credit = vstd::invariant::create_open_invariant_credit();
+    }
+    // SAFETY: The sole reader still owns this published front, including its vacancy view.
+    let acquired = unsafe {
+        proof_with! {
+            Tracked(consumer), Tracked(&mut *reader), Tracked(&mut *seen), Tracked(claim_credit)
+                => (Tracked(held), Ghost(observed))
+        }
+        core.claim_compact_front()
+    };
+    proof_decl! {
+        let ghost history = write.history();
+        slot.bounded_word_is_tag();
+        assert(slot.ptr.loc() == history.after.loc());
+        assert(observed.slot.point.loc() == history.after.loc());
+        ThreadView::contains_trans(history.seen_before, before, reader_seen);
+        ThreadView::contains_trans(observed.slot.before, prior_view, history.release.message_view);
+        read_after_publication(observed.slot, null_mut::<u8>(), history.before, history.after,
+            history.seen_before, history.release, reader_seen);
+        assert(acquired.is_some());
+        let tracked front = held.tracked_unwrap();
+        front.project_core(core, *reader);
+        assert(front.matches(slot, *reader));
+        let ghost borrowed_at = seen@;
+        ThreadView::contains_trans(borrowed_at, prior_view, reader_seen);
+        let tracked restore = vstd::invariant::create_open_invariant_credit();
+    }
+    proof_decl! { let ghost peeked; }
+    {
+        // SAFETY: The reader carries the complete earlier clear, and holds the word until the borrow ends.
+        let item = unsafe {
+            proof_with! { Tracked(&front), Tracked(&*reader), Tracked(&*seen) }
+            slot.peek_retained()
+        };
+        proof! { peeked = *item; }
+    }
     proof_decl! { let ghost poll; let tracked claimed; }
     // SAFETY: This is the exact front sampled with the original consumer right.
     let recovered = unsafe {
         proof_with! { Tracked(protocol), Tracked(consumer), Tracked(&mut *reader), Tracked(&mut *seen),
-        Tracked(cursor), Ghost(head_read), Tracked(None), Tracked(None) => (Ghost(poll), Tracked(claimed)) }
+        Tracked(cursor), Ghost(head_read), Tracked(Some(front)), Tracked(Some(restore)) => (Ghost(poll), Tracked(claimed)) }
         slot.poll_bounded_payload(core, head)
     };
     proof! {
@@ -150,6 +194,7 @@ fn compact_turn<T: CompactPointer>(core: &Core<T, PointerSlot<T>>, tail: i64, it
         write.item_matches_record();
         assert(write.item() == item);
         assert(recovered.unwrap() == item);
+        assert(peeked == item);
         assert(hit.publication.1@.value() == poll.front.word);
         assert(hit.reload.word == poll.front.word);
         assert(hit.reload.read.timestamp == poll.front.read.timestamp);
@@ -160,7 +205,7 @@ fn compact_turn<T: CompactPointer>(core: &Core<T, PointerSlot<T>>, tail: i64, it
         assert(hit.reload.word == write.raw());
         assert(write.appends(protocol.slot_values(), (ticket % 2) as usize, item, before, history.release.message_view));
     }
-    proof_decl! { let ghost completed = (write, poll.consumed.unwrap().clear); }
+    proof_decl! { let ghost completed = (write, poll.consumed.unwrap().clear, borrowed_at); }
     proof_with! { |= (Tracked(returned), Tracked(next_writer), Ghost(completed)) }
     next
 }
@@ -208,6 +253,7 @@ fn the_same_compact_slot_is_reused_after_its_previous_item_is_polled<T: CompactP
         let ghost original;
         let ghost _first_renewal;
         let ghost _second_renewal;
+        let ghost intervening;
         let tracked producer_after_first;
         let tracked mut writer_after_first;
     }
@@ -229,7 +275,7 @@ fn the_same_compact_slot_is_reused_after_its_previous_item_is_polled<T: CompactP
     }
     let tail = {
         proof_with! { Tracked(protocol), Tracked(writer_after_first), Tracked(&mut reader),
-        Tracked(producer_after_first), Tracked(&consumer), Tracked(&mut seen) => (Tracked(producer_after_second), Tracked(writer_after_second), _) }
+        Tracked(producer_after_first), Tracked(&consumer), Tracked(&mut seen) => (Tracked(producer_after_second), Tracked(writer_after_second), Ghost(intervening)) }
         compact_turn(core, tail, second)
     };
     // SAFETY: The matching producer exhausted the renewed credit at the second slot.
@@ -248,6 +294,12 @@ fn the_same_compact_slot_is_reused_after_its_previous_item_is_polled<T: CompactP
         compact_turn(core, tail, third);
     }
     proof! {
+        assert(intervening.2.contains(original.1.after));
+        assert(wrapped.2.contains(intervening.1.after));
+        ThreadView::contains_trans(wrapped.2, intervening.1.after, intervening.2);
+        ThreadView::contains_trans(wrapped.2, intervening.2, original.1.after);
+        assert(wrapped.2.contains(original.1.after));
+        assert(wrapped.2.contains(wrapped.0.history().release.message_view));
         assert(wrapped.0.history().after.loc() == original.0.history().after.loc());
         assert(wrapped.0.history().before.loc() == original.1.emptied.loc());
         assert(wrapped.0.history().seen_before.contains(original.1.after));

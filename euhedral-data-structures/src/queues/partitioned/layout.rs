@@ -4,10 +4,10 @@ use super::trusted::DispatchHistory;
 use super::trusted::{queue_is_empty, queue_size};
 use super::{Consumer, PartitionedConsumer, PartitionedProducer, Producer};
 use super::{Queue, Role, SlotStorage, TaggedSlot};
-use crate::queues::consumer_claim::FlagRefused;
+use crate::queues::consumer_claim::{FlagRefused, McIdle};
 #[cfg(verus_keep_ghost)]
 use crate::queues::core::assembly::activation::GrowingStart;
-use crate::queues::erased_queue_types::ErasedGrowingStart;
+use crate::queues::erased_queue_types::{ErasedGrowingStart, IdleSize, SizeObservation};
 #[cfg(verus_keep_ghost)]
 use crate::queues::queue_utils::rounded_slots;
 #[cfg(verus_keep_ghost)]
@@ -85,6 +85,7 @@ type InitialQueue<T, P, C, S> = (
     InitialHandles<T, P, C, S>,
     Tracked<InitialHistories<T, P, C, S>>,
     Tracked<Map<int, ErasedGrowingStart<T, S>>>,
+    Tracked<Option<Map<int, McIdle>>>,
 );
 
 type BornPartitionedQueue<T, P, C, S> = (
@@ -229,6 +230,13 @@ impl<T, P: Role, S: SlotStorage<T>> PartitionedProducer<T, P, S> {
 
     pub closed spec fn checkout_view(&self) -> ThreadView { self._views.1@@ }
 
+    /// The producing thread may pass its acquired releases to a consumer.
+    pub proof fn borrow_checkout_view(tracked &self) -> (tracked view: ViewSeen)
+        ensures view@ == self.checkout_view(),
+    {
+        *self._views.1.borrow()
+    }
+
     pub(super) proof fn expose_views(&self)
         ensures
             self.acquired_views() == self._views.0@,
@@ -251,6 +259,13 @@ impl<T, C: Role, S: SlotStorage<T>> PartitionedConsumer<T, C, S> {
 
     pub closed spec fn checkout_view(&self) -> ThreadView { self._views.1@@ }
 
+    /// Recover the view acquired while checking out this group of readers.
+    pub proof fn borrow_checkout_view(tracked &self) -> (tracked view: ViewSeen)
+        ensures view@ == self.checkout_view(),
+    {
+        *self._views.1.borrow()
+    }
+
     pub(super) proof fn expose_views(&self)
         ensures
             self.acquired_views() == self._views.0@,
@@ -265,14 +280,30 @@ impl<T, C: Role, S: SlotStorage<T>> PartitionedConsumer<T, C, S> {
         ensures #[trigger] self.checkout_view() == self._views.1@@,
     {}
 
-    pub open spec fn checked_out(&self) -> bool {
+    pub open spec fn handles_ready(&self) -> bool {
         let handles = self.consumer_partitions();
         let views = self.acquired_views();
         &&& self.live_consumers_ready()
         &&& forall|i: int| #![trigger handles[i]] #![trigger views.dom().contains(i)] 0 <= i < handles.len() ==>
             views.dom().contains(i) && self.checkout_view().contains(views[i]@)
-                && (C::MULTI ==> handles[i].shared_handle())
+                && (C::MULTI ==> handles[i].shared_handle()
+                    && (handles[i].spsc_ready() || handles[i].mp_ready()))
                 && (!C::MULTI ==> handles[i].droppable(views[i]@))
+    }
+
+    pub open spec fn checked_out(&self) -> bool {
+        &&& self.handles_ready()
+        &&& forall |i: int| C::MULTI && 0 <= i < self.consumer_partitions().len()
+            ==> (#[trigger] self.consumer_partitions()[i]).permits_shared(None)
+    }
+
+    /// The rights are linear. A clone may use this map, but cannot recreate it.
+    pub open spec fn reserved(&self, idle: Map<int, McIdle>) -> bool {
+        &&& C::MULTI
+        &&& self.handles_ready()
+        &&& forall |i: int| #[trigger] idle.contains_key(i) == (0 <= i < self.consumer_partitions().len())
+        &&& forall |i: int| 0 <= i < self.consumer_partitions().len() ==>
+            (#[trigger] self.consumer_partitions()[i]).reserved_consumption(idle[i])
     }
 }
 
@@ -335,6 +366,15 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> PartitionedQueue<T, P, C, S> {
         self.queues@
     }
 
+    pub proof fn partition_ready(tracked &self, i: int)
+        requires 0 <= i < self.configured().len(),
+        ensures
+            P::MULTI ==> self.configured()[i].mp_ready(),
+            !P::MULTI ==> self.configured()[i].spsc_ready(),
+    {
+        use_type_invariant(self);
+    }
+
     /// Every partition stores `chunk_size` rounded up to a power of two (at least two slots) and
     /// `max_pooled_chunks` as its pool limit.
     pub open spec fn has_parameters(&self, chunk_size: usize, max_pooled_chunks: usize) -> bool {
@@ -361,6 +401,32 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> PartitionedQueue<T, P, C, S> {
         }
     }
 
+    pub open spec fn shared_consumption(&self) -> bool {
+        forall |i: int| 0 <= i < self.configured().len() ==> (#[trigger] self.configured()[i]).shared_consumption()
+    }
+
+    pub open spec fn reserved(&self, idle: Map<int, McIdle>) -> bool {
+        &&& C::MULTI
+        &&& forall |i: int| #[trigger] idle.contains_key(i) == (0 <= i < self.configured().len())
+        &&& forall |i: int| 0 <= i < self.configured().len() ==>
+            (#[trigger] self.configured()[i]).reserved_consumption(idle[i])
+    }
+
+    pub proof fn bind_reservation(&self, group: &PartitionedConsumer<T, C, S>, idle: Map<int, McIdle>)
+        requires
+            self.reserved(idle),
+            group.handles_ready(),
+            group.consumer_partitions().len() == self.configured().len(),
+            forall |i: int| #![trigger group.consumer_partitions()[i]] 0 <= i < self.configured().len() ==>
+                self.configured()[i].issued_consumer(&group.consumer_partitions()[i]),
+        ensures group.reserved(idle),
+    {
+        assert forall |i: int| 0 <= i < self.configured().len() implies
+            (#[trigger] group.consumer_partitions()[i]).reserved_consumption(idle[i]) by {
+            self.configured()[i].consumer_reservation(&group.consumer_partitions()[i], idle[i]);
+        }
+    }
+
     fn with_pool_born(
         partitions: usize,
         chunk_size: usize,
@@ -373,6 +439,7 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> PartitionedQueue<T, P, C, S> {
             queue.configured().len() == partitions,
             queue.has_parameters(chunk_size, max_pooled_chunks),
             queue.configured().no_duplicates(),
+            queue.shared_consumption(),
             forall|i: int| #[trigger] births@.contains_key(i) <==> 0 <= i < partitions,
             forall|i: int| 0 <= i < partitions ==>
                 (#[trigger] queue.configured()[i]).starts_growing(max_pooled_chunks, births@[i]),
@@ -391,6 +458,7 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> PartitionedQueue<T, P, C, S> {
                 forall|i: int| 0 <= i < queues@.len() ==> {
                     &&& (#[trigger] queues@[i]).producer_checkout_ready(ThreadView::empty())
                     &&& queues@[i].consumer_checkout_ready(ThreadView::empty())
+                    &&& queues@[i].shared_consumption()
                     &&& queues@[i].requested_bounded_capacity().is_none()
                     &&& (!P::MULTI ==> queues@[i].spsc_ready())
                     &&& (P::MULTI ==> queues@[i].mp_ready())
@@ -427,6 +495,16 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> PartitionedQueue<T, P, C, S> {
         consumer: PartitionedConsumer<T, C, S>,
         histories: InitialHistories<T, P, C, S>,
     ) -> bool {
+        &&& self.initial_structure(producer, consumer, histories)
+        &&& consumer.checked_out()
+    }
+
+    pub open spec fn initial_structure(
+        &self,
+        producer: PartitionedProducer<T, P, S>,
+        consumer: PartitionedConsumer<T, C, S>,
+        histories: InitialHistories<T, P, C, S>,
+    ) -> bool {
         let (produced, consumed) = histories;
         let producers = producer.producer_partitions();
         let consumers = consumer.consumer_partitions();
@@ -434,8 +512,20 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> PartitionedQueue<T, P, C, S> {
         &&& consumers.len() == self.configured().len()
         &&& producers.no_duplicates()
         &&& producer.checked_out()
+        &&& producers == producer.live_producers()
+        &&& forall|i: int| #![trigger producers[i]] 0 <= i < producers.len() && !P::MULTI ==> {
+            &&& producers[i].spsc_ticket() == 0
+            &&& producers[i].spsc_registry() == consumers[i].spsc_registry()
+        }
+        &&& consumers == consumer.live_consumers()
+        &&& forall|i: int| #![trigger consumers[i]] 0 <= i < consumers.len() && !C::MULTI ==> {
+            &&& P::MULTI ==> consumers[i].mp_consumed() == 0
+                && consumers[i].mp_attached_at(consumer.acquired_views()[i]@)
+            &&& !P::MULTI ==> consumers[i].spsc_ticket() == 0
+                && consumers[i].spsc_attached_at(consumer.acquired_views()[i]@)
+        }
         &&& consumers.no_duplicates()
-        &&& consumer.checked_out()
+        &&& consumer.handles_ready()
         &&& forall|i: int| #![trigger producers[i]] 0 <= i < producers.len() ==>
             self.configured()[i].issued_producer(&producers[i])
         &&& forall|i: int| #![trigger consumers[i]] 0 <= i < consumers.len() ==>
@@ -446,19 +536,42 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> PartitionedQueue<T, P, C, S> {
         &&& consumed.events().len() == 0
     }
 
+    /// Each reservation comes from the same construction as its queue and consumer.
+    pub open spec fn initial_checkout(
+        &self,
+        producer: PartitionedProducer<T, P, S>,
+        consumer: PartitionedConsumer<T, C, S>,
+        histories: InitialHistories<T, P, C, S>,
+        reserve: bool,
+        idle: Option<Map<int, McIdle>>,
+    ) -> bool {
+        &&& self.shared_consumption() == !reserve
+        &&& self.initial_structure(producer, consumer, histories)
+        &&& (!reserve ==> self.initial_handles_match(producer, consumer, histories))
+        &&& idle.is_some() == reserve
+        &&& (idle matches Some(rights) ==> {
+            &&& self.reserved(rights)
+            &&& consumer.reserved(rights)
+            &&& forall |i: int| 0 <= i < self.configured().len() ==>
+                (#[trigger] rights[i]).published() == 0 && !self.configured()[i].shared_consumption()
+        })
+    }
+
     fn initial_handles(
         partitions: usize,
         chunk_size: usize,
         max_pooled_chunks: usize,
-    ) -> ((roles, histories, births): InitialQueue<T, P, C, S>)
+        Ghost(reserve): Ghost<bool>,
+    ) -> ((roles, histories, births, idles): InitialQueue<T, P, C, S>)
         requires
             partitions > 0,
+            reserve ==> C::MULTI,
             Queue::<T, P, C, S>::supported_pool_limit(max_pooled_chunks),
         ensures
             roles.0.configured().len() == partitions,
             roles.0.has_parameters(chunk_size, max_pooled_chunks),
             roles.0.configured().no_duplicates(),
-            roles.0.initial_handles_match(roles.1, roles.2, histories@),
+            roles.0.initial_checkout(roles.1, roles.2, histories@, reserve, idles@),
             forall|i: int| #[trigger] births@.contains_key(i) <==> 0 <= i < partitions,
             forall|i: int| 0 <= i < partitions ==>
                 (#[trigger] roles.0.configured()[i]).starts_growing(max_pooled_chunks, births@[i]),
@@ -469,10 +582,18 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> PartitionedQueue<T, P, C, S> {
         let mut consumers = Vec::with_capacity(partitions);
         let tracked mut producer_views = Map::<int, ViewSeen>::tracked_empty();
         let tracked mut consumer_views = Map::<int, ViewSeen>::tracked_empty();
+        let tracked mut rights = Map::<int, McIdle>::tracked_empty();
         let tracked mut births = Map::<int, ErasedGrowingStart<T, S>>::tracked_empty();
         while queues.len() < partitions
             invariant
                 queues@.len() <= partitions,
+                reserve ==> C::MULTI,
+                forall |i: int| #[trigger] rights.contains_key(i) == (reserve && 0 <= i < queues@.len()),
+                forall |i: int| reserve && 0 <= i < queues@.len() ==> {
+                    &&& (#[trigger] queues@[i]).reserved_consumption(rights[i])
+                    &&& consumers@[i].reserved_consumption(rights[i])
+                    &&& rights[i].published() == 0
+                },
                 queues@.no_duplicates(),
                 Self::distinct_cores(queues@),
                 queues@.len() == producers@.len() == consumers@.len(),
@@ -482,9 +603,14 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> PartitionedQueue<T, P, C, S> {
                 forall|i: int| 0 <= i < queues@.len() ==> {
                     &&& (#[trigger] queues@[i]).producer_checkout_ready(ThreadView::empty())
                     &&& queues@[i].consumer_checkout_ready(ThreadView::empty())
+                    &&& queues@[i].shared_consumption() == !reserve
                     &&& queues@[i].requested_bounded_capacity().is_none()
                     &&& (!P::MULTI ==> queues@[i].spsc_ready())
                     &&& (P::MULTI ==> queues@[i].mp_ready())
+                },
+                forall|i: int| #![trigger producers@[i]] 0 <= i < producers@.len() && !P::MULTI ==> {
+                    &&& producers@[i].spsc_ticket() == 0
+                    &&& producers@[i].spsc_registry() == consumers@[i].spsc_registry()
                 },
                 forall|i: int| #![trigger producers@[i]] #![trigger producer_views.dom().contains(i)]
                     0 <= i < producers@.len() ==>
@@ -501,6 +627,12 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> PartitionedQueue<T, P, C, S> {
                         && (!C::MULTI ==> consumers@[i].droppable(consumer_views[i]@)
                             && (consumers@[i].spsc_attached_at(consumer_views[i]@)
                                 || consumers@[i].mp_attached_at(consumer_views[i]@))),
+                forall|i: int| #![trigger consumers@[i]] 0 <= i < consumers@.len() && !C::MULTI ==> {
+                    &&& P::MULTI ==> consumers@[i].mp_consumed() == 0
+                        && consumers@[i].mp_attached_at(consumer_views[i]@)
+                    &&& !P::MULTI ==> consumers@[i].spsc_ticket() == 0
+                        && consumers@[i].spsc_attached_at(consumer_views[i]@)
+                },
                 forall|i: int| #![trigger consumers@[i]] 0 <= i < queues@.len() ==>
                     queues@[i].issued_consumer(&consumers@[i]),
                 forall|k: int| 0 <= k < queues@.len() <==> #[trigger] births.dom().contains(k),
@@ -512,8 +644,8 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> PartitionedQueue<T, P, C, S> {
             decreases partitions - queues@.len(),
         {
             let ghost prior = queues@;
-            let (queue, producer, consumer, Tracked(birth), Tracked(written), Tracked(read)) =
-                Queue::<T, P, C, S>::born_checked_with_handles(chunk_size, max_pooled_chunks);
+            let (queue, producer, consumer, Tracked(birth), Tracked(written), Tracked(read), Tracked(idle)) =
+                Queue::<T, P, C, S>::born_checked_with_handles(chunk_size, max_pooled_chunks, Ghost(reserve));
             proof {
                 births_differ(&mut births, &birth, prior.len() as int);
                 assert forall|k: int| 0 <= k < prior.len() implies (#[trigger] prior[k]).arc() != queue.arc() by {
@@ -525,6 +657,9 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> PartitionedQueue<T, P, C, S> {
                 births.tracked_insert(prior.len() as int, birth);
             }
             proof {
+                if reserve {
+                    rights.tracked_insert(prior.len() as int, idle.tracked_unwrap());
+                }
                 producer_views.tracked_insert(prior.len() as int, written);
                 consumer_views.tracked_insert(prior.len() as int, read);
             }
@@ -536,7 +671,19 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> PartitionedQueue<T, P, C, S> {
         let queue = Self { queues };
         let (_, producer, Tracked(produced)) = queue.pack_producer(producers, Tracked(producer_views));
         let (_, consumer, Tracked(consumed)) = queue.pack_consumer(consumers, Tracked(consumer_views));
-        ((queue, producer, consumer), Tracked((produced, consumed)), Tracked(births))
+        proof {
+            if reserve {
+                assert(!queue.configured()[0].shared_consumption());
+                assert(queue.reserved(rights));
+                queue.bind_reservation(&consumer, rights);
+                assert forall |i: int| 0 <= i < queue.configured().len() implies
+                    (#[trigger] rights[i]).published() == 0 && !queue.configured()[i].shared_consumption() by {
+                    assert(queue.queues@[i].reserved_consumption(rights[i]));
+                }
+            }
+        }
+        let tracked idles = if reserve { Some(rights) } else { None };
+        ((queue, producer, consumer), Tracked((produced, consumed)), Tracked(births), Tracked(idles))
     }
 
     /// A producer for every partition. For a single producer, this takes every partition's role.
@@ -623,6 +770,7 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> PartitionedQueue<T, P, C, S> {
             complete == (producer.producer_partitions().len() == self.configured().len()),
             producer.checked_out(),
             producer.producer_partitions() == producers@,
+            producer.live_producers() == producers@,
             history@.matches(producer.dispatch_identity(), producer.producer_partitions()),
             history@.events().len() == 0,
             self.configured().no_duplicates() ==> producer.producer_partitions().no_duplicates(),
@@ -676,7 +824,8 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> PartitionedQueue<T, P, C, S> {
     ) -> ((complete, consumer, history, refusal): IssuedConsumer<T, C, S>)
         ensures
             complete == (consumer.consumer_partitions().len() == self.configured().len()),
-            consumer.checked_out(),
+            consumer.handles_ready(),
+            !C::MULTI || self.shared_consumption() ==> consumer.checked_out(),
             A::infallible() ==> complete,
             consumer.consumer_partitions().len() <= self.configured().len(),
             history@.matches(consumer.dispatch_identity(), consumer.consumer_partitions()),
@@ -754,7 +903,10 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> PartitionedQueue<T, P, C, S> {
                 self.configured()[i].issued_consumer(&consumers@[i]),
         ensures
             complete == (consumer.consumer_partitions().len() == self.configured().len()),
-            consumer.checked_out(),
+            consumer.handles_ready(),
+            !C::MULTI || self.shared_consumption() ==> consumer.checked_out(),
+            consumer.live_consumers() == consumers@,
+            consumer.acquired_views() == views,
             consumer.consumer_partitions() == consumers@,
             history@.matches(consumer.dispatch_identity(), consumer.consumer_partitions()),
             history@.events().len() == 0,
@@ -793,8 +945,15 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> PartitionedQueue<T, P, C, S> {
                 }
             };
             assert forall|i: int| 0 <= i < result.consumer_partitions().len() && C::MULTI implies
-                (#[trigger] result.consumer_partitions()[i]).shared_handle() by {
-                configured[i].consumer_origin(&result.consumer_partitions()[i]);
+                (#[trigger] result.consumer_partitions()[i]).shared_handle()
+                    && (self.shared_consumption() ==> result.consumer_partitions()[i].permits_shared(None))
+                    && (result.consumer_partitions()[i].spsc_ready() || result.consumer_partitions()[i].mp_ready()) by {
+                if P::MULTI {
+                    result.consumer_partitions()[i].bind_mp_ready_from_queue(&configured[i]);
+                } else {
+                    result.consumer_partitions()[i].bind_spsc_ready_from_queue(&configured[i]);
+                }
+                configured[i].issued_consumer_shared(&result.consumer_partitions()[i]);
             }
             if configured.no_duplicates() {
                 assert forall|i: int, j: int| 0 <= i < j < result.consumer_partitions().len() implies
@@ -837,67 +996,235 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> PartitionedQueue<T, P, C, S> {
         self.queues.len()
     }
 
-    #[inline]
-    fn total_size(&self) -> ((total, observations): PartitionSamples<Queue<T, P, C, S>, u64>)
-        ensures sampled_total(self.configured(), observations@, total),
+    pub open spec fn size_target_ready(
+        &self, index: usize, bound: Option<&IdleSize>, before: ThreadView,
+    ) -> bool {
+        bound matches Some(idle) ==> index < self.configured().len() ==> {
+            &&& self.configured()[index as int].size_ready(*idle, before)
+            &&& self.configured()[index as int].within_size_range(*idle)
+        }
+    }
+
+    /// Idle evidence is optional. A supplied map must cover all possible visits.
+    pub open spec fn sizes_ready(&self, bounds: &Map<int, IdleSize>, before: ThreadView) -> bool {
+        forall |i: int| 0 <= i < self.configured().len() ==> {
+            &&& #[trigger] bounds.contains_key(i)
+            &&& self.configured()[i].size_ready(bounds[i], before)
+            &&& self.configured()[i].within_size_range(bounds[i])
+        }
+    }
+
+    pub open spec fn sampled_position(
+        &self, reads: Seq<(SizeObservation, ThreadView)>, before: ThreadView,
+        bounds: Option<&Map<int, IdleSize>>, i: int,
+    ) -> bool {
+        let (sample, seen) = reads[i];
+        let prior = if i == 0 { before } else { reads[i-1].1 };
+        &&& self.configured()[i].sampled_size(sample, prior, seen)
+        &&& seen.contains(prior)
+        &&& bounds matches Some(idles) ==> {
+            &&& idles.contains_key(i)
+            &&& sample.positions(idles[i])
+            &&& sample.count() == idles[i].count()
+        }
+    }
+
+    /// Each head is loaded in the view from the previous tail. A query
+    /// can stop before the end of the table on the first nonempty result.
+    pub open spec fn sampled_positions(
+        &self, reads: Seq<(SizeObservation, ThreadView)>, before: ThreadView, after: ThreadView,
+        bounds: Option<&Map<int, IdleSize>>,
+    ) -> bool {
+        &&& reads.len() <= self.configured().len()
+        &&& after.contains(before)
+        &&& after == if reads.len() == 0 { before } else { reads.last().1 }
+        &&& forall |i: int|
+            #![trigger reads[i].0.count()]
+            #![trigger self.sampled_position(reads, before, bounds, i)]
+            0 <= i < reads.len() ==> self.sampled_position(reads, before, bounds, i)
+    }
+
+    proof fn extend_samples(
+        &self, reads: Seq<(SizeObservation, ThreadView)>, sample: SizeObservation,
+        before: ThreadView, prior: ThreadView, after: ThreadView, bounds: Option<&Map<int, IdleSize>>,
+    )
+        requires
+            self.sampled_positions(reads, before, prior, bounds),
+            reads.len() < self.configured().len(),
+            self.configured()[reads.len() as int].sampled_size(sample, prior, after),
+            after.contains(prior),
+            bounds matches Some(idles) ==> {
+                &&& idles.contains_key(reads.len() as int)
+                &&& sample.positions(idles[reads.len() as int])
+                &&& sample.count() == idles[reads.len() as int].count()
+            },
+        ensures
+            self.sampled_positions(reads.push((sample, after)), before, after, bounds),
     {
-        proof { use_type_invariant(self); }
+        ThreadView::contains_trans(after, prior, before);
+        let next = reads.push((sample, after));
+        assert(next.last() == (sample, after));
+        assert forall |i: int| 0 <= i < next.len() implies
+            #[trigger] self.sampled_position(next, before, bounds, i) by {
+            if i < reads.len() {
+                assert(next[i].0.count() == reads[i].0.count());
+                assert(self.sampled_position(reads, before, bounds, i));
+            }
+        }
+        assert(self.sampled_positions(next, before, after, bounds));
+    }
+
+    #[inline]
+    fn total_size(
+        &self, Tracked(view): Tracked<&mut ViewSeen>, Tracked(bounds): Tracked<Option<&Map<int, IdleSize>>>,
+    ) -> ((total, observations, reads): PartitionSamples<Queue<T, P, C, S>, u64>)
+        requires bounds matches Some(idles) ==> self.sizes_ready(idles, old(view)@),
+        ensures
+            sampled_total(self.configured(), observations@, total),
+            self.sampled_positions(reads@, old(view)@, final(view)@, bounds),
+            observations@.len() == reads@.len(),
+            forall |i: int| 0 <= i < observations@.len() ==>
+                (#[trigger] observations@[i]).1 == reads@[i].0.count(),
+    {
+        proof {
+            use_type_invariant(self);
+            ThreadView::contains_refl(view@);
+        }
         let len = self.queues.len();
         let ghost configured = self.configured();
         let ghost mut observations = Seq::<(Queue<T, P, C, S>, u64)>::empty();
+        let ghost mut reads = Seq::<(SizeObservation, ThreadView)>::empty();
         let mut index = 0;
         let mut total = 0u64;
         while index < len
             invariant
                 len == configured.len(),
                 configured == self.configured(),
-                index == observations.len() <= len,
+                index == observations.len() == reads.len() <= len,
                 sample_prefix(configured, observations),
+                bounds matches Some(idles) ==> self.sizes_ready(idles, old(view)@),
+                self.sampled_positions(reads, old(view)@, view@, bounds),
+                forall |i: int| 0 <= i < observations.len() ==>
+                    (#[trigger] observations[i]).1 == reads[i].0.count(),
                 total as nat == min_sample_sum(observations),
                 forall|i: int| 0 <= i < configured.len() ==>
                     (#[trigger] configured[i]).spsc_ready() || configured[i].mp_ready(),
             decreases len - index,
         {
-            let (size, Ghost(observation)) = queue_size(&self.queues[index]);
+            let ghost prior = view@;
+            let tracked bound = match bounds {
+                Some(idles) => {
+                    assert(idles.contains_key(index as int));
+                    assert(configured[index as int].within_size_range(idles[index as int]));
+                    let tracked held = idles.tracked_borrow(index as int);
+                    configured[index as int].size_ready_later(*held, old(view)@, prior);
+                    Some(held)
+                },
+                None => None,
+            };
+            let (size, Ghost(observation), Ghost(sample)) = queue_size(
+                &self.queues[index], Tracked(&mut *view), Tracked(bound),
+            );
             total = total.saturating_add(size);
             proof {
-                let prior = observations;
+                let prefix = observations;
                 observations = observations.push(observation);
-                assert(observations.drop_last() =~= prior);
+                assert(observations.drop_last() =~= prefix);
+                if let Some(idles) = bounds {
+                    assert(idles.contains_key(index as int));
+                    assert(configured[index as int].within_size_range(idles[index as int]));
+                    assert(sample.in_range(idles[index as int].count()));
+                }
+                self.extend_samples(reads, sample, old(view)@, prior, view@, bounds);
+                reads = reads.push((sample, view@));
             }
             index += 1;
         }
-        (total, Ghost(observations))
+        (total, Ghost(observations), Ghost(reads))
     }
 
     #[inline]
-    fn all_empty(&self) -> ((empty, observations): PartitionSamples<Queue<T, P, C, S>, bool>)
-        ensures sampled_empty(self.configured(), observations@, empty),
+    fn all_empty(
+        &self, Tracked(view): Tracked<&mut ViewSeen>, Tracked(bounds): Tracked<Option<&Map<int, IdleSize>>>,
+    ) -> ((empty, observations, reads): PartitionSamples<Queue<T, P, C, S>, bool>)
+        requires bounds matches Some(idles) ==> self.sizes_ready(idles, old(view)@),
+        ensures
+            sampled_empty(self.configured(), observations@, empty),
+            self.sampled_positions(reads@, old(view)@, final(view)@, bounds),
+            observations@.len() == reads@.len(),
+            forall |i: int| 0 <= i < observations@.len() ==>
+                (#[trigger] observations@[i]).1 == (reads@[i].0.count() == 0),
+            bounds matches Some(idles) ==> empty == (forall |i: int| 0 <= i < self.configured().len()
+                ==> (#[trigger] idles[i]).count() == 0),
     {
-        proof { use_type_invariant(self); }
+        proof {
+            use_type_invariant(self);
+            ThreadView::contains_refl(view@);
+        }
         let len = self.queues.len();
         let ghost configured = self.configured();
         let ghost mut observations = Seq::<(Queue<T, P, C, S>, bool)>::empty();
+        let ghost mut reads = Seq::<(SizeObservation, ThreadView)>::empty();
         let mut index = 0;
         while index < len
             invariant
                 len == configured.len(),
                 configured == self.configured(),
-                index == observations.len() <= len,
+                index == observations.len() == reads.len() <= len,
                 sample_prefix(configured, observations),
+                bounds matches Some(idles) ==> self.sizes_ready(idles, old(view)@),
+                self.sampled_positions(reads, old(view)@, view@, bounds),
+                forall |i: int| 0 <= i < observations.len() ==>
+                    (#[trigger] observations[i]).1 == (reads[i].0.count() == 0),
                 forall|i: int| 0 <= i < observations.len() ==> (#[trigger] observations[i]).1,
                 forall|i: int| 0 <= i < configured.len() ==>
                     (#[trigger] configured[i]).spsc_ready() || configured[i].mp_ready(),
             decreases len - index,
         {
-            let (empty, Ghost(observation)) = queue_is_empty(&self.queues[index]);
-            proof { observations = observations.push(observation); }
+            let ghost prior = view@;
+            let tracked bound = match bounds {
+                Some(idles) => {
+                    assert(idles.contains_key(index as int));
+                    assert(configured[index as int].within_size_range(idles[index as int]));
+                    let tracked held = idles.tracked_borrow(index as int);
+                    configured[index as int].size_ready_later(*held, old(view)@, prior);
+                    Some(held)
+                },
+                None => None,
+            };
+            let (empty, Ghost(observation), Ghost(sample)) = queue_is_empty(
+                &self.queues[index], Tracked(&mut *view), Tracked(bound),
+            );
+            proof {
+                let prefix = observations;
+                observations = observations.push(observation);
+                assert(observations.drop_last() =~= prefix);
+                if let Some(idles) = bounds {
+                    assert(idles.contains_key(index as int));
+                    assert(configured[index as int].within_size_range(idles[index as int]));
+                    assert(sample.in_range(idles[index as int].count()));
+                }
+                self.extend_samples(reads, sample, old(view)@, prior, view@, bounds);
+                reads = reads.push((sample, view@));
+            }
             if !empty {
-                return (false, Ghost(observations));
+                proof {
+                    if let Some(idles) = bounds {
+                        assert(idles[index as int].count() > 0);
+                    }
+                }
+                return (false, Ghost(observations), Ghost(reads));
             }
             index += 1;
         }
-        (true, Ghost(observations))
+        proof {
+            if let Some(idles) = bounds {
+                assert forall |i: int| 0 <= i < configured.len() implies (#[trigger] idles[i]).count() == 0 by {
+                    assert(observations[i].1);
+                }
+            }
+        }
+        (true, Ghost(observations), Ghost(reads))
     }
 
     /// Always `u64::MAX`: partitions are unbounded.
@@ -910,7 +1237,15 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> PartitionedQueue<T, P, C, S> {
 }
 
 pub type PartitionSample<P, R> = Option<(P, R)>;
-type PartitionSamples<P, R> = (R, Ghost<Seq<(P, R)>>);
+type PartitionSamples<P, R> = (R, Ghost<Seq<(P, R)>>, Ghost<Seq<(SizeObservation, ThreadView)>>);
+
+impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
+    pub open spec fn within_size_range(&self, bound: IdleSize) -> bool {
+        self.requested_bounded_capacity().is_some() || 2 * bound.count() <= i64::MAX
+            || 2 * bound.count() < 0x1_0000_0000_0000_0000int - 2 * (self.configured_ring_slots() as int - 1)
+                && 2 * bound.count() < 0x1_0000_0000_0000_0000int
+    }
+}
 
 pub open spec fn sampled_partition<P, R>(
     configured: Seq<P>, index: usize, result: Option<R>, observation: PartitionSample<P, R>,
@@ -957,21 +1292,50 @@ pub open spec fn sampled_empty<P>(configured: Seq<P>, observations: Seq<(P, bool
 
 } // verus!
 
+verus! {
+pub open spec fn size_value(count: u64) -> u64 { count }
+pub open spec fn empty_value(count: u64) -> bool { count == 0 }
+}
+
 macro_rules! partition_sample {
-    ($inner:ident, $public:ident, $measure:ident, $output:ty, $doc:literal) => {
+    ($inner:ident, $public:ident, $measure:ident, $project:ident, $visit:ident, $output:ty, $doc:literal) => {
         verus! {
         impl<T, P: Role, C: Role, S: SlotStorage<T>> PartitionedQueue<T, P, C, S> {
+            pub open spec fn $visit(
+                &self, index: usize, value: Option<$output>, sample: Option<SizeObservation>,
+                bound: Option<&IdleSize>, before: &ViewSeen, after: &ViewSeen,
+            ) -> bool {
+                &&& after@.contains(before@)
+                &&& sample.is_some() == value.is_some()
+                &&& value.is_none() ==> *after == *before
+                &&& sample matches Some(reading) ==> {
+                    &&& self.configured()[index as int].sampled_size(reading, before@, after@)
+                    &&& value == Some($project(reading.count()))
+                    &&& bound matches Some(idle) ==>
+                        reading.positions(*idle) && reading.count() == idle.count()
+                }
+            }
+
             #[inline]
-            fn $inner(&self, index: usize)
-                -> ((value, observation): (Option<$output>, Ghost<PartitionSample<Queue<T, P, C, S>, $output>>))
-                ensures sampled_partition(self.configured(), index, value, observation@),
+            fn $inner(
+                &self, index: usize, Tracked(view): Tracked<&mut ViewSeen>, Tracked(bound): Tracked<Option<&IdleSize>>,
+            ) -> ((value, observation, sample): (
+                Option<$output>, Ghost<PartitionSample<Queue<T, P, C, S>, $output>>, Ghost<Option<SizeObservation>>,
+            ))
+                requires self.size_target_ready(index, bound, old(view)@),
+                ensures
+                    sampled_partition(self.configured(), index, value, observation@),
+                    self.$visit(index, value, sample@, bound, old(view), final(view)),
             {
-                proof { use_type_invariant(self); }
+                proof {
+                    use_type_invariant(self);
+                    ThreadView::contains_refl(view@);
+                }
                 let Some(queue) = self.partition(index) else {
-                    return (None, Ghost(None));
+                    return (None, Ghost(None), Ghost(None));
                 };
-                let (value, Ghost(observation)) = $measure(queue);
-                (Some(value), Ghost(Some(observation)))
+                let (value, Ghost(observation), Ghost(sample)) = $measure(queue, Tracked(view), Tracked(bound));
+                (Some(value), Ghost(Some(observation)), Ghost(Some(sample)))
             }
         }
         } // verus!
@@ -980,14 +1344,20 @@ macro_rules! partition_sample {
         impl<T, P: Role, C: Role, S: SlotStorage<T>> PartitionedQueue<T, P, C, S> {
             #[doc = $doc]
             #[verus_spec(value =>
-                with -> observation: Ghost<PartitionSample<Queue<T, P, C, S>, $output>>
-                ensures sampled_partition(self.configured(), index, value, observation@),
+                with Tracked(view): Tracked<&mut ViewSeen>, Tracked(bound): Tracked<Option<&IdleSize>>
+                    -> out: (Ghost<PartitionSample<Queue<T, P, C, S>, $output>>, Ghost<Option<SizeObservation>>)
+                requires self.size_target_ready(index, bound, old(view)@),
+                ensures
+                    sampled_partition(self.configured(), index, value, out.0@),
+                    self.$visit(index, value, out.1@, bound, old(view), final(view)),
                 opens_invariants any
             )]
             #[inline]
             pub fn $public(&self, index: usize) -> Option<$output> {
-                let (value, _observation) = self.$inner(index);
-                proof_with! { |= _observation }
+                let (value, _observation, _sample) = self.$inner(
+                    index, verus_exec_expr! { Tracked(view) }, verus_exec_expr! { Tracked(bound) },
+                );
+                proof_with! { |= (_observation, _sample) }
                 value
             }
         }
@@ -998,6 +1368,8 @@ partition_sample!(
     size_in,
     size,
     queue_size,
+    size_value,
+    targeted_size,
     u64,
     "Reserved slots in one partition, or `None` if the index is out of bounds."
 );
@@ -1005,6 +1377,8 @@ partition_sample!(
     empty_in,
     is_empty_partition,
     queue_is_empty,
+    empty_value,
+    targeted_empty,
     bool,
     "Whether a partition is empty, or `None` if the index is out of bounds."
 );
@@ -1019,6 +1393,7 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> PartitionedQueue<T, P, C, S> {
             queue.configured().len() == 1,
             queue.has_parameters(chunk_size, 0),
             queue.configured().no_duplicates(),
+            queue.shared_consumption(),
             forall|i: int| #[trigger] births@.contains_key(i) <==> 0 <= i < 1,
             forall|i: int| 0 <= i < 1 ==>
                 (#[trigger] queue.configured()[i]).starts_growing(0, births@[i]),
@@ -1038,6 +1413,7 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> PartitionedQueue<T, P, C, S> {
             queue.configured().len() == partitions,
             queue.has_parameters(chunk_size, 0),
             queue.configured().no_duplicates(),
+            queue.shared_consumption(),
             forall|i: int| #[trigger] births@.contains_key(i) <==> 0 <= i < partitions,
             forall|i: int| 0 <= i < partitions ==>
                 (#[trigger] queue.configured()[i]).starts_growing(0, births@[i]),
@@ -1065,6 +1441,7 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> PartitionedQueue<T, P, C, S> {
             queue.configured().len() == partitions,
             queue.has_parameters(chunk_size, max_pooled_chunks),
             queue.configured().no_duplicates(),
+            queue.shared_consumption(),
             forall|i: int| #[trigger] births@.contains_key(i) <==> 0 <= i < partitions,
             forall|i: int| 0 <= i < partitions ==>
                 (#[trigger] queue.configured()[i]).starts_growing(max_pooled_chunks, births@[i]),
@@ -1084,13 +1461,15 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> PartitionedQueue<T, P, C, S> {
     /// would overflow, such as with `usize::MAX`. The partition, handle, chunk, and pool storage
     /// allocations must each fit within `isize::MAX` bytes.
     #[verus_spec(roles =>
-        with -> histories: (Tracked<InitialHistories<T, P, C, S>>, Tracked<Map<int, GrowingStart<T, S>>>)
-        requires partitions > 0, Queue::<T, P, C, S>::supported_pool_limit(max_pooled_chunks),
+        with Ghost(reserve): Ghost<bool> -> histories: (
+            Tracked<InitialHistories<T, P, C, S>>, Tracked<Map<int, GrowingStart<T, S>>>, Tracked<Option<Map<int, McIdle>>>,
+        )
+        requires reserve ==> C::MULTI, partitions > 0, Queue::<T, P, C, S>::supported_pool_limit(max_pooled_chunks),
         ensures
             roles.0.configured().len() == partitions,
             roles.0.has_parameters(chunk_size, max_pooled_chunks),
             roles.0.configured().no_duplicates(),
-            roles.0.initial_handles_match(roles.1, roles.2, histories.0@),
+            roles.0.initial_checkout(roles.1, roles.2, histories.0@, reserve, histories.2@),
             forall|i: int| #[trigger] histories.1@.contains_key(i) <==> 0 <= i < partitions,
             forall|i: int| 0 <= i < partitions ==>
                 (#[trigger] roles.0.configured()[i]).starts_growing(max_pooled_chunks, histories.1@[i]),
@@ -1100,9 +1479,13 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> PartitionedQueue<T, P, C, S> {
         chunk_size: usize,
         max_pooled_chunks: usize,
     ) -> InitialHandles<T, P, C, S> {
-        let (roles, _histories, _births) =
-            Self::initial_handles(partitions, chunk_size, max_pooled_chunks);
-        proof_with! { |= (_histories, _births) }
+        let (roles, _histories, _births, _idles) = Self::initial_handles(
+            partitions,
+            chunk_size,
+            max_pooled_chunks,
+            verus_exec_expr! { Ghost(reserve) },
+        );
+        proof_with! { |= (_histories, _births, _idles) }
         roles
     }
 
@@ -1113,13 +1496,15 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> PartitionedQueue<T, P, C, S> {
     /// Panics if `partitions` is zero or a partition, handle, or chunk storage allocation
     /// exceeds `isize::MAX` bytes.
     #[verus_spec(roles =>
-        with -> histories: (Tracked<InitialHistories<T, P, C, S>>, Tracked<Map<int, GrowingStart<T, S>>>)
-        requires partitions > 0,
+        with Ghost(reserve): Ghost<bool> -> histories: (
+            Tracked<InitialHistories<T, P, C, S>>, Tracked<Map<int, GrowingStart<T, S>>>, Tracked<Option<Map<int, McIdle>>>,
+        )
+        requires reserve ==> C::MULTI, partitions > 0,
         ensures
             roles.0.configured().len() == partitions,
             roles.0.has_parameters(chunk_size, 0),
             roles.0.configured().no_duplicates(),
-            roles.0.initial_handles_match(roles.1, roles.2, histories.0@),
+            roles.0.initial_checkout(roles.1, roles.2, histories.0@, reserve, histories.2@),
             forall|i: int| #[trigger] histories.1@.contains_key(i) <==> 0 <= i < partitions,
             forall|i: int| 0 <= i < partitions ==>
                 (#[trigger] roles.0.configured()[i]).starts_growing(0, histories.1@[i]),
@@ -1129,8 +1514,13 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> PartitionedQueue<T, P, C, S> {
         chunk_size: usize,
     ) -> InitialHandles<T, P, C, S> {
         proof! { Queue::<T, P, C, S>::no_pooling_supported(); }
-        let (roles, _histories, _births) = Self::initial_handles(partitions, chunk_size, 0);
-        proof_with! { |= (_histories, _births) }
+        let (roles, _histories, _births, _idles) = Self::initial_handles(
+            partitions,
+            chunk_size,
+            0,
+            verus_exec_expr! { Ghost(reserve) },
+        );
+        proof_with! { |= (_histories, _births, _idles) }
         roles
     }
 
@@ -1140,20 +1530,24 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> PartitionedQueue<T, P, C, S> {
     ///
     /// Panics if the chunk's slot allocation exceeds `isize::MAX` bytes.
     #[verus_spec(roles =>
-        with -> histories: (Tracked<InitialHistories<T, P, C, S>>, Tracked<Map<int, GrowingStart<T, S>>>)
+        with Ghost(reserve): Ghost<bool> -> histories: (
+            Tracked<InitialHistories<T, P, C, S>>, Tracked<Map<int, GrowingStart<T, S>>>, Tracked<Option<Map<int, McIdle>>>,
+        )
+        requires reserve ==> C::MULTI,
         ensures
             roles.0.configured().len() == 1,
             roles.0.has_parameters(chunk_size, 0),
             roles.0.configured().no_duplicates(),
-            roles.0.initial_handles_match(roles.1, roles.2, histories.0@),
+            roles.0.initial_checkout(roles.1, roles.2, histories.0@, reserve, histories.2@),
             forall|i: int| #[trigger] histories.1@.contains_key(i) <==> 0 <= i < 1,
             forall|i: int| 0 <= i < 1 ==>
                 (#[trigger] roles.0.configured()[i]).starts_growing(0, histories.1@[i]),
     )]
     pub fn new_with_handles(chunk_size: usize) -> InitialHandles<T, P, C, S> {
         proof! { Queue::<T, P, C, S>::no_pooling_supported(); }
-        let (roles, _histories, _births) = Self::initial_handles(1, chunk_size, 0);
-        proof_with! { |= (_histories, _births) }
+        let (roles, _histories, _births, _idles) =
+            Self::initial_handles(1, chunk_size, 0, verus_exec_expr! { Ghost(reserve) });
+        proof_with! { |= (_histories, _births, _idles) }
         roles
     }
 }
@@ -1185,7 +1579,8 @@ impl<T, P: Role, S: SlotStorage<T>> PartitionedQueue<T, P, Multi, S> {
     #[verus_spec(consumer =>
         with -> history: Tracked<DispatchHistory<Consumer<T, Multi, S>, T>>
         ensures
-            consumer.checked_out(),
+            consumer.handles_ready(),
+            self.shared_consumption() ==> consumer.checked_out(),
             consumer.consumer_partitions().len() == self.configured().len(),
             self.configured().no_duplicates() ==> consumer.consumer_partitions().no_duplicates(),
             forall|i: int| #![trigger consumer.consumer_partitions()[i]] 0 <= i < self.configured().len() ==>
@@ -1255,7 +1650,10 @@ impl<T, P: Role, S: SlotStorage<T>> PartitionedQueue<T, P, Single, S> {
     )]
     pub fn try_consumer(&self) -> Option<PartitionedConsumer<T, Single, S>> {
         let (complete, consumer, _history, _refusal) = self.create_consumer::<SingleCheckout>();
-        proof! { assert(consumer.checked_out()); }
+        proof! {
+            Single::requires_exclusive_ownership();
+            assert(consumer.checked_out());
+        }
         let _held = verus_exec_expr! {{
             (Tracked(if complete { Some(_history.get()) } else { None }), _refusal)
         }};
@@ -1285,26 +1683,50 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> PartitionedQueue<T, P, C, S> {
     /// The count is exact at rest up to that limit when each partition is within its
     /// [idle-size bounds](Queue::size_long). Concurrent visits sample each partition separately.
     #[verus_spec(total =>
-        with -> observations: Ghost<Seq<(Queue<T, P, C, S>, u64)>>
-        ensures sampled_total(self.configured(), observations@, total),
+        with Tracked(view): Tracked<&mut ViewSeen>,
+            Tracked(bounds): Tracked<Option<&Map<int, IdleSize>>>
+            -> sampled: (Ghost<Seq<(Queue<T, P, C, S>, u64)>>, Ghost<Seq<(SizeObservation, ThreadView)>>)
+        requires bounds matches Some(idles) ==> self.sizes_ready(idles, old(view)@),
+        ensures
+            sampled_total(self.configured(), sampled.0@, total),
+            self.sampled_positions(sampled.1@, old(view)@, final(view)@, bounds),
+            sampled.0@.len() == sampled.1@.len(),
+            forall |i: int| 0 <= i < sampled.0@.len() ==>
+                (#[trigger] sampled.0@[i]).1 == sampled.1@[i].0.count(),
         opens_invariants any
     )]
     pub fn size_long(&self) -> u64 {
-        let (total, _observations) = self.total_size();
-        proof_with! { |= _observations }
+        let (total, _observations, _reads) = self.total_size(
+            verus_exec_expr! { Tracked(view) },
+            verus_exec_expr! { Tracked(bounds) },
+        );
+        proof_with! { |= (_observations, _reads) }
         total
     }
 
     /// Reports whether every partition's size estimate was zero when sampled.
     /// The samples can come from different times during concurrent activity.
     #[verus_spec(empty =>
-        with -> observations: Ghost<Seq<(Queue<T, P, C, S>, bool)>>
-        ensures sampled_empty(self.configured(), observations@, empty),
+        with Tracked(view): Tracked<&mut ViewSeen>,
+            Tracked(bounds): Tracked<Option<&Map<int, IdleSize>>>
+            -> sampled: (Ghost<Seq<(Queue<T, P, C, S>, bool)>>, Ghost<Seq<(SizeObservation, ThreadView)>>)
+        requires bounds matches Some(idles) ==> self.sizes_ready(idles, old(view)@),
+        ensures
+            sampled_empty(self.configured(), sampled.0@, empty),
+            self.sampled_positions(sampled.1@, old(view)@, final(view)@, bounds),
+            sampled.0@.len() == sampled.1@.len(),
+            forall |i: int| 0 <= i < sampled.0@.len() ==>
+                (#[trigger] sampled.0@[i]).1 == (sampled.1@[i].0.count() == 0),
+            bounds matches Some(idles) ==> empty == (forall |i: int| 0 <= i < self.configured().len()
+                ==> (#[trigger] idles[i]).count() == 0),
         opens_invariants any
     )]
     pub fn is_empty(&self) -> bool {
-        let (empty, _observations) = self.all_empty();
-        proof_with! { |= _observations }
+        let (empty, _observations, _reads) = self.all_empty(
+            verus_exec_expr! { Tracked(view) },
+            verus_exec_expr! { Tracked(bounds) },
+        );
+        proof_with! { |= (_observations, _reads) }
         empty
     }
 }

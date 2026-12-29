@@ -122,6 +122,8 @@ pub(in crate::queues) proof fn prepare_with_front<R: Objective, E: Objective, V>
     } by {
         let p = cells[i].0;
         let initial = cells[i].1@.0;
+        ThreadView::contains_refl(cells[i].1@.1);
+        p.covers_initial(initial, vacancy, cells[i].1@.1, cells[i].1@.1);
         assert(p.hist().get_value(initial) == Some(vacancy));
         assert forall |stamp: nat| #[trigger] p.hist().contains_timestamp(stamp) implies {
             let word = p.hist().value(stamp);

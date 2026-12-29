@@ -184,6 +184,25 @@ impl FreeIds {
         &&& observed.snapshot.carries_older_occupations(earlier.value())
     }
 
+    /// A census between an earlier head sample and the beginning of the
+    /// bitmap scan preserves both revision and occupation guarantees.
+    pub(super) proof fn compose_floors(
+        first: bitmap_inventory::samples, middle: bitmap_inventory::samples, last: Revision,
+    )
+        requires
+            first.key() == first.value().revision, middle.key() == middle.value().revision,
+            Self::follows_floor(first, Revision::of(middle)), Self::follows_floor(middle, last),
+        ensures Self::follows_floor(first, last),
+    {
+        let latest = last.snapshot;
+        assert forall|id: nat| #[trigger] latest.occupations.dom().contains(id)
+            && latest.occupations[id] <= first.value().revision implies
+            first.value().occupations.get(id) == latest.occupations.get(id) by {
+            assert(middle.value().occupations.get(id) == latest.occupations.get(id));
+            assert(middle.value().occupations.dom().contains(id));
+        }
+    }
+
     /// An occupation that had ended by the floor is absent from every later sweep.
     pub(super) proof fn vacancy_persists(earlier: bitmap_inventory::samples, observed: Revision, occupation: OccupationId)
         requires

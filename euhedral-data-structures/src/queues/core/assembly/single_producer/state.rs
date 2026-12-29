@@ -30,6 +30,7 @@ use crate::queues::verus::growing_physical::tickets::empty_tickets;
 use crate::queues::verus::growing_spsc::{
     GrowingWriterMeta, growing_begin_grow, growing_finish_grow, spsc_growing, spsc_into_growing,
 };
+use crate::queues::verus::producer_writer::SpscRefusal;
 use crate::queues::verus::sp_credit::sees_latest;
 use euhedral_weak_memory::atomic_weak::{AtomicPointsTo, group_view_history};
 use euhedral_weak_memory::thread_view::{ThreadView, ViewAt, ViewSeen, group_thread_view_axioms};
@@ -424,6 +425,7 @@ pub(in crate::queues) tracked struct SpFillContext<'a, T, S: SlotStorage<T>> {
     pub(super) tracked entry: EntryCache,
     pub(super) tracked role: RoleRight,
     pub(super) tracked receipts: Map<int, SpscEnqueued<S>>,
+    pub(super) tracked refusal: Option<SpscRefusal>,
     pub(super) ghost orig_writer_id: Loc,
     pub(super) ghost orig_end: int,
     pub(super) ghost orig_initial: ThreadView,
@@ -466,6 +468,10 @@ pub(super) open spec fn sp_fill_state_valid<'a, T, S: SlotStorage<T>>(
     })
     &&& (!core.configuration().bounded_mode() ==> *st.shared == core.growing_protocol_opt().unwrap().shared)
     &&& st.writer.id() == st.orig_writer_id
+    &&& (st.refusal matches Some(sample) ==> sample.observed.1.position == st.writer@.floor.position)
+    &&& (st.refusal matches Some(sample) ==> sample.full(
+        core.head_counter().loc(), 2 * st.writer@.end, core.bounded_capacity(), st.before, view@,
+    ))
     &&& st.writer@.end == st.orig_end + drain.cursor() as int
     &&& st.writer@.initial == st.orig_initial
     &&& st.writer@.park_token == st.orig_park_token

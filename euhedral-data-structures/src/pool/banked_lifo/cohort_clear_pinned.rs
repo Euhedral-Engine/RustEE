@@ -78,7 +78,7 @@ impl BankedLifo {
             let tracked released;
         }
         proof_with! { Tracked(&mut *view), Tracked(support.raw), Tracked(records), Tracked(epochs),
-        Ghost(raw_actor), Tracked(None), Tracked(None), Tracked(None) => Tracked(released) }
+        Ghost(raw_actor), Tracked(None), Tracked(None), Tracked(None), Tracked(None) => Tracked(released) }
         self.release_record(id, 1);
         proof_decl! {
             ThreadView::contains_trans(view@, after_clear, entered);

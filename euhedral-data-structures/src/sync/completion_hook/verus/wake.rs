@@ -324,7 +324,7 @@ pub(super) proof fn sample_terminal<T>(
     let tracked (flag, instance) = slot.proof_state();
     let tracked sampled;
     open_atomic_invariant_in_proof!(slot_credit => flag.inner() => state => {
-        let tracked (points, (current, ((stored, last_site), occupant))) = state;
+        let tracked (points, (current, ((stored, last_site), (occupant, authority)))) = state;
         instance.latest_release(&current);
         let last = current.value().4;
         let owner = if last.is_some() { last.unwrap().owner.operation } else { 0 };
@@ -381,7 +381,7 @@ pub(super) proof fn sample_terminal<T>(
             last, payload, unresolved: operations.callbacks, outcomes: operations.outcomes, registration_record,
             run: operations.run,
         };
-        state = (points, (current, ((stored, last_site), occupant)));
+        state = (points, (current, ((stored, last_site), (occupant, authority))));
     });
     sampled
 }

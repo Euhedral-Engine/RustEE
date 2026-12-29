@@ -5,12 +5,15 @@
 mod mp_live;
 
 use crate::collections::vec_support::allocated_capacity;
+use crate::queues::chunk::bounded_mp_types::QueueRead;
 use crate::queues::chunk::empty_slots::tagged_initialized_is_vacant;
 use crate::queues::chunk::raw_owner::DetachedChunk;
 use crate::queues::chunk::returned::{Payload, publication_id, stored};
 use crate::queues::chunk::{Chunk, SlotStorage, TaggedSlot};
 use crate::queues::core::Core;
-use crate::queues::queue_utils::{INCREMENT, RESIZING, mp_fill_wanted, rounded_power_of_two};
+use crate::queues::queue_utils::{
+    INCREMENT, MAX_SIZE, RESIZING, mp_fill_wanted, rounded_power_of_two,
+};
 use crate::queues::sp_access::verus::multi_producer::cycle_budget::{
     budget_count, budget_id, budget_split,
 };
@@ -33,6 +36,164 @@ verus! {
 broadcast use {group_view_history, group_thread_view_axioms};
 }
 
+#[verus_verify(spinoff_prover)]
+fn a_cloned_bounded_consumer_can_clear_the_shared_pair() {
+    proof! {
+        Multi::permits_shared_ownership();
+        assert(4 < MAX_SIZE) by (compute);
+    }
+    let (consumer, _producer, _access, _fresh) = {
+        proof_with! { Ghost(false) => _ }
+        MpmcQueue::<u64>::bounded_mp_pair(4, verus_exec_expr!(Ghost(1int)))
+    };
+    let alias = consumer.clone();
+    proof_decl! {
+        assert(consumer.shared_handle() && alias == consumer);
+        assert(alias.permits_shared(None));
+        let tracked receipt;
+    }
+    let cleared = {
+        proof_with! { Tracked(None), Tracked(None), Tracked(None), Tracked(None) => (_, Tracked(receipt), _) }
+        alias.clear()
+    };
+    proof! {
+        receipt.expose(&alias, cleared);
+        if !cleared {
+            assert(receipt.refused_queue() == Some(alias.queue_id()));
+            assert(!receipt.releases().contains_key(0usize));
+            assert(!receipt.batches().contains_key(0usize));
+        }
+    }
+}
+
+/// The first consumer pauses after the claim, before reading the slot.
+/// Its clone must lose and the release leaves the publication for the next clear.
+#[verus_verify(spinoff_prover)]
+fn a_busy_clear_leaves_the_visible_item_for_the_next_consumer() {
+    proof_decl! {
+        crate::queues::Single::requires_exclusive_ownership();
+        Multi::permits_shared_ownership();
+        assert(1 < MAX_SIZE) by (compute);
+        let tracked mut view;
+        let tracked initial;
+        let tracked offered;
+    }
+    let (_queue, mut producer, consumer) = {
+        proof_with! { Ghost(true) => (Tracked(view), _, _, Tracked(initial)) }
+        crate::queues::SpmcQueue::<u64>::bounded_with_handles(1)
+    };
+    let alias = consumer.clone();
+    let ok = {
+        proof_with! { Tracked(&mut view) => Tracked(offered) }
+        producer.offer(23u64)
+    };
+    proof_decl! {
+        assert(ok.is_ok());
+        assert(alias == consumer);
+        let ghost published = view@;
+        let tracked enq = offered.tracked_unwrap();
+    }
+    let taken = verus_exec_expr! {
+        consumer.try_take_claim(Tracked(None), Tracked(view), Tracked(initial), Tracked(None))
+    };
+    proof_decl! {
+        let tracked (acquired, Tracked(owner), _, Tracked(pass_in)) = taken;
+        let tracked mut pass = pass_in;
+        assert(acquired);
+        let tracked right = owner.tracked_unwrap();
+        let tracked loan = pass.tracked_borrow();
+        consumer.expose_consumption(Some(loan));
+        assert(alias.permits_shared(Some(loan)));
+        let tracked refused;
+    }
+    let during = {
+        proof_with! {
+            Tracked(Some(loan)), Tracked(None), Tracked(None), Tracked(Some(&right.0))
+                => (_, Tracked(refused), _)
+        }
+        alias.clear()
+    };
+    proof_decl! {
+        assert(!during);
+        refused.expose(&alias, during);
+        assert(refused.refused_queue() == Some(consumer.queue_id()));
+        assert(!refused.batches().contains_key(0usize));
+        assert(!refused.releases().contains_key(0usize));
+        let tracked mut released_at = right.1;
+        let ghost acquired_at = right.1@;
+    }
+    let release = verus_exec_expr! {
+        consumer.release_claim_right(Tracked(right), Tracked(&mut released_at), Tracked(&mut pass))
+    };
+    proof_decl! {
+        let tracked released = release.get();
+        assert(released.spsc_progress().unwrap().0 == 0);
+        let tracked idle = crate::queues::consumer_claim::McIdle::after_release(
+            pass.tracked_unwrap(), released_at, released,
+        );
+        consumer.expose_consumption(None);
+        assert(alias.reserved_consumption(idle));
+        let ghost start = released_at@;
+        ThreadView::contains_trans(start, acquired_at, published);
+        let tracked receipt;
+        let tracked next;
+    }
+    let after = {
+        proof_with! {
+            Tracked(None), Tracked(Some((idle, released_at))), Tracked(None), Tracked(None)
+                => (_, Tracked(receipt), Tracked(next))
+        }
+        alias.clear()
+    };
+    proof! {
+        assert(after);
+        receipt.expose(&alias, after);
+        let tracked prefix = receipt.batch(0usize);
+        assert(prefix.start == 0);
+        ThreadView::contains_trans(prefix.before, start, published);
+        prefix.cleared_visible_range(&alias, &producer, published, create_open_invariant_credit());
+        assert(prefix.count == 1 && prefix.end == 1);
+        let tracked item = prefix.single.tracked_borrow(0);
+        item.agrees_with(&enq);
+        assert(prefix.items[0] == 23u64 && prefix.after.contains(enq.published_view()));
+        assert(next.unwrap().0.published() == 1);
+    }
+}
+
+#[verus_verify(spinoff_prover)]
+fn a_reserved_bounded_poll_reaches_the_vacant_front() {
+    proof! {
+        Multi::permits_shared_ownership();
+        assert(4 < MAX_SIZE) by (compute);
+    }
+    proof_decl! { let tracked idle; }
+    let (consumer, _producer, access, fresh) = {
+        proof_with! { Ghost(true) => Tracked(idle) }
+        MpmcQueue::<u64>::bounded_mp_pair(4, verus_exec_expr!(Ghost(1int)))
+    };
+    proof_decl! { let tracked mut current = ViewSeen::new(); }
+    let result = verus_exec_expr! {
+        consumer.poll_bounded_tagged(
+            Tracked(access.borrow().borrow()), Tracked(QueueRead::Fresh(fresh.borrow())),
+            Tracked(None), Tracked(&mut current), Tracked(idle),
+        )
+    };
+    proof! {
+        let tracked (item, Ghost(observed), Tracked(owned), Ghost(empty), Tracked(next)) = result;
+        assert(item.is_none() && owned.is_none());
+        assert(observed.is_some() && empty.is_some());
+        assert(observed.unwrap().entered.head == 0);
+        assert(empty.unwrap().position == 0);
+        access.borrow().borrow().expose_key();
+        access@@.expose_front_index(0);
+        access@@.key().life_key.index_is_mod(0);
+        assert(empty.unwrap().slot_index == 0);
+        assert(access@@.witnesses_empty_front(empty.unwrap(), observed.unwrap().stopped));
+        assert(next.is_some() && next.unwrap().published() == 0);
+        assert(consumer.reserved_consumption(next.unwrap()));
+    }
+}
+
 #[verus_verify]
 fn a_winning_reservation_borrows_the_sampled_generations_chunk(serial: bool, fill: bool) {
     proof_decl! {
@@ -40,7 +201,7 @@ fn a_winning_reservation_borrows_the_sampled_generations_chunk(serial: bool, fil
         let tracked start;
     }
     let raw_core = {
-        proof_with! { Ghost(true), Ghost(false), Ghost(false) => (_, _, _, _, _, _, Tracked(start), _, _) }
+        proof_with! { Ghost(true), Ghost(false), Ghost(false), Ghost(false) => (_, _, _, _, _, _, Tracked(start), _, _, _) }
         Core::<u64, TaggedSlot<u64>>::new_growing(2, 0, false, false)
     };
     let core = &raw_core;
@@ -319,14 +480,14 @@ fn a_winning_reservation_borrows_the_sampled_generations_chunk(serial: bool, fil
     }
 }
 
-#[verus_verify]
+#[verus_verify(spinoff_prover)]
 fn a_multi_entry_batch_publishes_each_reserved_occurrence_and_restores_the_suffix(split: bool) {
     proof_decl! {
         crate::queues::verus::chunk_reuse::capacity_limit();
         let tracked start;
     }
     let raw_core = {
-        proof_with! { Ghost(true), Ghost(false), Ghost(false) => (_, _, _, _, _, _, Tracked(start), _, _) }
+        proof_with! { Ghost(true), Ghost(false), Ghost(false), Ghost(false) => (_, _, _, _, _, _, Tracked(start), _, _, _) }
         Core::<u64, TaggedSlot<u64>>::new_growing(4, 0, false, false)
     };
     let core = &raw_core;

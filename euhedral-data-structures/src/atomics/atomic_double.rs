@@ -19,6 +19,10 @@ use vstd::float::FloatBitsProperties;
 #[cfg(verus_keep_ghost)]
 use super::verus::word::{append_retry, earlier_attempts_failed, retry_chain};
 
+use super::atomic_long::WordCursors;
+#[cfg(verus_keep_ghost)]
+use super::atomic_long::WordKey;
+
 verus! {
 
 broadcast use group_view_history;
@@ -52,6 +56,10 @@ pub struct AtomicDouble {
 }
 
 impl AtomicDouble {
+    pub closed spec fn key(&self) -> WordKey<u64> {
+        self.bits.key()
+    }
+
     pub closed spec fn namespace(&self) -> int {
         self.bits.namespace()
     }
@@ -71,18 +79,33 @@ impl AtomicDouble {
 impl AtomicDouble {
     /// Creates an atomic initialized with the value's exact encoding.
     #[verus_spec(atomic =>
-        with Ghost(namespace): Ghost<int>
-        ensures atomic.namespace() == namespace, atomic.initial_bits() == value.to_bits_spec(),
+        with Ghost(namespace): Ghost<int>, Ghost(ordered): Ghost<bool>
+            -> initial: Tracked<(ViewSeen, WordCursors<u64>)>
+        ensures
+            atomic.key().ordered() == ordered, atomic.key().index == 0,
+            atomic.key().ready(initial@.1, initial@.0@),
+            atomic.key().observed(initial@.1, value.to_bits_spec()),
+            atomic.namespace() == namespace, atomic.initial_bits() == value.to_bits_spec(),
     )]
     pub fn new(value: f64) -> Self {
-        let bits = verus_exec_expr! { AtomicBits::new(value.to_bits(), Ghost(namespace)) };
+        let (bits, _view, _rights) = verus_exec_expr! {
+            AtomicBits::new(value.to_bits(), Ghost(namespace), Ghost(0), Ghost(ordered))
+        };
+        proof_decl! { let tracked initial = (_view.get(), _rights.get()); }
+        proof_with! { |= Tracked(initial) }
         Self { bits }
     }
 
     /// Loads with `SeqCst` ordering.
     #[verus_spec(result =>
-        with Tracked(view): Tracked<&mut ViewSeen> -> receipt: Ghost<LoadWitness<u64>>
+        with Tracked(view): Tracked<&mut ViewSeen>, Tracked(cursors): Tracked<&mut WordCursors<u64>>
+            -> receipt: Ghost<LoadWitness<u64>>
+        requires self.key().ready(*old(cursors), old(view)@),
         ensures
+            final(view)@.contains(old(view)@),
+            self.key().ready(*final(cursors), final(view)@),
+            *final(cursors) == *old(cursors),
+            self.key().observed(*old(cursors), result.to_bits_spec()),
             read_from(receipt@, self.location(), old(view)@, final(view)@, result.to_bits_spec(), Ordering::SeqCst),
         opens_invariants [self.namespace()]
         no_unwind
@@ -90,7 +113,7 @@ impl AtomicDouble {
     #[inline]
     pub fn get(&self) -> f64 {
         let (bits, _receipt) = verus_exec_expr! {
-            self.bits.load(Ordering::SeqCst, Tracked(view))
+            self.bits.load(Ordering::SeqCst, Tracked(view), Tracked(cursors))
         };
         proof_with! { |= _receipt }
         f64::from_bits(bits)
@@ -98,8 +121,14 @@ impl AtomicDouble {
 
     /// Loads with `Acquire` ordering.
     #[verus_spec(result =>
-        with Tracked(view): Tracked<&mut ViewSeen> -> receipt: Ghost<LoadWitness<u64>>
+        with Tracked(view): Tracked<&mut ViewSeen>, Tracked(cursors): Tracked<&mut WordCursors<u64>>
+            -> receipt: Ghost<LoadWitness<u64>>
+        requires self.key().ready(*old(cursors), old(view)@),
         ensures
+            final(view)@.contains(old(view)@),
+            self.key().ready(*final(cursors), final(view)@),
+            *final(cursors) == *old(cursors),
+            self.key().observed(*old(cursors), result.to_bits_spec()),
             read_from(receipt@, self.location(), old(view)@, final(view)@, result.to_bits_spec(), Ordering::Acquire),
         opens_invariants [self.namespace()]
         no_unwind
@@ -107,7 +136,7 @@ impl AtomicDouble {
     #[inline]
     pub fn get_acquire(&self) -> f64 {
         let (bits, _receipt) = verus_exec_expr! {
-            self.bits.load(Ordering::Acquire, Tracked(view))
+            self.bits.load(Ordering::Acquire, Tracked(view), Tracked(cursors))
         };
         proof_with! { |= _receipt }
         f64::from_bits(bits)
@@ -115,8 +144,14 @@ impl AtomicDouble {
 
     /// Loads with `Relaxed` ordering.
     #[verus_spec(result =>
-        with Tracked(view): Tracked<&mut ViewSeen> -> receipt: Ghost<LoadWitness<u64>>
+        with Tracked(view): Tracked<&mut ViewSeen>, Tracked(cursors): Tracked<&mut WordCursors<u64>>
+            -> receipt: Ghost<LoadWitness<u64>>
+        requires self.key().ready(*old(cursors), old(view)@),
         ensures
+            final(view)@.contains(old(view)@),
+            self.key().ready(*final(cursors), final(view)@),
+            *final(cursors) == *old(cursors),
+            self.key().observed(*old(cursors), result.to_bits_spec()),
             read_from(receipt@, self.location(), old(view)@, final(view)@, result.to_bits_spec(), Ordering::Relaxed),
         opens_invariants [self.namespace()]
         no_unwind
@@ -124,7 +159,7 @@ impl AtomicDouble {
     #[inline]
     pub fn get_opaque(&self) -> f64 {
         let (bits, _receipt) = verus_exec_expr! {
-            self.bits.load(Ordering::Relaxed, Tracked(view))
+            self.bits.load(Ordering::Relaxed, Tracked(view), Tracked(cursors))
         };
         proof_with! { |= _receipt }
         f64::from_bits(bits)
@@ -132,8 +167,14 @@ impl AtomicDouble {
 
     /// Loads with `Relaxed` ordering.
     #[verus_spec(result =>
-        with Tracked(view): Tracked<&mut ViewSeen> -> receipt: Ghost<LoadWitness<u64>>
+        with Tracked(view): Tracked<&mut ViewSeen>, Tracked(cursors): Tracked<&mut WordCursors<u64>>
+            -> receipt: Ghost<LoadWitness<u64>>
+        requires self.key().ready(*old(cursors), old(view)@),
         ensures
+            final(view)@.contains(old(view)@),
+            self.key().ready(*final(cursors), final(view)@),
+            *final(cursors) == *old(cursors),
+            self.key().observed(*old(cursors), result.to_bits_spec()),
             read_from(receipt@, self.location(), old(view)@, final(view)@, result.to_bits_spec(), Ordering::Relaxed),
         opens_invariants [self.namespace()]
         no_unwind
@@ -141,7 +182,7 @@ impl AtomicDouble {
     #[inline]
     pub fn get_plain(&self) -> f64 {
         let (bits, _receipt) = verus_exec_expr! {
-            self.bits.load(Ordering::Relaxed, Tracked(view))
+            self.bits.load(Ordering::Relaxed, Tracked(view), Tracked(cursors))
         };
         proof_with! { |= _receipt }
         f64::from_bits(bits)
@@ -149,8 +190,13 @@ impl AtomicDouble {
 
     /// Stores with `SeqCst` ordering.
     #[verus_spec(_ =>
-        with Tracked(view): Tracked<&mut ViewSeen> -> receipt: Ghost<StoreWitness<u64>>
+        with Tracked(view): Tracked<&mut ViewSeen>, Tracked(cursors): Tracked<&mut WordCursors<u64>>
+            -> receipt: Ghost<StoreWitness<u64>>
+        requires self.key().ready(*old(cursors), old(view)@),
         ensures
+            final(view)@.contains(old(view)@),
+            self.key().ready(*final(cursors), final(view)@),
+            self.key().wrote(*old(cursors), *final(cursors), value.to_bits_spec()),
             stored_to(receipt@, self.location(), old(view)@, final(view)@, value.to_bits_spec(), Ordering::SeqCst),
         opens_invariants [self.namespace()]
         no_unwind
@@ -162,7 +208,7 @@ impl AtomicDouble {
     #[inline]
     pub fn set(&self, value: f64) {
         let _receipt = verus_exec_expr! {
-            self.bits.store(value.to_bits(), Ordering::SeqCst, Tracked(view))
+            self.bits.store(value.to_bits(), Ordering::SeqCst, Tracked(view), Tracked(cursors))
         };
         proof_with! { |= _receipt }
         ()
@@ -170,8 +216,13 @@ impl AtomicDouble {
 
     /// Stores with `Release` ordering.
     #[verus_spec(_ =>
-        with Tracked(view): Tracked<&mut ViewSeen> -> receipt: Ghost<StoreWitness<u64>>
+        with Tracked(view): Tracked<&mut ViewSeen>, Tracked(cursors): Tracked<&mut WordCursors<u64>>
+            -> receipt: Ghost<StoreWitness<u64>>
+        requires self.key().ready(*old(cursors), old(view)@),
         ensures
+            final(view)@.contains(old(view)@),
+            self.key().ready(*final(cursors), final(view)@),
+            self.key().wrote(*old(cursors), *final(cursors), value.to_bits_spec()),
             stored_to(receipt@, self.location(), old(view)@, final(view)@, value.to_bits_spec(), Ordering::Release),
         opens_invariants [self.namespace()]
         no_unwind
@@ -183,7 +234,7 @@ impl AtomicDouble {
     #[inline]
     pub fn set_release(&self, value: f64) {
         let _receipt = verus_exec_expr! {
-            self.bits.store(value.to_bits(), Ordering::Release, Tracked(view))
+            self.bits.store(value.to_bits(), Ordering::Release, Tracked(view), Tracked(cursors))
         };
         proof_with! { |= _receipt }
         ()
@@ -191,8 +242,13 @@ impl AtomicDouble {
 
     /// Stores with `Release` ordering.
     #[verus_spec(_ =>
-        with Tracked(view): Tracked<&mut ViewSeen> -> receipt: Ghost<StoreWitness<u64>>
+        with Tracked(view): Tracked<&mut ViewSeen>, Tracked(cursors): Tracked<&mut WordCursors<u64>>
+            -> receipt: Ghost<StoreWitness<u64>>
+        requires self.key().ready(*old(cursors), old(view)@),
         ensures
+            final(view)@.contains(old(view)@),
+            self.key().ready(*final(cursors), final(view)@),
+            self.key().wrote(*old(cursors), *final(cursors), value.to_bits_spec()),
             stored_to(receipt@, self.location(), old(view)@, final(view)@, value.to_bits_spec(), Ordering::Release),
         opens_invariants [self.namespace()]
         no_unwind
@@ -204,7 +260,7 @@ impl AtomicDouble {
     #[inline]
     pub fn lazy_set(&self, value: f64) {
         let _receipt = verus_exec_expr! {
-            self.bits.store(value.to_bits(), Ordering::Release, Tracked(view))
+            self.bits.store(value.to_bits(), Ordering::Release, Tracked(view), Tracked(cursors))
         };
         proof_with! { |= _receipt }
         ()
@@ -212,8 +268,13 @@ impl AtomicDouble {
 
     /// Stores with `Relaxed` ordering.
     #[verus_spec(_ =>
-        with Tracked(view): Tracked<&mut ViewSeen> -> receipt: Ghost<StoreWitness<u64>>
+        with Tracked(view): Tracked<&mut ViewSeen>, Tracked(cursors): Tracked<&mut WordCursors<u64>>
+            -> receipt: Ghost<StoreWitness<u64>>
+        requires self.key().ready(*old(cursors), old(view)@),
         ensures
+            final(view)@.contains(old(view)@),
+            self.key().ready(*final(cursors), final(view)@),
+            self.key().wrote(*old(cursors), *final(cursors), value.to_bits_spec()),
             stored_to(receipt@, self.location(), old(view)@, final(view)@, value.to_bits_spec(), Ordering::Relaxed),
         opens_invariants [self.namespace()]
         no_unwind
@@ -225,7 +286,7 @@ impl AtomicDouble {
     #[inline]
     pub fn set_opaque(&self, value: f64) {
         let _receipt = verus_exec_expr! {
-            self.bits.store(value.to_bits(), Ordering::Relaxed, Tracked(view))
+            self.bits.store(value.to_bits(), Ordering::Relaxed, Tracked(view), Tracked(cursors))
         };
         proof_with! { |= _receipt }
         ()
@@ -233,8 +294,13 @@ impl AtomicDouble {
 
     /// Stores with `Relaxed` ordering.
     #[verus_spec(_ =>
-        with Tracked(view): Tracked<&mut ViewSeen> -> receipt: Ghost<StoreWitness<u64>>
+        with Tracked(view): Tracked<&mut ViewSeen>, Tracked(cursors): Tracked<&mut WordCursors<u64>>
+            -> receipt: Ghost<StoreWitness<u64>>
+        requires self.key().ready(*old(cursors), old(view)@),
         ensures
+            final(view)@.contains(old(view)@),
+            self.key().ready(*final(cursors), final(view)@),
+            self.key().wrote(*old(cursors), *final(cursors), value.to_bits_spec()),
             stored_to(receipt@, self.location(), old(view)@, final(view)@, value.to_bits_spec(), Ordering::Relaxed),
         opens_invariants [self.namespace()]
         no_unwind
@@ -246,7 +312,7 @@ impl AtomicDouble {
     #[inline]
     pub fn set_plain(&self, value: f64) {
         let _receipt = verus_exec_expr! {
-            self.bits.store(value.to_bits(), Ordering::Relaxed, Tracked(view))
+            self.bits.store(value.to_bits(), Ordering::Relaxed, Tracked(view), Tracked(cursors))
         };
         proof_with! { |= _receipt }
         ()
@@ -254,8 +320,14 @@ impl AtomicDouble {
 
     /// Swaps with `SeqCst` ordering and returns the exact previous value.
     #[verus_spec(result =>
-        with Tracked(view): Tracked<&mut ViewSeen> -> receipt: Ghost<UpdateWitness<u64>>
+        with Tracked(view): Tracked<&mut ViewSeen>, Tracked(cursors): Tracked<&mut WordCursors<u64>>
+            -> receipt: Ghost<UpdateWitness<u64>>
+        requires self.key().ready(*old(cursors), old(view)@),
         ensures
+            final(view)@.contains(old(view)@),
+            self.key().ready(*final(cursors), final(view)@),
+            self.key().observed(*old(cursors), result.to_bits_spec()),
+            self.key().wrote(*old(cursors), *final(cursors), value.to_bits_spec()),
             replaced_at(receipt@, self.location(), old(view)@, final(view)@,
                 result.to_bits_spec(), value.to_bits_spec(), Ordering::SeqCst),
         opens_invariants [self.namespace()]
@@ -264,7 +336,7 @@ impl AtomicDouble {
     #[inline]
     pub fn get_and_set(&self, value: f64) -> f64 {
         let (bits, _receipt) = verus_exec_expr! {
-            self.bits.swap(value.to_bits(), Ordering::SeqCst, Tracked(view))
+            self.bits.swap(value.to_bits(), Ordering::SeqCst, Tracked(view), Tracked(cursors))
         };
         proof_with! { |= _receipt }
         f64::from_bits(bits)
@@ -272,8 +344,14 @@ impl AtomicDouble {
 
     /// Uses a bitwise `SeqCst` compare-and-exchange.
     #[verus_spec(result =>
-        with Tracked(view): Tracked<&mut ViewSeen> -> receipt: Ghost<UpdateWitness<u64>>
+        with Tracked(view): Tracked<&mut ViewSeen>, Tracked(cursors): Tracked<&mut WordCursors<u64>>
+            -> receipt: Ghost<UpdateWitness<u64>>
+        requires self.key().ready(*old(cursors), old(view)@),
         ensures
+            final(view)@.contains(old(view)@),
+            self.key().ready(*final(cursors), final(view)@),
+            self.key().observed(*old(cursors), receipt@.0.hist().value(receipt@.2.load_timestamp)),
+            if result { self.key().wrote(*old(cursors), *final(cursors), next.to_bits_spec()) } else { *final(cursors) == *old(cursors) },
             exchanged_at(receipt@, self.location(), old(view)@, final(view)@,
                 expected.to_bits_spec(), next.to_bits_spec(), Ordering::SeqCst, Ordering::SeqCst, false,
                 if result { Ok(expected.to_bits_spec()) }
@@ -289,7 +367,7 @@ impl AtomicDouble {
     pub fn compare_and_set(&self, expected: f64, next: f64) -> bool {
         let (outcome, _receipt) = verus_exec_expr! {
             self.bits.compare_exchange::<false>(
-                expected.to_bits(), next.to_bits(), Ordering::SeqCst, Ordering::SeqCst, Tracked(view),
+                expected.to_bits(), next.to_bits(), Ordering::SeqCst, Ordering::SeqCst, Tracked(view), Tracked(cursors),
             )
         };
         proof_with! { |= _receipt }
@@ -301,8 +379,14 @@ impl AtomicDouble {
 
     /// Uses a bitwise `SeqCst` compare-and-exchange.
     #[verus_spec(result =>
-        with Tracked(view): Tracked<&mut ViewSeen> -> receipt: Ghost<UpdateWitness<u64>>
+        with Tracked(view): Tracked<&mut ViewSeen>, Tracked(cursors): Tracked<&mut WordCursors<u64>>
+            -> receipt: Ghost<UpdateWitness<u64>>
+        requires self.key().ready(*old(cursors), old(view)@),
         ensures
+            final(view)@.contains(old(view)@),
+            self.key().ready(*final(cursors), final(view)@),
+            self.key().observed(*old(cursors), receipt@.0.hist().value(receipt@.2.load_timestamp)),
+            if result { self.key().wrote(*old(cursors), *final(cursors), next.to_bits_spec()) } else { *final(cursors) == *old(cursors) },
             exchanged_at(receipt@, self.location(), old(view)@, final(view)@,
                 expected.to_bits_spec(), next.to_bits_spec(), Ordering::SeqCst, Ordering::SeqCst, true,
                 if result { Ok(expected.to_bits_spec()) }
@@ -318,7 +402,7 @@ impl AtomicDouble {
     pub fn weak_compare_and_set(&self, expected: f64, next: f64) -> bool {
         let (outcome, _receipt) = verus_exec_expr! {
             self.bits.compare_exchange::<true>(
-                expected.to_bits(), next.to_bits(), Ordering::SeqCst, Ordering::SeqCst, Tracked(view),
+                expected.to_bits(), next.to_bits(), Ordering::SeqCst, Ordering::SeqCst, Tracked(view), Tracked(cursors),
             )
         };
         proof_with! { |= _receipt }
@@ -330,8 +414,14 @@ impl AtomicDouble {
 
     /// Returns the exact witness, equal in bits to the expectation when exchanged.
     #[verus_spec(result =>
-        with Tracked(view): Tracked<&mut ViewSeen> -> receipt: Ghost<UpdateWitness<u64>>
+        with Tracked(view): Tracked<&mut ViewSeen>, Tracked(cursors): Tracked<&mut WordCursors<u64>>
+            -> receipt: Ghost<UpdateWitness<u64>>
+        requires self.key().ready(*old(cursors), old(view)@),
         ensures
+            final(view)@.contains(old(view)@),
+            self.key().ready(*final(cursors), final(view)@),
+            self.key().observed(*old(cursors), result.to_bits_spec()),
+            if result.to_bits_spec() == expected.to_bits_spec() { self.key().wrote(*old(cursors), *final(cursors), next.to_bits_spec()) } else { *final(cursors) == *old(cursors) },
             exchanged_at(receipt@, self.location(), old(view)@, final(view)@,
                 expected.to_bits_spec(), next.to_bits_spec(), Ordering::SeqCst, Ordering::SeqCst, false,
                 if result.to_bits_spec() == expected.to_bits_spec() { Ok(expected.to_bits_spec()) }
@@ -343,7 +433,7 @@ impl AtomicDouble {
     pub fn compare_and_exchange(&self, expected: f64, next: f64) -> f64 {
         let (outcome, _receipt) = verus_exec_expr! {
             self.bits.compare_exchange::<false>(
-                expected.to_bits(), next.to_bits(), Ordering::SeqCst, Ordering::SeqCst, Tracked(view),
+                expected.to_bits(), next.to_bits(), Ordering::SeqCst, Ordering::SeqCst, Tracked(view), Tracked(cursors),
             )
         };
         proof_with! { |= _receipt }
@@ -354,8 +444,14 @@ impl AtomicDouble {
 
     /// Returns the previous value from a `SeqCst` add.
     #[verus_spec(result =>
-        with Tracked(view): Tracked<&mut ViewSeen> -> receipt: Ghost<FloatAddWitness>
+        with Tracked(view): Tracked<&mut ViewSeen>, Tracked(cursors): Tracked<&mut WordCursors<u64>>
+            -> receipt: Ghost<FloatAddWitness>
+        requires self.key().ready(*old(cursors), old(view)@),
         ensures
+            final(view)@.contains(old(view)@),
+            self.key().ready(*final(cursors), final(view)@),
+            self.key().observed(*old(cursors), receipt@.previous.to_bits_spec()),
+            self.key().wrote(*old(cursors), *final(cursors), receipt@.stored.to_bits_spec()),
             add_result(receipt@.previous.to_bits_spec(), value.to_bits_spec(), receipt@.stored.to_bits_spec()),
             exchanged_at(receipt@.exchange, self.location(), receipt@.before_exchange, final(view)@,
                 receipt@.previous.to_bits_spec(), receipt@.stored.to_bits_spec(),
@@ -367,7 +463,7 @@ impl AtomicDouble {
     #[inline]
     pub fn get_and_add(&self, value: f64) -> f64 {
         let (previous, _receipt) = verus_exec_expr! {
-            self.add_with(value, Ordering::SeqCst, Tracked(view))
+            self.add_with(value, Ordering::SeqCst, Tracked(view), Tracked(cursors))
         };
         proof_with! { |= _receipt }
         previous
@@ -375,8 +471,14 @@ impl AtomicDouble {
 
     /// Returns the previous value from a `Release` add.
     #[verus_spec(result =>
-        with Tracked(view): Tracked<&mut ViewSeen> -> receipt: Ghost<FloatAddWitness>
+        with Tracked(view): Tracked<&mut ViewSeen>, Tracked(cursors): Tracked<&mut WordCursors<u64>>
+            -> receipt: Ghost<FloatAddWitness>
+        requires self.key().ready(*old(cursors), old(view)@),
         ensures
+            final(view)@.contains(old(view)@),
+            self.key().ready(*final(cursors), final(view)@),
+            self.key().observed(*old(cursors), receipt@.previous.to_bits_spec()),
+            self.key().wrote(*old(cursors), *final(cursors), receipt@.stored.to_bits_spec()),
             add_result(receipt@.previous.to_bits_spec(), value.to_bits_spec(), receipt@.stored.to_bits_spec()),
             exchanged_at(receipt@.exchange, self.location(), receipt@.before_exchange, final(view)@,
                 receipt@.previous.to_bits_spec(), receipt@.stored.to_bits_spec(),
@@ -388,7 +490,7 @@ impl AtomicDouble {
     #[inline]
     pub fn get_and_add_release(&self, value: f64) -> f64 {
         let (previous, _receipt) = verus_exec_expr! {
-            self.add_with(value, Ordering::Release, Tracked(view))
+            self.add_with(value, Ordering::Release, Tracked(view), Tracked(cursors))
         };
         proof_with! { |= _receipt }
         previous
@@ -396,8 +498,14 @@ impl AtomicDouble {
 
     /// Returns the binary64 sum from a `SeqCst` add.
     #[verus_spec(result =>
-        with Tracked(view): Tracked<&mut ViewSeen> -> receipt: Ghost<FloatAddWitness>
+        with Tracked(view): Tracked<&mut ViewSeen>, Tracked(cursors): Tracked<&mut WordCursors<u64>>
+            -> receipt: Ghost<FloatAddWitness>
+        requires self.key().ready(*old(cursors), old(view)@),
         ensures
+            final(view)@.contains(old(view)@),
+            self.key().ready(*final(cursors), final(view)@),
+            self.key().observed(*old(cursors), receipt@.previous.to_bits_spec()),
+            self.key().wrote(*old(cursors), *final(cursors), receipt@.stored.to_bits_spec()),
             add_result(receipt@.previous.to_bits_spec(), value.to_bits_spec(), receipt@.stored.to_bits_spec()),
             exchanged_at(receipt@.exchange, self.location(), receipt@.before_exchange, final(view)@,
                 receipt@.previous.to_bits_spec(), receipt@.stored.to_bits_spec(),
@@ -409,7 +517,7 @@ impl AtomicDouble {
     #[inline]
     pub fn add_and_get(&self, value: f64) -> f64 {
         let (previous, _receipt) = verus_exec_expr! {
-            self.add_with(value, Ordering::SeqCst, Tracked(view))
+            self.add_with(value, Ordering::SeqCst, Tracked(view), Tracked(cursors))
         };
         proof_with! { |= _receipt }
         binary64::add(previous, value)
@@ -417,8 +525,14 @@ impl AtomicDouble {
 
     /// Returns the previous value from a `SeqCst` add.
     #[verus_spec(result =>
-        with Tracked(view): Tracked<&mut ViewSeen> -> receipt: Ghost<FloatAddWitness>
+        with Tracked(view): Tracked<&mut ViewSeen>, Tracked(cursors): Tracked<&mut WordCursors<u64>>
+            -> receipt: Ghost<FloatAddWitness>
+        requires self.key().ready(*old(cursors), old(view)@),
         ensures
+            final(view)@.contains(old(view)@),
+            self.key().ready(*final(cursors), final(view)@),
+            self.key().observed(*old(cursors), receipt@.previous.to_bits_spec()),
+            self.key().wrote(*old(cursors), *final(cursors), receipt@.stored.to_bits_spec()),
             add_result(receipt@.previous.to_bits_spec(), 1.0f64.to_bits_spec(), receipt@.stored.to_bits_spec()),
             exchanged_at(receipt@.exchange, self.location(), receipt@.before_exchange, final(view)@,
                 receipt@.previous.to_bits_spec(), receipt@.stored.to_bits_spec(),
@@ -430,7 +544,7 @@ impl AtomicDouble {
     #[inline]
     pub fn get_and_increment(&self) -> f64 {
         let (previous, _receipt) = verus_exec_expr! {
-            self.add_with(1.0f64, Ordering::SeqCst, Tracked(view))
+            self.add_with(1.0f64, Ordering::SeqCst, Tracked(view), Tracked(cursors))
         };
         proof_with! { |= _receipt }
         previous
@@ -438,8 +552,14 @@ impl AtomicDouble {
 
     /// Returns the previous value from a `SeqCst` add.
     #[verus_spec(result =>
-        with Tracked(view): Tracked<&mut ViewSeen> -> receipt: Ghost<FloatAddWitness>
+        with Tracked(view): Tracked<&mut ViewSeen>, Tracked(cursors): Tracked<&mut WordCursors<u64>>
+            -> receipt: Ghost<FloatAddWitness>
+        requires self.key().ready(*old(cursors), old(view)@),
         ensures
+            final(view)@.contains(old(view)@),
+            self.key().ready(*final(cursors), final(view)@),
+            self.key().observed(*old(cursors), receipt@.previous.to_bits_spec()),
+            self.key().wrote(*old(cursors), *final(cursors), receipt@.stored.to_bits_spec()),
             add_result(receipt@.previous.to_bits_spec(), (-1.0f64).to_bits_spec(), receipt@.stored.to_bits_spec()),
             exchanged_at(receipt@.exchange, self.location(), receipt@.before_exchange, final(view)@,
                 receipt@.previous.to_bits_spec(), receipt@.stored.to_bits_spec(),
@@ -451,7 +571,7 @@ impl AtomicDouble {
     #[inline]
     pub fn get_and_decrement(&self) -> f64 {
         let (previous, _receipt) = verus_exec_expr! {
-            self.add_with(-1.0f64, Ordering::SeqCst, Tracked(view))
+            self.add_with(-1.0f64, Ordering::SeqCst, Tracked(view), Tracked(cursors))
         };
         proof_with! { |= _receipt }
         previous
@@ -459,8 +579,14 @@ impl AtomicDouble {
 
     /// Returns the binary64 sum from a `SeqCst` add.
     #[verus_spec(result =>
-        with Tracked(view): Tracked<&mut ViewSeen> -> receipt: Ghost<FloatAddWitness>
+        with Tracked(view): Tracked<&mut ViewSeen>, Tracked(cursors): Tracked<&mut WordCursors<u64>>
+            -> receipt: Ghost<FloatAddWitness>
+        requires self.key().ready(*old(cursors), old(view)@),
         ensures
+            final(view)@.contains(old(view)@),
+            self.key().ready(*final(cursors), final(view)@),
+            self.key().observed(*old(cursors), receipt@.previous.to_bits_spec()),
+            self.key().wrote(*old(cursors), *final(cursors), receipt@.stored.to_bits_spec()),
             add_result(receipt@.previous.to_bits_spec(), 1.0f64.to_bits_spec(), receipt@.stored.to_bits_spec()),
             exchanged_at(receipt@.exchange, self.location(), receipt@.before_exchange, final(view)@,
                 receipt@.previous.to_bits_spec(), receipt@.stored.to_bits_spec(),
@@ -472,7 +598,7 @@ impl AtomicDouble {
     #[inline]
     pub fn increment_and_get(&self) -> f64 {
         let (previous, _receipt) = verus_exec_expr! {
-            self.add_with(1.0f64, Ordering::SeqCst, Tracked(view))
+            self.add_with(1.0f64, Ordering::SeqCst, Tracked(view), Tracked(cursors))
         };
         proof_with! { |= _receipt }
         binary64::add(previous, 1.0f64)
@@ -480,8 +606,14 @@ impl AtomicDouble {
 
     /// Returns the binary64 sum from a `SeqCst` add.
     #[verus_spec(result =>
-        with Tracked(view): Tracked<&mut ViewSeen> -> receipt: Ghost<FloatAddWitness>
+        with Tracked(view): Tracked<&mut ViewSeen>, Tracked(cursors): Tracked<&mut WordCursors<u64>>
+            -> receipt: Ghost<FloatAddWitness>
+        requires self.key().ready(*old(cursors), old(view)@),
         ensures
+            final(view)@.contains(old(view)@),
+            self.key().ready(*final(cursors), final(view)@),
+            self.key().observed(*old(cursors), receipt@.previous.to_bits_spec()),
+            self.key().wrote(*old(cursors), *final(cursors), receipt@.stored.to_bits_spec()),
             add_result(receipt@.previous.to_bits_spec(), (-1.0f64).to_bits_spec(), receipt@.stored.to_bits_spec()),
             exchanged_at(receipt@.exchange, self.location(), receipt@.before_exchange, final(view)@,
                 receipt@.previous.to_bits_spec(), receipt@.stored.to_bits_spec(),
@@ -493,7 +625,7 @@ impl AtomicDouble {
     #[inline]
     pub fn decrement_and_get(&self) -> f64 {
         let (previous, _receipt) = verus_exec_expr! {
-            self.add_with(-1.0f64, Ordering::SeqCst, Tracked(view))
+            self.add_with(-1.0f64, Ordering::SeqCst, Tracked(view), Tracked(cursors))
         };
         proof_with! { |= _receipt }
         binary64::add(previous, -1.0f64)
@@ -501,9 +633,16 @@ impl AtomicDouble {
 
     /// Applies a callback with `SeqCst` compare-and-exchange and returns the previous value.
     #[verus_spec(result =>
-        with Tracked(view): Tracked<&mut ViewSeen> -> receipt: Ghost<FloatCallbackWitness<F>>
-        requires forall|seen: f64| #[trigger] call_requires(update, (seen,)),
+        with Tracked(view): Tracked<&mut ViewSeen>, Tracked(cursors): Tracked<&mut WordCursors<u64>>
+            -> receipt: Ghost<FloatCallbackWitness<F>>
+        requires
+            self.key().ready(*old(cursors), old(view)@),
+            forall|seen: f64| #[trigger] call_requires(update, (seen,)),
         ensures
+            final(view)@.contains(old(view)@),
+            self.key().ready(*final(cursors), final(view)@),
+            self.key().observed(*old(cursors), receipt@.previous.to_bits_spec()),
+            self.key().wrote(*old(cursors), *final(cursors), receipt@.next.to_bits_spec()),
             receipt@.attempts.len() > 0,
             retry_chain(receipt@.attempts, self.location(), |value: f64| value.to_bits_spec(), |input: f64, output: f64| call_ensures(update, (input,), output),
                 Ordering::SeqCst, Ordering::SeqCst, true, old(view)@, final(view)@),
@@ -529,7 +668,7 @@ impl AtomicDouble {
     #[inline]
     pub fn get_and_update<F: FnMut(f64) -> f64>(&self, update: F) -> f64 {
         let (result, _, _receipt) = verus_exec_expr! {
-            self.transform::<true, F>(update, Ordering::SeqCst, Tracked(view))
+            self.transform::<true, F>(update, Ordering::SeqCst, Tracked(view), Tracked(cursors))
         };
         proof_with! { |= _receipt }
         result
@@ -537,9 +676,16 @@ impl AtomicDouble {
 
     /// Applies a callback with `SeqCst` compare-and-exchange and returns the next value.
     #[verus_spec(result =>
-        with Tracked(view): Tracked<&mut ViewSeen> -> receipt: Ghost<FloatCallbackWitness<F>>
-        requires forall|seen: f64| #[trigger] call_requires(update, (seen,)),
+        with Tracked(view): Tracked<&mut ViewSeen>, Tracked(cursors): Tracked<&mut WordCursors<u64>>
+            -> receipt: Ghost<FloatCallbackWitness<F>>
+        requires
+            self.key().ready(*old(cursors), old(view)@),
+            forall|seen: f64| #[trigger] call_requires(update, (seen,)),
         ensures
+            final(view)@.contains(old(view)@),
+            self.key().ready(*final(cursors), final(view)@),
+            self.key().observed(*old(cursors), receipt@.previous.to_bits_spec()),
+            self.key().wrote(*old(cursors), *final(cursors), receipt@.next.to_bits_spec()),
             receipt@.attempts.len() > 0,
             retry_chain(receipt@.attempts, self.location(), |value: f64| value.to_bits_spec(), |input: f64, output: f64| call_ensures(update, (input,), output),
                 Ordering::SeqCst, Ordering::SeqCst, true, old(view)@, final(view)@),
@@ -565,7 +711,7 @@ impl AtomicDouble {
     #[inline]
     pub fn update_and_get<F: FnMut(f64) -> f64>(&self, update: F) -> f64 {
         let (_, result, _receipt) = verus_exec_expr! {
-            self.transform::<true, F>(update, Ordering::SeqCst, Tracked(view))
+            self.transform::<true, F>(update, Ordering::SeqCst, Tracked(view), Tracked(cursors))
         };
         proof_with! { |= _receipt }
         result
@@ -573,9 +719,16 @@ impl AtomicDouble {
 
     /// Applies a callback with `SeqCst` compare-and-exchange and returns the previous value.
     #[verus_spec(result =>
-        with Tracked(view): Tracked<&mut ViewSeen> -> receipt: Ghost<FloatCallbackWitness<F>>
-        requires forall|seen: f64| #[trigger] call_requires(update, (seen, value)),
+        with Tracked(view): Tracked<&mut ViewSeen>, Tracked(cursors): Tracked<&mut WordCursors<u64>>
+            -> receipt: Ghost<FloatCallbackWitness<F>>
+        requires
+            self.key().ready(*old(cursors), old(view)@),
+            forall|seen: f64| #[trigger] call_requires(update, (seen, value)),
         ensures
+            final(view)@.contains(old(view)@),
+            self.key().ready(*final(cursors), final(view)@),
+            self.key().observed(*old(cursors), receipt@.previous.to_bits_spec()),
+            self.key().wrote(*old(cursors), *final(cursors), receipt@.next.to_bits_spec()),
             receipt@.attempts.len() > 0,
             retry_chain(receipt@.attempts, self.location(), |value: f64| value.to_bits_spec(), |input: f64, output: f64| call_ensures(update, (input, value), output),
                 Ordering::SeqCst, Ordering::SeqCst, false, old(view)@, final(view)@),
@@ -601,7 +754,7 @@ impl AtomicDouble {
     #[inline]
     pub fn get_and_accumulate<F: FnMut(f64, f64) -> f64>(&self, value: f64, update: F) -> f64 {
         let (result, _, _receipt) = verus_exec_expr! {
-            self.combine::<false, F>(value, update, Ordering::SeqCst, Tracked(view))
+            self.combine::<false, F>(value, update, Ordering::SeqCst, Tracked(view), Tracked(cursors))
         };
         proof_with! { |= _receipt }
         result
@@ -609,9 +762,16 @@ impl AtomicDouble {
 
     /// Applies a callback with `SeqCst` compare-and-exchange and returns the next value.
     #[verus_spec(result =>
-        with Tracked(view): Tracked<&mut ViewSeen> -> receipt: Ghost<FloatCallbackWitness<F>>
-        requires forall|seen: f64| #[trigger] call_requires(update, (seen, value)),
+        with Tracked(view): Tracked<&mut ViewSeen>, Tracked(cursors): Tracked<&mut WordCursors<u64>>
+            -> receipt: Ghost<FloatCallbackWitness<F>>
+        requires
+            self.key().ready(*old(cursors), old(view)@),
+            forall|seen: f64| #[trigger] call_requires(update, (seen, value)),
         ensures
+            final(view)@.contains(old(view)@),
+            self.key().ready(*final(cursors), final(view)@),
+            self.key().observed(*old(cursors), receipt@.previous.to_bits_spec()),
+            self.key().wrote(*old(cursors), *final(cursors), receipt@.next.to_bits_spec()),
             receipt@.attempts.len() > 0,
             retry_chain(receipt@.attempts, self.location(), |value: f64| value.to_bits_spec(), |input: f64, output: f64| call_ensures(update, (input, value), output),
                 Ordering::SeqCst, Ordering::SeqCst, false, old(view)@, final(view)@),
@@ -637,7 +797,7 @@ impl AtomicDouble {
     #[inline]
     pub fn accumulate_and_get<F: FnMut(f64, f64) -> f64>(&self, value: f64, update: F) -> f64 {
         let (_, result, _receipt) = verus_exec_expr! {
-            self.combine::<false, F>(value, update, Ordering::SeqCst, Tracked(view))
+            self.combine::<false, F>(value, update, Ordering::SeqCst, Tracked(view), Tracked(cursors))
         };
         proof_with! { |= _receipt }
         result
@@ -648,49 +808,79 @@ verus! {
 
 impl AtomicDouble {
     #[inline]
-    pub(crate) fn from_bits_in(encoded: u64, Ghost(namespace): Ghost<int>) -> (atomic: Self)
-        ensures atomic.initial_bits() == encoded, atomic.namespace() == namespace,
+    pub(crate) fn from_bits_in(
+        encoded: u64, Ghost(namespace): Ghost<int>, Ghost(index): Ghost<int>, Ghost(ordered): Ghost<bool>,
+    ) -> ((atomic, initial, rights): (Self, Tracked<ViewSeen>, Tracked<WordCursors<u64>>))
+        ensures
+            atomic.initial_bits() == encoded, atomic.namespace() == namespace,
+            atomic.key().ordered() == ordered, atomic.key().index == index,
+            atomic.key().ready(rights@, initial@@), atomic.key().observed(rights@, encoded),
+            rights@.dom() == if ordered { Set::empty().insert(index) } else { Set::empty() },
     {
-        Self { bits: AtomicBits::new(encoded, Ghost(namespace)) }
+        let (bits, initial, rights) = AtomicBits::new(encoded, Ghost(namespace), Ghost(index), Ghost(ordered));
+        (Self { bits }, initial, rights)
     }
 
     #[inline]
     pub(crate) fn load_with(
         &self, order: Ordering, Tracked(view): Tracked<&mut ViewSeen>,
+        Tracked(cursors): Tracked<&mut WordCursors<u64>>,
     ) -> ((value, receipt): (f64, Ghost<LoadWitness<u64>>))
-        requires order matches Ordering::Relaxed || order matches Ordering::Acquire || order matches Ordering::SeqCst,
-        ensures read_from(receipt@, self.location(), old(view)@, final(view)@, value.to_bits_spec(), order),
+        requires
+            self.key().ready(*old(cursors), old(view)@),
+            order matches Ordering::Relaxed || order matches Ordering::Acquire || order matches Ordering::SeqCst,
+        ensures
+            final(view)@.contains(old(view)@),
+            self.key().ready(*final(cursors), final(view)@),
+            *final(cursors) == *old(cursors),
+            self.key().observed(*old(cursors), value.to_bits_spec()),
+            read_from(receipt@, self.location(), old(view)@, final(view)@, value.to_bits_spec(), order),
         opens_invariants [self.namespace()]
         no_unwind
     {
-        let (bits, receipt) = self.bits.load(order, Tracked(view));
+        let (bits, receipt) = self.bits.load(order, Tracked(view), Tracked(cursors));
         (f64::from_bits(bits), receipt)
     }
 
     #[inline]
     pub(crate) fn store_with(
         &self, value: f64, order: Ordering, Tracked(view): Tracked<&mut ViewSeen>,
+        Tracked(cursors): Tracked<&mut WordCursors<u64>>,
     ) -> (receipt: Ghost<StoreWitness<u64>>)
-        requires order matches Ordering::Relaxed || order matches Ordering::Release || order matches Ordering::SeqCst,
-        ensures stored_to(receipt@, self.location(), old(view)@, final(view)@, value.to_bits_spec(), order),
+        requires
+            self.key().ready(*old(cursors), old(view)@),
+            order matches Ordering::Relaxed || order matches Ordering::Release || order matches Ordering::SeqCst,
+        ensures
+            final(view)@.contains(old(view)@),
+            self.key().ready(*final(cursors), final(view)@),
+            self.key().wrote(*old(cursors), *final(cursors), value.to_bits_spec()),
+            stored_to(receipt@, self.location(), old(view)@, final(view)@, value.to_bits_spec(), order),
         opens_invariants [self.namespace()]
         no_unwind
     {
-        self.bits.store(value.to_bits(), order, Tracked(view))
+        self.bits.store(value.to_bits(), order, Tracked(view), Tracked(cursors))
     }
 
     #[inline]
     pub(crate) fn swap_with(
         &self, value: f64, order: Ordering, Tracked(view): Tracked<&mut ViewSeen>,
+        Tracked(cursors): Tracked<&mut WordCursors<u64>>,
     ) -> ((old_value, receipt): (f64, Ghost<UpdateWitness<u64>>))
-        requires order matches Ordering::AcqRel || order matches Ordering::Acquire
+        requires
+            self.key().ready(*old(cursors), old(view)@),
+            order matches Ordering::AcqRel || order matches Ordering::Acquire
             || order matches Ordering::Release || order matches Ordering::Relaxed || order matches Ordering::SeqCst,
-        ensures replaced_at(receipt@, self.location(), old(view)@, final(view)@,
+        ensures
+            final(view)@.contains(old(view)@),
+            self.key().ready(*final(cursors), final(view)@),
+            self.key().observed(*old(cursors), old_value.to_bits_spec()),
+            self.key().wrote(*old(cursors), *final(cursors), value.to_bits_spec()),
+            replaced_at(receipt@, self.location(), old(view)@, final(view)@,
             old_value.to_bits_spec(), value.to_bits_spec(), order),
         opens_invariants [self.namespace()]
         no_unwind
     {
-        let (bits, receipt) = self.bits.swap(value.to_bits(), order, Tracked(view));
+        let (bits, receipt) = self.bits.swap(value.to_bits(), order, Tracked(view), Tracked(cursors));
         (f64::from_bits(bits), receipt)
     }
 
@@ -701,9 +891,16 @@ impl AtomicDouble {
         value: f64,
         order: Ordering,
         Tracked(view): Tracked<&mut ViewSeen>,
+        Tracked(cursors): Tracked<&mut WordCursors<u64>>,
     ) -> ((previous, receipt): (f64, Ghost<FloatAddWitness>))
-        requires order matches Ordering::SeqCst || order matches Ordering::Release,
+        requires
+            self.key().ready(*old(cursors), old(view)@),
+            order matches Ordering::SeqCst || order matches Ordering::Release,
         ensures
+            final(view)@.contains(old(view)@),
+            self.key().ready(*final(cursors), final(view)@),
+            self.key().observed(*old(cursors), receipt@.previous.to_bits_spec()),
+            self.key().wrote(*old(cursors), *final(cursors), receipt@.stored.to_bits_spec()),
             receipt@.previous == previous,
             add_result(previous.to_bits_spec(), value.to_bits_spec(), receipt@.stored.to_bits_spec()),
             exchanged_at(receipt@.exchange, self.location(), receipt@.before_exchange, final(view)@,
@@ -712,17 +909,20 @@ impl AtomicDouble {
         opens_invariants [self.namespace()]
         no_unwind
     {
-        let (mut encoding, Ghost(initial_read)) = self.bits.load(Ordering::Relaxed, Tracked(&mut *view));
+        let (mut encoding, Ghost(initial_read)) = self.bits.load(Ordering::Relaxed, Tracked(&mut *view), Tracked(&mut *cursors));
         assert(initial_read.1.order == Ordering::Relaxed);
         loop
-            invariant order matches Ordering::SeqCst || order matches Ordering::Release,
+            invariant
+                view@.contains(old(view)@),
+                *cursors == *old(cursors), self.key().ready(*cursors, view@),
+                order matches Ordering::SeqCst || order matches Ordering::Release,
         {
             let previous = f64::from_bits(encoding);
             let stored = binary64::add(previous, value);
             let next = stored.to_bits();
             let ghost before_exchange = view@;
             let (outcome, Ghost(exchange)) = self.bits.compare_exchange::<true>(
-                encoding, next, order, Ordering::Relaxed, Tracked(&mut *view),
+                encoding, next, order, Ordering::Relaxed, Tracked(&mut *view), Tracked(&mut *cursors),
             );
             match outcome {
                 Ok(_) => return (previous, Ghost(FloatAddWitness { previous, stored, before_exchange, exchange })),
@@ -740,11 +940,17 @@ impl AtomicDouble {
         update: F,
         load_order: Ordering,
         Tracked(view): Tracked<&mut ViewSeen>,
+        Tracked(cursors): Tracked<&mut WordCursors<u64>>,
     ) -> ((previous, next, receipt): (f64, f64, Ghost<FloatCallbackWitness<F>>))
         requires
+            self.key().ready(*old(cursors), old(view)@),
             load_order matches Ordering::Acquire || load_order matches Ordering::SeqCst,
             forall|seen: f64| #[trigger] call_requires(update, (seen,)),
         ensures
+            final(view)@.contains(old(view)@),
+            self.key().ready(*final(cursors), final(view)@),
+            self.key().observed(*old(cursors), receipt@.previous.to_bits_spec()),
+            self.key().wrote(*old(cursors), *final(cursors), receipt@.next.to_bits_spec()),
             receipt@.attempts.len() > 0,
             retry_chain(receipt@.attempts, self.location(), |value: f64| value.to_bits_spec(), |input: f64, output: f64| call_ensures(update, (input,), output),
                 load_order, Ordering::SeqCst, WEAK, old(view)@, final(view)@),
@@ -775,6 +981,8 @@ impl AtomicDouble {
         loop
             invariant
                 entry == old(view)@,
+                view@.contains(old(view)@),
+                *cursors == *old(cursors), self.key().ready(*cursors, view@),
                 callable == update,
                 retry_chain(attempts, self.location(), |value: f64| value.to_bits_spec(), |input: f64, output: f64| call_ensures(update, (input,), output),
                     load_order, Ordering::SeqCst, WEAK, entry, view@),
@@ -783,13 +991,13 @@ impl AtomicDouble {
                 forall|seen: f64| #[trigger] call_requires(update, (seen,)),
         {
             let ghost before_load = view@;
-            let (word, Ghost(load)) = self.bits.load(load_order, Tracked(&mut *view));
+            let (word, Ghost(load)) = self.bits.load(load_order, Tracked(&mut *view), Tracked(&mut *cursors));
             let previous = f64::from_bits(word);
             let ghost callback = callable;
             let next = callable(previous);
             let ghost before_exchange = view@;
             let (outcome, Ghost(exchange)) = self.bits.compare_exchange::<WEAK>(
-                word, next.to_bits(), Ordering::SeqCst, Ordering::SeqCst, Tracked(&mut *view),
+                word, next.to_bits(), Ordering::SeqCst, Ordering::SeqCst, Tracked(&mut *view), Tracked(&mut *cursors),
             );
             proof {
                 let attempt = RetryAttempt {
@@ -818,11 +1026,17 @@ impl AtomicDouble {
         value: f64, update: F,
         load_order: Ordering,
         Tracked(view): Tracked<&mut ViewSeen>,
+        Tracked(cursors): Tracked<&mut WordCursors<u64>>,
     ) -> ((previous, next, receipt): (f64, f64, Ghost<FloatCallbackWitness<F>>))
         requires
+            self.key().ready(*old(cursors), old(view)@),
             load_order matches Ordering::Acquire || load_order matches Ordering::SeqCst,
             forall|seen: f64| #[trigger] call_requires(update, (seen, value)),
         ensures
+            final(view)@.contains(old(view)@),
+            self.key().ready(*final(cursors), final(view)@),
+            self.key().observed(*old(cursors), receipt@.previous.to_bits_spec()),
+            self.key().wrote(*old(cursors), *final(cursors), receipt@.next.to_bits_spec()),
             receipt@.attempts.len() > 0,
             retry_chain(receipt@.attempts, self.location(), |value: f64| value.to_bits_spec(), |input: f64, output: f64| call_ensures(update, (input, value), output),
                 load_order, Ordering::SeqCst, WEAK, old(view)@, final(view)@),
@@ -853,6 +1067,8 @@ impl AtomicDouble {
         loop
             invariant
                 entry == old(view)@,
+                view@.contains(old(view)@),
+                *cursors == *old(cursors), self.key().ready(*cursors, view@),
                 callable == update,
                 retry_chain(attempts, self.location(), |value: f64| value.to_bits_spec(), |input: f64, output: f64| call_ensures(update, (input, value), output),
                     load_order, Ordering::SeqCst, WEAK, entry, view@),
@@ -861,13 +1077,13 @@ impl AtomicDouble {
                 forall|seen: f64| #[trigger] call_requires(update, (seen, value)),
         {
             let ghost before_load = view@;
-            let (word, Ghost(load)) = self.bits.load(load_order, Tracked(&mut *view));
+            let (word, Ghost(load)) = self.bits.load(load_order, Tracked(&mut *view), Tracked(&mut *cursors));
             let previous = f64::from_bits(word);
             let ghost callback = callable;
             let next = callable(previous, value);
             let ghost before_exchange = view@;
             let (outcome, Ghost(exchange)) = self.bits.compare_exchange::<WEAK>(
-                word, next.to_bits(), Ordering::SeqCst, Ordering::SeqCst, Tracked(&mut *view),
+                word, next.to_bits(), Ordering::SeqCst, Ordering::SeqCst, Tracked(&mut *view), Tracked(&mut *cursors),
             );
             proof {
                 let attempt = RetryAttempt {
@@ -892,10 +1108,11 @@ impl AtomicDouble {
 #[verus_verify]
 impl Default for AtomicDouble {
     #[verus_spec(atomic =>
-        ensures atomic.initial_bits() == 0, atomic.namespace() == 0,
+        ensures !atomic.key().ordered(), atomic.initial_bits() == 0, atomic.namespace() == 0,
     )]
     fn default() -> Self {
-        proof_with! { Ghost(0) }
+        proof_decl! { let tracked initial; }
+        proof_with! { Ghost(0), Ghost(false) => Tracked(initial) }
         Self::new(0.0)
     }
 }

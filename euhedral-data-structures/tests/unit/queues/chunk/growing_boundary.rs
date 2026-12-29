@@ -66,6 +66,7 @@ broadcast use {group_view_history, group_thread_view_axioms};
         final(life).end == 1, final(life).consumed == 0, final(life).frozen.is_none(), final(life).floor == old(life).floor,
         final(life).points[1] == old(life).points[1], final(life).empties[1] == old(life).empties[1],
         final(life).state(0) == PosState::Published, final(life).records[0].0.0.value().value() == 37,
+        final(life).message(0) matches Some(msg) && final(seen)@.contains(msg.message),
         final(life).points[0].hist().get_value(stamp@) == Some(FULL),
         sees_latest(final(life).points[0], final(seen)@, stamp@),
 )]
@@ -164,15 +165,21 @@ fn consume_before_link(slot: &TaggedSlot<u64>) {
 
 #[verus_verify]
 #[verifier::rlimit(36)]
-fn the_consumer_recycles_after_link_before_the_tail_cursor_moves(stall: bool) {
+fn the_consumer_recycles_after_link_before_the_tail_cursor_moves(
+    stall: bool,
+    finish_before_consuming: bool,
+) {
     use crate::queues::chunk::empty_slots::{
         tagged_initialization_matches, tagged_physical_cell_matches,
     };
-    use crate::queues::chunk::raw_owner::{DetachedChunk, borrow_raw};
+    use crate::queues::chunk::raw_owner::{DetachedChunk, borrow_raw, recover_raw};
+    use crate::queues::chunk::retirement::sealed::SlotRetirement;
+    use crate::queues::chunk::retirement::verus::growing::tagged_packet;
     use crate::queues::core::ProducerState;
     use crate::queues::core_config::Config;
     use crate::queues::queue_utils::{INCREMENT, rounded_power_of_two};
     use crate::queues::sp_access::{ChunkEntry, QueueWord};
+    use crate::queues::verus::growing_physical::cleanup::quiescent;
     use crate::queues::verus::sp_credit::represents;
     use vstd::arithmetic::power2::lemma_pow2_unfold;
     use vstd::arithmetic::power2::pow2;
@@ -346,6 +353,58 @@ fn the_consumer_recycles_after_link_before_the_tail_cursor_moves(stall: bool) {
         {
             proof_with! { Tracked(&mut tag), Tracked(&mut seen), Tracked(bound), Tracked(&next), Ghost(start.0) => (Tracked(published), Tracked(producer_receipt)) }
             slot.state.publish_link::<Chunk<u64>>();
+        }
+        // The final owner can recover both boxes with a pending payload
+        // in the predecessor and the LINK word still in the handoff.
+        if finish_before_consuming {
+            proof_decl! {
+                let ghost write = published.receipt();
+                assert(seen@ == write.message_view);
+                tagged_vacancy_later(slots_seq, 1, link_cell, frozen.mark@.seen, seen@);
+                ThreadView::contains_trans(seen@, before_link, guard.0.thread_view());
+                assert(life.key.index(1) == 1);
+                assert(life.valid_except_link(before_store.points[1]));
+                assert(before_store.points.contains_key(1));
+                assert(life.points.insert(1usize, before_store.points[1]) =~= before_store.points);
+                assert(life.with_link_word(Some(before_store.points[1])) == before_store);
+                assert(before_store.marks.contains_key(0));
+                assert(before_store.records.contains_key(0));
+                assert(before_store.loaned_word.is_none());
+                ThreadView::contains_trans(seen@, before_link, before_store.floor);
+                ThreadView::contains_trans(seen@, before_link, before_store.message(0).unwrap().message);
+                assert forall |p: int| #[trigger] before_store.records.contains_key(p)
+                    implies p == 0 by {
+                    assert(before_store.marks.contains_key(p));
+                };
+                let tracked handoff = Some((
+                    Ghost(before_store.points[1]), tag, (link_cell, guard), Ghost(write.timestamp),
+                ));
+                assert(quiescent(|word: u8| word == LINK, life, handoff, seen@));
+                let tracked (custody, packet) = tagged_packet(slots_seq, life, handoff, consumer_share, seen);
+                assert(custody == original);
+                assert(TaggedSlot::<u64>::items(packet).dom() =~= set![0int]);
+                assert(TaggedSlot::<u64>::items(packet)[0] == 37);
+                let tracked other = staged.into_mp_lease(next, seen);
+                let tracked dropped;
+            }
+            let mut predecessor = verus_exec_expr! {
+                unsafe { recover_raw(old_pointer, Tracked(custody), Tracked(seen)) }
+            };
+            verus_exec_expr! { predecessor.install_terminal(Tracked(packet), Tracked(seen)) };
+            {
+                proof_with! { => Tracked(dropped) }
+                predecessor.drop_slots();
+            }
+            proof! {
+                assert(dropped.dom() == set![0int]);
+                assert(dropped[0].value() == 37);
+                assert(!dropped.contains_key(1));
+                assert(predecessor.terminal_empty());
+            }
+            let _successor = verus_exec_expr! {
+                unsafe { recover_raw(new_pointer, Tracked(other), Tracked(seen)) }
+            };
+            return;
         }
         proof! {
             assert(seen@.contains(before_link));

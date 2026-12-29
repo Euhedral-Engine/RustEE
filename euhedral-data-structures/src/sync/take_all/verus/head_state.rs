@@ -6,12 +6,14 @@ use super::epoch_access::EpochAccess;
 use super::epochs::{HeadVersions, epoch_history, epoch_pointers, has_seen, versions_match};
 use super::links::{ChainLeases, chain_matches};
 use super::order::{StackOrder, StackState};
+use super::permission::Custody;
 use euhedral_weak_memory::atomic_weak::AtomicPointsTo;
 use euhedral_weak_memory::invariant::ObjectiveInvariant;
 use vstd::cell::CellId;
 use vstd::invariant::InvariantPredicate;
 use vstd::prelude::*;
 use vstd::raw_ptr::Provenance;
+use vstd::resource::Loc;
 use vstd::tokens::InstanceId;
 
 verus! {
@@ -42,23 +44,23 @@ pub open spec fn sealed_history<N>(
     ) ==> stamp == tip && sealed.is_some() && sealed.unwrap().1 == stamp && history.value(stamp).addr() == sealed_address(sealed.unwrap().0)
 }
 
-pub type HeadKey<N> = (CellId, InstanceId, InstanceId, InstanceId, Ghost<*mut N>);
-pub type EpochState = ((EpochAccess::publication, EpochAccess::next), (EpochAccess::active, EpochAccess::frozen));
+pub type HeadKey<N> = (CellId, InstanceId, InstanceId, InstanceId, Ghost<*mut N>, Loc);
+pub type EpochState = ((EpochAccess::publication, EpochAccess::next), ((EpochAccess::active, EpochAccess::frozen), EpochAccess::pending));
 pub type HeadState<N> = (
     (
         AtomicPointsTo<*mut N>,
         ((StackOrder::current, (StackOrder::outstanding, StackOrder::next_seal)), (HeadVersions::written, (EpochState, Ghost<HeadFacts<N>>))),
     ),
-    ChainLeases<N>,
+    (ChainLeases<N>, Custody),
 );
 
 pub type HeadInvariant<N> = ObjectiveInvariant<HeadKey<N>, HeadState<N>, HeadPredicate>;
 pub struct HeadPredicate;
 
-impl<N> InvariantPredicate<HeadKey<N>, HeadState<N>> for HeadPredicate {
+impl<N: super::Linked> InvariantPredicate<HeadKey<N>, HeadState<N>> for HeadPredicate {
     open spec fn inv(key: HeadKey<N>, state: HeadState<N>) -> bool {
-        let ((atomic, ((order, (offers, next_seal)), (versions, (epoch_state, facts)))), leases) = state;
-        let ((publication, next), (active, frozen)) = epoch_state;
+        let ((atomic, ((order, (offers, next_seal)), (versions, (epoch_state, facts)))), (leases, (authority, reset_owner))) = state;
+        let ((publication, next), ((active, frozen), pending)) = epoch_state;
         let epoch = publication.value();
         let current = order.value();
         let hist = atomic.hist();
@@ -72,11 +74,34 @@ impl<N> InvariantPredicate<HeadKey<N>, HeadState<N>> for HeadPredicate {
         &&& key.3 == next.instance_id()
         &&& key.3 == active.instance_id()
         &&& key.3 == frozen.instance_id()
+        &&& key.3 == pending.instance_id()
+        &&& pending.value() == offers.value().len()
         &&& frozen.value().is_some() ==> {
             &&& frozen.value().unwrap().0 == facts@.tip
             &&& has_seen(atomic, frozen.value().unwrap().1, facts@.tip)
             &&& offers.value().is_empty()
             &&& (current.sealed.is_some() || current.pushed.len() == 0)
+        }
+        &&& key.5 == authority.id()
+        &&& authority@.epoch_id == key.3
+        &&& authority@.publication == epoch
+        &&& authority@.frozen == frozen.value().is_some()
+        &&& authority@.frozen == reset_owner.is_some()
+        &&& reset_owner.is_some() ==> {
+            let (owner, (issued, free)) = reset_owner.unwrap();
+            &&& owner.id() == key.5
+            &&& owner@ == authority@
+            &&& issued.instance_id() == key.3
+            &&& issued.value() == 2
+            &&& free.instance_id() == key.3
+            &&& free.count() == 2
+        }
+        &&& authority@.solo.is_some() ==> {
+            let solo = authority@.solo.unwrap();
+            &&& solo.order == current
+            &&& solo.tip == facts@.tip
+            &&& active.value().subset_of(solo.users())
+            &&& solo.pending == offers.value()
         }
         &&& key.4@.addr() == 0
         &&& current.generation == epoch.generation
@@ -89,14 +114,19 @@ impl<N> InvariantPredicate<HeadKey<N>, HeadState<N>> for HeadPredicate {
         &&& facts@.pointers.dom() =~= current.pushed.to_set()
         &&& pointer_origins(facts@.pointers, current.origins)
         &&& forall|address: usize| #[trigger] leases.dom().contains(address)
-            ==> current.linked.contains(leases[address].0@.cell)
+            ==> {
+                &&& current.linked.contains(leases[address].0@.cell)
+                &&& current.fields.dom().contains(address)
+                &&& current.fields[address] == leases[address].0@.cell
+            }
         &&& if current.sealed.is_some() {
             leases.dom().is_empty()
         } else {
             chain_matches(leases, current.pushed, facts@.pointers, key.4@, hist.thread_view(facts@.tip))
         }
         &&& if current.sealed.is_some() {
-            top.addr() == sealed_address(current.sealed.unwrap().0)
+            &&& top.addr() == sealed_address(current.sealed.unwrap().0)
+            &&& current.sealed.unwrap().1 == facts@.tip
         } else if current.pushed.len() == 0 {
             top == key.4@
         } else {

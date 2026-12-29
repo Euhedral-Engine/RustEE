@@ -2,6 +2,8 @@
 //! Repeating a cohort push with the same physical slot and the link left by each attempt.
 
 #[cfg(verus_keep_ghost)]
+use super::super::cohort_admission::progress::{Flights, retries as count_retries};
+#[cfg(verus_keep_ghost)]
 use super::super::dispatch::SlotCustody;
 #[cfg(verus_keep_ghost)]
 use super::super::tagged::tag;
@@ -88,12 +90,13 @@ impl BankedLifo {
             input.0.attached_to(self.attachment(), slot as nat, head.actor_ordinal(), old(view)@),
         ensures
             final(view)@.contains(result@.1@), result@.1@.contains(old(view)@),
-            old(access).advanced(*final(access), head.fast.tagged.actor_registration().1,
-                old(access).count(head.fast.tagged.actor_registration().1) + 1),
+            old(access).advanced(*final(access), head.fast.tagged.actor_registration().1, 1int),
+            old(access).installed(*final(access), head.fast.tagged.actor_registration().1, slot),
             self.push_retries(head, slot, input, old(view)@, result@.0@, result@.2@, result@.1@),
             self.holds_slot(slot, result@.2@, ActorPhase::Reserved(slot), result@.1@),
             result@.2@.0.attached_to(self.attachment(), slot as nat, head.actor_ordinal(), result@.1@),
             result@.2@.1 == input.1,
+            self.bounds_delays(head, result@.3.history, result@.0@.len()),
             result@.3.witnessed(self, head, slot, result@.2@, result@.1@, final(view)@, true),
     )]
     #[allow(
@@ -108,6 +111,7 @@ impl BankedLifo {
             let ghost entered = view@;
             let ghost original = input;
             let tracked mut held = input;
+            let tracked mut prefix: Flights = (Map::tracked_empty(), None);
             let ghost mut retries: PushHistory<'a> = Seq::empty();
         }
         let node = &self.links[slot as usize];
@@ -125,6 +129,7 @@ impl BankedLifo {
                 self.holds_slot(slot, held, ActorPhase::Reserved(slot), view@),
                 held.0.attached_to(self.attachment(), slot as nat, head.actor_ordinal(), view@),
                 held.1 == original.1,
+                self.ordered_prefix(head, prefix), count_retries(prefix) == retries.len(),
                 self.push_retries(head, slot, original, entered, retries, held, view@),
         ))]
         loop {
@@ -135,7 +140,7 @@ impl BankedLifo {
             }
             let pushed = {
                 proof_with! { Tracked(&mut *view), Tracked(ready), Tracked(cohort), Tracked(mark),
-                Tracked(roster), Tracked(held), Ghost(link_ns), Tracked(&mut *access) => Tracked(attempt) }
+                Tracked(roster), Tracked(held), Ghost(link_ns), Tracked(&mut *access), Tracked(&prefix) => Tracked(attempt) }
                 self.try_push_cohort(head, node, slot)
             };
             if pushed {
@@ -149,6 +154,7 @@ impl BankedLifo {
                 head.initial_epoch.forward_initial(before, view@);
                 self.append_push_retry(head, slot, original, entered, retries, prior, before, attempt, view@);
                 retries = retries.push((before, prior, attempt));
+                prefix = self.record_delay(head, prefix, attempt.delay.tracked_unwrap());
                 held = attempt.retry.tracked_unwrap();
             }
         }

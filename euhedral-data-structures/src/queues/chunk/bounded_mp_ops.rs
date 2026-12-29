@@ -1,6 +1,7 @@
 // verus: proven
 //! Verified slot publish, observe, and clear operations for bounded multi-producer queues.
 
+use crate::queues::QueueWrite;
 use core::ptr;
 use core::sync::atomic::Ordering;
 use euhedral_weak_memory::thread_view::ViewSeen;
@@ -65,14 +66,19 @@ pub(in crate::queues) trait BoundedMpSlot<T>: SlotStorage<T> {
         Tracked(access): Tracked<&BoundedMpAccess<T, Self>>,
         Tracked(claim): Tracked<ClaimReceipt<T, Self>>,
         Tracked(view): Tracked<&mut ViewSeen>,
-    ) -> (res: Ghost<Reservation<T>>)
+        Tracked(writer): Tracked<&mut QueueWrite>,
+    ) -> (res: Tracked<Reservation<T>>)
         requires
+            old(writer).id() == access.credential_id(), old(writer).claimed(claim.position),
+            old(writer).visible(old(view)@),
             claim.valid(access, item, old(view)@),
             access.key().life_key.index(claim.position) < access.slots().len(),
             *self == access.slots()[access.key().life_key.index(claim.position) as int],
         ensures
             final(view)@.contains(old(view)@),
             res@.transfers(access.ledger_id(), access.queue_id(), access.capacity(), claim.occ),
+            res@.before.tail() == claim.position,
+            old(writer).published(final(writer), final(view)@),
         opens_invariants any
         no_unwind;
 
@@ -116,6 +122,7 @@ pub(in crate::queues) trait BoundedMpSlot<T>: SlotStorage<T> {
             out.0.is_none() == out.4@.is_some(),
             out.0 matches Some(word) ==> {
                 &&& final(reader)@.loaned()
+                &&& read_cred.within_tail(old(reader)@.ticket + 1)
                 &&& final(reader)@.seen == final(view)@
                 &&& out.1@.unwrap().valid(access, *final(reader))
                 &&& out.1@.unwrap().word == word
@@ -138,6 +145,7 @@ pub(in crate::queues) trait BoundedMpSlot<T>: SlotStorage<T> {
                     &&& window_snap_valid(out.4@.unwrap(), access.key().win_log)
                     &&& out.4@.unwrap().1@ == stopped
                     &&& empty_read.position == old(reader)@.ticket
+                    &&& read_cred.visible(old(view)@) ==> read_cred.exhausted(empty_read.position)
                     &&& empty_read.slot_index == access.key().life_key.index(old(reader)@.ticket)
                     &&& empty_read.witnesses_empty(self.link_location(), Self::link_vacancy())
                     &&& empty_read.front_published_stamp.is_none() == stopped.blocks_read()
@@ -185,6 +193,7 @@ pub(in crate::queues) trait BoundedMpSlot<T>: SlotStorage<T> {
             prev_snap.1@.producers_advance(out.1@.before),
             out.1@.item() == loan.occ,
             out.3@.occurrence() == loan.occ,
+            out.3@.removed_at(access.ledger_id(), out.1@.before.head),
             out.0 == loan.occ.value,
             window_snap_valid(out.2@, access.key().win_log),
             out.2@.1@ == out.1@.after,
@@ -205,14 +214,19 @@ impl<T> TaggedSlot<T> {
         Tracked(access): Tracked<&BoundedMpAccess<T, TaggedSlot<T>>>,
         Tracked(claim): Tracked<ClaimReceipt<T, TaggedSlot<T>>>,
         Tracked(view): Tracked<&mut ViewSeen>,
-    ) -> (res: Ghost<Reservation<T>>)
+        Tracked(writer): Tracked<&mut QueueWrite>,
+    ) -> (res: Tracked<Reservation<T>>)
         requires
+            old(writer).id() == access.credential_id(), old(writer).claimed(claim.position),
+            old(writer).visible(old(view)@),
             claim.valid(access, item, old(view)@),
             access.key().life_key.index(claim.position) < access.slots().len(),
             *self == access.slots()[access.key().life_key.index(claim.position) as int],
         ensures
             final(view)@.contains(old(view)@),
             res@.transfers(access.ledger_id(), access.queue_id(), access.capacity(), claim.occ),
+            res@.before.tail() == claim.position,
+            old(writer).published(final(writer), final(view)@),
         opens_invariants [access.namespace()]
         no_unwind
     {
@@ -233,8 +247,11 @@ impl<T> TaggedSlot<T> {
             ThreadView::contains_trans(after_stage, orig_view, claim_proof.slot_right.mark@.seen);
             ThreadView::contains_trans(after_stage, orig_view, claim_proof.slot_right.mark@.granted);
             ThreadView::contains_trans(after_stage, orig_view, access.base_view());
+            if let Some(frontier) = writer.progress() {
+                ThreadView::contains_trans(after_stage, orig_view, frontier.seen);
+            }
         }
-        let ghost res_out: Reservation<T>;
+        let tracked res_out: Reservation<T>;
         let tracked inv = access.inner_invariant();
         let atomic = self.state.raw_atomic();
         open_atomic_invariant!(inv.inner() => opt_state => {
@@ -254,14 +271,14 @@ impl<T> TaggedSlot<T> {
                 );
                 let tracked (new_state, res) = access.finish_publish_proof(
                     rest, life, before, before_parts, claim_proof, parts, point,
-                    FULL, store, start, view@,
+                    FULL, store, start, view@, writer, *view,
                 );
-                res_out = res@;
+                res_out = res;
                 opt_state = Some(new_state);
             }
         });
         proof { ThreadView::contains_trans(view@, after_stage, orig_view); }
-        Ghost(res_out)
+        Tracked(res_out)
     }
 
     /// Takes and clears a tagged front slot opening only `access.namespace()`.
@@ -304,6 +321,7 @@ impl<T> TaggedSlot<T> {
             prev_snap.1@.producers_advance(out.1@.before),
             out.1@.item() == loan.occ,
             out.3@.occurrence() == loan.occ,
+            out.3@.removed_at(access.ledger_id(), out.1@.before.head),
             out.0 == loan.occ.value,
             window_snap_valid(out.2@, access.key().win_log),
             out.2@.1@ == out.1@.after,
@@ -381,9 +399,10 @@ impl<T> BoundedMpSlot<T> for TaggedSlot<T> {
         _access: Tracked<&BoundedMpAccess<T, TaggedSlot<T>>>,
         _claim: Tracked<ClaimReceipt<T, TaggedSlot<T>>>,
         _view: Tracked<&mut ViewSeen>,
-    ) -> Ghost<Reservation<T>> {
+        _writer: Tracked<&mut QueueWrite>,
+    ) -> Tracked<Reservation<T>> {
         // SAFETY: `claim` grants exclusive publish custody for this slot.
-        unsafe { self.publish_bounded_mp_in(item, _access, _claim, _view) }
+        unsafe { self.publish_bounded_mp_in(item, _access, _claim, _view, _writer) }
     }
 
     #[inline(always)]
@@ -471,10 +490,12 @@ impl<T: CompactPointer> BoundedMpSlot<T> for PointerSlot<T> {
         _access: Tracked<&BoundedMpAccess<T, PointerSlot<T>>>,
         _claim: Tracked<ClaimReceipt<T, PointerSlot<T>>>,
         _view: Tracked<&mut ViewSeen>,
-    ) -> Ghost<Reservation<T>> {
+        _writer: Tracked<&mut QueueWrite>,
+    ) -> Tracked<Reservation<T>> {
         proof_decl! {
             let tracked access = _access.get();
             let tracked claim = _claim.get();
+            let tracked writer = _writer.get();
             let tracked view = _view.get();
             access.expose_key();
             let ghost orig_view = view@;
@@ -492,7 +513,10 @@ impl<T: CompactPointer> BoundedMpSlot<T> for PointerSlot<T> {
             ThreadView::contains_trans(after_stage, orig_view, claim_proof.slot_right.mark@.seen);
             ThreadView::contains_trans(after_stage, orig_view, claim_proof.slot_right.mark@.granted);
             ThreadView::contains_trans(after_stage, orig_view, access.base_view());
-            let ghost res_out: Reservation<T>;
+            if let Some(frontier) = writer.progress() {
+                ThreadView::contains_trans(after_stage, orig_view, frontier.seen);
+            }
+            let tracked res_out: Reservation<T>;
             let tracked inv = access.inner_invariant();
         }
         verus_exec_expr! {{
@@ -514,14 +538,14 @@ impl<T: CompactPointer> BoundedMpSlot<T> for PointerSlot<T> {
                     );
                     let tracked (new_state, res) = access.finish_publish_proof(
                         rest, life, before, before_parts, claim_proof, parts, point,
-                        raw, store, start, view@,
+                        raw, store, start, view@, writer, *view,
                     );
-                    res_out = res@;
+                    res_out = res;
                     opt_state = Some(new_state);
                 }
             });
             proof { ThreadView::contains_trans(view@, after_stage, orig_view); }
-            Ghost(res_out)
+            Tracked(res_out)
         }}
     }
 

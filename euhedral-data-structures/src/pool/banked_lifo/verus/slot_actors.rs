@@ -1,6 +1,7 @@
 // verus: proven
 //! Affine actor permits for bounded pool operations.
 
+use euhedral_weak_memory::thread_view::ThreadView;
 use verus_state_machines_macros::tokenized_state_machine;
 use vstd::prelude::*;
 use vstd::tokens::InstanceId;
@@ -22,16 +23,189 @@ euhedral_weak_memory::objective_tokens!(slot_actors {
     parked,
     heads,
     private_count,
-    shared_access
+    shared_access,
+    group,
+    workers,
+    orders,
+    private_order,
+    last_seen,
+    joined_order,
+    closures,
+    custodians
 });
 
 verus! {
+
+/// Last authenticated order seen by a participant in a scoped exchange.
+/// The revision counts commits to the available orders, across all classes.
+/// Each participant counts only its own operations, including across handoffs.
+pub ghost struct OrderObservation {
+    pub edits: nat,
+    pub revision: nat,
+    /// Revision at the edit or a later check made while holding the removed link.
+    pub checked: nat,
+    pub orders: Map<nat, Seq<u32>>,
+    pub prior: Map<nat, Seq<u32>>,
+    pub author: nat,
+}
+
+pub type OrderLog = Map<nat, (nat, Map<nat, Seq<u32>>, Map<nat, Seq<u32>>)>;
+
+impl OrderObservation {
+    pub open spec fn current(self, revision: nat, log: OrderLog) -> bool {
+        &&& self.revision <= self.checked <= revision
+        &&& log.dom().contains(self.revision)
+        &&& log[self.revision] == (self.author, self.prior, self.orders)
+        &&& self.revision > 0 ==> log[(self.revision - 1) as nat].2 == self.prior
+    }
+
+    pub open spec fn compatible(self, other: Self) -> bool {
+        &&& self.revision == other.revision ==> self.author == other.author && self.orders == other.orders
+        &&& self.revision + 1 == other.revision ==> self.orders == other.prior
+        &&& other.revision + 1 == self.revision ==> other.orders == self.prior
+    }
+
+    pub open spec fn fork(self) -> Self {
+        Self { edits: 0, ..self }
+    }
+
+    pub open spec fn join(self, other: Self) -> Self {
+        let latest = if self.revision > other.revision { self } else { other };
+        Self { edits: self.edits + other.edits, ..latest }
+    }
+
+    pub open spec fn after(self, other: Self) -> Self {
+        Self { edits: self.edits, ..other }
+    }
+
+    /// A pop reserves one available entry. The physical tip can change
+    /// before a cohort member removes it. A drain takes the whole suffix.
+    pub open spec fn withdrawn(self, next: Self, head: nat, count: nat, author: nat) -> bool {
+        &&& self.edits + 1 == next.edits
+        &&& self.checked < next.revision <= next.checked
+        &&& self.revision < next.revision
+        &&& next.author == author
+        &&& self.revision + 1 == next.revision ==> next.prior == self.orders
+        &&& next.prior.dom().contains(head)
+        &&& next.orders == next.prior.insert(head, next.orders[head])
+        &&& next.prior[head].len() == next.orders[head].len() + count
+        &&& count == 1 ==> next.orders[head] == next.prior[head].drop_first()
+    }
+
+    pub open spec fn installed(self, next: Self, head: nat, slot: u32, author: nat) -> bool {
+        &&& self.edits + 1 == next.edits
+        &&& self.checked < next.revision <= next.checked
+        &&& self.revision < next.revision
+        &&& next.author == author
+        &&& self.revision + 1 == next.revision ==> next.prior == self.orders
+        &&& !next.prior[head].contains(slot)
+        &&& next.orders == next.prior.insert(head, next.orders[head])
+        &&& next.orders[head].len() == next.prior[head].len() + 1
+        &&& next.orders[head].drop_first() == next.prior[head]
+    }
+}
+
+pub open spec fn edit_count(views: Map<nat, OrderObservation>, n: nat) -> nat
+    decreases n,
+{
+    if n == 0 { 0 } else {
+        let i = (n - 1) as nat;
+        edit_count(views, i) + views[i].edits
+    }
+}
+
+proof fn edit_prefix(a: Map<nat, OrderObservation>, b: Map<nat, OrderObservation>, n: nat)
+    requires forall|i: nat| i < n ==> #[trigger] a[i] == b[i],
+    ensures edit_count(a, n) == edit_count(b, n),
+    decreases n,
+{
+    if n > 0 {
+        let i = (n - 1) as nat;
+        assert(a[i] == b[i]);
+        edit_prefix(a, b, i);
+    }
+}
+
+proof fn edit_changed(a: Map<nat, OrderObservation>, i: nat, v: OrderObservation, n: nat)
+    requires i < n,
+    ensures edit_count(a.insert(i, v), n) + a[i].edits == edit_count(a, n) + v.edits,
+    decreases n,
+{
+    let last = (n - 1) as nat;
+    if last == i {
+        edit_prefix(a, a.insert(i, v), last);
+    } else {
+        edit_changed(a, i, v, last);
+    }
+}
+
+pub type Balance<K> = spec_fn(K) -> int;
+
+pub open spec fn total<K>(workers: Map<nat, Balance<K>>, n: nat, key: K) -> int
+    decreases n,
+{
+    if n == 0 { 0 } else {
+        let i = (n - 1) as nat;
+        total(workers, i, key) + workers[i](key)
+    }
+}
+
+/// Only participant rights in the active prefix contribute.
+pub proof fn total_prefix<K>(
+    left: Map<nat, Balance<K>>, right: Map<nat, Balance<K>>, n: nat, key: K,
+)
+    requires forall|i: nat| i < n ==> #[trigger] left[i](key) == right[i](key),
+    ensures total(left, n, key) == total(right, n, key),
+    decreases n,
+{
+    if n != 0 {
+        let i = (n - 1) as nat;
+        assert(left[i](key) == right[i](key));
+        total_prefix(left, right, i, key);
+    }
+}
+
+pub proof fn total_changed<K>(
+    before: Map<nat, Balance<K>>, n: nat, worker: nat, after: Balance<K>, key: K,
+)
+    requires worker < n,
+    ensures
+        total(before.insert(worker, after), n, key)
+            == total(before, n, key) + after(key) - before[worker](key),
+    decreases n,
+{
+    let i = (n - 1) as nat;
+    if worker == i {
+        total_prefix(before, before.insert(worker, after), i, key);
+    } else {
+        total_changed(before, i, worker, after, key);
+    }
+}
+
+pub open spec fn adjust<K>(balance: Balance<K>, target: K, change: int) -> Balance<K> {
+    |key: K| if key == target { balance(key) + change } else { balance(key) }
+}
+
+pub open spec fn add<K>(base: Balance<K>, delta: Balance<K>) -> Balance<K> {
+    |key: K| base(key) + delta(key)
+}
+
+/// The last member keeps its position until the selector leaves this root.
+pub ghost struct ClosingRole {
+    pub clock: (nat, ThreadView),
+    pub head: nat,
+    pub actor: nat,
+    pub publication: (InstanceId, nat),
+    pub index: usize,
+    pub member: MemberKey,
+}
 
 pub ghost enum ActorPhase {
     Outside(u32),
     Reserved(u32),
     Available(nat),
     Enrolled(MemberKey),
+    Closing(ClosingRole),
     /// A member whose record was exchanged for an epoch pin: it holds no counted record.
     Direct(MemberKey),
     Detached(nat, InstanceId, nat),
@@ -102,7 +276,21 @@ impl ActorPhase {
     }
 
     pub open spec fn can_pay_debt(self) -> bool {
-        matches!(self, Self::Reserved(_) | Self::Enrolled(_) | Self::Direct(_) | Self::Detached(_, _, _))
+        matches!(self, Self::Reserved(_) | Self::Enrolled(_) | Self::Closing(_) | Self::Direct(_) | Self::Detached(_, _, _))
+    }
+
+    pub open spec fn enrolled_as(self, key: MemberKey) -> bool {
+        match self {
+            Self::Closing(role) => role.member == key,
+            _ => self == Self::for_member(key),
+        }
+    }
+
+    pub open spec fn may_pay(self, publication: (InstanceId, nat)) -> bool {
+        match self {
+            Self::Closing(role) => role.publication == publication,
+            _ => self.can_pay_debt(),
+        }
     }
 
     pub open spec fn can_hold_pin(self) -> bool {
@@ -112,7 +300,7 @@ impl ActorPhase {
     pub open spec fn in_range(self, capacity: u32) -> bool {
         match self {
             Self::Outside(slot) | Self::Reserved(slot) | Self::Returning(slot) => slot < capacity,
-            Self::Available(_) | Self::Enrolled(_) | Self::Direct(_) | Self::Detached(_, _, _) => true,
+            Self::Available(_) | Self::Enrolled(_) | Self::Closing(_) | Self::Direct(_) | Self::Detached(_, _, _) => true,
         }
     }
 }
@@ -140,12 +328,30 @@ tokenized_state_machine! {
             pub head_count: nat,
             #[sharding(map)]
             pub heads: Map<nat, HeadRosterValue>,
+            #[sharding(map)]
+            pub closures: Map<nat, Option<ClosingRole>>,
+            #[sharding(map)]
+            pub custodians: Map<nat, ClosingRole>,
             #[sharding(variable)]
             pub raw_lanes: Map<nat, RawLane>,
             #[sharding(option)]
             pub private_count: Option<Map<nat, nat>>,
             #[sharding(persistent_map)]
             pub shared_access: Map<(), ()>,
+            #[sharding(option)]
+            pub group: Option<(nat, Balance<nat>)>,
+            #[sharding(map)]
+            pub workers: Map<nat, Balance<nat>>,
+            #[sharding(map)]
+            pub orders: Map<nat, Seq<u32>>,
+            #[sharding(option)]
+            pub private_order: Option<Map<nat, Seq<u32>>>,
+            #[sharding(map)]
+            pub last_seen: Map<nat, OrderObservation>,
+            #[sharding(option)]
+            pub joined_order: Option<OrderObservation>,
+            #[sharding(not_tokenized)]
+            pub order_log: OrderLog,
         }
 
         #[invariant]
@@ -169,6 +375,7 @@ tokenized_state_machine! {
             &&& forall|actor: nat| #[trigger] self.actors.dom().contains(actor) ==> {
                 &&& self.suspended.contains(actor) ==> (self.actors[actor] is Reserved)
                 &&& self.direct_rights.contains(actor) == match self.actors[actor] {
+                    ActorPhase::Closing(role) => matches!(role.member.member, MemberId::Pop(_)),
                     ActorPhase::Enrolled(key) | ActorPhase::Direct(key) => matches!(key.member, MemberId::Pop(_)),
                     _ => self.suspended.contains(actor),
                 }
@@ -200,10 +407,10 @@ tokenized_state_machine! {
             &&& self.enrolled.dom().subset_of(self.actors.dom())
             &&& forall|id: nat| #[trigger] self.actors.dom().contains(id) ==> {
                 &&& self.enrolled.dom().contains(id) == match self.actors[id] {
-                    ActorPhase::Enrolled(_) => true,
+                    ActorPhase::Enrolled(_) | ActorPhase::Closing(_) => true,
                     _ => false,
                 }
-                &&& self.enrolled.dom().contains(id) ==> self.actors[id] == ActorPhase::for_member(self.enrolled[id])
+                &&& self.enrolled.dom().contains(id) ==> self.actors[id].enrolled_as(self.enrolled[id])
             }
         }
 
@@ -217,9 +424,47 @@ tokenized_state_machine! {
             }
         }
 
+        pub open spec fn revision(self) -> nat {
+            self.joined_order.unwrap().edits + edit_count(self.last_seen, self.group.unwrap().0)
+        }
+
+        #[invariant]
+        pub fn observations(&self) -> bool {
+            &&& self.joined_order.is_some() == self.group.is_some()
+            &&& self.last_seen.dom() == self.workers.dom()
+            &&& self.group.is_some() ==> {
+                &&& self.joined_order.unwrap().revision == self.revision() || exists|i: nat|
+                    #[trigger] self.last_seen.dom().contains(i) && self.last_seen[i].revision == self.revision()
+                &&& self.order_log.dom().contains(self.revision())
+                &&& self.order_log[self.revision()].2 == self.orders
+                &&& self.joined_order.unwrap().current(self.revision(), self.order_log)
+                &&& forall|i: nat| #[trigger] self.last_seen.dom().contains(i)
+                    ==> self.last_seen[i].current(self.revision(), self.order_log)
+            }
+        }
+
+        #[invariant]
+        pub fn private_order_matches(&self) -> bool {
+            &&& self.private_order.is_some() == self.private_count.is_some()
+            &&& self.private_order.is_some() ==> self.private_order.unwrap() == self.orders
+        }
+
         #[invariant]
         pub fn access_mode(&self) -> bool {
-            self.private_count.is_some() == !self.shared_access.dom().contains(())
+            &&& self.private_count.is_some() == (!self.shared_access.dom().contains(()) && self.group.is_none())
+            &&& self.group.is_some() ==> !self.shared_access.dom().contains(())
+        }
+
+        #[invariant]
+        pub fn scoped_counts(&self) -> bool {
+            if self.group.is_some() {
+                let (n, base) = self.group.unwrap();
+                &&& self.workers.dom() == Set::<nat>::range(0, n)
+                &&& forall|head: nat| head < self.head_count ==>
+                    base(head) + total(self.workers, n, head) == (#[trigger] self.heads[head]).members.len()
+            } else {
+                self.workers.dom().is_empty()
+            }
         }
 
         #[invariant]
@@ -237,6 +482,8 @@ tokenized_state_machine! {
                 init head_count = head_count;
                 init heads = Map::new(Set::<nat>::range(0, head_count), |_head: nat| HeadRosterValue::unbound());
                 init capacity = capacity;
+                init closures = Map::empty();
+                init custodians = Map::empty();
                 init parked = Map::empty();
                 init enrolled = Map::empty();
                 init actors = Map::new(Set::<nat>::range(0, capacity as nat), |actor: nat| ActorPhase::Outside(actor as u32));
@@ -246,6 +493,13 @@ tokenized_state_machine! {
                 init suspended = Set::empty();
                 init private_count = Some(Map::new(Set::<nat>::range(0, head_count), |_head: nat| 0nat));
                 init shared_access = Map::empty();
+                init group = None;
+                init workers = Map::empty();
+                init last_seen = Map::empty();
+                init joined_order = None;
+                init order_log = Map::empty();
+                init orders = Map::new(Set::<nat>::range(0, head_count), |_head: nat| Seq::empty());
+                init private_order = Some(Map::new(Set::<nat>::range(0, head_count), |_head: nat| Seq::empty()));
             }
         }
 
@@ -260,14 +514,316 @@ tokenized_state_machine! {
             bind_head(head: nat, selector: InstanceId) {
                 remove heads -= [head => HeadRosterValue::unbound()];
                 add heads += [head => HeadRosterValue::bound(selector, Set::empty())];
+                add closures += [head => None];
+            }
+        }
+
+        #[invariant]
+        pub fn closure_custody(&self) -> bool {
+            &&& self.custodians.dom().subset_of(self.closures.dom())
+            &&& self.closures.dom().subset_of(self.heads.dom())
+            &&& forall|head: nat| #[trigger] self.closures.dom().contains(head) ==> {
+                &&& self.heads[head].selector.is_some()
+                &&& self.closures[head] == self.custodians.get(head)
+                &&& self.closures[head].is_some() ==> {
+                    let role = self.closures[head].unwrap();
+                    &&& role.head == head
+                    &&& self.actors.get(role.actor) == Some(ActorPhase::Closing(role))
+                }
+            }
+        }
+
+        transition! {
+            appoint(role: ClosingRole) {
+                remove closures -= [role.head => None];
+                add closures += [role.head => Some(role)];
+                add custodians += [role.head => role];
+                remove actors -= [role.actor => ActorPhase::for_member(role.member)];
+                add actors += [role.actor => ActorPhase::Closing(role)];
+            }
+        }
+
+        transition! {
+            vacate(role: ClosingRole) {
+                remove closures -= [role.head => Some(role)];
+                add closures += [role.head => None];
+                remove custodians -= [role.head => role];
+            }
+        }
+
+        transition! {
+            resume(role: ClosingRole, current: Option<ClosingRole>) {
+                have closures >= [role.head => current];
+                require(current != Some(role));
+                remove actors -= [role.actor => ActorPhase::Closing(role)];
+                add actors += [role.actor => ActorPhase::for_member(role.member)];
+            }
+        }
+
+        property! {
+            registered_closer(head: nat, current: Option<ClosingRole>, role: ClosingRole) {
+                have closures >= [head => current];
+                have custodians >= [head => role];
+                assert(current == Some(role));
+            }
+        }
+
+        property! {
+            custodian_scope(role: ClosingRole) {
+                have custodians >= [role.head => role];
+                assert(role.actor < pre.capacity);
+                assert(!pre.parked.dom().contains(role.actor));
+                assert(pre.enrolled.get(role.actor) == Some(role.member));
+                assert(!pre.raw_lanes.dom().contains(role.actor));
+            }
+        }
+
+        property! {
+            same_custodian(left: ClosingRole, right: ClosingRole) {
+                have custodians >= [left.head => left];
+                have custodians >= [right.head => right];
+                require(left.actor == right.actor);
+                assert(left == right);
+            }
+        }
+
+        property! {
+            custodian_phase(role: ClosingRole, phase: ActorPhase) {
+                have custodians >= [role.head => role];
+                have actors >= [role.actor => phase];
+                assert(phase == ActorPhase::Closing(role));
+            }
+        }
+
+        #[inductive(appoint)]
+        fn appoint_inductive(pre: Self, post: Self, role: ClosingRole) {
+            assert(!pre.custodians.dom().contains(role.head));
+            assert(post.actors.dom() =~= pre.actors.dom());
+            assert(post.closures.dom() =~= pre.closures.dom());
+        }
+
+        #[inductive(vacate)]
+        fn vacate_inductive(pre: Self, post: Self, role: ClosingRole) {
+            assert(post.closures.dom() =~= pre.closures.dom());
+        }
+
+        #[inductive(resume)]
+        fn resume_inductive(pre: Self, post: Self, role: ClosingRole, current: Option<ClosingRole>) {
+            assert(post.actors.dom() =~= pre.actors.dom());
+            assert forall|head: nat| #[trigger] post.closures.dom().contains(head) && post.closures[head].is_some()
+                implies post.closures[head].unwrap().actor != role.actor by {
+                let other = pre.closures[head].unwrap();
+                if other.actor == role.actor {
+                    assert(pre.actors.get(role.actor) == Some(ActorPhase::Closing(other)));
+                    assert(other == role);
+                }
             }
         }
 
         transition! {
             share_access(counts: Map<nat, nat>) {
                 remove private_count -= Some(counts);
+                remove private_order -= Some(let orders);
                 add shared_access (union)= [() => ()];
             }
+        }
+
+        transition! {
+            start_scope(counts: Map<nat, nat>) {
+                remove private_count -= Some(counts);
+                remove private_order -= Some(let orders);
+                update order_log = Map::empty().insert(0nat, (0nat, orders, orders));
+                add joined_order += Some(OrderObservation { edits: 0, revision: 0, checked: 0, orders, prior: orders, author: 0 });
+                add group += Some((0nat, |key: nat| counts[key] as int));
+            }
+        }
+
+        transition! {
+            fork_scope(n: nat, base: Balance<nat>, joined: OrderObservation) {
+                have joined_order >= Some(joined);
+                remove group -= Some((n, base));
+                add group += Some((n + 1, base));
+                add workers += [n => |key: nat| 0int];
+                add last_seen += [n => joined.fork()];
+            }
+        }
+
+        transition! {
+            join_scope(n: nat, base: Balance<nat>, delta: Balance<nat>, joined: OrderObservation, seen: OrderObservation) {
+                remove last_seen -= [n => seen];
+                remove joined_order -= Some(joined);
+                assert joined.compatible(seen);
+                add joined_order += Some(joined.join(seen));
+                remove group -= Some((n + 1, base));
+                remove workers -= [n => delta];
+                add group += Some((n, add(base, delta)));
+            }
+        }
+
+        transition! {
+            finish_scope(base: Balance<nat>, joined: OrderObservation) {
+                remove joined_order -= Some(joined);
+                remove group -= Some((0nat, base));
+                birds_eye let observed = pre.orders;
+                assert joined.revision == joined.edits;
+                assert joined.checked == joined.revision;
+                assert joined.orders == observed;
+                add private_order += Some(observed);
+                add private_count += Some(Map::new(Set::<nat>::range(0, pre.head_count), |k: nat| base(k) as nat));
+            }
+        }
+
+        transition! {
+            edit_order_private(head: nat, old_order: Seq<u32>, next: Seq<u32>, known: Map<nat, Seq<u32>>) {
+                remove orders -= [head => old_order];
+                remove private_order -= Some(known);
+                assert(known.dom().contains(head) && known[head] == old_order);
+                add orders += [head => next];
+                add private_order += Some(known.insert(head, next));
+            }
+        }
+
+        transition! {
+            edit_order_shared(head: nat, old_order: Seq<u32>, next: Seq<u32>) {
+                have shared_access >= [() => ()];
+                remove orders -= [head => old_order];
+                add orders += [head => next];
+            }
+        }
+
+        transition! {
+            follow_order(i: nat, observed: OrderObservation, j: nat, newer: OrderObservation) {
+                require i != j && observed.revision <= newer.revision;
+                remove last_seen -= [i => observed];
+                have last_seen >= [j => newer];
+                add last_seen += [i => observed.after(newer)];
+            }
+        }
+
+        transition! {
+            inspect_order(head: nat, order: Seq<u32>, worker: nat, seen: OrderObservation) {
+                have orders >= [head => order];
+                remove last_seen -= [worker => seen];
+                birds_eye let r = pre.joined_order.unwrap().edits + edit_count(pre.last_seen, pre.group.unwrap().0);
+                assert seen.revision <= seen.checked <= r;
+                assert seen.revision == r ==> seen.orders.dom().contains(head) && seen.orders[head] == order;
+                add last_seen += [worker => OrderObservation { checked: r, ..seen }];
+            }
+        }
+
+        #[inductive(inspect_order)]
+        fn inspect_order_inductive(pre: Self, post: Self, head: nat, order: Seq<u32>, worker: nat, seen: OrderObservation) {
+            assert(pre.workers.dom().contains(worker));
+            assert(pre.group.is_some());
+            let v = OrderObservation { checked: pre.revision(), ..seen };
+            assert(post.last_seen =~= pre.last_seen.insert(worker, v));
+            edit_changed(pre.last_seen, worker, v, pre.group.unwrap().0);
+            assert(post.revision() == pre.revision());
+        }
+
+        transition! {
+            edit_order_scoped(head: nat, old_order: Seq<u32>, next: Seq<u32>, worker: nat, balance: Balance<nat>, seen: OrderObservation) {
+                remove last_seen -= [worker => seen];
+                have workers >= [worker => balance];
+                remove orders -= [head => old_order];
+                birds_eye let before = pre.orders;
+                birds_eye let r = pre.joined_order.unwrap().edits + edit_count(pre.last_seen, pre.group.unwrap().0);
+                assert seen.revision <= seen.checked <= r;
+                assert seen.revision == r ==> seen.orders == before;
+                update order_log = pre.order_log.insert(r + 1, (worker, before, before.insert(head, next)));
+                add last_seen += [worker => OrderObservation {
+                    prior: before, author: worker,
+                    edits: seen.edits + 1, revision: r + 1, checked: r + 1, orders: before.insert(head, next),
+                }];
+                assert before.dom().contains(head) && before[head] == old_order;
+                add orders += [head => next];
+            }
+        }
+
+        property! {
+            order_agrees(head: nat, known: Map<nat, Seq<u32>>, order: Seq<u32>) {
+                have orders >= [head => order];
+                have private_order >= Some(known);
+                assert(known.dom().contains(head) && known[head] == order);
+            }
+        }
+
+        #[inductive(edit_order_private)]
+        fn edit_order_private_inductive(pre: Self, post: Self, head: nat, old_order: Seq<u32>, next: Seq<u32>, known: Map<nat, Seq<u32>>) {
+            assert(post.orders =~= known.insert(head, next));
+        }
+
+        #[inductive(edit_order_shared)]
+        fn edit_order_shared_inductive(pre: Self, post: Self, head: nat, old_order: Seq<u32>, next: Seq<u32>) {}
+
+        #[inductive(follow_order)]
+        fn follow_order_inductive(pre: Self, post: Self, i: nat, observed: OrderObservation, j: nat, newer: OrderObservation) {
+            assert(pre.workers.dom().contains(i));
+            assert(pre.group.is_some());
+            assert(post.last_seen =~= pre.last_seen.insert(i, observed.after(newer)));
+            edit_changed(pre.last_seen, i, observed.after(newer), pre.group.unwrap().0);
+            assert(post.revision() == pre.revision());
+        }
+
+        #[inductive(edit_order_scoped)]
+        fn edit_order_scoped_inductive(pre: Self, post: Self, head: nat, old_order: Seq<u32>, next: Seq<u32>, worker: nat, balance: Balance<nat>, seen: OrderObservation) {
+            assert(!pre.workers.dom().is_empty());
+            assert(pre.group.is_some());
+            let v = OrderObservation {
+                prior: pre.orders, author: worker,
+                edits: seen.edits + 1, revision: pre.revision() + 1, checked: pre.revision() + 1, orders: pre.orders.insert(head, next),
+            };
+            assert(post.orders =~= v.orders);
+            assert(post.last_seen =~= pre.last_seen.insert(worker, v));
+            edit_changed(pre.last_seen, worker, v, pre.group.unwrap().0);
+            assert(post.revision() == pre.revision() + 1);
+            assert(post.last_seen.dom().contains(worker));
+        }
+
+        #[inductive(start_scope)]
+        fn start_scope_inductive(pre: Self, post: Self, counts: Map<nat, nat>) {
+            assert(post.workers.dom() =~= Set::<nat>::range(0, 0));
+            assert forall|head: nat| head < pre.head_count implies
+                counts[head] + total(post.workers, 0, head) == (#[trigger] post.heads[head]).members.len() by {
+                assert(pre.heads.dom().contains(head));
+            }
+        }
+
+        #[inductive(fork_scope)]
+        fn fork_scope_inductive(pre: Self, post: Self, n: nat, base: Balance<nat>, joined: OrderObservation) {
+            edit_prefix(pre.last_seen, post.last_seen, n);
+            assert(post.revision() == pre.revision());
+            assert(post.workers.dom() =~= Set::<nat>::range(0, n + 1));
+            if joined.revision != pre.revision() {
+                let i = choose|i: nat| #[trigger] pre.last_seen.dom().contains(i) && pre.last_seen[i].revision == pre.revision();
+                assert(i < n && post.last_seen.dom().contains(i));
+                assert(post.last_seen[i].revision == post.revision());
+            }
+            assert forall|head: nat| head < pre.head_count implies
+                base(head) + total(post.workers, n + 1, head) == (#[trigger] post.heads[head]).members.len() by {
+                total_prefix(pre.workers, post.workers, n, head);
+            }
+        }
+
+        #[inductive(join_scope)]
+        fn join_scope_inductive(pre: Self, post: Self, n: nat, base: Balance<nat>, delta: Balance<nat>, joined: OrderObservation, seen: OrderObservation) {
+            edit_prefix(pre.last_seen, post.last_seen, n);
+            assert(post.revision() == pre.revision());
+            assert(post.workers.dom() =~= Set::<nat>::range(0, n));
+            assert forall|head: nat| head < pre.head_count implies
+                add(base, delta)(head) + total(post.workers, n, head) == (#[trigger] post.heads[head]).members.len() by {
+                total_prefix(pre.workers, post.workers, n, head);
+            }
+        }
+
+        #[inductive(finish_scope)]
+        fn finish_scope_inductive(pre: Self, post: Self, base: Balance<nat>, joined: OrderObservation) {
+            assert(post.workers =~= Map::empty());
+            assert forall|head: nat| head < pre.head_count implies
+                base(head) == (#[trigger] post.heads[head]).members.len() by {
+                assert(total(pre.workers, 0, head) == 0);
+            }
+            assert(post.private_count.unwrap().dom() =~= post.heads.dom());
         }
 
         transition! {
@@ -297,6 +853,19 @@ tokenized_state_machine! {
         }
 
         transition! {
+            publish_scoped(actor: nat, slot: u32, head: nat, selector: InstanceId, members: Set<nat>, worker: nat, balance: Balance<nat>) {
+                remove workers -= [worker => balance];
+                add workers += [worker => adjust(balance, head, 1int)];
+                remove heads -= [head => HeadRosterValue::bound(selector, members)];
+                add heads += [head => HeadRosterValue::bound(selector, members.insert(actor))];
+                have raw_rights >= [actor => None];
+                remove actors -= [actor => ActorPhase::Reserved(slot)];
+                add actors += [actor => ActorPhase::Available(head)];
+                update parked = pre.parked.insert(actor, head);
+            }
+        }
+
+        transition! {
             cancel(actor: nat, slot: u32) {
                 have raw_rights >= [actor => None];
                 remove actors -= [actor => ActorPhase::Reserved(slot)];
@@ -314,13 +883,7 @@ tokenized_state_machine! {
                 assert(counts.dom().contains(head) && counts[head] == members.len() && members.contains(actor) && counts[head] > 0) by {
                     assert(pre.parked[actor] == head);
                     assert(members_of(pre.parked, head).contains(actor));
-                    assert(members.subset_of(pre.actors.dom())) by {
-                        assert forall|id: nat| #[trigger] members.contains(id) implies pre.actors.dom().contains(id) by {
-                            assert(pre.parked.dom().contains(id));
-                        }
-                    };
-                    range_set_properties(0nat, pre.capacity as nat);
-                    lemma_len_subset(members, pre.actors.dom());
+                    bounded_members(pre, head, members);
                 };
                 add private_count += Some(counts.insert(head, (counts[head] - 1) as nat));
                 update parked = pre.parked.remove(actor);
@@ -334,6 +897,21 @@ tokenized_state_machine! {
             grant_pop_shared(actor: nat, head: nat, selector: InstanceId, members: Set<nat>, member: MemberKey) {
                 require(match member.member { MemberId::Pop(_) => true, MemberId::Drain => false });
                 have shared_access >= [() => ()];
+                remove heads -= [head => HeadRosterValue::bound(selector, members)];
+                add heads += [head => HeadRosterValue::bound(selector, members.remove(actor))];
+                remove actors -= [actor => ActorPhase::Available(head)];
+                update parked = pre.parked.remove(actor);
+                add actors += [actor => ActorPhase::for_member(member)];
+                update enrolled = pre.enrolled.insert(actor, member);
+                add direct_rights += set { actor };
+            }
+        }
+
+        transition! {
+            grant_pop_scoped(actor: nat, head: nat, selector: InstanceId, members: Set<nat>, member: MemberKey, worker: nat, balance: Balance<nat>) {
+                require(match member.member { MemberId::Pop(_) => true, MemberId::Drain => false });
+                remove workers -= [worker => balance];
+                add workers += [worker => adjust(balance, head, -1int)];
                 remove heads -= [head => HeadRosterValue::bound(selector, members)];
                 add heads += [head => HeadRosterValue::bound(selector, members.remove(actor))];
                 remove actors -= [actor => ActorPhase::Available(head)];
@@ -377,6 +955,22 @@ tokenized_state_machine! {
         }
 
         transition! {
+            grant_batch_scoped(head: nat, selector: InstanceId, ids: Set<nat>, phase: ActorPhase, worker: nat, balance: Balance<nat>) {
+                require(match phase {
+                    ActorPhase::Detached(detached, history, _) => detached == head && history == selector,
+                    _ => false,
+                });
+                remove workers -= [worker => balance];
+                add workers += [worker => adjust(balance, head, -(ids.len() as int))];
+                remove heads -= [head => HeadRosterValue::bound(selector, ids)];
+                add heads += [head => HeadRosterValue::bound(selector, Set::empty())];
+                remove actors -= (Map::new(ids, |_id: nat| ActorPhase::Available(head)));
+                update parked = pre.parked.remove_keys(ids);
+                add actors += (Map::new(ids, |_id: nat| phase));
+            }
+        }
+
+        transition! {
             grant_drain_batch_private(head: nat, selector: InstanceId, ids: Set<nat>, member: MemberKey, counts: Map<nat, nat>) {
                 require(member.member == MemberId::Drain);
                 remove heads -= [head => HeadRosterValue::bound(selector, ids)];
@@ -405,6 +999,20 @@ tokenized_state_machine! {
         }
 
         transition! {
+            grant_drain_batch_scoped(head: nat, selector: InstanceId, ids: Set<nat>, member: MemberKey, worker: nat, balance: Balance<nat>) {
+                require(member.member == MemberId::Drain);
+                remove workers -= [worker => balance];
+                add workers += [worker => adjust(balance, head, -(ids.len() as int))];
+                remove heads -= [head => HeadRosterValue::bound(selector, ids)];
+                add heads += [head => HeadRosterValue::bound(selector, Set::empty())];
+                remove actors -= (Map::new(ids, |_id: nat| ActorPhase::Available(head)));
+                update parked = pre.parked.remove_keys(ids);
+                add actors += (Map::new(ids, |_id: nat| ActorPhase::for_member(member)));
+                update enrolled = pre.enrolled.union_prefer_right(Map::new(ids, |_id: nat| member));
+            }
+        }
+
+        transition! {
             remove_ready_private(actor: nat, head: nat, selector: InstanceId, members: Set<nat>, slot: u32, counts: Map<nat, nat>) {
                 remove heads -= [head => HeadRosterValue::bound(selector, members)];
                 add heads += [head => HeadRosterValue::bound(selector, members.remove(actor))];
@@ -414,13 +1022,7 @@ tokenized_state_machine! {
                 assert(counts.dom().contains(head) && counts[head] == members.len() && members.contains(actor) && counts[head] > 0) by {
                     assert(pre.parked[actor] == head);
                     assert(members_of(pre.parked, head).contains(actor));
-                    assert(members.subset_of(pre.actors.dom())) by {
-                        assert forall|id: nat| #[trigger] members.contains(id) implies pre.actors.dom().contains(id) by {
-                            assert(pre.parked.dom().contains(id));
-                        }
-                    };
-                    range_set_properties(0nat, pre.capacity as nat);
-                    lemma_len_subset(members, pre.actors.dom());
+                    bounded_members(pre, head, members);
                 };
                 add private_count += Some(counts.insert(head, (counts[head] - 1) as nat));
                 update parked = pre.parked.remove(actor);
@@ -431,6 +1033,19 @@ tokenized_state_machine! {
         transition! {
             remove_ready_shared(actor: nat, head: nat, selector: InstanceId, members: Set<nat>, slot: u32) {
                 have shared_access >= [() => ()];
+                remove heads -= [head => HeadRosterValue::bound(selector, members)];
+                add heads += [head => HeadRosterValue::bound(selector, members.remove(actor))];
+                require(slot < pre.capacity);
+                remove actors -= [actor => ActorPhase::Available(head)];
+                update parked = pre.parked.remove(actor);
+                add actors += [actor => ActorPhase::Returning(slot)];
+            }
+        }
+
+        transition! {
+            remove_ready_scoped(actor: nat, head: nat, selector: InstanceId, members: Set<nat>, slot: u32, worker: nat, balance: Balance<nat>) {
+                remove workers -= [worker => balance];
+                add workers += [worker => adjust(balance, head, -1int)];
                 remove heads -= [head => HeadRosterValue::bound(selector, members)];
                 add heads += [head => HeadRosterValue::bound(selector, members.remove(actor))];
                 require(slot < pre.capacity);
@@ -588,6 +1203,14 @@ tokenized_state_machine! {
         }
 
         property! {
+            requester_unenrolled(actor: nat, phase: ActorPhase) {
+                have actors >= [actor => phase];
+                require(phase.can_pin());
+                assert(!pre.enrolled.dom().contains(actor));
+            }
+        }
+
+        property! {
             payer_unparked(actor: nat, phase: ActorPhase) {
                 have actors >= [actor => phase];
                 require(phase.can_pay_debt());
@@ -648,6 +1271,14 @@ tokenized_state_machine! {
         }
 
         property! {
+            in_roster(actor: nat, head: nat, value: HeadRosterValue) {
+                have actors >= [actor => ActorPhase::Available(head)];
+                have heads >= [head => value];
+                assert(value.members.contains(actor));
+            }
+        }
+
+        property! {
             available_at(actor: nat, head: nat) {
                 have actors >= [actor => ActorPhase::Available(head)];
                 assert(pre.parked.get(actor) == Some(head));
@@ -678,6 +1309,7 @@ tokenized_state_machine! {
 
         #[inductive(bind_head)]
         fn bind_head_inductive(pre: Self, post: Self, head: nat, selector: InstanceId) {
+            assert(!pre.closures.dom().contains(head));
             assert(post.heads.dom() =~= pre.heads.dom());
         }
 
@@ -690,19 +1322,9 @@ tokenized_state_machine! {
             assert(post.heads.dom() =~= pre.heads.dom());
             assert(!pre.parked.dom().contains(actor));
             assert(!members.contains(actor));
-            assert(members.subset_of(pre.actors.dom())) by {
-                assert forall|id: nat| #[trigger] members.contains(id) implies pre.actors.dom().contains(id) by {
-                    assert(pre.parked.dom().contains(id));
-                }
-            };
-            range_set_properties(0nat, pre.capacity as nat);
-            lemma_len_subset(members, pre.actors.dom());
-            let removed = Set::<nat>::empty();
-            assert(pre.parked.remove_keys(removed) =~= pre.parked);
-            assert(pre.heads[head].members.difference(removed) =~= pre.heads[head].members);
-            assert(pre.heads[head].members == members);
+            bounded_members(pre, head, members);
             assert(post.heads =~= pre.heads.insert(head, HeadRosterValue::bound(selector, members.insert(actor))));
-            certify_roster_change(pre, post, head, selector, removed, Some(actor));
+            certify_single_insertion(pre, post, actor, head, selector, members);
             assert(post.private_count.unwrap().dom() =~= post.heads.dom());
         }
 
@@ -711,12 +1333,20 @@ tokenized_state_machine! {
             assert(post.actors.dom() =~= pre.actors.dom());
             assert(post.heads.dom() =~= pre.heads.dom());
             assert(!pre.parked.dom().contains(actor));
-            let removed = Set::<nat>::empty();
-            assert(pre.parked.remove_keys(removed) =~= pre.parked);
-            assert(pre.heads[head].members.difference(removed) =~= pre.heads[head].members);
-            assert(pre.heads[head].members == members);
             assert(post.heads =~= pre.heads.insert(head, HeadRosterValue::bound(selector, members.insert(actor))));
-            certify_roster_change(pre, post, head, selector, removed, Some(actor));
+            certify_single_insertion(pre, post, actor, head, selector, members);
+        }
+
+        #[inductive(publish_scoped)]
+        fn publish_scoped_inductive(pre: Self, post: Self, actor: nat, slot: u32, head: nat, selector: InstanceId, members: Set<nat>, worker: nat, balance: Balance<nat>) {
+            assert(post.actors.dom() =~= pre.actors.dom());
+            assert(post.heads.dom() =~= pre.heads.dom());
+            assert(!pre.parked.dom().contains(actor));
+            assert(post.heads =~= pre.heads.insert(head, HeadRosterValue::bound(selector, members.insert(actor))));
+            certify_single_insertion(pre, post, actor, head, selector, members);
+            bounded_members(pre, head, members);
+            assert(post.workers =~= pre.workers.insert(worker, adjust(balance, head, 1int)));
+            certify_worker_change(pre, post, worker, head, 1int);
         }
 
         #[inductive(cancel)]
@@ -729,19 +1359,9 @@ tokenized_state_machine! {
             assert(post.actors.dom() =~= pre.actors.dom());
             assert(post.heads.dom() =~= pre.heads.dom());
             assert(pre.parked[actor] == head);
-            assert(members.subset_of(pre.actors.dom())) by {
-                assert forall|id: nat| #[trigger] members.contains(id) implies pre.actors.dom().contains(id) by {
-                    assert(pre.parked.dom().contains(id));
-                }
-            };
-            range_set_properties(0nat, pre.capacity as nat);
-            lemma_len_subset(members, pre.actors.dom());
-            let removed = set![actor];
-            assert(post.parked =~= pre.parked.remove_keys(removed));
-            assert(pre.heads[head].members.difference(removed) =~= pre.heads[head].members.remove(actor));
-            assert(pre.heads[head].members == members);
+            bounded_members(pre, head, members);
             assert(post.heads =~= pre.heads.insert(head, HeadRosterValue::bound(selector, members.remove(actor))));
-            certify_roster_change(pre, post, head, selector, removed, None);
+            certify_single_removal(pre, post, actor, head, selector, members);
             assert(post.private_count.unwrap().dom() =~= post.heads.dom());
         }
 
@@ -750,12 +1370,20 @@ tokenized_state_machine! {
             assert(post.actors.dom() =~= pre.actors.dom());
             assert(post.heads.dom() =~= pre.heads.dom());
             assert(pre.parked[actor] == head);
-            let removed = set![actor];
-            assert(post.parked =~= pre.parked.remove_keys(removed));
-            assert(pre.heads[head].members.difference(removed) =~= pre.heads[head].members.remove(actor));
-            assert(pre.heads[head].members == members);
             assert(post.heads =~= pre.heads.insert(head, HeadRosterValue::bound(selector, members.remove(actor))));
-            certify_roster_change(pre, post, head, selector, removed, None);
+            certify_single_removal(pre, post, actor, head, selector, members);
+        }
+
+        #[inductive(grant_pop_scoped)]
+        fn grant_pop_scoped_inductive(pre: Self, post: Self, actor: nat, head: nat, selector: InstanceId, members: Set<nat>, member: MemberKey, worker: nat, balance: Balance<nat>) {
+            assert(post.actors.dom() =~= pre.actors.dom());
+            assert(post.heads.dom() =~= pre.heads.dom());
+            assert(pre.parked[actor] == head);
+            assert(post.heads =~= pre.heads.insert(head, HeadRosterValue::bound(selector, members.remove(actor))));
+            certify_single_removal(pre, post, actor, head, selector, members);
+            bounded_members(pre, head, members);
+            assert(post.workers =~= pre.workers.insert(worker, adjust(balance, head, -1int)));
+            certify_worker_change(pre, post, worker, head, -1int);
         }
 
         #[inductive(grant_batch_private)]
@@ -770,10 +1398,8 @@ tokenized_state_machine! {
                     post.actors[id] == pre.actors[id] && post.parked.get(id) == pre.parked.get(id)
                 }
             } by {}
-            assert(pre.heads[head].members == ids);
-            assert(pre.heads[head].members.difference(ids) =~= Set::<nat>::empty());
             assert(post.heads =~= pre.heads.insert(head, HeadRosterValue::bound(selector, Set::empty())));
-            certify_roster_change(pre, post, head, selector, ids, None);
+            certify_batch(pre, post, head, selector, ids);
             assert(post.private_count.unwrap().dom() =~= post.heads.dom());
         }
 
@@ -789,10 +1415,26 @@ tokenized_state_machine! {
                     post.actors[id] == pre.actors[id] && post.parked.get(id) == pre.parked.get(id)
                 }
             } by {}
-            assert(pre.heads[head].members == ids);
-            assert(pre.heads[head].members.difference(ids) =~= Set::<nat>::empty());
             assert(post.heads =~= pre.heads.insert(head, HeadRosterValue::bound(selector, Set::empty())));
-            certify_roster_change(pre, post, head, selector, ids, None);
+            certify_batch(pre, post, head, selector, ids);
+        }
+
+        #[inductive(grant_batch_scoped)]
+        fn grant_batch_scoped_inductive(pre: Self, post: Self, head: nat, selector: InstanceId, ids: Set<nat>, phase: ActorPhase, worker: nat, balance: Balance<nat>) {
+            assert(post.actors.dom() =~= pre.actors.dom());
+            assert(post.heads.dom() =~= pre.heads.dom());
+            assert forall|id: nat| #[trigger] post.actors.dom().contains(id) implies {
+                if ids.contains(id) {
+                    post.actors[id] == phase
+                        && post.parked.get(id).is_none()
+                } else {
+                    post.actors[id] == pre.actors[id] && post.parked.get(id) == pre.parked.get(id)
+                }
+            } by {}
+            assert(post.heads =~= pre.heads.insert(head, HeadRosterValue::bound(selector, Set::empty())));
+            certify_batch(pre, post, head, selector, ids);
+            assert(post.workers =~= pre.workers.insert(worker, adjust(balance, head, -(ids.len() as int))));
+            certify_worker_change(pre, post, worker, head, -(ids.len() as int));
         }
 
         #[inductive(grant_drain_batch_private)]
@@ -810,10 +1452,8 @@ tokenized_state_machine! {
                         && post.enrolled.get(id) == pre.enrolled.get(id)
                 }
             } by {}
-            assert(pre.heads[head].members == ids);
-            assert(pre.heads[head].members.difference(ids) =~= Set::<nat>::empty());
             assert(post.heads =~= pre.heads.insert(head, HeadRosterValue::bound(selector, Set::empty())));
-            certify_roster_change(pre, post, head, selector, ids, None);
+            certify_batch(pre, post, head, selector, ids);
             assert(post.private_count.unwrap().dom() =~= post.heads.dom());
         }
 
@@ -832,10 +1472,29 @@ tokenized_state_machine! {
                         && post.enrolled.get(id) == pre.enrolled.get(id)
                 }
             } by {}
-            assert(pre.heads[head].members == ids);
-            assert(pre.heads[head].members.difference(ids) =~= Set::<nat>::empty());
             assert(post.heads =~= pre.heads.insert(head, HeadRosterValue::bound(selector, Set::empty())));
-            certify_roster_change(pre, post, head, selector, ids, None);
+            certify_batch(pre, post, head, selector, ids);
+        }
+
+        #[inductive(grant_drain_batch_scoped)]
+        fn grant_drain_batch_scoped_inductive(pre: Self, post: Self, head: nat, selector: InstanceId, ids: Set<nat>, member: MemberKey, worker: nat, balance: Balance<nat>) {
+            assert(post.actors.dom() =~= pre.actors.dom());
+            assert(post.heads.dom() =~= pre.heads.dom());
+            assert forall|id: nat| #[trigger] post.actors.dom().contains(id) implies {
+                if ids.contains(id) {
+                    post.actors[id] == ActorPhase::for_member(member)
+                        && post.parked.get(id).is_none()
+                        && post.enrolled.get(id) == Some(member)
+                } else {
+                    post.actors[id] == pre.actors[id]
+                        && post.parked.get(id) == pre.parked.get(id)
+                        && post.enrolled.get(id) == pre.enrolled.get(id)
+                }
+            } by {}
+            assert(post.heads =~= pre.heads.insert(head, HeadRosterValue::bound(selector, Set::empty())));
+            certify_batch(pre, post, head, selector, ids);
+            assert(post.workers =~= pre.workers.insert(worker, adjust(balance, head, -(ids.len() as int))));
+            certify_worker_change(pre, post, worker, head, -(ids.len() as int));
         }
 
         #[inductive(remove_ready_private)]
@@ -843,19 +1502,9 @@ tokenized_state_machine! {
             assert(post.actors.dom() =~= pre.actors.dom());
             assert(post.heads.dom() =~= pre.heads.dom());
             assert(pre.parked[actor] == head);
-            assert(members.subset_of(pre.actors.dom())) by {
-                assert forall|id: nat| #[trigger] members.contains(id) implies pre.actors.dom().contains(id) by {
-                    assert(pre.parked.dom().contains(id));
-                }
-            };
-            range_set_properties(0nat, pre.capacity as nat);
-            lemma_len_subset(members, pre.actors.dom());
-            let removed = set![actor];
-            assert(post.parked =~= pre.parked.remove_keys(removed));
-            assert(pre.heads[head].members.difference(removed) =~= pre.heads[head].members.remove(actor));
-            assert(pre.heads[head].members == members);
+            bounded_members(pre, head, members);
             assert(post.heads =~= pre.heads.insert(head, HeadRosterValue::bound(selector, members.remove(actor))));
-            certify_roster_change(pre, post, head, selector, removed, None);
+            certify_single_removal(pre, post, actor, head, selector, members);
             assert(post.private_count.unwrap().dom() =~= post.heads.dom());
         }
 
@@ -864,12 +1513,20 @@ tokenized_state_machine! {
             assert(post.actors.dom() =~= pre.actors.dom());
             assert(post.heads.dom() =~= pre.heads.dom());
             assert(pre.parked[actor] == head);
-            let removed = set![actor];
-            assert(post.parked =~= pre.parked.remove_keys(removed));
-            assert(pre.heads[head].members.difference(removed) =~= pre.heads[head].members.remove(actor));
-            assert(pre.heads[head].members == members);
             assert(post.heads =~= pre.heads.insert(head, HeadRosterValue::bound(selector, members.remove(actor))));
-            certify_roster_change(pre, post, head, selector, removed, None);
+            certify_single_removal(pre, post, actor, head, selector, members);
+        }
+
+        #[inductive(remove_ready_scoped)]
+        fn remove_ready_scoped_inductive(pre: Self, post: Self, actor: nat, head: nat, selector: InstanceId, members: Set<nat>, slot: u32, worker: nat, balance: Balance<nat>) {
+            assert(post.actors.dom() =~= pre.actors.dom());
+            assert(post.heads.dom() =~= pre.heads.dom());
+            assert(pre.parked[actor] == head);
+            assert(post.heads =~= pre.heads.insert(head, HeadRosterValue::bound(selector, members.remove(actor))));
+            certify_single_removal(pre, post, actor, head, selector, members);
+            bounded_members(pre, head, members);
+            assert(post.workers =~= pre.workers.insert(worker, adjust(balance, head, -1int)));
+            certify_worker_change(pre, post, worker, head, -1int);
         }
 
         #[inductive(checkout)]
@@ -902,6 +1559,53 @@ tokenized_state_machine! {
 verus! {
 
 pub(in crate::pool) type SlotActor = slot_actors::actors;
+
+/// The original member is unavailable to other operations while its
+/// selected publication is still closed. A helper can clear it first.
+impl slot_actors::actors {
+    pub(in crate::pool::banked_lifo) open spec fn after_clear(self, restored: Self) -> bool {
+        match self.value() {
+            ActorPhase::Closing(role) => {
+                &&& restored.instance_id() == self.instance_id() && restored.key() == self.key()
+                &&& restored.value() == ActorPhase::for_member(role.member)
+            },
+            _ => restored == self,
+        }
+    }
+
+    pub(in crate::pool::banked_lifo) open spec fn clearable(
+        self, head: nat, index: usize, publication: Option<(InstanceId, nat)>, entered: ThreadView,
+    ) -> bool {
+        match self.value() {
+            ActorPhase::Closing(role) => {
+                &&& role.head == head && role.actor == self.key() && role.index == index
+                &&& publication == Some(role.publication) && entered.contains(role.clock.1)
+            },
+            _ => self.value().can_pay_debt(),
+        }
+    }
+
+    pub(in crate::pool::banked_lifo) proof fn resume_after_clear(
+        tracked self, tracked catalog: &SlotActorCatalog, tracked current: &slot_actors::closures,
+    ) -> (tracked restored: Self)
+        requires
+            self.instance_id() == catalog.id(), current.instance_id() == catalog.id(),
+            match self.value() {
+                ActorPhase::Closing(role) => role.head == current.key() && role.actor == self.key()
+                    && current.value() != Some(role),
+                _ => self.value().can_pay_debt(),
+            },
+        ensures
+            self.after_clear(restored), restored.instance_id() == catalog.id(), restored.key() == self.key(),
+            restored.value().can_pay_debt(), !(restored.value() is Closing),
+    {
+        match self.value() {
+            ActorPhase::Closing(role) => catalog.resume(role, current.value(), self, current),
+            _ => self,
+        }
+    }
+}
+
 pub(in crate::pool::banked_lifo) type DirectRight = slot_actors::direct_rights;
 pub(in crate::pool::banked_lifo) type SuspendedPin = slot_actors::suspended;
 pub(in crate::pool) type RawActorRight = slot_actors::raw_rights;
@@ -918,6 +1622,99 @@ pub open spec fn members_of(
     census: Map<nat, nat>, head: nat,
 ) -> Set<nat> {
     census.dom().filter(|id: nat| census[id] == head)
+}
+
+proof fn bounded_members(pre: slot_actors::State, head: nat, members: Set<nat>)
+    requires
+        pre.bounded(), pre.head_rosters(), pre.parked_actors(),
+        pre.heads.dom().contains(head), pre.heads[head].members == members,
+    ensures
+        members.subset_of(pre.actors.dom()), members.len() <= pre.capacity,
+{
+    assert(members.subset_of(pre.actors.dom())) by {
+        assert forall|id: nat| #[trigger] members.contains(id) implies pre.actors.dom().contains(id) by {
+            assert(pre.parked.dom().contains(id));
+        }
+    };
+    range_set_properties(0nat, pre.capacity as nat);
+    lemma_len_subset(members, pre.actors.dom());
+}
+
+proof fn certify_single_removal(
+    pre: slot_actors::State, post: slot_actors::State,
+    actor: nat, head: nat, selector: InstanceId, members: Set<nat>,
+)
+    requires
+        pre.head_rosters(), post.head_count == pre.head_count,
+        pre.heads.dom().contains(head), pre.heads[head].members == members,
+        members.contains(actor),
+        post.parked == pre.parked.remove(actor),
+        post.heads == pre.heads.insert(head, HeadRosterValue::bound(selector, members.remove(actor))),
+    ensures post.head_rosters(),
+{
+    let removed = set![actor];
+    assert(post.parked =~= pre.parked.remove_keys(removed));
+    assert(pre.heads[head].members.difference(removed) =~= pre.heads[head].members.remove(actor));
+    assert(pre.heads[head].members == members);
+    assert(post.heads =~= pre.heads.insert(head, HeadRosterValue::bound(selector, members.remove(actor))));
+    certify_roster_change(pre, post, head, selector, removed, None);
+}
+
+proof fn certify_single_insertion(
+    pre: slot_actors::State, post: slot_actors::State,
+    actor: nat, head: nat, selector: InstanceId, members: Set<nat>,
+)
+    requires
+        pre.head_rosters(), post.head_count == pre.head_count,
+        pre.heads.dom().contains(head), pre.heads[head].members == members,
+        !pre.parked.dom().contains(actor),
+        post.parked == pre.parked.insert(actor, head),
+        post.heads == pre.heads.insert(head, HeadRosterValue::bound(selector, members.insert(actor))),
+    ensures post.head_rosters(),
+{
+    let removed = Set::<nat>::empty();
+    assert(pre.parked.remove_keys(removed) =~= pre.parked);
+    assert(pre.heads[head].members.difference(removed) =~= pre.heads[head].members);
+    assert(pre.heads[head].members == members);
+    assert(post.heads =~= pre.heads.insert(head, HeadRosterValue::bound(selector, members.insert(actor))));
+    certify_roster_change(pre, post, head, selector, removed, Some(actor));
+}
+
+proof fn certify_batch(
+    pre: slot_actors::State, post: slot_actors::State,
+    head: nat, selector: InstanceId, ids: Set<nat>,
+)
+    requires
+        pre.head_rosters(), post.head_count == pre.head_count,
+        pre.heads.dom().contains(head), pre.heads[head].members == ids,
+        post.parked == pre.parked.remove_keys(ids),
+        post.heads == pre.heads.insert(head, HeadRosterValue::bound(selector, Set::empty())),
+    ensures post.head_rosters(),
+{
+    assert(pre.heads[head].members == ids);
+    assert(pre.heads[head].members.difference(ids) =~= Set::<nat>::empty());
+    assert(post.heads =~= pre.heads.insert(head, HeadRosterValue::bound(selector, Set::empty())));
+    certify_roster_change(pre, post, head, selector, ids, None);
+}
+
+proof fn certify_worker_change(
+    pre: slot_actors::State, post: slot_actors::State, worker: nat, head: nat, change: int,
+)
+    requires
+        pre.scoped_counts(), pre.workers.dom().contains(worker),
+        post.head_count == pre.head_count, post.group == pre.group,
+        post.workers == pre.workers.insert(worker, adjust(pre.workers[worker], head, change)),
+        post.heads[head].members.len() == pre.heads[head].members.len() + change,
+        forall|h: nat| h != head ==> #[trigger] post.heads[h] == pre.heads[h],
+    ensures post.scoped_counts(),
+{
+    let (n, base) = pre.group.unwrap();
+    let next = adjust(pre.workers[worker], head, change);
+    assert(post.workers.dom() =~= pre.workers.dom());
+    assert forall|h: nat| h < pre.head_count implies
+        base(h) + total(post.workers, n, h) == (#[trigger] post.heads[h]).members.len() by {
+        total_changed(pre.workers, n, worker, next, h);
+    }
 }
 
 proof fn certify_roster_change(
@@ -989,8 +1786,8 @@ impl slot_actors::Instance {
 
 pub(in crate::pool::banked_lifo) use super::slot_actor_custody::head_actor_storage;
 pub(in crate::pool::banked_lifo) use super::slot_actor_roster::{
-    HeadActorState, RosterState, actors_accounted, registered_roster,
+    HeadActorState, RosterState, actors_accounted, records_order, registered_roster,
 };
-pub(in crate::pool) use super::slot_actor_roster::{RosterAccess, RosterInvariant};
+pub(in crate::pool) use super::slot_actor_roster::{RosterAccess, RosterGroup, RosterInvariant};
 pub(in crate::pool::banked_lifo) use super::slot_actor_startup::fresh_permits;
 pub(in crate::pool) use super::slot_actor_startup::{InitialHeadActors, RosterStartup};

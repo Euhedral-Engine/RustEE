@@ -4,7 +4,8 @@ The [queue helpers](../../src/queues/queue_utils.rs) prove the following bounds 
 equivalences for release builds.
 
 - For a positive chunk size, the rounded size is the least power of two that
-  fits it, capped at `MAX_SIZE`.
+  fits it, capped at `MAX_SIZE`. The [public API test](../../tests/public_api.rs)
+  checks that the rounding helper panics for zero.
 - A ring layout provides both the length used for allocation and the mask
   used for indexing. The mask wraps an element counter to the same slot as
   dividing by two and taking the remainder by the ring size. The index is

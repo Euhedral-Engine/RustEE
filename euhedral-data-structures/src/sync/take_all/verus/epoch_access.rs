@@ -28,6 +28,12 @@ tokenized_state_machine!(EpochAccess {
         pub users: Map<nat, EpochPublication>,
         #[sharding(option)]
         pub reset: Option<(nat, ThreadView, nat)>,
+        #[sharding(variable)]
+        pub issued: nat,
+        #[sharding(variable)]
+        pub pending: nat,
+        #[sharding(count)]
+        pub free: nat,
     }
 
     init! {
@@ -38,12 +44,16 @@ tokenized_state_machine!(EpochAccess {
             init frozen = None;
             init users = Map::empty();
             init reset = None;
+            init issued = 2;
+            init pending = 0;
+            init free = 2;
         }
     }
 
     transition! {
         enter() {
             require pre.frozen.is_none();
+            remove free -= (1);
             add users += [pre.next => pre.publication];
             update active = pre.active.insert(pre.next);
             update next = pre.next + 1;
@@ -53,7 +63,49 @@ tokenized_state_machine!(EpochAccess {
     transition! {
         leave(id: nat, epoch: EpochPublication) {
             remove users -= [id => epoch];
+            add free += (1);
             update active = pre.active.remove(id);
+        }
+    }
+
+    transition! {
+        hold_offer() {
+            remove free -= (1);
+            update pending = pre.pending + 1;
+        }
+    }
+
+    transition! {
+        end_offer() {
+            require pre.pending > 0;
+            update pending = (pre.pending - 1) as nat;
+            add free += (1);
+        }
+    }
+
+    transition! {
+        lend(workers: nat) {
+            update issued = pre.issued + 2 * workers;
+            add free += (2 * workers);
+        }
+    }
+
+    transition! {
+        collect(workers: nat) {
+            require pre.issued >= 2 + 2 * workers;
+            remove free -= (2 * workers);
+            update issued = (pre.issued - 2 * workers) as nat;
+        }
+    }
+
+    property! {
+        quiescent() {
+            have free >= (2);
+            require pre.issued == 2;
+            assert pre.active.is_empty() && pre.pending == 0 by {
+                assert(pre.active.len() == 0);
+                assert(pre.active =~= Set::empty());
+            };
         }
     }
 
@@ -88,6 +140,12 @@ tokenized_state_machine!(EpochAccess {
         }
     }
 
+    // Each worker may hold one live access and at most one pending push.
+    #[invariant]
+    pub fn accounting(&self) -> bool {
+        self.free + self.active.len() + self.pending == self.issued
+    }
+
     #[invariant]
     pub fn active_users(&self) -> bool {
         &&& self.active =~= self.users.dom()
@@ -107,10 +165,26 @@ tokenized_state_machine!(EpochAccess {
     fn initialize_inductive(post: Self, first: EpochPublication) {}
 
     #[inductive(enter)]
-    fn enter_inductive(pre: Self, post: Self) {}
+    fn enter_inductive(pre: Self, post: Self) {
+        assert(!pre.active.contains(pre.next));
+    }
 
     #[inductive(leave)]
-    fn leave_inductive(pre: Self, post: Self, id: nat, epoch: EpochPublication) {}
+    fn leave_inductive(pre: Self, post: Self, id: nat, epoch: EpochPublication) {
+        assert(pre.active.contains(id));
+    }
+
+    #[inductive(hold_offer)]
+    fn hold_offer_inductive(pre: Self, post: Self) {}
+
+    #[inductive(end_offer)]
+    fn end_offer_inductive(pre: Self, post: Self) {}
+
+    #[inductive(lend)]
+    fn lend_inductive(pre: Self, post: Self, workers: nat) {}
+
+    #[inductive(collect)]
+    fn collect_inductive(pre: Self, post: Self, workers: nat) {}
 
     #[inductive(freeze)]
     fn freeze_inductive(pre: Self, post: Self, cut: (nat, ThreadView, nat)) {}
@@ -119,7 +193,7 @@ tokenized_state_machine!(EpochAccess {
     fn resume_inductive(pre: Self, post: Self, cut: (nat, ThreadView, nat), next_epoch: EpochPublication) {}
 });
 
-objective_tokens!(EpochAccess { publication, next, active, frozen, users, reset });
+objective_tokens!(EpochAccess { publication, next, active, frozen, users, reset, issued, pending, free });
 
 pub type EpochUse = EpochAccess::users;
 

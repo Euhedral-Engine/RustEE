@@ -15,6 +15,10 @@ verus! {
 
 pub(in crate::pool::banked_lifo) tracked struct FirstPush {
     pub ghost allocation: RecordAllocation,
+    pub ghost epoch_revision: Option<bitmap_inventory::samples>,
+    pub tracked miss: Option<crate::pool::banked_lifo::trusted::quota::MissInterval>,
+    pub tracked failed: Option<crate::pool::banked_lifo::trusted::CohortRoots::messages>,
+    pub ghost census: crate::pool::banked_lifo::tagged::census::CohortCensus,
     pub ghost reserved: ThreadView,
     pub ghost retries: Seq<(WordObservation, WordObservation)>,
     pub ghost last_scan: ThreadView,

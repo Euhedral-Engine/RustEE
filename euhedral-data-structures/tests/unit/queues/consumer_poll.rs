@@ -78,7 +78,7 @@ fn the_initial_tagged_consumer_polls_and_returns_its_reader() {
     proof! { assert(3 < MAX_SIZE) by (compute); }
     proof_decl! { let tracked mut view; let tracked startup; }
     let (queue, producer, mut consumer) = {
-        proof_with! { => (_, Tracked(view), Tracked(startup)) }
+        proof_with! { Ghost(false) => (_, Tracked(view), Tracked(startup), _) }
         SpscQueue::<u64>::bounded_with_handles(3)
     };
     proof! {
@@ -104,7 +104,7 @@ fn the_initial_compact_consumer_polls_and_returns_its_reader<T: CompactPointer>(
     proof! { assert(3 < MAX_SIZE) by (compute); }
     proof_decl! { let tracked mut view; let tracked startup; }
     let (queue, producer, mut consumer) = {
-        proof_with! { => (_, Tracked(view), Tracked(startup)) }
+        proof_with! { Ghost(false) => (_, Tracked(view), Tracked(startup), _) }
         PointerSpscQueue::<T>::bounded_with_handles(3)
     };
     proof! {

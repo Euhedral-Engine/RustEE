@@ -49,6 +49,19 @@ impl PaddedLayout {
         physical_index(index, self.shift())
     }
 
+    /// Distinct logical elements have ordered physical positions, even at a reduced stride.
+    pub proof fn ordered_positions(&self, left: int, right: int)
+        requires self.valid(), 0 <= left < right <= self.logical_length(),
+        ensures
+            0 <= self.logical_index(left) < self.logical_index(right),
+            self.logical_index(self.logical_length() as int) == self.physical_length(),
+    {
+        let stride = slot_stride(self.shift());
+        assert(1 <= stride);
+        assert(1 <= (left + 1) * stride < (right + 1) * stride) by (nonlinear_arith)
+            requires 1 <= stride, 0 <= left < right;
+    }
+
     /// The exact slot stride and extent selected by the constructor.
     pub open spec fn configured_for(&self, length: usize, logical_indexing: bool, pad128: bool) -> bool {
         &&& self.valid()

@@ -83,6 +83,26 @@ that equal addresses belong to the same allocation.
 The history authority represents its value type through a proof-only marker.
 It can be shared with a native invariant even if that type is a raw pointer.
 Sharing the authority transfers no access to the pointee.
+
+A compact peek also reads the pointer word through a plain shared
+reference. Its [loan rule](src/atomic_weak/pointer/peek.rs) requires
+the history authority for the entire borrow and visibility of every
+message through the last publication. A check of the last timestamp
+and its message alone would admit an earlier unordered release.
+The [reuse example](probes/cases/atomic_weak/pointer/ordered_pointer_reuse_PASS.rs)
+orders a clear and a second publication with the same owner. The
+[missing history case](probes/cases/atomic_weak/pointer/latest_publication_alone_FAIL.rs)
+has the latest publication and lacks the history evidence. The
+[live loan case](probes/cases/atomic_weak/pointer/live_peek_excludes_word_reuse_FAIL.rs)
+requires the compiler to reject a clear before the final use of the reference.
+
+The native borrow requires every earlier write to happen before the
+plain read and every later write to happen after the reference expires.
+A relaxed clear can publish less than the writer's complete view.
+The caller must carry that complete view across handoffs and lend
+the exclusive word permission until the borrow ends. The history
+check alone cannot supply the writer's complete view.
+
 Exclusive teardown reads through the real `AtomicPtr::get_mut`, consumes that
 cell's history authority, and returns its last pointer and observed message
 view. Rust's exclusive handoff orders the earlier accesses before that read.
@@ -123,9 +143,13 @@ The event binding assumes a single RC11 execution supplies both the access
 histories and event receipts. A receipt's `CellId` identifies a live atomic
 allocation period. Its timestamp identifies the write or the exact
 reads-from source in that period. Timestamps within the same period strictly
-embed modification order. A successful compare-exchange uses the existing
-fresh successor timestamp for the write and the same reads-from source as
-its read half in the graph. As with ordinary atomics, the Rust-to-RC11
+embed modification order. In the split RC11 graph, the read of a swap or
+successful compare-exchange takes its source from the existing history.
+The immediately following write carries the successor timestamp and is
+the event named by the publication receipt. A failed comparison or a load
+has a read receipt only. The [timestamp proofs](proofs/rc11/FullFence.v)
+use these distinct receipt kinds to establish strict reads-before edges.
+As with ordinary atomics, the Rust-to-RC11
 binding and the target's implementation of the orderings need manual review.
 An ordinary acquire/release specification receipt gives its recorded
 ordering and history effect. Only the event wrappers certify an occurrence.

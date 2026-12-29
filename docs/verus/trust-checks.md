@@ -1,23 +1,77 @@
 # How the trust is checked
 
-Each Rust file of a crate with Verus code says on its first line what it is:
+The `verus_trust` source check classifies the Rust files it scans.
+It skips each member's `probes/` directory. The [probe runner](../../scripts/verus/probes.py)
+checks the [weak memory cases](../../euhedral-weak-memory/probes)
+separately, including examples that must fail verification.
 
-- `// verus: proven`: Verus verifies the whole file.
-- `// verus: trusted`: the file is checked by hand; anything may be in it. Every opt-out (an unchecked body, an axiom,
-  an external specification, glue Verus does not verify) lives in a trusted file.
-- no label: the file is plain and holds no Verus code.
+- `// verus: proven` marks source for the release checks. Verus checks the
+  active implementations against their specifications. The separate
+  source and VIR audits check coverage within the supported syntax.
+- `// verus: trusted` marks hand-reviewed code. Each edit changes the
+  file's recorded digest. Trusted files can contain verified functions
+  alongside unchecked bodies, axioms, native glue and external specifications.
+- A plain file has no label and no Verus code.
 
-The workspace test `verus_trust` (`euhedral-hashing/tests/verus_trust.rs`, run by
-`cargo test -p euhedral-hashing --test verus_trust`) checks every workspace file against its label. Each failure names
-its rule. The check reads tokens and lines: it accepts a small allowed set and refuses the rest. It guards against
-honest mistakes and proof shortcuts; hiding something on purpose is review's to catch.
+The workspace test `verus_trust` in
+[euhedral-hashing](../../euhedral-hashing/tests/verus_trust.rs) checks
+source tokens and lines against the rules for each label. Run it with
+`cargo test -p euhedral-hashing --test verus_trust`. Reviewers still
+check the assumptions and whether each contract states the public behavior.
 
 | Label | What the check requires |
 | --- | --- |
-| proven | The generally allowed `#[verifier::...]` attributes switch nothing off (`rlimit`, `opaque`, `type_invariant`, `spinoff_prover`, `loop_isolation`, `accept_recursive_types`, `reject_recursive_types`); no `axiom` or `external...` attribute (rule "unchecked code"); no `assume` or `admit` (rule "assumption"); the general build switches are `#[cfg(verus_keep_ghost)]` and the lint-only `cfg_attr(not(doc), allow(...))` (rule "build switch"); `include!` is disallowed. Only the paired `#[cfg(test)]` and `#[path]` at the end of the file may mount its corresponding test from `tests/unit/`; the scoped attribute exceptions follow below; what only Verus compiles (a file in a `verus/` folder, or an item under the switch) is `spec` or `proof` code or inside `tokenized_state_machine!`, and a module under the switch is declared `mod name;`, never inline (rule "Verus-only code"); outside `euhedral-weak-memory/src/`, each `vstd` path is one on an exact list, written whole with no brace group or glob but `vstd::prelude::*`, and neither `struct_with_invariants` nor `atomic_with_ghost` is used, so vstd's raw invariants and sequentially consistent atomics stay out (rule "vstd name"). |
-| trusted | Nothing inside; the file's SHA-256 is in its crate's list, so any edit shows in the list's diff. |
+| proven | The general `#[verifier::...]` attributes are `rlimit`, `opaque`, `type_invariant`, `spinoff_prover`, `loop_isolation`, `accept_recursive_types` and `reject_recursive_types`. The check rejects `axiom`, `external...` attributes, `assume`, `admit` and `include!`. Build switches and proof-only code follow the restrictions below. |
+| trusted | Each file's SHA-256 appears in its crate's manifest. Additional rules check specific native dispatches and trusted declarations. |
 | plain | No `verus!`, no `verifier::` attribute, no `verus_keep_ghost`, no Verus crate (`vstd` and the like). |
-| any | The label is the exact first line; a misspelled label, or the marker on another line, is refused (rule "label"). |
+| any | A label must match the first line exactly. The check rejects a misspelled or misplaced marker. |
+
+## Code included in a proven file
+
+The general build switches are `#[cfg(verus_keep_ghost)]` and the
+lint-only `cfg_attr(not(doc), allow(...))`. An ordinary unit test uses
+`#[cfg(test)]` followed by its `#[path]` at the end of its module.
+Two queue modules mount private proof callers under
+`#[cfg(verus_keep_ghost)]`. The [queue core](../../euhedral-data-structures/src/queues/core.rs)
+mounts the [pending publication caller](../../euhedral-data-structures/tests/unit/queues/core/pending.rs).
+The [partition dispatcher](../../euhedral-data-structures/src/queues/partitioned.rs)
+mounts the [clear callers](../../euhedral-data-structures/tests/unit/queues/partitioned/clear.rs).
+The check requires each exact private declaration once in its own module
+and a proven label on both the module and the caller. Release verification
+includes these callers even when ordinary unit tests are disabled.
+
+The source and lock checks use the running package's manifest directory
+when Cargo supplies it. A shared build directory can reuse a test binary
+compiled in a different checkout.
+
+Verus-only source in a `verus/` folder or under the ghost switch uses
+specifications, proofs or `tokenized_state_machine!`. Modules under that
+switch must have separate files with their own labels. Scoped exceptions
+have additional checks.
+
+Outside `euhedral-weak-memory/src/`, the check permits only listed
+`vstd` paths, written in full. It allows `vstd::prelude::*` and rejects
+other globs and brace groups. It also excludes `struct_with_invariants`
+and `atomic_with_ghost` to prevent use of raw invariants and sequentially
+consistent atomics from `vstd`.
+
+## What the retry exceptions allow
+
+`exec_allows_no_decreases_clause` allows an executable loop to run
+without proving when it finishes. Verus still checks the body and its
+invariants, and each return must meet the contract. These checks alone
+establish neither individual termination nor system-wide progress.
+
+| Operation | Sites | What can repeat |
+| --- | ---: | --- |
+| Pool metadata and tagged heads | 10 | Three size-class scans or reservations, five tagged head operations, one pin attempt and one free-ID claim |
+| Pool epochs and cohort heads | 4 | Epoch allocation, push, pop and detach |
+| Queues | 5 | Two reservation paths and three clear operations |
+| Atomics | 5 | Integer transform and combine, and floating-point add, transform and combine |
+| Synchronization | 4 | Two waits and the push and seal operations on a take-all stack |
+
+The four epoch and cohort exceptions apply to those four methods.
+The tagged heads, pinning and bitmap paths have separate checks.
 
 The source check allows `exec_allows_no_decreases_clause` for three size-class
 pool methods at their exact paths and implementation declarations.
@@ -40,7 +94,11 @@ records the remaining progress obligations.
 
 The raw pin attempt `BankedLifo::try_pin_record` in `pool/banked_lifo/pin.rs` also
 carries the decreases exception. Verus checks its executable body and
-partial-correctness contract. Its retry loop has no checked progress argument.
+partial-correctness contract. Each lost strong comparison advances the
+observed count timestamp. Verus checks this local retry bound and the
+conflicting selector when the pin samples zero. The
+[execution argument](../../euhedral-data-structures/proofs/pool/banked-lifo-progress.md)
+relates count changes to the finite candidate history.
 
 The metadata bitmap uses a checked `FreeIds::claim_word` retry loop. Its
 source exception covers the decreases clause and the proof-only loop
@@ -135,9 +193,9 @@ invariant, and postcondition.
 The audit accepts the executable termination opt-out on the named integer
 and floating-point CAS retry methods. A competing writer can make any
 attempt lose, and a weak exchange can fail spuriously. The exception
-matches the file, direct implementation, and method name. The VIR check
-still covers the entire method body, including every attempt's bounds,
-effects, and return contract.
+matches the file, direct implementation, and method name. Verus checks each
+attempt's bounds, effects and return contract. The VIR audit checks for
+the corresponding body.
 
 The same scoped decreases exception applies to three bounded multi-producer
 queue loops at their exact paths and declarations:
@@ -145,19 +203,17 @@ queue loops at their exact paths and declarations:
 CAS retry under concurrent producers), `Consumer::clear_bounded` in
 `queues/queue/role_types/spsc_drain.rs`, and `Consumer::clear_bounded_single`
 in `queues/queue/role_types/mpmc_ops.rs` (draining batches until a pass
-observes an empty front under concurrent producers). Verus checks their
-executable bodies, invariants, and partial-correctness contracts; no
-starvation-freedom or termination bound under unbounded concurrent offers is
-claimed. The per-observation counter-cycle bounds used by
+observes an empty front under concurrent producers). Verus checks the bodies,
+invariants and results on return. Competing offers can prevent an
+individual caller from finishing. The per-observation counter-cycle bounds used by
 `Core::mp_claim_bounded_loop` live in the trusted boundary
 `queues/sp_access/native/counter_limits.rs` (`load_tail_obs`, `load_epoch_obs`,
 `load_head_obs`, `tail_cas_no_wrap`, `epoch_renewal_cas_no_wrap`, and
 `bounded_refusal_head_no_wrap`), coupled to linear tracked observation tokens
 (`LiveTailObs`, `LiveEpochObs`, and `LiveHeadObs`) consumed by value at each
-dependent executable step rather than proof-callable axioms.
+dependent executable step. The age of each sample remains an assumption.
 
-The source check refuses `requires false` in every proven file with no
-exceptions. Growing slot selection (`sc_slot_select`, `sc_slot_select_step`,
+The source check rejects literal `requires false` clauses in proven files. Growing slot selection (`sc_slot_select`, `sc_slot_select_step`,
 `sc_advance_chunk_spsc`, and `sc_advance_chunk_unified` in `slot_selection.rs`
 and `growing_handoff.rs`) proves the bounded two-iteration `LINK` traversal
 directly across both single-producer and multi-producer queues. The check
@@ -173,19 +229,30 @@ carries a scoped `exec_allows_no_decreases_clause` exception. Each inner
 `sc_drain` pass is bounded and proven to terminate, but a concurrent producer
 can continuously replenish an unbounded queue while `clear` repeats full
 `u64::MAX` passes. The source check matches the exact file, `impl`, and `clear`
-method signature; Verus verifies the full body, loop invariant, and
-partial-correctness contract. All operational queue modules, including
-`queues/core.rs`, `queues/queue.rs`, `queues/queue/mpmc.rs` (`Consumer<T, Multi, S>`
-over `with_consumer_lock` and `sc_*`), `queues/partitioned/trusted.rs` (all
-twelve partitioned queue bridges), `SinkPush<T>` for `Producer<T, Multi, S>`,
-and `discard_claimed` in `queues/queue/consumer_claims/trusted.rs`, are verified
-directly by Verus. Three minimal trusted leaves remain at the queue handle and
-unwind boundaries: `queues/core/trusted_drop.rs` (`Send`/`Sync` for `Core`,
-`Drop` for `ConsumerLock`, `Core`, `BoundedHeadCommit`, and `HeadCommit`, and
-`set_unique_core_max_consume_batch`), `queues/queue/consumer_claims/trusted.rs`
-(`singleton`, `forget_empty_claims`, and unwind-only `Drop` for
-`ConsumerClaims`), and `queues/queue/sink/trait_def.rs` (the blanket `Sink<T>`
-to `SinkPush<T>` trait erasure bridge).
+method signature. Verus checks the loop body, invariant and return
+contract.
+
+## Native queue dispatch
+
+The checked queue methods depend on the handoffs listed in the
+[data structures manifest](../../euhedral-data-structures/verus-files.toml).
+The proof build and native Rust use different dispatch in several places.
+
+- Handle destruction in `queues/queue/role_types/role_drop.rs` forwards
+  single-role handles to the checked release. The last owner enters the
+  [cleanup walk](../../euhedral-data-structures/proofs/queues/automatic-cleanup.md)
+  through `queues/core/trusted_drop.rs`. Native ownership and destruction
+  supply exclusive access to that cursor and the remaining allocations.
+- The same file holds the core's thread-safety declarations, unique-owner
+  batch configuration and unwind guards for the consumer lock and head
+  publication. The consumer claims adapter in
+  `queues/queue/consumer_claims/trusted.rs` also handles unwinding.
+- The native `Sink::push` implementations and the proof build's
+  `SinkPush::push_with_view` methods meet in `queues/queue/sink/trait_def.rs`.
+  The source check pins the forwarding calls for vectors, deques, plain
+  queues and both producer modes. The payload and refusal contracts of
+  the destinations apply through those calls. A custom sink defines its
+  own behavior.
 
 The [single-role checkout audit](../../euhedral-hashing/tests/verus_trust/role_checkout.rs)
 checks the queue module mounts, implementation headers, receipt factory
@@ -236,14 +303,15 @@ The multi-producer reservation loop in
 the proof-only loop specification attribute only on `Core::mp_reserve`'s retry
 loop and on `Core::mp_fill`'s decreasing drain loop (`decreases incoming.len()
 - drain.cursor()`). Competing producers can retry `mp_reserve` indefinitely,
-so Verus checks its partial-correctness contract while `Core::mp_fill` proves
-loop termination directly. The workspace test
+so Verus checks its partial-correctness contract. The fill loop proves
+that each successful batch reduces the number of items left. Its individual
+reservation calls can still retry indefinitely. The workspace test
 `only_mp_reserve_may_omit_its_decreases_clause` rejects the decreases opt-out
-on `mp_fill`, `mp_offer`, any helper method, or any other file. The allowed
+on `mp_fill`, `mp_offer` and helpers in that reservation module. The allowed
 `vstd` path list includes `vstd::tokens::CountToken` for the proven sliding-floor
 cycle budget machine in `sp_access/verus/multi_producer/cycle_budget.rs`.
 
-A crate with labelled files depends (in `[dependencies]`) only on path crates with labelled files or on Verus's own
+A crate with labeled files depends (in `[dependencies]`) only on path crates with labeled files or on Verus's own
 crates, each non-path one at an exact `=` version (rules "crate dependency", "loose version"); the workspace root has no
 `[patch]` or `[replace]` for any of them (rule "patch").
 
@@ -259,7 +327,9 @@ history through finalization. Verus still verifies the owner. Review
 changes to the owner and its SHA-256 pin together.
 [Callback owner](../../euhedral-data-structures/src/queues/plain_queue/callbacks.rs).
 
-**The lists.** Each crate with labelled files has a `verus-files.toml` beside its `Cargo.toml`: its proven files, and
+## File manifests
+
+Each crate with labeled files has a `verus-files.toml` beside its `Cargo.toml`: its proven files, and
 its trusted files with the SHA-256 of each. The same test writes them: run normally it fails when a committed list
 differs from what the labels give; run with `VERUS_FILES_UPDATE=1` it rewrites them:
 
@@ -269,17 +339,68 @@ VERUS_FILES_UPDATE=1 cargo test -p euhedral-hashing --test verus_trust
 
 A changed list is reviewed with the change that caused it.
 
-**What Verus confirms.** The CI `verus` job verifies with `--release` and `--log vir`, and `scripts/verus/vir_trust.py`
-reads each crate's log: every function of a proven file was verified, none has an unchecked body, an assumption or an
-external specification, and none was compiled without being verified. It accepts what Verus's own macros write in a
-proven file: the stub `#[verus_spec]` writes beside each verified function, the token methods
-`tokenized_state_machine!` writes in the machine's module, and the `const _` of `objective_tokens!`.
-For machines with one plain type parameter, a generated method must have a unique path, the expected owner
-and the exact source span of the macro call in one compiler expansion. Only the machine owns generated assumptions.
-The machine and its direct `show` and `take_step` modules own generated external bodies. Handwritten proofs inside the machine
-retain their own source spans and undergo the ordinary checks. A crate whose
-manifest sets `[package.metadata.verus] verify = true` with no log fails. The audit also
-recognizes the pinned verifier's inferred resolution records for enum moves. In the
+## Release coverage
+
+The CI `verus` job runs with `--release` and `--log vir`.
+Each crate with proven files and each workspace member with
+`[package.metadata.verus] verify = true` must supply a distinct log with an
+executable or proof body from one of its own proven files.
+
+`scripts/verus/vir_trust.py` compares named executable and proof definitions
+in active proven files, including mounted proof clients, with the functions
+in that log. It follows the release module tree and configuration, tokenizes
+multiline declarations and counts each invocation of a supported local
+single-arm method macro. A match needs the right source file, module, name,
+mode and source position. A trait signature ending in a semicolon supplies
+no implementation. A default method needs its own body even when an item
+macro follows it or an implementation inherits it. The standard iterator
+size hint can be inherited from the standard library.
+
+Before following the item structure, the scanner indexes named `fn` tokens
+and references to local macros that define functions. It checks nested
+definitions in expression blocks and in signatures, including const
+arguments and array lengths. An inactive list element ends at its own
+boundary. A macro definition contributes functions at each active call.
+A trailing optional group can supply arguments inside a signature or
+call. Each active invocation still needs its own method bodies. The
+checker rejects optional items, conditional attributes supplied by such
+a group, unaccounted tokens and indirect template references.
+
+For an external stub produced by `#[verus_spec]`, the full path, including
+the implementation number, identifies one `_VERUS_VERIFIED_` twin.
+The mode and signature span must match. When the verifier splits a
+signature, the twin instead spans the exact specification attribute in
+a compiler expansion. Each repeated template method needs a distinct
+expansion per invocation. Methods in one generated implementation share
+that expansion.
+
+The typed VIR block for a function or method must span its source braces
+in the original file and compiler context, including when the
+signature was split. The pinned printer can wrap a block that never returns
+in a conversion at the same span. A derived method instead spans the
+derive name. A duplicate path, unmatched stub or missing definition fails
+the check. The check also rejects unchecked bodies, assumptions and
+external specifications outside the recognized exceptions.
+
+Generated state-machine token methods need the exact source span of a
+recognized invocation and a unique path in one compiler expansion.
+Only the machine itself owns generated assumptions. It and its direct
+`show` and `take_step` modules own generated external bodies. For machines
+without a type parameter, the log can also omit the span on a numbered
+field projection. That projection must occur once in the first implementation
+and share its index with at least two generated variant projections.
+Handwritten inductive lemmas keep their own source spans. The
+`objective_tokens!` macro can emit a `const _` in its own module.
+
+The comparison checks representation in the release log. The source scanner
+handles the Rust and Verus forms used here, including common derive methods,
+without independently expanding arbitrary macros. The span checks rely on
+the verifier's log and do not authenticate an expression's contents.
+The comparison does not require a body for each spec function, audit
+restrictions on associated types, or establish a separate solver verdict
+for each function. The verifier reports aggregate results for each crate.
+
+The audit recognizes the pinned verifier's inferred resolution records for enum moves. In the
 named pool, cleanup, and completion methods, these records must test the exact enum variant, resolve its
 matching payload and type, and use the verifier's inferred read kind for both reads.
 In `FastHead::guard_current`, the record must refer to the success payload of
