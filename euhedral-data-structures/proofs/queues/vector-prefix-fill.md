@@ -52,11 +52,6 @@ pins the vector loop's one callback per moved index and item. It also
 checks the multi-producer entry, fill loop and reservation dispatch,
 including the strong tail comparison.
 
-[Public tests](../../tests/queue_model.rs) call both producer operations
-inside a drain callback before the consumer publishes its head. They
-check the identity of a refused item, the order of the retained suffix
-and unbounded acceptance across all four role combinations.
-
 [The raw vector boundary](../../src/queues/vec_prefix/storage.rs) supplies
 three reviewed transitions. Opening clears the logical length while the
 guard exclusively holds the initialized buffer. Reading moves exactly

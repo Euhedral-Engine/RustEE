@@ -291,10 +291,12 @@ Following a LINK changes chunks and retries the same logical position.
 `Core::sc_slot_select`, `Core::sc_slot_select_step`, and
 `Core::sc_advance_chunk_unified` prove the bounded two-iteration growing
 selection loop and successor handoff for both single-producer and
-multi-producer growing queues. The [native schedules](../../tests/unit/queues/chunk.rs)
-also exercise peek, poll, and drain crossing while the successor's first item is
-unpublished, and check that consumers stop at a gap even if a later item is
-ready. Both slot representations run with and without pooling.
+multi-producer growing queues. A link can be visible while the successor's
+first slot is still empty. In that case the consumer can retire the old
+chunk and leave its logical head in place. A [checked caller](../../tests/unit/queues/core/pending.rs)
+keeps the first reservation unpublished while the next one is ready.
+Peek, poll and drain all stop at the first position. Once the earlier
+writer publishes, the drain delivers both in reservation order.
 
 The checked head Release requires a current cursor with no tentative
 advance. Ordinary head publication and the checked bounded commit share one

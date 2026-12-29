@@ -4,7 +4,8 @@ The [queue helpers](../../src/queues/queue_utils.rs) prove the following bounds 
 equivalences for release builds.
 
 - For a positive chunk size, the rounded size is the least power of two that
-  fits it, capped at `MAX_SIZE`.
+  fits it, capped at `MAX_SIZE`. The [public API test](../../tests/public_api.rs)
+  checks that the rounding helper panics for zero.
 - A ring layout provides both the length used for allocation and the mask
   used for indexing. The mask wraps an element counter to the same slot as
   dividing by two and taking the remainder by the ring size. The index is
@@ -13,8 +14,7 @@ equivalences for release builds.
   number of partitions, the result is a valid partition index.
 
 The proof relies on Verus's standard leading-zero specification and arithmetic
-lemmas. The [plain tests](../../tests/queue_utils.rs) also check that the Rust entry
-point rejects zero by panicking.
+lemmas.
 
 Concurrent queues accept signed positions. The masking operation uses the
 same slot as Euclidean division of the signed position by two, followed by

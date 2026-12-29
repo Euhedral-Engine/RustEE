@@ -59,6 +59,9 @@ again installs the current value and view as the new starting point. Earlier
 release receipts cannot establish the value across an exclusive edit. The
 public `get_mut` and `into_inner` wrappers call trusted native storage
 operations. Their contracts currently give no payload equality.
+The [native cases](../../tests/unit/sync/claim_cell.rs) edit and extract the
+owned value and check that a guard dropped on another thread releases
+its changes to the next claimant.
 
 The [weak-memory proof guide](../../../euhedral-weak-memory/PROOFS.md)
 describes the assumptions about actual atomic events, allocation identity,

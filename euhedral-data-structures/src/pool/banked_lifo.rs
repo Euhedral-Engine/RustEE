@@ -14,7 +14,7 @@ use references::ReferenceCount;
 use word::CLOSED;
 pub(super) use word::END;
 #[cfg(test)]
-use word::{COHORT, FROZEN, UNINITIALIZED, cursor};
+use word::UNINITIALIZED;
 
 #[path = "../../tests/unit/pool/banked_lifo/tagged/cohort/sample/completed.rs"]
 mod completed;
@@ -68,8 +68,6 @@ const _: () = assert!(size_of::<ReferenceCount>() == size_of::<AtomicU64>());
 const _: () = assert!(align_of::<ReferenceCount>() == align_of::<AtomicU64>());
 const _: () = assert!(size_of::<Record>() == 4 * size_of::<AtomicU64>());
 const _: () = assert!(align_of::<Record>() == align_of::<AtomicU64>());
-#[cfg(test)]
-const LAST_STAMP: u32 = (FROZEN - 2) >> 1;
 
 #[cfg(test)]
 #[path = "../../tests/unit/pool/banked_lifo.rs"]

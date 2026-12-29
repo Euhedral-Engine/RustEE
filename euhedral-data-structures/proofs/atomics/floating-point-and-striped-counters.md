@@ -78,3 +78,9 @@ arithmetic and bit conversion contracts, and panics on invalid indices.
 The [array caller](../../tests/unit/atomics/ordered_arrays.rs) proves
 bitwise comparison and replacement for arbitrary input encodings under
 the bit conversion contracts.
+
+The [native tests](../../tests/padding.rs) check signed zero, subnormal
+addition, ties to even, overflow and an invalid sum. Invalid indices must
+panic before invoking the update callback. A [thread-local stream
+test](../../tests/unit/atomics/thread_random.rs) checks both the recorded
+state change and stream output under Miri.

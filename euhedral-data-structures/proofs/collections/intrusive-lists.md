@@ -44,5 +44,6 @@ and each retained link keeps it alive after its head drops. A verified
 caller can borrow the link's witness to prove that a newly constructed
 head has a distinct identity. The allocation
 test covers push, move, unlink, append into empty and populated lists,
-clear, and reuse without further allocation. The list unit tests cover
-invalid storage and stale-link refusal.
+clear, and reuse without further allocation. The [iterator check](../../tests/unit/collections/intrusive_list.rs)
+uses a different store with detached links. Each direction visits its
+starting endpoint once and stops.

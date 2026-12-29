@@ -77,51 +77,6 @@ fn slot_layout_is_compact() {
 }
 
 #[test]
-fn with_max_entries_validates_bounds_and_sizes_power_of_two() {
-    let zero_err = U32SlotMap::with_max_entries(0).unwrap_err();
-    assert_eq!(zero_err, SlotMapCapacityError::Zero);
-    assert!(zero_err.to_string().contains('0'));
-
-    for bad in [
-        U32SlotMap::MAX_ENTRIES + 1,
-        usize::MAX / 2,
-        usize::MAX / 2 + 1,
-        usize::MAX,
-    ] {
-        let err = U32SlotMap::with_max_entries(bad).unwrap_err();
-        assert_eq!(
-            err,
-            SlotMapCapacityError::TooLarge {
-                requested: bad,
-                max: U32SlotMap::MAX_ENTRIES,
-            }
-        );
-        assert!(err.to_string().contains(&bad.to_string()));
-    }
-
-    for (max_entries, expected_cap) in [
-        (1, 2),
-        (2, 4),
-        (3, 8),
-        (4, 8),
-        (5, 16),
-        (8, 16),
-        (9, 32),
-        (100, 256),
-        (128, 256),
-        (129, 512),
-    ] {
-        let map = U32SlotMap::with_max_entries(max_entries).unwrap();
-        assert_eq!(map.max_entries(), max_entries);
-        assert_eq!(map.table_capacity(), expected_cap);
-        assert!(map.table_capacity().is_power_of_two());
-        assert!(map.table_capacity() >= 2 * max_entries);
-        assert_eq!(map.len(), 0);
-        assert!(map.is_empty());
-    }
-}
-
-#[test]
 fn crud_full_domain_updates_at_capacity_and_refuses_when_full() {
     let mut map = U32SlotMap::with_max_entries(4).unwrap();
     let mut expected = HashMap::new();

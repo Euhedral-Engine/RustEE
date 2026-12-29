@@ -12,8 +12,8 @@ position. The tail's low bit marks resize. Starting from zero, the sign
 changes after `2^62` item positions, and the same counter bits recur after
 `2^63` positions (`2^64` counter units). The bound counts counter advances
 for each observation independently of elapsed time, throughput, or total
-queue lifetime. The [native wrap tests](../../tests/unit/queues/core.rs)
-cross the signed boundary in ordinary reservation and resize.
+queue lifetime. The [reservation proof](multi-producer-resize.md)
+tracks logical positions across the signed boundary.
 
 At a billion item positions per second on one queue, a full tail cycle
 takes about 292 years. If a producer reads the current tail, ordinary

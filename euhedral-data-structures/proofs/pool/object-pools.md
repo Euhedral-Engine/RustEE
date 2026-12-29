@@ -157,8 +157,8 @@ custody and the source checks preserve the native box allocation. The
 function pointer call and the unwind state. The shared cleanup boundary
 supplies the native destructor panic operations.
 
-The [object pool tests](../../tests/object_pool.rs) cover live handle
-handoff, contention, exact refusal, partial reset, and nested unwinding.
+The [object pool tests](../../tests/object_pool.rs) exercise buffered checkout,
+batch draining and nested unwinding during reset and drop.
 The [owner-drop regression](../../tests/unit/pool/recycler.rs) keeps one
 admitted producer live while dropping the pool and verifies a subsequent
 refusal for both pool kinds. The [public clients](../../tests/unit/pool/object/public_clients.rs) follow

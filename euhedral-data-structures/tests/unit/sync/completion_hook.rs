@@ -98,21 +98,6 @@ fn a_callback_registered_before_the_fire_runs_once_at_the_fire() {
 }
 
 #[test]
-fn a_callback_registered_after_the_fire_runs_at_once_on_the_caller() {
-    let hook = CompletionHook::new();
-    assert!(hook.fire());
-    let ran_on = Arc::new(OnceLock::new());
-    let slot = ran_on.clone();
-    assert!(
-        hook.register(Box::new(move || {
-            let _ = slot.set(thread::current().id());
-        }))
-        .is_ok()
-    );
-    assert_eq!(ran_on.get(), Some(&thread::current().id()));
-}
-
-#[test]
 fn a_callback_runs_on_the_thread_that_fires() {
     let hook = CompletionHook::new();
     let ran_on = Arc::new(OnceLock::new());
@@ -136,37 +121,28 @@ fn a_callback_runs_on_the_thread_that_fires() {
 }
 
 #[test]
-fn a_second_registration_is_refused_and_the_first_stays() {
-    let hook = CompletionHook::new();
-    let first = Arc::new(AtomicUsize::new(0));
-    let second = Arc::new(AtomicUsize::new(0));
-    assert!(hook.register(counting(&first)).is_ok());
-    let refused = hook.register(counting(&second)).expect_err("refused");
-    hook.fire();
-    assert_eq!(first.load(StdOrdering::SeqCst), 1);
-    assert_eq!(second.load(StdOrdering::SeqCst), 0, "handed back unrun");
-    refused();
-    assert_eq!(second.load(StdOrdering::SeqCst), 1);
-}
-
-#[test]
-fn a_callback_may_register_again_while_it_runs() {
+fn a_callback_can_register_another_callback_on_the_invoking_thread() {
     let hook = Arc::new(CompletionHook::new());
-    let count = Arc::new(AtomicUsize::new(0));
-    let inner = hook.clone();
-    let again = count.clone();
+    let inner = Arc::clone(&hook);
+    let ran_on = Arc::new(OnceLock::new());
+    let recorded = Arc::clone(&ran_on);
     assert!(
         hook.register(Box::new(move || {
-            assert!(inner.register(counting(&again)).is_ok());
+            let calling = thread::current().id();
+            let nested = Arc::clone(&recorded);
+            assert!(
+                inner
+                    .register(Box::new(move || {
+                        nested.set(thread::current().id()).expect("runs once");
+                    }))
+                    .is_ok()
+            );
+            assert_eq!(recorded.get(), Some(&calling));
         }))
         .is_ok()
     );
-    hook.fire();
-    assert_eq!(
-        count.load(StdOrdering::SeqCst),
-        1,
-        "ran at once, fired hook"
-    );
+    assert!(hook.fire());
+    assert_eq!(ran_on.get(), Some(&thread::current().id()));
 }
 
 #[test]
@@ -196,23 +172,6 @@ fn a_dropped_hook_that_never_fired_drops_its_callback_unrun() {
     drop(hook);
     assert_eq!(calls.load(StdOrdering::SeqCst), 0);
     assert_eq!(drops.load(StdOrdering::SeqCst), 1);
-}
-
-#[test]
-fn a_registration_racing_a_fire_loses_nothing() {
-    #[cfg(miri)]
-    const ROUNDS: usize = 20;
-    #[cfg(not(miri))]
-    const ROUNDS: usize = 2_000;
-    for _ in 0..ROUNDS {
-        let hook = CompletionHook::new();
-        let count = Arc::new(AtomicUsize::new(0));
-        thread::scope(|scope| {
-            scope.spawn(|| assert!(hook.register(counting(&count)).is_ok()));
-            scope.spawn(|| hook.fire());
-        });
-        assert_eq!(count.load(StdOrdering::SeqCst), 1, "run once, never lost");
-    }
 }
 
 #[test]

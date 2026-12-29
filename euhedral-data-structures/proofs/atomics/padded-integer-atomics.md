@@ -57,3 +57,8 @@ and [cache padding](../../src/atomics/padding.rs). Verified callers import
 the receipt types and predicates from [atomics](../../src/atomics/mod.rs).
 The receipts record native orderings. The memory model uses the acquire
 and release consequences of sequential consistency.
+
+The [padding tests](../../tests/padding.rs) exercise the compiled scalar
+and array entry points and cache-line alignment. The
+[layout tests](../../tests/unit/atomics/padded_slots.rs) check oversized
+lengths without allocating a backing array.
