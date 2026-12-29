@@ -748,7 +748,6 @@ euhedral-data-structures/src/pool/size_class_pool/construction.rs SizeClassPoolI
 euhedral-data-structures/src/pool/size_class_pool/construction.rs StartupNamespaces objective
 euhedral-data-structures/src/pool/size_class_pool/proof/verus/custody.rs PairChain objective
 euhedral-data-structures/src/pool/size_class_pool/proof/verus/custody.rs SlotPair objective
-euhedral-data-structures/src/pool/size_class_pool/proof/verus/custody.rs ValueChain objective
 euhedral-data-structures/src/pool/size_class_pool/proof/verus/mod.rs ReturnRights objective
 euhedral-data-structures/src/queues/chunk/successor/verus/mod.rs StagedShare objective
 euhedral-data-structures/src/queues/core/assembly/activation.rs GrowingDetached contains-negative

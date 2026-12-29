@@ -164,6 +164,16 @@ needs to retain these rights and the boundary evidence across consumer
 changes. The [head observer](../../tests/unit/queues/chunk/multi_producer_head.rs)
 uses the native head Acquire to recover the corresponding install view.
 
+The [delayed publication](../../tests/unit/queues/core/pending.rs)
+starts with 7 in a two-slot chunk. One producer reserves position 1
+in the successor and pauses. A peer publishes 22 at position 2. After
+taking 7, the consumer sees no item on peek or poll and drains zero.
+Its logical head stays at 1. Once the first producer publishes 11 and
+hands off its view, peek borrows that publication in the reserved
+generation. Drain removes it and delivers 11 then 22. These results
+allow the physical cursor to cross the link before the item arrives.
+They do not identify which read first observed the link.
+
 ## Live multi-generation invariant and reservation loop
 
 The live multi-producer protocol assembles the pieces above into one shared

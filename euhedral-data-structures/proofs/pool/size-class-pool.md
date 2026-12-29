@@ -165,45 +165,24 @@ and its idle right. The release switches the actor to outside and parks
 the custody at the free bit. Its message covers the last writes, including
 when draining a detached slot without reading its value during unwinding.
 
-The [physical value operations](../../src/pool/size_class_pool/value_slots.rs)
-are shared by push, pop, and drain. The remaining
-[class stack](banked-lifo.md) obligation is to move the exact published
-value lease together with the link for its index. Push takes both at
-insertion. Pop returns both once with a view covering their writes. Detach
-transfers each pair to the detached chain exactly once. The drain guard
-holds each pair until it is returned, including if the callback unwinds.
-These obligations also apply when the head changes representation while
-an operation is delayed.
+## Pairing values with detached links
 
-## Paired custody
+A [push](../../src/pool/size_class_pool/dispatch.rs) deposits the
+published value in the vault before installing its slot on the class
+stack. The stack carries the slot's link and an attachment for that
+class. A pop uses the attachment it removes to withdraw the value.
+At this point the view acquired from the stack covers both writes.
+The [pair](../../src/pool/size_class_pool/proof/verus/custody.rs)
+holds the matching link permission and value lease until the slot
+is returned.
 
-The [custody model](../../src/pool/size_class_pool/proof/verus/custody.rs)
-has two sides. The class stack carries the published value of each index
-as an opaque payload beside its own link owner; the payload holds no link
-owner, because the stack already holds that one. Pushing a payload requires
-that it records the value just written and that the index is not already in
-the chain; it becomes the new top. Popping gives back exactly the top
-payload, seen at the popper's view. Detaching moves the whole chain, in
-order, and leaves the stack empty. After a pop or detach the pool joins each
-payload with the link owner handed out for the same index, which forms a
-pair: the value lease and the link permission of one index, both held at the
-chain's view, with the link's successor naming the next index. The pool
-holds pairs, one for each index of a detached chain, and the stack never
-does. No step splits a pair or yields it twice. The chain-level join (a
-whole payload chain with the stack's whole link chain) is not modeled; the
-pool's proofs start from the joined chain.
-
-The [pop and drain proofs](../../src/pool/size_class_pool/settle.rs) take the
-joined pair and its returning actor, which the pool forms from the class
-stack's payload and link owner. A pop reads the value
-recorded in the pair's lease, then returns the slot with the next preissued
-right. One drain step takes the top pair of the detached chain, reads its
-value, loads its successor through the pair's link permission, and returns
-the slot, in that order. The callback runs after the step, so the cursor
-already names the next pair when the callback runs. Each step returns the
-receipt for the slot it popped, and the remaining chain keeps its other pairs.
-Plain pop and drain call these proofs in place of the same operations in the
-same order.
+A drain takes the entire chain present at its successful head update.
+For a nonempty chain, the [vault proof](../../src/pool/size_class_pool/proof/verus/vault.rs)
+withdraws the first slot's value and proves the same step for the
+remaining links. Each link names the next slot or the end of the chain.
+The resulting pairs keep the detached order and cover exactly those
+slots. Each withdrawal identifies a distinct publication, including
+when two slots hold equal values. An empty detach needs no withdrawals.
 
 The [drain walk](../../src/pool/size_class_pool/settle.rs) returns one
 slot per iteration. It advances the cursor before delivering that slot's
@@ -221,17 +200,13 @@ requires a single invocation inside the helper, one delivery immediately
 after each slot return, and forwarding of the original closure to the
 walk. The callback must accept every value.
 
-The unwind walk, in the same file, is what the drain guard runs when the
-callback unwinds. It starts at the first pair not yet returned and returns
-each remaining pair once, in chain order: load the successor through the
-pair's link, then return the slot with the next right. It reads no value
-and runs no callback. The guard's `Drop` is one call to it. Two steps of
-this are not proven and rest on plain code: the handoff from an unwinding
-drain walk to the guard (the walk consumes the chain, the actors and the
-rights and states no postcondition for an unwind, so the guard's cursor
-`next` and its continued custody are not tied to the walk), and the start of
-the guard's walk in `Drop`, which reads the guard's cursor as the first pair
-not yet returned.
+If a callback unwinds, the guard starts at the next slot. Given the
+remaining pairs, actors and return rights, its cleanup loop follows
+the links and returns each remaining slot once, without reading values
+or calling the callback. Verus checks that loop on those inputs.
+The transfer of the cursor and ownership into the guard during unwind
+and the call from [Drop](../../src/pool/size_class_pool/drain_guard.rs)
+remain native obligations.
 
 A refused push holds no slot. The [slot admission](../../src/pool/size_class_pool/value_slots.rs)
 states that an error returns the pushed value itself. A class out of range
@@ -429,6 +404,13 @@ also starts from any ready private class holding a known pair in that
 order. Both pops succeed with the expected slots, stamps and values.
 The client places no bound on earlier calls and uses the same contract
 for a class that has already switched to cohort mode.
+
+With no other writers or readers, two independent pops on a known
+class order remove the first two available occurrences. Either worker
+can own the first one. A singleton gives one success, and an empty
+class gives none. The next pop after both workers return takes the
+third occurrence if present. The [competing pops](../../tests/unit/pool/size_class_pool/public_clients.rs)
+check the slot and publication stamp as well as the value.
 
 The [system bound](banked-lifo-progress.md) relates cohort retries to
 returned banked operations given complete execution prefixes. The runtime unwind
