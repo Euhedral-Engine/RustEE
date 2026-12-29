@@ -306,7 +306,7 @@ impl<S: FrontWord> SpscLinkObserved<S> {
             &&& (#[trigger] self.handoff.points[i]).loc() == slots[i as int].link_location()
             &&& seen_at(self.handoff.points[i], self.after, self.handoff.empties[i])
             &&& self.after.contains(self.handoff.points[i].hist().thread_view(self.handoff.empties[i]))
-            &&& self.handoff.points[i].covers_messages(self.handoff.empties[i], self.after)
+            &&& self.handoff.points[i].covers_writes(self.handoff.empties[i], self.after)
             &&& front_history(
                 self.handoff.points[i], self.handoff.empties[i], S::link_vacancy(),
                 if i == self.old_idx { Some(self.handoff.message) } else { None },
@@ -891,7 +891,7 @@ spec fn tagged_handoff_entry<T>(
     &&& seen_at(pts[i], seen, empties[i])
     &&& pts[i].hist().contains_timestamp(empties[i])
     &&& seen.contains(pts[i].hist().thread_view(empties[i]))
-    &&& pts[i].covers_messages(empties[i], seen)
+    &&& pts[i].covers_writes(empties[i], seen)
     &&& front_history(pts[i], empties[i], EMPTY, None)
 }
 
@@ -975,7 +975,7 @@ pub(super) proof fn tagged_handoff_to_but<T>(
             &&& seen_at(handoff.points[i], handoff.consumer, handoff.empties[i])
             &&& handoff.points[i].hist().contains_timestamp(handoff.empties[i])
             &&& handoff.consumer.contains(handoff.points[i].hist().thread_view(handoff.empties[i]))
-            &&& handoff.points[i].covers_messages(handoff.empties[i], handoff.consumer)
+            &&& handoff.points[i].covers_writes(handoff.empties[i], handoff.consumer)
             &&& front_history(
                 handoff.points[i], handoff.empties[i], EMPTY,
                 if i == link { Some(handoff.message) } else { None },
@@ -1033,7 +1033,7 @@ pub(super) proof fn tagged_mp_rest_to_but<T>(
             &&& (#[trigger] points[i]).loc() == slots[i as int].state.loc()
             &&& seen_at(points[i], floor, empties[i])
             &&& floor.contains(points[i].hist().thread_view(empties[i]))
-            &&& points[i].covers_messages(empties[i], floor)
+            &&& points[i].covers_writes(empties[i], floor)
             &&& front_history(points[i], empties[i], EMPTY, None)
         },
     ensures
@@ -1069,7 +1069,7 @@ spec fn compact_handoff_entry<T: CompactPointer>(
     &&& seen_at(pts[i], seen, empties[i])
     &&& pts[i].hist().contains_timestamp(empties[i])
     &&& seen.contains(pts[i].hist().thread_view(empties[i]))
-    &&& pts[i].covers_messages(empties[i], seen)
+    &&& pts[i].covers_writes(empties[i], seen)
     &&& front_history(pts[i], empties[i], ptr::null_mut::<u8>(), None)
 }
 
@@ -1140,7 +1140,7 @@ pub(super) proof fn compact_handoff_to_but<T: CompactPointer>(
             &&& seen_at(handoff.points[i], handoff.consumer, handoff.empties[i])
             &&& handoff.points[i].hist().contains_timestamp(handoff.empties[i])
             &&& handoff.consumer.contains(handoff.points[i].hist().thread_view(handoff.empties[i]))
-            &&& handoff.points[i].covers_messages(handoff.empties[i], handoff.consumer)
+            &&& handoff.points[i].covers_writes(handoff.empties[i], handoff.consumer)
             &&& front_history(
                 handoff.points[i], handoff.empties[i], ptr::null_mut::<u8>(),
                 if i == link { Some(handoff.message) } else { None },
@@ -1189,7 +1189,7 @@ pub(super) proof fn compact_mp_rest_to_but<T: CompactPointer>(
             &&& (#[trigger] points[i]).loc() == slots[i as int].ptr.loc()
             &&& seen_at(points[i], floor, empties[i])
             &&& floor.contains(points[i].hist().thread_view(empties[i]))
-            &&& points[i].covers_messages(empties[i], floor)
+            &&& points[i].covers_writes(empties[i], floor)
             &&& front_history(points[i], empties[i], ptr::null_mut::<u8>(), None)
         },
     ensures

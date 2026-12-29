@@ -123,7 +123,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
         &&& 0 <= self.slot_index(head) < predecessor.chunk_value().slot_values().len()
         &&& tag.loc() == predecessor.chunk_value().slot_values()[self.slot_index(head)].link_location()
         &&& sees_latest(tag, view, link.receipt().timestamp)
-        &&& tag.covers_messages(link.receipt().timestamp, view)
+        &&& tag.covers_writes(link.receipt().timestamp, view)
         &&& entry.valid()
         &&& entry.entry().is_none()
         &&& entry.activation().0 == staged.custody().chunk_value().entry_location()

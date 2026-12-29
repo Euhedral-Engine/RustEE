@@ -60,13 +60,15 @@ lock holder acquires the release of its predecessor. A failed claim
 permits no access to the front. During growth the consumer acquires
 the link before changing chunks.
 
-The [compact borrow](../../src/queues/chunk/compact_payload.rs) requires
-all earlier writes to happen before the plain read. Reuse must follow
-the last use of the reference. The verifier checks the message history
-and transfer of the post-clear view. A relaxed clear can publish a
-smaller message. The [native ordering obligation](../../../euhedral-weak-memory/PROOFS.md)
-therefore applies at each call that borrows a compact word, including
-a callback that inspects the front during a drain or transfer.
+A [compact borrow](../../src/queues/chunk/compact_payload.rs) requires
+the consumer to cover the writer of every earlier entry in the slot's
+history. A release store publishes its writer's view. For a relaxed
+clear, the consumer retains its own view after the store. Each handoff
+must carry that view forward, including across chunk reuse. The
+[atomic model](../../../euhedral-weak-memory/PROOFS.md) records each
+writer's view independently of what its message publishes. The
+consumer keeps the slot on loan through the last use of the reference,
+including when a drain or transfer callback reads the front.
 
 ## Storage dispatch
 

@@ -137,7 +137,7 @@ impl<R, E, V> Life<R, E, V> {
         self.floor = after;
         assert forall |i: usize| i < self.key.slots() implies
             after.contains(#[trigger] self.points[i].hist().thread_view(self.empties[i]))
-            && self.points[i].covers_messages(self.empties[i], after) by {
+            && self.points[i].covers_writes(self.empties[i], after) by {
             old(self).slot_words(i);
             ThreadView::contains_trans(after, start, old(self).floor);
             ThreadView::contains_trans(after, old(self).floor, self.points[i].hist().thread_view(self.empties[i]));
@@ -269,7 +269,7 @@ impl<R, E, V> Life<R, E, V> {
                 )
                 &&& super::life::seen_at(self.all_points()[i], self.floor, self.empties[i])
                 &&& self.floor.contains(self.all_points()[i].hist().thread_view(self.empties[i]))
-                &&& self.all_points()[i].covers_messages(self.empties[i], self.floor)
+                &&& self.all_points()[i].covers_writes(self.empties[i], self.floor)
                 &&& self.floor.contains(self.vacated[i].seen)
             } by {
                 before.slot_words(i);
@@ -413,7 +413,7 @@ impl<R, E, V> Life<R, E, V> {
         ThreadView::contains_trans(after, start, old_floor);
         assert forall |i: usize| i < slots && i != slot implies seen_at(#[trigger] old_points[i], after, self.empties[i])
             && after.contains(old_points[i].hist().thread_view(self.empties[i]))
-            && old_points[i].covers_messages(self.empties[i], after) by {
+            && old_points[i].covers_writes(self.empties[i], after) by {
             before.slot_words(i);
             old_points[i].get_timestamp_monotonic(after, old_floor);
             old_points[i].covers_later(self.empties[i], old_floor, after);
@@ -620,7 +620,7 @@ impl<R, E, V> Life<R, E, V> {
         self.floor = after;
         assert forall |i: usize| i < self.key.slots() implies
             after.contains(#[trigger] self.points[i].hist().thread_view(self.empties[i]))
-            && self.points[i].covers_messages(self.empties[i], after) by {
+            && self.points[i].covers_writes(self.empties[i], after) by {
             before.slot_words(i);
             ThreadView::contains_strict_contains(after, start);
             ThreadView::contains_trans(after, start, before.floor);
@@ -664,7 +664,7 @@ impl<R, E, V> Life<R, E, V> {
             forall |i: usize| i < self.key.slots() ==> {
                 &&& (#[trigger] handoff.points[i]).loc() == self.key.cells[i as int]
                 &&& seen_at(handoff.points[i], after, handoff.empties[i])
-                &&& handoff.points[i].covers_messages(handoff.empties[i], after)
+                &&& handoff.points[i].covers_writes(handoff.empties[i], after)
                 &&& front_history(handoff.points[i], handoff.empties[i],
                     self.key.empty, if i == self.key.index(self.consumed) { Some(handoff.message) } else { None })
             },
@@ -722,7 +722,7 @@ impl<R, E, V> Life<R, E, V> {
         assert forall |i: usize| i < slots implies {
             &&& (#[trigger] self.points[i]).loc() == self.key.cells[i as int]
             &&& seen_at(self.points[i], after, self.empties[i])
-            &&& self.points[i].covers_messages(self.empties[i], after)
+            &&& self.points[i].covers_writes(self.empties[i], after)
             &&& front_history(self.points[i], self.empties[i],
                 self.key.empty, if i == slot { Some(self.message(position).unwrap()) } else { None })
         } by {
@@ -936,7 +936,7 @@ impl<R, E, V> Life<R, E, V> {
         assert forall |i: usize| i < self.key.slots() implies
             seen_at(#[trigger] full_after.points[i], after, self.empties[i])
             && after.contains(full_after.points[i].hist().thread_view(self.empties[i]))
-            && full_after.points[i].covers_messages(self.empties[i], after)
+            && full_after.points[i].covers_writes(self.empties[i], after)
             && after.contains(self.vacated[i].seen) by {
             full_before.slot_words(i);
             assert(full_after.points[i] == full_before.points[i]);
@@ -1149,7 +1149,7 @@ impl<R, E, V> Life<R, E, V> {
                 assert forall |i: usize| i < slots && i != slot implies
                     seen_at(#[trigger] full_before.points[i], after, self.empties[i])
                     && after.contains(full_before.points[i].hist().thread_view(self.empties[i]))
-                    && full_before.points[i].covers_messages(self.empties[i], after) by {
+                    && full_before.points[i].covers_writes(self.empties[i], after) by {
                     full_before.slot_words(i);
                     full_before.points[i].get_timestamp_monotonic(after, old_floor);
                     full_before.points[i].covers_later(self.empties[i], old_floor, after);
@@ -2082,7 +2082,7 @@ impl<R, E, V> Life<R, E, V> {
                 assert forall |i: usize| i < self.key.slots() implies {
                     &&& seen_at(#[trigger] full_after.points[i], after, self.empties[i])
                     &&& after.contains(full_after.points[i].hist().thread_view(self.empties[i]))
-                    &&& full_after.points[i].covers_messages(self.empties[i], after)
+                    &&& full_after.points[i].covers_writes(self.empties[i], after)
                     &&& after.contains(self.vacated[i].seen)
                 } by {
                     full_before.slot_words(i);
@@ -2247,7 +2247,7 @@ impl<R, E, V> Life<R, E, V> {
                     &&& (#[trigger] out.1[i]).loc() == self.key.cells[i as int]
                     &&& seen_at(out.1[i], self.floor, out.2@[i])
                     &&& self.floor.contains(out.1[i].hist().thread_view(out.2@[i]))
-                    &&& out.1[i].covers_messages(out.2@[i], self.floor)
+                    &&& out.1[i].covers_writes(out.2@[i], self.floor)
                     &&& front_history(out.1[i], out.2@[i], self.key.empty, None)
                 }
                 &&& out.3.valid(self.key.registry, self.key.first)
@@ -2294,7 +2294,7 @@ impl<R, E, V> Life<R, E, V> {
             &&& (#[trigger] self.points[i]).loc() == self.key.cells[i as int]
             &&& seen_at(self.points[i], self.floor, self.empties[i])
             &&& self.floor.contains(self.points[i].hist().thread_view(self.empties[i]))
-            &&& self.points[i].covers_messages(self.empties[i], self.floor)
+            &&& self.points[i].covers_writes(self.empties[i], self.floor)
             &&& front_history(self.points[i], self.empties[i], self.key.empty, None)
         } by {
             full.slot_words(i);

@@ -47,7 +47,8 @@ use crate::queues::verus::growing_spsc::{
 use crate::queues::verus::sp_credit::{represents, sees_latest};
 #[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::atomic_weak::{
-    AtomicPointsTo, LoadData, StoreData, group_view_history, load_acquire, store_release,
+    AtomicPointsTo, LoadData, StoreData, group_view_history, load_acquire, load_relaxed,
+    store_release,
 };
 #[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::thread_view::{ThreadView, ViewSeen, group_thread_view_axioms};
@@ -65,6 +66,35 @@ broadcast use {
     consumer_fields,
     live_mp_inv_iff,
 };
+
+/// The consumer already sees the last head publication. Its relaxed load
+/// therefore selects that position, even when the signed word has wrapped.
+#[cfg(verus_keep_ghost)]
+proof fn decode_published_head(
+    right: HeadRight, before: ThreadView, after: ThreadView, value: i64, read: LoadData,
+)
+    requires
+        right.valid(),
+        sees_latest(right.word(), before, right.tip()),
+        load_relaxed(right.word(), before, after, value, read.timestamp, read.message_view),
+    ensures
+        read.timestamp == right.tip(),
+        right.word().hist().contains_timestamp(read.timestamp),
+        right.word().hist().value(read.timestamp) == value,
+        right.positions().contains_key(read.timestamp),
+        right.positions()[read.timestamp] % 2 == 0,
+        represents(value, right.positions()[read.timestamp]),
+        value & RESIZING == 0,
+{
+    assert(right.word().hist().contains_timestamp(read.timestamp));
+    assert(read.timestamp == right.tip());
+    assert(right.positions().contains_key(read.timestamp));
+    assert(RESIZING == 1) by (compute);
+    assert(crate::queues::verus::sp_credit::TICKET_PERIOD % 2 == 0) by (compute);
+    assert((value as int) % 2 == 0);
+    assert(value & 1i64 == 0) by (bit_vector)
+        requires value % 2 == 0;
+}
 
 #[cfg(verus_keep_ghost)]
 proof fn borrow_unified_load_head_pt<'a, T, S: SlotStorage<T>>(
@@ -397,8 +427,7 @@ impl QueueWord {
                                 ConsumerMode::Spsc => {
                                     let ghost right = right_opt.unwrap();
                                     let ghost r = reader.unwrap();
-                                    assert(right.word().hist().contains_timestamp(read.timestamp));
-                                    assert(read.timestamp == right.tip());
+                                    decode_published_head(right, before, view@, raw, read);
                                     cursor = HeadCursor { position: ConsumerPosition {
                                         word: self.loc(), first: right.positions()[right.tip()],
                                         published_stamp: read.timestamp, limit, completed: 0, pending: false,
@@ -410,15 +439,7 @@ impl QueueWord {
                                 ConsumerMode::LiveMp => {
                                     let ghost right = right_opt.unwrap();
                                     let ghost key = mp_inv.constant().unwrap();
-                                    assert(right.word().hist().contains_timestamp(read.timestamp));
-                                    assert(read.timestamp == right.tip());
-                                    assert(RESIZING == 1) by (compute);
-                                    assert(raw & RESIZING == 0) by {
-                                        assert(crate::queues::verus::sp_credit::TICKET_PERIOD % 2 == 0) by (compute);
-                                        assert((raw as int) % 2 == 0);
-                                        assert(raw & 1i64 == 0) by (bit_vector)
-                                            requires raw % 2 == 0;
-                                    };
+                                    decode_published_head(right, before, view@, raw, read);
                                     let tracked mut st = mp_state_opt.tracked_unwrap();
                                     let tracked hb = register_head_bound(
                                         key, &mut st, before, read.timestamp, right.positions()[right.tip()],

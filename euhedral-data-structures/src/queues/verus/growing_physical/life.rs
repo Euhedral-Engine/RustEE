@@ -455,7 +455,7 @@ impl<R, E, V> Life<R, E, V> {
             &&& front_history(self.all_points()[i], self.empties[i], self.key.empty, self.messages[i])
             &&& seen_at(self.all_points()[i], self.floor, self.empties[i])
             &&& self.floor.contains(self.all_points()[i].hist().thread_view(self.empties[i]))
-            &&& self.all_points()[i].covers_messages(self.empties[i], self.floor)
+            &&& self.all_points()[i].covers_writes(self.empties[i], self.floor)
             &&& self.floor.contains(self.vacated[i].seen)
         }
         &&& forall |p: int| #[trigger] self.marks.contains_key(p) && self.live(p) ==>
@@ -555,7 +555,7 @@ impl<R, E, V> Life<R, E, V> {
             front_history(self.all_points()[slot], self.empties[slot], self.key.empty, self.messages[slot]),
             seen_at(self.all_points()[slot], self.floor, self.empties[slot]),
             self.floor.contains(self.all_points()[slot].hist().thread_view(self.empties[slot])),
-            self.all_points()[slot].covers_messages(self.empties[slot], self.floor),
+            self.all_points()[slot].covers_writes(self.empties[slot], self.floor),
             !(self.loaned_word matches Some((li, _)) && li == slot) ==> {
                 &&& self.points.contains_key(slot)
                 &&& self.points[slot] == self.all_points()[slot]
@@ -648,7 +648,7 @@ impl<R, E, V> Life<R, E, V> {
                 &&& front_history(points[i], empties[i], key.empty, None)
                 &&& seen_at(points[i], key.initial, empties[i])
                 &&& key.initial.contains(points[i].hist().thread_view(empties[i]))
-                &&& points[i].covers_messages(empties[i], key.initial)
+                &&& points[i].covers_writes(empties[i], key.initial)
             },
         ensures
             life.instance == instance,
@@ -705,7 +705,7 @@ impl<R, E, V> Life<R, E, V> {
             &&& front_history(life.points[i], life.empties[i], key.empty, life.messages[i])
             &&& seen_at(life.points[i], life.floor, life.empties[i])
             &&& life.floor.contains(life.points[i].hist().thread_view(life.empties[i]))
-            &&& life.points[i].covers_messages(life.empties[i], life.floor)
+            &&& life.points[i].covers_writes(life.empties[i], life.floor)
             &&& life.floor.contains(life.vacated[i].seen)
         } by {
             assert(i < slots);

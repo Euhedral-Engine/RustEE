@@ -166,7 +166,7 @@ pub(in crate::queues::chunk) proof fn begin_tagged_life(
         &&& crate::queues::verus::front_history::front_history(points[i], empty[i], key.empty, None)
         &&& crate::queues::verus::growing_physical::life::seen_at(points[i], key.initial, empty[i])
         &&& key.initial.contains(points[i].hist().thread_view(empty[i]))
-        &&& points[i].covers_messages(empty[i], key.initial)
+        &&& points[i].covers_writes(empty[i], key.initial)
     } by {
         project_initial_tag(slots_seq, initial, i);
         points[i].get_timestamp_monotonic(seen@, initial.1@);

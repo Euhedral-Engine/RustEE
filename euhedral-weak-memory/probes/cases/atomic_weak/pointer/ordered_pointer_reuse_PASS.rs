@@ -42,6 +42,12 @@ fn a_reused_pointer_word_keeps_the_earlier_publication(empty: *mut u8, a: *mut u
             second.timestamp(), second.message_view(), view@);
         assert(point.hist().is_max_timestamp(second.timestamp()));
         point.covered_message(second.timestamp(), view@, first.timestamp());
+        point.covered_message(second.timestamp(), view@, clear.timestamp);
+        assert(point.writer_view(clear.timestamp) == after_clear) by {
+            assert(vacant.writer_view(clear.timestamp) == after_clear);
+            vacant.retained_writer(point, clear.timestamp);
+        }
+        assert(view@.contains(point.writer_view(clear.timestamp)));
         assert(view@.contains(first.message_view()));
     }
     // SAFETY: The first borrow ended before the clear and both writes are visible.

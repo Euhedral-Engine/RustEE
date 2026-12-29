@@ -389,7 +389,7 @@ pub(in crate::queues) open spec fn mp_held_entry_valid<T, S: SlotStorage<T>>(
     &&& (!S::spsc_needs_word_loan() || need_loan ==> S::front_readable_valid(slot, held.readable, held.word_loan, view))
     &&& sees_latest(h.point, h.seen, h.msg.stamp)
     &&& h.seen.contains(h.msg.message)
-    &&& h.point.covers_messages(h.msg.stamp, h.seen)
+    &&& h.point.covers_writes(h.msg.stamp, h.seen)
     &&& h.seen.contains(cursor.reader@.floor)
     &&& view.contains(h.seen)
     &&& view.contains(cursor.reader@.floor)

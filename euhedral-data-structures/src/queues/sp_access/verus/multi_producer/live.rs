@@ -1703,6 +1703,7 @@ pub(in crate::queues) open spec fn gen_entry_valid_fields<T, S: SlotStorage<T>>(
             &&& lh.publication@.recorded_by(lw)
             &&& S::is_link(lh.publication@.marker())
             &&& lw.hist().is_max_timestamp(lh.publication@.receipt().timestamp)
+            &&& lw.writer_view(lh.publication@.receipt().timestamp) == pub_msg
             &&& (lw.get_timestamp(pub_msg) matches Some(lf) && lh.publication@.receipt().timestamp <= lf)
             &&& store_insert_history(
                 e.link_point@.unwrap(), lw, lh.publication@.marker(),

@@ -82,6 +82,7 @@ proof fn prepare_pair<R: Objective, E: Objective, V>(
         release.order == Ordering::Release, first.hist().is_max_timestamp(release.timestamp),
         first.get_timestamp(release.message_view) matches Some(stamp) && release.timestamp <= stamp,
         store_insert_history(before, first, message, release.timestamp, release.message_view),
+        first.writer_view(release.timestamp) == release.message_view,
         payload(message), message != vacancy,
         records(0, full, first, FrontMessage { stamp: release.timestamp, word: message, message: release.message_view }),
         vacant(1, empty, seen),
