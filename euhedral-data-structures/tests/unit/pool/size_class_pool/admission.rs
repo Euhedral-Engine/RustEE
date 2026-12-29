@@ -407,6 +407,12 @@ pub(super) fn paused_checkout_publishes_above_the_intervening_push(
         assert(sample.calls.unfinished > 0 && sample.charged(cap as nat));
         assert(counts.bounded() && counts.unfinished > 0 && counts.returned > 0 && counts.published >= 1);
         assert(completed.pending_slot(prior) == Some(idx));
+        let ghost (decided, pending, responses) = completed.decisions();
+        assert(decided <= 2 && responses >= 1 && decided == pending + responses);
+        let ghost (now, held, answered) = pool.during_decision(
+            base, &startup, admission.pending.tracked_borrow(), receipt.publication.tracked_borrow().reading(receipt.credit.unwrap()),
+        );
+        assert(now == 2 && held == 1 && answered == 1);
         let tracked resumed = right.resume();
         assert(resumed == active);
         let ghost earlier = right.observation();
@@ -426,7 +432,9 @@ pub(super) fn paused_checkout_publishes_above_the_intervening_push(
     }
     proof_decl! {
         let tracked done = resumed.close(calls, 1);
-        let tracked latest = left.record_response(calls, call.key(), done, posted);
+        let tracked reading = pool.record_decision(base, &startup, 0, admission.receipt.tracked_borrow(),
+            admission.pending.tracked_unwrap(), &done);
+        let tracked latest = left.record_response(calls, call.key(), done, posted, reading, admission.receipt.unwrap());
         assert(latest.counts().0 == prior);
         let ghost later = left.observation();
         assert(later.revision > earlier.revision);

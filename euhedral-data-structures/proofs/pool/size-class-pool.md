@@ -87,15 +87,33 @@ its first current sample. A new sweep opens at or after its predecessor's
 last snapshot. The count therefore bounds the whole prefix, including a
 caller that has yet to claim a slot.
 
-The [admission proof](../../src/pool/size_class_pool/available_slots/credits/proof/verus/mod.rs)
-charges grants and confirmed refusals to distinct public pushes. A call
-that stops after a credit comparison retains the receipt. Supply the
-actual calls, their return clocks and the admissions through the
-selected cutoff. If a physical decision has no matching invocation,
-the proof identifies its receipt. Otherwise, for execution width `W`
-and `d` public returns there are at most `W+d` decisions. This bounds
-the retries of one credit reservation, one word claim, or one full
-sweep loop by `2*(W+d)` each. Every sweep visits finitely many words.
+Each grant or confirmed refusal opens one pending decision in the
+[credit history](../../src/pool/size_class_pool/available_slots/credits/verus/model.rs).
+A valid push records its answer only after closing the matching
+invocation with the actual result. Doing so consumes the decision's
+unique right. A caller that pauses before the comparison has no
+decision yet. Once it wins the comparison it counts exactly once,
+even if it stops before claiming a slot or publishing. An invalid
+class does not reach the credit counter.
+
+At every lost credit or word comparison and every failed sweep,
+the [prefix proof](../../src/pool/size_class_pool/available_slots/credits/proof/verus/mod.rs)
+counts decisions as pending plus answered. With at most `W`
+outstanding invocations and `d` cumulative recorded answers, each
+of these three loops can retry at most `2*(W+d)` times in one
+execution of that loop. A further failure requires either a larger
+pending population or another recorded answer. Earlier pushes on any
+class can contribute to `d`. No external receipt list is needed.
+The separate check against supplied calls still identifies the
+physical decision missing from an incomplete list.
+
+The [two workers](../../tests/unit/pool/size_class_pool/admission.rs)
+hold separate rights. One pauses after claiming a slot. The other
+publishes and returns. The credit history at a later read while the
+first worker still holds its right has exactly two decisions, one
+pending and one answered. The publication also carries the earlier
+credit counts sampled when that worker recorded its answer. These
+reads and the head transfer sample need not be simultaneous.
 
 The public admission counts project the state when sampled, which
 can include activity since the named credit event. A fresh default
