@@ -407,6 +407,17 @@ pub(super) fn default_drains_duplicates_and_preserves_other_classes(
             pool.refusal_bound(base, &startup, p1_receipt.credit.tracked_borrow());
             assert(false);
         }
+    }
+    proof! {
+        let (started, updates, admissions, edits) = pool.admission_counts(
+            base, &startup, p1_receipt.credit.tracked_borrow());
+        let totals = access.class_transfer_counts(0);
+        assert(totals.published >= totals.withdrawn + 1);
+        assert(totals.published <= totals.startup + totals.returned + totals.unfinished);
+        assert(p1_receipt.credit.unwrap().element().1 == started + 1);
+        assert(updates == 1 && admissions == 1 && edits <= 2);
+    }
+    proof_decl! {
         let ghost s1 = p1_receipt.slot.unwrap();
 
         let ghost before_c2 = startup;
@@ -1358,6 +1369,11 @@ pub(super) fn private_one_slot_reuse_after_pop_and_drain(
         }
         assert(p3 == Ok(()));
         assert(p3_rec.slot.unwrap() == slot1);
+        // This call follows a completed drain. The same credit ordering
+        // holds if the outer call is paused after restoring its slot.
+        assert(ts2 < p3_rec.credit.unwrap().element().1);
+        pool.return_recorded(base, &startup, &ret2.receipt, p3_rec.credit.tracked_borrow());
+        assert(p3_rec.credit.unwrap().element().2.completed_returns.contains(ts2));
         let ghost b6 = startup;
         let tracked r3 = pool.issue_return_rights(base, &mut startup, 1);
         pool.ready_after_update(1, base, view@, b6, startup);

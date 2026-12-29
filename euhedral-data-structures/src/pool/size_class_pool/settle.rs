@@ -348,6 +348,7 @@ impl<const CLASSES: usize> SizeClassPool<CLASSES> {
                 chain = rest;
                 actors = rest_actors;
                 rights = spent;
+                super::available_slots::traffic::before_delivery(returned.receipt);
                 receipts.tracked_insert(rights_before.next_id(), returned);
                 receipts_after_return(
                     order0, first, rights_before.next_id() - first, receipts_before, returned,

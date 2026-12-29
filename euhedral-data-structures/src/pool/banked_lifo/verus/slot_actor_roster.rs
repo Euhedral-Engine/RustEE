@@ -186,6 +186,15 @@ impl RosterAccess {
         &&& self.shared.is_some() ==> self.shared.unwrap().instance_id() == self.id()
     }
 
+    pub(in crate::pool) proof fn occupied(
+        tracked &self, head: nat,
+    ) -> (counts: super::slot_actors::TransferCounts)
+        requires self.valid(), self.private(), head < self.head_count(),
+        ensures counts.bounded(), counts.withdrawn + self.count(head) <= counts.published,
+    {
+        self.instance.occupied(head, self.private.tracked_borrow())
+    }
+
     pub(in crate::pool) closed spec fn counts(self) -> Map<nat, nat> {
         self.private.unwrap().value()
     }
@@ -549,11 +558,13 @@ impl slot_actors::Instance {
     }
 
     pub(in crate::pool::banked_lifo) proof fn park_initial_actors(
-        tracked &self, head: nat, selector: InstanceId, tracked mut actors: Map<nat, SlotActor>,
+        tracked &self, tracked mut seeds: slot_actors::seeds,
+        head: nat, selector: InstanceId, tracked mut actors: Map<nat, SlotActor>,
         tracked mut rights: Map<nat, RawActorRight>, tracked ticket: HeadRoster, tracked census: &mut ParkedActors,
         tracked access: &mut RosterAccess,
     ) -> (tracked parked: (HeadActors, HeadRoster))
         requires
+            seeds.instance_id() == self.id(), seeds.count() == actors.dom().len(),
             old(census).instance_id() == self.id(),
             old(access).valid(), old(access).private(), old(access).id() == self.id(),
             ticket.instance_id() == self.id() && ticket.key() == head,
@@ -596,9 +607,9 @@ impl slot_actors::Instance {
             &&& actors[other] == initial.0[other]
             &&& rights[other] == initial.1[other]
         } by {}
-        let tracked (mut parked, ticket) = self.park_initial_actors(head, selector, actors, rights, ticket, census, access);
+        let tracked (mut parked, ticket) = self.park_initial_actors(seeds.split(actors.dom().len()), head, selector, actors, rights, ticket, census, access);
         let ghost before_park = census.value();
-        let tracked reserved = self.reserve(id, id as u32, actor);
+        let tracked reserved = self.reserve(id, id as u32, actor, seeds);
         let tracked ticket = self.park_actor(head, selector, id as u32, reserved, idle, &mut parked, ticket, census, access);
         assert(parked.dom() =~= initial.0.dom());
         if access.private() {

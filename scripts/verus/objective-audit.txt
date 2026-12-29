@@ -207,6 +207,7 @@ euhedral-data-structures/src/pool/size_class_pool/available_slots/credits/physic
 euhedral-data-structures/src/pool/size_class_pool/available_slots/credits/verus/history.rs Seen objective
 euhedral-data-structures/src/pool/size_class_pool/available_slots/credits/verus/model.rs CreditEvent objective
 euhedral-data-structures/src/pool/size_class_pool/available_slots/credits/verus/model.rs CreditRequest objective
+euhedral-data-structures/src/pool/size_class_pool/available_slots/credits/verus/model.rs Snapshot objective
 euhedral-data-structures/src/pool/size_class_pool/available_slots/credits/verus/values.rs PublishedValue objective
 euhedral-data-structures/src/pool/size_class_pool/available_slots/credits/verus/values.rs SlotCustody objective
 euhedral-data-structures/src/pool/size_class_pool/available_slots/credits/verus/values.rs ValueOwner objective
@@ -223,6 +224,9 @@ euhedral-data-structures/src/pool/banked_lifo/verus/slot_actor_custody.rs Availa
 euhedral-data-structures/src/pool/banked_lifo/verus/slot_actors.rs ClosingRole objective
 euhedral-data-structures/src/pool/banked_lifo/verus/slot_actors.rs ActorPhase objective
 euhedral-data-structures/src/pool/banked_lifo/verus/slot_actors.rs HeadRosterValue objective
+euhedral-data-structures/src/pool/banked_lifo/verus/slot_actors.rs Operation objective
+euhedral-data-structures/src/pool/banked_lifo/verus/slot_actors.rs Invocation objective
+euhedral-data-structures/src/pool/banked_lifo/verus/slot_actors.rs TransferCounts objective
 euhedral-data-structures/src/pool/banked_lifo/verus/slot_actors.rs OrderObservation objective
 euhedral-data-structures/src/pool/banked_lifo/verus/slot_actors.rs RawLane objective
 euhedral-data-structures/src/pool/banked_lifo/verus/slot_actor_roster.rs RosterAccess objective

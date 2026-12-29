@@ -40,6 +40,25 @@ pub(super) struct ValueSlots {
 }
 
 impl ValueSlots {
+    pub(super) proof fn admission_counts(
+        tracked &self, bitmap_ns: int, tracked issuer: &CreditIssuer, tracked event: &CreditReceipt,
+    ) -> (counts: (nat, nat, nat, nat))
+        requires
+            self.well_formed(bitmap_ns),
+            issuer.instance_id() == self.identity(), event.instance_id() == self.identity(),
+            event.element().2.returned_slot.is_none(),
+        ensures ({
+            let (first, credits, admissions, edits) = counts;
+            &&& first < event.element().1 <= first + credits
+            &&& 1 <= admissions <= issuer.value()
+            &&& credits <= issuer.value()
+            &&& credits <= 2 * admissions
+            &&& edits <= 2 * admissions
+        }),
+    {
+        self.admission.admission_counts(issuer, event)
+    }
+
     pub(super) proof fn refusal_bound(tracked &self, bitmap_ns: int, tracked issuer: &CreditIssuer, tracked event: &CreditReceipt)
         requires self.well_formed(bitmap_ns), issuer.instance_id() == self.identity(), event.instance_id() == self.identity(),
             event.element().2.full(),
@@ -255,6 +274,14 @@ impl ValueSlots {
         requires self.well_formed(bitmap_ns),
         ensures self.value_locations().len() == self.capacity(),
     {}
+
+    pub(super) open spec fn acquired(&self, idx: u32, checkout: SlotCheckout, view: ThreadView) -> bool {
+        &&& self.owns(idx, checkout.lease)
+        &&& checkout.lease.value_owner().seen(view)
+        &&& view.contains(checkout.lease.released_view())
+        &&& self.owns_link(idx, checkout.link, view)
+        &&& checkout.actors.matches(self.slot_actor_id(), ActorPhase::Outside(idx))
+    }
 
     pub(super) open spec fn checked_out(&self, idx: u32, checkout: SlotCheckout, view: ThreadView) -> bool {
         &&& self.owns(idx, checkout.lease)
@@ -521,7 +548,7 @@ impl ValueSlots {
             class < CLASSES && result is Ok ==> {
                 &&& admission_witness@.invalid is None
                 &&& admission_witness@.checkout is Some
-                &&& self.checked_out(result->Ok_0, admission_witness@.checkout->Some_0, final(vs)@)
+                &&& self.acquired(result->Ok_0, admission_witness@.checkout->Some_0, final(vs)@)
                 &&& admission_witness@.receipt is Some
                 &&& admission_witness@.receipt->Some_0.instance_id() == self.identity()
                 &&& admission_witness@.receipt->Some_0.element().0 == call.key()

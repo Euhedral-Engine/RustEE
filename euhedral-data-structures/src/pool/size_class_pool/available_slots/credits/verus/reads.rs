@@ -14,10 +14,10 @@ tokenized_state_machine! {
     ReadHistory {
         fields {
             #[sharding(variable)]
-            pub entries: Set<(nat, u64)>,
+            pub entries: Set<(nat, u64, nat)>,
 
             #[sharding(persistent_set)]
-            pub reads: Set<(nat, u64)>,
+            pub reads: Set<(nat, u64, nat)>,
         }
 
         #[invariant]
@@ -33,16 +33,16 @@ tokenized_state_machine! {
         }
 
         transition! {
-            record(at: nat, value: u64) {
-                update entries = pre.entries.insert((at, value));
-                add reads (union)= set { (at, value) };
+            record(at: nat, value: u64, count: nat) {
+                update entries = pre.entries.insert((at, value, count));
+                add reads (union)= set { (at, value, count) };
             }
         }
 
         property! {
-            contains(at: nat, value: u64) {
-                have reads >= set { (at, value) };
-                assert(pre.entries.contains((at, value)));
+            contains(at: nat, value: u64, count: nat) {
+                have reads >= set { (at, value, count) };
+                assert(pre.entries.contains((at, value, count)));
             }
         }
 
@@ -50,7 +50,7 @@ tokenized_state_machine! {
         fn new_inductive(post: Self) {}
 
         #[inductive(record)]
-        fn record_inductive(pre: Self, post: Self, at: nat, value: u64) {}
+        fn record_inductive(pre: Self, post: Self, at: nat, value: u64, count: nat) {}
     }
 }
 

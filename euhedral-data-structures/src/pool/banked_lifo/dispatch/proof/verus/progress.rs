@@ -6,9 +6,12 @@ use crate::pool::banked_lifo::banks::readers::{changed, missing, recorded, turno
 use crate::pool::banked_lifo::banks::{selectors, turns};
 use crate::pool::banked_lifo::cohort_admission::progress::no_delays;
 use crate::pool::banked_lifo::cohort_admission::proof::verus::execution::{
-    Call, completed_pair, identify_event, omitted, outside_event, steps, vacancy,
+    Call, completed_pair, detached, identify_event, omitted, outside_event, steps, vacancy,
 };
 use crate::pool::banked_lifo::cohort_admission::proof::verus::system::retry_limit;
+pub(in crate::pool) use crate::pool::banked_lifo::cohort_admission::proof::verus::system::{
+    count_entries, distinct_entries, outstanding, slots,
+};
 use crate::pool::banked_lifo::cohort_push::PushAttempt;
 use crate::pool::banked_lifo::dispatch::{
     quiet_pop, witnessed_detach, witnessed_pop, witnessed_push,
@@ -18,6 +21,10 @@ use crate::pool::banked_lifo::gate::traffic::rises;
 use crate::pool::banked_lifo::pin::growth::{self, aggregate};
 use crate::pool::banked_lifo::trusted::chain::OwnedChain;
 use crate::pool::banked_lifo::trusted::root_records::CohortPin;
+pub use crate::pool::banked_lifo::trusted::slot_actors::TransferCounts;
+pub(in crate::pool) use crate::pool::banked_lifo::trusted::slot_actors::{
+    Operation, slot_actors::invocations as InvocationRight,
+};
 use crate::pool::banked_lifo::trusted::tags::HeadMark;
 use crate::pool::banked_lifo::trusted::{RawActorRight, SlotActor};
 use crate::pool::banked_lifo::word::CLOSED;
@@ -556,7 +563,11 @@ pub(in crate::pool::banked_lifo::dispatch) proof fn account_drain(
         drain(head, receipt).valid(stack), drain(head, receipt).returned,
         drain(head, receipt).covers_trials(stack),
         drain(head, receipt).admission.3.is_some() == (receipt.fallback.is_some() && chain.is_some()),
+        !omitted(stack, seq![drain(head, receipt)]) ==> steps(stack, seq![drain(head, receipt)]) <= retry_limit(1),
 {
+    let call = drain(head, receipt);
+    assert(call.valid(stack));
+    detached(stack, call);
 }
 
 spec fn pair(stack: BankedLifo, first: Call, second: Call) -> (nat, nat, bool) {

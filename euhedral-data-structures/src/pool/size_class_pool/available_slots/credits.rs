@@ -50,6 +50,10 @@ pub(super) use trusted::{Availability as SlotState, ViewSeen as SlotView};
 use trusted::{StampTokens, WordTokens};
 #[cfg(verus_keep_ghost)]
 use trusted::{history, model, reads};
+#[cfg(verus_keep_ghost)]
+mod proof;
+#[cfg(verus_keep_ghost)]
+pub(in crate::pool::size_class_pool) use proof::verus as traffic;
 mod trusted;
 
 verus! {
@@ -93,6 +97,34 @@ impl InvariantPredicate<Key, Contents> for CountPred {
 
 
 impl Credits {
+    pub(super) proof fn admission_counts(
+        tracked &self, tracked issuer: &CreditIssuer, tracked event: &CreditReceipt,
+    ) -> (counts: (nat, nat, nat, nat))
+        requires
+            issuer.instance_id() == self.identity(), event.instance_id() == self.identity(),
+            event.element().2.returned_slot.is_none(),
+        ensures ({
+            let (first, credits, admissions, edits) = counts;
+            &&& first < event.element().1 <= first + credits
+            &&& 1 <= admissions <= issuer.value()
+            &&& credits <= issuer.value()
+            &&& credits <= 2 * admissions
+            &&& edits <= 2 * admissions
+        }),
+    {
+        let tracked observation = self.instance.borrow().inspect_credit(event.element(), issuer.value(), event, issuer).2.get();
+        let sample = observation.element();
+        let first = self.instance@.first_credit();
+        let credits = (sample.credit_time - first) as nat;
+        assert(sample.admissions.len() > 0);
+        if issuer.value() == 1 {
+            traffic::single(observation, *event);
+        }
+        traffic::pending(observation, credits);
+        traffic::pending(observation, sample.edits);
+        (first, credits, sample.admissions.len(), sample.edits)
+    }
+
     pub(super) proof fn refusal_bound(tracked &self, tracked issuer: &CreditIssuer, tracked event: &CreditReceipt)
         requires issuer.instance_id() == self.identity(), event.instance_id() == self.identity(),
             event.element().2.full(),
@@ -233,6 +265,7 @@ impl Credits {
         &&& self.invariant@.constant().0 == self.count.loc()
         &&& self.invariant@.constant().1 == self.instance@.id()
         &&& self.instance@.capacity() <= u32::MAX
+        &&& self.instance@.first_credit() == self.invariant@.constant().2
     }
 
     pub closed spec fn namespace(&self) -> int {
@@ -387,7 +420,7 @@ impl Credits {
             result.0.namespace() == ns,
             result.1@.0.id() == result.0.identity(),
             result.1@.0.capacity() == capacity as nat,
-            result.1@.1.map() == initial,
+            result.1@.1.map() == initial.map_values(|bits: u64| (bits, 0nat)),
             result.1@.1.instance_id() == result.0.identity(),
             result.0.slots() == capacity as nat,
             result.1@.2.instance_id() == result.0.identity(),
@@ -396,7 +429,7 @@ impl Credits {
             result.1@.3.value() == 0,
     {
         let (count, Tracked(pt), Tracked(view), Ghost(timestamp)) = PAtomicWeakU32::new(capacity);
-        let tracked (Tracked(instance), Tracked(available), _, _, Tracked(words), _, _,
+        let tracked (Tracked(instance), Tracked(available), _, _, Tracked(words), _, _, _,
             Tracked(last_credit), Tracked(issuer), _, Tracked(stamps), _) =
             Availability::Instance::new(capacity as nat, initial, timestamp);
         let tracked state = (instance.clone(), words, stamps, issuer);
@@ -445,6 +478,8 @@ impl Credits {
         let tracked mut token: Option<Availability::reserved> = None;
         let tracked mut receipt: Option<CreditReceipt> = None;
         let ghost initial_view = vs@;
+        let ghost first = self.instance@.first_credit();
+        let ghost mut losses = 0nat;
         let mut available;
         let tracked mut seen;
         open_atomic_invariant!(self.invariant.borrow().inner() => content => {
@@ -471,6 +506,8 @@ impl Credits {
                 receipt.is_none(),
                 seen.applies(self.loc(), self.read_id(), vs@),
                 seen.value() == available as u64,
+                first == self.invariant@.constant().2,
+                first + losses <= seen.time(),
             ensures
                 vs@.contains(initial_view),
                 (available != 0) == token.is_some(),
@@ -478,6 +515,7 @@ impl Credits {
                 token.is_some() ==> token.unwrap().count() == 1
                     && token.unwrap().instance_id() == self.identity(),
                 receipt is Some,
+                first + losses < receipt->0.element().1,
                 receipt->0.instance_id() == self.identity(),
                 receipt->0.element().0 == call.key(),
                 receipt->0.element().2.before == available as nat,
@@ -501,6 +539,7 @@ impl Credits {
                     if out.is_ok() {
                         advance(prior, pt, key.2, latest, available, next, step);
                         self.instance.borrow().credit_count_valid(&credits);
+                        seen.latest_at(prior, before_view, &reads, |v: u32| v as u64, latest);
                         let tracked held = right.tracked_unwrap();
                         right = None;
                         assert(held == call);
@@ -531,7 +570,12 @@ impl Credits {
                     } else {
                         let actual = out->Err_0;
                         newer_failure(prior, before_view, &reads, &seen, |v: u32| v as u64,
-                            actual, step.load_timestamp);
+                            actual, step.load_timestamp, key.2, latest);
+                        losses = losses + 1;
+                        let tracked snapshot = self.instance.borrow().sample_credit(latest, &timestamp).2.get();
+                        assert(first + losses <= latest);
+                        assert(losses <= 2 * snapshot.element().admissions.len());
+                        traffic::pending(snapshot, losses);
                         let previous_time = seen.time();
                         seen = record_read(prior, &mut reads, |v: u32| v as u64,
                             step.load_timestamp, actual as u64);

@@ -444,16 +444,66 @@ interference ends.
   [new_epoch](../../src/pool/banked_lifo/epoch_allocate.rs) loops use
   the cumulative bound. The detached cursor consumes a finite pending
   prefix. A last departure assigns a finite suffix to the drain.
-* At the [size-class entry](size-class-pool.md), `reserve_with_progress`
-  and `claim_from_word` charge strong comparison failures to strictly
-  later count and word observations. `scan_after_miss` uses current
-  samples of all words. The words are sampled
-  at separate instants. If their initial values match a single legal
-  state with the reservation, one initial word was nonzero and its
-  failed claim must have seen a later zero. Otherwise no such state
-  matches. For example, a free bit can move between words during a
-  sweep so every sample reads zero. A stable bitmap rules out both
-  explanations for a complete miss.
+* At the [size-class entry](size-class-pool.md), the three retry loops
+  have per-call or per-word bounds. These include mixed sweeps where
+  each current sample reads zero at a different instant.
+
+## Public invocations
+
+For the initialized [free-index stack](../../src/pool/free_index_stack.rs)
+and [size-class pool](../../src/pool/size_class_pool/dispatch.rs), each
+public invocation can reach at most one banked push, pop or detach.
+A size-class push attempts at most one reservation. The
+[execution projection](../../src/pool/banked_lifo/cohort_admission/proof/verus/execution.rs)
+assigns each inner invocation its distinct public entry. Invocations
+that stop before the inner call can retain their public slots.
+Those that stop after the inner call can retain them too.
+
+In particular a detach can complete while its drain is still running.
+The [walk](../../src/pool/size_class_pool/settle.rs) restores each
+slot before entering its callback. The checked handoff allows another
+public entry on a second execution slot while the drain remains open.
+A completed nested push frees only its own slot. No return by the
+drain or completion of its callback is needed for another worker to
+progress. A nested call counts against the width like any other call.
+
+The [actor catalog](../../src/pool/banked_lifo/verus/slot_actors.rs)
+also counts transfers directly at the public operations. Entry gives
+each caller its own ordinal. A response records the item count and
+closes that ordinal. A new observation can include work after an
+earlier response. At that observation, `entered = unfinished + returned`.
+A drain still inside a callback is unfinished even if a nested call
+has already returned.
+
+A push holds the slot's actor outside the head from the bitmap claim
+through the start of publication. If it stops in that interval, it
+keeps both the actor and its unfinished entry. Authorizing a push
+consumes that entry's dispatch right and reserves its actor. A refused
+push never reaches this step. A successful publication spends one
+reserved actor. The full free-index stack can also spend one startup
+credit per initial slot. Binding each head spends its unique unbound
+right, so the startup allowance `S` is at most the fixed head count
+times the slot capacity.
+
+Charge one withdrawal per actor leaving the available roster, including
+each member of a detached batch. Publications equal withdrawals plus
+the number of actors still parked. Publications are at most
+`S + unfinished + returned`. With at most `W` pending calls, more than
+`2 * (S + W + d)` transfers therefore imply more than `d` responses.
+This bound needs no list of caller receipts. In the cohort it charges
+the admission that reserves a quantity. The later tip removal is a
+separate physical update. An intervening push can change which item
+the successful pop removes.
+
+Supply every relevant public and inner entry, its actual owner and
+return clock, and all physical receipts through the cutoff, including
+unfinished attempts. The projection checks distinct public hosts and
+allows at most `W+d` banked invocations when at most `W` public calls
+overlap and `d` have returned. With complete observations this gives
+the public bound `L(W+d)` for the four cohort loops. The helper bounds
+above apply separately to each finite sequence of visits. A bounded
+number of public returns would therefore leave only finitely many
+stack steps, including the pending work on behalf of paused callers.
 
 This last composition is an execution argument using the local
 proofs. It presumes that the execution continues taking stack steps

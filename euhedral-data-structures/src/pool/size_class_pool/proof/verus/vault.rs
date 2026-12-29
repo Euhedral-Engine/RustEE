@@ -1060,6 +1060,17 @@ pub tracked struct SizeClassPoolAccess {
 }
 
 impl SizeClassPoolAccess {
+    /// A read under private access witnesses the occupied part of
+    /// this class within the whole catalog's transfer counts.
+    pub proof fn class_transfer_counts(
+        tracked &self, class: nat,
+    ) -> (counts: crate::pool::banked_lifo::dispatch::progress::TransferCounts)
+        requires self.valid(), self.private(), class < self.classes(),
+        ensures counts.bounded(), counts.withdrawn + self.class_count(class) <= counts.published,
+    {
+        self.roster.occupied(class)
+    }
+
     pub closed spec fn has_worker(self) -> bool { self.worker.is_some() }
 
     pub open spec fn scoped(self) -> bool { !self.private() && self.has_worker() }

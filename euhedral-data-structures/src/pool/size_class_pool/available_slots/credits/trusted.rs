@@ -25,7 +25,8 @@ pub(in crate::pool::size_class_pool::available_slots) use model::Availability;
 #[cfg(not(verus_keep_ghost))]
 pub(in crate::pool::size_class_pool::available_slots) type ViewSeen = ();
 #[cfg(verus_keep_ghost)]
-pub(super) type WordTokens = vstd::tokens::MapToken<vstd::prelude::nat, u64, Availability::words>;
+pub(super) type WordTokens =
+    vstd::tokens::MapToken<vstd::prelude::nat, model::WordValue, Availability::words>;
 #[cfg(not(verus_keep_ghost))]
 pub(super) type WordTokens = ();
 #[cfg(verus_keep_ghost)]
@@ -57,6 +58,7 @@ pub(in crate::pool::size_class_pool::available_slots) mod Availability {
     pub type issued = ();
     pub type stamps = ();
     pub type publications = ();
+    pub type snapshots = ();
 }
 
 #[cfg(verus_keep_ghost)]
