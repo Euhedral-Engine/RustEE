@@ -234,6 +234,18 @@ contract.
 
 ## Native queue dispatch
 
+A callback's Verus contract can hold for two successive calls on the
+same argument. The [drain source check](../../euhedral-hashing/tests/verus_trust/drain_callbacks.rs)
+therefore records the reviewed method bodies from the public queue and
+partition adapters through the consumer's slot operation. It includes
+the branch that stops at the held item and the branch that advances the
+head and calls the consumer. An extra call, a changed stop decision, or
+a changed argument in a forwarding method requires review. The check
+preserves executable expressions inside Verus macros and skips explicit
+proof blocks. It checks source tokens without resolving names.
+Verus checks the ticket, value, callback result and final queue state
+along those paths.
+
 The checked queue methods depend on the handoffs listed in the
 [data structures manifest](../../euhedral-data-structures/verus-files.toml).
 The proof build and native Rust use different dispatch in several places.

@@ -1,0 +1,227 @@
+//! The callback contract describes the result of an invocation. A second
+//! invocation with the same argument can satisfy that contract as well.
+//! Review the actual calls, their control flow and each forwarding route.
+
+use super::rules::close_of;
+use super::sha256::sha256;
+use super::tokens::{Token, tokens};
+use super::workspace::{read_source, workspace};
+
+/// Skip the signature and any braces in a Verus contract. A trait declaration
+/// ending in a semicolon has no executable body.
+fn body(rest: &[Token]) -> Option<&[Token]> {
+    let mut at = 0;
+    while let Some(token) = rest.get(at) {
+        match token.text.as_str() {
+            ";" | "}" | "fn" => return None,
+            "(" | "[" => at = close_of(rest, at) + 1,
+            "{" => {
+                let end = close_of(rest, at);
+                let next = rest.get(end + 1).map(|token| token.text.as_str());
+                if matches!(
+                    next,
+                    None | Some(
+                        "}" | "#" | "pub" | "impl" | "fn" | "unsafe" | "proof" | "spec" | "const"
+                    )
+                ) {
+                    return rest.get(at..=end);
+                }
+                at = end + 1;
+            }
+            _ => at += 1,
+        }
+    }
+    None
+}
+
+/// Preserve branch and loop boundaries, arguments, forwarding expressions,
+/// and Verus expressions that may contain executable code. Only the explicit
+/// proof blocks and proof arguments are erased here.
+fn operations(body: &[Token]) -> Vec<&str> {
+    let mut kept = Vec::new();
+    let mut at = 0;
+    while let Some(token) = body.get(at) {
+        let next = body.get(at + 1).map(|token| token.text.as_str());
+        let block = match (token.text.as_str(), next) {
+            ("proof", Some("{")) => Some(at + 1),
+            ("proof" | "proof_decl" | "proof_with", Some("!"))
+                if body.get(at + 2).is_some_and(|token| token.text == "{") =>
+            {
+                Some(at + 2)
+            }
+            _ => None,
+        };
+        if let Some(open) = block {
+            at = close_of(body, open) + 1;
+        } else {
+            kept.push(token.text.as_str());
+            at += 1;
+        }
+    }
+    kept
+}
+
+fn routes(source: &[Token]) -> Vec<(&str, Vec<&str>)> {
+    source
+        .windows(2)
+        .enumerate()
+        .filter_map(|(index, pair)| {
+            let name = pair[1].text.as_str();
+            if pair[0].text != "fn"
+                || !(name == "drain"
+                    || name == "take_partition"
+                    || name.starts_with("drain_")
+                    || name.starts_with("sc_drain"))
+            {
+                return None;
+            }
+            if index > 0 && matches!(source[index - 1].text.as_str(), "spec" | "proof") {
+                return None;
+            }
+            body(&source[index + 2..]).map(|body| (name, operations(body)))
+        })
+        .collect()
+}
+
+fn fingerprint(source: &str) -> (usize, String) {
+    let lexed = tokens(source);
+    let calls = routes(&lexed);
+    let mut code = String::new();
+    for (method, body) in &calls {
+        code.push_str(method);
+        code.push(' ');
+        code.push_str(&body.join(" "));
+        code.push('\n');
+    }
+    (calls.len(), sha256(code.as_bytes()))
+}
+
+// Keep each reviewed set of bodies together so that a forwarding change is
+// checked even if the final predicate and consumer calls stay unchanged.
+const ROUTES: &[(&str, usize, &str)] = &[
+    (
+        "core/assembly/single_consumer.rs",
+        3,
+        "b5acbb355b1d72676f056d98ca8fc19fb124a46075ed58423c553710e2e5607e",
+    ),
+    (
+        "queue/spsc.rs",
+        6,
+        "fb0b351e896b49589ead124ab5f7e3981f2e80ee1a99c468e29e06d895251992",
+    ),
+    (
+        "queue/mpmc.rs",
+        5,
+        "b7218dc9f8915d562a0a24afa3ac6e2eeb59a502b2d343ec39a3cc551b047eb6",
+    ),
+    (
+        "partitioned/targeted.rs",
+        4,
+        "a2caea2370d814a6332f5f988724d7507610e8c81ff574e975903639099699dd",
+    ),
+    (
+        "partitioned/trusted.rs",
+        4,
+        "8adef5e4947cc685190334abeabc1d7bd50f61ed64ac5dd808b3ae985c533217",
+    ),
+    (
+        "partitioned/drains.rs",
+        10,
+        "bad0ab00e765af2b286f05ee4683e154d92863970aa72c5897f2a76a61661df8",
+    ),
+    (
+        "partition_traversal.rs",
+        2,
+        "bea79075fcca48f458bb4e9a53581a3b5e4d13af5db195f7b3c5f2736e85790d",
+    ),
+];
+
+#[test]
+fn a_queue_drain_calls_the_predicate_once_and_delivers_only_accepted_items() {
+    let root = workspace().join("euhedral-data-structures/src/queues");
+    for &(file, count, expected) in ROUTES {
+        let source = read_source(&root.join(file));
+        let (bodies, actual) = fingerprint(&source);
+        assert_eq!(bodies, count, "{file}: drain method coverage changed");
+        assert_eq!(
+            actual, expected,
+            "{file}: review invocation count, stop decisions and callback forwarding"
+        );
+    }
+}
+
+#[test]
+fn each_drain_route_preserves_its_actual_callback_invocations() {
+    let root = workspace().join("euhedral-data-structures/src/queues");
+    for (file, original, changed) in [
+        (
+            "core/assembly/single_consumer.rs",
+            "let stopped = stop(item_ref);",
+            "let _ignored = stop(item_ref); let stopped = stop(item_ref);",
+        ),
+        (
+            "core/assembly/single_consumer.rs",
+            "let stopped = stop(item_ref);",
+            "let stopped = (*stop)(item_ref); let _another = (*stop)(item_ref);",
+        ),
+        (
+            "core/assembly/single_consumer.rs",
+            "consume(item);",
+            "drop(item);",
+        ),
+        (
+            "core/assembly/single_consumer.rs",
+            "if should_stop {",
+            "if !should_stop {",
+        ),
+        (
+            "core/assembly/single_consumer.rs",
+            "Self::sc_drain_slot_attempt(",
+            "Self::skip_slot(",
+        ),
+        (
+            "core/assembly/single_consumer.rs",
+            "Self::sc_drain_step(",
+            "Self::skip_step(",
+        ),
+        (
+            "queue/spsc.rs",
+            "self.core.sc_drain(consume, stop, limit)",
+            "self.core.sc_drain(consume, stop, 0)",
+        ),
+        (
+            "queue/mpmc.rs",
+            "Self::drain_while_batch(",
+            "Self::skip_batch(",
+        ),
+        (
+            "partitioned/trusted.rs",
+            "consumer.drain_while_mut(consume, predicate, limit)",
+            "consumer.drain_while_mut(consume, &mut never_stop, limit)",
+        ),
+        (
+            "partitioned/targeted.rs",
+            "= drain_multi(",
+            "= skip_target(",
+        ),
+        (
+            "partitioned/drains.rs",
+            "self.drain_selected_from_zero(consume, Some(stop)",
+            "self.drain_selected_from_zero(consume, None",
+        ),
+        (
+            "partition_traversal.rs",
+            "drain.take_partition(",
+            "drain.skip_partition(",
+        ),
+    ] {
+        let source = read_source(&root.join(file));
+        let mutated = source.replacen(original, changed, 1);
+        assert_ne!(mutated, source, "{file}: missing pattern {original}");
+        assert_ne!(
+            fingerprint(&mutated),
+            fingerprint(&source),
+            "{file}: accepted {changed}"
+        );
+    }
+}
