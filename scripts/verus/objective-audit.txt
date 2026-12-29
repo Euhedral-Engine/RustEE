@@ -112,6 +112,7 @@ euhedral-data-structures/src/pool/banked_lifo/verus/epoch_word.rs EpochReset obj
 euhedral-data-structures/src/pool/banked_lifo/verus/epoch_word/segments.rs EpochSegments objective
 euhedral-data-structures/src/pool/banked_lifo/verus/epoch_word/links.rs SuffixWalk objective
 euhedral-data-structures/src/pool/banked_lifo/verus/epoch_word/links.rs SuffixWitness objective
+euhedral-data-structures/src/pool/banked_lifo/banks/proof/verus/counts.rs ReaderHistory objective
 euhedral-data-structures/src/pool/banked_lifo/verus/gate.rs Admission objective
 euhedral-data-structures/src/pool/banked_lifo/verus/gate.rs BankSwitch objective
 euhedral-data-structures/src/pool/banked_lifo/verus/gate.rs Closure objective

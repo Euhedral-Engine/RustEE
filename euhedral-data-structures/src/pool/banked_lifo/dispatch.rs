@@ -174,10 +174,17 @@ pub(in crate::pool) closed spec fn removed_tips(receipt: Popped) -> (u32, u32) {
     }
 }
 
+pub(in crate::pool) closed spec fn captured_readers(
+    head: &LifoHead, history: super::banks::counts::ReaderHistory, invoked: ThreadView, returned: ThreadView, resolved: bool,
+) -> bool {
+    head.fast.retained(history, invoked, returned, resolved)
+}
+
 pub(in crate::pool) closed spec fn witnessed_pop(
     receipt: Popped, lifo: &BankedLifo, head: &LifoHead, result: Option<u32>,
     custody: Option<SlotCustody>, invoked: ThreadView, returned: ThreadView,
 ) -> bool {
+    &&& head.fast.retained(receipt.readers, invoked, receipt.checked, receipt.fallback.is_none())
     &&& custody.is_some() == result.is_some()
     &&& returned.contains(receipt.checked) && receipt.checked.contains(invoked)
     &&& match receipt.fallback {
@@ -439,10 +446,11 @@ impl BankedLifo {
             proof_with! { Tracked(&mut *view), Ghost(link_ns), Tracked(roster), Tracked(&mut *access) => Tracked(selected) }
             self.pop_tagged(head)
         };
+        proof_decl! { let ghost readers = selected.2@; }
         let tagged = match selection {
             Ok(result) => {
                 proof_decl! {
-                    let ghost popped = Popped { tagged: selected.0, checked: view@, fallback: None };
+                    let ghost popped = Popped { readers, tagged: selected.0, checked: view@, fallback: None };
                     let tracked receipt = (selected.1, Ghost(popped));
                 }
                 return {
@@ -453,7 +461,7 @@ impl BankedLifo {
             Err(cohort) => cohort,
         };
         proof_decl! { let ghost checked = view@; let tracked prepared; }
-        proof_with! { Tracked(&mut *view), Ghost(link_ns), Tracked(selected), Ghost(None) => Tracked(prepared) }
+        proof_with! { Tracked(&mut *view), Ghost(link_ns), Tracked((selected.0, selected.1)), Ghost(None) => Tracked(prepared) }
         self.start_cohort(head, tagged);
         proof_decl! {
             head.project_selector_identity();
@@ -471,7 +479,7 @@ impl BankedLifo {
         };
         proof_decl! {
             let ghost fallback = CohortPopFallback { word: tagged, ready: active, entered, outcome };
-            let ghost popped = Popped { tagged: step, checked, fallback: Some(fallback) };
+            let ghost popped = Popped { readers, tagged: step, checked, fallback: Some(fallback) };
             let tracked custody = if result.is_some() && access.scoped() {
                 let tracked (owner, actor, raw) = outcome.custody.tracked_unwrap();
                 let tracked restored = head.fast.tagged.inspect_removed(
@@ -765,12 +773,13 @@ impl BankedLifo {
     #[verus_spec(out =>
         with Tracked(view): Tracked<&mut ViewSeen>, Ghost(link_ns): Ghost<int>, Tracked(authority): Tracked<&RosterInvariant>,
             Tracked(access): Tracked<&mut RosterAccess>
-            -> receipt: Tracked<(TaggedStep, Option<SlotCustody>)>
+            -> receipt: Tracked<(TaggedStep, Option<SlotCustody>, Ghost<super::banks::counts::ReaderHistory>)>
         requires
             head.uses(self, link_ns),
             old(access).valid(), old(access).id() == self.slot_actor_id(),
             authority.constant() == (self.slot_actor_id(), self.capacity()), authority.namespace() != head.cohort_namespace(),
         ensures
+            captured_readers(head, receipt@.2@, old(view)@, final(view)@, out.is_ok()),
             final(view)@.contains(old(view)@),
             receipt@.1.is_some() == (out.is_ok() && out.unwrap().is_some()),
             match out {
@@ -813,7 +822,7 @@ impl BankedLifo {
                 let tracked (actor, idle) = issued.3.tracked_unwrap();
                 (Some(pop.mutation), Some((pop.effect.owner.tracked_unwrap(), actor, idle)))
             } else { (None, None) };
-            let tracked receipt = ((mutation, issued.1, issued.2), returned);
+            let tracked receipt = ((mutation, issued.1, issued.2), returned, issued.4);
         }
         proof_with! { |= Tracked(receipt) }
         result

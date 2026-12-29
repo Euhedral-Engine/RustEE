@@ -57,6 +57,17 @@ impl TaggedHead {
             && stamp.element().0 <= point.get_timestamp(view).unwrap()
     }
 
+    pub(in crate::pool::banked_lifo) proof fn selected_stamp(
+        &self, word: u64, stamp: MarkObservation, view: ThreadView,
+    )
+        requires self.selected(word, stamp, view),
+        ensures
+            stamp.instance_id() == self.history_id(), stamp.element().1.word == word,
+            exists|point: AtomicPointsTo<u64>| point.loc() == self.loc()
+                && (#[trigger] point.get_timestamp(view)).is_some()
+                && stamp.element().0 <= point.get_timestamp(view).unwrap(),
+    {}
+
     proof fn remember_selection(
         &self, stamp: MarkObservation, point: AtomicPointsTo<u64>, view: ThreadView,
     )
@@ -383,6 +394,7 @@ impl TaggedHead {
             &&& receipt@.1.instance_id() == self.history_id()
             &&& receipt@.1.element().0 == observation@.1.timestamp
             &&& self.selected(word, receipt@.1, final(vs)@)
+            &&& earlier.is_some() ==> earlier.unwrap().element().0 <= observation@.1.timestamp
             &&& earlier.is_some() && earlier.unwrap().element().1.word != word ==>
                 earlier.unwrap().element().0 < observation@.1.timestamp
             &&& mark.word == word
@@ -420,6 +432,10 @@ impl TaggedHead {
                     stamp = self.stamp_log.borrow().observe(event.timestamp, mark, ledger);
                     self.remember_selection(stamp, *pt, vs@);
                     if let Some(previous) = earlier {
+                        let floor = choose|p: AtomicPointsTo<u64>| p.loc() == self.loc()
+                            && (#[trigger] p.get_timestamp(before)).is_some()
+                            && previous.element().0 <= p.get_timestamp(before).unwrap();
+                        floor.get_timestamp_loc(*pt, before);
                         if previous.element().1.word != word {
                             let last = last_of(*pt, self.invariant@.constant().1);
                             self.later_selection(previous, ledger, *pt, before, vs@, event.timestamp, last, recent);

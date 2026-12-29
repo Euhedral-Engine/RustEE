@@ -24,6 +24,7 @@ use euhedral_weak_memory::atomic_weak::AtomicHistory;
 verus! {
 
 pub ghost struct GateState {
+    pub pristine: bool,
     pub closed: bool,
     pub generation: nat,
     pub floor: Option<ThreadView>,
@@ -66,6 +67,13 @@ gate_model {
         pub activation: Option<(nat, bool)>,
         #[sharding(persistent_set)]
         pub published: Set<nat>,
+        #[sharding(variable)]
+        pub startup: bool,
+    }
+
+    #[invariant]
+    pub fn one_initial_reader(&self) -> bool {
+        self.startup == self.state.pristine
     }
 
     #[invariant]
@@ -119,11 +127,27 @@ gate_model {
     }
 
     init! {
-        initialize(closed: bool) {
-            init state = GateState { closed, generation: 0, count: 0, floor: None, retired: None, previous_retirement: None, sealed_point: None };
+        initialize(closed: bool, reserve: bool) {
+            init startup = reserve;
+            init state = GateState { pristine: reserve, closed, generation: 0, count: 0, floor: None, retired: None, previous_retirement: None, sealed_point: None };
             init readers = Multiset::empty();
             init activation = if closed { None } else { Some((0nat, false)) };
             init published = Set::empty();
+        }
+    }
+
+    property! {
+        before_first_reader() {
+            require(pre.startup);
+            assert(pre.state.pristine);
+        }
+    }
+
+    transition! {
+        begin() {
+            require(pre.startup);
+            update startup = false;
+            update state = GateState { pristine: false, ..pre.state };
         }
     }
 
@@ -164,6 +188,7 @@ gate_model {
             require(pre.state.closed && pre.state.count == 0);
             add activation += Some((generation + 1, false));
             update state = GateState {
+                pristine: pre.state.pristine,
                 closed: false,
                 generation: pre.state.generation + 1,
                 count: 0,
@@ -224,6 +249,13 @@ gate_model {
     }
 
     property! {
+        closing_permit(permit: (nat, bool)) {
+            have activation >= Some(permit);
+            assert(!pre.state.closed && pre.state.generation == permit.0);
+        }
+    }
+
+    property! {
         active_permit(generation: nat) {
             have activation >= Some((generation, true));
             assert(!pre.state.closed && pre.state.generation == generation);
@@ -239,9 +271,12 @@ gate_model {
     }
 
     #[inductive(initialize)]
-    fn initialize_inductive(post: Self, closed: bool) {
+    fn initialize_inductive(post: Self, closed: bool, reserve: bool) {
         broadcast use group_multiset_axioms;
     }
+
+    #[inductive(begin)]
+    fn begin_inductive(pre: Self, post: Self) {}
 
     #[inductive(enter)]
     fn enter_inductive(pre: Self, post: Self, admission: (nat, Option<nat>)) {
@@ -278,6 +313,7 @@ gate_model {
 }}
 
 euhedral_weak_memory::objective_tokens!(gate_model {
+    startup,
     state,
     activation,
     published

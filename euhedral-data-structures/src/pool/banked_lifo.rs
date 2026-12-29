@@ -20,6 +20,8 @@ use word::{COHORT, FROZEN, UNINITIALIZED, cursor};
 mod completed;
 #[path = "../../tests/unit/pool/banked_lifo/cohort_detached/checkout.rs"]
 mod drain_checkout;
+#[path = "../../tests/unit/pool/banked_lifo/gate/first_reader.rs"]
+mod first_reader;
 #[path = "../../tests/unit/pool/banked_lifo/custody/raw_release.rs"]
 mod raw_release;
 #[path = "../../tests/unit/pool/banked_lifo/cohort_remove/attempt.rs"]

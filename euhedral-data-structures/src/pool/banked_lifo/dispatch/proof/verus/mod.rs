@@ -53,6 +53,7 @@ pub(in crate::pool::banked_lifo::dispatch) ghost struct CohortPopFallback {
 
 /// The tagged selector either resolved the pop directly or rolled over into the cohort.
 pub(in crate::pool) ghost struct Popped {
+    pub(in crate::pool::banked_lifo::dispatch) readers: crate::pool::banked_lifo::banks::counts::ReaderHistory,
     pub(in crate::pool::banked_lifo::dispatch) tagged: TaggedStep,
     pub(in crate::pool::banked_lifo::dispatch) checked: ThreadView,
     pub(in crate::pool::banked_lifo::dispatch) fallback: Option<CohortPopFallback>,

@@ -2,6 +2,7 @@
 //! The invocation counted by each public dispatch receipt.
 
 use super::{Detached, Popped, Pushed, SlotCustody};
+use crate::pool::banked_lifo::banks::readers::{changed, missing, ordered, recorded, turnover};
 use crate::pool::banked_lifo::cohort_admission::progress::no_delays;
 use crate::pool::banked_lifo::cohort_admission::proof::verus::execution::{
     Call, completed_pair, identify_event, omitted, outside_event, steps, vacancy,
@@ -11,8 +12,10 @@ use crate::pool::banked_lifo::dispatch::{
     quiet_pop, witnessed_detach, witnessed_pop, witnessed_push,
 };
 use crate::pool::banked_lifo::free_ids::CandidateLoan;
+use crate::pool::banked_lifo::gate::traffic::rises;
 use crate::pool::banked_lifo::trusted::chain::OwnedChain;
 use crate::pool::banked_lifo::trusted::{RawActorRight, SlotActor};
+use crate::pool::banked_lifo::word::CLOSED;
 use crate::pool::banked_lifo::{BankedLifo, LifoHead};
 use euhedral_weak_memory::thread_view::ThreadView;
 use vstd::prelude::*;
@@ -210,6 +213,112 @@ pub(in crate::pool) proof fn account_empty_pair(
         }
     }
     completed_pair(stack, a, b);
+}
+
+pub(in crate::pool) closed spec fn startup_gate(head: LifoHead) -> (nat, u64, bool) {
+    let gate = head.fast.banks[0];
+    let first = gate.first();
+    let h = gate.origin().hist();
+    (rises(h, first, first).len(), h.value(first), missing(Seq::empty(), gate.loc(), h, first, first))
+}
+
+pub(in crate::pool) proof fn account_startup(stack: BankedLifo, head: LifoHead, ns: int)
+    requires head.uses(&stack, ns),
+    ensures startup_gate(head) == (0nat, 0u64, false),
+{
+    head.project_links(&stack, ns);
+    let gate = head.fast.banks[0];
+    let first = gate.first();
+    let h = gate.origin().hist();
+    assert(gate.head_identity().2 == 0);
+    gate.initial_open();
+    assert(rises(h, first, first) =~= Set::empty());
+    turnover(Seq::empty(), Seq::empty(), Map::empty(), 0, gate.loc(), h, first, first, first, first, 0);
+}
+
+/// A single invocation is still pending at its last failed comparison.
+/// The proposed interval starts at the constructor's open bank zero.
+pub(in crate::pool) closed spec fn initial_losses(head: LifoHead, popped: Popped) -> (nat, bool) {
+    let log = popped.readers.losses[0];
+    (log.len(), log.len() > 0 && head.fast.interference(0, log.last(), None, seq![popped.readers.entries], 0))
+}
+
+pub(in crate::pool) closed spec fn reader_event(
+    head: LifoHead, popped: Popped, kind: Option<bool>, at: nat,
+) -> bool {
+    let gate = head.fast.banks[0];
+    let log = popped.readers.losses[0];
+    let row = popped.readers.entries;
+    let h = log.last().1.point.hist();
+    let end = log.last().1.at();
+    &&& log.len() > 0
+    &&& match kind {
+        None => {
+            &&& at < row.0.len()
+            &&& row.0[at as int].1.0 < row.0[at as int].2.0
+            &&& row.0[at as int].1.1 != row.0[at as int].2.1
+        },
+        Some(true) => gate.first() <= at <= end && h.value(at) >= CLOSED,
+        Some(false) => {
+            &&& rises(h, gate.first(), end).contains(at)
+            &&& forall|slot: (nat, nat)| !(#[trigger] recorded(seq![row], gate.loc(), h, at, slot))
+        },
+    }
+}
+
+proof fn identify_reader_event(head: LifoHead, popped: Popped) -> (event: (Option<bool>, nat))
+    requires initial_losses(head, popped).1,
+    ensures reader_event(head, popped, event.0, event.1),
+{
+    let gate = head.fast.banks[0];
+    let log = popped.readers.losses[0];
+    let row = popped.readers.entries;
+    let h = log.last().1.point.hist();
+    let end = log.last().1.at();
+    if changed(row, 0) {
+        let i = choose|i: int| 0 <= i < row.0.len() && {
+            let (_, first, last) = #[trigger] row.0[i];
+            0 <= first.0 < last.0 && first.1 != last.1
+        };
+        return (None, i as nat);
+    }
+    if exists|at: nat| gate.first() <= at <= end && #[trigger] h.value(at) >= CLOSED {
+        let at = choose|at: nat| gate.first() <= at <= end && #[trigger] h.value(at) >= CLOSED;
+        return (Some(true), at);
+    }
+    assert(missing(seq![row], gate.loc(), h, gate.first(), end));
+    let at = choose|at: nat| #[trigger] rises(h, gate.first(), end).contains(at)
+        && forall|slot: (nat, nat)| !(#[trigger] recorded(seq![row], gate.loc(), h, at, slot));
+    (Some(false), at)
+}
+
+proof fn one_reader(head: LifoHead, popped: Popped)
+    requires head.fast.wf(), head.fast.failures(popped.readers.losses), head.fast.readers(popped.readers.entries),
+    ensures initial_losses(head, popped).0 <= 2 || initial_losses(head, popped).1,
+{
+    let log = popped.readers.losses[0];
+    let row = popped.readers.entries;
+    if log.len() > 0 {
+        assert(ordered(row));
+        head.fast.bound_counts(0, log, log.len()-1, None, popped.readers, 0, seq![row], seq![0nat], Map::empty(), 1, 0);
+    }
+}
+
+pub(in crate::pool) proof fn account_reader(
+    stack: BankedLifo, head: LifoHead, ns: int, popped: Popped, result: Option<u32>,
+    custody: Option<SlotCustody>, invoked: ThreadView, returned: ThreadView,
+) -> (alternative: Option<(Option<bool>, nat)>)
+    requires head.uses(&stack, ns), witnessed_pop(popped, &stack, &head, result, custody, invoked, returned),
+    ensures ({
+        let (losses, outside) = initial_losses(head, popped);
+        &&& losses <= 2 || outside
+        &&& alternative.is_some() == outside
+        &&& alternative.is_some() ==> reader_event(head, popped, alternative.unwrap().0, alternative.unwrap().1)
+    }),
+{
+    head.project_links(&stack, ns);
+    one_reader(head, popped);
+    if initial_losses(head, popped).1 { Some(identify_reader_event(head, popped)) } else { None }
 }
 
 } // verus!
