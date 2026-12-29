@@ -9,8 +9,8 @@ use super::trusted::{CallbackHistory, Dispatch};
 use super::trusted::{CallbackReceipt, drain_multi, drain_single, poll_multi, poll_single};
 use super::{Consumer, Multi, Role, Single, SlotStorage};
 use crate::queues::MpOfferReceipt;
-use crate::queues::PartitionPoll;
 use crate::queues::consumer_claim::{Checkout, McIdle};
+use crate::queues::{MpPublications, PartitionBatch, PartitionPoll};
 use euhedral_weak_memory::thread_view::ViewSeen;
 #[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::thread_view::{ThreadView, group_thread_view_axioms};
@@ -36,7 +36,13 @@ type ReservedScan<T, S> = (
     Option<T>, Ghost<Seq<PollEvent<T, Consumer<T, Multi, S>>>>,
     Tracked<Map<int, PartitionPoll<T, S>>>, Tracked<Option<Map<int, McIdle>>>,
 );
-type TargetedDrain<P, C, F> = (Option<u64>, Tracked<CheckedDrain<P, (C, Option<F>)>>);
+type TargetedDrain<T, S, P, C, F> = (
+    Option<u64>, Tracked<CheckedDrain<P, (C, Option<F>)>>, Tracked<Option<PartitionBatch<T, S>>>,
+);
+type ReservedDrain<T, S, P, C, F> = (
+    Option<u64>, Tracked<CheckedDrain<P, (C, Option<F>)>>, Tracked<Option<PartitionBatch<T, S>>>,
+    Tracked<Option<Map<int, McIdle>>>,
+);
 
 pub open spec fn poll_effect<T, P>(observation: Option<PollEvent<T, P>>) -> Seq<Dispatch<P, T>> {
     match observation {
@@ -164,6 +170,30 @@ impl<T, C: Role, S: SlotStorage<T>> PartitionedConsumer<T, C, S> {
             &&& (!C::MULTI ==> visit.before.contains(self.checkout_view()) && visit.after == next.checkout_view())
         } else {
             &&& receipt.is_none()
+            &&& before == after
+            &&& self.checkout_view() == next.checkout_view()
+        }
+    }
+
+    pub open spec fn drained_partition(
+        &self, next: &Self, i: int, limit: u64, result: Option<u64>, before: ThreadView, after: ThreadView,
+        prefix: Option<MpPublications<T>>, batch: Option<PartitionBatch<T, S>>,
+    ) -> bool {
+        &&& after.contains(before)
+        &&& next.checkout_view().contains(self.checkout_view())
+        &&& next.live_consumers().len() == self.live_consumers().len() == self.consumer_partitions().len()
+        &&& forall |j: int| 0 <= j < self.live_consumers().len() && j != i ==>
+            #[trigger] next.live_consumers()[j] == self.live_consumers()[j]
+        &&& if 0 <= i < self.live_consumers().len() {
+            &&& batch matches Some(visit)
+            &&& result matches Some(count)
+            &&& visit.before.contains(before)
+            &&& (C::MULTI ==> visit.before == before)
+            &&& visit.after == after
+            &&& visit.observed(&self.live_consumers()[i], &next.live_consumers()[i], limit, count, prefix)
+            &&& (!C::MULTI ==> visit.before.contains(self.checkout_view()) && visit.after == next.checkout_view())
+        } else {
+            &&& batch.is_none()
             &&& before == after
             &&& self.checkout_view() == next.checkout_view()
         }
@@ -398,21 +428,31 @@ impl<T, S: SlotStorage<T>> PartitionedConsumer<T, Single, S> {
         (None, Ghost(visits), Tracked(receipts))
     }
 
+    pub open spec fn submitted_prefix(prefix: Option<&MpPublications<T>>) -> Option<MpPublications<T>> {
+        if let Some(pubs) = prefix { Some(*pubs) } else { None }
+    }
+
     #[inline]
+    #[allow(clippy::too_many_arguments, reason = "the drain view, publication prefix and checkout rights are erased")]
     fn drain_target<C, F>(
         &mut self,
         index: usize,
         mut consume: C,
         mut stop: Option<F>,
         limit: u64,
+        Tracked(view): Tracked<&mut ViewSeen>,
+        Tracked(prefix): Tracked<Option<&MpPublications<T>>>,
         Tracked(history): Tracked<&mut DispatchHistory<Consumer<T, Single, S>, T>>,
-    ) -> ((result, observation): TargetedDrain<Consumer<T, Single, S>, C, F>)
+    ) -> ((result, observation, batch): TargetedDrain<T, S, Consumer<T, Single, S>, C, F>)
         where C: FnMut(T), F: FnMut(&T) -> bool,
         requires
             old(self).checked_out(),
             old(history).matches(old(self).dispatch_identity(), old(self).consumer_partitions()),
             limit > 0 && index < old(self).consumer_partitions().len() ==> callbacks_ready::<T, C, F>(consume, stop),
         ensures
+            old(self).drained_partition(final(self), index as int, limit, result, old(view)@, final(view)@,
+                Self::submitted_prefix(prefix), batch@),
+            batch@ matches Some(visit) ==> visit.delivered(consume) && visit.tested(stop),
             final(self).checked_out(),
             final(self).dispatch_identity() == old(self).dispatch_identity(),
             final(self).checkout_view().contains(old(self).checkout_view()),
@@ -432,20 +472,33 @@ impl<T, S: SlotStorage<T>> PartitionedConsumer<T, Single, S> {
         if index >= self.consumers.len() {
             proof { ThreadView::contains_refl(self._views.1@@); }
             let tracked receipt = callbacks.finish(None);
-            return (None, Tracked(receipt));
+            proof { ThreadView::contains_refl(view@); }
+            return (None, Tracked(receipt), Tracked(None));
         }
         let ghost prior_consumers = self.consumers@;
         let ghost before_view = self._views.1@@;
         let ghost canonical = self._initial@[index as int];
         proof { assert(self.consumer_partitions().contains(canonical)); }
-        let (count, Ghost(event)) = drain_single(
+        proof {
+            let tracked active = self._views.1.borrow_mut();
+            *active = active.join(*view);
+            let handle = &prior_consumers[index as int];
+            if handle.spsc_attached_at(before_view) {
+                handle.spsc_attached_later(before_view, active@);
+            }
+            if handle.mp_attached_at(before_view) {
+                handle.mp_attached_later(before_view, active@);
+            }
+        }
+        let ghost entered = self._views.1@@;
+        let (count, Ghost(event), Tracked(batch)) = drain_single(
             &mut self.consumers[index],
             Ghost(canonical),
             &mut consume,
             &mut stop,
             limit,
             Tracked(self._views.1.borrow_mut()),
-            Tracked(&mut *history),
+            Tracked(prefix), Tracked(&mut *history),
             Tracked(&mut callbacks),
         );
         let tracked receipt = callbacks.finish(Some((index, event)));
@@ -453,6 +506,9 @@ impl<T, S: SlotStorage<T>> PartitionedConsumer<T, Single, S> {
             self.consumer_view();
             self.expose_views();
             let after_view = self._views.1@@;
+            ThreadView::contains_trans(after_view, entered, before_view);
+            ThreadView::contains_trans(after_view, entered, view@);
+            *view = *self._views.1.borrow();
             assert forall|i: int| 0 <= i < self.consumers@.len() implies {
                 &&& (#[trigger] self.consumers@[i]).same_handle_as(&self._initial@[i])
                 &&& self.consumers@[i].requested_bounded_capacity().is_none()
@@ -482,7 +538,7 @@ impl<T, S: SlotStorage<T>> PartitionedConsumer<T, Single, S> {
                 ThreadView::contains_trans(after_view, before_view, self.acquired_views()[i]@);
             };
         }
-        (Some(count), Tracked(receipt))
+        (Some(count), Tracked(receipt), Tracked(Some(batch)))
     }
 }
 
@@ -517,6 +573,23 @@ impl<T, S: SlotStorage<T>> PartitionedConsumer<T, Multi, S> {
                 &&& visit.read matches Some(read)
                 &&& !read.busy() && read.position() == Some(before[i].published())
                 &&& after[i].published() == before[i].published() + (if item.is_some() { 1int } else { 0int })
+            } else { after == before }
+        })
+    }
+
+    pub open spec fn returned_batch(
+        &self, idle: Option<Map<int, McIdle>>, next: Option<Map<int, McIdle>>,
+        extra: Option<&Map<int, &Checkout>>, i: int, batch: Option<PartitionBatch<T, S>>,
+    ) -> bool {
+        &&& self.poll_access(next, extra)
+        &&& next.is_some() == idle.is_some()
+        &&& (idle matches Some(before) ==> {
+            let after = next.unwrap();
+            &&& forall |j: int| 0 <= j < self.consumer_partitions().len() && j != i ==>
+                #[trigger] after[j] == before[j]
+            &&& if 0 <= i < self.consumer_partitions().len() {
+                &&& batch matches Some(visit)
+                &&& visit.reserved(&self.consumer_partitions()[i], before[i], after[i])
             } else { after == before }
         })
     }
@@ -617,6 +690,35 @@ impl<T, S: SlotStorage<T>> PartitionedConsumer<T, Multi, S> {
         (result, Ghost(Some((index, polled.0, polled.1))), Tracked(Some(receipt)), Tracked(rights))
     }
 
+    /// The next read starts after every earlier read in this scan.
+    /// Extending the history keeps each earlier visit and its original front.
+    proof fn extend_polled_prefix(
+        &self, visits: Seq<PollEvent<T, Consumer<T, Multi, S>>>,
+        before: ThreadView, prior: ThreadView, after: ThreadView,
+        fronts: Option<&Map<int, MpOfferReceipt<T, S>>>, receipts: Map<int, PartitionPoll<T, S>>,
+        event: PollEvent<T, Consumer<T, Multi, S>>, receipt: PartitionPoll<T, S>,
+    )
+        requires
+            visits.len() < self.consumer_partitions().len(),
+            self.polled_prefix(self, visits, before, prior, fronts, receipts),
+            self.polled_partition(self, visits.len() as int, event.2, prior, after,
+                entry(fronts, visits.len() as int), Some(receipt)),
+        ensures
+            after.contains(before),
+            self.polled_prefix(self, visits.push(event), before, after, fronts,
+                receipts.insert(visits.len() as int, receipt)),
+    {
+        hide(PartitionPoll::observed);
+        ThreadView::contains_refl(after);
+        ThreadView::contains_trans(after, prior, before);
+        ThreadView::contains_trans(receipt.before, prior, before);
+        let extended = receipts.insert(visits.len() as int, receipt);
+        assert forall |i: int| 0 <= i < visits.len() implies
+            after.contains(#[trigger] extended[i].after) by {
+            ThreadView::contains_trans(after, prior, receipts[i].after);
+        }
+    }
+
     #[inline]
     fn poll_in_order(
         &self,
@@ -640,6 +742,7 @@ impl<T, S: SlotStorage<T>> PartitionedConsumer<T, Multi, S> {
         // Scanning appends the already proved visit without inspecting its internal protocol.
         hide(PartitionPoll::observed);
         hide(PartitionedConsumer::returned_prefix);
+        hide(PartitionedConsumer::polled_prefix);
         proof {
             Multi::permits_shared_ownership();
             self.consumer_view();
@@ -655,6 +758,9 @@ impl<T, S: SlotStorage<T>> PartitionedConsumer<T, Multi, S> {
         let ghost configured = self.consumer_partitions();
         let ghost mut visits = Seq::<PollEvent<T, Consumer<T, Multi, S>>>::empty();
         proof {
+            assert(self.polled_prefix(self, visits, old(view)@, view@, fronts, receipts)) by {
+                reveal(PartitionedConsumer::polled_prefix);
+            }
             assert(self.returned_prefix(idle, rights, extra, visits, receipts)) by {
                 reveal(PartitionedConsumer::returned_prefix);
             }
@@ -666,6 +772,7 @@ impl<T, S: SlotStorage<T>> PartitionedConsumer<T, Multi, S> {
                 self.returned_prefix(idle, rights, extra, visits, receipts),
                 self.poll_access(rights, extra),
                 self.visible_entries(fronts, old(view)@),
+                view@.contains(old(view)@),
                 self.polled_prefix(self, visits, old(view)@, view@, fronts, receipts),
                 index == visits.len() <= len,
                 len == configured.len(),
@@ -696,23 +803,18 @@ impl<T, S: SlotStorage<T>> PartitionedConsumer<T, Multi, S> {
                 index, Tracked(&mut *view), Tracked(front), Tracked(extra), Tracked(rights), Tracked(&mut *history),
             );
             proof {
+                self.extend_polled_prefix(
+                    visits, old(view)@, prior_seen, view@, fronts, receipts, observation.unwrap(), receipt.unwrap(),
+                );
                 self.extend_returned_prefix(
                     idle, prior_rights, next, extra, visits, receipts, observation.unwrap(), receipt.unwrap(),
                 );
                 rights = next;
                 let prior_visits = visits;
-                let ghost prior_reads = receipts;
                 receipts.tracked_insert(index as int, receipt.tracked_unwrap());
                 visits = visits.push(observation.unwrap());
                 assert(poll_effects(visits) =~= poll_effects(prior_visits) + poll_effect(observation));
                 assert(history.events() =~= prior + poll_effects(visits));
-                ThreadView::contains_refl(view@);
-                ThreadView::contains_trans(view@, prior_seen, old(view)@);
-                ThreadView::contains_trans(receipts[index as int].before, prior_seen, old(view)@);
-                assert forall |i: int| 0 <= i < prior_visits.len() implies
-                    view@.contains(#[trigger] receipts[i].after) by {
-                    ThreadView::contains_trans(view@, prior_seen, prior_reads[i].after);
-                }
                 assert(self.polled_prefix(self, visits, old(view)@, view@, fronts, receipts));
                 assert(self.returned_prefix(idle, rights, extra, visits, receipts));
             }
@@ -725,21 +827,34 @@ impl<T, S: SlotStorage<T>> PartitionedConsumer<T, Multi, S> {
         (None, Ghost(visits), Tracked(receipts), Tracked(rights))
     }
 
+    pub open spec fn submitted_prefix(prefix: Option<MpPublications<T>>) -> Option<MpPublications<T>> {
+        prefix
+    }
+
     #[inline]
+    #[allow(clippy::too_many_arguments, reason = "the drain view, publication prefix and checkout rights are erased")]
     fn drain_target<C, F>(
         &self,
         index: usize,
         mut consume: C,
         mut stop: Option<F>,
         limit: u64,
+        Tracked(view): Tracked<&mut ViewSeen>,
+        Tracked(prefix): Tracked<Option<MpPublications<T>>>,
+        Tracked(extra): Tracked<Option<&Map<int, &Checkout>>>,
+        Tracked(idle): Tracked<Option<Map<int, McIdle>>>,
         Tracked(history): Tracked<&mut DispatchHistory<Consumer<T, Multi, S>, T>>,
-    ) -> ((result, observation): TargetedDrain<Consumer<T, Multi, S>, C, F>)
+    ) -> ((result, observation, batch, next): ReservedDrain<T, S, Consumer<T, Multi, S>, C, F>)
         where C: FnMut(T), F: FnMut(&T) -> bool,
         requires
-            self.checked_out(),
+            self.poll_access(idle, extra),
             old(history).matches(self.dispatch_identity(), self.consumer_partitions()),
             limit > 0 && index < self.consumer_partitions().len() ==> callbacks_ready::<T, C, F>(consume, stop),
         ensures
+            self.drained_partition(self, index as int, limit, result, old(view)@, final(view)@,
+                prefix, batch@),
+            batch@ matches Some(visit) ==> visit.delivered(consume) && visit.tested(stop),
+            self.returned_batch(idle, next@, extra, index as int, batch@),
             final(history).matches(old(history).identity(), old(history).handles()),
             final(history).events() == old(history).events() + drain_effect(observation@.visits()),
             selected_drain(self.consumer_partitions(), index, limit, result, observation@.visits()),
@@ -753,29 +868,47 @@ impl<T, S: SlotStorage<T>> PartitionedConsumer<T, Multi, S> {
         let tracked mut callbacks = CallbackHistory::start((consume, stop));
         if index >= self.consumers.len() {
             let tracked receipt = callbacks.finish(None);
-            return (None, Tracked(receipt));
+            proof {
+                ThreadView::contains_refl(view@);
+                ThreadView::contains_refl(self.checkout_view());
+            }
+            return (None, Tracked(receipt), Tracked(None), Tracked(idle));
         }
         proof {
             assert(self.consumers@[index as int] == self.consumer_partitions()[index as int]);
             assert(self.consumer_partitions().contains(self.consumers@[index as int]));
         }
-        let (count, Ghost(event)) = drain_multi(
+        proof { ThreadView::contains_refl(self.checkout_view()); }
+        let tracked pass = if extra.is_some() {
+            Some(*extra.tracked_unwrap().tracked_borrow(index as int))
+        } else { None };
+        let tracked mut rights = idle;
+        let tracked token = if rights.is_some() {
+            Some(rights.tracked_borrow_mut().tracked_remove(index as int))
+        } else { None };
+        let (count, Ghost(event), Tracked(batch), Tracked(returned)) = drain_multi(
             &self.consumers[index],
             &mut consume,
             &mut stop,
             limit,
+            Tracked(view), Tracked(pass), Tracked(token), Tracked(prefix),
             Tracked(&mut *history),
             Tracked(&mut callbacks),
         );
         let tracked receipt = callbacks.finish(Some((index, event)));
-        (Some(count), Tracked(receipt))
+        proof {
+            if rights.is_some() {
+                rights.tracked_borrow_mut().tracked_insert(index as int, returned.tracked_unwrap());
+            }
+        }
+        (Some(count), Tracked(receipt), Tracked(Some(batch)), Tracked(rights))
     }
 }
 
 } // verus!
 
 macro_rules! partition_access {
-    ($role:ty, $recv:ty, $initial:ident, $after:ident, $access:ident
+    ($role:ty, $recv:ty, $initial:ident, $after:ident, $access:ident, $prefix:ty
         $(, $idle:ident : $right:ty, $extra:ident, $next:ident)?) => {
         #[verus_verify]
         impl<T, S: SlotStorage<T>> PartitionedConsumer<T, $role, S> {
@@ -849,49 +982,70 @@ macro_rules! partition_access {
             /// Returns `None` for an absent partition. A present partition can return a short count
             /// if its front item is unavailable or its consumer claim is refused.
             #[verus_spec(result =>
-                with Tracked(history): Tracked<&mut DispatchHistory<Consumer<T, $role, S>, T>>
-                -> observation: Tracked<CheckedDrain<Consumer<T, $role, S>, C>>
+                with Tracked(view): Tracked<&mut ViewSeen>,
+                    Tracked(history): Tracked<&mut DispatchHistory<Consumer<T, $role, S>, T>>,
+                    Tracked(prefix): Tracked<$prefix>
+                    $(, Tracked($extra): Tracked<Option<&Map<int, &Checkout>>>,
+                        Tracked($idle): Tracked<$right>)?
+                -> out: (Tracked<CheckedDrain<Consumer<T, $role, S>, C>>,
+                    Tracked<Option<PartitionBatch<T, S>>> $(, Tracked<$right>)?)
                 requires
-                    $initial(self).checked_out(),
+                    $initial(self).$access($($idle, $extra)?),
                     old(history).matches($initial(self).dispatch_identity(), $initial(self).consumer_partitions()),
                     limit == 0 || partition >= $initial(self).consumer_partitions().len() ||
                         (forall|value: T| #[trigger] call_requires(consume, (value,))),
                 ensures
-                    $after(self).checked_out(),
+                    !$initial(self).checked_out() || $after(self).checked_out(),
+                    $initial(self).drained_partition($after(self), partition as int, limit, result,
+                        old(view)@, final(view)@, Self::submitted_prefix(prefix), out.1@),
+                    $($initial(self).returned_batch($idle, out.2@, $extra, partition as int, out.1@),)?
+                    out.1@.is_none() || out.1@.unwrap().delivered(consume) && out.1@.unwrap().stopped.is_none(),
                     $after(self).dispatch_identity() == $initial(self).dispatch_identity(),
                     final(history).matches(old(history).identity(), old(history).handles()),
-                    final(history).events() == old(history).events() + drain_effect(observation@.visits()),
-                    selected_drain($initial(self).consumer_partitions(), partition, limit, result, observation@.visits()),
+                    final(history).events() == old(history).events() + drain_effect(out.0@.visits()),
+                    selected_drain($initial(self).consumer_partitions(), partition, limit, result, out.0@.visits()),
                     $after(self).consumer_partitions() == $initial(self).consumer_partitions(),
-                    targeted_callback(&observation@, consume),
+                    targeted_callback(&out.0@, consume),
                 opens_invariants any
             )]
             #[inline]
             pub fn drain_partition<C: FnMut(T)>(self: $recv, partition: usize, consume: C, limit: u64)
                 -> Option<u64>
             {
-                let (result, _observation) = verus_exec_expr!(self.drain_target(partition, consume, no_stop(|_: &T| false), limit, Tracked(history)));
+                let (result, _observation, _batch $(, $next)?) = verus_exec_expr!(self.drain_target(
+                    partition, consume, no_stop(|_: &T| false), limit,
+                    Tracked(view), Tracked(prefix), $(Tracked($extra), Tracked($idle),)? Tracked(history),
+                ));
                 proof_decl! { let tracked receipt = _observation.get().into_consumer(); }
-                proof_with! { |= Tracked(receipt) }
+                proof_with! { |= (Tracked(receipt), _batch $(, $next)?) }
                 result
             }
 
             /// [`drain_partition`](Self::drain_partition) with a stop condition.
             #[verus_spec(result =>
-                with Tracked(history): Tracked<&mut DispatchHistory<Consumer<T, $role, S>, T>>
-                -> observation: Tracked<CheckedDrain<Consumer<T, $role, S>, (C, Option<F>)>>
+                with Tracked(view): Tracked<&mut ViewSeen>,
+                    Tracked(history): Tracked<&mut DispatchHistory<Consumer<T, $role, S>, T>>,
+                    Tracked(prefix): Tracked<$prefix>
+                    $(, Tracked($extra): Tracked<Option<&Map<int, &Checkout>>>,
+                        Tracked($idle): Tracked<$right>)?
+                -> out: (Tracked<CheckedDrain<Consumer<T, $role, S>, (C, Option<F>)>>,
+                    Tracked<Option<PartitionBatch<T, S>>> $(, Tracked<$right>)?)
                 requires
-                    $initial(self).checked_out(),
+                    $initial(self).$access($($idle, $extra)?),
                     old(history).matches($initial(self).dispatch_identity(), $initial(self).consumer_partitions()),
                     limit == 0 || partition >= $initial(self).consumer_partitions().len() || callbacks_ready::<T, C, F>(consume, Some(stop)),
                 ensures
-                    $after(self).checked_out(),
+                    !$initial(self).checked_out() || $after(self).checked_out(),
+                    $initial(self).drained_partition($after(self), partition as int, limit, result,
+                        old(view)@, final(view)@, Self::submitted_prefix(prefix), out.1@),
+                    $($initial(self).returned_batch($idle, out.2@, $extra, partition as int, out.1@),)?
+                    out.1@.is_none() || out.1@.unwrap().delivered(consume) && out.1@.unwrap().tested(Some(stop)),
                     $after(self).dispatch_identity() == $initial(self).dispatch_identity(),
                     final(history).matches(old(history).identity(), old(history).handles()),
-                    final(history).events() == old(history).events() + drain_effect(observation@.visits()),
-                    selected_drain($initial(self).consumer_partitions(), partition, limit, result, observation@.visits()),
-                    targeted_callback(&observation@, (consume, Some(stop))),
-                    same_predicate_mode(&observation@),
+                    final(history).events() == old(history).events() + drain_effect(out.0@.visits()),
+                    selected_drain($initial(self).consumer_partitions(), partition, limit, result, out.0@.visits()),
+                    targeted_callback(&out.0@, (consume, Some(stop))),
+                    same_predicate_mode(&out.0@),
                     $after(self).consumer_partitions() == $initial(self).consumer_partitions(),
                 opens_invariants any
             )]
@@ -900,13 +1054,23 @@ macro_rules! partition_access {
                 -> Option<u64>
                 where C: FnMut(T), F: FnMut(&T) -> bool,
             {
-                let (result, _observation) = verus_exec_expr!(self.drain_target(partition, consume, Some(stop), limit, Tracked(history)));
-                proof_with! { |= _observation }
+                let (result, _observation, _batch $(, $next)?) = verus_exec_expr!(self.drain_target(
+                    partition, consume, Some(stop), limit,
+                    Tracked(view), Tracked(prefix), $(Tracked($extra), Tracked($idle),)? Tracked(history),
+                ));
+                proof_with! { |= (_observation, _batch $(, $next)?) }
                 result
             }
         }
     };
 }
 
-partition_access!(Single, &mut Self, old, final, checked_out);
-partition_access!(Multi, &Self, current, current, poll_access, idle: Option<Map<int, McIdle>>, extra, _next);
+partition_access!(
+    Single,
+    &mut Self,
+    old,
+    final,
+    checked_out,
+    Option<&MpPublications<T>>
+);
+partition_access!(Multi, &Self, current, current, poll_access, Option<MpPublications<T>>, idle: Option<Map<int, McIdle>>, extra, _next);

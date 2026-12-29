@@ -1416,6 +1416,12 @@ fn a_collection_prophecy_belongs_to_its_listed_spec() {
     };
     for (path, name) in [
         ("queues/partition_traversal.rs", "future_partitions"),
+        ("queues/partition_traversal.rs", "recorded"),
+        ("queues/partitioned/drains.rs", "recorded"),
+        ("queues/partitioned/drains.rs", "all_delivered"),
+        ("queues/partitioned/drains.rs", "batch_callbacks"),
+        ("queues/verus/partitioned.rs", "delivered"),
+        ("queues/verus/partitioned.rs", "tested"),
         (
             "queues/queue/role_types/single_consumer.rs",
             "checked_prefix",

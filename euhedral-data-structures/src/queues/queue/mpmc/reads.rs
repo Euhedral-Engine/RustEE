@@ -161,7 +161,7 @@ impl<T, S: SlotStorage<T>> MpRead<T, S> {
     {}
 
     /// A short batch can see a claimed consumer, or an unpublished slot.
-    pub closed spec fn stopped_during<C: Role>(
+    pub open spec fn stopped_during<C: Role>(
         &self, consumer: &Consumer<T, C, S>, before: ThreadView, after: ThreadView,
     ) -> bool {
         &&& self.item().is_none()

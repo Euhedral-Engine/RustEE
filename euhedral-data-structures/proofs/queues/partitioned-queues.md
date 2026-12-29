@@ -43,8 +43,18 @@ the budget it received, and the count it returned. The callback trace
 starts with the supplied callbacks and passes the resulting callback
 state to the next partition. The wrappers require the supplied callback
 preconditions before invoking a concurrent drain. Calls without a predicate
-select the underlying drain operation with no stop. All twelve per-partition
-dispatch bridges in
+select the underlying drain operation with no stop.
+
+A scan indexes each batch by its actual partition, even after wrapping.
+Each visit begins with the view returned by the previous visit. A single
+consumer first joins the caller's view with its checkout view. The final
+view covers every delivery and leaves a stopped item visible for the
+next operation on that reader. A shared consumer can lose a later claim
+after delivering a prefix. With exclusive checkout, each visited position
+advances by exactly its batch count and every unvisited right stays intact.
+A scan with a zero limit visits no partitions.
+
+All twelve per-partition dispatch bridges in
 [the verified dispatch bridge](../../src/queues/partitioned/trusted.rs)
 (`queue_size`, `queue_is_empty`, `offer_single`, `offer_multi`, `poll_single`,
 `poll_multi`, `peek_single`, `peek_multi`, `peek_multi_once`, `drain_single`,
@@ -71,10 +81,16 @@ Each drain visit consumes only the available FIFO prefix of that partition.
 An unpublished front item, a matching stop item, or a busy multi-consumer
 role can end the visit and leave budget for later partitions.
 
-A [targeted drain](../../src/queues/partitioned/targeted.rs) records the actual
-consumer, requested budget, and callback arguments sent to that consumer.
-Poll, peek, clear, and targeted drain calls refuse an absent partition before
-dispatch.
+A [targeted drain](../../src/queues/partitioned/targeted.rs) records the
+selected consumer, budget and callback arguments. Its
+[batch](../../src/queues/verus/partitioned.rs) ties each callback value to
+the ticket or reservation removed and the publication that became visible.
+A short batch records a vacant front, a refused claim or the actual item
+that matched the predicate. That item stays at the front for a single
+consumer. A shared consumer needs uninterrupted checkout to keep another
+consumer from taking it. An exclusive checkout advances only by the number
+removed. A zero budget still records the selected visit. Poll, peek, clear
+and targeted drain calls refuse an absent partition before dispatch.
 
 A successful single-producer offer advances just the selected writer.
 The next offer there uses the next ticket in the same publication registry.

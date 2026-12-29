@@ -1939,6 +1939,30 @@ impl<T, C: Role, S: SlotStorage<T>> Consumer<T, C, S> {
         }
     }
 
+    /// The publication left at the front by a single-consumer predicate stop.
+    pub(in crate::queues) proof fn retained_spsc_front(
+        tracked &self, view: ThreadView,
+    ) -> (tracked receipt: SpscRollback<T, S>)
+        requires self.spsc_attached_at(view), self.spsc_held_item().is_some(),
+        ensures
+            receipt.registry() == self.spsc_registry(),
+            receipt.ticket() == self.spsc_ticket(),
+            Some(receipt.item()) == self.spsc_held_item(),
+            view.contains(receipt.published_view()),
+    {
+        let tracked active = self.spsc_active.borrow().tracked_borrow();
+        let tracked hf = active.held.tracked_borrow();
+        let ghost lease = self.reader@.unwrap();
+        let ghost slots = crate::queues::core::assembly::spsc_active_slots(&*self.core, active.cursor);
+        let tracked registry = self.core.borrow_spsc_invariant().1;
+        S::spsc_parked_front_facts(
+            slots, registry.id(), lease.physical()@.claim.unwrap(), view, hf.front,
+        );
+        ThreadView::contains_trans(view, hf.front.seen, hf.front.message.message);
+        ThreadView::contains_trans(view, hf.front.message.message, hf.front.claim.record().message.message);
+        SpscRollback::wrap(hf.front.claim.observe(registry))
+    }
+
     /// Ties a currently held active SPSC peeked front item to the matching [`SpscEnqueue`] publication.
     pub proof fn spsc_held_agrees_with(
         tracked &self,
