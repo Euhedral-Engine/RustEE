@@ -31,6 +31,9 @@ use crate::queues::sp_access::verus::multi_producer::observations::{
     self, PubPosTok, PubReceipt, StartBound, TailRead,
 };
 use crate::queues::verus::chunk_window::RingInvariant;
+use crate::queues::verus::publication_registry::release_marks::{
+    passed as Passed, passed_set as Passes,
+};
 use crate::queues::verus::sp_credit::represents;
 use crate::queues::{IdleSize, MpFillWindow};
 use euhedral_weak_memory::thread_view::{ThreadView, ViewSeen, group_thread_view_axioms};
@@ -39,6 +42,8 @@ use vstd::cell::CellId;
 use vstd::invariant::OpenInvariantCredit;
 use vstd::prelude::*;
 use vstd::shared::Shared;
+use vstd::tokens::ElementToken;
+use vstd::tokens::UniqueElementToken;
 
 verus! {
 
@@ -99,6 +104,7 @@ pub tracked struct MpHeadObservation {
 pub tracked struct MpDequeue<T, S: SlotStorage<T>> {
     pub(in crate::queues) tracked receipt: PubReceipt<T>,
     pub(in crate::queues) ghost _storage: PhantomData<S>,
+    pub(in crate::queues) tracked removal: Option<Passed>,
 }
 
 /// Exclusive cycle-floor authority synchronized with an `MpLiveSession`.
@@ -2526,6 +2532,46 @@ impl MpHeadObservation {
 }
 
 impl<T, S: SlotStorage<T>> MpDequeue<T, S> {
+    /// A successful shared poll or drain crossed this position while
+    /// holding the consumer claim.
+    pub closed spec fn removed_by<C: Role>(&self, consumer: &Consumer<T, C, S>) -> bool {
+        self.removal matches Some(p) && p.instance_id() == consumer.arc().claim_history()
+            && p.element() == self.position()
+    }
+
+    /// Independent consumers cannot both remove the same occurrence.
+    pub proof fn distinct_removals(
+        tracked &mut self, tracked other: &Self,
+        first: &Consumer<T, Multi, S>, second: &Consumer<T, Multi, S>,
+    )
+        requires
+            first.same_handle_as(second),
+            old(self).removed_by(first),
+            other.removed_by(second),
+        ensures
+            *final(self) == *old(self),
+            old(self).position() != other.position(),
+    {
+        first.bind_same_handle(second);
+        self.removal.tracked_borrow_mut().unique(other.removal.tracked_borrow());
+    }
+
+    pub(in crate::queues) proof fn record_removal<C: Role>(
+        tracked &mut self, consumer: &Consumer<T, C, S>, tracked position: Passed,
+    )
+        requires
+            position.instance_id() == consumer.arc().claim_history(),
+            position.element() == old(self).position(),
+        ensures
+            final(self).removed_by(consumer),
+            final(self).position() == old(self).position(),
+            final(self).item() == old(self).item(),
+            final(self).published_view() == old(self).published_view(),
+            final(self).matches_consumer(consumer) == old(self).matches_consumer(consumer),
+    {
+        self.removal = Some(position);
+    }
+
     /// Logical FIFO slot position of the consumed item.
     pub closed spec fn position(&self) -> int {
         self.receipt.1@.0
@@ -2567,7 +2613,7 @@ impl<T, S: SlotStorage<T>> MpDequeue<T, S> {
             deq.item() == receipt.1@.3,
             deq.published_view() == receipt.1@.4,
     {
-        Self { receipt, _storage: PhantomData }
+        Self { receipt, _storage: PhantomData, removal: None }
     }
 
     pub(in crate::queues) proof fn same_handle_matches<C: Role>(
@@ -2618,6 +2664,41 @@ pub(in crate::queues) proof fn wrap_mp_dequeue_map<T, C: Role, S: SlotStorage<T>
             &&& d.item() == raw[i].1@.3
             &&& d.published_view() == raw[i].1@.4
         },
+{
+    wrap_mp_batch(consumer, raw, len, base_pos, None)
+}
+
+pub(in crate::queues) proof fn wrap_mp_batch<T, C: Role, S: SlotStorage<T>>(
+    consumer: &Consumer<T, C, S>,
+    tracked raw: Map<int, PubReceipt<T>>,
+    len: int,
+    base_pos: int,
+    tracked passed: Option<Passes>,
+) -> (tracked wrapped: Map<int, MpDequeue<T, S>>)
+    requires
+        passed matches Some(set) ==> {
+            &&& set.instance_id() == consumer.arc().claim_history()
+            &&& forall |p: int| base_pos <= p < base_pos + len ==> #[trigger] set.contains(p)
+        },
+        consumer.arc().mp_attached(),
+        0 <= base_pos,
+        0 <= len,
+        forall |i: int| #[trigger] raw.contains_key(i) <==> 0 <= i < len,
+        forall |i: int| 0 <= i < len ==> {
+            let r = #[trigger] raw[i];
+            &&& observations::pub_issued(r, consumer.arc().mp_live_shared().constant().pub_log)
+            &&& r.1@.0 == base_pos + i
+        },
+    ensures
+        forall |i: int| #[trigger] wrapped.contains_key(i) <==> 0 <= i < len,
+        forall |i: int| 0 <= i < len ==> {
+            let d = #[trigger] wrapped[i];
+            &&& d.matches_consumer(consumer)
+            &&& d.position() == base_pos + i
+            &&& d.item() == raw[i].1@.3
+            &&& d.published_view() == raw[i].1@.4
+            &&& (passed.is_some() ==> d.removed_by(consumer))
+        },
     decreases len,
 {
     if len == 0 {
@@ -2625,8 +2706,14 @@ pub(in crate::queues) proof fn wrap_mp_dequeue_map<T, C: Role, S: SlotStorage<T>
     } else {
         let tracked mut rest = raw;
         let tracked last = rest.tracked_remove(len - 1);
-        let tracked mut out = wrap_mp_dequeue_map(consumer, rest, len - 1, base_pos);
-        out.tracked_insert(len - 1, MpDequeue::from_pub_receipt(consumer, last));
+        let tracked mut passed = passed;
+        let tracked mut deq = MpDequeue::from_pub_receipt(consumer, last);
+        if passed.is_some() {
+            let tracked position = passed.tracked_borrow_mut().remove(base_pos + len - 1);
+            deq.record_removal(consumer, position);
+        }
+        let tracked mut out = wrap_mp_batch(consumer, rest, len - 1, base_pos, passed);
+        out.tracked_insert(len - 1, deq);
         out
     }
 }

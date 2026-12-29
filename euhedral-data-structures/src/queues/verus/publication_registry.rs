@@ -697,15 +697,31 @@ tokenized_state_machine! { release_marks {
 
         #[sharding(persistent_set)]
         pub view_tokens: Set<(nat, ThreadView)>,
+
+        // Only a releasing reader can advance the shared head. Each
+        // position below it leaves the queue at most once.
+        #[sharding(set)]
+        pub passed: Set<int>,
+
+        // The initial cursor and the Release store that passed each
+        // position stay in this machine. A drain can span many stores.
+        #[sharding(not_tokenized)]
+        pub origin: int,
+
+        #[sharding(not_tokenized)]
+        pub released_at: Map<int, nat>,
     }
 
     init! {
         initialize(stamp: nat) {
             init monotonic = false;
+            init origin = 0;
+            init released_at = Map::empty();
             init latest = (stamp, Ghost((None, None)));
             init observed = Set::empty();
             init recorded_views = Map::empty();
             init view_tokens = Set::empty();
+            init passed = Set::empty();
         }
     }
 
@@ -715,11 +731,15 @@ tokenized_state_machine! { release_marks {
             stamp: nat,
             payload: Ghost<(Option<ParkingMark>, Option<(int, bool, bool)>)>,
         ) {
+            require monotonic ==> payload@.1.is_some();
             init monotonic = monotonic;
+            init origin = if monotonic { payload@.1.unwrap().0 } else { 0int };
+            init released_at = Map::empty();
             init latest = (stamp, payload);
             init observed = Set::empty();
             init recorded_views = Map::empty();
             init view_tokens = Set::empty();
+            init passed = Set::empty();
         }
     }
 
@@ -727,6 +747,7 @@ tokenized_state_machine! { release_marks {
         publish(
             entry: (nat, Ghost<(Option<ParkingMark>, Option<(int, bool, bool)>)>),
             msg_view: ThreadView,
+            positions: Set<int>,
         ) {
             require entry.0 > pre.latest.0;
             require pre.monotonic && pre.latest.1@.1.is_some() ==> entry.1@.1.is_some();
@@ -735,10 +756,19 @@ tokenized_state_machine! { release_marks {
                     entry.1@.1 matches Some((p1, _, _)) ==> p0 <= p1
                 )
             );
+            require forall |p: int| #[trigger] positions.contains(p) <==> {
+                &&& pre.monotonic
+                &&& (if let Some((start, _, _)) = pre.latest.1@.1 { start <= p } else { 0 <= p })
+                &&& entry.1@.1 matches Some((end, _, _)) && p < end
+            };
             update latest = entry;
             add observed (union)= set { entry };
             update recorded_views = pre.recorded_views.insert(entry.0, msg_view);
             add view_tokens (union)= set { (entry.0, msg_view) };
+            add passed += (positions);
+            update released_at = pre.released_at.union_prefer_right(
+                Map::new(positions, |_p: int| entry.0),
+            );
         }
     }
 
@@ -788,6 +818,26 @@ tokenized_state_machine! { release_marks {
         forall |entry: (nat, Ghost<(Option<ParkingMark>, Option<(int, bool, bool)>)>)|
             #[trigger] self.observed.contains(entry)
             ==> entry.0 < self.latest.0 || entry == self.latest
+    }
+
+    #[invariant]
+    pub fn released_positions(&self) -> bool {
+        &&& self.monotonic ==> (self.latest.1@.1 matches Some((end, _, _)) && self.origin <= end)
+        &&& self.released_at.dom() == self.passed
+        &&& forall |p: int| #[trigger] self.passed.contains(p) <==> {
+            &&& self.monotonic
+            &&& self.latest.1@.1 matches Some((end, _, _)) && self.origin <= p < end
+        }
+        &&& forall |p: int| #[trigger] self.passed.contains(p) ==>
+            self.released_at[p] <= self.latest.0
+    }
+
+    // A later item can leave in the same batch as an earlier one, or
+    // in a later batch. It can never leave in an earlier batch.
+    #[invariant]
+    pub fn fifo_releases(&self) -> bool {
+        forall |p: int, q: int| p < q && #[trigger] self.passed.contains(p)
+            && #[trigger] self.passed.contains(q) ==> self.released_at[p] <= self.released_at[q]
     }
 
     #[invariant]
@@ -855,7 +905,21 @@ tokenized_state_machine! { release_marks {
         post: Self,
         entry: (nat, Ghost<(Option<ParkingMark>, Option<(int, bool, bool)>)>),
         msg_view: ThreadView,
+        positions: Set<int>,
     ) {
+        assert(post.released_at.dom() =~= post.passed);
+        assert forall |p: int, q: int| p < q && #[trigger] post.passed.contains(p)
+            && #[trigger] post.passed.contains(q) implies post.released_at[p] <= post.released_at[q] by {
+            if positions.contains(p) {
+                assert(positions.contains(q));
+            } else {
+                assert(pre.passed.contains(p));
+                if !positions.contains(q) {
+                    assert(pre.passed.contains(q));
+                    assert(pre.released_at[p] <= pre.released_at[q]);
+                }
+            }
+        }
         assert forall |e: (nat, ThreadView)| #[trigger] post.view_tokens.contains(e) implies
             post.recorded_views.contains_key(e.0) && post.recorded_views[e.0] == e.1 by {
             if e != (entry.0, msg_view) {

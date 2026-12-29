@@ -113,7 +113,7 @@ const ROUTES: &[(&str, usize, &str)] = &[
     (
         "queue/mpmc.rs",
         5,
-        "b7218dc9f8915d562a0a24afa3ac6e2eeb59a502b2d343ec39a3cc551b047eb6",
+        "3fb835d3443d6eb33128bd5acec224b466d09218f261329b29e1cfd59d9f8990",
     ),
     (
         "partitioned/targeted.rs",

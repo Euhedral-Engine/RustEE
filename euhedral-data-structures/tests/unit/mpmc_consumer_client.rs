@@ -2589,6 +2589,373 @@ fn shared_reads_account_for_the_claim_and_the_observed_position() {
     }
 }
 
+/// Two handles take from one fill. Shared readers have separate views
+/// and can miss. Passing the claim and the view forces a complete split.
+#[verus_verify(spinoff_prover)]
+#[verus_spec(requires old(batch)@.len() > 0)]
+fn a_poll_and_a_drain_cannot_both_deliver_one_fill_position(batch: &mut Vec<u64>, handoff: bool) {
+    proof_decl! {
+        Multi::permits_shared_ownership();
+        assert(pow2(0) == 1) by { reveal(vstd::arithmetic::power::pow); }
+        lemma_pow2_unfold(1);
+        rounded_power_of_two(2, 1);
+        let tracked start;
+        let tracked initial;
+    }
+    let queue = {
+        proof_with! { Ghost(handoff) => (Tracked(start), Tracked(initial)) }
+        MpmcQueue::<u64>::new(2)
+    }
+    .with_max_consume_batch(1);
+    let producer = queue.producer();
+    let first = queue.consumer();
+    let second = queue.consumer();
+    let bytes = core::mem::size_of_val(batch.as_slice());
+    proof_decl! {
+        assert(bytes == 8 * batch@.len());
+        queue.issued_consumer_permissions(&first, &second);
+        if handoff {
+            queue.consumer_reservation(&first, initial.unwrap());
+        }
+        let tracked (session, mut budget, obs, head, mut writer) = queue.start_live_mp_growing(0, start);
+        session.bind_producer(&queue, &producer);
+        session.bind_consumer(&queue, &first);
+        session.bind_consumer(&queue, &second);
+        let ghost fresh = writer@;
+        let ghost input = batch@;
+        let tracked mut reader = writer;
+        let tracked mut peer = writer;
+        let tracked fill;
+    }
+    let moved = {
+        proof_with! {
+            Tracked(&session), Tracked(&obs), Tracked(&mut budget), Tracked(&mut writer),
+            Tracked(None) => Tracked(fill)
+        }
+        producer.fill(batch)
+    };
+    proof_decl! {
+        assert(moved == input.len() && batch@.len() == 0);
+        session.fill_position_budget_bound(
+            create_open_invariant_credit(), &head, &budget, &fill, moved as nat, fresh,
+        );
+        assert(fill.slot_position(moved as int - 1) < moved);
+        assert forall |k: int| 0 <= k < moved implies
+            0 <= #[trigger] fill.slot_position(k) < moved by {
+            if k < moved - 1 {
+                assert(fill.slot_position(k) < fill.slot_position(moved as int - 1));
+            }
+        }
+        merge_peer_position(&fill, moved as nat, moved as int);
+        assert forall |k: int| 0 <= k < moved implies #[trigger] fill.slot_position(k) == k by {};
+        let tracked front = session.project_fill(create_open_invariant_credit(), &fill, 0, input[0]);
+        if handoff {
+            reader = writer;
+            session.fill_publication(&fill, 0, input[0]);
+            session.visible_fill(&first, &front, &fill, 0, input[0], reader@);
+        }
+        let tracked take;
+        let tracked progress;
+        let tracked next;
+    }
+    let item = {
+        proof_with! {
+            Tracked(&mut reader), Tracked(None), Tracked(initial),
+            Tracked(if handoff { Some(&front) } else { None })
+                => (_, Tracked(take), Tracked(progress), Tracked(next), _)
+        }
+        first.poll()
+    };
+    proof_decl! {
+        if item.is_some() {
+            let tracked observed = progress.tracked_unwrap();
+            session.bind_head_observation(&first, &observed);
+            session.head_position_budget_bound(create_open_invariant_credit(), &head, &budget, &observed, fresh);
+            let tracked d = take.tracked_borrow();
+            let p = d.position();
+            assert(0 <= p < moved);
+            session.bind_dequeue(&first, d);
+            session.dequeued_matches_fill_at(create_open_invariant_credit(), d, &fill, p, input[p]);
+            assert(item == Some(input[p]) && reader@.contains(fill.publication_at(p)));
+        }
+        if handoff {
+            assert(item == Some(input[0]) && take.unwrap().position() == 0);
+            assert(next.unwrap().published() == 1);
+            peer = reader;
+        }
+        let tracked mut pubs = MpPublications::empty();
+        let ghost visible = peer@;
+    }
+    let mut i = 0usize;
+    #[verus_spec(
+        invariant
+            i <= moved,
+            moved == input.len(),
+            peer@ == visible,
+            handoff ==> visible.contains(fill.completed_at()),
+            session.matches_consumer(&second),
+            forall |k: int| 0 <= k < moved ==> {
+                &&& #[trigger] session.published_fill_at(&fill, k, input[k])
+                &&& fill.slot_position(k) == k
+            },
+            handoff ==> forall |k: int| 0 <= k < i ==>
+                #[trigger] pubs.visible(&second, k, visible),
+        decreases moved - i
+    )]
+    while i < moved {
+        proof! {
+            if handoff {
+                let ghost prior = pubs;
+                session.fill_publication(&fill, i as int, input[i as int]);
+                ThreadView::contains_trans(visible, fill.completed_at(), fill.publication_at(i as int));
+                pubs.include_fill(
+                    create_open_invariant_credit(), &session, &second,
+                    &fill, i as int, input[i as int], visible,
+                );
+                assert forall |k: int| 0 <= k <= i implies
+                    #[trigger] pubs.visible(&second, k, visible) by {
+                    if k < i { assert(prior.visible(&second, k, visible)); }
+                    else { assert(k == i); }
+                }
+            }
+        }
+        i += 1;
+    }
+    proof_decl! {
+        let tracked deqs;
+        let tracked seen;
+        let tracked last;
+        let ghost items;
+        let tracked stopped;
+    }
+    let count = {
+        proof_with! {
+            Tracked(&mut peer), Tracked(None), Tracked(next), Tracked(Some(pubs))
+                => (_, Tracked(deqs), Tracked(seen), Ghost(items), Tracked(last), Tracked(stopped))
+        }
+        second.drain(|_x: u64| {}, moved as u64)
+    };
+    proof! {
+        if count > 0 {
+            let tracked observed = seen.tracked_unwrap();
+            session.bind_head_observation(&second, &observed);
+            session.head_position_budget_bound(create_open_invariant_credit(), &head, &budget, &observed, fresh);
+            assert(deqs[count as int - 1].position() < moved);
+        }
+        assert forall |j: int| 0 <= j < count implies
+            0 <= (#[trigger] deqs[j]).position() < moved by {
+            deqs[j].position_nonneg(&second);
+            if j < count - 1 {
+                assert(deqs[j].position() < deqs[count as int - 1].position());
+            }
+        }
+        if item.is_some() {
+            let tracked mut d = take.tracked_unwrap();
+            let p = d.position();
+            if exists |j: int| 0 <= j < count && (#[trigger] deqs[j]).position() == p {
+                let j = choose |j: int| 0 <= j < count && (#[trigger] deqs[j]).position() == p;
+                d.distinct_removals(deqs.tracked_borrow(j), &first, &second);
+                assert(false);
+            }
+            assert forall |j: int| 0 <= j < count implies (#[trigger] deqs[j]).position() != p by {};
+            if count == moved {
+                let slots = Seq::new(count as nat, |j: int| deqs[j].position());
+                assert forall |a: int, b: int| 0 <= a < b < count implies
+                    #[trigger] slots[a] < #[trigger] slots[b] by {
+                    assert(deqs[a].position() < deqs[b].position());
+                }
+                reservation_spacing(slots, 0, p);
+                reservation_spacing(slots, p, count as int - 1);
+                assert(slots[0] >= 0 && slots[count as int - 1] < moved);
+                assert(deqs[p].position() == p);
+                assert(false);
+            }
+        }
+        assert(count + (if item.is_some() { 1int } else { 0int }) <= moved);
+        if handoff {
+            if count + 1 < moved {
+                assert(stopped.unwrap().position() == Some(count as int + 1));
+                assert(pubs.visible(&second, count as int + 1, visible));
+                assert(false);
+            }
+            assert(count + 1 == moved && last.unwrap().published() == moved);
+        }
+    }
+    let mut j = 0u64;
+    #[verus_spec(
+        invariant
+            j <= count,
+            count <= moved == input.len(),
+            items.len() == count,
+            session.matches_consumer(&second),
+            forall |k: int| 0 <= k < moved ==> #[trigger] session.published_fill_at(&fill, k, input[k]),
+            forall |k: int| 0 <= k < moved ==> #[trigger] fill.slot_position(k) == k,
+            forall |a: int| #[trigger] deqs.contains_key(a) <==> 0 <= a < count,
+            forall |a: int| 0 <= a < count ==> {
+                let d = #[trigger] deqs[a];
+                &&& d.matches_consumer(&second)
+                &&& 0 <= d.position() < moved
+                &&& handoff ==> d.position() == a + 1
+                &&& d.item() == items[a]
+                &&& peer@.contains(d.published_view())
+            },
+            forall |a: int| 0 <= a < j ==> {
+                let p = (#[trigger] deqs[a]).position();
+                &&& items[a] == input[p]
+                &&& peer@.contains(fill.publication_at(p))
+            },
+        decreases count - j
+    )]
+    while j < count {
+        proof! {
+            let tracked d = deqs.tracked_borrow(j as int);
+            let p = d.position();
+            session.bind_dequeue(&second, d);
+            session.dequeued_matches_fill_at(create_open_invariant_credit(), d, &fill, p, input[p]);
+            assert(items[j as int] == input[p] && peer@.contains(fill.publication_at(p)));
+        }
+        j += 1;
+    }
+    proof! {
+        if handoff {
+            assert forall |a: int| 0 <= a < count implies #[trigger] items[a] == input[a + 1] by {
+                assert(deqs[a].position() == a + 1);
+            }
+            assert(item == Some(input[0]) && items =~= input.skip(1));
+        }
+    }
+}
+
+/// Equal values across a chunk link still represent separate publications.
+/// Neither reader starts from the other's view unless it takes the handoff.
+#[verus_verify(spinoff_prover)]
+fn shared_consumers_take_separate_occurrences_of_an_equal_value(
+    value: u64,
+    handoff: bool,
+    clone_handle: bool,
+) {
+    proof_decl! {
+        Single::requires_exclusive_ownership();
+        Multi::permits_shared_ownership();
+        let tracked mut writer_view;
+        let tracked mut reader_view;
+        let tracked initial;
+        let tracked left;
+        let tracked right;
+    }
+    let (queue, mut writer, first) = {
+        proof_with! { Ghost(handoff) => (Tracked(writer_view), Tracked(reader_view), _, Tracked(initial)) }
+        SpmcQueue::<u64>::new_with_handles(2)
+    };
+    let second = if clone_handle {
+        first.clone()
+    } else {
+        queue.consumer()
+    };
+    let a = {
+        proof_with! { Tracked(&mut writer_view) => Tracked(left) }
+        writer.offer(value)
+    };
+    proof_decl! { let ghost first_sent = writer_view@; }
+    let b = {
+        proof_with! { Tracked(&mut writer_view) => Tracked(right) }
+        writer.offer(value)
+    };
+    proof_decl! {
+        assert(a == Ok(()) && b == Ok(()));
+        assert(writer.spsc_ticket() == 2);
+        let tracked earlier = left.tracked_unwrap();
+        let tracked later = right.tracked_unwrap();
+        queue.issued_consumer_permissions(&first, &second);
+        let tracked mut peer_view = reader_view;
+        if handoff {
+            reader_view = writer_view;
+            ThreadView::contains_trans(reader_view@, first_sent, earlier.published_view());
+        }
+        let ghost before = reader_view@;
+        let tracked taken;
+        let tracked next;
+        let tracked read;
+    }
+    let item = {
+        proof_with! {
+            Tracked(&mut reader_view), Tracked(None), Tracked(initial), Tracked(None)
+                => (Tracked(taken), _, _, Tracked(next), Tracked(read))
+        }
+        first.poll()
+    };
+    proof_decl! {
+        if handoff {
+            if item.is_none() {
+                read.spsc_empty(&first, before, reader_view@).excludes_visible(&earlier, before);
+                assert(false);
+            }
+            assert(taken.unwrap().ticket() == 0 && next.unwrap().published() == 1);
+            peer_view = reader_view;
+            ThreadView::contains_trans(peer_view@, before, later.published_view());
+        }
+        if item.is_some() {
+            let tracked one = taken.tracked_borrow();
+            one.before_writer(&writer, create_open_invariant_credit(), writer_view@);
+            if one.ticket() == 0 { one.agrees_with(&earlier); }
+            else { one.agrees_with(&later); }
+            assert(item == Some(value));
+        }
+        let ghost ready = peer_view@;
+        let tracked deqs;
+        let tracked end;
+        let ghost items;
+        let tracked stop;
+    }
+    let count = {
+        proof_with! {
+            Tracked(&mut peer_view), Tracked(None), Tracked(next), Tracked(None)
+                => (Tracked(deqs), _, _, Ghost(items), Tracked(end), Tracked(stop))
+        }
+        second.drain_all(|_x: u64| {})
+    };
+    proof! {
+        if count >= 2 {
+            let tracked two = deqs.tracked_borrow(1);
+            two.before_writer(&writer, create_open_invariant_credit(), writer_view@);
+            assert(deqs[0].ticket() == 0 && two.ticket() == 1);
+            two.agrees_with(&later);
+            assert(items[1] == value);
+            if count > 2 {
+                deqs.tracked_borrow(2).before_writer(&writer, create_open_invariant_credit(), writer_view@);
+                assert(false);
+            }
+        }
+        if count > 0 {
+            let tracked d = deqs.tracked_borrow(0);
+            d.before_writer(&writer, create_open_invariant_credit(), writer_view@);
+            if d.ticket() == 0 { d.agrees_with(&earlier); }
+            else { d.agrees_with(&later); }
+            assert(items[0] == value);
+            if item.is_some() {
+                let tracked mut one = taken.tracked_unwrap();
+                one.distinct_removals(d, &first, &second);
+                assert(one.ticket() != d.ticket());
+                if count == 2 {
+                    one.distinct_removals(deqs.tracked_borrow(1), &first, &second);
+                    assert(false);
+                }
+                assert(one.ticket() + d.ticket() == 1);
+            }
+        }
+        assert(count + (if item.is_some() { 1int } else { 0int }) <= 2);
+        if handoff {
+            if count == 0 {
+                let tracked miss = stop.tracked_unwrap();
+                miss.spsc_empty(&second, ready, peer_view@).excludes_visible(&later, ready);
+                assert(false);
+            }
+            assert(item == Some(value) && items =~= seq![value]);
+            assert(deqs[0].ticket() == 1 && end.unwrap().published() == 2);
+        }
+    }
+}
+
 /// A reader starting at the initial view can authenticate a hit without assuming visibility.
 #[verus_verify(spinoff_prover)]
 fn a_shared_read_acquires_the_publication_without_a_prior_join() {

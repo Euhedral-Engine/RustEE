@@ -108,6 +108,46 @@ across SPSC, MPSC, SPMC, and MPMC queues (both bounded and growing, and both
 implicit Drop execution during unwinding remain trusted in
 [trusted_drop.rs](../../src/queues/core/trusted_drop.rs).
 
+## A position can leave only once
+
+Two consumers can return equal values. They cannot both take the same
+occurrence. For a successful poll or a delivery from a drain, the
+[consumer claim](../../src/queues/consumer_claim.rs) covers the positions
+between the previous published head and the head released by that batch.
+The [release history](../../src/queues/verus/publication_registry.rs)
+records each crossed position once. The claim starts at the previous
+published head. A successful poll crosses one position. A drain batch
+crosses as many positions as it delivers. A missed poll, a peek or a
+predicate that stops before the first item crosses none.
+
+The crossed positions form an unbroken prefix from the initial head.
+An earlier position leaves in the same batch as a later position or in
+an earlier batch. The order follows the stores that release the
+consumer claim. A callback can run before the batch publishes its
+head. A producer can see freed space before the consumer releases
+the claim. Other consumers can still find it busy in that interval.
+
+A drain can give up the claim and acquire it again. Another consumer
+may take items in between. The positions in each result increase, and
+the results from two consumers of the same queue are disjoint. This
+ordering follows the claims. One caller can return after a caller that
+took a later position.
+
+Two [checked callers](../../tests/unit/mpmc_consumer_client.rs) use
+different views for the two consumers. With multiple producers, one
+writer fills from a nonempty vector of 64-bit values. One handle polls
+and a separately issued handle drains with a batch cap of one. Each
+returned item matches its own input position and the combined count
+cannot exceed the number inserted. With one producer, two equal values
+occupy consecutive positions across a chunk link. A poll and a drain
+through a second handle can take at most two items in total. The second
+handle can be a clone or come directly from the queue.
+
+Either shared reader may miss. With exclusive access handed from the
+poll to the drain and the publications visible, both callers
+prove that the poll gets the first occurrence and the drain gets the
+entire suffix.
+
 ## An idle consumer and a published front
 
 A growing multi-producer queue can issue a [linear permission](../../src/queues/consumer_claim.rs)

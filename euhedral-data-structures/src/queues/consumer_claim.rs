@@ -443,6 +443,7 @@ impl<'a> ConsumerLock<'a> {
             released@.history() == old(self).release_history(),
             released@.monotonic() == old(self).monotonic_reader(),
             old(self).held_right() matches Some(right) ==> {
+                &&& released@.accounts_from(right.0@.5)
                 &&& released@.store().message_view.contains(right.1@)
                 &&& released@.spsc_progress() == match right.2 {
                     Some(lease) => Some((
@@ -472,6 +473,7 @@ impl<'a> ConsumerLock<'a> {
             released@.history() == old(self).release_history(),
             released@.monotonic() == old(self).monotonic_reader(),
             old(self).held_right() matches Some(right) ==> {
+                &&& released@.accounts_from(right.0@.5)
                 &&& released@.store().message_view.contains(right.1@)
                 &&& released@.spsc_progress() == match right.2 {
                     Some(lease) => Some((
@@ -684,7 +686,7 @@ impl QueueClaim {
             None => (None::<ParkingMark>, None),
         };
         let ghost monotonic = initial_reader.is_some();
-        let tracked (Tracked(log), Tracked(tip), _, Tracked(views), _) =
+        let tracked (Tracked(log), Tracked(tip), _, Tracked(views), _, _) =
             ReleaseHistory::initialize_with(monotonic, at, Ghost(init_entry));
         let tracked (checkout, access_token) =
             GhostVarAuth::new(if reserve && initial_reader.is_some() { Some((at, view@)) } else { None });
@@ -755,7 +757,7 @@ impl QueueClaim {
             assert(closed_free_messages(points.hist(), at));
         }
         let tracked (enrolled, pending) = GhostVarAuth::new((None, None));
-        let tracked (Tracked(log), Tracked(tip), _, Tracked(views), _) = ReleaseHistory::initialize(at);
+        let tracked (Tracked(log), Tracked(tip), _, Tracked(views), _, _) = ReleaseHistory::initialize(at);
         let tracked (checkout, access) = GhostVarAuth::new(None);
         let ghost key = (native.loc(), authority.id(), reader_head, enrolled.id(), None, writer_head, log.id(), checkout.id(), false);
         let tracked state = ((points, (log, (tip, (views, checkout)))), ((authority, available), (None, ((enrolled, Some(pending)), None))));
@@ -801,7 +803,7 @@ impl QueueClaim {
             assert(closed_free_messages(points.hist(), at));
         }
         let tracked (enrolled, pending) = GhostVarAuth::new((None, None));
-        let tracked (Tracked(log), Tracked(tip), _, Tracked(views), _) = ReleaseHistory::initialize(at);
+        let tracked (Tracked(log), Tracked(tip), _, Tracked(views), _, _) = ReleaseHistory::initialize(at);
         let tracked (claim_checkout, claim_access) = GhostVarAuth::new(None);
         let ghost key = (native.loc(), authority.id(), reader_head, enrolled.id(), None, writer_head, log.id(), claim_checkout.id(), false);
         let tracked state = ((points, (log, (tip, (views, claim_checkout)))), ((authority, available), (None, ((enrolled, Some(pending)), None))));
@@ -861,7 +863,7 @@ impl QueueClaim {
                     None::<ParkingMark>,
                     Some((reader@.published, reader@.front_parked, reader@.front_parked || reader@.republished)),
                 );
-                let tracked (Tracked(log), Tracked(tip), _, Tracked(views), _) =
+                let tracked (Tracked(log), Tracked(tip), _, Tracked(views), _, _) =
                     ReleaseHistory::initialize_with(false, stamp, Ghost(init_entry));
                 authority.update(&mut claim, (stamp, false, written, id, None, Some(reader@.published)));
                 enrolled.update(&mut enrollment, (id, None));
@@ -987,7 +989,7 @@ impl QueueClaim {
                     None::<ParkingMark>,
                     Some((reader@.published, reader@.front_parked, reader@.front_parked || reader@.republished)),
                 );
-                let tracked (Tracked(log), Tracked(tip), _, Tracked(views), _) =
+                let tracked (Tracked(log), Tracked(tip), _, Tracked(views), _, _) =
                     ReleaseHistory::initialize_with(false, stamp, Ghost(init_entry));
                 authority.update(&mut claim, (stamp, false, written, id, parking_id, Some(reader@.published)));
                 enrolled.update(&mut enrollment, (id, parking_id));
@@ -1120,6 +1122,8 @@ impl QueueClaim {
             final(view)@.contains(old(view)@),
             acquired == right@.is_some(),
             acquired ==> belongs_to(right@.unwrap(), self.id()) && right@.unwrap().1@ == final(view)@,
+            acquired ==> (right@.unwrap().2 matches Some(lease) ==>
+                right@.unwrap().0@.5 == Some(lease.physical()@.published)),
             acquired && !self.reader_role() ==> right@.unwrap().2.is_none(),
             acquired && receipt.is_some() ==> {
                 &&& right@.unwrap().0@.3 == receipt.unwrap()@
@@ -1268,6 +1272,7 @@ impl QueueClaim {
             released@.flag() == self.id(), released@.cell() == self.loc(),
             released@.history() == self.release_history(),
             released@.monotonic() == self.monotonic_reader(),
+            released@.accounts_from(right.0@.5),
             released@.acquired() == right.0@.0,
             released@.store().timestamp > right.0@.0,
             released@.store().order == Ordering::Release,
@@ -1309,6 +1314,7 @@ impl QueueClaim {
             released@.flag() == self.id(), released@.cell() == self.loc(),
             released@.history() == self.release_history(),
             released@.monotonic() == self.monotonic_reader(),
+            released@.accounts_from(right.0@.5),
             released@.acquired() == right.0@.0,
             released@.store().timestamp > right.0@.0,
             released@.store().order == Ordering::Release,
@@ -1846,6 +1852,7 @@ impl QueueClaim {
             released.1@.acquired() == token@.0,
             released.1@.store() == released.0@, released.1@.history() == self.release_history(),
             released.1@.monotonic() == self.monotonic_reader(),
+            released.1@.accounts_from(token@.5),
             released.1@.parked() == ReaderLease::returned_mark(reader),
             released.1@.spsc_progress() == match reader {
                 Some(lease) => {
@@ -1901,6 +1908,7 @@ impl QueueClaim {
             proof {
                 assert(latest < store.timestamp);
                 released = store;
+                let ghost prior = token@.5;
                 let ghost reader_id = token@.3;
                 let ghost release_entry = reader_release_entry(returned_reader);
                 let ghost next_pub = match release_entry.1 {
@@ -1938,11 +1946,19 @@ impl QueueClaim {
                 if exclusive.is_some() {
                     checkout.update(exclusive.tracked_borrow_mut(), Some((store.timestamp, view@)));
                 }
+                let ghost positions = if log.monotonic() && next_pub.is_some() {
+                    let start = if prior.is_some() { prior.unwrap() } else { 0int };
+                    Set::<int>::range(start, next_pub.unwrap())
+                } else {
+                    Set::empty()
+                };
+                broadcast use vstd::set_lib::range_set_properties;
                 let tracked pub_pair = log.publish(
-                    (store.timestamp, Ghost(release_entry)), store.message_view, &mut tip, &mut views,
+                    (store.timestamp, Ghost(release_entry)), store.message_view, positions, &mut tip, &mut views,
                 );
                 let tracked entry = pub_pair.0.get();
                 let tracked view_tok = pub_pair.1.get();
+                let tracked passed = pub_pair.2.get();
                 assert forall |ts: nat| #[trigger] views.value().contains_key(ts) implies {
                     &&& points.hist().get(ts) == Some((false, views.value()[ts]))
                     &&& points.get_timestamp(views.value()[ts]) matches Some(t) && t >= ts
@@ -1954,7 +1970,7 @@ impl QueueClaim {
                         assert(before.get(ts) == Some((false, views.value()[ts])));
                     }
                 };
-                receipt = FlagReleased::mint(&authority, token@.3, latest, points_before, points, before_release, view@, store, &log, entry, view_tok);
+                receipt = FlagReleased::mint(&authority, token@.3, latest, points_before, points, before_release, view@, store, &log, entry, view_tok, passed, prior);
                 state = ((points, (log, (tip, (views, checkout)))), ((authority, Some(token)), (returned_reader, (enrollment, returned_writer))));
             }
         });
@@ -2002,6 +2018,7 @@ impl QueueClaim {
         acquired ==> (out.0@ matches Some(right) && {
             &&& belongs_to(right, claim.id())
             &&& right.1@ == final(view)@
+            &&& (right.2 matches Some(lease) ==> right.0@.5 == Some(lease.physical()@.published))
             &&& !claim.reader_role() ==> right.2.is_none()
             &&& receipt.is_some() ==> {
                 &&& right.0@.3 == receipt.unwrap()@
