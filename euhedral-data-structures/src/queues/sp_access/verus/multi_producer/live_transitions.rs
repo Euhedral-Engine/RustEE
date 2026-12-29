@@ -870,6 +870,60 @@ proof fn ticket_slot_matches(position: i64, ticket: int, slots: nat)
     lemma_mod_multiples_vanish(multiples, ticket, s);
 }
 
+/// Renewing the cached limit leaves each ticket covered by the tail
+/// observation that already justified its reservation.
+#[verifier::spinoff_prover]
+proof fn renew_keeps_generations<T, S: SlotStorage<T>>(
+    key: LiveKey<T, S>, prior_state: LiveState<T, S>, state: LiveState<T, S>,
+    next: i64, event: UpdateData, new_pos: int,
+)
+    requires
+        live_inv(key, prior_state),
+        state == (LiveState { epoch: state.epoch, epochs: state.epochs, auth: state.auth, ..prior_state }),
+        prior_state.epochs@.positions().contains_key(event.load_timestamp),
+        store_insert_history(prior_state.epoch, state.epoch, next, event.load_timestamp + 1, event.store_message_view),
+        state.epochs@.installed() == prior_state.epochs@.installed(),
+        state.epochs@.positions() == prior_state.epochs@.positions().insert(event.load_timestamp + 1, new_pos),
+    ensures
+        forall |gx: nat| #[trigger] state.generations.contains_key(gx) ==> gen_entry_valid(key, state, gx),
+{
+    reveal(live_inv);
+    let prior_epochs = prior_state.epochs@;
+    let prior_epoch = prior_state.epoch;
+    let epochs_after = state.epochs@;
+    assert forall |gx: nat| #[trigger] state.generations.contains_key(gx) implies gen_entry_valid(key, state, gx) by {
+        reveal(gen_entry_valid_fields);
+        assert(prior_state.generations.contains_key(gx));
+        assert(gen_entry_valid(key, prior_state, gx));
+        let eg = GenEntry::from_parts(state.generations[gx]);
+        if eg.life.is_some() {
+            let l = Life::from_parts(eg.life.unwrap());
+            assert forall |p: int| #[trigger] l.marks.contains_key(p) && Some(p) != l.frozen implies {
+                &&& l.marks[p]@.granted.contains(eg.fixed@.key.initial)
+                &&& exists |t: nat| #[trigger] state.tails@.positions().contains_key(t)
+                    && 2 * (p + 1) <= state.tails@.positions()[t]
+                    && view_covers_tail(
+                        state.tails@, state.tail, epochs_after, state.epoch, key.words.window() as int,
+                        l.marks[p]@.granted, t,
+                    )
+            } by {
+                let t = choose |t: nat| #[trigger] state.tails@.positions().contains_key(t)
+                    && 2 * (p + 1) <= state.tails@.positions()[t]
+                    && view_covers_tail(
+                        state.tails@, state.tail, prior_epochs, prior_epoch, key.words.window() as int,
+                        l.marks[p]@.granted, t,
+                    );
+                view_covers_tail_after_epoch_renew(
+                    state.tails@, state.tail, prior_epochs, prior_epoch, epochs_after, state.epoch,
+                    key.words.window() as int, l.marks[p]@.granted, t,
+                    next, event.load_timestamp, event.store_message_view, new_pos,
+                );
+                assert(state.tails@.positions().contains_key(t));
+            };
+        }
+    };
+}
+
 /// Commits a successful epoch renewal CAS inside `mp_renew_shared` (0 budget spent).
 #[verifier::spinoff_prover]
 pub(in crate::queues) proof fn commit_renew<T, S: SlotStorage<T>>(
@@ -994,37 +1048,7 @@ pub(in crate::queues) proof fn commit_renew<T, S: SlotStorage<T>>(
             state.consumer_auth@.gen_cover_stamp, next, event.load_timestamp, event.store_message_view, new_pos,
         );
     };
-    assert forall |gx: nat| #[trigger] state.generations.contains_key(gx) implies gen_entry_valid(key, *state, gx) by {
-        reveal(gen_entry_valid_fields);
-        assert(prior_state.generations.contains_key(gx));
-        assert(gen_entry_valid(key, prior_state, gx));
-        let eg = GenEntry::from_parts(state.generations[gx]);
-        if eg.life.is_some() {
-            let l = Life::from_parts(eg.life.unwrap());
-            assert forall |p: int| #[trigger] l.marks.contains_key(p) && Some(p) != l.frozen implies {
-                &&& l.marks[p]@.granted.contains(eg.fixed@.key.initial)
-                &&& exists |t: nat| #[trigger] state.tails@.positions().contains_key(t)
-                    && 2 * (p + 1) <= state.tails@.positions()[t]
-                    && view_covers_tail(
-                        state.tails@, state.tail, epochs_after, state.epoch, key.words.window() as int,
-                        l.marks[p]@.granted, t,
-                    )
-            } by {
-                let t = choose |t: nat| #[trigger] state.tails@.positions().contains_key(t)
-                    && 2 * (p + 1) <= state.tails@.positions()[t]
-                    && view_covers_tail(
-                        state.tails@, state.tail, prior_epochs, prior_epoch, key.words.window() as int,
-                        l.marks[p]@.granted, t,
-                    );
-                view_covers_tail_after_epoch_renew(
-                    state.tails@, state.tail, prior_epochs, prior_epoch, epochs_after, state.epoch,
-                    key.words.window() as int, l.marks[p]@.granted, t,
-                    next, event.load_timestamp, event.store_message_view, new_pos,
-                );
-                assert(state.tails@.positions().contains_key(t));
-            };
-        }
-    };
+    renew_keeps_generations(key, prior_state, *state, next, event, new_pos);
     assert(gen_intervals_valid(state.generations));
     assert(pub_valid(key, state.generations, state.pub_table@, state.pub_slots_map.value()));
     assert(active_gen_valid(key, *state));
@@ -4513,6 +4537,16 @@ pub(in crate::queues) proof fn commit_retire_slot<T, S: SlotStorage<T>>(
         final(consumer_tok)@.head_view == old(consumer_tok)@.head_view,
         final(consumer_tok)@.gen_stamp == old(consumer_tok)@.gen_stamp,
         final(consumer_tok)@.gen_consumed == before_life.consumed + 1,
+        final(state).pub_table == prior_state.pub_table,
+        final(state).consumer_auth@.gen_consumed == prior_state.consumer_auth@.gen_consumed + 1,
+        prior_state.pub_table@[before_life.consumed].0 == g,
+        prior_state.pub_table@[before_life.consumed].1 == before_life.marks[before_life.consumed].id(),
+        before_life.reader@.lent matches Some(record) ==>
+            prior_state.pub_table@[before_life.consumed].2 == S::item(record.0),
+        super::fifo::removals(final(state).pub_table@, final(state).consumer_auth@.gen_consumed)
+            == super::fifo::removals(prior_state.pub_table@, prior_state.consumer_auth@.gen_consumed).push(
+                super::fifo::entry(prior_state.pub_table@, before_life.consumed),
+            ),
         final(consumer_tok)@.gen_vacated == after_life.vacated,
         final(consumer_tok)@.gen_cover_view == cover_view,
         !final(consumer_tok)@.word_loaned,
@@ -4524,6 +4558,8 @@ pub(in crate::queues) proof fn commit_retire_slot<T, S: SlotStorage<T>>(
     state.consumer_auth.agree(consumer_tok);
     let ghost prior_c = prior_state.consumer_auth@;
     let ghost pos = before_life.consumed;
+    super::live::retiring_publication(key, prior_state, g, before_life);
+    super::fifo::remove(prior_state.pub_table@, pos);
     let ghost slot = before_life.key.index(pos);
     assert((exists |t: nat| #[trigger] prior_state.tails@.positions().contains_key(t)
         && 2 * (pos + 1) <= prior_state.tails@.positions()[t]

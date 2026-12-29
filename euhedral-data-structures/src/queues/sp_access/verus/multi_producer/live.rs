@@ -2004,6 +2004,7 @@ pub(in crate::queues) open spec fn live_inv<T, S: SlotStorage<T>>(
     &&& consumer_valid(key, state)
     &&& forall |g: nat| #[trigger] state.generations.contains_key(g) ==> gen_entry_valid(key, state, g)
     &&& gen_intervals_valid(state.generations)
+    &&& super::fifo::complete(state.pub_table@, state.consumer_auth@.gen_consumed)
     &&& pub_valid(key, state.generations, state.pub_table@, state.pub_slots_map.value())
     &&& active_gen_valid(key, state)
     &&& tail_views_valid(key, state.tail, state.tails@, state.ledger@, state.generations)
@@ -2498,6 +2499,7 @@ pub(in crate::queues) proof fn start_live_growing<T, S: SlotStorage<T>>(
     assert(gen_entry_valid(key, state, first_gen)) by { reveal(gen_entry_valid_fields); };
     assert(gen_intervals_valid(state.generations)) by { reveal(gen_intervals_valid); };
     assert(pub_valid(key, state.generations, state.pub_table@, state.pub_slots_map.value())) by { reveal(pub_valid); };
+    super::fifo::start::<T>();
     assert(head_carries_vacated(life0, head)) by {
         assert forall |h: nat, i: usize|
             #![trigger head.positions()[h], life0.vacated[i]]
@@ -2745,6 +2747,7 @@ pub(in crate::queues) proof fn start_live_bounded<T, S: SlotStorage<T>>(
     assert(gen_entry_valid(key, state, first_gen)) by { reveal(gen_entry_valid_fields); };
     assert(gen_intervals_valid(state.generations)) by { reveal(gen_intervals_valid); };
     assert(pub_valid(key, state.generations, state.pub_table@, state.pub_slots_map.value())) by { reveal(pub_valid); };
+    super::fifo::start::<T>();
     assert(head_carries_vacated(life0, head)) by {
         assert forall |h: nat, i: usize|
             #![trigger head.positions()[h], life0.vacated[i]]
@@ -3688,6 +3691,54 @@ proof fn pending_excludes_publication<T, S: SlotStorage<T>>(
     }
 }
 
+/// A live slot and its publication must come from the same chunk. Reuse can
+/// repeat a slot index or address, but never a logical position.
+#[verifier::spinoff_prover]
+pub(in crate::queues) proof fn retiring_publication<T, S: SlotStorage<T>>(
+    key: LiveKey<T, S>, state: LiveState<T, S>, g: nat, life: LiveSlots<T, S>,
+)
+    requires
+        live_inv(key, state),
+        state.consumer_auth@.gen_stamp == g,
+        state.generations.contains_key(g),
+        GenEntry::from_parts(state.generations[g]).life matches Some(lp) && life == Life::from_parts(lp),
+        life.marks.contains_key(life.consumed),
+        !(life.state(life.consumed) is Claimed),
+        Some(life.consumed) != life.frozen,
+    ensures
+        state.consumer_auth@.gen_consumed == life.consumed,
+        state.pub_table@.contains_key(life.consumed),
+        state.pub_table@[life.consumed].0 == g,
+        state.pub_table@[life.consumed].1 == life.marks[life.consumed].id(),
+        life.reader@.lent matches Some(record) ==> state.pub_table@[life.consumed].2 == S::item(record.0),
+{
+    reveal(live_inv);
+    reveal(pub_valid);
+    reveal(gen_entry_valid_fields);
+    reveal(gen_intervals_valid);
+    let p = life.consumed;
+    let entry = GenEntry::from_parts(state.generations[g]);
+    assert(gen_entry_valid(key, state, g));
+    assert(life.valid_with_link(entry.link_point@));
+    assert(entry.fixed@.key.first <= p);
+    if life.frozen.is_some() {
+        assert(p < life.frozen.unwrap());
+    }
+    assert(state.pub_table@.contains_key(p));
+    let published = state.pub_table@[p].0;
+    assert(state.generations.contains_key(published));
+    let other = GenEntry::from_parts(state.generations[published]);
+    assert(other.fixed@.key.first <= p);
+    if g < published {
+        assert(gen_frozen(entry).unwrap() <= other.fixed@.key.first);
+        assert(false);
+    } else if published < g {
+        assert(gen_frozen(other).unwrap() <= entry.fixed@.key.first);
+        assert(p < gen_frozen(other).unwrap());
+        assert(false);
+    }
+}
+
 /// Publication receipts cannot name the still-pending ticket.
 #[verifier::spinoff_prover]
 pub(in crate::queues) proof fn pending_position<T, S: SlotStorage<T>>(
@@ -3707,6 +3758,7 @@ pub(in crate::queues) proof fn pending_position<T, S: SlotStorage<T>>(
         reveal(live_inv);
         let tracked state = LiveState::unpack(parts);
         pending_excludes_publication(shared.constant(), &state, granted);
+        super::fifo::pending(state.pub_table@, state.consumer_auth@.gen_consumed, granted.0.right().position);
         if let Some(r) = receipt {
             observations::authenticate_pub(&state.pub_log, &state.pub_log_inst, r, state.pub_table@);
         }
@@ -4229,6 +4281,8 @@ pub(in crate::queues) proof fn close_generation<T, S: SlotStorage<T>>(
     let tracked pos_tok = state.pub_slots_inst.record(position, generation, mark_id, &mut state.pub_slots_map);
     let ghost prior_pub_table = prior.pub_table@;
     let ghost next_pub_table = prior_pub_table.insert(position, (generation, mark_id, item, pub_view));
+    super::fifo::publish(prior_pub_table, prior.consumer_auth@.gen_consumed,
+        position, (generation, mark_id, item, pub_view));
     observations::preserve_pub(state.pub_log, state.pub_log_inst, prior_pub_table, position, generation, mark_id, item, pub_view);
     let tracked pub_receipt = observations::register_pub(
         &mut state.pub_log, &state.pub_log_inst, next_pub_table, position, generation, mark_id, item, pub_view,
@@ -4942,6 +4996,38 @@ pub(in crate::queues) proof fn publication_budget_bound<T, S: SlotStorage<T>>(
     });
 }
 
+/// A renewed epoch cannot run ahead of the latest head by more than a window.
+/// A resize instead grants the window beginning at the new chunk's first position.
+#[verifier::spinoff_prover]
+proof fn active_credit_limit<T, S: SlotStorage<T>>(key: LiveKey<T, S>, state: LiveState<T, S>)
+    requires
+        live_inv(key, state),
+        !key.words.bounded(),
+        key.words.window() == 2 * (key.slots as int - 1),
+    ensures
+        state.epochs@.positions()[state.epochs@.tip()] <= state.phase_auth@.epoch_reuse_floor + key.words.window()
+        || state.epochs@.positions()[state.epochs@.tip()] <= state.consumer_auth@.head_pos + key.words.window(),
+{
+    reveal(live_inv);
+    reveal(initial_epoch_limit);
+    let head = HeadRight::from_parts(state.head);
+    let e = state.epochs@.tip();
+    state.epochs@.positions_cover(state.epoch);
+    assert(state.epochs@.positions().contains_key(e));
+    if state.epochs@.positions()[e] > state.phase_auth@.epoch_reuse_floor + key.words.window() {
+        assert(epoch_reuse_valid(key, state));
+        let h = choose |h: nat| #[trigger] head.positions().contains_key(h)
+            && state.epochs@.positions()[e] <= head.positions()[h] + key.words.window()
+            && state.epoch.hist().thread_view(e).contains(head.word().hist().thread_view(h));
+        assert(head.word().hist().contains_timestamp(h));
+        assert(h <= head.tip());
+        if h < head.tip() {
+            assert(head.positions()[h] <= head.positions()[head.tip()]);
+        }
+        assert(state.epochs@.positions()[e] <= state.consumer_auth@.head_pos + key.words.window());
+    }
+}
+
 /// A non-frozen tail can only use a window from its current chunk or
 /// a window from an observed head. A later head cannot fund old credit.
 #[verifier::spinoff_prover]
@@ -4964,7 +5050,6 @@ proof fn active_window_limit<T, S: SlotStorage<T>>(key: LiveKey<T, S>, state: Li
 {
     reveal(live_inv);
     assert(RESIZING == 1 && INCREMENT == 2) by (compute);
-    reveal(initial_epoch_limit);
     reveal(gen_entry_valid_fields);
     let tails = state.tails@;
     let tip = tails.tip();
@@ -4988,25 +5073,10 @@ proof fn active_window_limit<T, S: SlotStorage<T>>(key: LiveKey<T, S>, state: Li
         }
         assert(2 * (meta.key.first + 1) <= 2 * (last + 1));
     }
-    let head = HeadRight::from_parts(state.head);
     coherence::unfrozen_below_epoch_tip(
         tails, state.tail, state.epochs@, state.epoch, key.words.window() as int, tip,
     );
-    let e = state.epochs@.tip();
-    state.epochs@.positions_cover(state.epoch);
-    assert(state.epochs@.positions().contains_key(e));
-    if state.epochs@.positions()[e] > 2 * meta.key.first + key.words.window() {
-        assert(epoch_reuse_valid(key, state));
-        let h = choose |h: nat| #[trigger] head.positions().contains_key(h)
-            && state.epochs@.positions()[e] <= head.positions()[h] + key.words.window()
-            && state.epoch.hist().thread_view(e).contains(head.word().hist().thread_view(h));
-        assert(head.word().hist().contains_timestamp(h));
-        assert(h <= head.tip());
-        if h < head.tip() {
-            assert(head.positions()[h] <= head.positions()[head.tip()]);
-        }
-        assert(false);
-    }
+    active_credit_limit(key, state);
 }
 
 /// An earlier generation ends before the first item in any later generation.
@@ -5081,6 +5151,7 @@ pub(in crate::queues) proof fn pending_after_front<T, S: SlotStorage<T>>(
         );
         observations::authenticate_pub(&state.pub_log, &state.pub_log_inst, front, state.pub_table@);
         pending_excludes_publication(shared.constant(), &state, granted);
+        super::fifo::pending(state.pub_table@, state.consumer_auth@.gen_consumed, granted.0.right().position);
         let ghost p = granted.0.right().position;
         let ghost g = granted.2.1@.0;
         let ghost active = state.ledger@.generation_at(state.tails@.tip());

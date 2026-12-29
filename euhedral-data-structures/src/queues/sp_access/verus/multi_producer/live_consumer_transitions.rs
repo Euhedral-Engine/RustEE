@@ -1324,6 +1324,14 @@ pub(in crate::queues) proof fn commit_retire_taken_slot<T, S: SlotStorage<T>>(
         final(consumer_tok)@.head_view == old(consumer_tok)@.head_view,
         final(consumer_tok)@.gen_stamp == old(consumer_tok)@.gen_stamp,
         final(consumer_tok)@.gen_consumed == before_life.consumed + 1,
+        final(state).pub_table == prior_state.pub_table,
+        final(state).consumer_auth@.gen_consumed == prior_state.consumer_auth@.gen_consumed + 1,
+        prior_state.pub_table@[before_life.consumed].0 == g,
+        prior_state.pub_table@[before_life.consumed].1 == before_life.marks[before_life.consumed].id(),
+        super::fifo::removals(final(state).pub_table@, final(state).consumer_auth@.gen_consumed)
+            == super::fifo::removals(prior_state.pub_table@, prior_state.consumer_auth@.gen_consumed).push(
+                super::fifo::entry(prior_state.pub_table@, before_life.consumed),
+            ),
         final(consumer_tok)@.gen_vacated == after_life.vacated,
         final(consumer_tok)@.gen_cover_view == cover_view,
         !final(consumer_tok)@.word_loaned,
@@ -1336,6 +1344,8 @@ pub(in crate::queues) proof fn commit_retire_taken_slot<T, S: SlotStorage<T>>(
     state.consumer_auth.agree(consumer_tok);
     let ghost prior_c = prior_state.consumer_auth@;
     let ghost pos = before_life.consumed;
+    super::live::retiring_publication(key, prior_state, g, before_life);
+    super::fifo::remove(prior_state.pub_table@, pos);
     let ghost slot = before_life.key.index(pos);
     let ghost lp = GenEntry::from_parts(prior_state.generations[g]).link_point@;
     assert((exists |t: nat| #[trigger] prior_state.tails@.positions().contains_key(t)
@@ -1665,6 +1675,8 @@ pub(in crate::queues) proof fn commit_republish_slot<T, S: SlotStorage<T>>(
         }),
     ensures
         live_inv(key, *final(state)),
+        super::fifo::removals(final(state).pub_table@, final(state).consumer_auth@.gen_consumed)
+            == super::fifo::removals(prior_state.pub_table@, prior_state.consumer_auth@.gen_consumed),
         *final(state) == *old(state),
 {
     assert(
@@ -2004,6 +2016,7 @@ proof fn cross_link_retire_finish_inv<T, S: SlotStorage<T>>(
         state.consumer_auth@.head_view == prior.consumer_auth@.head_view,
         state.consumer_auth@.gen_stamp == g_next,
         state.consumer_auth@.gen_consumed == fr,
+        prior.consumer_auth@.gen_consumed == fr,
         !state.consumer_auth@.word_loaned,
         state.consumer_auth@.word_loan_hist.is_none(),
         2 * fr <= state.tails@.positions()[state.consumer_auth@.gen_cover_stamp],
@@ -2421,6 +2434,8 @@ pub(in crate::queues) proof fn commit_cross_link_and_retire<T, S: SlotStorage<T>
         }),
     ensures
         live_inv(key, *final(state)),
+        super::fifo::removals(final(state).pub_table@, final(state).consumer_auth@.gen_consumed)
+            == super::fifo::removals(old(state).pub_table@, old(state).consumer_auth@.gen_consumed),
         S::is_link(val),
         final(cursor).head_tok.id() == key.consumer_id,
         final(cursor).head_tok@.head_tip == old(cursor).head_tok@.head_tip,

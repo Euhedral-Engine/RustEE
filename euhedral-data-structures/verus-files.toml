@@ -447,6 +447,7 @@ proven = [
     "src/queues/sp_access/verus/multi_producer/cycle_budget.rs",
     "src/queues/sp_access/verus/multi_producer/head_boundary.rs",
     "src/queues/sp_access/verus/multi_producer/head_cover.rs",
+    "src/queues/sp_access/verus/multi_producer/fifo.rs",
     "src/queues/sp_access/verus/multi_producer/live.rs",
     "src/queues/sp_access/verus/multi_producer/live_consumer_transitions.rs",
     "src/queues/sp_access/verus/multi_producer/live_transitions.rs",

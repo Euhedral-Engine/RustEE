@@ -26,7 +26,7 @@ use super::super::tagged_payload::PublishedValue;
 use super::super::tagged_payload::physical::PublicationParts as TaggedParts;
 #[cfg(verus_keep_ghost)]
 use super::returned::{
-    expose_compact_accepts, expose_compact_item, expose_tagged_accepts, expose_tagged_item,
+    Payload, expose_compact_accepts, expose_compact_item, expose_tagged_accepts, expose_tagged_item,
 };
 #[cfg(verus_keep_ghost)]
 use crate::queues::chunk::FULL;
@@ -827,6 +827,7 @@ proof fn finish_non_frozen_acquire<T, S: SlotStorage<T>>(
             &&& final(cursor).reader.id() == meta.key.reader
             &&& final(cursor).reader@.consumed == consumed
             &&& final(cursor).reader@.hold == Hold::Loaned
+            &&& final(cursor).reader@.lent == Some((rec_parts, share_guard))
             &&& after_view.contains(final(cursor).reader@.floor)
             &&& (meta.key.records)(slot_idx, rec_parts, pt_out@, msg@)
             &&& lends(meta.owner, meta.share_id, slot_idx, share_guard, msg@.message)
@@ -912,6 +913,7 @@ proof fn finish_retire_slot<T, S: SlotStorage<T>>(
     tracked cursor: &mut ConsumerCursor<T, S>,
     tracked mut entry: GenEntry<T, S>,
     before_life: LiveSlots<T, S>,
+    item: T,
     tracked vac_payload: S::Vacancy,
     tracked share_guard: Released<ConsumerShare<T, S>>,
     tracked word_val: AtomicPointsTo<S::MarkerWord>,
@@ -949,6 +951,7 @@ proof fn finish_retire_slot<T, S: SlotStorage<T>>(
             &&& old(cursor).reader.id() == meta.key.reader
             &&& old(cursor).reader@.consumed == consumed
             &&& old(cursor).reader@.hold == Hold::Loaned
+            &&& old(cursor).reader@.lent matches Some(record) && S::item(record.0) == item
             &&& entry.link_point@.is_some() ==> consumed < before_life.frozen.unwrap()
             &&& before_life.points.contains_key(slot_idx)
             &&& Life::from_parts(entry.life.unwrap()) == (Life { points: before_life.points.remove(slot_idx), ..before_life })
@@ -965,6 +968,9 @@ proof fn finish_retire_slot<T, S: SlotStorage<T>>(
         }),
     ensures
         live_inv(key, *final(state)),
+        crate::queues::sp_access::verus::multi_producer::fifo::removals(
+            final(state).pub_table@, final(state).consumer_auth@.gen_consumed,
+        ).last().3 == item,
         final(cursor).head_tok.id() == key.consumer_id,
         final(cursor).head_tok@.head_tip == old(cursor).head_tok@.head_tip,
         final(cursor).head_tok@.head_pos == old(cursor).head_tok@.head_pos,
@@ -1244,7 +1250,7 @@ impl<T> LiveConsume<T> for TaggedSlot<T> {
                     match_tagged_vacancy(slots, slot_idx, vac_cell, after_clear);
                     entry.life = Some(life.pack());
                     finish_retire_slot(
-                        key, prior_state, &mut state, cursor, entry, before_life,
+                        key, prior_state, &mut state, cursor, entry, before_life, item,
                         vac_cell, share_guard, word_val, clear, before_clear, after_clear, after_acq,
                     );
                     parts = state.pack();
@@ -1398,6 +1404,7 @@ impl<T: CompactPointer> LiveConsume<T> for PointerSlot<T> {
             let tracked (rec_parts, share_guard, Ghost(pt_snap), Ghost(msg)) = lent_out.tracked_unwrap();
             let ghost slots = meta.owner.1@.chunk_value().slot_values();
             expose_compact_item(rec_parts);
+            let ghost publication = PointerSlot::<T>::item(rec_parts);
             let tracked published = CompactPublication::unpack_recorded(slots, slot_idx, rec_parts, pt_snap, msg);
             let tracked readable = published.access(self, pt_snap, *view);
             ThreadView::contains_trans(after_acq, msg.message, share_guard.0.thread_view());
@@ -1439,7 +1446,7 @@ impl<T: CompactPointer> LiveConsume<T> for PointerSlot<T> {
                     ThreadView::contains_trans(after_clear, after_acq, share_guard.0.thread_view());
                     entry.life = Some(life.pack());
                     finish_retire_slot(
-                        key, prior_state, &mut state, cursor, entry, before_life,
+                        key, prior_state, &mut state, cursor, entry, before_life, publication,
                         (), share_guard, word_val, clear, after_acq, after_clear, after_acq,
                     );
                     parts = state.pack();
@@ -1462,6 +1469,7 @@ impl<T: CompactPointer> LiveConsume<T> for PointerSlot<T> {
             proof_with! { Tracked(readable), Tracked(&*view), Ghost(pt_snap) }
             self.recover_read(observed)
         };
+        proof! { assert(item == publication); }
         verus_exec_expr! { (MpConsumeStep { item: Some(item), crossed: false }, Tracked(None)) }
     }
 }
