@@ -50,12 +50,12 @@ pub trait LinkClearance: LinkWord {
             old(tag).hist().get(acquired.timestamp)
                 matches Some((word, seen)) && Self::is_link(word) && seen == acquired.message_view,
             old(view)@.contains(acquired.message_view),
-            old(tag).covers_messages(acquired.timestamp, old(view)@),
+            old(tag).covers_writes(acquired.timestamp, old(view)@),
         ensures
             store_relaxed(*old(tag), *final(tag), old(view)@, final(view)@, Self::link_vacancy(),
                 cleared@.timestamp, cleared@.message_view),
             cleared@.order == Ordering::Relaxed,
-            final(tag).covers_messages(cleared@.timestamp, final(view)@),
+            final(tag).covers_writes(cleared@.timestamp, final(view)@),
             acquired.timestamp < cleared@.timestamp,
             final(tag).loc() == self.link_location(),
             final(tag).hist().get_value(cleared@.timestamp) == Some(Self::link_vacancy()),

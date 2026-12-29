@@ -286,7 +286,7 @@ pub(in crate::queues) closed spec fn compact_entry_vacant<T: CompactPointer>(
     &&& sees_latest(point, clear@.1, clear@.0)
     &&& view.contains(clear@.1)
     &&& clear@.1.contains(point.hist().thread_view(clear@.0))
-    &&& point.covers_messages(clear@.0, clear@.1)
+    &&& point.covers_writes(clear@.0, clear@.1)
 }
 
 pub(in crate::queues::chunk) proof fn prove_compact_entry_vacant<T: CompactPointer>(
@@ -300,7 +300,7 @@ pub(in crate::queues::chunk) proof fn prove_compact_entry_vacant<T: CompactPoint
         sees_latest(entry.0, entry.1@.1, entry.1@.0),
         view.contains(entry.1@.1),
         entry.1@.1.contains(entry.0.hist().thread_view(entry.1@.0)),
-        entry.0.covers_messages(entry.1@.0, entry.1@.1),
+        entry.0.covers_writes(entry.1@.0, entry.1@.1),
     ensures
         compact_entry_vacant(slot, entry, view),
 {}
@@ -349,7 +349,7 @@ pub(in crate::queues::chunk) proof fn complete_compact_vacancy<T: CompactPointer
         tag.loc() == slots[index as int].ptr.loc(), tag.hist().get_value(stamp) == Some(ptr::null_mut::<u8>()),
         sees_latest(tag, seen@, stamp), seen@.contains(rest.1@),
         seen@.contains(tag.hist().thread_view(stamp)),
-        tag.covers_messages(stamp, seen@),
+        tag.covers_writes(stamp, seen@),
     ensures
         vacant_compact(slots, full), full.1@ == seen@,
 {
@@ -389,7 +389,7 @@ pub(in crate::queues::chunk) proof fn compact_slot_parts<T: CompactPointer>(
         parts.0.hist().is_max_timestamp(parts.1@), parts.0.get_timestamp(seen).is_some(),
         parts.1@ <= parts.0.get_timestamp(seen).unwrap(),
         seen.contains(parts.0.hist().thread_view(parts.1@)),
-        parts.0.covers_messages(parts.1@, seen),
+        parts.0.covers_writes(parts.1@, seen),
 {
     let tracked (point, clear) = entry;
     ThreadView::contains_trans(seen, clear@.1, point.hist().thread_view(clear@.0));
@@ -513,7 +513,7 @@ pub(in crate::queues::chunk) proof fn split_vacant_compact<T: CompactPointer>(
             &&& crate::queues::verus::front_history::front_history(out.1[i], out.2@[i], ptr::null_mut::<u8>(), None)
             &&& crate::queues::verus::growing_physical::life::seen_at(out.1[i], seen, out.2@[i])
             &&& seen.contains(out.1[i].hist().thread_view(out.2@[i]))
-            &&& out.1[i].covers_messages(out.2@[i], seen)
+            &&& out.1[i].covers_writes(out.2@[i], seen)
         },
 {
     let tracked (map, vac_view) = vacancy;
@@ -525,7 +525,7 @@ pub(in crate::queues::chunk) proof fn split_vacant_compact<T: CompactPointer>(
         &&& crate::queues::verus::front_history::front_history(points[i], empties[i], ptr::null_mut::<u8>(), None)
         &&& crate::queues::verus::growing_physical::life::seen_at(points[i], seen, empties[i])
         &&& seen.contains(points[i].hist().thread_view(empties[i]))
-        &&& points[i].covers_messages(empties[i], seen)
+        &&& points[i].covers_writes(empties[i], seen)
     } by {
         assert(compact_entry_vacant(slots[i as int], original[i], vac_v));
         ThreadView::contains_trans(seen, vac_v, original[i].1@.1);
@@ -662,7 +662,7 @@ pub(in crate::queues::chunk) proof fn compact_vacant_to_life_parts<T: CompactPoi
             &&& crate::queues::verus::front_history::front_history(out.1[i], out.2@[i], ptr::null_mut::<u8>(), None)
             &&& crate::queues::verus::growing_physical::life::seen_at(out.1[i], out.3@, out.2@[i])
             &&& out.3@.contains(out.1[i].hist().thread_view(out.2@[i]))
-            &&& out.1[i].covers_messages(out.2@[i], out.3@)
+            &&& out.1[i].covers_writes(out.2@[i], out.3@)
         },
 {
     let tracked (cells, slot_seen) = vacancy;
@@ -675,7 +675,7 @@ pub(in crate::queues::chunk) proof fn compact_vacant_to_life_parts<T: CompactPoi
         &&& crate::queues::verus::front_history::front_history(points[i], empties[i], ptr::null_mut::<u8>(), None)
         &&& crate::queues::verus::growing_physical::life::seen_at(points[i], ready@, empties[i])
         &&& ready@.contains(points[i].hist().thread_view(empties[i]))
-        &&& points[i].covers_messages(empties[i], ready@)
+        &&& points[i].covers_writes(empties[i], ready@)
     } by {
         assert(orig.contains_key(i));
         assert(points[i] == orig[i].0);

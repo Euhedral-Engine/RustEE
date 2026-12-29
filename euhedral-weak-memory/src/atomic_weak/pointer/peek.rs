@@ -21,32 +21,54 @@ verus! {
 
 broadcast use group_view_history;
 
-/// Visibility of every message through a physical word's recorded position.
-/// The largest timestamp alone is insufficient to establish this relation.
 impl<V> AtomicPointsTo<V> {
-    pub closed spec fn covers_messages(&self, through: nat, seen: ThreadView) -> bool {
+    /// Initialization creates the only message in a fresh history. Stores
+    /// and updates extend that history without replacing earlier writers.
+    pub closed spec fn writer_view(&self, t: nat) -> ThreadView {
+        if self.hist().is_singleton(t, self.hist().index(t)) {
+            self.hist().thread_view(t)
+        } else {
+            self.post_write_view(t)
+        }
+    }
+
+    pub closed spec fn retains_writers(&self, next: Self) -> bool {
+        forall |t: nat| self.hist().contains_timestamp(t)
+            ==> #[trigger] next.writer_view(t) == self.writer_view(t)
+    }
+
+    pub proof fn retained_writer(&self, next: Self, t: nat)
+        requires self.retains_writers(next), self.hist().contains_timestamp(t),
+        ensures next.writer_view(t) == self.writer_view(t),
+    {
+    }
+
+    /// A plain borrow must follow the writers of all earlier entries.
+    /// A relaxed write can publish a smaller view than its writer had.
+    pub closed spec fn covers_writes(&self, through: nat, seen: ThreadView) -> bool {
         forall |t: nat| #[trigger] self.hist().contains_timestamp(t) && t <= through
-            ==> seen.contains(self.hist().thread_view(t))
+            ==> seen.contains(self.hist().thread_view(t)) && seen.contains(self.writer_view(t))
     }
 
     pub proof fn covered_message(&self, through: nat, seen: ThreadView, t: nat)
-        requires self.covers_messages(through, seen), self.hist().contains_timestamp(t), t <= through,
-        ensures seen.contains(self.hist().thread_view(t)),
+        requires self.covers_writes(through, seen), self.hist().contains_timestamp(t), t <= through,
+        ensures seen.contains(self.hist().thread_view(t)), seen.contains(self.writer_view(t)),
     {
     }
 
     pub proof fn covers_initial(&self, first: nat, value: V, initial: ThreadView, seen: ThreadView)
         requires self.hist().is_singleton(first, (value, initial)), seen.contains(initial),
-        ensures self.covers_messages(first, seen),
+        ensures self.covers_writes(first, seen),
     {
     }
 
     pub proof fn covers_later(&self, through: nat, before: ThreadView, after: ThreadView)
-        requires self.covers_messages(through, before), after.contains(before),
-        ensures self.covers_messages(through, after),
+        requires self.covers_writes(through, before), after.contains(before),
+        ensures self.covers_writes(through, after),
     {
         assert forall |t: nat| #[trigger] self.hist().contains_timestamp(t) && t <= through
-            implies after.contains(self.hist().thread_view(t)) by {
+            implies after.contains(self.hist().thread_view(t)) && after.contains(self.writer_view(t)) by {
+            ThreadView::contains_trans(after, before, self.writer_view(t));
             ThreadView::contains_trans(after, before, self.hist().thread_view(t));
         }
     }
@@ -56,14 +78,15 @@ impl<V> AtomicPointsTo<V> {
         &self, next: Self, through: nat, floor: ThreadView, value: V, write: nat, message: ThreadView,
     )
         requires
-            self.covers_messages(through, floor), through < write,
+            self.covers_writes(through, floor), through < write,
             store_insert_history(*self, next, value, write, message),
-        ensures next.covers_messages(through, floor),
+        ensures next.covers_writes(through, floor),
     {
         assert forall |t: nat| #[trigger] next.hist().contains_timestamp(t) && t <= through
-            implies floor.contains(next.hist().thread_view(t)) by {
+            implies floor.contains(next.hist().thread_view(t)) && floor.contains(next.writer_view(t)) by {
             assert(self.hist().contains_timestamp(t));
             assert(self.hist().get(t) == next.hist().get(t));
+            assert(self.writer_view(t) == next.writer_view(t));
         }
     }
 
@@ -72,11 +95,11 @@ impl<V> AtomicPointsTo<V> {
         &self, through: nat, floor: ThreadView, write: nat, seen: ThreadView,
     )
         requires
-            self.covers_messages(through, floor), seen.contains(floor),
+            self.covers_writes(through, floor), seen.contains(floor),
             through < write, self.hist().contains_timestamp(write),
-            seen.contains(self.hist().thread_view(write)),
+            seen.contains(self.hist().thread_view(write)), seen.contains(self.writer_view(write)),
             forall |t: nat| #[trigger] self.hist().contains_timestamp(t) && through < t <= write ==> t == write,
-        ensures self.covers_messages(write, seen),
+        ensures self.covers_writes(write, seen),
     {
         self.covers_later(through, floor, seen);
     }
@@ -87,10 +110,11 @@ impl<V> AtomicPointsTo<V> {
         seen: ThreadView,
     )
         requires
-            self.hist().is_max_timestamp(empty), self.covers_messages(empty, floor),
+            self.hist().is_max_timestamp(empty), self.covers_writes(empty, floor),
             empty < write, store_insert_history(*self, next, value, write, message),
+            next.writer_view(write) == message,
             seen.contains(floor), seen.contains(message),
-        ensures next.covers_messages(write, seen),
+        ensures next.covers_writes(write, seen),
     {
         self.preserves_prefix(next, empty, floor, value, write, message);
         assert forall |t: nat| #[trigger] next.hist().contains_timestamp(t) && empty < t <= write
@@ -108,10 +132,10 @@ impl<V> AtomicPointsTo<V> {
         vacancy: V, clear: nat, message: ThreadView,
     )
         requires
-            self.hist().is_max_timestamp(full), self.covers_messages(full, before),
+            self.hist().is_max_timestamp(full), self.covers_writes(full, before),
             store_relaxed(*self, next, before, after, vacancy, clear, message),
             full < clear,
-        ensures next.covers_messages(clear, after),
+        ensures next.covers_writes(clear, after),
     {
         self.preserves_prefix(next, full, before, vacancy, clear, message);
         ThreadView::contains_strict_contains(after, before);

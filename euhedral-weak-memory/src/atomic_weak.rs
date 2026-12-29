@@ -7,6 +7,7 @@
 // ordering arguments and distinguish strong and weak compare-exchange; `from_mut`, `get_mut`, `into_inner`, `store_mut` and
 // `truncate_history` are removed, because no rule of the Rocq development (gpfsl) has the premise they would need.
 // The local `AtomicPointsTo::disjoint` axiom also preserves the mutably borrowed permission exactly.
+// Write records retain the writer's view separately from the message carried by the write.
 pub use weak_atomic_types::*;
 #[path = "atomic_weak/full_fence.rs"]
 pub mod full_fence;
@@ -196,6 +197,8 @@ mod weak_atomic_types {
 
         pub uninterp spec fn hist(&self) -> AtomicHistory<T>;
 
+        pub(super) uninterp spec fn post_write_view(&self, timestamp: nat) -> ThreadView;
+
         pub uninterp spec fn get_timestamp(&self, view: ThreadView) -> Option<nat>;
 
         pub broadcast axiom fn get_timestamp_monotonic(&self, v1: ThreadView, v2: ThreadView)
@@ -332,6 +335,7 @@ mod weak_atomic_types {
         &&& !old_pt.hist().contains_timestamp(timestamp)
         &&& new_pt.loc() == old_pt.loc()
         &&& new_pt.hist() == old_pt.hist().insert(timestamp, val, message_view)
+        &&& old_pt.retains_writers(new_pt)
     }
 
     pub open spec fn store_release<T>(
@@ -345,6 +349,7 @@ mod weak_atomic_types {
     ) -> bool {
         &&& store_timestamp_in_view(old_pt, new_pt, old_view, new_view, message_view, timestamp)
         &&& store_insert_history(old_pt, new_pt, val, timestamp, message_view)
+        &&& new_pt.writer_view(timestamp) == new_view
         &&& new_view.contains_strict(
             old_view,
         )
@@ -363,6 +368,7 @@ mod weak_atomic_types {
     ) -> bool {
         &&& store_timestamp_in_view(old_pt, new_pt, old_view, new_view, message_view, timestamp)
         &&& store_insert_history(old_pt, new_pt, val, timestamp, message_view)
+        &&& new_pt.writer_view(timestamp) == new_view
         &&& new_view.contains_strict(
             old_view,
         )
@@ -381,6 +387,7 @@ mod weak_atomic_types {
     ) -> bool {
         &&& store_timestamp_in_view(old_pt, new_pt, old_view, new_view, message_view, timestamp)
         &&& store_insert_history(old_pt, new_pt, val, timestamp, message_view)
+        &&& new_pt.writer_view(timestamp) == new_view
         &&& new_view.contains_strict(
             old_view,
         )
@@ -401,6 +408,7 @@ mod weak_atomic_types {
     ) -> bool {
         &&& store_timestamp_in_view(old_pt, new_pt, old_view, new_view, message_view, timestamp)
         &&& store_insert_history(old_pt, new_pt, val, timestamp, message_view)
+        &&& new_pt.writer_view(timestamp) == new_view
         &&& new_view.contains_strict(
             old_view,
         )

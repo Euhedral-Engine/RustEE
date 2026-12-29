@@ -297,7 +297,7 @@ pub trait SlotOps<T>:
             Self::readable_matches(*readable, self, *tag),
             slot_sees_latest(*tag, view@, Self::readable_stamp(*readable)),
             view@.contains(Self::readable_view(*readable)),
-            tag.covers_messages(Self::readable_stamp(*readable), view@),
+            tag.covers_writes(Self::readable_stamp(*readable), view@),
         ensures *result == Self::readable_item(*readable),
         opens_invariants none
         no_unwind;
@@ -1137,7 +1137,7 @@ pub trait SlotStorage<T>: sealed::Sealed + returned::Publisher<T> + SlotOps<T> +
             Self::readable_matches(*readable, self, *tag),
             slot_sees_latest(*tag, view@, Self::readable_stamp(*readable)),
             view@.contains(Self::readable_view(*readable)),
-            tag.covers_messages(Self::readable_stamp(*readable), view@),
+            tag.covers_writes(Self::readable_stamp(*readable), view@),
         ensures *result == Self::readable_item(*readable),
         opens_invariants none
         no_unwind

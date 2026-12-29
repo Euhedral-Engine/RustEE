@@ -105,7 +105,7 @@ impl<T, S: SlotStorage<T>> MpCrossLinkRetirement<T, S> {
             &&& (#[trigger] self.old_pts[i]).loc() == slots[i as int].link_location()
             &&& seen_at(self.old_pts[i], self.old_floor, self.old_empties[i])
             &&& self.old_floor.contains(self.old_pts[i].hist().thread_view(self.old_empties[i]))
-            &&& self.old_pts[i].covers_messages(self.old_empties[i], self.old_floor)
+            &&& self.old_pts[i].covers_writes(self.old_empties[i], self.old_floor)
             &&& crate::queues::verus::front_history::front_history(
                 self.old_pts[i], self.old_empties[i], S::link_vacancy(), None,
             )
@@ -113,7 +113,7 @@ impl<T, S: SlotStorage<T>> MpCrossLinkRetirement<T, S> {
         &&& self.link_word.loc() == slots[self.link_slot as int].link_location()
         &&& self.load.order == Ordering::Acquire
         &&& self.link_word.hist().is_max_timestamp(self.load.timestamp)
-        &&& self.link_word.covers_messages(self.load.timestamp, view)
+        &&& self.link_word.covers_writes(self.load.timestamp, view)
         &&& self.link_word.get_timestamp(view) matches Some(lf) && self.load.timestamp <= lf
         &&& self.link_word.hist().get(self.load.timestamp) matches Some((w, mv))
             && S::is_link(w) && mv == self.load.message_view
@@ -2507,6 +2507,7 @@ pub(in crate::queues) proof fn commit_cross_link_and_retire<T, S: SlotStorage<T>
         &&& lh_spec.publication@.recorded_by(lw_spec)
         &&& S::is_link(lh_spec.publication@.marker())
         &&& lw_spec.hist().is_max_timestamp(lh_spec.publication@.receipt().timestamp)
+        &&& lw_spec.writer_view(lh_spec.publication@.receipt().timestamp) == pub_msg
         &&& (lw_spec.get_timestamp(pub_msg) matches Some(lf) && lh_spec.publication@.receipt().timestamp <= lf)
         &&& euhedral_weak_memory::atomic_weak::store_insert_history(
             lp_pt, lw_spec, lh_spec.publication@.marker(), lh_spec.publication@.receipt().timestamp, pub_msg,
@@ -2527,7 +2528,7 @@ pub(in crate::queues) proof fn commit_cross_link_and_retire<T, S: SlotStorage<T>
         &&& pub_msg.contains(prior.tail.hist().thread_view(cover_ts))
         &&& full_old.valid()
         &&& seen_at(lp_pt, l_old.floor, l_old.empties[link_slot])
-        &&& lp_pt.covers_messages(l_old.empties[link_slot], l_old.floor)
+        &&& lp_pt.covers_writes(l_old.empties[link_slot], l_old.floor)
         &&& crate::queues::verus::front_history::front_history(
             lp_pt, l_old.empties[link_slot], S::link_vacancy(), None,
         )

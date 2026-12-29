@@ -76,7 +76,7 @@ broadcast use {group_view_history, group_thread_view_axioms};
         slot.vacant_at(prior.chunk_value(), core.slot_index(head), vacant),
         sees_latest(slot.tag, old(view)@, vacant),
         sees_latest(slot.tag, old(cview)@, vacant),
-        slot.tag.covers_messages(vacant, old(cview)@),
+        slot.tag.covers_writes(vacant, old(cview)@),
         old(view)@.contains(slot.tag.hist().thread_view(vacant)),
         TaggedSlot::<u64>::slots_vacant_but(prior.chunk_value().slot_values(), rest, core.slot_index(head) as usize),
         old(cview)@.contains(TaggedSlot::<u64>::vacancy_view(rest)),
