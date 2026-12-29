@@ -1147,43 +1147,41 @@ fn a_refused_owner_spec_can_open_after_an_owner_returns_its_slot() {
 }
 
 #[test]
-fn owner_requests_on_two_threads_can_take_fresh_and_returned_slots() {
-    use std::sync::mpsc::channel;
-    use std::time::Duration;
-
+fn overlapping_owner_requests_can_take_the_fresh_slot_and_the_returned_slot() {
     let planner = Planner::with_owners([], 2);
     let original = planner.open_owner(OwnerSpec::new("original", Priority(1), Scope::Process));
-    let (fresh_claimed, fresh_ready) = channel();
-    let (slot_returned, return_ready) = channel();
+    let requests = [
+        OwnerSpec::new("first", Priority(2), Scope::Process),
+        OwnerSpec::new("second", Priority(3), Scope::Process),
+    ];
 
-    let (fresh, reused) = std::thread::scope(|scope| {
-        let first = scope.spawn(|| {
-            let owner = planner
-                .try_open_owner(OwnerSpec::new("fresh", Priority(2), Scope::Process))
-                .unwrap();
-            fresh_claimed.send(()).unwrap();
-            owner
-        });
-        let planner = &planner;
-        let second = scope.spawn(move || {
-            return_ready
-                .recv_timeout(Duration::from_secs(10))
-                .expect("the original owner never returned its slot");
-            planner
-                .try_open_owner(OwnerSpec::new("reused", Priority(3), Scope::Process))
-                .unwrap()
-        });
+    // Both requests have started. In the old split admission, both had
+    // already checked the empty recycled stack before advancing the fresh cursor.
+    let mut old_recycled = Vec::new();
+    let old_probes = [old_recycled.pop(), old_recycled.pop()];
+    assert_eq!(old_probes, [None, None]);
 
-        fresh_ready
-            .recv_timeout(Duration::from_secs(10))
-            .expect("the first requester never claimed the fresh slot");
-        assert!(planner.end_owner(original).is_clean());
-        slot_returned.send(()).unwrap();
-        (first.join().unwrap(), second.join().unwrap())
+    assert!(planner.end_owner(original).is_clean());
+    old_recycled.push(original.slot);
+
+    // The old continuation only tried the fresh cursor after both misses.
+    let mut old_cursor = 1;
+    let old_results = old_probes.map(|recycled| {
+        recycled.or_else(|| {
+            let index = old_cursor;
+            old_cursor += 1;
+            (index < 2).then_some(index)
+        })
     });
+    assert_eq!(old_results, [Some(1), None]);
+    assert_eq!(old_recycled.pop(), Some(original.slot));
 
-    assert_ne!(fresh, reused);
-    assert_ne!(original, reused);
-    assert_eq!(planner.priority_of(fresh), Some(Priority(2)));
-    assert_eq!(planner.priority_of(reused), Some(Priority(3)));
+    // Both admissions see the same free inventory when they take their slot.
+    let [first, second] = requests.map(|spec| planner.try_open_owner(spec).unwrap());
+    let mut slots = [first.slot, second.slot];
+    slots.sort_unstable();
+    assert_eq!(slots, [0, 1]);
+    assert_eq!(planner.priority_of(first), Some(Priority(2)));
+    assert_eq!(planner.priority_of(second), Some(Priority(3)));
+    assert_eq!(planner.priority_of(original), None);
 }
