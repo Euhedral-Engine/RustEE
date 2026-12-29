@@ -165,7 +165,7 @@ impl FastHead {
                 }
                 proof_decl! { let ghost before_sample = vs@; let ghost original = expected; let tracked observed; }
                 expected = {
-                    proof_with! { Tracked(&mut *vs), Tracked(Some((None, switch.reached.tracked_borrow()))), Tracked(None) => Tracked(observed) }
+                    proof_with! { Tracked(&mut *vs), Tracked(Some(switch.reached.tracked_borrow())), Tracked(&mut None), Tracked(None) => Tracked(observed) }
                     self.tagged.sample()
                 };
                 proof! {
@@ -242,7 +242,7 @@ impl FastHead {
                     }
                     proof_decl! { let ghost before_sample = vs@; let ghost original = expected; let tracked observed; }
                     expected = {
-                        proof_with! { Tracked(&mut *vs), Tracked(Some((None, &selector))), Tracked(Some(seal)) => Tracked(observed) }
+                        proof_with! { Tracked(&mut *vs), Tracked(Some(&selector)), Tracked(&mut None), Tracked(Some(seal)) => Tracked(observed) }
                         self.tagged.sample()
                     };
                     proof! {
@@ -268,7 +268,7 @@ impl FastHead {
                     }
                     proof_decl! { let ghost before_sample = vs@; let ghost original = expected; let tracked observed; }
                     expected = {
-                        proof_with! { Tracked(&mut *vs), Tracked(Some((None, switch.reached.tracked_borrow()))), Tracked(None) => Tracked(observed) }
+                        proof_with! { Tracked(&mut *vs), Tracked(Some(switch.reached.tracked_borrow())), Tracked(&mut None), Tracked(None) => Tracked(observed) }
                         self.tagged.sample()
                     };
                     proof! {
@@ -336,7 +336,7 @@ impl FastHead {
                         }
                         proof_decl! { let ghost before_sample = vs@; let tracked observed; }
                         expected = {
-                            proof_with! { Tracked(&mut *vs), Tracked(Some((None, &stamp))), Tracked(None) => Tracked(observed) }
+                            proof_with! { Tracked(&mut *vs), Tracked(Some(&stamp)), Tracked(&mut None), Tracked(None) => Tracked(observed) }
                             self.tagged.sample()
                         };
                         proof! {
@@ -431,8 +431,7 @@ impl FastHead {
                 Ok(None) => {
                     let empty = outcome@.1.unwrap();
                     let word = empty.stamp.element().1.word;
-                    &&& *final(access) == *old(access)
-                    &&& old(access).private() ==> old(access).count(self.tagged.actor_registration().1) == 0
+                    &&& old(access).after_empty(*final(access), self.tagged.actor_registration().1)
                     &&& outcome@.0.is_none() && outcome@.3.is_none()
                     &&& outcome@.1.is_some()
                     &&& outcome@.2.is_none()
@@ -511,12 +510,14 @@ impl FastHead {
             if slot == END {
                 proof_decl! {
                     let ghost before = vs@;
+                    let tracked mut probe = Some(access.take_out());
                     let tracked sample;
                 }
                 let confirmed = {
-                    proof_with! { Tracked(&mut *vs), Tracked(Some((Some(&*access), &admission))), Tracked(None) => Tracked(sample) }
+                    proof_with! { Tracked(&mut *vs), Tracked(Some(&admission)), Tracked(&mut probe), Tracked(None) => Tracked(sample) }
                     self.tagged.sample()
                 };
+                proof! { access.put_back(probe.tracked_unwrap()); }
                 proof_decl! { let ghost after = vs@; }
                 proof_decl! { let tracked departed; }
                 proof_with! { Tracked(&mut *vs) => Tracked(departed) }
@@ -768,7 +769,7 @@ impl FastHead {
             }
             proof_decl! { let tracked sample; }
             word = {
-                proof_with! { Tracked(&mut *vs), Tracked(Some((None, switch.reached.tracked_borrow()))), Tracked(None) => Tracked(sample) }
+                proof_with! { Tracked(&mut *vs), Tracked(Some(switch.reached.tracked_borrow())), Tracked(&mut None), Tracked(None) => Tracked(sample) }
                 self.tagged.sample()
             };
             proof! { selector = sample.stamp; }
@@ -1053,12 +1054,14 @@ impl FastHead {
             if slot == END {
                 proof_decl! {
                     let ghost before = vs@;
+                    let tracked mut probe = if access.private() { Some(access.take_out()) } else { None };
                     let tracked sample;
                 }
                 let confirmed = {
-                    proof_with! { Tracked(&mut *vs), Tracked(Some((Some(&*access), &receipt))), Tracked(None) => Tracked(sample) }
+                    proof_with! { Tracked(&mut *vs), Tracked(Some(&receipt)), Tracked(&mut probe), Tracked(None) => Tracked(sample) }
                     self.tagged.sample()
                 };
+                proof! { if probe.is_some() { access.put_back(probe.tracked_unwrap()); } }
                 if confirmed == word {
                     proof! {
                         self.finish_path(route, initial, selecting, vs@, receipt.element().1, sample.stamp.element().1);

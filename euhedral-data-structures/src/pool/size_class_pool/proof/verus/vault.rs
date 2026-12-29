@@ -1576,6 +1576,18 @@ impl SizeClassPoolAccess {
         }
     }
 
+    pub open spec fn after_empty(self, next: Self, class: nat) -> bool {
+        &&& self.same_pool(next)
+        &&& self.pending() == next.pending()
+        &&& self.predecessor() == next.predecessor()
+        &&& self.held_slot() == next.held_slot()
+        &&& !self.scoped() ==> self == next
+        &&& self.scoped() ==> {
+            &&& self.changes() == next.changes()
+            &&& self.observation().observed_empty(next.observation(), class)
+        }
+    }
+
     pub open spec fn after_pop(
         self, next: Self, slot: nat, stamp: nat, class: nat, value: u64,
     ) -> bool {
@@ -1832,6 +1844,22 @@ impl SizeClassPoolAccess {
                     assert(class_slots_of(new_live, c) =~= class_slots_of(old_live, c));
                 }
             };
+        }
+    }
+
+    pub(in crate::pool::size_class_pool) proof fn empty_order(self, next: Self, class: nat)
+        requires
+            self.valid(), next.same_vault_parts(self),
+            self.roster_state().after_empty(next.roster_state(), class),
+        ensures self.after_empty(next, class),
+    {
+        if self.scoped() {
+            assert forall|c: nat| c < next.classes() implies
+                next.roster.changes()(c) == #[trigger] next.changes()((c, None)) by {
+                assert(self.roster.changes()(c) == self.changes()((c, None)));
+            }
+        } else {
+            next.eq_from_parts(self);
         }
     }
 

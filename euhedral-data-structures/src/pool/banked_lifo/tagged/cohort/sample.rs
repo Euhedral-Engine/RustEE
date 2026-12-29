@@ -28,7 +28,7 @@ use super::super::TaggedHead;
 #[cfg(verus_keep_ghost)]
 use super::super::{CohortHeld, cohort_encoding};
 #[cfg(verus_keep_ghost)]
-use super::verus::{CensusAnchor, advance_cohort, cohort_valid};
+use super::verus::{CensusAnchor, advance_cohort, cohort_valid, sampled_availability};
 #[cfg(verus_keep_ghost)]
 use crate::pool::trusted::history::last_of;
 use core::sync::atomic::Ordering;
@@ -55,6 +55,21 @@ verus! {
 broadcast use group_view_history;
 
 impl TaggedHead {
+    #[verifier::opaque]
+    pub(in crate::pool::banked_lifo) open spec fn sampled_access(
+        &self, before: Option<RosterAccess>, after: Option<RosterAccess>, word: u64,
+    ) -> bool {
+        let encoding = cohort_encoding(self.capacity());
+        let head = self.actor_registration().1;
+        &&& after.is_some() == before.is_some()
+        &&& before.is_some() ==> forall|count: u32, id: usize|
+            encoding.valid(count, id) && #[trigger] encoding.word(count, id) == word ==> {
+                &&& before.unwrap().private() ==> before.unwrap().count(head) == count
+                &&& count == 0 ==> before.unwrap().after_empty(after.unwrap(), head)
+                &&& count != 0 ==> after == before
+            }
+    }
+
     /// A failed comparison observed a different head after the sample's own store.
     pub(in crate::pool::banked_lifo) proof fn retry_observed_progress(
         tracked &self, tracked sample: &CohortSample, tracked comparison: &CohortCas,
@@ -323,10 +338,10 @@ impl TaggedHead {
             Tracked(floor): Tracked<Option<&CohortRoots::messages>>,
             Tracked(recheck): Tracked<Option<(&BackingInvariant, RootDependency<'_>)>>,
             Ghost(expected): Ghost<(u32, usize)>, Tracked(census): Tracked<Option<CensusSource<'_>>>,
-            Tracked(access): Tracked<Option<&RosterAccess>>, Tracked(prior): Tracked<Option<&CohortRoots::messages>>
+            Tracked(access): Tracked<&mut Option<RosterAccess>>, Tracked(prior): Tracked<Option<&CohortRoots::messages>>
             -> evidence: Tracked<CohortSample>
         requires self.wf(), ready.instance_id() == self.history_id(),
-            access.is_some() ==> access.unwrap().valid() && access.unwrap().id() == self.actor_registration().0,
+            old(access).is_some() ==> old(access).unwrap().valid() && old(access).unwrap().id() == self.actor_registration().0,
             floor.is_some() ==> floor.unwrap().instance_id() == self.record_log_id(),
             prior.is_some() ==> prior.unwrap().instance_id() == self.record_log_id(),
             census.is_some() ==> {
@@ -413,14 +428,7 @@ impl TaggedHead {
             evidence@.before.hist().is_max_timestamp(evidence@.event.load_timestamp),
             evidence@.after.hist().is_max_timestamp(evidence@.event.load_timestamp + 1),
             update_success(evidence@.before, evidence@.after, old(vs)@, final(vs)@, word, word, Ordering::Acquire, evidence@.event),
-            access.is_some() && access.unwrap().private() ==> forall|count: u32, id: usize|
-                cohort_encoding(self.capacity()).valid(count, id)
-                && #[trigger] cohort_encoding(self.capacity()).word(count, id) == word
-                ==> access.unwrap().count(self.actor_registration().1) == count,
-            access.is_some() && access.unwrap().private() ==> forall|id: usize|
-                cohort_encoding(self.capacity()).valid(0, id)
-                && #[trigger] cohort_encoding(self.capacity()).word(0, id) == word
-                ==> access.unwrap().count(self.actor_registration().1) == 0,
+            self.sampled_access(*old(access), *final(access), word),
             final(vs)@.contains(old(vs)@),
         opens_invariants iset![self.namespace(),
             if recheck.is_some() { recheck.unwrap().0.namespace() } else { self.namespace() },
@@ -447,10 +455,10 @@ impl TaggedHead {
             Tracked(floor): Tracked<Option<&CohortRoots::messages>>,
             Tracked(recheck): Tracked<Option<(&BackingInvariant, RootDependency<'_>)>>,
             Ghost(expected): Ghost<(u32, usize)>, Tracked(census): Tracked<Option<CensusSource<'_>>>,
-            Tracked(access): Tracked<Option<&RosterAccess>>, Tracked(prior): Tracked<Option<&CohortRoots::messages>>
+            Tracked(access): Tracked<&mut Option<RosterAccess>>, Tracked(prior): Tracked<Option<&CohortRoots::messages>>
             -> evidence: Tracked<CohortSample>
         requires self.wf(), ready.instance_id() == self.history_id(),
-            access.is_some() ==> access.unwrap().valid() && access.unwrap().id() == self.actor_registration().0,
+            old(access).is_some() ==> old(access).unwrap().valid() && old(access).unwrap().id() == self.actor_registration().0,
             floor.is_some() ==> floor.unwrap().instance_id() == self.record_log_id(),
             prior.is_some() ==> prior.unwrap().instance_id() == self.record_log_id(),
             census.is_some() ==> {
@@ -537,14 +545,7 @@ impl TaggedHead {
             evidence@.after.hist().is_max_timestamp(evidence@.event.load_timestamp + 1),
             update_success(evidence@.before, evidence@.after, old(vs)@, final(vs)@, word, word, order, evidence@.event),
             word != UNINITIALIZED && cohort_encoding(self.capacity()).valid_word(word),
-            access.is_some() && access.unwrap().private() ==> forall|count: u32, id: usize|
-                cohort_encoding(self.capacity()).valid(count, id)
-                && #[trigger] cohort_encoding(self.capacity()).word(count, id) == word
-                ==> access.unwrap().count(self.actor_registration().1) == count,
-            access.is_some() && access.unwrap().private() ==> forall|id: usize|
-                cohort_encoding(self.capacity()).valid(0, id)
-                && #[trigger] cohort_encoding(self.capacity()).word(0, id) == word
-                ==> access.unwrap().count(self.actor_registration().1) == 0,
+            self.sampled_access(*old(access), *final(access), word),
             final(vs)@.contains(old(vs)@),
         opens_invariants iset![self.namespace(),
             if recheck.is_some() { recheck.unwrap().0.namespace() } else { self.namespace() },
@@ -602,11 +603,20 @@ impl TaggedHead {
                         actors = restored;
                         Some(sampled)
                     } else { None };
-                    if let Some(acc) = access {
+                    reveal(TaggedHead::sampled_access);
+                    if access.is_some() {
+                        let pair = sampled_availability(self.invariant@.constant(), (point, held), word, step.load_timestamp + 1);
+                        let tracked held_actors = actors.0.read(&actors.1);
+                        let tracked acc = access.tracked_borrow_mut();
                         if acc.private() {
-                            let tracked held_actors = actors.0.read(&actors.1);
                             self.private_count(acc, &held_actors.2, (point, held), word, step.load_timestamp + 1);
+                        } else if pair.0 == 0 && acc.scoped() {
+                            acc.sample_empty(self.actor_registration().1, &held_actors.3);
                         }
+                        assert forall|count: u32, id: usize| encoding.valid(count, id)
+                            && #[trigger] encoding.word(count, id) == word implies pair == (count, id) by {
+                            encoding.same_word((count, id), pair);
+                        };
                     }
                     assert(actors.0 == original_actors.0);
                     assert(actors.1.instance_id() == original_actors.1.instance_id());

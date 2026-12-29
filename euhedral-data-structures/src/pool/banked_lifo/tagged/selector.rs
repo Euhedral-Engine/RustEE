@@ -486,24 +486,23 @@ impl TaggedHead {
 
     #[inline]
     #[verus_spec(word =>
-        with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(check): Tracked<Option<(Option<&RosterAccess>, &MarkObservation)>>,
+        with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(check): Tracked<Option<&MarkObservation>>,
+            Tracked(access): Tracked<&mut Option<RosterAccess>>,
             Tracked(sealed): Tracked<Option<Sealed>>
             -> observation: Tracked<LatestSample>
         requires
             self.wf(),
             sealed.is_some() ==> {
                 let read = sealed.unwrap();
-                let mark = check.unwrap().1.element().1;
+                let mark = check.unwrap().element().1;
                 &&& check.is_some() && tag(mark.word) < FROZEN
                 &&& read.instance_id() == bank_of(self.banks(), mark.word)
                 &&& mark.opening.is_some() && mark.opening.unwrap().0.loc() == read.element().1 ==>
                     mark.opening.unwrap().1 <= read.element().0
             },
-            check.is_some() ==> {
-                let (access, earlier) = check.unwrap();
-                &&& access.is_some() ==> access.unwrap().valid() && access.unwrap().id() == self.actor_registration().0
-                &&& self.selected(earlier.element().1.word, *earlier, old(vs)@)
-            },
+            check.is_some() ==> self.selected(check.unwrap().element().1.word, *check.unwrap(), old(vs)@),
+            old(access).is_some() ==> check.is_some()
+                && old(access).unwrap().valid() && old(access).unwrap().id() == self.actor_registration().0,
         ensures
             in_range(word, self.capacity()),
             final(vs)@.contains(old(vs)@),
@@ -512,12 +511,17 @@ impl TaggedHead {
             self.observes(word, observation@.stamp, final(vs)@),
             self.selected(word, observation@.stamp, final(vs)@),
             observation@.stamp.element().1.cohort_view.is_some() == (tag(word) == COHORT),
-            check.is_some() && check.unwrap().1.element().1.word != word ==>
-                check.unwrap().1.element().0 < observation@.update.load_timestamp,
-            sealed.is_some() ==> turns::rank(check.unwrap().1.element().1) < turns::rank(observation@.stamp.element().1),
-            check.is_some() ==> turns::follows(check.unwrap().1.element().1, observation@.stamp.element().1),
-            check.is_some() && check.unwrap().0.is_some() && check.unwrap().0.unwrap().private() && tag(word) < FROZEN && word as u32 == END ==>
-                check.unwrap().0.unwrap().count(self.actor_registration().1) == 0,
+            check.is_some() && check.unwrap().element().1.word != word ==>
+                check.unwrap().element().0 < observation@.update.load_timestamp,
+            sealed.is_some() ==> turns::rank(check.unwrap().element().1) < turns::rank(observation@.stamp.element().1),
+            check.is_some() ==> turns::follows(check.unwrap().element().1, observation@.stamp.element().1),
+            final(access).is_some() == old(access).is_some(),
+            old(access).is_some() && old(access).unwrap().private() && tag(word) < FROZEN && word as u32 == END ==>
+                old(access).unwrap().count(self.actor_registration().1) == 0,
+            old(access).is_some() ==> if tag(word) < FROZEN && word as u32 == END
+                && check.unwrap().element().1.word == word {
+                old(access).unwrap().after_empty(final(access).unwrap(), self.actor_registration().1)
+            } else { *final(access) == *old(access) },
         opens_invariants [self.namespace()]
         no_unwind
     )]
@@ -528,7 +532,7 @@ impl TaggedHead {
         let word = verus_exec_expr! {{
             let result;
             open_atomic_invariant!(self.invariant.borrow().inner() => contents => {
-                let tracked (((mut pt, ((design, mut ledger), stored)), cohort), mut actors) = contents;
+                let tracked (((mut pt, ((design, mut ledger), stored)), cohort), actors) = contents;
                 let ghost before = pt;
                 let ghost caller = vs@;
                 let (word, Ghost(step)) = self.atomic.fetch_or(
@@ -556,22 +560,21 @@ impl TaggedHead {
                         stored.value().unwrap().preserve_view(self.directory(), step.load_message_view, step.store_message_view);
                         stored.value().unwrap().preserve_attached(self.attachment(), self.actor_registration().1, step.load_message_view, step.store_message_view);
                     }
-                    if let Some((acc, earlier)) = check {
+                    if let Some(earlier) = check {
                         self.later_selection(earlier, &ledger, before, caller, vs@, step.load_timestamp, last, &design.1);
                         if sealed.is_some() && earlier.element().1 == mark {
                             self.moved_after_closed(design.0.tracked_borrow(), sealed.tracked_borrow(), word);
                             assert(false);
                         }
-                        if tag(word) < FROZEN && word as u32 == END {
-                            if acc.is_some() && acc.unwrap().private() {
-                                let tracked acc = acc.tracked_unwrap();
-                                let tracked (storage, mut roster) = actors;
-                                let tracked (held, closure) = storage.take(&mut roster);
-                                assert(stored.value().unwrap().order.len() == 0);
-                                assert(held.1.dom().is_empty());
+                        if access.is_some() && tag(word) < FROZEN && word as u32 == END {
+                            let tracked acc = access.tracked_borrow_mut();
+                            let tracked held = actors.0.read(&actors.1);
+                            assert(stored.value().unwrap().order.len() == 0);
+                            if acc.private() {
+                                assert(held.1.actors().dom().is_empty());
                                 acc.observe_empty(self.actor_registration().1, &held.2);
-                                storage.put(&mut roster, held, closure);
-                                actors = (storage, roster);
+                            } else if acc.scoped() && earlier.element().1.word == word {
+                                acc.sample_empty(self.actor_registration().1, &held.3);
                             }
                         }
                     }

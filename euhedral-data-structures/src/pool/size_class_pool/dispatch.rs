@@ -483,7 +483,8 @@ impl<const CLASSES: usize> SizeClassPool<CLASSES> {
                 (result.is_some() <==> old(access).class_count(class as nat) > 0),
             match result {
                 None => {
-                    &&& *final(access) == *old(access)
+                    &&& class >= CLASSES ==> *final(access) == *old(access)
+                    &&& class < CLASSES ==> old(access).after_empty(*final(access), class as nat)
                     &&& receipt@.entry.is_none()
                     &&& receipt@.tips().is_none()
                     &&& receipt@.removed_stamp().is_none()
@@ -570,7 +571,7 @@ impl<const CLASSES: usize> SizeClassPool<CLASSES> {
                     launched.close(calls, 0);
                     access.put_roster(roster_access);
                     SizeClassPoolAccess::same_vault_parts_trans(*access, mid_access, initial_access);
-                    access.eq_from_parts(initial_access);
+                    initial_access.empty_order(*access, class as nat);
                     if initial_access.private() {
                         initial_access.class_count_zero_iff_empty(class as nat);
                     }

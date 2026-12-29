@@ -6,7 +6,7 @@ use super::super::cohort_remove::CohortEmptySample;
 #[cfg(verus_keep_ghost)]
 use super::super::encoding::FIRST_EPOCH;
 #[cfg(verus_keep_ghost)]
-use super::super::tagged::cohort_encoding;
+use super::super::tagged::{TaggedHead, cohort_encoding};
 #[cfg(verus_keep_ghost)]
 use super::super::trusted::active_chain::root_epoch;
 #[cfg(verus_keep_ghost)]
@@ -119,13 +119,21 @@ impl BankedLifo {
             self.record_allocation_range(*ready);
             self.epoch_allocation_range(*ready);
             let ghost entered = view@;
+            let tracked mut probe = if access.private() { Some(access.take_out()) } else { None };
             let tracked initial;
         }
         let expected = {
-            proof_with! { Tracked(&mut *view), Tracked(cohort), Tracked(None), Tracked(None), Ghost((0u32, 0usize)), Tracked(None), Tracked(Some(&*access)), Tracked(None) => Tracked(initial) }
+            proof_with! { Tracked(&mut *view), Tracked(cohort), Tracked(None), Tracked(None), Ghost((0u32, 0usize)), Tracked(None), Tracked(&mut probe), Tracked(None) => Tracked(initial) }
             head.fast.tagged.current()
         };
         let (available, id) = self.encoding.unpack(expected);
+        proof! {
+            reveal(TaggedHead::sampled_access);
+            if probe.is_some() {
+                assert(cohort_encoding(head.fast.tagged.capacity()).word(available, id) == expected);
+                access.put_back(probe.tracked_unwrap());
+            }
+        }
         if available == 0 {
             return {
                 proof_decl! {
