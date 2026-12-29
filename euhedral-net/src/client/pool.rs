@@ -715,6 +715,7 @@ pub enum MuxAcquireOutcome {
 /// [`ConnectionPool::cancel_waiter`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct WaiterId {
+    pool_id: u64,
     origin_id: usize,
     origin_gen: u64,
     seq: u64,
@@ -1669,6 +1670,7 @@ impl<T, W> ConnectionPool<T, W> {
         origin.waiters.push_back((seq, waiter));
         self.waiter_count += 1;
         Ok(WaiterId {
+            pool_id: self.pool_id,
             origin_id,
             origin_gen: origin.generation,
             seq,
@@ -1739,8 +1741,11 @@ impl<T, W> ConnectionPool<T, W> {
     }
 
     /// Removes and returns a specific queued waiter identified by `waiter_id`, or `None` if already
-    /// popped or canceled.
+    /// popped, canceled, or issued by another pool.
     pub fn cancel_waiter(&mut self, waiter_id: WaiterId) -> Option<W> {
+        if waiter_id.pool_id != self.pool_id {
+            return None;
+        }
         let origin = self.origins.get_mut(waiter_id.origin_id)?;
         if origin.generation != waiter_id.origin_gen {
             return None;

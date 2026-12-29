@@ -1350,3 +1350,25 @@ fn a_pool_wake_pass_does_not_consider_a_waiter_requeued_during_that_pass() {
         Some(1)
     );
 }
+
+#[test]
+fn a_foreign_waiter_id_leaves_both_pools_unchanged() {
+    let origin = key(
+        Scheme::Http,
+        "wait.example",
+        None,
+        0,
+        AlpnPreference::Http1Only,
+    );
+    let mut first = ConnectionPool::<u32, u32>::new(PoolConfig::default()).unwrap();
+    let mut second = ConnectionPool::<u32, u32>::new(PoolConfig::default()).unwrap();
+    let first_id = first.enqueue_waiter(&origin, 101).unwrap();
+    let second_id = second.enqueue_waiter(&origin, 202).unwrap();
+
+    assert_eq!(first.cancel_waiter(second_id), None);
+    assert_eq!(second.cancel_waiter(first_id), None);
+    assert_eq!(first.pending_waiters(&origin), 1);
+    assert_eq!(second.pending_waiters(&origin), 1);
+    assert_eq!(first.cancel_waiter(first_id), Some(101));
+    assert_eq!(second.cancel_waiter(second_id), Some(202));
+}
