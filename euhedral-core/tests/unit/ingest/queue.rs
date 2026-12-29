@@ -605,6 +605,60 @@ impl Owner for Discarding {
     }
 }
 
+type ClaimHook = Box<dyn FnOnce()>;
+
+thread_local! {
+    static REQUEST_CLAIM_HOOKS: std::cell::RefCell<Option<(ClaimHook, ClaimHook)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+pub(super) fn before_request_claim() -> Option<ClaimHook> {
+    let (before, after) = REQUEST_CLAIM_HOOKS.with(|hooks| hooks.take())?;
+    before();
+    Some(after)
+}
+
+#[test]
+fn cancellation_releases_frames_when_a_claim_finds_the_request_already_served() {
+    let counts = Arc::new(LifecycleCounts::default());
+    let dropped = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let source = QueueSource::new(NonZeroUsize::MIN, 64, Ending::Gracefully);
+    let owner: Arc<dyn Owner> = Arc::new(Discarding);
+    source.set_owner(Arc::downgrade(&owner));
+    let receiver = TestReceiver::new();
+    source.clone().add_downstream(receiver.clone());
+    for id in 0..3 {
+        assert!(
+            source
+                .offer(LifecycleFrame::with_dropped_ids(id, &counts, &dropped))
+                .is_ok()
+        );
+    }
+    let earlier = source.clone();
+    let held = source.clone();
+    let cancelling = owner.clone();
+    REQUEST_CLAIM_HOOKS.with(|hooks| {
+        hooks.replace(Some((
+            Box::new(move || earlier.drain_requests()),
+            Box::new(move || {
+                cancelling.complete(&held);
+                assert_eq!(
+                    held.size(),
+                    2,
+                    "cancellation must leave the claim to its holder"
+                );
+            }),
+        )));
+    });
+
+    source.request_direct(1);
+
+    assert_eq!(receiver.received(), [0]);
+    assert_eq!(source.size(), 0);
+    assert_eq!(*dropped.lock().unwrap(), [0, 1, 2]);
+    counts.assert_plainly_dropped(3);
+}
+
 /// An owner whose kill is under way: once `killing` is set, the tail of every drain discards what is queued, as a
 /// runner's does between its kill switch and the close that completes the downstream.
 struct Killing(std::sync::atomic::AtomicBool);

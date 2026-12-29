@@ -342,14 +342,21 @@ impl QueueSource {
         // The wakeup is published before the claim is tried: the releasing holder either sees it,
         // or the requester takes the claim itself.
         while self.request_pending.load(Ordering::SeqCst) {
+            #[cfg(test)]
+            let after_claim = tests::before_request_claim();
             let Some(consumer) = self.try_hold() else {
                 return;
             };
+            #[cfg(test)]
+            if let Some(after_claim) = after_claim {
+                after_claim();
+            }
             // One read-modify-write takes the wakeup and synchronizes with the store that set it,
             // so the demand banked before that store is seen below (a plain store of `false`
             // could overwrite a racing request's and leave this holder reading older demand).
             if !self.request_pending.swap(false, Ordering::SeqCst) {
                 consumer.release_seq_cst();
+                self.drain_finished();
                 continue;
             }
             let delivered = match self.downstream.fast_receiver() {
