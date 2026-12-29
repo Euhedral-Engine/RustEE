@@ -152,10 +152,9 @@ impl Rig {
             fed: AtomicU32::new(0),
             fed_at_timeout: AtomicU32::new(u32::MAX),
         });
-        let queue = MpscQueue::<FrameBox>::with_pool(16, 2);
-        let frames = queue.consumer();
+        let (_, queue_producer, frames) = MpscQueue::<FrameBox>::with_pool_and_handles(16, 2);
         owner.clone().add_downstream(Arc::new(Capture {
-            producer: queue.producer(),
+            producer: queue_producer,
         }));
         Self {
             owner,

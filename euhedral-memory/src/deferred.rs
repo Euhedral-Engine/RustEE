@@ -242,9 +242,7 @@ impl DeferredCalls {
     /// An empty source with `bounds`. Give it a receiver with `add_downstream` and frames with `request`, and the device's
     /// lane pool with [`attach_pool`](Self::attach_pool).
     pub fn new(bounds: Bounds) -> Arc<Self> {
-        let queue = MpscQueue::with_pool(64, 4);
-        let producer = queue.producer();
-        let consumer = queue.consumer();
+        let (queue, producer, consumer) = MpscQueue::with_pool_and_handles(64, 4);
         Arc::new_cyclic(|me| DeferredCalls {
             _queue: queue,
             producer,

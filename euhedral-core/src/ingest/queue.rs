@@ -77,12 +77,13 @@ pub(crate) struct QueueSource {
 
 impl QueueSource {
     pub(super) fn new(partitions: NonZeroUsize, chunk_size: usize, ending: Ending) -> Arc<Self> {
-        let queue = PartitionedPointerMpscQueue::with_partitions(partitions.get(), chunk_size);
+        let (queue, producer, consumer) =
+            PartitionedPointerMpscQueue::with_partitions_and_handles(partitions.get(), chunk_size);
         Arc::new_cyclic(|this: &Weak<Self>| Self {
             downstream: DownstreamSlot::new(),
             demand: CachePadded::new(AtomicU64::new(0)),
-            producer: queue.producer(),
-            consumer: ClaimCell::new(queue.consumer()),
+            producer,
+            consumer: ClaimCell::new(consumer),
             queue,
             request_pending: AtomicBool::new(false),
             clear_requested: AtomicBool::new(false),

@@ -5,15 +5,17 @@
     reason = "test fixtures: the test thread runs peer threads and waits on them and locks its records"
 )]
 
-use euhedral_data_structures::queues::{MpmcQueue, MpscQueue, Sink, SpscQueue};
+use euhedral_data_structures::queues::{
+    Consumer, MpmcQueue, MpscQueue, Queue, Role, Single, Sink, SpscQueue,
+};
 use std::collections::VecDeque;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, Mutex};
 
 #[test]
 fn a_transfer_moves_elements_in_order_up_to_the_limit() {
-    let source = SpscQueue::new(4);
-    let (mut producer, mut consumer) = (source.producer(), source.consumer());
+    let (source, source_producer, source_consumer) = SpscQueue::new_with_handles(4);
+    let (mut producer, mut consumer) = (source_producer, source_consumer);
     for value in 0..10 {
         producer.offer(value).unwrap();
     }
@@ -30,10 +32,10 @@ fn a_transfer_moves_elements_in_order_up_to_the_limit() {
 fn transferred_elements_leave_the_source() {
     // Upstream's transfer into a multi-producer receiver advanced a local head only, so the source kept
     // returning the same element and a second transfer duplicated it.
-    let source = MpscQueue::new(4);
-    let (producer, mut consumer) = (source.producer(), source.consumer());
-    let target = MpscQueue::new(4);
-    let (target_producer, mut target_consumer) = (target.producer(), target.consumer());
+    let (source, source_producer, source_consumer) = MpscQueue::new_with_handles(4);
+    let (producer, mut consumer) = (source_producer, source_consumer);
+    let (_, target_producer, target_consumer) = MpscQueue::new_with_handles(4);
+    let (target_producer, mut target_consumer) = (target_producer, target_consumer);
     producer.offer("x").unwrap();
     let mut sink = target_producer.clone();
 
@@ -49,8 +51,8 @@ fn transferred_elements_leave_the_source() {
 #[test]
 fn an_unlimited_transfer_moves_everything() {
     // Upstream shifted the limit left, so Long.MAX_VALUE overflowed and nothing moved.
-    let source = SpscQueue::new(4);
-    let (mut producer, mut consumer) = (source.producer(), source.consumer());
+    let (_, source_producer, source_consumer) = SpscQueue::new_with_handles(4);
+    let (mut producer, mut consumer) = (source_producer, source_consumer);
     producer.offer(1).unwrap();
     let mut sink = Vec::new();
 
@@ -61,8 +63,8 @@ fn an_unlimited_transfer_moves_everything() {
 
 #[test]
 fn a_zero_limit_moves_nothing() {
-    let source = SpscQueue::new(4);
-    let (mut producer, mut consumer) = (source.producer(), source.consumer());
+    let (source, source_producer, source_consumer) = SpscQueue::new_with_handles(4);
+    let (mut producer, mut consumer) = (source_producer, source_consumer);
     producer.offer(1).unwrap();
     let mut sink = Vec::new();
 
@@ -74,14 +76,12 @@ fn a_zero_limit_moves_nothing() {
 
 #[test]
 fn every_receiver_kind_accepts_a_transfer() {
-    let source = SpscQueue::new(2);
-    let (mut producer, mut consumer) = (source.producer(), source.consumer());
+    let (_, mut producer, mut consumer) = SpscQueue::new_with_handles(2);
     for value in 0..9 {
         producer.offer(value).unwrap();
     }
 
-    let single = SpscQueue::new(2);
-    let mut single_producer = single.producer();
+    let (_, mut single_producer, mut single_consumer) = SpscQueue::new_with_handles(2);
     assert_eq!(consumer.drain_to(&mut single_producer, 3), 3);
 
     let multi = MpmcQueue::new(2);
@@ -92,7 +92,7 @@ fn every_receiver_kind_accepts_a_transfer() {
     assert_eq!(consumer.drain_to(&mut deque, 3), 3);
 
     let mut first = Vec::new();
-    single.consumer().drain_all(|v| first.push(v));
+    single_consumer.drain_all(|v| first.push(v));
     let mut second = Vec::new();
     multi.consumer().drain_all(|v| second.push(v));
     assert_eq!(
@@ -103,16 +103,22 @@ fn every_receiver_kind_accepts_a_transfer() {
 
 #[test]
 fn a_full_receiver_stops_the_transfer_and_the_rejected_element_stays_first_in_line() {
-    let source = SpscQueue::new(4);
-    let (mut producer, mut consumer) = (source.producer(), source.consumer());
+    let (source, mut producer, mut consumer) = SpscQueue::new_with_handles(4);
     for value in 0..10 {
         producer.offer(value).unwrap();
     }
-    let target = SpscQueue::bounded(3);
-    let mut target_producer = target.producer();
-    let mut target_consumer = target.consumer();
+    let (_, mut target_producer, mut target_consumer) = SpscQueue::bounded_with_handles(3);
 
-    assert_eq!(consumer.drain_to(&mut target_producer, u64::MAX), 3);
+    let mut inspected = Vec::new();
+    assert_eq!(
+        consumer.drain_to_inspect(
+            &mut target_producer,
+            |item| inspected.push((*item, source.size_long())),
+            u64::MAX,
+        ),
+        3
+    );
+    assert_eq!(inspected, [(0, 10), (1, 10), (2, 10), (3, 7)]);
     assert_eq!(source.size_long(), 7);
     assert_eq!(
         consumer.peek(),
@@ -132,11 +138,82 @@ fn a_full_receiver_stops_the_transfer_and_the_rejected_element_stays_first_in_li
 }
 
 #[test]
+fn batches_publish_completed_chunks_and_deliver_items_offered_in_callbacks_in_order() {
+    for max_pooled_chunks in [0, 1] {
+        for transfer in [false, true] {
+            let (single, mut producer, consumer) =
+                SpscQueue::with_pool_and_handles(4, max_pooled_chunks);
+            assert_batch_progress(
+                &single,
+                consumer,
+                |item| producer.offer(item).unwrap(),
+                transfer,
+            );
+
+            let (multi, producer, consumer) =
+                MpscQueue::with_pool_and_handles(4, max_pooled_chunks);
+            let producers = [producer, multi.producer()];
+            assert_batch_progress(
+                &multi,
+                consumer,
+                |item| producers[item & 1].offer(item).unwrap(),
+                transfer,
+            );
+        }
+    }
+}
+
+fn assert_batch_progress<P: Role>(
+    source: &Queue<usize, P, Single>,
+    mut consumer: Consumer<usize, Single>,
+    mut offer: impl FnMut(usize),
+    transfer: bool,
+) {
+    struct CallbackSink<F>(F);
+
+    impl<F: FnMut(usize)> Sink<usize> for CallbackSink<F> {
+        fn push(&mut self, item: usize) -> Result<(), usize> {
+            (self.0)(item);
+            Ok(())
+        }
+    }
+
+    for item in 0..4 {
+        offer(item);
+    }
+
+    let mut received = Vec::new();
+    let mut remaining_at_chunk_start = Vec::new();
+    let consume = |item| {
+        received.push(item);
+        if [0, 3, 6].contains(&item) {
+            remaining_at_chunk_start.push(source.size_long());
+        }
+        if item == 3 {
+            for item in 4..7 {
+                offer(item);
+            }
+        }
+    };
+    let count = if transfer {
+        consumer.drain_to(&mut CallbackSink(consume), u64::MAX)
+    } else {
+        consumer.drain_all(consume)
+    };
+
+    assert_eq!(count, 7);
+    assert_eq!(received, [0, 1, 2, 3, 4, 5, 6]);
+    assert!(source.is_empty());
+    assert_eq!(remaining_at_chunk_start, [4, 1, 1]);
+    assert_eq!(source.pooled_chunks(), source.max_pooled_chunks());
+    assert_eq!(source.chunks_allocated(), 2 - source.max_pooled_chunks());
+}
+
+#[test]
 fn repeated_transfers_across_chunk_rollover_and_reuse_never_replay_old_elements() {
     // Upstream left the first payload of a successor chunk in its slot after a transfer.
     let rounds = if cfg!(miri) { 10 } else { 40 };
-    let source = SpscQueue::with_pool(2, 4);
-    let (mut producer, mut consumer) = (source.producer(), source.consumer());
+    let (_, mut producer, mut consumer) = SpscQueue::with_pool_and_handles(2, 4);
     let mut next = 0;
     let mut received = Vec::new();
 
@@ -155,8 +232,7 @@ fn repeated_transfers_across_chunk_rollover_and_reuse_never_replay_old_elements(
 
 #[test]
 fn the_inspector_sees_each_element_before_it_moves() {
-    let source = SpscQueue::new(4);
-    let (mut producer, mut consumer) = (source.producer(), source.consumer());
+    let (_, mut producer, mut consumer) = SpscQueue::new_with_handles(4);
     for value in 0..5 {
         producer.offer(value).unwrap();
     }
@@ -171,6 +247,44 @@ fn the_inspector_sees_each_element_before_it_moves() {
 }
 
 #[test]
+fn another_consumer_can_poll_after_a_callback_panics() {
+    let (queue, producer, consumer) = MpmcQueue::new_with_handles(2);
+    let peer = queue.consumer();
+    producer.offer(7).unwrap();
+    producer.offer(8).unwrap();
+
+    let peek = catch_unwind(AssertUnwindSafe(|| {
+        consumer.peek_with(|item| {
+            assert_eq!(*item, 7);
+            assert_eq!(peer.poll(), None);
+            panic!("peek callback failed");
+        });
+    }));
+    assert_eq!(
+        peek.unwrap_err().downcast_ref::<&str>(),
+        Some(&"peek callback failed")
+    );
+    assert_eq!(peer.peek_with(|item| *item), Some(7));
+
+    let drain = catch_unwind(AssertUnwindSafe(|| {
+        consumer.drain(
+            |item| {
+                assert_eq!(item, 7);
+                assert_eq!(peer.poll(), None);
+                panic!("drain callback failed");
+            },
+            1,
+        );
+    }));
+    assert_eq!(
+        drain.unwrap_err().downcast_ref::<&str>(),
+        Some(&"drain callback failed")
+    );
+    assert_eq!(peer.poll(), Some(8));
+    assert_eq!(peer.poll(), None);
+}
+
+#[test]
 fn a_sink_that_panics_leaves_the_source_consistent() {
     struct Exploding(u64);
     impl Sink<u64> for Exploding {
@@ -182,8 +296,7 @@ fn a_sink_that_panics_leaves_the_source_consistent() {
         }
     }
 
-    let source = SpscQueue::new(4);
-    let (mut producer, mut consumer) = (source.producer(), source.consumer());
+    let (source, mut producer, mut consumer) = SpscQueue::new_with_handles(4);
     for value in 0..6 {
         producer.offer(value).unwrap();
     }
@@ -209,16 +322,14 @@ fn rejected_elements_are_not_dropped_twice() {
 
     let dropped = Arc::new(Mutex::new(Vec::new()));
     {
-        let source = SpscQueue::new(4);
-        let (mut producer, mut consumer) = (source.producer(), source.consumer());
+        let (_, mut producer, mut consumer) = SpscQueue::new_with_handles(4);
         for id in 0..6 {
             producer
                 .offer(Tracked(id, Arc::clone(&dropped)))
                 .ok()
                 .unwrap();
         }
-        let target = SpscQueue::bounded(2);
-        let mut target_producer = target.producer();
+        let (_, mut target_producer, _target_consumer) = SpscQueue::bounded_with_handles(2);
 
         assert_eq!(consumer.drain_to(&mut target_producer, u64::MAX), 2);
         assert!(
@@ -269,7 +380,9 @@ fn a_relay_between_two_queues_loses_and_duplicates_nothing_under_load() {
                 }
             });
         }
-        let mut relay_in = upstream.consumer();
+        let Some(mut relay_in) = upstream.try_consumer() else {
+            panic!("the relay needs the available upstream consumer");
+        };
         let mut relay_out = downstream.producer();
         let consumed_ref = &consumed;
         scope.spawn(move || {

@@ -545,9 +545,8 @@ impl Planner {
         let free_slots = FreeIndexStack::new_empty(owner_count)
             .unwrap_or_else(|error| panic!("cannot construct Planner free owner slots: {error}"));
         let slots = (0..owners).map(|_| Slot::default()).collect();
-        let orders = MpscQueue::<(GiveBackHandler, GiveBack)>::new(64);
-        let orders_producer = orders.producer();
-        let orders_consumer = orders.consumer();
+        let (_, orders_producer, orders_consumer) =
+            MpscQueue::<(GiveBackHandler, GiveBack)>::new_with_handles(64);
         Arc::new_cyclic(|weak| Planner {
             locations,
             slots,

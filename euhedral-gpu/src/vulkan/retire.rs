@@ -203,9 +203,7 @@ impl Default for RetireQueue {
 impl RetireQueue {
     /// Creates an empty retirement queue.
     pub fn new() -> Self {
-        let queue = MpscQueue::new(64);
-        let incoming_tx = queue.producer();
-        let incoming_rx = queue.consumer();
+        let (_, incoming_tx, incoming_rx) = MpscQueue::new_with_handles(64);
         Self {
             incoming_tx,
             incoming_epoch: AtomicU64::new(0),

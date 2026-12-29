@@ -486,8 +486,8 @@ fn fixture(
     let kernel = kernel_of(&gpu);
     let at = gpu.alloc(4);
     let lanes = open_with(&gpu, 2, markers);
-    let queue = MpmcQueue::<FrameBox>::bounded(256);
-    let frames: Consumer<FrameBox, Multi> = queue.consumer();
+    let (_, queue_producer, queue_consumer) = MpmcQueue::<FrameBox>::bounded_with_handles(256);
+    let frames: Consumer<FrameBox, Multi> = queue_consumer;
     let mut spec = StageGraphSpec::new();
     let ids: Vec<_> = stages
         .iter()
@@ -544,7 +544,7 @@ fn fixture(
     let source = graph.source().expect("an unattached graph has a source");
     source
         .clone()
-        .add_downstream(Arc::new(Collect(queue.producer())));
+        .add_downstream(Arc::new(Collect(queue_producer)));
     Fixture {
         gpu,
         lanes,

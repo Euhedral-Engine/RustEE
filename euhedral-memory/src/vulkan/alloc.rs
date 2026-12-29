@@ -185,9 +185,7 @@ impl VulkanSlabPool {
         options: VulkanMemoryOptions,
     ) -> Result<Self, VulkanError> {
         options.validate()?;
-        let overflow = MpscQueue::new(16);
-        let overflow_prod = overflow.producer();
-        let overflow_cons = overflow.consumer();
+        let (_, overflow_prod, overflow_cons) = MpscQueue::new_with_handles(16);
         Ok(Self {
             device,
             location,

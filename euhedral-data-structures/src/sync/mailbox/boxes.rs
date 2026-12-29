@@ -1,60 +1,16 @@
 // verus: trusted
-//! Native box ownership across a raw pointer handoff.
+//! Disposal of retired mailbox values.
 
 use super::types::ValueAuth;
 #[cfg(verus_keep_ghost)]
 use super::types::ValueWitness;
-#[cfg(verus_keep_ghost)]
-use euhedral_weak_memory::thread_view::ThreadView;
+pub(super) use crate::box_lease::{BoxLease, allocate, into_box};
 use euhedral_weak_memory::thread_view::ViewSeen;
 use vstd::prelude::*;
 #[cfg(verus_keep_ghost)]
 use vstd::resource::Loc;
 
 verus! {
-
-#[verifier::external_body]
-#[verifier::accept_recursive_types(T)]
-pub(super) tracked struct BoxLease<T> {
-    _owned: core::marker::PhantomData<fn() -> T>,
-}
-
-impl<T> BoxLease<T> {
-    pub uninterp spec fn pointer(&self) -> *mut T;
-
-    pub uninterp spec fn value(&self) -> T;
-
-    pub uninterp spec fn initialized_at(&self) -> ThreadView;
-}
-
-/// Allocation can call the global allocator with its own invariant effects.
-#[inline(always)]
-#[verifier::external_body]
-pub(super) fn allocate<T>(value: T) -> ((pointer, live, seen): (*mut T, Tracked<BoxLease<T>>, Tracked<ViewSeen>))
-    ensures
-        pointer.addr() != 0,
-        live@.pointer() == pointer,
-        live@.value() == value,
-        live@.initialized_at() == seen@@,
-    opens_invariants any
-{
-    (Box::into_raw(Box::new(value)), Tracked::assume_new(), Tracked::assume_new())
-}
-
-#[inline(always)]
-#[verifier::external_body]
-pub(super) fn into_box<T>(
-    pointer: *mut T, Tracked(live): Tracked<BoxLease<T>>, Tracked(seen): Tracked<ViewSeen>,
-) -> (owned: Box<T>)
-    requires pointer == live.pointer(), pointer.addr() != 0, seen@.contains(live.initialized_at()),
-
-    ensures *owned == live.value(),
-    opens_invariants none
-    no_unwind
-{
-    // SAFETY: The linear lease comes from the matching Box::into_raw call.
-    unsafe { Box::from_raw(pointer) }
-}
 
 #[verifier::reject_recursive_types(T)]
 pub tracked struct Disposal<T> {
@@ -92,7 +48,8 @@ pub(super) fn dispose<T>(
     ensures receipt@.id() == authority.id(), receipt@.value() == live.value(),
     opens_invariants any
 {
-    drop(into_box(pointer, Tracked(live), Tracked(seen)));
+    // SAFETY: the matching lease owns this pointer and seen covers its initialization.
+    drop(unsafe { into_box(pointer, Tracked(live), Tracked(seen)) });
     Tracked(Disposal { authority })
 }
 

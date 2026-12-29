@@ -75,11 +75,10 @@ struct Driver {
 impl Driver {
     fn new<Q: Send + Sync + 'static>(graph: &Arc<StageGraph<Q>>) -> Self {
         let source = graph.source().expect("unattached graph has a source");
-        let queue = MpscQueue::<FrameBox>::bounded(1024);
-        let frames = queue.consumer();
+        let (_, queue_producer, frames) = MpscQueue::<FrameBox>::bounded_with_handles(1024);
         source
             .clone()
-            .add_downstream(Arc::new(Collect(queue.producer())));
+            .add_downstream(Arc::new(Collect(queue_producer)));
         Self { source, frames }
     }
 
@@ -496,7 +495,7 @@ fn yield_answered_after_sibling_failed_in_run_does_not_reoffer() {
 
     let (runtime, _step_clock, _lane, _retries) =
         runtime_with_step_clock(Duration::from_secs(3600));
-    let gate_queue = MpscQueue::<Gate>::bounded(4);
+    let (_, gate_queue_producer, gate_queue_consumer) = MpscQueue::<Gate>::bounded_with_handles(4);
     let mut spec = StageGraphSpec::new();
     spec.stage(StageSpec {
         name: "held_sibling",
@@ -507,7 +506,7 @@ fn yield_answered_after_sibling_failed_in_run_does_not_reoffer() {
         lanes: vec![],
     });
     let yielder = Arc::new(FailSiblingThenYield {
-        sibling_gate: SourceCell::new(gate_queue.consumer()),
+        sibling_gate: SourceCell::new(gate_queue_consumer),
         runs: AtomicUsize::new(0),
     });
     let failed_stage = Arc::new(AtomicUsize::new(usize::MAX));
@@ -517,7 +516,7 @@ fn yield_answered_after_sibling_failed_in_run_does_not_reoffer() {
         spec,
         vec![
             Arc::new(HoldInPassGate {
-                gate: gate_queue.producer(),
+                gate: gate_queue_producer,
             }) as Arc<dyn Stage<u64>>,
             yielder.clone() as Arc<dyn Stage<u64>>,
         ],
@@ -831,8 +830,7 @@ fn retry_at_stops_on_sibling_failure_without_waiting_for_deadline() {
     let (runtime, _step_clock, _lane, _retries) =
         runtime_with_step_clock(Duration::from_secs(3600));
     let clock = runtime.clock.clone();
-    let gate_queue = MpscQueue::<Gate>::bounded(4);
-    let mut gate_consumer = gate_queue.consumer();
+    let (_, gate_queue_producer, mut gate_consumer) = MpscQueue::<Gate>::bounded_with_handles(4);
 
     let mut spec = StageGraphSpec::new();
     spec.stage(StageSpec {
@@ -855,7 +853,7 @@ fn retry_at_stops_on_sibling_failure_without_waiting_for_deadline() {
         vec![
             parker.clone() as Arc<dyn Stage<u64>>,
             Arc::new(GatedFailStage {
-                gate: gate_queue.producer(),
+                gate: gate_queue_producer,
             }) as Arc<dyn Stage<u64>>,
         ],
         runtime,
@@ -1010,8 +1008,8 @@ fn gate_fail_with_yield_or_retry_at_fails_quantum_with_fatal() {
         StageError::Yield,
         StageError::RetryAt(now + Duration::from_millis(10)),
     ] {
-        let gate_queue = MpscQueue::<Gate>::bounded(4);
-        let mut gate_consumer = gate_queue.consumer();
+        let (_, gate_queue_producer, mut gate_consumer) =
+            MpscQueue::<Gate>::bounded_with_handles(4);
         let mut spec = StageGraphSpec::new();
         spec.stage(StageSpec {
             name: "holder",
@@ -1023,7 +1021,7 @@ fn gate_fail_with_yield_or_retry_at_fails_quantum_with_fatal() {
         let graph = StageGraph::new_unattached(
             spec,
             vec![Arc::new(HoldOnce {
-                gate: gate_queue.producer(),
+                gate: gate_queue_producer,
             }) as Arc<dyn Stage<u64>>],
             runtime.clone(),
             move |_, outcome| match outcome {
@@ -1070,8 +1068,8 @@ fn returning_yield_or_retry_at_after_hold_fails_quantum_with_fatal() {
         StageError::Yield,
         StageError::RetryAt(now + Duration::from_millis(10)),
     ] {
-        let gate_queue = MpscQueue::<Gate>::bounded(4);
-        let mut gate_consumer = gate_queue.consumer();
+        let (_, gate_queue_producer, mut gate_consumer) =
+            MpscQueue::<Gate>::bounded_with_handles(4);
         let mut spec = StageGraphSpec::new();
         spec.stage(StageSpec {
             name: "bad_holder",
@@ -1084,7 +1082,7 @@ fn returning_yield_or_retry_at_after_hold_fails_quantum_with_fatal() {
             spec,
             vec![Arc::new(HoldThenBadAnswer {
                 answer: bad_answer,
-                gate: gate_queue.producer(),
+                gate: gate_queue_producer,
             }) as Arc<dyn Stage<u64>>],
             runtime.clone(),
             move |_, outcome| match outcome {

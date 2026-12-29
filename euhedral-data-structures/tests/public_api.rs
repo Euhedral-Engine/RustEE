@@ -366,6 +366,94 @@ fn owned_drops_its_value_once_after_a_callback_unwinds() {
     assert_eq!(drops.load(Ordering::Relaxed), 1);
 }
 
+mod consumer_auto_traits {
+    use euhedral_data_structures::queues::{
+        CompactPointer, Consumer, PartitionedConsumer, PartitionedPointerSpscQueue,
+        PartitionedSpscQueue, PointerSlot, PointerSpscQueue, Single, SlotStorage, SpscQueue,
+        TaggedSlot,
+    };
+
+    fn send<T: Send>() {}
+    fn sync<T: Sync>() {}
+    fn unpin<T: Unpin>() {}
+
+    fn generic_thread_traits<T: Send, S: SlotStorage<T>>() {
+        send::<Consumer<T, Single, S>>();
+        sync::<Consumer<T, Single, S>>();
+        send::<PartitionedConsumer<T, Single, S>>();
+        sync::<PartitionedConsumer<T, Single, S>>();
+    }
+
+    fn generic_unpin<T, S: SlotStorage<T>>() {
+        unpin::<Consumer<T, Single, S>>();
+        unpin::<PartitionedConsumer<T, Single, S>>();
+    }
+
+    fn tagged_aliases<T: Send>() {
+        send::<SpscQueue<T>>();
+        sync::<SpscQueue<T>>();
+        unpin::<SpscQueue<T>>();
+        send::<PartitionedSpscQueue<T>>();
+        sync::<PartitionedSpscQueue<T>>();
+        unpin::<PartitionedSpscQueue<T>>();
+    }
+
+    #[allow(
+        dead_code,
+        reason = "the generic promise covers every Send compact payload"
+    )]
+    fn compact_aliases<T: CompactPointer + Send>() {
+        generic_thread_traits::<T, PointerSlot<T>>();
+        generic_unpin::<T, PointerSlot<T>>();
+        send::<PointerSpscQueue<T>>();
+        sync::<PointerSpscQueue<T>>();
+        unpin::<PointerSpscQueue<T>>();
+        send::<PartitionedPointerSpscQueue<T>>();
+        sync::<PartitionedPointerSpscQueue<T>>();
+        unpin::<PartitionedPointerSpscQueue<T>>();
+    }
+
+    #[test]
+    fn consumer_auto_traits_do_not_require_bounds_on_erased_custody() {
+        generic_thread_traits::<u64, TaggedSlot<u64>>();
+        generic_unpin::<u64, TaggedSlot<u64>>();
+        tagged_aliases::<u64>();
+    }
+}
+
+#[test]
+fn a_generic_caller_uses_one_slot_type_for_two_queue_parameters() {
+    use euhedral_data_structures::queues::{Multi, Queue, SlotStorage, TaggedSlot};
+
+    trait Extension {
+        fn publish_reserved() -> u64;
+    }
+
+    impl<T> Extension for TaggedSlot<T> {
+        fn publish_reserved() -> u64 {
+            7
+        }
+    }
+
+    fn round_trip<T, U, S: SlotStorage<T> + SlotStorage<U>>(left: T, right: U) -> (T, U) {
+        let first = Queue::<T, Multi, Multi, S>::new(4);
+        let second = Queue::<U, Multi, Multi, S>::new(4);
+        assert!(first.producer().offer(left).is_ok());
+        assert!(second.producer().offer(right).is_ok());
+        (
+            first.consumer().poll().unwrap(),
+            second.consumer().poll().unwrap(),
+        )
+    }
+
+    fn downstream<T, S: SlotStorage<T> + Extension>() -> u64 {
+        S::publish_reserved()
+    }
+
+    let left = downstream::<u64, TaggedSlot<u64>>();
+    assert_eq!(round_trip::<u64, u64, TaggedSlot<u64>>(left, 13), (7, 13));
+}
+
 #[test]
 fn partitioned_consumer_peek_accepts_single_return_type_and_non_copy_closures() {
     let queue = PartitionedMpmcQueue::<u32>::with_partitions(3, 4);
@@ -669,4 +757,54 @@ fn claim_guard_and_taken_auto_traits_match_runtime_fields() {
     assert_eq!(yielded, ptr);
     assert!(taken.next().is_none());
     assert_eq!(node.value, 7);
+}
+
+#[test]
+fn tagged_slot_auto_traits_and_layout_match_unsafe_cell() {
+    use euhedral_data_structures::queues::{SpscQueue, TaggedSlot};
+    use std::cell::{Cell, UnsafeCell};
+    use std::mem::{MaybeUninit, align_of, size_of};
+    use std::panic::UnwindSafe;
+    use std::sync::atomic::AtomicU8;
+
+    struct RustLayout<T> {
+        _state: AtomicU8,
+        _value: UnsafeCell<MaybeUninit<T>>,
+    }
+
+    fn assert_send<T: Send>() {}
+    fn assert_unpin<T: Unpin>() {}
+    fn assert_unwind_safe<T: UnwindSafe>() {}
+
+    fn check_send<T: Send>() {
+        assert_send::<TaggedSlot<T>>();
+    }
+
+    fn check_unpin<T: Unpin>() {
+        assert_unpin::<TaggedSlot<T>>();
+    }
+
+    fn check_unwind_safe<U: UnwindSafe>() {
+        assert_unwind_safe::<TaggedSlot<U>>();
+    }
+
+    fn check_layout<T>() {
+        assert_eq!(size_of::<TaggedSlot<T>>(), size_of::<RustLayout<T>>());
+        assert_eq!(align_of::<TaggedSlot<T>>(), align_of::<RustLayout<T>>());
+    }
+
+    check_send::<Cell<u8>>();
+    check_unpin::<Cell<u8>>();
+    check_unwind_safe::<Cell<u8>>();
+
+    check_layout::<u8>();
+    check_layout::<u64>();
+    check_layout::<[u64; 3]>();
+    check_layout::<Cell<u8>>();
+
+    let queue = SpscQueue::<Cell<u8>>::new(4);
+    let mut producer = queue.try_producer().expect("single producer");
+    let mut consumer = queue.try_consumer().expect("single consumer");
+    assert!(producer.offer(Cell::new(19)).is_ok());
+    assert_eq!(consumer.poll().map(Cell::into_inner), Some(19));
 }

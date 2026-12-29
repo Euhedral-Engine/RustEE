@@ -1,5 +1,6 @@
 use super::*;
 use crate::frames::{BenchmarkFrame, FrameBox};
+use euhedral_data_structures::queues::MpscQueue;
 use std::collections::VecDeque;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Mutex;
@@ -207,9 +208,9 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
-        let handles = MpscQueue::new(64);
+        let (handles, producer, consumer) = MpscQueue::new_with_handles(64);
         let count = Arc::new(PaddedAtomicLong::new(0));
-        let queue = UpstreamQueue::new(Some(0), &handles, count.clone(), 8);
+        let queue = UpstreamQueue::new(Some(0), consumer, producer, count.clone(), 8);
         Self {
             queue,
             handles,
@@ -1290,8 +1291,15 @@ fn unavailable_handles_get_one_attempt_per_pull_and_are_kept() {
 fn worker_queues_get_independent_shuffle_seeds() {
     let seeds: Vec<u64> = (0..8)
         .map(|cpu| {
-            let handles = MpscQueue::new(64);
-            UpstreamQueue::new(Some(cpu), &handles, Arc::new(PaddedAtomicLong::new(0)), 8).seed
+            let (_, producer, consumer) = MpscQueue::new_with_handles(64);
+            UpstreamQueue::new(
+                Some(cpu),
+                consumer,
+                producer,
+                Arc::new(PaddedAtomicLong::new(0)),
+                8,
+            )
+            .seed
         })
         .collect();
     for (i, seed) in seeds.iter().enumerate() {
@@ -1336,9 +1344,9 @@ fn the_shuffle_advances_when_several_contended_handles_return() {
 
 #[test]
 fn a_full_shuffle_window_flushes_before_taking_more() {
-    let handles = MpscQueue::new(64);
+    let (handles, producer, consumer) = MpscQueue::new_with_handles(64);
     let count = Arc::new(PaddedAtomicLong::new(0));
-    let mut queue = UpstreamQueue::new(None, &handles, count.clone(), 2);
+    let mut queue = UpstreamQueue::new(None, consumer, producer, count.clone(), 2);
     let added: Vec<Arc<TestHandle>> = (0..5)
         .map(|_| {
             let handle = Arc::new(TestHandle::default());

@@ -158,9 +158,7 @@ struct LaneRegistry {
 
 impl LaneRegistry {
     fn new() -> Self {
-        let queue = MpscQueue::new(32);
-        let incoming_tx = queue.producer();
-        let incoming_rx = queue.consumer();
+        let (_, incoming_tx, incoming_rx) = MpscQueue::new_with_handles(32);
         Self {
             incoming_tx,
             reg_epoch: AtomicU64::new(0),
@@ -277,9 +275,7 @@ struct DeferredDestroyQueue {
 
 impl DeferredDestroyQueue {
     fn new() -> Self {
-        let queue = MpscQueue::new(32);
-        let incoming_tx = queue.producer();
-        let incoming_rx = queue.consumer();
+        let (_, incoming_tx, incoming_rx) = MpscQueue::new_with_handles(32);
         Self {
             incoming_tx,
             push_epoch: AtomicU64::new(0),

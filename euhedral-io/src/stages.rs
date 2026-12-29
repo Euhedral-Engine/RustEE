@@ -3184,7 +3184,8 @@ impl<T: Transport> IoStageEngine<T> {
         let cancel_slots = (options.max_ops_per_slab as usize)
             .saturating_mul(options.max_rings.max(1))
             .clamp(1024, 1 << 20);
-        let queue = MpscQueue::<FrameBox>::with_pool(options.work_pool_chunk_size, 2);
+        let (_, queue_producer, queue_consumer) =
+            MpscQueue::<FrameBox>::with_pool_and_handles(options.work_pool_chunk_size, 2);
         let shared = Arc::new(StageEngineShared {
             transport,
             clock: options.clock.clone(),
@@ -3203,8 +3204,8 @@ impl<T: Transport> IoStageEngine<T> {
             give_up_needed: AtomicBool::new(false),
             graph_completed: AtomicBool::new(false),
             pacing,
-            completed_producer: queue.producer(),
-            completed_consumer: SourceCell::new(queue.consumer()),
+            completed_producer: queue_producer,
+            completed_consumer: SourceCell::new(queue_consumer),
             reap_gate: SourceCell::new(()),
             compat_downstream: DownstreamSlot::new(),
             completion: CompletionHook::new(),

@@ -11,10 +11,16 @@
 
 #[path = "verus_trust/crates.rs"]
 mod crates;
+#[path = "verus_trust/head_release.rs"]
+mod head_release;
 #[path = "verus_trust/labels.rs"]
 mod labels;
 #[path = "verus_trust/lists.rs"]
 mod lists;
+#[path = "verus_trust/prefix_fill.rs"]
+mod prefix_fill;
+#[path = "verus_trust/role_checkout.rs"]
+mod role_checkout;
 #[path = "verus_trust/rules.rs"]
 mod rules;
 #[path = "verus_trust/sha256.rs"]
@@ -64,6 +70,31 @@ const POP_RETRY_SHA256: &str = "0844a79c2f2602edc0fb83730d7a80fb608b46ba37093c5f
 const DETACH_RETRY_SHA256: &str =
     "a5bd46c709d715a4d7cc1b4591f00f738fc7f01e3f117d33f1186dfe5564629f";
 
+const COMPACT_POINTER_SOURCE: &str = "euhedral-data-structures/src/queues/chunk.rs";
+const COMPACT_POINTER_CONTRACT_SHA256: &str =
+    "7889505af42d63bc760d3ee648b4192fa7d12fa15ca0292d407b5eadca3f761f";
+
+// The exact public safety contract supports the compact conversion and borrow boundaries.
+fn compact_pointer_contract_is_recorded(source: &str) -> bool {
+    const DECLARATION: &str = "pub unsafe trait CompactPointer: Sized {";
+    let Some((before, after)) = source.split_once(DECLARATION) else {
+        return false;
+    };
+    if after.contains(DECLARATION) {
+        return false;
+    }
+    let Some((_, docs)) = before.rsplit_once("\n\n") else {
+        return false;
+    };
+    let Some(end) = after.find("\n}\n") else {
+        return false;
+    };
+    let start = before.len() - docs.len();
+    let end = before.len() + DECLARATION.len() + end + 2;
+    docs.lines().all(|line| line.starts_with("///"))
+        && sha256(&source.as_bytes()[start..end]) == COMPACT_POINTER_CONTRACT_SHA256
+}
+
 const SIZE_CLASS_POOL: &str = "euhedral-data-structures/src/pool/size_class_pool.rs";
 const SIZE_CLASS_CONSTRUCTION: &str =
     "euhedral-data-structures/src/pool/size_class_pool/construction.rs";
@@ -111,6 +142,11 @@ fn check(root_manifest: &str, manifests: &[(String, String)], sources: &[Source]
             .collect();
         lines.extend(pool_effect_problems(&source.path, tokens));
         lines.extend(cleanup_effect_problems(&source.path, tokens));
+        lines.extend(prefix_fill::prefix_fill_source_problems(
+            &source.path,
+            &source.text,
+            tokens,
+        ));
         lines.extend(sync_trust_problems(&source.path, tokens));
         match found {
             Label::Proven => lines.extend(proven_problems(
@@ -208,6 +244,15 @@ fn check(root_manifest: &str, manifests: &[(String, String)], sources: &[Source]
                 "size-class drain guard: audited source differs from its pin".to_owned(),
             ));
         }
+        if source.path == COMPACT_POINTER_SOURCE
+            && !compact_pointer_contract_is_recorded(&source.text)
+        {
+            lines.push((
+                1,
+                "compact pointer conversions: the public safety contract differs from its pin"
+                    .to_owned(),
+            ));
+        }
         if let Some((_, expected_label, expected_sha)) = SIZE_CLASS_ARRAY_SOURCES
             .iter()
             .find(|(path, _, _)| source.path == *path)
@@ -273,6 +318,7 @@ fn check(root_manifest: &str, manifests: &[(String, String)], sources: &[Source]
             }
         }
     }
+    problems.extend(role_checkout::problems(sources, &tokenized));
     let labelled_members: BTreeSet<String> = labelled.keys().cloned().collect();
     problems.extend(crate_problems(root_manifest, manifests, &labelled_members));
     let lists = labelled
@@ -350,7 +396,8 @@ fn every_file_keeps_the_rules_of_its_label() {
 fn synchronization_user_dispatch_allows_arbitrary_invariant_effects_and_unwind() {
     let source = workspace().join("euhedral-data-structures/src");
     let functions: &[(&str, &[&str])] = &[
-        ("sync/mailbox/boxes.rs", &["allocate", "dispose"]),
+        ("box_lease.rs", &["allocate"]),
+        ("sync/mailbox/boxes.rs", &["dispose"]),
         (
             "sync/mailbox/checked.rs",
             &[
@@ -499,6 +546,43 @@ fn check_retry(path: &str, body: &str) -> Vec<String> {
         }],
     )
     .problems
+}
+
+#[test]
+fn only_mp_reserve_may_omit_its_decreases_clause() {
+    let path = rules::MP_RESERVE;
+    let reserve = "impl<T, S: SlotStorage<T>> Core<T, S> { #[cfg_attr(verus_keep_ghost, verifier::exec_allows_no_decreases_clause)] pub(in crate::queues::core) unsafe fn mp_reserve<const SINGLE: bool>(&self, wanted: i64) { #[cfg_attr(verus_keep_ghost, verus_spec(invariant true))] loop {} } }";
+    let reserve_issues = check_retry(path, reserve);
+    assert!(
+        !names(&reserve_issues, "unchecked code") && !names(&reserve_issues, "build switch"),
+        "{reserve_issues:?}"
+    );
+    let fill = "impl<T, S: SlotStorage<T>> Core<T, S> { pub(in crate::queues) unsafe fn mp_fill(&self, items: &mut Vec<T>) -> usize { #[cfg_attr(verus_keep_ghost, verus_spec(invariant true, decreases incoming.len() - drain.cursor()))] while drain.remaining() > 0 {} 0 } }";
+    let fill_issues = check_retry(path, fill);
+    assert!(
+        !names(&fill_issues, "unchecked code") && !names(&fill_issues, "build switch"),
+        "{fill_issues:?}"
+    );
+    for forbidden in [
+        "impl<T, S: SlotStorage<T>> Core<T, S> { #[cfg_attr(verus_keep_ghost, verifier::exec_allows_no_decreases_clause)] pub(in crate::queues) unsafe fn mp_fill(&self, items: &mut Vec<T>) -> usize { 0 } }",
+        "impl<T, S: SlotStorage<T>> Core<T, S> { #[cfg_attr(verus_keep_ghost, verifier::exec_allows_no_decreases_clause)] pub(in crate::queues) unsafe fn mp_offer(&self, item: T) -> Result<(), T> { Ok(()) } }",
+        "impl<T, S: SlotStorage<T>> Core<T, S> { #[cfg_attr(verus_keep_ghost, verifier::exec_allows_no_decreases_clause)] fn mp_try_claim_branch<const SINGLE: bool>(&self) {} }",
+        "impl<T, S: SlotStorage<T>> Core<T, S> { #[cfg_attr(verus_keep_ghost, verifier::exec_allows_no_decreases_clause)] fn mp_try_renew_or_refuse(&self) {} }",
+    ] {
+        assert!(
+            names(&check_retry(path, forbidden), "unchecked code"),
+            "expected rejection for: {forbidden}"
+        );
+    }
+    assert!(names(
+        &check_retry("euhedral-data-structures/src/queues/core.rs", reserve),
+        "unchecked code"
+    ));
+    let missing_decreases = fill.replace(", decreases incoming.len() - drain.cursor()", "");
+    assert!(names(
+        &check_retry(path, &missing_decreases),
+        "build switch"
+    ));
 }
 
 #[test]
@@ -1025,6 +1109,86 @@ fn a_proven_file_takes_nothing_unchecked() {
 }
 
 #[test]
+fn no_proven_file_may_require_false() {
+    assert!(names(
+        &proven_file("#[verus_spec(requires false)]\nfn f() {}\n"),
+        "unreachable scope"
+    ));
+    for hidden in [
+        "#[verus_spec(requires x > 0, false)]\nfn f() {}\n",
+        "#[verus_spec(requires (false))]\nfn f() {}\n",
+        "#[verus_spec(requires x > 0,\n    ((false)),\n  ensures true)]\nfn f() {}\n",
+        "#[verus_spec(requires ({ x }), false)]\nfn f() {}\n",
+        "#[verus_spec(requires a matches Some(x) ==> { x > 0 }, false)]\nfn f() {}\n",
+        "#[verus_spec(requires if c { a } else { b }, false)]\nfn f() {}\n",
+        "#[verus_spec(requires &&& a\n    &&& false)]\nfn f() {}\n",
+        "#[verus_spec(requires a && false)]\nfn f() {}\n",
+        "#[verus_spec(requires a && (b &&& (false)))]\nfn f() {}\n",
+        "#[verus_spec(requires !true)]\nfn f() {}\n",
+        "#[verus_spec(requires &&& a ==> b\n    &&& false)]\nfn f() {}\n",
+        "#[verus_spec(requires &&& false\n    &&& a || b)]\nfn f() {}\n",
+        "fn f() requires x > 0, false, { body }\n",
+        "#[verus_spec(requires ({ let k = 1; &&& a\n    &&& false }), b)]\nfn f() {}\n",
+        "#[verus_spec(requires a, ({ let k = 1; false }))]\nfn f() {}\n",
+    ] {
+        assert!(names(&proven_file(hidden), "unreachable scope"), "{hidden}");
+    }
+    for honest in [
+        "#[verus_spec(requires x > 0, !false)]\nfn f() {}\n",
+        "#[verus_spec(requires f::<A, false, B>(x))]\nfn f() {}\n",
+        "#[verus_spec(requires a ==> false)]\nfn f() {}\n",
+        "#[verus_spec(requires a ==> b && false)]\nfn f() {}\n",
+        "#[verus_spec(requires a || false)]\nfn f() {}\n",
+        "#[verus_spec(requires &&& a\n    &&& b ==> c && false)]\nfn f() {}\n",
+        "#[verus_spec(requires a == false, b)]\nfn f() {}\n",
+        "fn f() requires x > 0, { false }\n",
+        "fn f() requires x > 0 { false }\n",
+        "#[verus_spec(requires ({ let k = 1; false; a }))]\nfn f() {}\n",
+        "#[verus_spec(requires ({ let k = 1; &&& a\n    &&& b ==> false }))]\nfn f() {}\n",
+    ] {
+        assert_eq!(proven_file(honest), Vec::<String>::new(), "{honest}");
+    }
+    let path = "euhedral-data-structures/src/queues/core/assembly/slot_selection.rs";
+    let check_scope = |body: &str| {
+        check(
+            "",
+            &[("euhedral-data-structures".to_owned(), MANIFEST.to_owned())],
+            &[Source {
+                path: path.to_owned(),
+                member: "euhedral-data-structures".to_owned(),
+                text: format!("{PROVEN}{body}"),
+            }],
+        )
+        .problems
+    };
+    let follower = "#[verus_spec(requires false, opens_invariants any)]\nunsafe fn follow_selected_link() {}\n";
+    assert!(names(&check_scope(follower), "unreachable scope"));
+    let other = follower.replace("follow_selected_link", "sc_slot");
+    assert!(names(&check_scope(&other), "unreachable scope"));
+}
+
+#[test]
+fn only_single_consumer_clear_can_omit_a_decreases_clause_in_spsc() {
+    let path = "euhedral-data-structures/src/queues/queue/spsc.rs";
+    let check_spsc = |body: &str| {
+        check(
+            "",
+            &[("euhedral-data-structures".to_owned(), MANIFEST.to_owned())],
+            &[Source {
+                path: path.to_owned(),
+                member: "euhedral-data-structures".to_owned(),
+                text: format!("{PROVEN}{body}"),
+            }],
+        )
+        .problems
+    };
+    let valid = "#[verus_verify]\nimpl<T, S: SlotStorage<T>> Consumer<T, Single, S> {\n#[cfg_attr(verus_keep_ghost, verifier::exec_allows_no_decreases_clause)]\n#[verus_spec(opens_invariants any)]\npub fn clear(&mut self) {}\n}\n";
+    assert_eq!(check_spsc(valid), Vec::<String>::new());
+    let wrong_method = valid.replace("pub fn clear", "pub fn poll");
+    assert!(names(&check_spsc(&wrong_method), "unchecked code"));
+}
+
+#[test]
 fn only_the_owned_write_transition_can_name_its_final_mutable_argument() {
     let path = "euhedral-data-structures/src/sync/owned.rs";
     let check_owned = |path: &str, body: &str| {
@@ -1243,6 +1407,41 @@ fn only_approved_atomics_retry_methods_may_verify_without_a_loop_bound() {
     ));
     assert!(names(&check_retry(path, push), "unchecked code"));
 
+    let mp_reserve = "euhedral-data-structures/src/queues/core/mp_reserve.rs";
+    let mp_claim = "#[verifier::exec_allows_no_decreases_clause] pub(in crate::queues) fn mp_claim_bounded_loop() {}";
+    assert!(!names(&check_retry(mp_reserve, mp_claim), "unchecked code"));
+    assert!(names(
+        &check_retry(
+            mp_reserve,
+            &mp_claim.replace("mp_claim_bounded_loop", "other")
+        ),
+        "unchecked code",
+    ));
+    assert!(names(&check_retry(path, mp_claim), "unchecked code"));
+
+    let mpmc_ops = "euhedral-data-structures/src/queues/queue/role_types/mpmc_ops.rs";
+    let clear_mc =
+        "#[verifier::exec_allows_no_decreases_clause] pub(crate) fn clear_bounded_single() {}";
+    assert!(!names(&check_retry(mpmc_ops, clear_mc), "unchecked code"));
+    assert!(names(
+        &check_retry(
+            mpmc_ops,
+            &clear_mc.replace("clear_bounded_single", "poll_bounded")
+        ),
+        "unchecked code",
+    ));
+
+    let spsc_drain = "euhedral-data-structures/src/queues/queue/role_types/spsc_drain.rs";
+    let clear_sc = "#[verifier::exec_allows_no_decreases_clause] pub(crate) fn clear_bounded() {}";
+    assert!(!names(&check_retry(spsc_drain, clear_sc), "unchecked code"));
+    assert!(names(
+        &check_retry(
+            spsc_drain,
+            &clear_sc.replace("clear_bounded", "drain_bounded_into")
+        ),
+        "unchecked code",
+    ));
+
     for invalid in [
         retry.to_owned(),
         word.replace("AtomicLong", "Other"),
@@ -1261,7 +1460,7 @@ fn only_approved_atomics_retry_methods_may_verify_without_a_loop_bound() {
 #[test]
 fn the_atomic_effect_audit_requires_the_recorded_primitive_sites() {
     let path = "euhedral-data-structures/src/atomics/atomic_long.rs";
-    let retry = fs::read_to_string(workspace().join(path)).unwrap();
+    let retry = read_source(&workspace().join(path));
     let check = |body: &str| atomic_effect_problems(path, &tokens(body));
     assert!(check(&retry).is_empty());
     for changed in [
@@ -1294,7 +1493,7 @@ fn atomic_retries_call_the_original_callback_once_per_attempt() {
         ("atomic_double.rs", ["previous", "previous, value"]),
     ] {
         let path = format!("euhedral-data-structures/src/atomics/{file}");
-        let source = fs::read_to_string(workspace().join(&path)).unwrap();
+        let source = read_source(&workspace().join(&path));
         let check = |body: &str| atomic_effect_problems(&path, &tokens(body));
         assert!(check(&source).is_empty());
         for arguments in arguments {
@@ -1314,7 +1513,7 @@ fn atomic_retries_call_the_original_callback_once_per_attempt() {
 #[test]
 fn an_object_pool_owner_closes_its_gate_once_on_drop() {
     let path = "euhedral-data-structures/src/pool/mod.rs";
-    let owner = fs::read_to_string(workspace().join(path)).unwrap();
+    let owner = read_source(&workspace().join(path));
     let check = |body: &str| pool_effect_problems(path, &tokens(body));
     assert!(check(&owner).is_empty());
     for changed in [
@@ -1336,9 +1535,7 @@ fn an_object_pool_owner_closes_its_gate_once_on_drop() {
 #[test]
 fn native_pool_drop_impls_are_required_in_every_build() {
     let path = "euhedral-data-structures/src/pool/mod.rs";
-    let source = fs::read_to_string(workspace().join(path))
-        .unwrap()
-        .replace("\r\n", "\n");
+    let source = read_source(&workspace().join(path));
     for (owner, cleanup) in [
         ("ReturnOwner", "close"),
         ("CheckoutBuffer", "discard"),
@@ -1369,7 +1566,7 @@ fn native_pool_drop_impls_are_required_in_every_build() {
 #[test]
 fn object_pool_checkout_audit_checks_factory_and_poll_dispatch() {
     let path = "euhedral-data-structures/src/pool/object.rs";
-    let source = fs::read_to_string(workspace().join(path)).unwrap();
+    let source = read_source(&workspace().join(path));
     let crlf = source.replace("\r\n", "\n").replace('\n', "\r\n");
     for checkout in [&source, &crlf] {
         check_object_pool_checkout_dispatch(path, checkout);
@@ -1410,7 +1607,7 @@ fn check_object_pool_checkout_dispatch(path: &str, checkout: &str) {
 #[test]
 fn object_pool_recycler_audit_checks_upgrade_and_admission() {
     let path = "euhedral-data-structures/src/pool/recycler.rs";
-    let source = fs::read_to_string(workspace().join(path)).unwrap();
+    let source = read_source(&workspace().join(path));
     let check = |body: &str| pool_effect_problems(path, &tokens(body));
     assert!(check(&source).is_empty());
     for (original, replacement, method) in [
@@ -1470,15 +1667,19 @@ fn object_pool_return_audit_requires_the_automatic_cleanup_policy() {
 fn native_queue_cleanup_requires_unconditional_destructors() {
     for (file, heads) in [
         (
-            "chunk.rs",
+            "chunk/trusted_drop.rs",
             &[
                 "impl<T, S: SlotStorage<T>> Drop for Chunk<T, S>",
                 "impl<T, S: SlotStorage<T>> Drop for ChunkPool<T, S>",
             ][..],
         ),
         (
-            "core.rs",
-            &["impl<T, S: SlotStorage<T>> Drop for Core<T, S>"][..],
+            "core/trusted_drop.rs",
+            &[
+                "impl<T, S: SlotStorage<T>> Drop for Core<T, S>",
+                "impl Drop for BoundedHeadCommit<'_>",
+                "impl Drop for HeadCommit<'_>",
+            ][..],
         ),
         (
             "plain_queue/std_glue.rs",
@@ -1489,7 +1690,7 @@ fn native_queue_cleanup_requires_unconditional_destructors() {
         ),
     ] {
         let path = format!("euhedral-data-structures/src/queues/{file}");
-        let source = fs::read_to_string(workspace().join(&path)).unwrap();
+        let source = read_source(&workspace().join(&path));
         let check = |body: &str| cleanup_effect_problems(&path, &tokens(body));
         assert!(check(&source).is_empty());
         for head in heads {
@@ -1565,6 +1766,1199 @@ fn automatic_cleanup_audit_requires_the_original_payload_and_one_secondary_dispo
         ),
     ] {
         assert_eq!(check(&changed).len(), 1);
+    }
+}
+
+#[test]
+fn chunk_reuse_audit_checks_each_native_dispatch_path() {
+    let (_, _, sources) = read_workspace();
+    let source = |path: &str| {
+        sources
+            .iter()
+            .find(|source| source.path == format!("euhedral-data-structures/src/queues/{path}"))
+            .unwrap()
+    };
+    for (file, original, replacement, diagnostic) in [
+        (
+            "chunk/trusted_drop.rs",
+            "pub(super) mod access;",
+            "#[cfg(any())] pub(super) mod access;",
+            "checked native access and Loom instrumentation",
+        ),
+        (
+            "chunk/ring.rs",
+            "let _dropped = drop_value(chunk);",
+            "std::mem::forget(chunk);",
+            "chunk reuse ring: push",
+        ),
+        (
+            "chunk/ring.rs",
+            "cell.stage(raw)",
+            "cell.stage(std::ptr::null_mut())",
+            "chunk reuse ring: push",
+        ),
+        (
+            "chunk/ring.rs",
+            "let chunk = unsafe {",
+            "let chunk = unsafe { let raw = std::ptr::null_mut();",
+            "chunk reuse ring: pop",
+        ),
+        (
+            "chunk.rs",
+            "self.ring.len(self.max)",
+            "0",
+            "chunk reuse dispatch: len",
+        ),
+        (
+            "chunk/ring.rs",
+            "padded_get(&self.head).observe::<T>()",
+            "padded_get(&self.tail).observe::<T>()",
+            "chunk reuse ring: len_from_tail_sample",
+        ),
+        (
+            "chunk/ring.rs",
+            "self.len_from_tail_sample(max, tail)",
+            "self.len_from_tail_sample(max, 0)",
+            "chunk reuse ring: len",
+        ),
+        (
+            "chunk/access.rs",
+            "self.atomic.load(Ordering::Acquire, Tracked(view), Tracked(&cursor.point))",
+            "self.atomic.load(Ordering::Relaxed, Tracked(view), Tracked(&cursor.point))",
+            "chunk reuse observation must acquire its cursor once",
+        ),
+        (
+            "chunk/access.rs",
+            "self.atomic.load(Ordering::Acquire, Tracked(view), Tracked(&cursor.point))",
+            "self.atomic.load(Ordering::Acquire, Tracked(view), Tracked(&cursor.point));\n\
+             self.atomic.load(Ordering::Acquire, Tracked(view), Tracked(&cursor.point))",
+            "chunk reuse observation must acquire its cursor once",
+        ),
+        (
+            "chunk/loom_access.rs",
+            "self.0.load(Ordering::Acquire)",
+            "self.0.load(Ordering::Relaxed)",
+            "observe must execute",
+        ),
+        (
+            "chunk/trusted_drop.rs",
+            "self.ring.destroy(self.ring_mask);",
+            "",
+            "Drop for ChunkPool",
+        ),
+        (
+            "chunk/ring.rs",
+            "let index = cell_index(at, mask);",
+            "let index = cell_index(tail, mask);",
+            "chunk reuse ring: destroy must execute",
+        ),
+        (
+            "chunk/ring.rs",
+            "self.destroy_entry(index);",
+            "",
+            "chunk reuse ring: destroy must execute",
+        ),
+        (
+            "chunk/ring.rs",
+            "self.destroy_entry(index);",
+            "#[cfg(verus_keep_ghost)] self.destroy_entry(index);",
+            "chunk reuse ring: destroy must execute",
+        ),
+        (
+            "chunk/ring.rs",
+            "at = at.wrapping_add(1);",
+            "at = at.wrapping_sub(1);",
+            "chunk reuse ring: destroy must execute",
+        ),
+        (
+            "chunk/ring.rs",
+            "drop_value(unsafe {",
+            "std::mem::forget(unsafe {",
+            "chunk reuse ring: destroy_entry",
+        ),
+        (
+            "chunk/loom_access.rs",
+            "self.0.store(next, Ordering::Release)",
+            "self.0.store(next, Ordering::Relaxed)",
+            "publish must execute",
+        ),
+        (
+            "chunk/access.rs",
+            "box_lease::into_box(raw,",
+            "box_lease::into_box(raw.wrapping_add(1),",
+            "recover must execute",
+        ),
+        (
+            "chunk/loom_access.rs",
+            "self.0.store(raw, Ordering::Relaxed)",
+            "self.0.store(raw, Ordering::Release)",
+            "stage must execute",
+        ),
+        (
+            "chunk/loom_access.rs",
+            "self.0.store(raw, Ordering::Relaxed)",
+            "self.0.store(raw.wrapping_add(1), Ordering::Relaxed)",
+            "stage must execute",
+        ),
+        (
+            "chunk/loom_access.rs",
+            "self.0.load(Ordering::Relaxed)",
+            "self.0.load(Ordering::Acquire)",
+            "read must execute",
+        ),
+        (
+            "chunk/loom_access.rs",
+            "Box::from_raw(raw)",
+            "Box::from_raw(raw.wrapping_add(1))",
+            "recover must execute",
+        ),
+    ] {
+        let actual = source(file);
+        assert!(cleanup_effect_problems(&actual.path, &tokens(&actual.text)).is_empty());
+        assert_eq!(
+            actual.text.matches(original).count(),
+            1,
+            "{file}: {original}"
+        );
+        let mutant = actual.text.replacen(original, replacement, 1);
+        let problems = cleanup_effect_problems(&actual.path, &tokens(&mutant));
+        assert_eq!(problems.len(), 1, "{file}: {problems:?}");
+        assert!(problems[0].1.contains(diagnostic), "{file}: {problems:?}");
+    }
+}
+
+#[test]
+fn multi_consumer_operations_keep_the_lock_through_the_callback() {
+    let (_, _, sources) = read_workspace();
+    for (file, original, replacement, diagnostic) in [
+        (
+            "core.rs",
+            "let value = use_lock();\n            let _released = consumer_lock::finish_consumer_lock(lock);",
+            "let _released = consumer_lock::finish_consumer_lock(lock);\n            let value = use_lock();",
+            "queue consumer lock scope: with_consumer_lock",
+        ),
+        (
+            "core/trusted_drop.rs",
+            "self.release();",
+            "let _ = self;",
+            "queue consumer lock scope: Drop must release",
+        ),
+        (
+            "queue.rs",
+            "mod mpmc;",
+            "#[path = \"queue/elsewhere.rs\"] mod mpmc;",
+            "queue consumer lock scope: queue must mount its audited mpmc module",
+        ),
+        (
+            "queue.rs",
+            "mod mpmc;",
+            "#[path = \"queue/elsewhere.rs\"] pub(super) mod mpmc;",
+            "queue consumer lock scope: queue must mount its audited mpmc module",
+        ),
+        (
+            "queue.rs",
+            "mod mpmc;",
+            "#[cfg(any())] mod mpmc;",
+            "queue consumer lock scope: queue must mount its audited mpmc module",
+        ),
+        (
+            "queue/mpmc.rs",
+            "self.drain_while(consume, never_stop, limit)",
+            "self.drain_while(consume, never_stop, 0)",
+            "queue consumer lock scope: drain must execute",
+        ),
+        (
+            "queue/mpmc.rs",
+            "self.drain(consume, u64::MAX)",
+            "self.drain(consume, 0)",
+            "queue consumer lock scope: drain_all",
+        ),
+        (
+            "queue/mpmc.rs",
+            "let done = drained >= batch;",
+            "let done = true;",
+            "queue consumer lock scope: drain_while_batch",
+        ),
+    ] {
+        let path = format!("euhedral-data-structures/src/queues/{file}");
+        let actual = sources.iter().find(|source| source.path == path).unwrap();
+        assert!(cleanup_effect_problems(&actual.path, &tokens(&actual.text)).is_empty());
+        assert_eq!(actual.text.matches(original).count(), 1, "{file}");
+        let mutant = actual.text.replacen(original, replacement, 1);
+        let problems = cleanup_effect_problems(&actual.path, &tokens(&mutant));
+        assert_eq!(problems.len(), 1, "{file}: {problems:?}");
+        assert!(problems[0].1.contains(diagnostic), "{file}: {problems:?}");
+    }
+}
+
+#[test]
+fn chunk_rotation_uses_the_published_successor_before_recycling() {
+    let (_, _, sources) = read_workspace();
+    for (file, original, replacement, diagnostic) in [
+        (
+            "core.rs",
+            "mod storage;",
+            "#[path = \"core/elsewhere.rs\"] mod storage;",
+            "queue core must use its audited storage module",
+        ),
+        (
+            "core.rs",
+            "mod storage;",
+            "#[path = \"core/elsewhere.rs\"] pub(super) mod storage;",
+            "queue core must use its audited storage module",
+        ),
+        (
+            "core.rs",
+            "pub(super) mod assembly;",
+            "#[path = \"core/elsewhere.rs\"] pub(super) mod assembly;",
+            "queue core must use its audited assembly module",
+        ),
+        (
+            "core/assembly.rs",
+            "mod growing_handoff;",
+            "#[path = \"assembly/elsewhere.rs\"] mod growing_handoff;",
+            "queue core must use its audited growing handoff module",
+        ),
+        (
+            "core/assembly.rs",
+            "mod growing_handoff;",
+            "#[path = \"assembly/elsewhere.rs\"] pub(super) mod growing_handoff;",
+            "queue core must use its audited growing handoff module",
+        ),
+        (
+            "chunk.rs",
+            "let marker = ptr::null_mut::<u8>().with_addr(LINK_ADDRESS);",
+            "let marker = ptr::null_mut::<u8>().with_addr(2);",
+            "chunk LINK handoff: link_slot",
+        ),
+        (
+            "core/assembly/growing_handoff.rs",
+            "unsafe fn sc_advance_chunk(",
+            "fn sc_advance_chunk(",
+            "chunk successor dispatch: sc_advance_chunk must be unsafe",
+        ),
+        (
+            "chunk/link_clear.rs",
+            "self.store(EMPTY, Ordering::Relaxed);",
+            "self.store(EMPTY, Ordering::Release);",
+            "native chunk LINK clearance: clear_link",
+        ),
+        (
+            "chunk/link_clear.rs",
+            "self.store(ptr::null_mut(), Ordering::Relaxed);",
+            "self.store(ptr::null_mut(), Ordering::Release);",
+            "native chunk LINK clearance: clear_link",
+        ),
+        (
+            "core/assembly/growing_handoff.rs",
+            "slot.clear_followed_link(Tracked(tag), Tracked(view), Ghost(followed.link_receipt()))",
+            "slot.clear_link()",
+            "chunk successor dispatch: sc_advance_chunk",
+        ),
+        (
+            "core/storage/boundary.rs",
+            "unsafe fn advance_chunk_boundary(",
+            "fn advance_chunk_boundary(",
+            "consumer boundary: advance_chunk_boundary must be unsafe",
+        ),
+        (
+            "core/storage/boundary.rs",
+            "unsafe fn publish_successor_entry(",
+            "fn publish_successor_entry(",
+            "consumer boundary: publish_successor_entry must be unsafe",
+        ),
+        (
+            "core/storage/boundary.rs",
+            "chunk.entry_marker().publish();",
+            "",
+            "consumer boundary: publish_successor_entry",
+        ),
+        (
+            "core/assembly/growing_handoff.rs",
+            "padded_get(&self.consumer).publish_successor_entry(next);",
+            "unsafe { &*next }.consumer_entered.publish();",
+            "chunk successor dispatch: sc_advance_chunk",
+        ),
+        (
+            "core/storage.rs",
+            "mod boundary;",
+            "#[path = \"storage/elsewhere.rs\"] mod boundary;",
+            "consumer boundary must use its audited source module",
+        ),
+        (
+            "core/storage.rs",
+            "mod boundary;",
+            "#[path = \"storage/elsewhere.rs\"] pub(super) mod boundary;",
+            "consumer boundary must use its audited source module",
+        ),
+        (
+            "core/assembly/growing_handoff.rs",
+            "padded_get(&self.consumer).advance_chunk_boundary(next, head);",
+            "unsafe { self.consumer.write_chunk(next) }; self.consumer.head.publish_boundary(head);",
+            "chunk successor dispatch: sc_advance_chunk",
+        ),
+        (
+            "core/assembly/growing_handoff.rs",
+            "Ghost(self.head_counter().loc()) => (Ghost(transfer), Tracked(dropped)) }\n            padded_get(&self.shared).pool.return_retired(chunk_ptr);",
+            "Ghost(self.head_counter().loc()) => (Ghost(transfer), Tracked(dropped)) }\n            self.shared.pool.push(unsafe { Box::from_raw(chunk_ptr) });",
+            "chunk successor dispatch: sc_advance_chunk",
+        ),
+        (
+            "core/assembly/growing_handoff.rs",
+            "Ghost(false), Ghost(slots_len), Ghost(head_loc)\n                => (Ghost(transfer), Tracked(dropped))\n            }\n            padded_get(&self.shared).pool.return_retired(chunk_ptr);",
+            "Ghost(false), Ghost(slots_len), Ghost(head_loc)\n                => (Ghost(transfer), Tracked(dropped))\n            }\n            self.shared.pool.push(unsafe { Box::from_raw(chunk_ptr) });",
+            "chunk successor dispatch: sc_advance_chunk_spsc",
+        ),
+        (
+            "core/assembly/growing_handoff.rs",
+            "Ghost(is_mp), Ghost(slots_len), Ghost(head_loc)\n                => (Ghost(transfer), Tracked(dropped))\n            }\n            padded_get(&self.shared).pool.return_retired(chunk_ptr);",
+            "Ghost(is_mp), Ghost(slots_len), Ghost(head_loc)\n                => (Ghost(transfer), Tracked(dropped))\n            }\n            self.shared.pool.push(unsafe { Box::from_raw(chunk_ptr) });",
+            "chunk successor dispatch: sc_advance_chunk_unified",
+        ),
+        (
+            "chunk/assembly.rs",
+            "mod recycling;",
+            "#[path = \"recycling_elsewhere.rs\"] pub(super) mod recycling;",
+            "chunk reuse must use its audited return module",
+        ),
+        (
+            "chunk/assembly/recycling.rs",
+            "unsafe fn return_retired(",
+            "fn return_retired(",
+            "chunk reuse: return_retired must be unsafe",
+        ),
+        (
+            "chunk/assembly/recycling.rs",
+            "self.push(chunk);",
+            "drop(chunk);",
+            "chunk reuse return: return_retired",
+        ),
+        (
+            "chunk/assembly/recycling.rs",
+            "self.ring.push(self.max, self.ring_mask, chunk);",
+            "self.ring.push(self.ring_mask, self.max, chunk);",
+            "chunk reuse return: push",
+        ),
+        (
+            "chunk/assembly/recycling.rs",
+            "self.ring.pop(self.max, self.ring_mask)",
+            "self.ring.pop(self.ring_mask, self.max)",
+            "chunk reuse return: pop",
+        ),
+        (
+            "core/assembly/mp_reserve.rs",
+            "self.mp_reserve::<true>(INCREMENT)",
+            "self.mp_reserve::<false>(INCREMENT)",
+            "chunk successor dispatch: mp_offer",
+        ),
+        (
+            "core.rs",
+            "pub(in crate::queues) fn pooled_chunks(",
+            "fn mp_offer() {} pub(in crate::queues) fn pooled_chunks(",
+            "bounded offer dispatch: duplicate mp_offer",
+        ),
+        (
+            "core.rs",
+            "pub(in crate::queues) fn pooled_chunks(",
+            "fn sp_offer() {} pub(in crate::queues) fn pooled_chunks(",
+            "bounded offer dispatch: duplicate sp_offer",
+        ),
+        (
+            "core.rs",
+            "pub(in crate::queues) fn pooled_chunks(",
+            "fn sp_fill() {} pub(in crate::queues) fn pooled_chunks(",
+            "bounded offer dispatch: duplicate sp_fill",
+        ),
+        (
+            "core.rs",
+            "pub(in crate::queues) fn pooled_chunks(",
+            "fn sp_grow() {} pub(in crate::queues) fn pooled_chunks(",
+            "bounded offer dispatch: duplicate sp_grow",
+        ),
+        (
+            "core/assembly/growth.rs",
+            "(&'a Core<T, S>);",
+            "(pub(in crate::queues::core) &'a Core<T, S>);",
+            "bounded offer dispatch: the growth receiver must keep its core private",
+        ),
+        (
+            "core/assembly/single_producer.rs",
+            "Growing<'a, T, S> {",
+            "Core<T, S> {",
+            "bounded offer dispatch: sp_grow requires the growth receiver",
+        ),
+        (
+            "queue/role_types.rs",
+            "mod single_producer;",
+            "#[cfg(any())] mod single_producer;",
+            "bounded offer dispatch: role_types must mount its audited single_producer module",
+        ),
+        (
+            "queue/role_types/single_producer.rs",
+            "#[verus_verify]\nimpl<T, S: SlotStorage<T>> Producer<T, Single, S> {",
+            "#[cfg(any())]\n#[verus_verify]\nimpl<T, S: SlotStorage<T>> Producer<T, Single, S> {",
+            "bounded offer dispatch: expected an unconditional producer method",
+        ),
+        (
+            "queue/role_types/single_producer.rs",
+            "self.core.sp_offer(item)",
+            "self.core.mp_offer(item)",
+            "bounded offer dispatch: offer",
+        ),
+        (
+            "queue/role_types/multi_producer.rs",
+            "self.core.mp_offer(item)",
+            "self.core.sp_offer(item)",
+            "bounded offer dispatch: offer",
+        ),
+        (
+            "queue/role_types/single_producer.rs",
+            "self.core.sp_fill(items)",
+            "self.core.mp_fill(items)",
+            "bounded offer dispatch: fill",
+        ),
+        (
+            "queue/spsc.rs",
+            "pub fn poll(",
+            "pub fn offer() {} pub fn poll(",
+            "bounded offer dispatch: duplicate offer",
+        ),
+        (
+            "queue/spsc.rs",
+            "pub fn poll(",
+            "pub fn fill() {} pub fn poll(",
+            "bounded offer dispatch: duplicate fill",
+        ),
+        (
+            "queue/mpmc.rs",
+            "pub fn poll(",
+            "pub fn offer() {} pub fn poll(",
+            "bounded offer dispatch: duplicate offer",
+        ),
+        (
+            "queue/mpmc.rs",
+            "pub fn poll(",
+            "pub fn fill() {} pub fn poll(",
+            "bounded offer dispatch: duplicate fill",
+        ),
+        (
+            "core/assembly/chunk_allocation.rs",
+            "chunk.entry_marker().reset();",
+            "drop(chunk);",
+            "chunk successor dispatch: allocate_chunk",
+        ),
+        (
+            "core/assembly/chunk_allocation.rs",
+            "Growing<'a, T, S> {",
+            "Core<T, S> {",
+            "bounded offer dispatch: allocate_chunk requires the growth receiver",
+        ),
+        (
+            "core/assembly/chunk_link.rs",
+            "Growing<'a, T, S> {",
+            "Core<T, S> {",
+            "bounded offer dispatch: link requires the growth receiver",
+        ),
+        (
+            "core/assembly.rs",
+            "mod chunk_allocation;",
+            "#[cfg(any())] mod chunk_allocation;",
+            "chunk successor dispatch: expected unconditional",
+        ),
+        (
+            "core/assembly.rs",
+            "pub(in crate::queues) mod single_producer;",
+            "#[cfg(any())] pub(in crate::queues) mod single_producer;",
+            "chunk successor dispatch: expected unconditional",
+        ),
+        (
+            "core.rs",
+            "pub(in crate::queues) fn pooled_chunks(",
+            "fn allocate_chunk() {} pub(in crate::queues) fn pooled_chunks(",
+            "bounded offer dispatch: duplicate allocate_chunk",
+        ),
+        (
+            "sp_access/native/spsc_words.rs",
+            "read_credit_head!(self, view, head_point)",
+            "read_credit_head!(self, view, &head_point)",
+            "queue credit: acquire_spsc_credit_head",
+        ),
+        (
+            "sp_access/native/spsc_words.rs",
+            "write_credit_epoch!(self, value, view, &mut epoch)",
+            "write_credit_epoch!(self, 0, view, &mut epoch)",
+            "queue credit: install_spsc_credit",
+        ),
+        (
+            "sp_access/native/spsc_words.rs",
+            "(self.0).store(value, Ordering::Release, Tracked(view), Tracked(&mut tail))",
+            "(self.0).store(value, Ordering::Relaxed, Tracked(view), Tracked(&mut tail))",
+            "queue reservation: sp_publish_spsc_tail",
+        ),
+        (
+            "chunk/assembly.rs",
+            "#[inline(never)]",
+            "#[inline(always)]",
+            "fresh chunk assembly: keep allocation out of the inline budget",
+        ),
+        (
+            "chunk/assembly.rs",
+            "Self::assemble(slots, entered)",
+            "Self::assemble(slots, true)",
+            "fresh chunk assembly: with_consumer_entry",
+        ),
+        (
+            "chunk/slot_link.rs",
+            "ptr::null_mut::<u8>().with_addr(LINK_ADDRESS)",
+            "ptr::null_mut::<u8>()",
+            "chunk LINK publication: publish_linked",
+        ),
+        (
+            "chunk/slot_link.rs",
+            "native::publish_byte_link::<C>(",
+            "native::observe_byte_link::<C>(",
+            "chunk LINK publication: publish_linked",
+        ),
+        (
+            "core/assembly/chunk_link.rs",
+            "self.core().slot_at(chunk, position)",
+            "self.core().slot_at(chunk, position.wrapping_add(2))",
+            "chunk successor dispatch: link",
+        ),
+        (
+            "core/assembly/chunk_link.rs",
+            "chunk.successor().stage(next);",
+            "chunk.successor().stage(std::ptr::null_mut());",
+            "chunk successor dispatch: link",
+        ),
+        (
+            "core/storage/entry.rs",
+            "unsafe fn observe_tail_entry(",
+            "fn observe_tail_entry(",
+            "producer entry: observe_tail_entry must be unsafe",
+        ),
+        (
+            "core/storage/entry.rs",
+            "chunk.entry_marker().observe(waiting);",
+            "*waiting = false;",
+            "producer entry: observe_tail_entry",
+        ),
+        (
+            "core/storage.rs",
+            "self.epoch.grant_window(tail, config.window())",
+            "config.window()",
+            "producer cursor: advance_linked_chunk",
+        ),
+        (
+            "core/assembly/growing_handoff.rs",
+            "chunk.successor().follow()",
+            "core::ptr::null_mut()",
+            "chunk successor dispatch: sc_advance_chunk",
+        ),
+        (
+            "core/assembly/growing_handoff.rs",
+            "padded_get(&self.consumer).advance_chunk_boundary(next, head);",
+            "",
+            "chunk successor dispatch: sc_advance_chunk",
+        ),
+        (
+            "core/assembly/growing_handoff.rs",
+            "sc_commit_spsc_head::<S::Record, S::Vacancy, S::MarkerWord>(head)",
+            "sc_publish_head(head)",
+            "chunk successor dispatch: sc_advance_chunk_spsc",
+        ),
+        (
+            "core/storage/boundary.rs",
+            "self.head.publish_boundary(head);",
+            "",
+            "consumer boundary: advance_chunk_boundary",
+        ),
+        (
+            "core/storage/boundary.rs",
+            "self.write_chunk(next);",
+            "",
+            "consumer boundary: advance_chunk_boundary",
+        ),
+        (
+            "core/assembly.rs",
+            "mod mp_resize;",
+            "#[cfg(any())] mod mp_resize;",
+            "chunk successor dispatch: expected unconditional",
+        ),
+        (
+            "core/assembly/mp_resize.rs",
+            "Growing<'a, T, S> {",
+            "Core<T, S> {",
+            "bounded offer dispatch: mp_resize requires the growth receiver",
+        ),
+        (
+            "core/assembly/mp_resize.rs",
+            "prev_chunk.successor().stage(next);",
+            "core.tail_word().mp_finish_shared::<T, S>(); prev_chunk.successor().stage(next);",
+            "chunk successor dispatch: mp_resize",
+        ),
+        (
+            "sp_access/native/steps.rs",
+            "self.mp_install_epoch(ticket, window);",
+            "self.mp_install_epoch(ticket, ticket);",
+            "chunk successor dispatch: mp_install_won",
+        ),
+        (
+            "sp_access/native/steps.rs",
+            "self.mp_finish_resize()",
+            "self.mp_finish_resize(); self.mp_finish_resize()",
+            "chunk successor dispatch: mp_finish_won",
+        ),
+        (
+            "chunk.rs",
+            "self.state.publish_link::<C>();",
+            "self.state.store(LINK, Ordering::Relaxed)",
+            "chunk LINK handoff: link_slot",
+        ),
+        (
+            "chunk/successor/native.rs",
+            "let (value, Ghost(read)) = self.atomic.load(Ordering::Acquire, Tracked(view), Tracked(point));\n            proof {\n                assert(read.order == Ordering::Acquire);\n                assert(load_acquire(*point, before, view@, value, read.timestamp, read.message_view));\n                assert(read.timestamp == original.cell.stamp());\n                assert(value == original.cell.lease.pointer());\n                lease = staged.into_owned(*point, *view);",
+            "let (value, Ghost(read)) = self.atomic.load(Ordering::Relaxed, Tracked(view), Tracked(point));\n            proof {\n                assert(read.order == Ordering::Acquire);\n                assert(load_acquire(*point, before, view@, value, read.timestamp, read.message_view));\n                assert(read.timestamp == original.cell.stamp());\n                assert(value == original.cell.lease.pointer());\n                lease = staged.into_owned(*point, *view);",
+            "chunk successor follow",
+        ),
+        (
+            "chunk/successor/native.rs",
+            "let (value, Ghost(read)) = self.atomic.load(Ordering::Acquire, Tracked(view), Tracked(point));\n            proof {\n                assert(read.order == Ordering::Acquire);\n                assert(load_acquire(*point, before, view@, value, read.timestamp, read.message_view));\n                assert(read.timestamp == original.cell.stamp());\n                assert(value == original.cell.lease.pointer());\n                share = staged.into_share(*point, *view);",
+            "let (value, Ghost(read)) = self.atomic.load(Ordering::Relaxed, Tracked(view), Tracked(point));\n            proof {\n                assert(read.order == Ordering::Acquire);\n                assert(load_acquire(*point, before, view@, value, read.timestamp, read.message_view));\n                assert(read.timestamp == original.cell.stamp());\n                assert(value == original.cell.lease.pointer());\n                share = staged.into_share(*point, *view);",
+            "chunk successor follow_share",
+        ),
+        (
+            "core/assembly/slot_selection.rs",
+            "front_selection::observe(slot)",
+            "let _extra = front_selection::observe(slot); front_selection::observe(slot)",
+            "chunk successor dispatch: observe_head_slot",
+        ),
+        (
+            "core/assembly/slot_selection.rs",
+            "core.sc_advance_chunk_unified(chunk_ptr, head);",
+            "return Some(None);",
+            "chunk successor dispatch: sc_slot_select_step",
+        ),
+        (
+            "chunk/front_selection.rs",
+            "slot.ptr.claim_bounded::<CompactReadParts<T>, ()>()",
+            "slot.ptr.claim_bounded::<CompactReadParts<T>, ()>(); slot.ptr.claim_bounded::<CompactReadParts<T>, ()>()",
+            "checked slot state: select_front",
+        ),
+    ] {
+        let path = format!("euhedral-data-structures/src/queues/{file}");
+        let source = sources.iter().find(|source| source.path == path).unwrap();
+        assert!(cleanup_effect_problems(&path, &tokens(&source.text)).is_empty());
+        assert_eq!(source.text.matches(original).count(), 1);
+        let mutant = source.text.replacen(original, replacement, 1);
+        let problems = cleanup_effect_problems(&path, &tokens(&mutant));
+        assert_eq!(problems.len(), 1, "{file}: {problems:?}");
+        assert!(problems[0].1.contains(diagnostic), "{file}: {problems:?}");
+    }
+
+    let path = "euhedral-data-structures/src/queues/chunk/slot_link.rs";
+    let source = sources.iter().find(|source| source.path == path).unwrap();
+    let deposit = "state = deposit(shared.constant(), owners, writer, point, publication, claim);";
+    assert_eq!(source.text.matches(deposit).count(), 2);
+    for (start, _) in source.text.match_indices(deposit) {
+        let mut mutant = source.text.clone();
+        mutant.replace_range(start..start + deposit.len(), "");
+        assert!(
+            cleanup_effect_problems(path, &tokens(&mutant))
+                .iter()
+                .any(|(_, issue)| issue.contains("chunk LINK publication: publish_linked"))
+        );
+    }
+
+    let path = "euhedral-data-structures/src/queues/core/storage/boundary.rs";
+    let source = sources.iter().find(|source| source.path == path).unwrap();
+    let write_pointer = "self.write_chunk(next);";
+    let publish_head = "self.head.publish_boundary(head);";
+    assert_eq!(source.text.matches(write_pointer).count(), 1);
+    assert_eq!(source.text.matches(publish_head).count(), 1);
+    let reversed = source
+        .text
+        .replacen(write_pointer, "reversed_boundary_store();", 1)
+        .replacen(publish_head, write_pointer, 1)
+        .replacen("reversed_boundary_store();", publish_head, 1);
+    let problems = cleanup_effect_problems(path, &tokens(&reversed));
+    assert_eq!(problems.len(), 1, "{path}: {problems:?}");
+    assert!(
+        problems[0]
+            .1
+            .contains("consumer boundary: advance_chunk_boundary")
+    );
+}
+
+#[test]
+fn compact_slots_borrow_only_their_existing_words() {
+    let (_, _, sources) = read_workspace();
+    for (path, original, replacement, diagnostic) in [
+        (
+            "euhedral-weak-memory/src/atomic_weak/pointer/peek.rs",
+            "self.store(value, Ordering::Release, Tracked(view), Tracked(point))",
+            "self.store(value, Ordering::Relaxed, Tracked(view), Tracked(point))",
+            "compact peek publication must store once with Release",
+        ),
+        (
+            "euhedral-weak-memory/src/atomic_weak/pointer/peek.rs",
+            "self.store(value, Ordering::Release, Tracked(view), Tracked(&mut point))",
+            "self.store(value, Ordering::Relaxed, Tracked(view), Tracked(&mut point))",
+            "bounded compact peek publication must store once with Release",
+        ),
+        (
+            "euhedral-weak-memory/src/atomic_weak.rs",
+            "self.ato.get_mut()",
+            "panic!()",
+            "slot word access: word_for_drop",
+        ),
+        (
+            "euhedral-weak-memory/src/atomic_weak/pointer.rs",
+            "unsafe { &*self.atomic.as_ptr() }",
+            "panic!()",
+            "slot word access: borrow_word_for_peek",
+        ),
+        (
+            "euhedral-data-structures/src/queues/chunk/slot_link.rs",
+            "&self.atomic, marker, Tracked(point), Tracked(view), Tracked(staged)",
+            "&self.atomic, core::ptr::null_mut(), Tracked(point), Tracked(view), Tracked(staged)",
+            "checked slot tag dispatch: publish_link",
+        ),
+        (
+            "euhedral-data-structures/src/queues/chunk/slot_link.rs",
+            "\n        self.atomic.store_for_peek_in::<K, S, P, R>(value, Tracked(view), Tracked(invariant), Tracked(request))\n",
+            "\n        panic!()\n",
+            "bounded compact slot publication: release_for_peek_in",
+        ),
+        (
+            "euhedral-data-structures/src/queues/chunk/compact_payload.rs",
+            "let (raw, _lease, _seen) = native::encode(value);",
+            "let (raw, _lease, _seen) = panic!();",
+            "compact pointer storage: stage_payload",
+        ),
+        (
+            "euhedral-data-structures/src/queues/chunk/compact_payload/native.rs",
+            "core::ptr::from_ref(word).cast::<T>()",
+            "core::ptr::null::<T>()",
+            "compact pointer native boundary: borrow",
+        ),
+        (
+            "euhedral-data-structures/src/queues/chunk/compact_payload/native.rs",
+            "run_quietly(|| drop(unsafe { T::from_raw(raw) }));",
+            "run_quietly(|| {});",
+            "compact pointer native boundary: discard",
+        ),
+        (
+            "euhedral-data-structures/src/queues/chunk/compact_payload.rs",
+            "PointerTag::new(ptr::null_mut())",
+            "PointerTag::new(ptr::without_provenance_mut(2))",
+            "compact pointer storage: initialize_payload",
+        ),
+        (
+            "euhedral-data-structures/src/queues/chunk/compact_payload.rs",
+            "self.ptr.store(ptr::null_mut(), Ordering::Relaxed);",
+            "self.ptr.store(ptr::null_mut(), Ordering::Release);",
+            "compact pointer storage: take_payload",
+        ),
+        (
+            "euhedral-data-structures/src/queues/chunk/compact_payload.rs",
+            "raw.addr() != 0 && raw.addr() != LINK_ADDRESS {",
+            "raw.addr() != 0 {",
+            "compact pointer storage: drop_payload_if_full",
+        ),
+        (
+            "euhedral-core/src/frames/mod.rs",
+            "this.ptr.as_ptr().cast::<u8>()",
+            "panic!()",
+            "compact pointer conversions: into_raw",
+        ),
+        (
+            "euhedral-core/src/frames/mod.rs",
+            "raw: unsafe { FrameBox::from_raw(ptr) },",
+            "raw: panic!(),",
+            "compact pointer conversions: from_raw",
+        ),
+        (
+            "euhedral-core/src/frames/mod.rs",
+            "pub struct FrameBox {\n    ptr: NonNull<FrameHead>,",
+            "pub struct FrameBox {\n    ptr: Cell<NonNull<FrameHead>>,",
+            "compact pointer representation",
+        ),
+        (
+            "euhedral-core/src/frames/mod.rs",
+            "pub struct TypedFrame<F> {\n    raw: FrameBox,",
+            "pub struct TypedFrame<F> {\n    raw: Cell<FrameBox>,",
+            "compact pointer representation",
+        ),
+        (
+            "euhedral-data-structures/tests/unit/queues/chunk.rs",
+            "struct AlignedItem {\n    ptr: ptr::NonNull<AlignedInner>,",
+            "struct AlignedItem {\n    ptr: Cell<ptr::NonNull<AlignedInner>>,",
+            "compact pointer representation",
+        ),
+    ] {
+        let source = sources.iter().find(|source| source.path == path).unwrap();
+        assert!(cleanup_effect_problems(path, &tokens(&source.text)).is_empty());
+        assert_eq!(source.text.matches(original).count(), 1);
+        let mutant = source.text.replacen(original, replacement, 1);
+        let problems = cleanup_effect_problems(path, &tokens(&mutant));
+        assert_eq!(problems.len(), 1, "{path}: {problems:?}");
+        assert!(problems[0].1.contains(diagnostic), "{path}: {problems:?}");
+    }
+    let violations = cleanup_effect_problems(
+        "euhedral-data-structures/src/queues/foreign.rs",
+        &tokens("fn misuse(tag: &mut Tag) { tag.word_for_drop(); }"),
+    );
+    assert_eq!(violations.len(), 1);
+    assert!(violations[0].1.contains("unexpected use of word_for_drop"));
+    let violations = cleanup_effect_problems(
+        "euhedral-data-structures/src/queues/foreign.rs",
+        &tokens("unsafe impl CompactPointer for SharedCell {}"),
+    );
+    assert_eq!(violations.len(), 1);
+    assert!(
+        violations[0]
+            .1
+            .contains("compact pointer implementations must be audited")
+    );
+}
+
+#[test]
+fn sealed_link_evidence_uses_release_and_acquire_for_both_tags() {
+    let path = "euhedral-data-structures/src/queues/chunk/successor/native.rs";
+    let (_, _, sources) = read_workspace();
+    let source = &sources
+        .iter()
+        .find(|source| source.path == path)
+        .unwrap()
+        .text;
+    let check = |body: &str| cleanup_effect_problems(path, &tokens(body));
+    assert!(check(source).is_empty());
+    for method in [
+        "publish_byte_link",
+        "observe_byte_link",
+        "publish_pointer_link",
+    ] {
+        let receiver = format!("fn {method}<T>(tag: &");
+        let changed = source.replacen(&receiver, &format!("{receiver}Other"), 1);
+        assert!(
+            check(&changed)
+                .iter()
+                .any(|(_, issue)| issue.contains(method))
+        );
+    }
+    for operation in [
+        "tag.store(LINK, Ordering::Release, Tracked(view), Tracked(point))",
+        "tag.store(marker, Ordering::Release, Tracked(view), Tracked(point))",
+        "tag.load(Ordering::Acquire, Tracked(view), Tracked(point))",
+    ] {
+        let twice = source.replacen(operation, &format!("{operation}; {operation}"), 1);
+        assert_ne!(twice, *source);
+        assert!(!check(&twice).is_empty());
+        assert!(
+            proven_problems(path, &tokens(&twice), false, true, None)
+                .iter()
+                .any(|(_, issue)| issue.contains("verifier::atomic"))
+        );
+    }
+    let read = "tag.load(Ordering::Acquire";
+    let reads: Vec<_> = source.match_indices(read).collect();
+    assert_eq!(reads.len(), 2);
+    for ((start, _), method) in reads
+        .into_iter()
+        .zip(["observe_byte_link", "observe_pointer_link"])
+    {
+        let mut mutant = source.clone();
+        mutant.replace_range(start..start + read.len(), "tag.load(Ordering::Relaxed");
+        let problems = check(&mutant);
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert!(problems[0].1.contains(method), "{problems:?}");
+    }
+    for (original, replacement, method) in [
+        (
+            "tag.store(LINK, Ordering::Release",
+            "tag.store(LINK, Ordering::Relaxed",
+            "publish_byte_link",
+        ),
+        (
+            "tag.store(marker, Ordering::Release",
+            "tag.store(marker, Ordering::Relaxed",
+            "publish_pointer_link",
+        ),
+    ] {
+        assert_eq!(source.matches(original).count(), 1);
+        let problems = check(&source.replacen(original, replacement, 1));
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert!(problems[0].1.contains(method), "{problems:?}");
+    }
+}
+
+#[test]
+fn a_bounded_tagged_slot_initializes_before_releasing_full() {
+    let (_, _, sources) = read_workspace();
+    for (file, original, replacement, expected) in [
+        (
+            "slot_link/tagged_release.rs",
+            "self.atomic.store(FULL, Ordering::Release, Tracked(view), Tracked(&mut point))",
+            "self.atomic.store(FULL, Ordering::Relaxed, Tracked(view), Tracked(&mut point))",
+            "bounded tagged slot must publish FULL once with Release",
+        ),
+        (
+            "tagged_payload/bounded_release.rs",
+            "self.value.put(value);",
+            "panic!();",
+            "bounded tagged payload must initialize the original value cell before publication",
+        ),
+    ] {
+        let path = format!("euhedral-data-structures/src/queues/chunk/{file}");
+        let source = &sources
+            .iter()
+            .find(|source| source.path == path)
+            .unwrap()
+            .text;
+        assert!(cleanup_effect_problems(&path, &tokens(source)).is_empty());
+        assert_eq!(source.matches(original).count(), 1);
+        let mutant = source.replacen(original, replacement, 1);
+        let problems = cleanup_effect_problems(&path, &tokens(&mutant));
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert_eq!(problems[0].1, expected);
+    }
+}
+
+#[test]
+fn bounded_publication_requires_the_native_callers_slot_and_tail_ownership() {
+    let (_, _, sources) = read_workspace();
+    for (file, method) in [
+        (
+            "chunk/compact_payload/bounded_release.rs",
+            "publish_bounded_payload",
+        ),
+        (
+            "chunk/tagged_payload/bounded_release.rs",
+            "publish_bounded_payload",
+        ),
+        ("chunk/slot_link/tagged_release.rs", "release_bounded_tag"),
+        ("core/assembly/bounded_loan.rs", "commit_bounded_tail"),
+        (
+            "sp_access/native/bounded_tail.rs",
+            "sp_publish_bounded_tail",
+        ),
+    ] {
+        let path = format!("euhedral-data-structures/src/queues/{file}");
+        let source = sources.iter().find(|source| source.path == path).unwrap();
+        let header = format!("unsafe fn {method}");
+        assert!(cleanup_effect_problems(&path, &tokens(&source.text)).is_empty());
+        assert_eq!(source.text.matches(&header).count(), 1, "{file}");
+        let mutant = source.text.replace(&header, &format!("fn {method}"));
+        let problems = cleanup_effect_problems(&path, &tokens(&mutant));
+        assert!(
+            problems
+                .iter()
+                .any(|(_, problem)| problem
+                    == &format!("bounded publication: {method} must be unsafe")),
+            "{file}: {problems:?}",
+        );
+    }
+}
+
+#[test]
+fn the_bounded_head_is_sampled_once_with_relaxed() {
+    let (_, _, sources) = read_workspace();
+    let path = "euhedral-data-structures/src/queues/sp_access/native/bounded_head.rs";
+    let source = &sources
+        .iter()
+        .find(|source| source.path == path)
+        .unwrap()
+        .text;
+    let load = "(self.0).load(Ordering::Relaxed, Tracked(view), Tracked(&parts.0))";
+    assert!(cleanup_effect_problems(path, &tokens(source)).is_empty());
+    assert_eq!(source.matches(load).count(), 1);
+    for mutant in [
+        source.replacen(load, &load.replace("Relaxed", "Acquire"), 1),
+        source.replacen(load, &format!("{load}; {load}"), 1),
+    ] {
+        let problems = cleanup_effect_problems(path, &tokens(&mutant));
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert_eq!(problems[0].1, "bounded head must sample once with Relaxed");
+    }
+}
+
+#[test]
+fn the_bounded_head_is_published_once_with_release() {
+    let (_, _, sources) = read_workspace();
+    let path = "euhedral-data-structures/src/queues/sp_access/native/bounded_head/commit.rs";
+    let source = &sources
+        .iter()
+        .find(|source| source.path == path)
+        .unwrap()
+        .text;
+    let release = "self.release_head_word(value, Tracked(view), Tracked(&mut window.head.point))";
+    assert!(cleanup_effect_problems(path, &tokens(source)).is_empty());
+    assert_eq!(source.matches(release).count(), 1);
+    for mutant in [
+        source.replacen(release, "Ghost(write)", 1),
+        source.replacen(release, &format!("{release}; {release}"), 1),
+        source.replacen(
+            release,
+            &format!("self.0.store(value, Ordering::Release, Tracked(view), Tracked(&mut window.head.point)); {release}"),
+            1,
+        ),
+        source.replacen(
+            release,
+            &format!("self.0.load(Ordering::Relaxed, Tracked(view), Tracked(&window.head.point)); {release}"),
+            1,
+        ),
+    ] {
+        assert_ne!(&mutant, source, "the caller control must change the source");
+        let problems = cleanup_effect_problems(path, &tokens(&mutant));
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert_eq!(problems[0].1, "bounded head must publish once with Release");
+    }
+}
+
+#[test]
+fn the_bounded_tail_is_published_once_with_release() {
+    let (_, _, sources) = read_workspace();
+    let path = "euhedral-data-structures/src/queues/sp_access/native/bounded_tail.rs";
+    let source = &sources
+        .iter()
+        .find(|source| source.path == path)
+        .unwrap()
+        .text;
+    let release = "(self.0).store(value, Ordering::Release, Tracked(view), Tracked(window.tickets.tail.tracked_borrow_mut()))";
+    assert!(cleanup_effect_problems(path, &tokens(source)).is_empty());
+    assert_eq!(source.matches(release).count(), 1);
+    for mutant in [
+        source.replacen(
+            "(self.0).store(value, Ordering::Release",
+            "(self.0).store(value, Ordering::Relaxed",
+            1,
+        ),
+        source.replacen(release, &format!("{release}; {release}"), 1),
+    ] {
+        let problems = cleanup_effect_problems(path, &tokens(&mutant));
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert!(
+            problems[0]
+                .1
+                .contains("bounded tail must publish once with Release")
+        );
+    }
+}
+
+#[test]
+fn producer_credit_uses_the_same_head_acquire_and_relaxed_epoch_store() {
+    let (_, _, sources) = read_workspace();
+    for (file, changes) in [
+        (
+            "native.rs",
+            [
+                (
+                    "load(Ordering::Acquire, Tracked($view)",
+                    "load(Ordering::Relaxed, Tracked($view)",
+                ),
+                (
+                    "store($value, Ordering::Relaxed",
+                    "store($value, Ordering::Release",
+                ),
+            ],
+        ),
+        (
+            "native/bounded_refresh.rs",
+            [
+                (
+                    "read_credit_head!(self, view, &head.point)",
+                    "read_credit_word!(self, view, &head.point)",
+                ),
+                ("&mut window.tickets.epoch)", "&mut window.tickets.tail)"),
+            ],
+        ),
+    ] {
+        let path = format!("euhedral-data-structures/src/queues/sp_access/{file}");
+        let source = &sources
+            .iter()
+            .find(|source| source.path == path)
+            .unwrap()
+            .text;
+        assert!(cleanup_effect_problems(&path, &tokens(source)).is_empty());
+        for (original, changed) in changes {
+            assert_eq!(source.matches(original).count(), 1);
+            let mutant = source.replacen(original, changed, 1);
+            let problems = cleanup_effect_problems(&path, &tokens(&mutant));
+            assert_eq!(problems.len(), 1, "{problems:?}");
+            assert!(problems[0].1.contains("queue credit"), "{problems:?}");
+        }
+    }
+
+    let path = "euhedral-data-structures/src/queues/sp_access/native.rs";
+    let source = &sources
+        .iter()
+        .find(|source| source.path == path)
+        .unwrap()
+        .text;
+    let disabled = source.replacen(
+        "macro_rules! read_credit_head",
+        "#[cfg(any())] macro_rules! read_credit_head",
+        1,
+    );
+    let problems = cleanup_effect_problems(path, &tokens(&disabled));
+    assert_eq!(problems.len(), 1, "{problems:?}");
+    assert!(problems[0].1.contains("read_credit_head"), "{problems:?}");
+}
+
+#[test]
+fn a_producer_can_acquire_the_head_view_from_a_resize_epoch() {
+    let (_, _, sources) = read_workspace();
+    for (file, access, weakened, operation) in [
+        (
+            "resize.rs",
+            "atomic.store(epoch, Ordering::Release",
+            "atomic.store(epoch, Ordering::Relaxed",
+            "mp_install_epoch",
+        ),
+        (
+            "multi_producer.rs",
+            "atomic.load(Ordering::Acquire",
+            "atomic.load(Ordering::Relaxed",
+            "mp_observe",
+        ),
+    ] {
+        let path = format!("euhedral-data-structures/src/queues/sp_access/native/{file}");
+        let source = &sources
+            .iter()
+            .find(|source| source.path == path)
+            .unwrap()
+            .text;
+        assert!(cleanup_effect_problems(&path, &tokens(source)).is_empty());
+        assert_eq!(source.matches(access).count(), 1);
+        let mutant = source.replacen(access, weakened, 1);
+        let problems = cleanup_effect_problems(&path, &tokens(&mutant));
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert!(problems[0].1.contains(operation), "{problems:?}");
+    }
+}
+
+#[test]
+fn teardown_only_gates_the_decreasing_loop_specification() {
+    let path = "euhedral-data-structures/src/queues/chunk/ring.rs";
+    let ring = "impl<T> Ring<T> { fn destroy() {
+        #[cfg_attr(verus_keep_ghost, verus_spec(invariant at <= tail, decreases snapshot.end() - ticket))]
+        while at != tail {}
+    } }";
+    let check = |source: &str| proven_problems(path, &tokens(source), false, true, None);
+    assert!(check(ring).is_empty());
+    for changed in [
+        ring.replace("fn destroy", "fn push"),
+        ring.replace("while at != tail", "if at != tail"),
+        ring.replace("cfg_attr(verus_keep_ghost,", "cfg_attr(any(),"),
+        ring.replace("ticket))]", "ticket), inline)]"),
+        ring.replace("snapshot.end() - ticket", "ticket"),
+    ] {
+        assert!(
+            check(&changed)
+                .iter()
+                .any(|(_, problem)| problem.contains("build switch"))
+        );
     }
 }
 
@@ -1698,6 +3092,9 @@ fn a_proven_file_outside_the_exempt_folder_names_only_listed_vstd_paths() {
         "use vstd::invariant::*;\n",
         "use vstd;\n",
         "use vstd::resource::frac::*;\n",
+        "use vstd::resource::frac_opt::*;\n",
+        "use vstd::resource::frac_opt::Empty;\n",
+        "use vstd::resource::storage_protocol::StorageResource;\n",
         "use vstd::seq_lib::lemma_seq_skip_contains;\n",
         "use vstd::std_specs::cmp::ExPartialEq;\n",
         "use vstd::std_specs::iter::ExDoubleEndedIterator;\n",
@@ -1707,6 +3104,7 @@ fn a_proven_file_outside_the_exempt_folder_names_only_listed_vstd_paths() {
         assert!(names(&proven_file(body), "vstd name"), "{body}");
     }
     let listed = "use vstd::prelude::*;\nuse vstd::invariant::InvariantPredicate;\n\
+                  use vstd::resource::frac_opt::Frac;\n\
                   type K = vstd::tokens::InstanceId;\n";
     assert_eq!(proven_file(listed), Vec::<String>::new());
     let listed_for_list = "use vstd::resource::frac::FracGhost;\n\
@@ -1765,6 +3163,78 @@ fn a_proven_file_only_verus_compiles_holds_spec_and_proof_code_only() {
         "{problems:?}"
     );
     assert_eq!(problems.len(), 2, "{problems:?}");
+}
+
+#[test]
+fn the_public_slot_dispatch_preserves_its_single_acquire() {
+    let (_, _, sources) = read_workspace();
+    let cases = [
+        (
+            "chunk.rs",
+            "front_selection::observe(self)",
+            "proof_decl! { return EMPTY; } front_selection::observe(self)",
+            "chunk LINK handoff: state",
+        ),
+        (
+            "chunk/slot_link/bounded_consumer.rs",
+            "self.atomic.load(Ordering::Acquire, Tracked(view), Tracked(point))",
+            "self.atomic.load(Ordering::Relaxed, Tracked(view), Tracked(point))",
+            "bounded slot state must read its selected word once with Acquire",
+        ),
+        (
+            "chunk/slot_link/bounded_consumer.rs",
+            "self.atomic.load(Ordering::Acquire, Tracked(view), Tracked(point))",
+            "{ self.atomic.load(Ordering::Acquire, Tracked(view), Tracked(point)); self.atomic.load(Ordering::Acquire, Tracked(view), Tracked(point)) }",
+            "bounded slot state must read its selected word once with Acquire",
+        ),
+        (
+            "chunk/slot_link/bounded_consumer.rs",
+            "self.atomic.load(Ordering::Acquire, Tracked(view), Tracked(point))",
+            "{ core::sync::atomic::fence(Ordering::SeqCst); self.atomic.load(Ordering::Acquire, Tracked(view), Tracked(point)) }",
+            "bounded slot state must read its selected word once with Acquire",
+        ),
+        (
+            "chunk/slot_link/bounded_consumer.rs",
+            "self.atomic.load(Ordering::Acquire, Tracked(view), Tracked(point))",
+            "{ self.atomic.fetch_add(0, Ordering::Acquire); self.atomic.load(Ordering::Acquire, Tracked(view), Tracked(point)) }",
+            "bounded slot state must read its selected word once with Acquire",
+        ),
+    ];
+    for (file, original, replacement, diagnostic) in cases {
+        let path = format!("euhedral-data-structures/src/queues/{file}");
+        let source = sources.iter().find(|source| source.path == path).unwrap();
+        assert!(cleanup_effect_problems(&path, &tokens(&source.text)).is_empty());
+        let sites = source.text.match_indices(original).collect::<Vec<_>>();
+        assert_eq!(sites.len(), 1);
+        for (position, _) in sites {
+            let mut mutant = source.text.clone();
+            mutant.replace_range(position..position + original.len(), replacement);
+            let problems = cleanup_effect_problems(&path, &tokens(&mutant));
+            assert_eq!(problems.len(), 1, "{file}: {problems:?}");
+            assert!(problems[0].1.contains(diagnostic), "{file}: {problems:?}");
+        }
+    }
+    let chunk_path = "euhedral-data-structures/src/queues/chunk.rs";
+    let chunk = sources
+        .iter()
+        .find(|source| source.path == chunk_path)
+        .unwrap();
+    for empty_impl in [
+        "impl<T> SlotStorage<T> for TaggedSlot<T> {}",
+        "impl<T: CompactPointer> SlotStorage<T> for PointerSlot<T> {}",
+    ] {
+        assert_eq!(chunk.text.matches(empty_impl).count(), 1);
+        let override_state = empty_impl.replace("{}", "{ fn state(&self) -> u8 { EMPTY } }");
+        let mutant = chunk.text.replacen(empty_impl, &override_state, 1);
+        let problems = cleanup_effect_problems(chunk_path, &tokens(&mutant));
+        assert_eq!(problems.len(), 1, "{empty_impl}: {problems:?}");
+        assert!(
+            problems[0]
+                .1
+                .contains("must inherit the checked SlotStorage defaults"),
+            "{empty_impl}: {problems:?}"
+        );
+    }
 }
 
 #[test]
@@ -1831,6 +3301,530 @@ fn a_file_list_changes_with_a_trusted_file_or_a_label() {
     assert_ne!(base, list(&[("src/lib.rs", &edited)]));
     assert_ne!(base, list(&[("src/lib.rs", &proven)]));
     assert!(list(&[("src/lib.rs", "pub fn f() {}\n")]).is_empty());
+}
+
+#[test]
+fn compact_conversion_audit_requires_the_item_visible_in_place_and_at_recovery() {
+    let (_, _, sources) = read_workspace();
+    let declaration = &sources
+        .iter()
+        .find(|source| source.path == COMPACT_POINTER_SOURCE)
+        .unwrap()
+        .text;
+    assert!(compact_pointer_contract_is_recorded(declaration));
+    for weakening in [
+        declaration.replace(
+            "Each conversion preserves the logical item",
+            "Each conversion preserves the pointer",
+        ),
+        declaration.replace("before `from_raw` runs", "after `from_raw` runs"),
+        declaration.replace(
+            "any changes made through permitted shared access",
+            "the state before shared access",
+        ),
+    ] {
+        assert_ne!(weakening, *declaration);
+        assert!(!compact_pointer_contract_is_recorded(&weakening));
+    }
+
+    let path = "euhedral-data-structures/tests/unit/queues/chunk.rs";
+    let implementation = &sources
+        .iter()
+        .find(|source| source.path == path)
+        .unwrap()
+        .text;
+    for (method, original, changed) in [
+        (
+            "into_raw",
+            "let this = std::mem::ManuallyDrop::new(self);",
+            "let this = std::mem::ManuallyDrop::new(self); unsafe { this.ptr.as_ref() }.id.set(0);",
+        ),
+        (
+            "from_raw",
+            "ptr: unsafe { ptr::NonNull::new_unchecked(ptr.cast::<AlignedInner>()) },",
+            "ptr: unsafe { (*ptr.cast::<AlignedInner>()).id.set(0); ptr::NonNull::new_unchecked(ptr.cast::<AlignedInner>()) },",
+        ),
+    ] {
+        assert_eq!(implementation.matches(original).count(), 1);
+        let mutant = implementation.replace(original, changed);
+        assert!(
+            cleanup_effect_problems(path, &tokens(&mutant))
+                .iter()
+                .any(|(_, problem)| problem
+                    .contains(&format!("compact pointer conversions: {method}")))
+        );
+    }
+}
+
+#[test]
+fn tagged_payload_audit_keeps_the_real_storage_and_in_place_drop() {
+    let (_, _, sources) = read_workspace();
+    for (file, before, after, expected) in [
+        (
+            "chunk.rs",
+            "self.publish_payload(value);",
+            "drop(value);",
+            "tagged payload dispatch: publish",
+        ),
+        (
+            "chunk.rs",
+            "self.take_payload()",
+            "panic!()",
+            "tagged payload dispatch: take",
+        ),
+        (
+            "chunk/tagged_payload.rs",
+            "ByteTag::new(EMPTY)",
+            "ByteTag::new(FULL)",
+            "tagged payload storage: initialize_payload",
+        ),
+        (
+            "chunk/tagged_payload.rs",
+            "self.state.publish_tag(Tracked(tag), Tracked(view))",
+            "self.state.store(FULL, Ordering::Relaxed);",
+            "tagged payload storage: publish_payload",
+        ),
+        (
+            "chunk/tagged_payload.rs",
+            "self.state.store(EMPTY, Ordering::Relaxed);",
+            "self.state.store(FULL, Ordering::Relaxed);",
+            "tagged payload storage: take_payload",
+        ),
+        (
+            "chunk/tagged_payload.rs",
+            "PhantomData<*const ()>",
+            "PhantomData<T>",
+            "tagged payload storage: keep the non-Sync zero-sized marker",
+        ),
+        (
+            "chunk/tagged_payload.rs",
+            "PhantomData<*const ()>",
+            "PhantomData<*mut T>",
+            "tagged payload storage: keep the non-Sync zero-sized marker",
+        ),
+        (
+            "chunk/tagged_payload.rs",
+            "unsafe impl<T: Send> Send for TaggedPayload<T>",
+            "unsafe impl<T> Send for TaggedPayload<T>",
+            "tagged payload storage: keep the non-Sync zero-sized marker",
+        ),
+        (
+            "chunk/tagged_payload.rs",
+            "unsafe impl<T: Send> Send for TaggedPayload<T> {}",
+            "unsafe impl<T: Send> Send for TaggedPayload<T> {} unsafe impl<T> Sync for TaggedPayload<T> {}",
+            "tagged payload storage: do not widen unsafe trait declarations",
+        ),
+        (
+            "chunk/tagged_payload.rs",
+            "*state = EMPTY;",
+            "*state = FULL;",
+            "tagged payload storage: drop_payload_if_full",
+        ),
+        (
+            "chunk/tagged_payload/drop.rs",
+            "run_quietly(|| unsafe { core::ptr::drop_in_place(value) });",
+            "let _ = value;",
+            "tagged payload cleanup: drop_in_place",
+        ),
+    ] {
+        let path = format!("euhedral-data-structures/src/queues/{file}");
+        let source = sources.iter().find(|source| source.path == path).unwrap();
+        assert!(cleanup_effect_problems(&path, &tokens(&source.text)).is_empty());
+        let mutant = if file == "chunk.rs" {
+            let tagged = "impl<T> SlotOps<T> for TaggedSlot<T> {";
+            let compact = "impl<T: CompactPointer> SlotOps<T> for PointerSlot<T> {";
+            let (prefix, payloads) = source.text.split_once(tagged).unwrap();
+            let (tagged_dispatch, compact_dispatch) = payloads.split_once(compact).unwrap();
+            assert_eq!(tagged_dispatch.matches(before).count(), 1, "{file}");
+            assert_eq!(compact_dispatch.matches(before).count(), 1, "{file}");
+            let mutant = format!(
+                "{prefix}{tagged}{}{compact}{compact_dispatch}",
+                tagged_dispatch.replace(before, after),
+            );
+            assert_eq!(mutant.split_once(compact).unwrap().1, compact_dispatch);
+            mutant
+        } else {
+            assert_eq!(source.text.matches(before).count(), 1, "{file}");
+            source.text.replace(before, after)
+        };
+        let violations = cleanup_effect_problems(&path, &tokens(&mutant));
+        assert!(
+            violations
+                .iter()
+                .any(|(_, problem)| problem.contains(expected)),
+            "{file}: {violations:?}"
+        );
+    }
+}
+
+#[test]
+fn the_tagged_objective_guard_belongs_to_the_pinned_native_source() {
+    let (_, _, sources) = read_workspace();
+    let path = "euhedral-data-structures/src/queues/chunk/tagged_payload.rs";
+    let native = "euhedral-data-structures/src/queues/chunk/tagged_payload/drop.rs";
+    let source_at = |path: &str| {
+        &sources
+            .iter()
+            .find(|source| source.path == path)
+            .unwrap()
+            .text
+    };
+    let (_, probe) = source_at(native)
+        .rsplit_once("\n#[cfg(verus_keep_ghost)]\n")
+        .unwrap();
+    let check = |text: &str| proven_problems(path, &tokens(text), false, true, None);
+    assert!(check(source_at(path)).is_empty());
+    let moved = format!("{}\n#[cfg(verus_keep_ghost)]\n{probe}", source_at(path));
+    assert!(
+        check(&moved)
+            .iter()
+            .any(|(_, problem)| problem.contains("Verus-only code"))
+    );
+}
+
+#[test]
+fn queue_cursor_permissions_remain_scoped_to_the_checked_fields() {
+    const CURSOR: &str = "euhedral-data-structures/src/queues/core/storage.rs";
+    const FOREIGN: &str = "euhedral-data-structures/src/queues/core/foreign.rs";
+    for use_clause in [
+        "use vstd::cell::pcell::PCell;",
+        "use vstd::cell::pcell::PointsTo;",
+    ] {
+        let imported = tokens(use_clause);
+        assert!(proven_problems(CURSOR, &imported, false, true, None).is_empty());
+        let elsewhere = proven_problems(FOREIGN, &imported, false, true, None);
+        assert!(
+            elsewhere
+                .iter()
+                .any(|(_, problem)| problem.contains("vstd name"))
+        );
+    }
+    let other_cell = tokens("use vstd::cell::pcell_maybe_uninit::PCell;");
+    assert!(
+        proven_problems(CURSOR, &other_cell, false, true, None)
+            .iter()
+            .any(|(_, problem)| problem.contains("vstd name"))
+    );
+
+    const TAGGED: &str = "euhedral-data-structures/src/queues/chunk/tagged_payload.rs";
+    for use_clause in [
+        "use vstd::cell::pcell_maybe_uninit::PCell;",
+        "use vstd::cell::pcell_maybe_uninit::PointsTo;",
+    ] {
+        let imported = tokens(use_clause);
+        assert!(proven_problems(TAGGED, &imported, false, true, None).is_empty());
+        for elsewhere in [CURSOR, FOREIGN] {
+            assert!(
+                proven_problems(elsewhere, &imported, false, true, None)
+                    .iter()
+                    .any(|(_, problem)| problem.contains("vstd name"))
+            );
+        }
+    }
+
+    let (_, _, sources) = read_workspace();
+    let cursor = sources.iter().find(|source| source.path == CURSOR).unwrap();
+    assert!(cleanup_effect_problems(CURSOR, &tokens(&cursor.text)).is_empty());
+    for (before, after, diagnostic) in [
+        (
+            "self.head_chunk.write(Tracked(permission), pointer)",
+            "self.head_chunk.write(Tracked(permission), std::ptr::null_mut())",
+            "consumer cursor: write_chunk",
+        ),
+        (
+            "self.tail_chunk.load(Ordering::Relaxed, Tracked(view), Tracked(points))",
+            "self.tail_chunk.load(Ordering::Acquire, Tracked(view), Tracked(points))",
+            "producer cursor: read_chunk",
+        ),
+        (
+            "self.waiting_for_entry.borrow_mut(Tracked(permission))",
+            "self.waiting_for_entry.borrow(Tracked(permission))",
+            "producer cursor: waiting",
+        ),
+    ] {
+        assert_eq!(cursor.text.matches(before).count(), 1);
+        let mutant = cursor.text.replacen(before, after, 1);
+        let problems = cleanup_effect_problems(CURSOR, &tokens(&mutant));
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert!(problems[0].1.contains(diagnostic), "{problems:?}");
+    }
+}
+
+#[test]
+fn queue_boxed_storage_transfers_owned_elements_in_order() {
+    const PATH: &str = "euhedral-data-structures/src/queues/chunk/boxed_storage.rs";
+    let (_, _, sources) = read_workspace();
+    let source = sources.iter().find(|source| source.path == PATH).unwrap();
+    let check = |source: &str| cleanup_effect_problems(PATH, &tokens(source));
+    assert!(check(&source.text).is_empty());
+    let missing_guard = source
+        .text
+        .replacen("const _: () = assert!(EMPTY == 0);", "", 1);
+    assert_ne!(source.text, missing_guard);
+    assert!(
+        check(&missing_guard)
+            .iter()
+            .any(|(_, issue)| issue.contains("EMPTY == 0"))
+    );
+    for (original, mutation, method) in [
+        (
+            "Box::<[TaggedSlot<T>]>::new_zeroed_slice(len).assume_init()",
+            "Box::<[TaggedSlot<T>]>::new_uninit_slice(len).assume_init()",
+            "alloc_zeroed_tagged_slots",
+        ),
+        (
+            "Box::<[PointerSlot<T>]>::new_zeroed_slice(len).assume_init()",
+            "Box::<[PointerSlot<T>]>::new_uninit_slice(len).assume_init()",
+            "alloc_zeroed_compact_slots",
+        ),
+        (
+            "cells.into_boxed_slice()",
+            "drop(cells); Box::new([])",
+            "box_recycler_cells",
+        ),
+    ] {
+        let (prefix, body) = source.text.split_once(&format!("fn {method}<")).unwrap();
+        let altered = format!(
+            "{prefix}fn {method}<{}",
+            body.replacen(original, mutation, 1)
+        );
+        assert_ne!(source.text, altered);
+        assert!(
+            check(&altered)
+                .iter()
+                .any(|(_, issue)| issue.contains(method))
+        );
+    }
+}
+
+#[test]
+fn queue_raw_chunk_ownership_uses_one_box_conversion_and_a_shared_borrow() {
+    const BORROW: &str = "euhedral-data-structures/src/queues/chunk/raw_owner.rs";
+    const NATIVE: &str = "euhedral-data-structures/src/queues/chunk/raw_owner/native.rs";
+    const OTHER: &str = "euhedral-data-structures/src/queues/chunk/assembly.rs";
+    let (_, _, sources) = read_workspace();
+    let source = sources.iter().find(|source| source.path == NATIVE).unwrap();
+    let check = |text: &str| cleanup_effect_problems(NATIVE, &tokens(text));
+    assert!(check(&source.text).is_empty());
+    let duplicate = source
+        .text
+        .replace("Box::into_raw(owned)", "Box::into_raw(Box::new(*owned))");
+    assert_ne!(source.text, duplicate);
+    assert!(
+        check(&duplicate)
+            .iter()
+            .any(|(_, issue)| issue.contains("queue raw chunk ownership"))
+    );
+
+    let check_path = |path, name| {
+        let code = format!("use vstd::raw_ptr::{name};");
+        proven_problems(path, &tokens(&code), false, true, None)
+    };
+    assert!(check_path(BORROW, "ptr_ref").is_empty());
+    assert!(!check_path(BORROW, "ptr_mut_ref").is_empty());
+    assert!(!check_path(OTHER, "ptr_ref").is_empty());
+    assert!(!check_path(OTHER, "PointsTo").is_empty());
+}
+
+#[test]
+fn queue_cleanup_keeps_owning_arc_dispatch_and_native_recovery() {
+    const HANDLE_ASSEMBLY: &str =
+        "euhedral-data-structures/src/queues/queue/role_types/handle_assembly.rs";
+    const CHUNK: &str = "euhedral-data-structures/src/queues/chunk/trusted_drop.rs";
+    const SCAN: &str = "euhedral-data-structures/src/queues/chunk/assembly/retirement.rs";
+    const LEAF: &str = "euhedral-data-structures/src/queues/chunk/retirement/slots.rs";
+    const CORE_DROP: &str = "euhedral-data-structures/src/queues/core/trusted_drop.rs";
+    const RECOVERY: &str = "euhedral-data-structures/src/queues/chunk/raw_owner.rs";
+    let (_, _, sources) = read_workspace();
+    for (path, before, after, diagnostic) in [
+        (
+            HANDLE_ASSEMBLY,
+            "core: Arc::new(core)",
+            "core: another_owner(core)",
+            "queue owning Arc construction",
+        ),
+        (
+            HANDLE_ASSEMBLY,
+            "checkout: verus_exec_expr! { Tracked(Some(access)) },",
+            "checkout: verus_exec_expr! { Tracked(None) },",
+            "queue owning Arc construction",
+        ),
+        (
+            HANDLE_ASSEMBLY,
+            "let _published = verus_exec_expr! { Core::register_arc(&queue.core, Tracked(pending)) };",
+            "",
+            "queue owning Arc construction",
+        ),
+        (
+            "euhedral-data-structures/src/queues/core/assembly/arc_adoption.rs",
+            "phase.0.update(&mut adopted, true);",
+            "",
+            "queue owning Arc adoption",
+        ),
+        (
+            CORE_DROP,
+            ".set_max_consume_batch(batch);",
+            ".replace_core(batch);",
+            "queue owning Arc configuration",
+        ),
+        (
+            "euhedral-data-structures/src/queues/queue/mpmc.rs",
+            "set_unique_core_max_consume_batch(&mut core, batch);",
+            "replace_core(&mut core, batch);",
+            "queue owning Arc configuration",
+        ),
+        (
+            CORE_DROP,
+            "use std::sync::Arc;",
+            "use std::sync::Arc; fn extra(owner: &mut Arc<Core>) { Arc::get_mut(owner); }",
+            "queue owning Arc must retain its Core",
+        ),
+        (
+            "euhedral-data-structures/src/queues/queue/mpmc.rs",
+            "use vstd::prelude::*;",
+            "use vstd::prelude::*; fn extra(owner: &mut std::sync::Arc<Core>) { std::sync::Arc::get_mut(owner); }",
+            "queue owning Arc must retain its Core",
+        ),
+        (
+            "euhedral-data-structures/src/queues/queue.rs",
+            "mod spsc;",
+            "mod spsc; fn detach(owner: Arc<Core>) { Arc::try_unwrap(owner); }",
+            "queue owning Arc must retain its Core",
+        ),
+        (
+            "euhedral-data-structures/src/queues/queue/mpmc.rs",
+            "use vstd::prelude::*;",
+            "use vstd::prelude::*; fn retire(owner: std::sync::Arc<Core>) { std::sync::Arc::<_>::try_unwrap(owner); }",
+            "queue owning Arc must retain its Core",
+        ),
+        (
+            "euhedral-data-structures/src/queues/queue/mpmc.rs",
+            "use vstd::prelude::*;",
+            "use vstd::prelude::*; use std::sync::Arc as Owner;
+             fn retire(owner: Owner<Core>) { Owner::into_inner(owner); }",
+            "queue owning Arc must retain its Core",
+        ),
+        (
+            "euhedral-data-structures/src/queues/queue/mpmc.rs",
+            "use vstd::prelude::*;",
+            "use vstd::prelude::*; fn retire(owner: std::sync::Arc<Core>) { <std::sync::Arc<_>>::into_inner(owner); }",
+            "queue owning Arc must retain its Core",
+        ),
+        (
+            CHUNK,
+            "self.drop_slots();",
+            "",
+            "chunk slot scan belongs to Chunk::drop",
+        ),
+        (
+            CHUNK,
+            "self.drop_slots();",
+            "self.drop_slots(); self.drop_slots();",
+            "chunk slot scan belongs to Chunk::drop",
+        ),
+        (
+            CHUNK,
+            "slice.iter_mut()",
+            "slice[..0].iter_mut()",
+            "chunk slice iterator forwarding",
+        ),
+        (
+            CHUNK,
+            "iter.next()",
+            "None",
+            "chunk slice iterator forwarding",
+        ),
+        (
+            SCAN,
+            "fn drop_slots(&mut self)",
+            "async fn drop_slots(&mut self)",
+            "chunk slot scan: drop_slots",
+        ),
+        (
+            SCAN,
+            "S::drop_terminal_slice(remaining, sealed::key(), Tracked(state), Tracked(view))",
+            "Tracked(Map::tracked_empty())",
+            "chunk slot scan: drop_slots",
+        ),
+        (
+            LEAF,
+            "drop_tagged_terminal(slot);",
+            "proof_decl! { break; } drop_tagged_terminal(slot);",
+            "chunk slot scan: typed slice drop",
+        ),
+        (
+            LEAF,
+            "drop_tagged_terminal(slot);",
+            "break;",
+            "chunk slot scan: typed slice drop",
+        ),
+        (
+            LEAF,
+            "drop_compact_terminal(slot);",
+            "drop_compact_terminal(slot); drop_again();",
+            "chunk slot scan: typed slice drop",
+        ),
+        (
+            LEAF,
+            "slot.drop_payload_if_full();",
+            "",
+            "chunk slot scan must invoke the native leaf",
+        ),
+        (
+            LEAF,
+            "slot.drop_payload_if_full();",
+            "slot.drop_payload_if_full(); slot.drop_payload_if_full();",
+            "chunk slot scan must invoke the native leaf",
+        ),
+        (
+            LEAF,
+            "slot.drop_payload_if_full();\n    proof_with! { |= (Tracked(CompactTerminal",
+            "proof_with! { |= (Tracked(CompactTerminal",
+            "chunk slot scan must invoke the native leaf",
+        ),
+        (
+            CORE_DROP,
+            "Self::retire_arc_adoption(self);",
+            "self.install_terminal(); Self::retire_arc_adoption(self);",
+            "chunk terminal packet installation is exclusive to checked cleanup",
+        ),
+        (
+            CORE_DROP,
+            "Self::retire_arc_adoption(self);",
+            "",
+            "queue Arc adoption retirement belongs to Core::drop",
+        ),
+        (
+            CORE_DROP,
+            "Self::retire_arc_adoption(self);",
+            "Self::retire_arc_adoption(self); Self::retire_arc_adoption(self);",
+            "queue Arc adoption retirement belongs to Core::drop",
+        ),
+        (
+            CORE_DROP,
+            "chunk = next;",
+            "std::mem::forget(_boxed); chunk = next;",
+            "cleanup effects",
+        ),
+        (
+            RECOVERY,
+            "boxed.successor().load(Ordering::Relaxed)",
+            "boxed.successor().load(Ordering::Acquire)",
+            "queue final allocation recovery",
+        ),
+    ] {
+        let source = sources.iter().find(|source| source.path == path).unwrap();
+        let check = |text: &str| cleanup_effect_problems(path, &tokens(text));
+        assert!(check(&source.text).is_empty(), "{path}");
+        let altered = source.text.replacen(before, after, 1);
+        assert_ne!(source.text, altered, "{path}");
+        assert!(
+            check(&altered)
+                .iter()
+                .any(|(_, issue)| issue.contains(diagnostic)),
+            "{path}: {diagnostic}"
+        );
+    }
 }
 
 #[test]

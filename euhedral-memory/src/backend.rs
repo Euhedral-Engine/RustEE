@@ -134,9 +134,8 @@ impl<T: Send> fmt::Debug for Reaper<T> {
 
 impl<T: Send> Default for Reaper<T> {
     fn default() -> Self {
-        let queue = MpscQueue::new(64);
-        let producer = queue.producer();
-        let consumer = ClaimCell::new(queue.consumer());
+        let (queue, producer, queue_consumer) = MpscQueue::new_with_handles(64);
+        let consumer = ClaimCell::new(queue_consumer);
         Reaper {
             queue,
             producer,

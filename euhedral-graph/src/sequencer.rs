@@ -153,10 +153,11 @@ impl<E: Entry + Send + 'static> Sequencer<E> {
         drained: impl Fn(&E) + Send + Sync + 'static,
         tickets: Option<SharedPool<E>>,
     ) -> Arc<Self> {
-        let order = MpscQueue::<E>::with_pool(ORDER_CHUNK, ORDER_POOLED);
+        let (_, order_producer, order_consumer) =
+            MpscQueue::<E>::with_pool_and_handles(ORDER_CHUNK, ORDER_POOLED);
         Arc::new(Self {
-            producer: order.producer(),
-            consumer: Owned::new(order.consumer()),
+            producer: order_producer,
+            consumer: Owned::new(order_consumer),
             wip: CachePadded::new(AtomicUsize::new(0)),
             drained: Box::new(drained),
             tickets,
@@ -172,12 +173,14 @@ impl<E: Entry + Send + 'static> Sequencer<E> {
         }
     }
 
-    /// Entries offered and not yet concluded.
+    /// The observed number of entries in the order, saturating at `usize::MAX`.
+    /// The underlying [queue size](euhedral_data_structures::queues::Queue::size_long) is exact
+    /// within its idle-size bounds and an estimate during offers and drains.
     pub fn len(&self) -> usize {
         usize::try_from(self.producer.size_long()).unwrap_or(usize::MAX)
     }
 
-    /// Whether every entry offered so far has concluded.
+    /// Reports whether the observed number of entries in the order is zero.
     pub fn is_empty(&self) -> bool {
         self.producer.is_empty()
     }

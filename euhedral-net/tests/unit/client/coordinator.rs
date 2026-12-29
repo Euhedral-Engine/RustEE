@@ -30,10 +30,10 @@ mod euhedral_net_test_util {
 
     impl TestReceiver {
         pub(super) fn new() -> Arc<Self> {
-            let q = MpscQueue::<FrameBox>::with_pool(16, 2);
+            let (_, q_producer, q_consumer) = MpscQueue::<FrameBox>::with_pool_and_handles(16, 2);
             Arc::new(Self {
-                tx: q.producer(),
-                rx: SourceCell::new(q.consumer()),
+                tx: q_producer,
+                rx: SourceCell::new(q_consumer),
                 completed: AtomicBool::new(false),
             })
         }
@@ -1483,7 +1483,10 @@ fn quic_handshake_orders_activation_before_reset_and_closes_refusals() {
                     })
                     .is_ok()
             );
-            call.outbound_rx = Some(outbound.consumer());
+            let Some(outbound_rx) = outbound.try_consumer() else {
+                panic!("expected the outbound consumer to be available");
+            };
+            call.outbound_rx = Some(outbound_rx);
             call.cancel_handle.cancel();
             endpoint.post(QuicEvent::CallWake(9));
         }

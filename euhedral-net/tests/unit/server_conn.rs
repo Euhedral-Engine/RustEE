@@ -79,10 +79,9 @@ impl<S: HttpService> Rig<S> {
             Arc::clone(&barrier),
         )
         .unwrap();
-        let queue = MpscQueue::<FrameBox>::with_pool(32, 2);
-        let frames = queue.consumer();
+        let (_, queue_producer, frames) = MpscQueue::<FrameBox>::with_pool_and_handles(32, 2);
         source.clone().add_downstream(Arc::new(Capture {
-            producer: queue.producer(),
+            producer: queue_producer,
         }));
         Self {
             source,
@@ -470,7 +469,9 @@ fn conn_rx_limit<S: HttpService>(rig: &Rig<S>) -> Option<Duration> {
 fn h1_body_read_limit_disarms_after_request_ended_and_aborts_stalled_body() {
     let io = AsyncIo::unattached(AsyncIoOptions::default()).expect("open AsyncIo");
     let detached_q = Arc::new(MpscQueue::<DetachedResponder>::bounded(8));
-    let mut detached_rx = detached_q.consumer();
+    let Some(mut detached_rx) = detached_q.try_consumer() else {
+        panic!("expected the test consumer to be available");
+    };
     let idle_limit = Duration::from_secs(60);
     let header_limit = Duration::from_secs(15);
     let body_limit = Duration::from_secs(30);
@@ -542,7 +543,9 @@ fn h1_body_read_limit_disarms_after_request_ended_and_aborts_stalled_body() {
     //    (!request_ended) arms LimitPassed on AsyncIo and aborts the connection deterministically.
     let io_zero = AsyncIo::unattached(AsyncIoOptions::default()).expect("open AsyncIo");
     let detached_q2 = Arc::new(MpscQueue::<DetachedResponder>::bounded(8));
-    let mut detached_rx2 = detached_q2.consumer();
+    let Some(mut detached_rx2) = detached_q2.try_consumer() else {
+        panic!("expected the test consumer to be available");
+    };
     let mut rig_zero = Rig::with_config(
         DetachingReadLimitService {
             detached: Arc::clone(&detached_q2),
@@ -589,7 +592,9 @@ fn h2_body_read_limit_disarms_once_all_active_request_bodies_end_and_aborts_stal
 
     let io = AsyncIo::unattached(AsyncIoOptions::default()).expect("open AsyncIo");
     let detached_q = Arc::new(MpscQueue::<DetachedResponder>::bounded(8));
-    let mut detached_rx = detached_q.consumer();
+    let Some(mut detached_rx) = detached_q.try_consumer() else {
+        panic!("expected the test consumer to be available");
+    };
     let idle_limit = Duration::from_secs(60);
     let header_limit = Duration::from_secs(15);
     let body_limit = Duration::from_secs(30);
@@ -694,7 +699,9 @@ fn h2_body_read_limit_disarms_once_all_active_request_bodies_end_and_aborts_stal
 
     let io_zero = AsyncIo::unattached(AsyncIoOptions::default()).expect("open AsyncIo");
     let detached_q2 = Arc::new(MpscQueue::<DetachedResponder>::bounded(8));
-    let mut detached_rx2 = detached_q2.consumer();
+    let Some(mut detached_rx2) = detached_q2.try_consumer() else {
+        panic!("expected the test consumer to be available");
+    };
     let mut zero_cfg = HttpServerConfig {
         idle_limit: None,
         header_read_limit: None,
@@ -745,7 +752,9 @@ fn h1_post_request_rearms_idle_limit_and_pipelined_header_limit_without_recv_don
     //     Some(idle_limit = Duration::ZERO), and closes cleanly on idle timeout.
     let io_idle = AsyncIo::unattached(AsyncIoOptions::default()).expect("open AsyncIo");
     let detached_q1 = Arc::new(MpscQueue::<DetachedResponder>::bounded(8));
-    let mut detached_rx1 = detached_q1.consumer();
+    let Some(mut detached_rx1) = detached_q1.try_consumer() else {
+        panic!("expected the test consumer to be available");
+    };
     let mut rig_idle = Rig::with_config(
         DetachingReadLimitService {
             detached: Arc::clone(&detached_q1),
@@ -802,7 +811,9 @@ fn h1_post_request_rearms_idle_limit_and_pipelined_header_limit_without_recv_don
     //     responds, re-arm Some(header_read_limit = Duration::ZERO), emit 408, and close.
     let io_hdr = AsyncIo::unattached(AsyncIoOptions::default()).expect("open AsyncIo");
     let detached_q2 = Arc::new(MpscQueue::<DetachedResponder>::bounded(8));
-    let mut detached_rx2 = detached_q2.consumer();
+    let Some(mut detached_rx2) = detached_q2.try_consumer() else {
+        panic!("expected the test consumer to be available");
+    };
     let mut rig_hdr = Rig::with_config(
         DetachingReadLimitService {
             detached: Arc::clone(&detached_q2),
@@ -889,7 +900,9 @@ fn h2_rearms_rx_limits_across_sibling_failure_completed_response_and_idle_timeou
 
     let io = AsyncIo::unattached(AsyncIoOptions::default()).expect("open AsyncIo");
     let detached_q = Arc::new(MpscQueue::<DetachedResponder>::bounded(8));
-    let mut detached_rx = detached_q.consumer();
+    let Some(mut detached_rx) = detached_q.try_consumer() else {
+        panic!("expected the test consumer to be available");
+    };
     let mut cfg = HttpServerConfig {
         idle_limit: Some(Duration::ZERO),
         header_read_limit: None,
@@ -984,7 +997,9 @@ fn h2_rearms_rx_limits_across_sibling_failure_completed_response_and_idle_timeou
 
     let io_done = AsyncIo::unattached(AsyncIoOptions::default()).expect("open AsyncIo");
     let detached_q_done = Arc::new(MpscQueue::<DetachedResponder>::bounded(8));
-    let mut detached_rx_done = detached_q_done.consumer();
+    let Some(mut detached_rx_done) = detached_q_done.try_consumer() else {
+        panic!("expected the test consumer to be available");
+    };
     let mut cfg_done = HttpServerConfig::default();
     cfg_done.h2.enable_h2c_prior_knowledge = true;
     let mut rig_done = Rig::with_config(
@@ -1088,7 +1103,9 @@ fn h2_send_error_on_open_client_stream_tears_down_inbound_stream_and_stops_recv(
 
     let io = AsyncIo::unattached(AsyncIoOptions::default()).expect("open AsyncIo");
     let detached_q = Arc::new(MpscQueue::<DetachedResponder>::bounded(8));
-    let mut detached_rx = detached_q.consumer();
+    let Some(mut detached_rx) = detached_q.try_consumer() else {
+        panic!("expected the test consumer to be available");
+    };
     let mut cfg = HttpServerConfig::default();
     cfg.h2.enable_h2c_prior_knowledge = true;
     let mut rig = Rig::with_config(
@@ -1266,9 +1283,13 @@ fn h1_stalled_tx_budget_isolates_sibling_connection_and_wakes_on_send_done() {
 
     let io = AsyncIo::unattached(AsyncIoOptions::default()).expect("open AsyncIo");
     let detached_q1 = Arc::new(MpscQueue::<DetachedResponder>::with_pool(8, 1));
-    let mut detached_rx1 = detached_q1.consumer();
+    let Some(mut detached_rx1) = detached_q1.try_consumer() else {
+        panic!("expected the test consumer to be available");
+    };
     let detached_q2 = Arc::new(MpscQueue::<DetachedResponder>::with_pool(8, 1));
-    let mut detached_rx2 = detached_q2.consumer();
+    let Some(mut detached_rx2) = detached_q2.try_consumer() else {
+        panic!("expected the test consumer to be available");
+    };
     let cfg = HttpServerConfig {
         max_stream_tx_bytes: Some(16),
         ..HttpServerConfig::default()
@@ -1422,7 +1443,9 @@ fn h1_stalled_tx_budget_isolates_sibling_connection_and_wakes_on_send_done() {
 fn escalate_now_closes_stalled_stream_tx_budget_clears_credits_and_wakes_on_writable() {
     let io = AsyncIo::unattached(AsyncIoOptions::default()).expect("open AsyncIo");
     let detached_q = Arc::new(MpscQueue::<DetachedResponder>::with_pool(8, 1));
-    let mut detached_rx = detached_q.consumer();
+    let Some(mut detached_rx) = detached_q.try_consumer() else {
+        panic!("expected the test consumer to be available");
+    };
     let cfg = HttpServerConfig {
         max_stream_tx_bytes: Some(16),
         ..HttpServerConfig::default()
@@ -1534,7 +1557,9 @@ fn h2_stalled_flow_control_isolates_sibling_stream_and_wakes_on_window_update() 
 
     let io = AsyncIo::unattached(AsyncIoOptions::default()).expect("open AsyncIo");
     let detached_q = Arc::new(MpscQueue::<DetachedResponder>::with_pool(8, 1));
-    let mut detached_rx = detached_q.consumer();
+    let Some(mut detached_rx) = detached_q.try_consumer() else {
+        panic!("expected the test consumer to be available");
+    };
     let mut cfg = HttpServerConfig {
         max_stream_tx_bytes: Some(16),
         ..HttpServerConfig::default()
@@ -1875,7 +1900,9 @@ fn h1_pipelined_unary_out_of_order_completion_and_streaming_upgrade_barriers() {
 
     let io = AsyncIo::unattached(AsyncIoOptions::default()).expect("open AsyncIo");
     let detached_q = Arc::new(MpscQueue::<(String, DetachedResponder)>::bounded(16));
-    let mut detached_rx = detached_q.consumer();
+    let Some(mut detached_rx) = detached_q.try_consumer() else {
+        panic!("expected the test consumer to be available");
+    };
     let mut rig = Rig::with_config(
         OrderedTargetDetachService {
             detached: Arc::clone(&detached_q),
@@ -2033,7 +2060,9 @@ fn h1_pipelined_out_of_order_and_rfc9112_barriers_on_wire() {
     // (a) Out-of-order completion + HEAD suppression + Connection: close stops pipeline!
     let io = AsyncIo::unattached(AsyncIoOptions::default()).expect("open AsyncIo");
     let detached_q = Arc::new(MpscQueue::<(String, DetachedResponder)>::bounded(16));
-    let mut detached_rx = detached_q.consumer();
+    let Some(mut detached_rx) = detached_q.try_consumer() else {
+        panic!("expected the test consumer to be available");
+    };
     let mut rig = Rig::with_config(
         OrderedTargetDetachService {
             detached: Arc::clone(&detached_q),
@@ -2136,7 +2165,9 @@ fn h1_pipelined_out_of_order_and_rfc9112_barriers_on_wire() {
     // (b) Parse error after valid pipelined request writes valid response FIRST, then 400!
     let io_err = AsyncIo::unattached(AsyncIoOptions::default()).expect("open AsyncIo");
     let detached_q_err = Arc::new(MpscQueue::<(String, DetachedResponder)>::bounded(16));
-    let mut detached_rx_err = detached_q_err.consumer();
+    let Some(mut detached_rx_err) = detached_q_err.try_consumer() else {
+        panic!("expected the test consumer to be available");
+    };
     let mut rig_err = Rig::with_config(
         OrderedTargetDetachService {
             detached: Arc::clone(&detached_q_err),
@@ -2189,10 +2220,9 @@ fn h1_pipelined_out_of_order_and_rfc9112_barriers_on_wire() {
 #[test]
 fn stop_barrier_source_delivers_waiters_only_after_done_and_completes_after_handle_drop() {
     let barrier = StopBarrier::new(1);
-    let queue = MpscQueue::<FrameBox>::with_pool(16, 2);
-    let mut pushed = queue.consumer();
+    let (_, queue_producer, mut pushed) = MpscQueue::<FrameBox>::with_pool_and_handles(16, 2);
     barrier.clone().add_downstream(Arc::new(Capture {
-        producer: queue.producer(),
+        producer: queue_producer,
     }));
 
     let mut f_unord = BenchmarkFrame::new(0x5001, None);
@@ -2416,7 +2446,9 @@ fn h1_split_segment_post_with_connection_close_and_http10_completes_body() {
     ] {
         let io = AsyncIo::unattached(AsyncIoOptions::default()).expect("open AsyncIo");
         let captured_q = Arc::new(MpscQueue::<(String, Vec<u8>, DetachedResponder)>::bounded(8));
-        let mut captured_rx = captured_q.consumer();
+        let Some(mut captured_rx) = captured_q.try_consumer() else {
+            panic!("expected the test consumer to be available");
+        };
         let mut rig = Rig::with_service(
             BodyCaptureDetachService {
                 captured: Arc::clone(&captured_q),
@@ -2507,7 +2539,9 @@ fn h1_graceful_stop_mid_body_finishes_active_request_and_refuses_trailing_head()
     let captured_q = Arc::new(MpscQueue::<(String, Vec<u8>, DetachedResponder)>::bounded(
         8,
     ));
-    let mut captured_rx = captured_q.consumer();
+    let Some(mut captured_rx) = captured_q.try_consumer() else {
+        panic!("expected the test consumer to be available");
+    };
     let mut rig = Rig::with_service(
         BodyCaptureDetachService {
             captured: Arc::clone(&captured_q),
@@ -2649,7 +2683,9 @@ fn h1_early_response_with_two_leftover_pieces_preserves_byte_order() {
 
     let io = AsyncIo::unattached(AsyncIoOptions::default()).expect("open AsyncIo");
     let detached_q = Arc::new(MpscQueue::<(String, DetachedResponder)>::bounded(8));
-    let mut detached_rx = detached_q.consumer();
+    let Some(mut detached_rx) = detached_q.try_consumer() else {
+        panic!("expected the test consumer to be available");
+    };
     let mut rig = Rig::with_service(
         EarlyAndDetachService {
             detached: Arc::clone(&detached_q),
@@ -2823,10 +2859,9 @@ fn h1_pipelined_error_replies_honor_keep_alive_false_on_close_and_http10() {
 #[test]
 fn stop_barrier_delivers_intake_waiters_before_stopped_and_respects_stop_predicate() {
     let barrier = StopBarrier::new(1);
-    let queue = MpscQueue::<FrameBox>::with_pool(16, 2);
-    let mut pushed = queue.consumer();
+    let (_, queue_producer, mut pushed) = MpscQueue::<FrameBox>::with_pool_and_handles(16, 2);
     barrier.clone().add_downstream(Arc::new(Capture {
-        producer: queue.producer(),
+        producer: queue_producer,
     }));
 
     let mut intake_unord = BenchmarkFrame::new(0x6001, None);

@@ -717,13 +717,9 @@ impl<C: CopyBackSource> CopyBackQueue<C> {
     /// Creates an empty queue paired with its single-owner [`CopyBackProducer`] and the
     /// single-consumer channel receiving spent chunks after copy-back (or fault discard).
     pub fn new() -> (CopyBackProducer<C>, Arc<Self>, Consumer<C, Single>) {
-        let incoming = SpscQueue::new(32);
-        let incoming_tx = incoming.producer();
-        let incoming_rx = incoming.consumer();
+        let (_, incoming_tx, incoming_rx) = SpscQueue::new_with_handles(32);
 
-        let returned = MpscQueue::new(32);
-        let returned_tx = returned.producer();
-        let returned_rx = returned.consumer();
+        let (_, returned_tx, returned_rx) = MpscQueue::new_with_handles(32);
 
         let queue = Arc::new(Self {
             returned_tx,

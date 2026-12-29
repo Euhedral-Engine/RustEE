@@ -111,7 +111,8 @@ pub(super) fn take<T>(
         return (None, Tracked(previous), Tracked(None), Tracked(view), completed);
     }
     let tracked (lease, authority) = removed.tracked_unwrap();
-    let value = *boxes::into_box(raw, Tracked(lease), Tracked(view));
+    // SAFETY: the swap returned this pointer with its exclusive lease and acquired view.
+    let value = *unsafe { boxes::into_box(raw, Tracked(lease), Tracked(view)) };
     (Some(value), Tracked(previous), Tracked(Some(authority)), Tracked(view), completed)
 }
 

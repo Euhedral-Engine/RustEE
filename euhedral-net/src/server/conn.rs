@@ -448,9 +448,12 @@ impl<H: HttpService> TcpConnSource<H> {
         barrier: Arc<StopBarrier>,
     ) -> Result<Arc<Self>, TimeoutCapacityError> {
         let timeouts = Timeouts::with_capacity(2)?;
-        let control_q = MpscQueue::<ConnControl>::with_pool(16, 2);
-        let frame_control_q = MpscQueue::<ControlEvent>::with_pool(16, 2);
-        let outbound_q = MpscQueue::<OutboundCmd>::with_pool(64, 4);
+        let (_, control_q_producer, control_q_consumer) =
+            MpscQueue::<ConnControl>::with_pool_and_handles(16, 2);
+        let (_, frame_control_q_producer, frame_control_q_consumer) =
+            MpscQueue::<ControlEvent>::with_pool_and_handles(16, 2);
+        let (_, outbound_q_producer, outbound_q_consumer) =
+            MpscQueue::<OutboundCmd>::with_pool_and_handles(64, 4);
         let events_pending = Arc::new(AtomicU64::new(0));
         let wake: Arc<dyn ShardWake> = Arc::new(ConnWakeImpl {
             events_pending: Arc::clone(&events_pending),
@@ -473,9 +476,9 @@ impl<H: HttpService> TcpConnSource<H> {
                 events_pending,
                 frame_seed: AtomicU64::new(seed),
                 key: KeySlot::with_key(ConnKeyFrame::new(me.clone())),
-                control_tx: control_q.producer(),
-                frame_control_tx: frame_control_q.producer(),
-                outbound_tx: outbound_q.producer(),
+                control_tx: control_q_producer,
+                frame_control_tx: frame_control_q_producer,
+                outbound_tx: outbound_q_producer,
                 wake,
                 info,
                 info_link,
@@ -491,9 +494,9 @@ impl<H: HttpService> TcpConnSource<H> {
                     clock,
                     timeouts,
                     counters,
-                    control_rx: control_q.consumer(),
-                    frame_control_rx: frame_control_q.consumer(),
-                    outbound_rx: outbound_q.consumer(),
+                    control_rx: control_q_consumer,
+                    frame_control_rx: frame_control_q_consumer,
+                    outbound_rx: outbound_q_consumer,
                     conn: None,
                     frame_manager: FrameManager::with_capacity(16)
                         .expect("the connection frame pool capacity is in range"),

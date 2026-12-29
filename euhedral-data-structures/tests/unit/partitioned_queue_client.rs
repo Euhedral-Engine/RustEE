@@ -1,0 +1,711 @@
+// verus: proven
+//! External-module constructor-rooted client exercising the public partitioned queue contracts
+//! across all four role combinations (`Spsc`, `Spmc`, `Mpsc`, `Mpmc`) for both `TaggedSlot` and
+//! `PointerSlot` storage.
+//!
+//! Imported at crate root outside `crate::queues` so every specification, dispatch history,
+//! callback receipt, clear receipt, and live multi-producer session verified here relies solely on
+//! `crate::queues::*` public exports.
+
+use crate::queues::{
+    CompactPointer, Dispatch, PartitionedMpAccess, PartitionedMpmcQueue, PartitionedMpscQueue,
+    PartitionedPointerMpmcQueue, PartitionedPointerMpscQueue, PartitionedPointerSpmcQueue,
+    PartitionedPointerSpscQueue, PartitionedSpmcQueue, PartitionedSpscQueue, Queue,
+};
+use vstd::prelude::*;
+
+/// Exercises `PartitionedSpscQueue<u64>` and `PartitionedPointerSpscQueue<T>` through
+/// `new`, `with_partitions_and_handles`, `with_pool_and_handles`, `try_producer`, `try_consumer`,
+/// `iter_partitions`, `size`, `size_long`, `is_empty`, `is_empty_partition`, `offer_to` (in-range
+/// and out-of-bounds), `offer_seeded`, `offer`, `poll_partition`, `poll`, `peek_partition`,
+/// `peek`, `drain_partition`, `drain_partition_while`, `drain`, `drain_from`, `drain_while`,
+/// `drain_all`, `clear_partition`, `clear`, and `into_partitions`.
+#[verus_verify(spinoff_prover)]
+fn partitioned_spsc_tagged_and_pointer_client<T: CompactPointer>(p0: T, p1: T) {
+    // 1. Multi-partition tagged SPSC via with_partitions_and_handles.
+    proof_decl! {
+        let tracked histories;
+        let tracked _births;
+    }
+    let (queue, mut producer, mut consumer) = {
+        proof_with! { => (Tracked(histories), Tracked(_births)) }
+        PartitionedSpscQueue::<u64>::with_partitions_and_handles(2, 4)
+    };
+    proof_decl! {
+        let tracked (mut p_hist, mut c_hist) = histories;
+        assert(queue.configured().len() == 2);
+        assert(queue.configured().no_duplicates());
+        assert(producer.checked_out() && consumer.checked_out());
+        assert(p_hist.matches(producer.dispatch_identity(), producer.producer_partitions()));
+        assert(c_hist.matches(consumer.dispatch_identity(), consumer.consumer_partitions()));
+        let ghost p_parts = producer.producer_partitions();
+        let ghost c_parts = consumer.consumer_partitions();
+    }
+
+    let count = queue.partitions();
+    let cap = queue.capacity();
+    let pooled = {
+        proof_with! { => _ }
+        queue.max_pooled_chunks()
+    };
+    let mut iter = queue.iter_partitions();
+    let iter_p0 = iter.next();
+    let iter_p1 = iter.next();
+    let iter_end = iter.next();
+    let sz0 = {
+        proof_with! { => _ }
+        queue.size(0)
+    };
+    let sz_oob = {
+        proof_with! { => _ }
+        queue.size(5)
+    };
+    let empty0 = {
+        proof_with! { => _ }
+        queue.is_empty_partition(0)
+    };
+    let total_sz = {
+        proof_with! { => _ }
+        queue.size_long()
+    };
+    let _all_empty = {
+        proof_with! { => _ }
+        queue.is_empty()
+    };
+    proof! {
+        assert(count == 2 && cap == u64::MAX && pooled == 0);
+        assert(iter_p0.is_some() && iter_p1.is_some() && iter_end.is_none());
+        assert(sz0.is_some() && sz_oob.is_none() && empty0.is_some());
+        assert(total_sz <= u64::MAX);
+    }
+
+    // Valid offer_to produces SpscEnqueue receipt and appends Dispatch::Offer.
+    proof_decl! {
+        let ghost obs_offer0;
+        let tracked enq0_opt;
+    }
+    let res0 = {
+        proof_with! { Tracked(&mut p_hist) => (Ghost(obs_offer0), Tracked(enq0_opt)) }
+        producer.offer_to(0, 11)
+    };
+    proof! {
+        assert(res0 == Ok(()));
+        assert(p_hist.events() == seq![Dispatch::Offer {
+            offer_handle: p_parts[0],
+            offer_item: 11u64,
+            offer_result: Ok(()),
+        }]);
+        assert(enq0_opt matches Some(enq0) && enq0.item() == 11u64);
+    }
+
+    // Out-of-bounds offer_to refuses item intact without touching dispatch history.
+    proof_decl! {
+        let ghost p_before_oob = p_hist.events();
+        let ghost obs_oob;
+        let tracked enq_oob;
+    }
+    let res_oob = {
+        proof_with! { Tracked(&mut p_hist) => (Ghost(obs_oob), Tracked(enq_oob)) }
+        producer.offer_to(3, 99)
+    };
+    proof! {
+        assert(res_oob == Err(99u64));
+        assert(obs_oob.is_none() && enq_oob.is_none());
+        assert(p_hist.events() == p_before_oob);
+    }
+
+    // Seeded and randomized offers.
+    proof_decl! {
+        let ghost obs_seeded;
+        let tracked enq_seeded;
+    }
+    let res_seeded = {
+        proof_with! { Tracked(&mut p_hist) => (Ghost(obs_seeded), Tracked(enq_seeded)) }
+        producer.offer_seeded(0x8000_0000_0000_0000u64, 22)
+    };
+    proof! {
+        assert(res_seeded == Ok(()));
+        assert(obs_seeded.is_some() && obs_seeded.unwrap().0 == 1);
+        assert(enq_seeded matches Some(enq) && enq.item() == 22u64);
+    }
+    proof_decl! {
+        let ghost p_before_rand = p_hist.events();
+        let ghost obs_rand;
+        let tracked enq_rand;
+    }
+    let res_rand = {
+        proof_with! { Tracked(&mut p_hist) => (Ghost(obs_rand), Tracked(enq_rand)) }
+        producer.offer(33)
+    };
+    proof! {
+        assert(res_rand == Ok(()));
+        assert(obs_rand.1.is_some() && enq_rand.is_some());
+        assert(p_hist.events().len() == p_before_rand.len() + 2);
+        assert(p_hist.events()[p_before_rand.len() as int] == Dispatch::Seed { seed: obs_rand.0 });
+    }
+
+    // Single-consumer peek, peek_partition, poll_partition, poll, drains, clears, into_partitions.
+    proof_decl! { let ghost _pk_part_obs; }
+    let _pk0 = {
+        proof_with! { Tracked(&mut c_hist) => Ghost(_pk_part_obs) }
+        consumer.peek_partition(0)
+    };
+    proof_decl! { let ghost _pk_scan_obs; }
+    let _pk_any = {
+        proof_with! { Tracked(&mut c_hist) => Ghost(_pk_scan_obs) }
+        consumer.peek()
+    };
+    proof_decl! { let ghost _poll0_obs; }
+    let _polled0 = {
+        proof_with! { Tracked(&mut c_hist) => Ghost(_poll0_obs) }
+        consumer.poll_partition(0)
+    };
+    proof_decl! { let ghost _poll_any_obs; }
+    let _polled_any = {
+        proof_with! { Tracked(&mut c_hist) => Ghost(_poll_any_obs) }
+        consumer.poll()
+    };
+    let dp = {
+        proof_with! { Tracked(&mut c_hist) => _ }
+        consumer.drain_partition(0, |_v: u64| {}, 2)
+    };
+    let dpw = {
+        proof_with! { Tracked(&mut c_hist) => _ }
+        consumer.drain_partition_while(1, |_v: u64| {}, |v: &u64| *v >= 30, 2)
+    };
+    let d1 = {
+        proof_with! { Tracked(&mut c_hist) => _ }
+        consumer.drain(|_v: u64| {}, 2)
+    };
+    let df = {
+        proof_with! { Tracked(&mut c_hist) => _ }
+        consumer.drain_from(|_v: u64| {}, 2, 1)
+    };
+    let dw = {
+        proof_with! { Tracked(&mut c_hist) => _ }
+        consumer.drain_while(|_v: u64| {}, |v: &u64| *v == 0, 2)
+    };
+    let _da = {
+        proof_with! { Tracked(&mut c_hist) => _ }
+        consumer.drain_all(|_v: u64| {})
+    };
+    let cleared1 = {
+        proof_with! { Tracked(&mut c_hist) => _ }
+        consumer.clear_partition(1)
+    };
+    let cleared_oob = {
+        proof_with! { Tracked(&mut c_hist) => _ }
+        consumer.clear_partition(9)
+    };
+    {
+        proof_with! { Tracked(&mut c_hist) => _ }
+        consumer.clear();
+    }
+    let parts_out = consumer.into_partitions();
+    proof! {
+        assert(dp matches Some(n) && n <= 2);
+        assert(dpw matches Some(n) && n <= 2);
+        assert(d1 <= 2 && df <= 2 && dw <= 2);
+        assert(cleared1 && !cleared_oob);
+        assert(parts_out@.len() == 2);
+        assert(parts_out@[0].same_handle_as(&c_parts[0]));
+        assert(parts_out@[1].same_handle_as(&c_parts[1]));
+    }
+
+    // 2. Pointer SPSC via new + try_producer + try_consumer, plus with_pool_and_handles.
+    proof_decl! { let tracked _ptr_births; }
+    let ptr_q = {
+        proof_with! { => Tracked(_ptr_births) }
+        PartitionedPointerSpscQueue::<T>::new(4)
+    };
+    proof_decl! {
+        let tracked ptr_p_hist_opt;
+        let tracked _ptr_p_refusal;
+        let tracked ptr_c_hist_opt;
+        let tracked _ptr_c_refusal;
+    }
+    let ptr_p_opt = {
+        proof_with! { => (Tracked(ptr_p_hist_opt), Tracked(_ptr_p_refusal)) }
+        ptr_q.try_producer()
+    };
+    let ptr_c_opt = {
+        proof_with! { => (Tracked(ptr_c_hist_opt), Tracked(_ptr_c_refusal)) }
+        ptr_q.try_consumer()
+    };
+    if ptr_p_opt.is_some() && ptr_c_opt.is_some() {
+        let mut ptr_p = ptr_p_opt.unwrap();
+        let mut ptr_c = ptr_c_opt.unwrap();
+        proof_decl! {
+            let tracked mut ptr_p_hist = ptr_p_hist_opt.tracked_unwrap();
+            let tracked mut ptr_c_hist = ptr_c_hist_opt.tracked_unwrap();
+        }
+        let r_p0 = {
+            proof_with! { Tracked(&mut ptr_p_hist) => (_, _) }
+            ptr_p.offer_to(0, p0)
+        };
+        let _r_p1 = {
+            proof_with! { Tracked(&mut ptr_p_hist) => (_, _) }
+            ptr_p.offer(p1)
+        };
+        let _pk = {
+            proof_with! { Tracked(&mut ptr_c_hist) => _ }
+            ptr_c.peek()
+        };
+        let _polled = {
+            proof_with! { Tracked(&mut ptr_c_hist) => _ }
+            ptr_c.poll()
+        };
+        {
+            proof_with! { Tracked(&mut ptr_c_hist) => _ }
+            ptr_c.clear();
+        }
+        proof! { assert(r_p0 == Ok::<(), T>(())); }
+    } else {
+        let _ = (p0, p1);
+    }
+
+    proof! { Queue::<u64, crate::queues::Single, crate::queues::Single>::small_pool_limit_supported(4); }
+    let (pooled_q, _pooled_p, _pooled_c) = {
+        proof_with! { => (_, _) }
+        PartitionedSpscQueue::<u64>::with_pool_and_handles(2, 4, 4)
+    };
+    let pooled_limit = {
+        proof_with! { => _ }
+        pooled_q.max_pooled_chunks()
+    };
+    proof! { assert(pooled_q.configured().len() == 2 && pooled_limit == 4); }
+}
+
+/// Exercises `PartitionedSpmcQueue<u64>` and `PartitionedPointerSpmcQueue<T>`:
+/// single-producer offers + cloned multi-consumer `poll`, `peek_partition_with::<R>`,
+/// `peek_with::<R>` (preserving callback across empty partitions + `call_ensures`),
+/// `drain_partition`, `drain_partition_while`, `drain`, `drain_while`, `drain_all`,
+/// `clear_partition`, `clear` (with `ClearReceipt`), and `into_partitions`.
+#[verus_verify(spinoff_prover)]
+fn partitioned_spmc_tagged_and_pointer_client<T: CompactPointer>(p0: T, p1: T) {
+    proof_decl! {
+        let tracked histories;
+        let tracked _births;
+    }
+    let (queue, mut producer, consumer) = {
+        proof_with! { => (Tracked(histories), Tracked(_births)) }
+        PartitionedSpmcQueue::<u64>::with_partitions_and_handles(2, 4)
+    };
+    let consumer2 = consumer.clone();
+    proof_decl! {
+        let tracked (mut p_hist, mut c_hist) = histories;
+        assert(consumer2.checked_out());
+        assert(consumer2.consumer_partitions() == consumer.consumer_partitions());
+        assert(c_hist.matches(consumer2.dispatch_identity(), consumer2.consumer_partitions()));
+    }
+
+    let ok0 = {
+        proof_with! { Tracked(&mut p_hist) => (_, _) }
+        producer.offer_to(0, 100)
+    };
+    let ok1 = {
+        proof_with! { Tracked(&mut p_hist) => (_, _) }
+        producer.offer_to(1, 200)
+    };
+    let ok2 = {
+        proof_with! { Tracked(&mut p_hist) => (_, _) }
+        producer.offer(300)
+    };
+    proof! { assert(ok0 == Ok(()) && ok1 == Ok(()) && ok2 == Ok(())); }
+
+    // Explicit single-type-arg turbofish peek_partition_with::<u64> and peek_with::<u64>.
+    let look_part = verus_exec_expr! { |x: &u64| -> (res: u64) ensures res == *x { *x } };
+    let peeked_part = {
+        proof_with! { Tracked(&mut c_hist) => _ }
+        consumer.peek_partition_with::<u64>(0, look_part)
+    };
+    proof! {
+        if peeked_part is Some {
+            let r = peeked_part->Some_0;
+            let v = choose|v: &u64| #[trigger] call_ensures(look_part, (v,), r);
+            assert(r == *v);
+        }
+    }
+
+    let look_any = verus_exec_expr! { |x: &u64| -> (res: bool) ensures res == (*x >= 0) { true } };
+    let peeked_any = {
+        proof_with! { Tracked(&mut c_hist) => _ }
+        consumer2.peek_with::<bool>(look_any)
+    };
+    proof! {
+        if peeked_any is Some {
+            let r = peeked_any->Some_0;
+            let v = choose|v: &u64| #[trigger] call_ensures(look_any, (v,), r);
+            assert(r == (*v >= 0) && r);
+        }
+    }
+
+    let _polled0 = {
+        proof_with! { Tracked(&mut c_hist) => _ }
+        consumer2.poll_partition(0)
+    };
+    let _polled = {
+        proof_with! { Tracked(&mut c_hist) => _ }
+        consumer.poll()
+    };
+    let dp = {
+        proof_with! { Tracked(&mut c_hist) => _ }
+        consumer.drain_partition(1, |_v: u64| {}, 2)
+    };
+    let dpw = {
+        proof_with! { Tracked(&mut c_hist) => _ }
+        consumer2.drain_partition_while(0, |_v: u64| {}, |v: &u64| *v >= 250, 2)
+    };
+    let d = {
+        proof_with! { Tracked(&mut c_hist) => _ }
+        consumer.drain(|_v: u64| {}, 2)
+    };
+    let dw = {
+        proof_with! { Tracked(&mut c_hist) => _ }
+        consumer2.drain_while(|_v: u64| {}, |v: &u64| *v == 0, 2)
+    };
+    let _da = {
+        proof_with! { Tracked(&mut c_hist) => _ }
+        consumer.drain_all(|_v: u64| {})
+    };
+    proof_decl! {
+        let ghost clear_p_obs;
+        let tracked clear_p_receipt;
+        let ghost clear_all_obs;
+        let tracked clear_all_receipt;
+    }
+    let cleared_part = {
+        proof_with! { Tracked(&mut c_hist) => (Ghost(clear_p_obs), Tracked(clear_p_receipt)) }
+        consumer.clear_partition(0)
+    };
+    let cleared_all = {
+        proof_with! { Tracked(&mut c_hist) => (Ghost(clear_all_obs), Tracked(clear_all_receipt)) }
+        consumer2.clear()
+    };
+    proof! {
+        assert(dp matches Some(n) && n <= 2);
+        assert(dpw matches Some(n) && n <= 2);
+        assert(d <= 2 && dw <= 2);
+        assert(clear_p_obs == Some(consumer.consumer_partitions()[0]));
+        assert(clear_p_receipt matches Some(r) && r.backs(consumer.consumer_partitions()[0], cleared_part));
+        assert(clear_all_receipt.backs_all(consumer2.consumer_partitions(), cleared_all, clear_all_obs));
+    }
+    let out_parts = consumer2.into_partitions();
+    proof! {
+        crate::queues::Multi::permits_shared_ownership();
+        assert(out_parts@ == consumer.consumer_partitions());
+        assert(queue.configured().len() == 2);
+    }
+
+    // Pointer SPMC variant.
+    proof_decl! {
+        let tracked ptr_hists;
+        let tracked _ptr_births;
+    }
+    let (_ptr_q, mut ptr_p, ptr_c) = {
+        proof_with! { => (Tracked(ptr_hists), Tracked(_ptr_births)) }
+        PartitionedPointerSpmcQueue::<T>::with_partitions_and_handles(2, 4)
+    };
+    proof_decl! { let tracked (mut ptr_ph, mut ptr_ch) = ptr_hists; }
+    let r0 = {
+        proof_with! { Tracked(&mut ptr_ph) => (_, _) }
+        ptr_p.offer_to(0, p0)
+    };
+    let r1 = {
+        proof_with! { Tracked(&mut ptr_ph) => (_, _) }
+        ptr_p.offer_to(1, p1)
+    };
+    let _pk = {
+        proof_with! { Tracked(&mut ptr_ch) => _ }
+        ptr_c.peek_with::<bool>(|_x: &T| true)
+    };
+    let _cl = {
+        proof_with! { Tracked(&mut ptr_ch) => (_, _) }
+        ptr_c.clear()
+    };
+    proof! { assert(r0 == Ok::<(), T>(()) && r1 == Ok::<(), T>(())); }
+}
+
+/// Exercises `PartitionedMpscQueue<u64>` and `PartitionedPointerMpscQueue<T>`:
+/// `with_partitions` + `start_live_mp` -> `(PartitionedMpAccess, PartitionedMpHeads)`,
+/// `producer` + `producer.clone()` + `bind_producers` + `bind_cloned_producers`,
+/// `offer_to` (budget accounting + out-of-bounds preservation), `offer_seeded`, `offer`,
+/// and single-consumer `try_consumer` + `poll` + `peek` + `drain` + `clear`.
+#[verus_verify(spinoff_prover)]
+fn partitioned_mpsc_tagged_and_pointer_client<T: CompactPointer>(p0: T, p1: T) {
+    proof_decl! {
+        let tracked births;
+        let tracked mut p_hist;
+        let tracked c_hist_opt;
+        let tracked _c_refusal;
+    }
+    let queue = {
+        proof_with! { => Tracked(births) }
+        PartitionedMpscQueue::<u64>::with_partitions(2, 4)
+    };
+    let producer = {
+        proof_with! { => Tracked(p_hist) }
+        queue.producer()
+    };
+    let producer2 = producer.clone();
+    let consumer_opt = {
+        proof_with! { => (Tracked(c_hist_opt), Tracked(_c_refusal)) }
+        queue.try_consumer()
+    };
+    proof_decl! {
+        let tracked (mut mp, _heads, mut view) = queue.start_live_mp(0, births);
+        mp.bind_producers(queue.configured(), producer.producer_partitions(), view@);
+        mp.bind_cloned_producers(producer.producer_partitions(), producer2.producer_partitions(), view@);
+        assert(mp.has_budget_all(2, PartitionedMpAccess::<u64, crate::queues::TaggedSlot<u64>>::initial_budget_floor()));
+        let ghost b0_init = mp.budgets[0].remaining();
+        let ghost b1_init = mp.budgets[1].remaining();
+        assert(PartitionedMpAccess::<u64, crate::queues::TaggedSlot<u64>>::initial_budget_floor() >= 6) by (compute);
+        assert(mp.has_budget(0, PartitionedMpAccess::<u64, crate::queues::TaggedSlot<u64>>::initial_budget_floor()));
+        assert(mp.has_budget(1, PartitionedMpAccess::<u64, crate::queues::TaggedSlot<u64>>::initial_budget_floor()));
+        assert(b0_init >= 6 && b1_init >= 6);
+        let ghost obs0;
+        let tracked r0_opt;
+    }
+    let res0 = {
+        proof_with! { Tracked(&mut p_hist), Tracked(&mut mp), Tracked(&mut view) => (Ghost(obs0), Tracked(r0_opt)) }
+        producer.offer_to(0, 42)
+    };
+    proof! {
+        assert(res0 == Ok(()));
+        assert(mp.budgets[0].remaining() == b0_init - 2);
+        assert(mp.budgets[1].remaining() == b1_init);
+        assert(r0_opt matches Some(r0) && r0.item() == Some(42u64) && 0 <= r0.slot_position());
+    }
+
+    // Out-of-bounds offer_to leaves item and all budgets intact.
+    proof_decl! {
+        let ghost obs_oob;
+        let tracked r_oob;
+    }
+    let res_oob = {
+        proof_with! { Tracked(&mut p_hist), Tracked(&mut mp), Tracked(&mut view) => (Ghost(obs_oob), Tracked(r_oob)) }
+        producer2.offer_to(4, 77)
+    };
+    proof! {
+        assert(res_oob == Err(77u64));
+        assert(obs_oob.is_none() && r_oob.is_none());
+        assert(mp.budgets[0].remaining() == b0_init - 2);
+        assert(mp.budgets[1].remaining() == b1_init);
+    }
+
+    // Seeded and randomized offers via cloned producer.
+    let res_seeded = {
+        proof_with! { Tracked(&mut p_hist), Tracked(&mut mp), Tracked(&mut view) => (_, _) }
+        producer2.offer_seeded(0x8000_0000_0000_0000u64, 55)
+    };
+    let res_rand = {
+        proof_with! { Tracked(&mut p_hist), Tracked(&mut mp), Tracked(&mut view) => (_, _) }
+        producer2.offer(66)
+    };
+    proof! {
+        assert(res_seeded == Ok(()) && res_rand == Ok(()));
+        assert(mp.ready_for(producer.producer_partitions(), view@));
+    }
+
+    if consumer_opt.is_some() {
+        let mut consumer = consumer_opt.unwrap();
+        proof_decl! { let tracked mut c_hist = c_hist_opt.tracked_unwrap(); }
+        let _pk = {
+            proof_with! { Tracked(&mut c_hist) => _ }
+            consumer.peek()
+        };
+        let _polled = {
+            proof_with! { Tracked(&mut c_hist) => _ }
+            consumer.poll()
+        };
+        let drained = {
+            proof_with! { Tracked(&mut c_hist) => _ }
+            consumer.drain_while(|_v: u64| {}, |v: &u64| *v == 0, 4)
+        };
+        {
+            proof_with! { Tracked(&mut c_hist) => _ }
+            consumer.clear();
+        }
+        proof! { assert(drained <= 4); }
+    }
+
+    // Pointer MPSC variant.
+    proof_decl! {
+        let tracked ptr_hists;
+        let tracked ptr_births;
+    }
+    let (ptr_q, ptr_p, mut ptr_c) = {
+        proof_with! { => (Tracked(ptr_hists), Tracked(ptr_births)) }
+        PartitionedPointerMpscQueue::<T>::with_partitions_and_handles(2, 4)
+    };
+    proof_decl! {
+        let tracked (mut ptr_ph, mut ptr_ch) = ptr_hists;
+        let tracked (mut ptr_mp, _ptr_heads, mut ptr_view) = ptr_q.start_live_mp(0, ptr_births);
+        ptr_mp.bind_producers(ptr_q.configured(), ptr_p.producer_partitions(), ptr_view@);
+        assert(PartitionedMpAccess::<T, crate::queues::PointerSlot<T>>::initial_budget_floor() >= 4) by (compute);
+        assert(ptr_mp.budgets[0].remaining() >= 4 && ptr_mp.budgets[1].remaining() >= 4);
+    }
+    let pr0 = {
+        proof_with! { Tracked(&mut ptr_ph), Tracked(&mut ptr_mp), Tracked(&mut ptr_view) => (_, _) }
+        ptr_p.offer_to(0, p0)
+    };
+    proof! {
+        assert(ptr_mp.budgets[0].remaining() >= 2 && ptr_mp.budgets[1].remaining() >= 2);
+        assert(ptr_mp.has_budget_all(2, 2));
+    }
+    let pr1 = {
+        proof_with! { Tracked(&mut ptr_ph), Tracked(&mut ptr_mp), Tracked(&mut ptr_view) => (_, _) }
+        ptr_p.offer(p1)
+    };
+    let _ppk = {
+        proof_with! { Tracked(&mut ptr_ch) => _ }
+        ptr_c.peek_partition(0)
+    };
+    let _ppoll = {
+        proof_with! { Tracked(&mut ptr_ch) => _ }
+        ptr_c.poll()
+    };
+    proof! { assert(pr0 == Ok::<(), T>(()) && pr1 == Ok::<(), T>(())); }
+}
+
+/// Exercises `PartitionedMpmcQueue<u64>` and `PartitionedPointerMpmcQueue<T>`:
+/// `with_pool_and_handles`, `new_with_handles`, `start_live_mp`, cloned multi-producers and
+/// cloned multi-consumers, `offer_to`, `offer`, `peek_with::<R>`, `peek_partition_with::<R>`,
+/// `poll_partition`, `poll`, `drain_from`, `drain_while`, `clear_partition`, `clear`,
+/// `size_long`, `is_empty`, and `into_partitions`.
+#[verus_verify(spinoff_prover)]
+fn partitioned_mpmc_tagged_and_pointer_client<T: CompactPointer>(p0: T, p1: T) {
+    proof! { Queue::<u64, crate::queues::Multi, crate::queues::Multi>::small_pool_limit_supported(4); }
+    proof_decl! {
+        let tracked histories;
+        let tracked births;
+    }
+    let (queue, producer, consumer) = {
+        proof_with! { => (Tracked(histories), Tracked(births)) }
+        PartitionedMpmcQueue::<u64>::with_pool_and_handles(2, 4, 4)
+    };
+    let producer2 = producer.clone();
+    let consumer2 = consumer.clone();
+    proof_decl! {
+        let tracked (mut p_hist, mut c_hist) = histories;
+        let tracked (mut mp, _heads, mut view) = queue.start_live_mp(4, births);
+        mp.bind_producers(queue.configured(), producer.producer_partitions(), view@);
+        mp.bind_cloned_producers(producer.producer_partitions(), producer2.producer_partitions(), view@);
+        assert(PartitionedMpAccess::<u64, crate::queues::TaggedSlot<u64>>::initial_budget_floor() >= 6) by (compute);
+        assert(mp.budgets[0].remaining() >= 6 && mp.budgets[1].remaining() >= 6);
+    }
+
+    let ok0 = {
+        proof_with! { Tracked(&mut p_hist), Tracked(&mut mp), Tracked(&mut view) => (_, _) }
+        producer.offer_to(0, 7)
+    };
+    proof! { assert(mp.budgets[0].remaining() >= 4 && mp.budgets[1].remaining() >= 6); }
+    let ok1 = {
+        proof_with! { Tracked(&mut p_hist), Tracked(&mut mp), Tracked(&mut view) => (_, _) }
+        producer2.offer_to(1, 8)
+    };
+    proof! {
+        assert(mp.budgets[0].remaining() >= 4 && mp.budgets[1].remaining() >= 4);
+        assert(mp.has_budget_all(2, 2));
+    }
+    let ok2 = {
+        proof_with! { Tracked(&mut p_hist), Tracked(&mut mp), Tracked(&mut view) => (_, _) }
+        producer2.offer(9)
+    };
+    let _sz = {
+        proof_with! { => _ }
+        queue.size_long()
+    };
+    let _empty = {
+        proof_with! { => _ }
+        queue.is_empty()
+    };
+    let look = verus_exec_expr! { |x: &u64| -> (res: u64) ensures res == *x { *x } };
+    let peeked = {
+        proof_with! { Tracked(&mut c_hist) => _ }
+        consumer2.peek_with::<u64>(look)
+    };
+    proof! {
+        assert(ok0 == Ok(()) && ok1 == Ok(()) && ok2 == Ok(()));
+        if peeked is Some {
+            let r = peeked->Some_0;
+            let v = choose|v: &u64| #[trigger] call_ensures(look, (v,), r);
+            assert(r == *v);
+        }
+    }
+    let _pk1 = {
+        proof_with! { Tracked(&mut c_hist) => _ }
+        consumer.peek_partition_with::<u64>(1, |x: &u64| *x)
+    };
+    let _polled1 = {
+        proof_with! { Tracked(&mut c_hist) => _ }
+        consumer.poll_partition(1)
+    };
+    let _polled = {
+        proof_with! { Tracked(&mut c_hist) => _ }
+        consumer2.poll()
+    };
+    let df = {
+        proof_with! { Tracked(&mut c_hist) => _ }
+        consumer.drain_from(|_v: u64| {}, 2, 1)
+    };
+    let dw = {
+        proof_with! { Tracked(&mut c_hist) => _ }
+        consumer2.drain_while(|_v: u64| {}, |v: &u64| *v == 0, 2)
+    };
+    let _cp = {
+        proof_with! { Tracked(&mut c_hist) => (_, _) }
+        consumer.clear_partition(0)
+    };
+    let _ca = {
+        proof_with! { Tracked(&mut c_hist) => (_, _) }
+        consumer2.clear()
+    };
+    let out_parts = consumer.into_partitions();
+    proof! {
+        assert(df <= 2 && dw <= 2);
+        assert(out_parts@.len() == 2);
+    }
+
+    // Pointer MPMC via new_with_handles.
+    proof_decl! {
+        let tracked ptr_hists;
+        let tracked ptr_births;
+    }
+    let (ptr_q, ptr_p, ptr_c) = {
+        proof_with! { => (Tracked(ptr_hists), Tracked(ptr_births)) }
+        PartitionedPointerMpmcQueue::<T>::new_with_handles(4)
+    };
+    proof_decl! {
+        let tracked (mut ptr_ph, mut ptr_ch) = ptr_hists;
+        let tracked (mut ptr_mp, _ptr_heads, mut ptr_view) = ptr_q.start_live_mp(0, ptr_births);
+        ptr_mp.bind_producers(ptr_q.configured(), ptr_p.producer_partitions(), ptr_view@);
+        assert(PartitionedMpAccess::<T, crate::queues::PointerSlot<T>>::initial_budget_floor() >= 4) by (compute);
+        assert(ptr_mp.budgets[0].remaining() >= 4);
+    }
+    let pr0 = {
+        proof_with! { Tracked(&mut ptr_ph), Tracked(&mut ptr_mp), Tracked(&mut ptr_view) => (_, _) }
+        ptr_p.offer_to(0, p0)
+    };
+    proof! {
+        assert(ptr_mp.budgets[0].remaining() >= 2);
+        assert(ptr_mp.has_budget_all(1, 2));
+    }
+    let pr1 = {
+        proof_with! { Tracked(&mut ptr_ph), Tracked(&mut ptr_mp), Tracked(&mut ptr_view) => (_, _) }
+        ptr_p.offer(p1)
+    };
+    let _ppk = {
+        proof_with! { Tracked(&mut ptr_ch) => _ }
+        ptr_c.peek_with::<bool>(|_x: &T| true)
+    };
+    let _ppoll = {
+        proof_with! { Tracked(&mut ptr_ch) => _ }
+        ptr_c.poll()
+    };
+    let _pcl = {
+        proof_with! { Tracked(&mut ptr_ch) => (_, _) }
+        ptr_c.clear()
+    };
+    proof! { assert(pr0 == Ok::<(), T>(()) && pr1 == Ok::<(), T>(())); }
+}

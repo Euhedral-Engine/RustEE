@@ -52,7 +52,9 @@ excluded. The Rust reference and borrowing interpretation is a manual assumption
 trusted preservation rule lets a caller compare two exclusive permissions
 and retain the original location, history and view observations. The
 operation compares proof permissions only. It performs no atomic access
-and supplies no synchronization.
+and supplies no synchronization. Queue growth relies on this rule to
+distinguish a candidate entry marker from the active one while keeping the
+candidate's history for reset.
 
 **Updates.** Dang's thesis *Scaling Up Relaxed Memory Verification with Separation
 Logics* (Definition 3.22, OM-UPDATE) and gpfsl's `AtomicSeen_CON_CAS_int` support the

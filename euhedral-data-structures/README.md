@@ -23,21 +23,63 @@ Padded atomics, queues, sync cells and plain collections for RustEE.
 
 ### Role handles
 
-A queue hands out **role handles**, so the whole public API is safe:
+A queue hands out **role handles** through safe Rust methods:
 
-- A **`Single`** role has at most one live handle at a time, and its methods take `&mut self`.
-  Asking for a second handle while the first is alive panics; dropping the handle frees the role.
-- A **`Multi`** role's handle is `Clone` and may be used from many threads at once.
+- A **`Single`** role has at most one live handle at a time. Its handle uses `&mut self` to produce or consume items.
+  `try_producer` and `try_consumer` return `None` while that role is held. Dropping its handle makes it available again.
+- A **`Multi`** role's `producer` or `consumer` returns a cloneable handle that may be used from many threads at once.
+
+Use `new_with_handles`, `with_pool_and_handles`, or `bounded_with_handles` to construct a fresh queue and
+its initial producer and consumer together. Partitioned queues also provide `with_partitions_and_handles`.
+A failed partitioned checkout releases the acquired prefix before returning and leaves queued items intact.
 
 So `MpscQueue<T>` gives a cloneable `Producer<T, Multi>` and one `Consumer<T, Single>`.
 
 ### Chunked queues
 
-An unbounded queue (`Queue::new(chunk_size)`) grows as needed; `with_pool` reuses retired chunks. A bounded queue (`Queue::bounded(capacity)`) holds exactly `capacity` elements, and `offer` hands the element back when it is full. A consumer that sees an element sees everything its producer wrote before offering it.
+An unbounded queue (`Queue::new(chunk_size)`) may grow when the producer sees no usable slot.
+Space may already exist or become available before the producer links the next chunk. On normal
+return, `offer` accepts the item and `fill` takes the entire input. `with_pool` enables best-effort
+reuse of retired chunks.
 
-A consumer can `poll` one element, `peek` at it, `drain` up to a limit into a closure, `drain_while`
-up to the first element a `stop` predicate matches (leaving it queued), or `drain_to` another
-queue's producer or a `Vec`. With a `Multi` consumer, `poll` returns `None` and `drain` stops early if another consumer is in the queue. `with_max_consume_batch` caps how many elements one consumer takes at a time.
+A bounded queue (`Queue::bounded(capacity)`) holds exactly `capacity` elements. When the producer
+sees no free slot, `offer` may return the original item and `fill` may leave an ordered suffix, even
+while a consumer is freeing space.
+A consumer that sees an element sees everything its producer wrote before offering it.
+
+Multi-producer reservation and resize proofs require the counter to advance less than one full cycle
+from each tail or epoch write actually observed to a compare-and-exchange that depends on it. A full
+cycle spans `2^63` item positions. At a successful epoch renewal, the logical epoch must be at or ahead
+of the observed head by less than one full cycle. The distance includes consumer progress the producer
+has yet to observe. The bounded full check also requires the observed head to be less than
+`2^63 - capacity` item positions ahead of the observed tail. Unbounded queues have no configured
+item cap. These proof conditions have no runtime enforcement, and safe-API behavior outside them
+remains unresolved.
+[Multi-producer proof scope](proofs/queues/multi-producer-resize.md#counter-cycle-scope)
+
+A consumer inspects the published front with `peek` (single consumer) or `peek_with` (multiple
+consumers), leaving it queued. `poll` removes and returns it. If a producer reserves the front
+but has yet to publish it, these calls return `None` even if a later item is ready.
+Following a chunk link keeps the same logical front. Peek never advances it. Poll and drain
+advance it by the number of items they take.
+
+`drain` hands the published FIFO prefix to a closure up to a limit and returns the count.
+`drain_while` also stops before the first item matching its stop predicate. A consumer publishes
+its progress at chunk crossings and when a batch ends. A `Multi` consumer can also return
+`None` or stop draining when another consumer is active. `with_max_consume_batch` caps how many
+elements one consumer takes at a time.
+
+`drain_to` moves items to another queue's producer or a `Vec`.
+An unpublished front item can also stop `drain_to` or end a `clear`, leaving later items queued.
+A sink refusal stops `drain_to` and keeps the refused item at the front.
+
+`size_long` is exact at rest for bounded queues and for unbounded queues with
+`2 * backlog < 2^64 - W`, where `W` is the chunk's credit window in counter units.
+It is an estimate while a thread is adding or removing items.
+A single producer can publish items before updating the tail. Multiple producers claim tail
+positions before publishing the items in them. The size estimate can lag published single-producer
+items or include multi-producer positions whose items are unavailable.
+[Idle queue size](proofs/queues/sizing-and-indexing.md#idle-queue-size)
 
 ### Plain queue
 
@@ -65,9 +107,7 @@ ordering between partitions. A partitioned queue with one partition is FIFO.
 use euhedral_data_structures::queues::{MpscQueue, PartitionedMpscQueue};
 
 // Many producers, one consumer.
-let queue = MpscQueue::<u32>::new(64);
-let producer = queue.producer();
-let mut consumer = queue.consumer();
+let (_, producer, mut consumer) = MpscQueue::<u32>::new_with_handles(64);
 producer.clone().offer(1).unwrap();
 producer.offer(2).unwrap();
 let mut taken = Vec::new();
@@ -75,9 +115,8 @@ assert_eq!(consumer.drain_all(|item| taken.push(item)), 2);
 assert_eq!(taken, [1, 2]);
 
 // Four partitions; the same seed always lands in the same partition, in order.
-let partitioned = PartitionedMpscQueue::<u32>::with_partitions(4, 64);
-let producer = partitioned.producer();
-let mut consumer = partitioned.consumer();
+let (partitioned, producer, mut consumer) =
+    PartitionedMpscQueue::<u32>::with_partitions_and_handles(4, 64);
 for item in 0..3 {
     producer.offer_seeded(7, item).unwrap();
 }

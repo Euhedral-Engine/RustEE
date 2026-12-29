@@ -10,6 +10,7 @@
 //!
 //! A trusted file may hold anything.
 
+use super::head_release;
 use super::sha256::sha256;
 use super::tokens::{Token, is_ident_start};
 
@@ -41,8 +42,10 @@ const ALLOWED_VSTD: &[&str] = &[
     "vstd::arithmetic::div_mod::lemma_add_mod_noop_right",
     "vstd::arithmetic::div_mod::lemma_fundamental_div_mod",
     "vstd::arithmetic::div_mod::lemma_fundamental_div_mod_converse_mod",
+    "vstd::arithmetic::div_mod::lemma_mod_multiples_vanish",
     "vstd::arithmetic::div_mod::lemma_small_div_converse",
     "vstd::arithmetic::div_mod::lemma_small_mod",
+    "vstd::arithmetic::div_mod::lemma_sub_mod_noop",
     "vstd::arithmetic::div_mod::rust_rem",
     "vstd::arithmetic::power2::lemma_pow2_adds",
     "vstd::arithmetic::power2::lemma_pow2_pos",
@@ -55,6 +58,11 @@ const ALLOWED_VSTD: &[&str] = &[
     "vstd::bits::lemma_u64_pow2_no_overflow",
     "vstd::bits::lemma_u64_shl_is_mul",
     "vstd::bits::lemma_u64_shr_is_div",
+    "vstd::bits::lemma_unsigned_int_max_is_pow2_minus_1",
+    "vstd::bits::lemma_usize_low_bits_mask_is_mod",
+    "vstd::bits::lemma_usize_pow2_no_overflow",
+    "vstd::bits::lemma_usize_shl_is_mul",
+    "vstd::bits::lemma_usize_shr_is_div",
     "vstd::bits::low_bits_mask",
     "vstd::cell::CellId",
     "vstd::float::FloatBitsProperties",
@@ -72,6 +80,7 @@ const ALLOWED_VSTD: &[&str] = &[
     "vstd::raw_ptr::ptrs_mut_eq_sized",
     "vstd::resource::Loc",
     "vstd::resource::frac::FracGhost",
+    "vstd::resource::frac_opt::Frac",
     "vstd::resource::ghost_var::GhostVar",
     "vstd::resource::ghost_var::GhostVarAuth",
     "vstd::seq_lib::group_seq_properties",
@@ -82,7 +91,9 @@ const ALLOWED_VSTD: &[&str] = &[
     "vstd::set_lib::range_set_properties",
     "vstd::shared::Shared",
     "vstd::std_specs::bits::axiom_u64_leading_zeros",
+    "vstd::std_specs::bits::axiom_usize_leading_zeros",
     "vstd::std_specs::bits::u64_leading_zeros",
+    "vstd::std_specs::bits::usize_leading_zeros",
     "vstd::std_specs::cmp::PartialEqSpecImpl",
     "vstd::std_specs::iter::DoubleEndedIteratorSpecImpl",
     "vstd::std_specs::iter::ExactSizeIteratorSpecImpl",
@@ -90,12 +101,13 @@ const ALLOWED_VSTD: &[&str] = &[
     "vstd::std_specs::iter::IteratorSpecImpl",
     "vstd::std_specs::vec::axiom_spec_len",
     "vstd::thread::IsThread",
+    "vstd::tokens::CountToken",
     "vstd::tokens::ElementToken",
     "vstd::tokens::UniqueElementToken",
     "vstd::tokens::UniqueValueToken",
-    "vstd::tokens::ValueToken",
     "vstd::tokens::InstanceId",
     "vstd::tokens::UniqueElementToken",
+    "vstd::tokens::ValueToken",
     "vstd::wrapping::i64_specs::wrapping_add",
     "vstd::wrapping::i64_specs::wrapping_sub",
     "vstd::wrapping::u64_specs::wrapping_mul",
@@ -140,6 +152,58 @@ const FN_HEAD: &[&str] = &[
     "default",
 ];
 
+const LINK_SOURCE: &str = "euhedral-data-structures/src/queues/chunk/successor/native.rs";
+const LINK_ATOMICS: [&str; 3] = [
+    "publish_byte_link",
+    "observe_byte_link",
+    "publish_pointer_link",
+];
+
+/// Only these three single-operation leaves can run with an open LINK invariant.
+fn link_atomic_attribute(tokens: &[Token], method: &str) -> Option<usize> {
+    let body = match method {
+        "observe_byte_link" => String::from(
+            "let ghost before = view@;
+             let (value, Ghost(read)) = tag.load(Ordering::Acquire, Tracked(view), Tracked(point));
+             let tracked handoff = match published {
+                 Some(release) => acquired_link(release, *point, value, before, view@, read),
+                 None => None,
+             };
+             (value, (Tracked(handoff), Ghost(read))) }",
+        ),
+        "publish_byte_link" | "publish_pointer_link" => {
+            let word = if method == "publish_byte_link" {
+                "LINK"
+            } else {
+                "marker"
+            };
+            format!("let ghost prior = *point;
+                let ghost before = view@;
+                let Ghost(release) = tag.store({word}, Ordering::Release, Tracked(view), Tracked(point));
+                proof {{ published_latest(prior, *point, before, view@, {word}, vacant, release); }}
+                let tracked (published, producer) = published_link(staged, prior, *point, {word}, before, view@, release);
+                (Tracked(published), Tracked(producer)) }}")
+        }
+        _ => return None,
+    };
+    let block = super::tokens::tokens("verus! { #[verifier::atomic]");
+    let open = unconditional_item_start(tokens, &block)? + 2;
+    let items = tokens.get(open + 1..close_of(tokens, open))?;
+    let arguments = if method == "publish_pointer_link" {
+        "tag: &PAtomicWeakPtr<u8>, marker: *mut u8,"
+    } else {
+        "tag: &PAtomicWeakU8,"
+    };
+    let header = super::tokens::tokens(&format!(
+        r#"#[verifier::atomic] #[inline(always)]
+            #[allow(clippy::type_complexity, reason = "the receipts erase from the physical access")]
+            pub(in crate::queues) fn {method}<T>({arguments}"#
+    ));
+    let start = open + 1 + unconditional_item_start(items, &header)?;
+    let (_, brace, _) = method_bounds(tokens, method, Some("no_unwind"))?;
+    item_body_matches(tokens, brace, &body).then_some(start + 2)
+}
+
 /// The problems of a proven file, each with its line. `ghost_only`: only Verus compiles the file (it sits in a `verus/`
 /// folder or is mounted under `#[cfg(verus_keep_ghost)]`), so all of it is held to the Verus-only rule. `listed_vstd`:
 /// the file is outside the exempt folder, so it names only the `vstd` paths on `ALLOWED_VSTD`.
@@ -154,6 +218,7 @@ pub(super) fn proven_problems(
     let before = |at: usize, back: usize| at.checked_sub(back).map_or("", text);
     let machine = machine_ranges(tokens);
     let mut problems = atomic_effect_problems(path, tokens);
+    let release_attribute = head_release::attribute(path, tokens);
     if path == "euhedral-data-structures/src/sync/waiters/registrations.rs"
         && !single_wake_entry(tokens)
     {
@@ -183,19 +248,29 @@ pub(super) fn proven_problems(
                     .checked_sub(2)
                     .is_some_and(|start| allows_atomic_cas_retry(path, tokens, start));
             let guarded_retry = attribute == "exec_allows_no_decreases_clause"
-                && at
-                    .checked_sub(6)
-                    .is_some_and(|start| allows_pool_retry_attribute(path, tokens, start));
+                && at.checked_sub(6).is_some_and(|start| {
+                    allows_pool_retry_attribute(path, tokens, start)
+                        || mp_reserve_retry_attribute(path, tokens, start)
+                        || allows_consumer_clear_attribute(path, tokens, start)
+                });
             let prophetic = attribute == "prophetic"
                 && at.checked_sub(2).is_some_and(|start| {
                     allows_owned_write_transition(path, tokens, start)
                         || allows_collection_prophecy(path, tokens, start)
                 });
+            let release = attribute == "atomic" && release_attribute == Some(at);
+            let link_atomic = attribute == "atomic"
+                && path == LINK_SOURCE
+                && LINK_ATOMICS
+                    .iter()
+                    .any(|method| link_atomic_attribute(tokens, method) == Some(at));
             if !ALLOWED_VERIFIER.contains(&attribute)
+                && !link_atomic
                 && !waiter_loop
                 && !cas_retry
                 && !guarded_retry
                 && !prophetic
+                && !release
             {
                 add(
                     at,
@@ -212,6 +287,13 @@ pub(super) fn proven_problems(
                 at,
                 "unchecked code",
                 format!("`{name}` makes Verus take code unchecked; it belongs in a trusted file"),
+            );
+        } else if name == "requires" && requires_a_false_clause(tokens, at) {
+            add(
+                at,
+                "unreachable scope",
+                "`requires false` lets a function be called only from dead code and is disallowed in proven files"
+                    .to_owned(),
             );
         } else if name.starts_with("assume") || name.starts_with("admit") {
             add(
@@ -241,8 +323,13 @@ pub(super) fn proven_problems(
             if !lint_only
                 && !at.checked_sub(2).is_some_and(|start| {
                     allows_waiter_loop(path, tokens, start)
+                        || chunk_teardown_loop_start(path, tokens, start).is_some()
                         || allows_pool_retry_attribute(path, tokens, start)
+                        || allows_consumer_clear_attribute(path, tokens, start)
                         || allows_pool_loop_invariant(path, tokens, start)
+                        || mp_reserve_retry_attribute(path, tokens, start)
+                        || mp_reserve_loop_invariant(path, tokens, start)
+                        || queue_allocation_loop_start(path, tokens, start).is_some()
                 })
             {
                 add(
@@ -258,8 +345,13 @@ pub(super) fn proven_problems(
             if !keep_ghost
                 && !at.checked_sub(4).is_some_and(|start| {
                     allows_waiter_loop(path, tokens, start)
+                        || chunk_teardown_loop_start(path, tokens, start).is_some()
                         || allows_pool_retry_attribute(path, tokens, start)
+                        || allows_consumer_clear_attribute(path, tokens, start)
                         || allows_pool_loop_invariant(path, tokens, start)
+                        || mp_reserve_retry_attribute(path, tokens, start)
+                        || mp_reserve_loop_invariant(path, tokens, start)
+                        || queue_allocation_loop_start(path, tokens, start).is_some()
                 })
             {
                 add(
@@ -269,13 +361,45 @@ pub(super) fn proven_problems(
                 );
             }
         } else if listed_vstd && name == "vstd" {
-            let path = vstd_path(tokens, at);
-            if !ALLOWED_VSTD.contains(&path.as_str()) {
+            let name = vstd_path(tokens, at);
+            let is_tagged_cell = path
+                == "euhedral-data-structures/src/queues/chunk/tagged_payload.rs"
+                && matches!(
+                    name.as_str(),
+                    "vstd::cell::pcell_maybe_uninit::PCell"
+                        | "vstd::cell::pcell_maybe_uninit::PointsTo"
+                );
+            let tagged_slot_permission = matches!(
+                path,
+                "euhedral-data-structures/src/queues/chunk/tagged_allocation.rs"
+                    | "euhedral-data-structures/src/queues/chunk/tagged_payload/physical.rs"
+                    | "euhedral-data-structures/src/queues/core/assembly/activation/physical.rs"
+            ) && name == "vstd::cell::pcell_maybe_uninit::PointsTo";
+            let cursor_cell = path == "euhedral-data-structures/src/queues/core/storage.rs"
+                && matches!(
+                    name.as_str(),
+                    "vstd::cell::pcell::PCell" | "vstd::cell::pcell::PointsTo"
+                );
+            let bounded_head_permission = path
+                == "euhedral-data-structures/src/queues/core/initial_chunk.rs"
+                && name == "vstd::cell::pcell::PointsTo";
+            let queue_raw_owner = path == "euhedral-data-structures/src/queues/chunk/raw_owner.rs"
+                && matches!(
+                    name.as_str(),
+                    "vstd::raw_ptr::PointsTo" | "vstd::raw_ptr::ptr_ref"
+                );
+            if !ALLOWED_VSTD.contains(&name.as_str())
+                && !queue_raw_owner
+                && !bounded_head_permission
+                && !is_tagged_cell
+                && !tagged_slot_permission
+                && !cursor_cell
+            {
                 add(
                     at,
                     "vstd name",
                     format!(
-                        "`{path}` is not on `ALLOWED_VSTD` (verus_trust/rules.rs); name each allowed path whole, \
+                        "`{name}` is not on `ALLOWED_VSTD` (verus_trust/rules.rs); name each allowed path whole, \
                          with no brace group or glob but `prelude::*`"
                     ),
                 );
@@ -653,47 +777,86 @@ pub(super) fn pool_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usize, 
     let methods: &[(&str, &str)] = match file {
         "queue_boundary.rs" => &[
             (
-                "bounded_native",
-                "let queue = Queue::<T, Multi, C>::bounded(capacity); (queue.consumer(), queue.producer())",
+                "bounded_pair",
+                "proof {
+                    assert(MAX_CAPACITY < MAX_SIZE) by (compute);
+                }
+                let (consumer, producer, shared, fresh) =
+                    Queue::<T, Multi, C>::bounded_mp_pair(capacity, Ghost(namespace));
+                (consumer, producer, QueueAccess { shared }, fresh)",
             ),
             (
-                "bounded_pair",
-                "let (consumer, producer) = bounded_native::<T, C>(capacity);
-                let tracked (authority, fresh) = QueueAuthority::new(producer_id(producer), capacity, namespace);
-                let tracked shared = Shared::new(authority);
-                (consumer, producer, QueueAccess { #[cfg(verus_keep_ghost)] shared: Tracked(shared), _item: PhantomData, }, Tracked(fresh))",
+                "offer",
+                "let (result, Ghost(transfer), Ghost(refused), remaining) = producer.offer_bounded_tagged(
+                    item, Tracked(_access.shared.borrow().borrow()), Tracked(shared), Tracked(owned),
+                );
+                let ghost observed = OfferObservation {
+                    producer: *producer,
+                    ledger: _access.ledger_id(),
+                    original: owned.occurrence(),
+                    result,
+                    transfer,
+                    refused,
+                };
+                (result, Ghost(observed), remaining)",
             ),
             (
                 "refill",
-                "consumer.drain(|item| vec_push_reserved(buffer, item), limit as u64); (Ghost::assume_new(), Tracked::assume_new())",
+                "let (removed, owned, Ghost(empty_read)) = consumer.drain_bounded_into(
+                    buffer, limit, Tracked(_access.shared.borrow().borrow()), Tracked(read),
+                );
+                proof {
+                    if let Some(witness) = empty_read {
+                        assert(_access.witnesses_empty_front(witness, removed@.stopped));
+                    }
+                }
+                (removed, owned)",
             ),
             (
                 "poll",
-                "let item = consumer.poll(); (item, Ghost::assume_new(), Tracked::assume_new())",
+                "let (item, observed, owned, Ghost(empty_read)) = consumer.poll_bounded_tagged(
+                    Tracked(_access.shared.borrow().borrow()), Tracked(read),
+                );
+                proof {
+                    if let Some(witness) = empty_read {
+                        assert(_access.witnesses_empty_front(witness, observed@.unwrap().stopped));
+                    }
+                }
+                (item, observed, owned)",
             ),
             (
                 "clear_single",
-                "consumer.clear(); Ghost::assume_new()",
+                "let (observed, Ghost(empty_read)) = consumer.clear_bounded(
+                    Tracked(_access.shared.borrow().borrow()), Tracked(read),
+                );
+                proof {
+                    assert(_access.witnesses_empty_front(empty_read, observed@.stopped));
+                }
+                observed",
             ),
             (
                 "clear_shared_batch",
-                "let (cleared, observed) = clear_shared(consumer); (cleared, observed, Ghost::assume_new())",
-            ),
-            (
-                "clear_shared",
-                "let (cleared, Ghost(claims)) = consumer.clear_single_observed();
-                (cleared, Ghost(SharedClear { queue: consumer_id(*consumer), attempts: claims.0,
-                    discarded: claims.1, released: claims.2, }))",
+                "let (cleared, batch, Ghost(empty_read)) = consumer.clear_bounded_single(
+                    Tracked(_access.shared.borrow().borrow()), Tracked(read),
+                );
+                let ghost observed = SharedClear {
+                    queue: consumer_id(*consumer),
+                    attempts: seq![(*consumer, cleared)],
+                    discarded: if cleared { seq![*consumer] } else { Seq::empty() },
+                    released: if cleared { seq![*consumer] } else { Seq::empty() },
+                };
+                proof {
+                    if let Some(witness) = empty_read {
+                        assert(_access.witnesses_empty_front(witness, batch@.unwrap().stopped));
+                    }
+                }
+                (cleared, Ghost(observed), batch)",
             ),
         ],
         "recycler/native.rs" => &[
             ("downgrade", "WeakReturn(Arc::downgrade(strong))"),
             ("clone_weak", "WeakReturn(Weak::clone(&weak.0))"),
             ("upgrade", "weak.0.upgrade()"),
-            (
-                "offer",
-                "let result = producer.offer(item); (result, Ghost::assume_new(), Tracked::assume_new())",
-            ),
         ],
         "return_drop/native.rs" => &[
             (
@@ -870,42 +1033,626 @@ pub(super) fn pool_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usize, 
     required_effects(tokens, methods, "object pool effects")
 }
 
-pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usize, String)> {
-    let Some(file) = path.strip_prefix("euhedral-data-structures/src/") else {
-        return Vec::new();
+fn slot_word_problems(path: &str, tokens: &[Token]) -> Vec<(usize, String)> {
+    const CHUNK: &str = "euhedral-data-structures/src/queues/chunk.rs";
+    const COMPACT: &str = "euhedral-data-structures/src/queues/chunk/compact_payload.rs";
+    const TAGGED_PAYLOAD: &str = "euhedral-data-structures/src/queues/chunk/tagged_payload.rs";
+    const TAGS: &str = "euhedral-data-structures/src/queues/chunk/slot_link.rs";
+    const BYTE: &str = "euhedral-weak-memory/src/atomic_weak.rs";
+    const POINTER: &str = "euhedral-weak-memory/src/atomic_weak/pointer.rs";
+    let (drop_sites, peek_sites) = match path {
+        CHUNK => (0, 0),
+        TAGGED_PAYLOAD => (1, 0),
+        COMPACT => (1, 1),
+        TAGS => (4, 2),
+        BYTE => (1, 0),
+        POINTER => (1, 1),
+        _ => (0, 0),
     };
-    let implementations: &[(&str, &str)] = match file {
-        "queues/chunk.rs" => &[
-            ("impl<T, S: SlotStorage<T>> Drop for Chunk<T, S> {",
-                "fn drop(&mut self) { for slot in self.slots.iter_mut() {
-                    unsafe { slot.drop_if_full() };
-                } } }"),
-            ("impl<T, S: SlotStorage<T>> Drop for ChunkPool<T, S> {",
-                "fn drop(&mut self) {
-                    let ring = &mut *self.ring;
-                    let (head, tail) = (ring.head.load(Ordering::Relaxed), ring.tail.load(Ordering::Relaxed),);
-                    let mut at = head;
-                    while at != tail {
-                        let chunk = ring.cells[at & self.ring_mask].load(Ordering::Relaxed);
-                        drop(unsafe { Box::from_raw(chunk) });
-                        at = at.wrapping_add(1);
-                    }
-                } }"),
-        ],
-        "queues/core.rs" => &[("impl<T, S: SlotStorage<T>> Drop for Core<T, S> {",
-            "fn drop(&mut self) {
-                let mut chunk = *self.consumer.head_chunk.get_mut();
-                while !chunk.is_null() {
-                    let boxed = unsafe { Box::from_raw(chunk) };
-                    chunk = boxed.next.load(Ordering::Relaxed);
+    let mut problems = Vec::new();
+    for (name, sites) in [
+        ("word_for_drop", drop_sites),
+        ("borrow_word_for_peek", peek_sites),
+    ] {
+        if tokens.iter().filter(|token| token.text == name).count() != sites {
+            problems.push((1, format!("slot word access: unexpected use of {name}")));
+        }
+    }
+    match path {
+        BYTE => problems.extend(required_effects(
+            tokens,
+            &[("word_for_drop", "self.ato.get_mut()")],
+            "slot word access",
+        )),
+        POINTER => problems.extend(required_effects(
+            tokens,
+            &[
+                ("word_for_drop", "self.atomic.get_mut()"),
+                ("borrow_word_for_peek", "unsafe { &*self.atomic.as_ptr() }"),
+            ],
+            "slot word access",
+        )),
+        head_release::COMPACT_SOURCE => {
+            if head_release::attribute(path, tokens).is_none()
+                || !one_word_effect(
+                    tokens,
+                    "store_for_peek",
+                    "self.store(value, Ordering::Release, Tracked(view), Tracked(point))",
+                )
+            {
+                problems.push((
+                    1,
+                    "compact peek publication must store once with Release".to_owned(),
+                ));
+            }
+            if !one_word_effect(
+                tokens,
+                "store_for_peek_in",
+                "self.store(value, Ordering::Release, Tracked(view), Tracked(&mut point))",
+            ) {
+                problems.push((
+                    1,
+                    "bounded compact peek publication must store once with Release".to_owned(),
+                ));
+            }
+        }
+        TAGS => {
+            if head_release::attribute(path, tokens).is_none() {
+                problems.push((1, "tagged front must use the checked Acquire".to_owned()));
+            }
+            for (tag, publish, observe) in [
+                (
+                    "ByteTag",
+                    r#"#[allow(unused_variables, reason = "the receipts erase from native Rust")]
+                    let receipts = verus_exec_expr! { native::publish_byte_link::<T>(
+                        &self.atomic, Tracked(point), Tracked(view), Tracked(staged), Ghost(*successor), Ghost(vacant),
+                    ) }; ()"#,
+                    None,
+                ),
+                (
+                    "PointerTag",
+                    r#"#[allow(unused_variables, reason = "the receipts erase from native Rust")]
+                    let receipts = verus_exec_expr! { native::publish_pointer_link::<T>(
+                        &self.atomic, marker, Tracked(point), Tracked(view), Tracked(staged), Ghost(*successor), Ghost(vacant),
+                    ) }; ()"#,
+                    Some(
+                        "let result = { native::observe_pointer_link::<T>(&self.atomic) }; result",
+                    ),
+                ),
+            ] {
+                let implementation =
+                    unique_item_body(tokens, &format!("#[verus_verify] impl {tag} {{"))
+                        .unwrap_or(&[]);
+                problems.extend(required_effects(
+                    implementation,
+                    &[("word_for_drop", "verus_exec_expr! { self.atomic.word_for_drop(Tracked(point), Ghost(tip)) }"),
+                      ("publish_link", publish)],
+                    "checked slot tag dispatch",
+                ));
+                if let Some(observe) = observe {
+                    problems.extend(required_effects(
+                        implementation,
+                        &[("observe_link", observe)],
+                        "checked slot tag dispatch",
+                    ));
                 }
-            } }")],
-        "queues/plain_queue/std_glue.rs" => &[
-            ("impl<T> Drop for PlainQueue<T> {", "fn drop(&mut self) { self.clear_items(true); } }"),
-            ("impl<T> Drop for ClearGuard<'_, T> {",
-                "fn drop(&mut self) { if let Some(queue) = &mut self.queue { queue.clear_items(true); } } }"),
+            }
+            let pointer =
+                unique_item_body(tokens, "#[verus_verify] impl PointerTag {").unwrap_or(&[]);
+            problems.extend(required_effects(
+                tokens,
+                &[("release_for_peek_in", "self.atomic.store_for_peek_in::<K, S, P, R>(value, Tracked(view), Tracked(invariant), Tracked(request))")],
+                "bounded compact slot publication",
+            ));
+            problems.extend(required_effects(
+                pointer,
+                &[
+                    ("borrow_word_for_peek", "verus_exec_expr! { unsafe { self.atomic.borrow_word_for_peek(Tracked(point), Tracked(view), Tracked(publication)) } }"),
+                    ("publish_value", "let _publication = verus_exec_expr! { self.atomic.store_for_peek(value, Tracked(point), Tracked(view)) }; ()"),
+                ],
+                "checked slot tag dispatch",
+            ));
+        }
+        _ => {}
+    }
+    problems
+}
+
+fn compact_pointer_problems(path: &str, tokens: &[Token]) -> Vec<(usize, String)> {
+    let implementations: &[(&str, &str, &str, &str, &str)] = match path {
+        "euhedral-core/src/frames/mod.rs" => &[
+            (
+                "#[repr(transparent)] pub struct FrameBox {",
+                "ptr: NonNull<FrameHead>, }",
+                "unsafe impl CompactPointer for FrameBox {",
+                "let this = ManuallyDrop::new(self); this.ptr.as_ptr().cast::<u8>()",
+                "Self { ptr: unsafe { NonNull::new_unchecked(ptr.cast::<FrameHead>()) }, }",
+            ),
+            (
+                "#[repr(transparent)] pub struct TypedFrame<F> {",
+                "raw: FrameBox, _marker: PhantomData<F>, }",
+                "unsafe impl<F: Frame> CompactPointer for TypedFrame<F> {",
+                "self.raw.into_raw()",
+                "Self { raw: unsafe { FrameBox::from_raw(ptr) }, _marker: PhantomData, }",
+            ),
         ],
-        "sync/claim_cell.rs" => &[("impl<T> Drop for ClaimGuard<'_, T> {",
+        "euhedral-data-structures/tests/unit/queues/chunk.rs" => &[(
+            "#[repr(transparent)] struct AlignedItem {",
+            "ptr: ptr::NonNull<AlignedInner>, }",
+            "unsafe impl CompactPointer for AlignedItem {",
+            "let this = std::mem::ManuallyDrop::new(self); this.ptr.as_ptr().cast::<u8>()",
+            "Self { ptr: unsafe { ptr::NonNull::new_unchecked(ptr.cast::<AlignedInner>()) }, }",
+        )],
+        _ => &[],
+    };
+    let mut problems = Vec::new();
+    let sites = tokens
+        .windows(2)
+        .filter(|pair| pair[0].text == "CompactPointer" && pair[1].text == "for")
+        .count();
+    if sites != implementations.len() {
+        problems.push((
+            1,
+            "compact pointer implementations must be audited".to_owned(),
+        ));
+    }
+    for (representation, fields, head, into_raw, from_raw) in implementations {
+        if !one_pool_item(tokens, representation, fields) {
+            problems.push((
+                1,
+                format!("compact pointer representation: {representation}"),
+            ));
+        }
+        let implementation = unique_item_body(tokens, head).unwrap_or(&[]);
+        problems.extend(required_effects(
+            implementation,
+            &[("into_raw", into_raw), ("from_raw", from_raw)],
+            "compact pointer conversions",
+        ));
+    }
+    problems
+}
+
+pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usize, String)> {
+    let mut problems = slot_word_problems(path, tokens);
+    problems.extend(compact_pointer_problems(path, tokens));
+    let Some(file) = path.strip_prefix("euhedral-data-structures/src/") else {
+        return problems;
+    };
+    let adoption_retirement_sites = tokens
+        .iter()
+        .filter(|token| token.text == "retire_arc_adoption")
+        .count();
+    let expected_retirement_sites = usize::from(matches!(
+        file,
+        "queues/core/trusted_drop.rs" | "queues/core/assembly/arc_adoption.rs"
+    ));
+    if adoption_retirement_sites != expected_retirement_sites {
+        problems.push((
+            1,
+            "queue Arc adoption retirement belongs to Core::drop".to_owned(),
+        ));
+    }
+    let terminal_install_sites = tokens
+        .iter()
+        .filter(|token| token.text == "install_terminal")
+        .count();
+    let expected_terminal_install_sites = usize::from(
+        file == "queues/chunk/assembly/retirement.rs"
+            || file == "queues/chunk/tagged_payload/bounded_teardown.rs"
+            || file == "queues/chunk/compact_payload/bounded_teardown.rs",
+    );
+    if terminal_install_sites != expected_terminal_install_sites {
+        problems.push((
+            1,
+            "chunk terminal packet installation is exclusive to checked cleanup".to_owned(),
+        ));
+    }
+    let chunk_drop_sites = tokens
+        .iter()
+        .filter(|token| token.text == "drop_slots")
+        .count();
+    let expected_chunk_drop_sites = usize::from(matches!(
+        file,
+        "queues/chunk/trusted_drop.rs" | "queues/chunk/assembly/retirement.rs"
+    ));
+    if chunk_drop_sites != expected_chunk_drop_sites {
+        problems.push((1, "chunk slot scan belongs to Chunk::drop".to_owned()));
+    }
+    let unsafe_impl_count = tokens
+        .windows(2)
+        .filter(|pair| pair[0].text == "unsafe" && pair[1].text == "impl")
+        .count();
+    if (file == "queues/chunk.rs" && unsafe_impl_count != 0)
+        || (file == "queues/chunk/trusted_drop.rs" && unsafe_impl_count != 2)
+        || (file == "queues/chunk/tagged_payload.rs" && unsafe_impl_count != 1)
+        || (file == "queues/chunk/tagged_payload/drop.rs" && unsafe_impl_count != 0)
+        || (file == "queues/core.rs" && unsafe_impl_count != 0)
+        || (file == "queues/core/trusted_drop.rs" && unsafe_impl_count != 2)
+    {
+        problems.push((
+            1,
+            "tagged payload storage: do not widen unsafe trait declarations".to_owned(),
+        ));
+    }
+
+    let bounded_publication = match file {
+        "queues/chunk/compact_payload/bounded_release.rs"
+        | "queues/chunk/tagged_payload/bounded_release.rs" => Some("publish_bounded_payload"),
+        "queues/chunk/slot_link/tagged_release.rs" => Some("release_bounded_tag"),
+        "queues/core/assembly/bounded_loan.rs" => Some("commit_bounded_tail"),
+        "queues/sp_access/native/bounded_tail.rs" => Some("sp_publish_bounded_tail"),
+        _ => None,
+    };
+    if let Some(method) = bounded_publication {
+        let mut declarations = tokens
+            .windows(3)
+            .filter(|site| site[1].text == "fn" && site[2].text == method);
+        if declarations
+            .next()
+            .is_none_or(|site| site[0].text != "unsafe")
+            || declarations.next().is_some()
+        {
+            problems.push((1, format!("bounded publication: {method} must be unsafe")));
+        }
+    }
+
+    if file == "queues/chunk/slot_link/tagged_release.rs"
+        && !one_word_effect(
+            tokens,
+            "release_bounded_tag",
+            "self.atomic.store(FULL, Ordering::Release, Tracked(view), Tracked(&mut point))",
+        )
+    {
+        problems.push((
+            1,
+            "bounded tagged slot must publish FULL once with Release".to_owned(),
+        ));
+    }
+    if file == "queues/chunk/tagged_payload/bounded_release.rs"
+        && !method_body(tokens, "publish_bounded_payload").is_some_and(|body| {
+            let put = super::tokens::tokens("self.value.put(value);");
+            let publish = super::tokens::tokens("self.state.release_bounded_tag(core, self);");
+            let site = |expected: &[Token]| body.windows(expected.len()).enumerate()
+                .filter(|(_, window)| window.iter().map(|token| &token.text)
+                    .eq(expected.iter().map(|token| &token.text)))
+                .map(|(index, _)| index).collect::<Vec<_>>();
+            matches!((site(&put).as_slice(), site(&publish).as_slice()), ([put], [publish]) if put < publish)
+                && body.windows(2).filter(|pair|
+                    matches!(pair[0].text.as_str(), "put" | "release_bounded_tag") && pair[1].text == "("
+                ).count() == 2
+        })
+    {
+        problems.push((1, "bounded tagged payload must initialize the original value cell before publication".to_owned()));
+    }
+
+    if file == "queues/sp_access/native/bounded_head.rs"
+        && !one_word_effect(
+            tokens,
+            "sc_sample_bounded_head",
+            "(self.0).load(Ordering::Relaxed, Tracked(view), Tracked(&parts.0))",
+        )
+    {
+        problems.push((1, "bounded head must sample once with Relaxed".to_owned()));
+    }
+
+    if path == head_release::TAG_SOURCE && head_release::attribute(path, tokens).is_none() {
+        problems.push((
+            1,
+            "queue tag store must be one checked FULL Release".to_owned(),
+        ));
+    }
+    if path == head_release::SOURCE {
+        if head_release::attribute(path, tokens).is_none() {
+            problems.push((1, "queue head store must be one checked Release".to_owned()));
+        }
+        if !one_word_effect(
+            tokens,
+            "publish_head",
+            "self.release_head_word(value, Tracked(view), Tracked(&mut right.point))",
+        ) {
+            problems.push((
+                1,
+                "queue head publication must use the shared Release".to_owned(),
+            ));
+        }
+    }
+
+    if file == "queues/sp_access/native/bounded_head/commit.rs"
+        && !one_word_effect(
+            tokens,
+            "sc_commit_bounded_head",
+            "self.release_head_word(value, Tracked(view), Tracked(&mut window.head.point))",
+        )
+    {
+        problems.push((1, "bounded head must publish once with Release".to_owned()));
+    }
+
+    if file == "queues/sp_access/native/bounded_tail.rs"
+        && !one_word_effect(
+            tokens,
+            "sp_publish_bounded_tail",
+            "(self.0).store(value, Ordering::Release, Tracked(view), Tracked(window.tickets.tail.tracked_borrow_mut()))",
+        )
+    {
+        problems.push((1, "bounded tail must publish once with Release".to_owned()));
+    }
+
+    if file == "queues/sp_access/native.rs" {
+        for (name, body) in [
+            (
+                "claim_tail_word",
+                "($word:expr, $current:expr, $next:expr, $view:expr, $point:expr) => {
+                    verus_exec_expr! {
+                        ($word).0.compare_exchange($current, $next, Ordering::AcqRel, Ordering::Relaxed, Tracked($view), Tracked($point))
+                    }
+                }; }",
+            ),
+            (
+                "read_credit_head",
+                "($word:expr, $view:expr, $point:expr) => {
+                    verus_exec_expr! { ($word).0.load(Ordering::Acquire, Tracked($view), Tracked($point)) }
+                }; }",
+            ),
+            (
+                "write_credit_epoch",
+                "($word:expr, $value:expr, $view:expr, $point:expr) => {
+                    verus_exec_expr! { ($word).0.store($value, Ordering::Relaxed, Tracked($view), Tracked($point)) }
+                }; }",
+            ),
+        ] {
+            if !unconditional_credit_macro(tokens, name, body) {
+                problems.push((1, format!("queue credit: {name} must use its recorded atomic effect")));
+            }
+        }
+    }
+    let credit_accesses: &[(&str, &str, &str)] = match file {
+        "queues/sp_access/native.rs" => &[(
+            "store_relaxed",
+            "write_credit_epoch",
+            "write_credit_epoch!(self, value, view, point)",
+        )],
+        "queues/sp_access/native/multi_producer.rs" => &[(
+            "mp_claim",
+            "claim_tail_word",
+            "let (result, _operation) = claim_tail_word!(self, current, next, &mut *view, &mut *tail);",
+        )],
+        "queues/sp_access/native/shared_claim.rs" => &[(
+            "mp_claim_shared",
+            "claim_tail_word",
+            "let (status, _event) = claim_tail_word!(self, current, next, &mut *view, &mut tail); result = status;",
+        )],
+        "queues/sp_access/native/single_producer.rs" => &[(
+            "refresh",
+            "read_credit_head",
+            "read_credit_head!(self, view, &head.point)",
+        )],
+        "queues/sp_access/native/bounded_refresh.rs" => &[
+            (
+                "acquire_bounded_credit_head",
+                "read_credit_head",
+                "read_credit_head!(self, view, &head.point)",
+            ),
+            (
+                "install_bounded_credit",
+                "write_credit_epoch",
+                "write_credit_epoch!(self, value, view, &mut window.tickets.epoch)",
+            ),
+        ],
+        "queues/sp_access/native/spsc_words.rs" => &[
+            (
+                "acquire_spsc_credit_head",
+                "read_credit_head",
+                "read_credit_head!(self, view, head_point)",
+            ),
+            (
+                "install_spsc_credit",
+                "write_credit_epoch",
+                "write_credit_epoch!(self, value, view, &mut epoch)",
+            ),
+        ],
+        _ => &[],
+    };
+    for (method, name, value) in credit_accesses {
+        if !one_credit_effect(tokens, method, name, value) {
+            problems.push((
+                1,
+                format!("queue credit: {method} must invoke {name} exactly once"),
+            ));
+        }
+    }
+
+    let reservation_loads: &[(&str, &str)] = match file {
+        "queues/sp_access/native/shared_sample.rs" => &[
+            (
+                "mp_read_tail",
+                "self.0.load(Ordering::Acquire, Tracked(&mut *view), Tracked(&state.tail))",
+            ),
+            (
+                "mp_read_epoch",
+                "self.0.load(Ordering::Acquire, Tracked(&mut *view), Tracked(&state.epoch))",
+            ),
+            (
+                "mp_read_head",
+                "self.0.load(Ordering::Acquire, Tracked(&mut *view), Tracked(&state.head.0))",
+            ),
+        ],
+        "queues/core/storage/mp_sample.rs" => &[(
+            "mp_read_chunk",
+            "self.tail_chunk.load(Ordering::Relaxed, Tracked(&mut *view), Tracked(chunk_ref))",
+        )],
+        "queues/sp_access/native/spsc_words.rs" => &[(
+            "sp_publish_spsc_tail",
+            "(self.0).store(value, Ordering::Release, Tracked(view), Tracked(&mut tail))",
+        )],
+        _ => &[],
+    };
+    for (method, effect) in reservation_loads {
+        if !one_word_effect(tokens, method, effect) {
+            problems.push((
+                1,
+                format!("queue reservation: {method} must read its word once"),
+            ));
+        }
+    }
+    // Preserve the same dispatch for callers outside the active-window theorem.
+    if file == "queues/core/storage/mp_publish.rs" {
+        problems.extend(required_effects(
+            tokens,
+            &[
+                (
+                    "mp_publish_offer",
+                    "unsafe { self.mp_publish(chunk, tail, item); } Ok(())",
+                ),
+                (
+                    "mp_publish",
+                    "let _event = verus_exec_expr! { unsafe {
+                        let tracked obj = shared.objective();
+                        S::publish_reserved(self, chunk, position, item, Tracked(obj), Tracked(request), Tracked(seen))
+                    } }; ()",
+                ),
+            ],
+            "queue reservation",
+        ));
+    }
+    if file == "queues/core/storage/mp_batch.rs" {
+        problems.extend(required_effects(
+            tokens,
+            &[
+                (
+                    "publish_next",
+                    "let distance = (index as i64) << SHIFT;
+                    let position = tail.wrapping_add(distance);
+                    unsafe {
+                        self.mp_publish(chunk, position, item);
+                    }
+                    verus_exec_expr! { Tracked((BatchState { plan, shared, instance, grants, events }, seen)) }",
+                ),
+                (
+                    "mp_publish_batch",
+                    "let publish = verus_exec_expr! {
+                        |index: usize, item: T, state: Tracked<BatchProgress<'a, T, S>>|
+                            -> (next: Tracked<BatchProgress<'a, T, S>>)
+                            requires
+                                index < count, plan.valid(self, chunk, tail, index as int, state@),
+                                item == plan.input[plan.cursor + index],
+                            ensures plan.valid(self, chunk, tail, index as int + 1, next@),
+                        {
+                            unsafe {
+                                self.publish_next(chunk, tail, index, item, state)
+                            }
+                        }
+                    };
+                    let start = verus_exec_expr! { Tracked(initial) };
+                    let _done = unsafe {
+                        drain.take_batch(count, start, publish)
+                    };
+                    ()",
+                ),
+            ],
+            "queue reservation",
+        ));
+    }
+    // The verified active window excludes a frozen tail and a renewed epoch. Keep the
+    // executable branches pinned for callers outside that window too.
+    if file == "queues/core/storage/mp_sample.rs" {
+        problems.extend(required_effects(
+            tokens,
+            &[
+                (
+                    "mp_sample",
+                    "
+                let tail = { self.tail_word().mp_read_tail::<T, S>() };
+                if tail & RESIZING != 0 { return { None }; }
+                let epoch = { self.epoch_word().mp_read_epoch::<T, S>() };
+                let chunk = { self.producer_cursor().mp_read_chunk() };
+                Some((tail, epoch, chunk))",
+                ),
+                (
+                    "mp_try_claim",
+                    "
+                let count = if SINGLE {
+                    INCREMENT
+                } else {
+                    let room = mp_room(limit, tail);
+                    if room <= 0 { return { None }; }
+                    mp_min_count(wanted, room)
+                };
+                let claim = { self.tail_word().mp_claim_shared::<T, S, SINGLE>(tail, count) };
+                match claim {
+                    Ok(_) => Some((chunk, tail, count)),
+                    Err(_) => None,
+                }",
+                ),
+            ],
+            "queue reservation",
+        ));
+    }
+    let resize_epoch_access = match file {
+        "queues/sp_access/native/resize.rs" => Some((
+            "mp_install_epoch",
+            "atomic.store(epoch, Ordering::Release, Tracked(view), Tracked(point))",
+        )),
+        "queues/sp_access/native/multi_producer.rs" => Some((
+            "mp_observe",
+            "atomic.load(Ordering::Acquire, Tracked(view), Tracked(point))",
+        )),
+        _ => None,
+    };
+    if let Some((operation, access)) = resize_epoch_access
+        && !one_word_effect(tokens, operation, access)
+    {
+        problems.push((
+            1,
+            format!("resize epoch visibility: {operation} must use the recorded atomic access"),
+        ));
+    }
+    let implementations: &[(&str, &str)] = match file {
+        "queues/chunk/trusted_drop.rs" => &[
+            (
+                "impl<T, S: SlotStorage<T>> Drop for Chunk<T, S> {",
+                "fn drop(&mut self) { self.drop_slots(); } }",
+            ),
+            (
+                "impl<T, S: SlotStorage<T>> Drop for ChunkPool<T, S> {",
+                "fn drop(&mut self) {
+                    self.ring.destroy(self.ring_mask);
+                } }",
+            ),
+        ],
+        "queues/core/trusted_drop.rs" => &[
+            (
+                "impl<T, S: SlotStorage<T>> Drop for Core<T, S> {",
+                "fn drop(&mut self) {
+                    Self::retire_arc_adoption(self);
+                    let mut chunk = unsafe { self.consumer.read_chunk() };
+                    while !chunk.is_null() {
+                        let (_boxed, next) = unsafe { crate::queues::chunk::raw_owner::reclaim_chunk(chunk) };
+                        chunk = next;
+                    }
+                } }",
+            ),
+            (
+                "impl Drop for BoundedHeadCommit<'_> {",
+                "#[inline] fn drop(&mut self) { self.cell.sc_publish_head(self.head); } }",
+            ),
+            (
+                "impl Drop for HeadCommit<'_> {",
+                "#[inline] fn drop(&mut self) { self.cell.sc_publish_head(self.head); } }",
+            ),
+        ],
+        "queues/plain_queue/std_glue.rs" => &[
+            (
+                "impl<T> Drop for PlainQueue<T> {",
+                "fn drop(&mut self) { self.clear_items(true); } }",
+            ),
+            (
+                "impl<T> Drop for ClearGuard<'_, T> {",
+                "fn drop(&mut self) { if let Some(queue) = &mut self.queue { queue.clear_items(true); } } }",
+            ),
+        ],
+        "sync/claim_cell.rs" => &[(
+            "impl<T> Drop for ClaimGuard<'_, T> {",
             "#[inline]
             fn drop(&mut self) {
                 #[cfg(not(loom))]
@@ -922,60 +1669,1781 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
                 }
                 #[cfg(loom)]
                 self.cell.claimed.store(false, Ordering::Release);
-            } }")],
-        "sync/mailbox.rs" => &[("impl<T> Drop for Mailbox<T> {",
+            } }",
+        )],
+        "sync/mailbox.rs" => &[(
+            "impl<T> Drop for Mailbox<T> {",
             "fn drop(&mut self) {
                 let ready = self.head.prepare_drop();
                 checked::destroy(&mut self.head, ready);
-            } }")],
-        "sync/take_all/raw.rs" => &[("impl<N> Drop for Access<'_, N> {",
+            } }",
+        )],
+        "sync/take_all/raw.rs" => &[(
+            "impl<N> Drop for Access<'_, N> {",
             "#[inline(always)]
             fn drop(&mut self) {
                 self.close();
-            } }")],
-        "sync/waiters.rs" => &[("impl Drop for WaiterGuard<'_> {",
+            } }",
+        )],
+        "sync/waiters.rs" => &[(
+            "impl Drop for WaiterGuard<'_> {",
             "fn drop(&mut self) {
                 self.release_registration();
-            } }")],
+            } }",
+        )],
         _ => &[],
     };
-    let mut problems: Vec<_> = implementations
-        .iter()
-        .filter(|(head, body)| !unconditional_module_item(tokens, head, body))
-        .map(|(head, _)| {
-            (
+    problems.extend(
+        implementations
+            .iter()
+            .filter(|(head, body)| !unconditional_module_item(tokens, head, body))
+            .map(|(head, _)| {
+                (
+                    1,
+                    format!("cleanup effects: {head} must clean up every item"),
+                )
+            }),
+    );
+    if file == "queues/chunk/trusted_drop.rs" {
+        let dispatch = super::tokens::tokens(concat!(
+            "#[cfg(not(loom))] ",
+            "#[path = \"access.rs\"] pub(super) mod access; ",
+            "#[cfg(loom)] ",
+            "#[path = \"loom_access.rs\"] pub(super) mod loom_access; ",
+            "#[cfg(not(loom))] pub(super) use access::{Cell, Cursor}; ",
+            "#[cfg(loom)] pub(super) use loom_access::{Cell, Cursor};",
+        ));
+        if !tokens.get(..dispatch.len()).is_some_and(|prefix| {
+            prefix
+                .iter()
+                .map(|token| &token.text)
+                .eq(dispatch.iter().map(|token| &token.text))
+        }) {
+            problems.push((
                 1,
-                format!("cleanup effects: {head} must clean up every item"),
-            )
-        })
-        .collect();
+                "chunk reuse must use checked native access and Loom instrumentation".to_owned(),
+            ));
+        }
+        for (name, expected) in [
+            ("slice_iter_mut", "slice.iter_mut()"),
+            ("slice_iter_mut_next", "iter.next()"),
+        ] {
+            let expected = super::tokens::tokens(expected);
+            let matched = method_bounds(tokens, name, Some("no_unwind"))
+                .and_then(|(_, open, end)| tokens.get(open + 1..end))
+                .is_some_and(|body| {
+                    executable_pool_tokens(body)
+                        .eq(expected.iter().map(|token| token.text.as_str()))
+                });
+            if !matched {
+                problems.push((
+                    1,
+                    format!(
+                        "chunk slice iterator forwarding: {name} must execute the recorded operations"
+                    ),
+                ));
+            }
+        }
+    }
     if file == "queues/chunk.rs" {
+        let dispatch = super::tokens::tokens(
+            "mod assembly;
+             mod boxed_storage;
+             pub(super) mod compact_allocation;
+             pub(super) mod compact_payload;
+             pub(super) mod empty_slots;
+             pub(super) mod front_selection;
+             mod link_clear;
+             pub(super) mod raw_owner;
+             mod retirement;
+             mod reuse;
+             mod ring;
+             mod slot_link;
+             pub(super) mod successor;
+             pub(super) mod tagged_allocation;
+             pub(super) mod tagged_payload;
+             mod trusted_drop;",
+        );
+        if !tokens.get(..dispatch.len()).is_some_and(|prefix| {
+            prefix
+                .iter()
+                .map(|token| &token.text)
+                .eq(dispatch.iter().map(|token| &token.text))
+        }) {
+            problems.push((
+                1,
+                "chunk reuse must use checked native access and Loom instrumentation".to_owned(),
+            ));
+        }
+
+        let pool =
+            unique_item_body(tokens, "impl<T, S: SlotStorage<T>> ChunkPool<T, S> {").unwrap_or(&[]);
+        problems.extend(required_effects(
+            pool,
+            &[("len", "let count = { self.ring.len(self.max) }; count")],
+            "chunk reuse dispatch",
+        ));
+
+        let slot_storage = unique_item_body(
+            tokens,
+            "pub trait SlotStorage<T>: sealed::Sealed + returned::Publisher<T> + SlotOps<T> + Sized {",
+        )
+        .unwrap_or(&[]);
+        let expected_state = super::tokens::tokens(
+            "proof_decl! { let tracked observed; }
+             let state = {
+                 proof_with! { Tracked(shared), Tracked(reader), Tracked(view), Tracked(retained), Ghost(previous) => Tracked(observed) }
+                 front_selection::observe(self)
+             };
+             proof_with! { |= Tracked(observed) }
+             state",
+        );
+        if !method_body(slot_storage, "state").is_some_and(|body| {
+            body.iter()
+                .map(|token| token.text.as_str())
+                .eq(expected_state.iter().map(|token| token.text.as_str()))
+        }) {
+            problems.push((
+                1,
+                "chunk LINK handoff: state must use the original slot observer".to_owned(),
+            ));
+        }
+        problems.extend(required_effects(
+            slot_storage,
+            &[
+                (
+                    "new_empty",
+                    "let (slot, _cell, _tag, _view, _stamp) = Self::initialize_slot(); slot",
+                ),
+                (
+                    "publish",
+                    "let _published = verus_exec_expr! { unsafe { self.publish_slot(value, Tracked(cell), Tracked(tag), Tracked(view), Ghost(empty_stamp)) } }; ()",
+                ),
+                (
+                    "link",
+                    "let _published = verus_exec_expr! { unsafe { self.link_slot::<Chunk<T, Self>>(Tracked(point), Tracked(view), Tracked(staged), Tracked(successor), Ghost(vacant)) } }; ()",
+                ),
+                (
+                    "peek",
+                    "verus_exec_expr! { unsafe { self.peek_slot(Tracked(readable), Tracked(tag), Tracked(view)) } }",
+                ),
+                (
+                    "take",
+                    "let (value, _cell, _store, _before, _after) = verus_exec_expr! { unsafe { self.take_slot(Tracked(readable), Tracked(tag), Tracked(view)) } }; value",
+                ),
+                (
+                    "clear_link",
+                    "let _cleared = verus_exec_expr! { unsafe { self.clear_link_slot(Tracked(tag), Tracked(view)) } }; ()",
+                ),
+                (
+                    "drop_if_full",
+                    "let _dropped = verus_exec_expr! { unsafe { self.drop_slot_if_full(Tracked(tag), Tracked(readable), Tracked(view), Ghost(tip)) } }; ()",
+                ),
+            ],
+            "slot storage dispatch",
+        ));
+
+        for head in [
+            "impl<T> SlotStorage<T> for TaggedSlot<T> {",
+            "impl<T: CompactPointer> SlotStorage<T> for PointerSlot<T> {",
+        ] {
+            if !one_pool_item(tokens, head, "}") {
+                problems.push((
+                    1,
+                    format!("{head}: must inherit the checked SlotStorage defaults"),
+                ));
+            }
+        }
+
         for (head, expected) in [
             (
-                "impl<T> SlotStorage<T> for TaggedSlot<T> {",
-                "if *self.state.get_mut() == FULL {
-                *self.state.get_mut() = EMPTY;
-                run_quietly(|| unsafe { self.value.get_mut().assume_init_drop() });
-            }",
+                "impl<T> SlotOps<T> for TaggedSlot<T> {",
+                "{ self.drop_payload_if_full(); } verus_exec_expr! { Tracked(dropped) }",
             ),
             (
-                "impl<T: CompactPointer> SlotStorage<T> for PointerSlot<T> {",
-                "let raw = *self.ptr.get_mut();
-            if !raw.is_null() && raw != LINK_PTR {
-                *self.ptr.get_mut() = ptr::null_mut();
-                run_quietly(|| drop(unsafe { T::from_raw(raw) }));
-            }",
+                "impl<T: CompactPointer> SlotOps<T> for PointerSlot<T> {",
+                "{ self.drop_payload_if_full(); } verus_exec_expr! { Tracked(dropped) }",
             ),
         ] {
             let implementation = unique_item_body(tokens, head).unwrap_or(&[]);
             problems.extend(required_effects(
                 implementation,
-                &[("drop_if_full", expected)],
+                &[("drop_slot_if_full", expected)],
                 head,
             ));
         }
+
+        for (head, link, clear) in [
+            (
+                "impl<T> SlotOps<T> for TaggedSlot<T> {",
+                "{ self.state.publish_link::<C>(); } verus_exec_expr! { (Tracked(published), Tracked(released)) }",
+                "{ self.state.clear_link(); } verus_exec_expr! { Ghost(cleared) }",
+            ),
+            (
+                "impl<T: CompactPointer> SlotOps<T> for PointerSlot<T> {",
+                "let marker = ptr::null_mut::<u8>().with_addr(LINK_ADDRESS);
+                 { self.ptr.publish_link::<C>(marker); }
+                 verus_exec_expr! { (Tracked(published), Tracked(released)) }",
+                "{ self.ptr.clear_link(); } verus_exec_expr! { Ghost(cleared) }",
+            ),
+        ] {
+            let implementation = unique_item_body(tokens, head).unwrap_or(&[]);
+            problems.extend(required_effects(
+                implementation,
+                &[("link_slot", link), ("clear_link_slot", clear)],
+                "chunk LINK handoff",
+            ));
+        }
+        let tagged_slot =
+            unique_item_body(tokens, "impl<T> SlotOps<T> for TaggedSlot<T> {").unwrap_or(&[]);
+        problems.extend(required_effects(
+            tagged_slot,
+            &[
+                (
+                    "initialize_slot",
+                    "let slot = { Self::initialize_payload() };
+                     verus_exec_expr! { (slot, Tracked(value), Tracked(tag), Tracked(view), Ghost(stamp)) }",
+                ),
+                (
+                    "publish_slot",
+                    "{ self.publish_payload(value); } verus_exec_expr! { Tracked(published) }",
+                ),
+                ("peek_slot", "self.peek_payload()"),
+                (
+                    "take_slot",
+                    "let value = { self.take_payload() };
+                     verus_exec_expr! { (value, Tracked(retired_cell), Ghost(store), Ghost(before_store), Ghost(after_store)) }",
+                ),
+            ],
+            "tagged payload dispatch",
+        ));
+        let pointer_slot = unique_item_body(
+            tokens,
+            "impl<T: CompactPointer> SlotOps<T> for PointerSlot<T> {",
+        )
+        .unwrap_or(&[]);
+        problems.extend(required_effects(
+            pointer_slot,
+            &[
+                (
+                    "initialize_slot",
+                    "let slot = { Self::initialize_payload() };
+                     verus_exec_expr! { (slot, Tracked(()), Tracked(point), Tracked(view), Ghost(stamp)) }",
+                ),
+                (
+                    "publish_slot",
+                    "{ self.publish_payload(value); } verus_exec_expr! { Tracked(published) }",
+                ),
+                ("peek_slot", "self.peek_payload()"),
+                (
+                    "take_slot",
+                    "let value = { self.take_payload() };
+                     verus_exec_expr! { (value, Tracked(retired_cell), Ghost(store), Ghost(loaded), Ghost(after_store)) }",
+                ),
+            ],
+            "compact pointer dispatch",
+        ));
+    }
+    if file == "queues/chunk/compact_payload.rs" {
+        if !one_pool_item(
+            tokens,
+            "#[repr(transparent)] pub struct PointerSlot<T: CompactPointer> {",
+            "pub(super) ptr: PointerTag, pub(super) marker: PhantomData<T>, }",
+        ) {
+            problems.push((
+                1,
+                "compact pointer storage must retain its single transparent tag".to_owned(),
+            ));
+        }
+        problems.extend(compact_payload_effects(tokens));
+    }
+    if file == "queues/chunk/compact_payload/native.rs" {
+        problems.extend(required_effects(
+            tokens,
+            &[
+                (
+                    "encode",
+                    "let ghost original = value; let raw = value.into_raw();
+                    let tracked seen = Tracked::<ViewSeen>::assume_new().get();
+                    let tracked lease = CompactLease { raw, value: original, initialized: seen };
+                    (raw, Tracked(lease), Tracked(seen))",
+                ),
+                (
+                    "borrow",
+                    "unsafe { &*core::ptr::from_ref(word).cast::<T>() }",
+                ),
+                ("recover", "unsafe { T::from_raw(raw) }"),
+                (
+                    "discard",
+                    "run_quietly(|| drop(unsafe { T::from_raw(raw) })); Tracked::assume_new()",
+                ),
+            ],
+            "compact pointer native boundary",
+        ));
+    }
+    if file == "queues/chunk/assembly/retirement.rs"
+        && !one_pool_item(
+            tokens,
+            "pub(in crate::queues::chunk) fn drop_slots(&mut self) {",
+            "proof_decl! {
+            let tracked (state, view) = self.terminal.borrow_mut().tracked_take();
+        }
+        let remaining: &mut [S] = &mut self.slots;
+        let _dropped = verus_exec_expr! {
+            S::drop_terminal_slice(remaining, sealed::key(), Tracked(state), Tracked(view))
+        };
+        proof_with! { |= _dropped }
+        ()
+    }",
+        )
+    {
+        problems.push((
+            1,
+            "chunk slot scan: drop_slots must run the recorded synchronous scan".to_owned(),
+        ));
+    }
+    if file == "queues/chunk/retirement/slots.rs" {
+        for (header, dispatch) in [
+            (
+                "impl<T> SlotDrop for TaggedSlot<T> {",
+                "{ drop_tagged_slice(slots); } verus_exec_expr! { Tracked(dropped) }",
+            ),
+            (
+                "impl<T: CompactPointer> SlotDrop for PointerSlot<T> {",
+                "{ drop_compact_slice(slots); } verus_exec_expr! { Tracked(dropped) }",
+            ),
+        ] {
+            let expected = super::tokens::tokens(dispatch);
+            if !unique_item_body(tokens, header)
+                .and_then(|body| method_body(body, "drop_terminal_slice"))
+                .is_some_and(|body| {
+                    executable_pool_tokens(body)
+                        .eq(expected.iter().map(|token| token.text.as_str()))
+                })
+            {
+                problems.push((
+                    1,
+                    "chunk slot scan must dispatch to its original typed slot".to_owned(),
+                ));
+            }
+        }
+        for (head, slot_type, leaf) in [
+            (
+                "] fn drop_tagged_slice<T>(slots: &mut [TaggedSlot<T>]) {",
+                "TaggedSlot",
+                "drop_tagged_terminal",
+            ),
+            (
+                "] fn drop_compact_slice<T: CompactPointer>(slots: &mut [PointerSlot<T>]) {",
+                "PointerSlot",
+                "drop_compact_terminal",
+            ),
+        ] {
+            let expected_body = format!(
+                "proof_decl! {{
+        let ghost original = slots@;
+        let ghost all = {slot_type}::<T>::items(state);
+        let tracked mut acc = Map::<int, Dropped<T>>::tracked_empty();
+        let tracked mut pending = state;
+        let ghost mut index = 0int;
+        assert(acc.dom().union({slot_type}::<T>::items(pending).dom()) =~= all.dom());
+    }}
+    let mut iter = slice_iter_mut(slots);
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant
+            IteratorSpec::obeys_prophetic_iter_laws(&iter),
+            0 <= index <= original.len() <= usize::MAX,
+            IteratorSpec::remaining(&iter).len() == original.len() - index,
+            forall |k: int| 0 <= k < IteratorSpec::remaining(&iter).len()
+                ==> *(#[trigger] IteratorSpec::remaining(&iter)[k]) == original[index + k],
+            {slot_type}::<T>::suffix(original, pending, index, view@),
+            acc.dom().disjoint({slot_type}::<T>::items(pending).dom()),
+            acc.dom().union({slot_type}::<T>::items(pending).dom()) == all.dom(),
+            forall |t: int| #[trigger] acc.contains_key(t) ==> acc[t].value() == all[t],
+            forall |t: int| #[trigger] {slot_type}::<T>::items(pending).contains_key(t)
+                ==> {slot_type}::<T>::items(pending)[t] == all[t],
+        ensures
+            index == original.len(),
+        decreases original.len() - index
+    ))]
+    loop {{
+        proof_decl! {{
+            let ghost prior_rem = IteratorSpec::remaining(&iter);
+        }}
+        let Some(slot) = slice_iter_mut_next(&mut iter) else {{
+            break;
+        }};
+        proof_decl! {{
+            assert(0 <= index < original.len() <= usize::MAX);
+            assert((index as usize) as int == index);
+            assert(slot == prior_rem[0]);
+            assert(*slot == original[(index as usize) as int]);
+            let ghost before = pending;
+            let tracked next_pending;
+            let tracked item;
+        }}
+        {{
+            proof_with! {{
+                Ghost(original), Ghost(index as usize), Tracked(pending), Tracked(view)
+                    => (Tracked(next_pending), Tracked(item))
+            }}
+            {leaf}(slot);
+        }}
+        proof! {{
+            pending = next_pending;
+            if let Some(ticket) = {slot_type}::<T>::slot_ticket(before, index) {{
+                acc.tracked_insert(ticket, item.tracked_unwrap());
+            }}
+            assert(acc.dom().union({slot_type}::<T>::items(pending).dom()) =~= all.dom());
+            assert forall |k: int| 0 <= k < IteratorSpec::remaining(&iter).len()
+                implies *(#[trigger] IteratorSpec::remaining(&iter)[k]) == original[(index + 1) + k] by {{
+                assert(IteratorSpec::remaining(&iter)[k] == prior_rem[k + 1]);
+            }};
+            index = index + 1;
+        }}
+    }}
+    proof! {{
+        {slot_type}::<T>::finish(original, pending, view@);
+        assert(acc.dom() =~= all.dom());
+    }}
+    proof_with! {{ |= Tracked(acc) }}
+    ()
+}}"
+            );
+            if !one_pool_item(tokens, head, &expected_body) {
+                problems.push((
+                    1,
+                    "chunk slot scan: typed slice drop must run the recorded synchronous scan"
+                        .to_owned(),
+                ));
+            }
+        }
+        problems.extend(required_effects(
+            tokens,
+            &[
+                ("drop_tagged_terminal", "slot.drop_payload_if_full(); ()"),
+                ("drop_compact_terminal", "slot.drop_payload_if_full(); ()"),
+            ],
+            "chunk slot scan must invoke the native leaf",
+        ));
+    }
+    if file == "queues/chunk/tagged_payload.rs" {
+        if !one_pool_item(
+            tokens,
+            "pub(super) struct TaggedPayload<T> {",
+            "cell: PCell<T>, auto_traits: PhantomData<*const ()>, }",
+        ) || !one_pool_item(
+            tokens,
+            "unsafe impl<T: Send> Send for TaggedPayload<T> {",
+            "}",
+        ) {
+            problems.push((
+                1,
+                "tagged payload storage: keep the non-Sync zero-sized marker and conditional Send"
+                    .to_owned(),
+            ));
+        }
+        problems.extend(required_effects(
+            tokens,
+            &[
+                ("put", "verus_exec_expr! { self.cell.put(Tracked(permission), value) }"),
+                ("take", "verus_exec_expr! { self.cell.take(Tracked(permission)) }"),
+                ("borrow", "verus_exec_expr! { self.cell.borrow(Tracked(permission)) }"),
+                ("initialize_payload", "let state = { ByteTag::new(EMPTY) }; let payload = { TaggedPayload::empty() }; Self { state, value: payload, }"),
+                ("publish_payload", "{ self.value.put(value); } let _seal = verus_exec_expr! { self.state.publish_tag(Tracked(tag), Tracked(view)) }; proof! {
+                    broadcast use euhedral_weak_memory::atomic_weak::group_view_history;
+                    before.get_timestamp_monotonic(live.thread_view(), starting_view);
+                    published_latest(before, *tag, live.thread_view(), view@, FULL, empty_stamp, release);
+                    assert(tag.hist().get(release.timestamp) == Some((FULL, release.message_view)));
+                } ()"),
+                ("peek_payload", "self.value.borrow()"),
+                ("take_payload", "let value = { self.value.take() }; { self.state.store(EMPTY, Ordering::Relaxed); }
+                    proof! {
+                        broadcast use euhedral_weak_memory::atomic_weak::group_view_history;
+                        published_latest(before_tag, *tag, before_view, view@, EMPTY, full, clear);
+                        record_retirement(before_tag, *tag, full, EMPTY, clear);
+                    }
+                    proof! {
+                        broadcast use euhedral_weak_memory::atomic_weak::group_view_history;
+                        tag.get_timestamp_monotonic(view@, cleared);
+                        assert(sees_latest(*tag, view@, clear.timestamp));
+                    }
+                    value"),
+                ("drop_payload_if_full", "let state = { self.state.word_for_drop() };
+                    if *state == FULL { *state = EMPTY; unsafe { self.value.drop_in_place() }; } ()"),
+            ],
+            "tagged payload storage",
+        ));
+    }
+    if file == "queues/chunk/tagged_payload/drop.rs" {
+        problems.extend(required_effects(
+            tokens,
+            &[(
+                "drop_in_place",
+                "let value = verus_exec_expr! {
+                self.cell.borrow_mut(Tracked(&mut permission))
+            }; run_quietly(|| unsafe { core::ptr::drop_in_place(value) }); ()",
+            )],
+            "tagged payload cleanup",
+        ));
+    }
+    if file == "queues/chunk/assembly.rs" && !unconditional_private_module(tokens, "mod recycling;")
+    {
+        problems.push((
+            1,
+            "chunk reuse must use its audited return module".to_owned(),
+        ));
+    }
+    if file == "queues/chunk/assembly/recycling.rs" {
+        let implementation = unique_item_body(
+            tokens,
+            "#[verus_verify] impl<T, S: SlotStorage<T>> ChunkPool<T, S> {",
+        )
+        .unwrap_or(&[]);
+        let mut declarations = implementation
+            .windows(3)
+            .filter(|site| site[1].text == "fn" && site[2].text == "return_retired");
+        if declarations
+            .next()
+            .is_none_or(|site| site[0].text != "unsafe")
+            || declarations.next().is_some()
+        {
+            problems.push((1, "chunk reuse: return_retired must be unsafe".to_owned()));
+        }
+        problems.extend(required_effects(
+            implementation,
+            &[
+                ("push", "{ self.ring.push(self.max, self.ring_mask, chunk); } ()"),
+                ("pop", "let chunk = { self.ring.pop(self.max, self.ring_mask) }; chunk"),
+                ("return_retired",
+                 "let mut chunk = verus_exec_expr! { unsafe { recover_raw(pointer, Tracked(custody), Tracked(*view)) } };
+                  { chunk.install_vacancy(); } { self.push(chunk); } ()"),
+            ],
+            "chunk reuse return",
+        ));
+    }
+    if file == "queues/chunk/link_clear.rs" {
+        for (implementation, adapter, head, leaf) in [
+            (
+                "#[verus_verify] impl<T> LinkClearance for TaggedSlot<T> {",
+                "{ self.state.clear_link(); } verus_exec_expr! { Ghost(write) }",
+                "#[verus_verify] impl ByteTag {",
+                "{ self.store(EMPTY, Ordering::Relaxed); }",
+            ),
+            (
+                "#[verus_verify] impl<T: CompactPointer> LinkClearance for PointerSlot<T> {",
+                "{ self.ptr.clear_link(); } verus_exec_expr! { Ghost(write) }",
+                "#[verus_verify] impl PointerTag {",
+                "{ self.store(ptr::null_mut(), Ordering::Relaxed); }",
+            ),
+        ] {
+            problems.extend(required_effects(
+                unique_item_body(tokens, implementation).unwrap_or(&[]),
+                &[("clear_followed_link", adapter)],
+                "typed chunk LINK clearance",
+            ));
+            problems.extend(required_effects(
+                unique_item_body(tokens, head).unwrap_or(&[]),
+                &[("clear_link", leaf)],
+                "native chunk LINK clearance",
+            ));
+        }
+    }
+    if file == "queues/core/assembly.rs"
+        && !unconditional_private_module(tokens, "mod growing_handoff;")
+    {
+        problems.push((
+            1,
+            "queue core must use its audited growing handoff module".to_owned(),
+        ));
+    }
+    if file == "queues/core/assembly.rs"
+        && !unconditional_private_module(tokens, "mod slot_selection;")
+    {
+        problems.push((
+            1,
+            "queue core must use its checked original slot-selection module".to_owned(),
+        ));
+    }
+    if file == "queues/core/assembly/slot_selection.rs" {
+        if unique_item_start(
+            tokens,
+            &super::tokens::tokens(
+                "pub(in crate::queues::core) unsafe fn sc_slot_select(&self, head: i64,) -> Option<(*mut Chunk<T, S>, usize)> {",
+            ),
+        )
+        .is_none()
+        {
+            problems.push((
+                1,
+                "queue consumer selection must remain synchronous and queue-local".to_owned(),
+            ));
+        }
+        problems.extend(required_effects(
+            tokens,
+            &[(
+                "borrow_unified_slot",
+                "let chunk = verus_exec_expr! { unsafe { borrow_raw(chunk_ptr, Tracked(lease), Tracked(view)) } };
+                 unsafe { chunk.slot_by_index(idx) }",
+            )],
+            "chunk successor dispatch",
+        ));
+        problems.extend(required_effects(
+            unique_item_body(
+                tokens,
+                "#[verus_verify] impl<T, S: SlotStorage<T>> UnifiedSlotStep<T, S> for Core<T, S> {",
+            )
+            .unwrap_or(&[]),
+            &[(
+                "sc_slot_select_step",
+                "let chunk_ptr = { unsafe { padded_get(&core.consumer).read_chunk() } };
+                 let chunk = verus_exec_expr! { unsafe { borrow_raw(chunk_ptr, Tracked(lease_ref), Tracked(&*view)) } };
+                 let slot = unsafe { chunk.slot_by_index(idx) };
+                 let (state, _obs) = verus_exec_expr! { unsafe {
+                     slot.observe_unified::<Chunk<T, S>>(
+                         Ghost(mode),
+                         Tracked(spsc_inv),
+                         Tracked(mp_inv),
+                         Tracked(bmp_inv),
+                         Tracked(spsc_shared_opt),
+                         Tracked(spsc_reg_opt),
+                         Tracked(bmp_access_opt),
+                         Tracked(&mut *reader),
+                         Tracked(&mut rmeta_opt),
+                         Tracked(inst_opt),
+                         Tracked(spsc_held_in),
+                         Tracked(&mut mp_cursor_opt),
+                         Ghost(mp_share_ghost),
+                         Tracked(mp_held_in),
+                         Tracked(&mut *view),
+                         Ghost(iter_slots),
+                         Ghost(for_peek),
+                     )
+                 } };
+                 match state {
+                     FULL => { Some(Some(chunk_ptr)) }
+                     LINK => {
+                         unsafe { core.sc_advance_chunk_unified(chunk_ptr, head); }
+                         None
+                     }
+                     _ => { Some(None) }
+                 }",
+            )],
+            "chunk successor dispatch",
+        ));
+        problems.extend(required_effects(
+            unique_item_body(tokens, "#[verus_verify] impl<T, S: SlotStorage<T>> ObserveHeadSlot<T, S> for Core<T, S> {")
+                .unwrap_or(&[]),
+            &[(
+                "observe_head_slot",
+                "let chunk_ptr = unsafe { padded_get(&core.consumer).read_chunk() };
+                let chunk = verus_exec_expr! { unsafe { borrow_raw(chunk_ptr, Tracked(lease), Tracked(&*view)) } };
+                let slot = unsafe { core.slot_at(chunk, head) };
+                let state = { front_selection::observe(slot) };
+                verus_exec_expr! { (chunk_ptr, slot, state, Tracked(receipt)) }",
+            )],
+            "chunk successor dispatch",
+        ));
+    }
+    if file == "queues/chunk/front_selection.rs" {
+        for (implementation, effect) in [
+            (
+                "#[verus_verify] impl<T> FrontSelection for TaggedSlot<T> {",
+                "let raw = { slot.state.claim_bounded::<TaggedReadParts<T>, TaggedVacancy<T>>() };
+                verus_exec_expr! { (raw, Tracked((owned, Ghost(read), claim))) }",
+            ),
+            (
+                "#[verus_verify] impl<T: CompactPointer> FrontSelection for PointerSlot<T> {",
+                "let raw = { slot.ptr.claim_bounded::<CompactReadParts<T>, ()>() };
+                let state = compact_slot_state(raw.addr());
+                verus_exec_expr! { (state, Tracked((owned, Ghost(read), claim))) }",
+            ),
+        ] {
+            problems.extend(required_effects(
+                unique_item_body(tokens, implementation).unwrap_or(&[]),
+                &[("select_front", effect)],
+                "checked slot state",
+            ));
+        }
+        problems.extend(required_effects(
+            tokens,
+            &[(
+                "observe",
+                "let (state, _observation) = verus_exec_expr! {
+                    S::select_front(slot, SelectionKey(()), Tracked(shared), Tracked(reader), Tracked(view),
+                        Tracked(retained), Ghost(previous))
+                }; state",
+            )],
+            "shared queue slot observation",
+        ));
+    }
+    if file == "queues/chunk/slot_link/bounded_consumer.rs" {
+        let load = super::tokens::tokens(
+            "self.atomic.load(Ordering::Acquire, Tracked(view), Tracked(point))",
+        );
+        let tagged = super::tokens::tokens(
+            "let (raw, (_, Ghost(read))) = self.observe_link::<()>(Tracked(point), Tracked(view), Tracked(None)); observed = raw;",
+        );
+        let claims = tokens
+            .windows(2)
+            .enumerate()
+            .filter_map(|(start, pair)| {
+                (pair[0].text == "fn" && pair[1].text == "claim_bounded").then_some(start)
+            })
+            .collect::<Vec<_>>();
+        if claims.len() != 2
+            || claims.into_iter().zip([tagged, load]).any(|(start, load)| {
+                let Some(open) = (start + 2..tokens.len()).find(|&at| tokens[at].text == "{")
+                else {
+                    return true;
+                };
+                let body = &tokens[open + 1..close_of(tokens, open)];
+                let calls = body
+                    .windows(2)
+                    .filter(|pair| {
+                        (matches!(
+                            pair[0].text.as_str(),
+                            "load"
+                                | "load_with"
+                                | "store"
+                                | "store_with"
+                                | "swap"
+                                | "swap_with"
+                                | "compare_exchange"
+                                | "compare_exchange_weak"
+                                | "compare_and_swap"
+                                | "fence"
+                                | "compiler_fence"
+                                | "load_acquire"
+                                | "load_relaxed"
+                                | "store_release"
+                                | "store_relaxed"
+                        ) || pair[0].text.starts_with("fetch_"))
+                            && pair[1].text == "("
+                            || pair[0].text == "observe_link"
+                    })
+                    .count();
+                calls != 1
+                    || !body.windows(load.len()).any(|site| {
+                        site.iter()
+                            .map(|token| &token.text)
+                            .eq(load.iter().map(|token| &token.text))
+                    })
+            })
+        {
+            problems.push((
+                1,
+                "bounded slot state must read its selected word once with Acquire".to_owned(),
+            ));
+        }
+    }
+    if file == "queues/core/assembly/growing_handoff.rs" {
+        let implementation = unique_item_body(
+            tokens,
+            "#[verus_verify] impl<T, S: SlotStorage<T>> Core<T, S> {",
+        )
+        .unwrap_or(&[]);
+        let mut declarations = implementation
+            .windows(3)
+            .filter(|site| site[1].text == "fn" && site[2].text == "sc_advance_chunk");
+        if declarations
+            .next()
+            .is_none_or(|site| site[0].text != "unsafe")
+            || declarations.next().is_some()
+        {
+            problems.push((
+                1,
+                "chunk successor dispatch: sc_advance_chunk must be unsafe".to_owned(),
+            ));
+        }
+        problems.extend(required_effects(
+            implementation,
+            &[
+                (
+                    "sc_advance_chunk",
+                    "let next = {
+                        let chunk = verus_exec_expr! {
+                            unsafe { borrow_raw(chunk_ptr, Tracked(&predecessor), Tracked(&*view)) }
+                        };
+                        let next = { chunk.successor().follow() };
+                        let slot = unsafe { self.slot_at(chunk, head) };
+                        let _clear = verus_exec_expr! { unsafe {
+                            slot.clear_followed_link(Tracked(tag), Tracked(view), Ghost(followed.link_receipt()))
+                        } };
+                        { chunk.successor().clear(); }
+                        next
+                     };
+                     unsafe { padded_get(&self.consumer).advance_chunk_boundary(next, head); }
+                     unsafe { padded_get(&self.consumer).publish_successor_entry(next); }
+                     unsafe { padded_get(&self.shared).pool.return_retired(chunk_ptr); }
+                     ()",
+                ),
+                (
+                    "sc_advance_chunk_spsc",
+                    "let next = {
+                        let chunk = verus_exec_expr! { unsafe { borrow_raw(chunk_ptr, Tracked(&predecessor), Tracked(&*view)) } };
+                        let next = { chunk.successor().follow_share() };
+                        let slot = unsafe { self.slot_at(chunk, head) };
+                        let _clear = verus_exec_expr! { unsafe {
+                            slot.clear_followed_link(Tracked(&mut tag), Tracked(&mut *view), Ghost(followed.link_receipt()))
+                        } };
+                        { chunk.successor().clear(); }
+                        next
+                     };
+                     unsafe { padded_get(&self.consumer).write_chunk(next); }
+                     unsafe { self.head_word().sc_commit_spsc_head::<S::Record, S::Vacancy, S::MarkerWord>(head); }
+                     let next_chunk = verus_exec_expr! { unsafe { borrow_raw(next, Tracked(next_share.borrow()), Tracked(&*view)) } };
+                     { next_chunk.entry_marker().publish_in_spsc::<S::Record, S::Vacancy, S::MarkerWord>(); }
+                     unsafe { padded_get(&self.shared).pool.return_retired(chunk_ptr); }
+                     ()",
+                ),
+                (
+                    "sc_advance_chunk_unified",
+                    "let next = {
+                        let chunk = verus_exec_expr! { unsafe { borrow_raw(chunk_ptr, Tracked(&predecessor), Tracked(&*view)) } };
+                        let next = {
+                            let next = { chunk.successor().follow_unified() };
+                            next
+                        };
+                        let slot = unsafe { self.slot_at(chunk, head) };
+                        let _clear = verus_exec_expr! { unsafe {
+                            slot.clear_followed_link(Tracked(&mut tag), Tracked(&mut *view), Ghost(link_load))
+                        } };
+                        { chunk.successor().clear_unified(); }
+                        next
+                     };
+                     unsafe { padded_get(&self.consumer).write_chunk(next); }
+                     unsafe { self.head_word().sc_commit_head_unified::<T, S>(head); }
+                     let next_chunk = verus_exec_expr! { unsafe { borrow_raw(next, Tracked(next_lease_ref), Tracked(&*view)) } };
+                     { next_chunk.entry_marker().publish_unified::<S::Record, S::Vacancy, S::MarkerWord>(); }
+                     unsafe { padded_get(&self.shared).pool.return_retired(chunk_ptr); }
+                     ()",
+                ),
+            ],
+            "chunk successor dispatch",
+        ));
+    }
+    if file == "queues/core/storage/boundary.rs" {
+        let implementation = unique_item_body(
+            tokens,
+            "#[verus_verify] impl<T, S: SlotStorage<T>> ConsumerState<Chunk<T, S>> {",
+        )
+        .unwrap_or(&[]);
+        for name in ["advance_chunk_boundary", "publish_successor_entry"] {
+            let mut declarations = implementation
+                .windows(3)
+                .filter(|site| site[1].text == "fn" && site[2].text == name);
+            if declarations
+                .next()
+                .is_none_or(|site| site[0].text != "unsafe")
+                || declarations.next().is_some()
+            {
+                problems.push((1, format!("consumer boundary: {name} must be unsafe")));
+            }
+        }
+        problems.extend(required_effects(
+            implementation,
+            &[
+                (
+                    "advance_chunk_boundary",
+                    "unsafe { self.write_chunk(next); } { self.head.publish_boundary(head); } ()",
+                ),
+                (
+                    "publish_successor_entry",
+                    "let chunk = verus_exec_expr! { unsafe { borrow_raw(next, Tracked(lease), Tracked(&*view)) } };
+                     { chunk.entry_marker().publish(); } ()",
+                ),
+            ],
+            "consumer boundary",
+        ));
+    }
+    if file == "queues/core/storage.rs" {
+        if !unconditional_private_module(tokens, "mod boundary;") {
+            problems.push((
+                1,
+                "consumer boundary must use its audited source module".to_owned(),
+            ));
+        }
+        let consumer =
+            unique_item_body(tokens, "#[verus_verify] impl<C> ConsumerState<C> {").unwrap_or(&[]);
+        let producer =
+            unique_item_body(tokens, "#[verus_verify] impl<C> ProducerState<C> {").unwrap_or(&[]);
+        problems.extend(required_effects(
+            consumer,
+            &[
+                (
+                    "new",
+                    "let (head_chunk, _pointer) = PCell::new(first); Self { head, head_chunk }",
+                ),
+                (
+                    "read_chunk",
+                    "verus_exec_expr! { self.head_chunk.read(Tracked(permission)) }",
+                ),
+                (
+                    "write_chunk",
+                    "verus_exec_expr! { self.head_chunk.write(Tracked(permission), pointer) }",
+                ),
+            ],
+            "consumer cursor",
+        ));
+        problems.extend(required_effects(
+            producer,
+            &[
+                ("new", "let (tail_chunk, _points, _view, _stamp) = PAtomicWeakPtr::new(first);
+                    let (waiting_for_entry, _waiting) = PCell::new(false);
+                    Self { epoch, tail_chunk, waiting_for_entry, }"),
+                ("read_chunk", "let (pointer, _read) = verus_exec_expr! {
+                    self.tail_chunk.load(Ordering::Relaxed, Tracked(view), Tracked(points))
+                }; pointer"),
+                ("write_chunk", "let _write = verus_exec_expr! {
+                    self.tail_chunk.store(pointer, Ordering::Relaxed, Tracked(view), Tracked(points))
+                }; ()"),
+                (
+                    "advance_linked_chunk",
+                    "{ self.write_chunk(next); }
+                     let epoch = { self.epoch.grant_window(tail, config.window()) };
+                     epoch",
+                ),
+                ("waiting", "verus_exec_expr! { self.waiting_for_entry.borrow_mut(Tracked(permission)) }"),
+            ],
+            "producer cursor",
+        ));
+    }
+    if file == "queues/core/storage/entry.rs" {
+        let mut declarations = tokens
+            .windows(3)
+            .filter(|site| site[1].text == "fn" && site[2].text == "observe_tail_entry");
+        if declarations
+            .next()
+            .is_none_or(|site| site[0].text != "unsafe")
+            || declarations.next().is_some()
+        {
+            problems.push((
+                1,
+                "producer entry: observe_tail_entry must be unsafe".to_owned(),
+            ));
+        }
+        problems.extend(required_effects(
+            tokens,
+            &[(
+                "observe_tail_entry",
+                "let pointer = { self.read_chunk() };
+                 let chunk = verus_exec_expr! { unsafe { borrow_raw(pointer, Tracked(lease), Tracked(&*view)) } };
+                 { chunk.entry_marker().observe(waiting); } ()",
+            )],
+            "producer entry",
+        ));
+    }
+    if file == "queues/core/assembly.rs"
+        && !unconditional_private_module(tokens, "pub(super) mod growth;")
+    {
+        problems.push((
+            1,
+            "queue core must mount its audited growth check".to_owned(),
+        ));
+    }
+    if file == "queues/core/assembly.rs" {
+        for mount in [
+            "mod chunk_allocation;",
+            "pub(in crate::queues) mod mp_reserve;",
+            "mod mp_resize;",
+            "pub(in crate::queues) mod chunk_link;",
+            "pub(in crate::queues) mod single_producer;",
+        ] {
+            if !unconditional_private_module(tokens, mount) {
+                problems.push((
+                    1,
+                    format!("chunk successor dispatch: expected unconditional {mount}"),
+                ));
+            }
+        }
+    }
+    if file == "queues/chunk/assembly.rs" {
+        let fresh =
+            super::tokens::tokens("#[inline(never)] pub(in crate::queues) fn with_consumer_entry(");
+        if unique_item_start(tokens, &fresh).is_none() {
+            problems.push((
+                1,
+                "fresh chunk assembly: keep allocation out of the inline budget".to_owned(),
+            ));
+        }
+        problems.extend(required_effects(
+            tokens,
+            &[(
+                "with_consumer_entry",
+                "let slots = { super::empty_slots::boxed_empty::<S>(len) };
+                let chunk = { Self::assemble(slots, entered) }; chunk",
+            )],
+            "fresh chunk assembly",
+        ));
+    }
+    if file == "queues/chunk/slot_link.rs" {
+        for (head, marker, call) in [
+            (
+                "#[verus_verify] impl<T> LinkPublisher for TaggedSlot<T> {",
+                "",
+                "native::publish_byte_link::<C>(&self.state.atomic,",
+            ),
+            (
+                "#[verus_verify] impl<T: CompactPointer> LinkPublisher for PointerSlot<T> {",
+                "let marker = ptr::null_mut::<u8>().with_addr(LINK_ADDRESS);",
+                "native::publish_pointer_link::<C>(&self.ptr.atomic, marker,",
+            ),
+        ] {
+            let body = format!("{marker} verus_exec_expr! {{{{
+                open_atomic_invariant!(shared.inner() => state => {{
+                    let tracked (owners, mut point) = take_vacant(shared.constant(), state, writer);
+                    let (Tracked(publication), Tracked(producer)) = {call} Tracked(&mut point), Tracked(view),
+                        Tracked(staged), Ghost(*successor), Ghost(vacant), );
+                    proof {{
+                        made = publication;
+                        written = point;
+                        freed = producer;
+                        state = deposit(shared.constant(), owners, writer, point, publication, claim);
+                    }}
+                }});
+                (Ghost(made), Ghost(written), Tracked(freed))
+            }}}}");
+            problems.extend(required_effects(
+                unique_item_body(tokens, head).unwrap_or(&[]),
+                &[("publish_linked", &body)],
+                "chunk LINK publication",
+            ));
+        }
+    }
+    if file == "queues/sp_access/native/steps.rs" {
+        problems.extend(required_effects(
+            tokens,
+            &[
+                (
+                    "mp_install_won",
+                    "{ self.mp_install_epoch(ticket, window); } ()",
+                ),
+                (
+                    "mp_finish_won",
+                    "let previous = { self.mp_finish_resize() }; previous",
+                ),
+            ],
+            "chunk successor dispatch",
+        ));
+    }
+    for (source, name, body) in [
+        (
+            "queues/core/assembly/mp_resize.rs",
+            "mp_resize",
+            "let core = self.core();
+             let next = { self.allocate_chunk::<true>() };
+             { padded_get(&core.producer).mp_write_chunk(next); }
+             { core.epoch_word().mp_install_shared::<T, S>(tail, padded_get(&core.config).window()); }
+             {
+                 let prev_chunk = verus_exec_expr! { unsafe {
+                     borrow_raw(prev, Tracked(prior_lease), Tracked(&*view))
+                 } };
+                 prev_chunk.successor().stage(next);
+             }
+             let _link_out = verus_exec_expr! { unsafe {
+                 let tracked obj = shared.objective();
+                 S::publish_mp_link(core, prev, tail, Tracked(obj), Tracked(request), Tracked(&mut *view))
+             } };
+             let _previous = { core.tail_word().mp_finish_shared::<T, S>() };
+             next",
+        ),
+        (
+            "queues/core/assembly/chunk_allocation.rs",
+            "allocate_chunk",
+            r#"let core = self.core();
+               let popped = { padded_get(&core.shared).pool.pop() };
+               #[allow(clippy::unnecessary_unwrap,
+                  reason = "moving the payload out with `if let` leaves a resolved-value assumption in the proof log"
+               )]
+               let chunk = if popped.is_some() {
+                   let mut chunk = popped.unwrap();
+                   { chunk.recover_vacancy(); }
+                   if !CONSUMER_ENTERED {
+                       { chunk.entry_marker().reset(); }
+                   }
+                   chunk
+               } else {
+                   padded_get(&core.shared).chunks_allocated.fetch_add(1, Ordering::Relaxed);
+                   let fresh = { Chunk::with_consumer_entry(core.ring_config().len(), CONSUMER_ENTERED) };
+                   fresh
+               };
+               let owner = { DetachedChunk::from_box(chunk) };
+               let pointer = { owner.into_raw_parts() };
+               pointer"#,
+        ),
+        (
+            "queues/core/assembly/chunk_link.rs",
+            "link",
+            r#"let chunk = verus_exec_expr! { unsafe { borrow_raw(prev, Tracked(prior), Tracked(&*view)) } };
+               { chunk.successor().stage(next); }
+               let slot_word = unsafe { self.core().slot_at(chunk, position) };
+               #[allow(unused_variables, reason = "the receipts are read only by the proof")]
+               let (published, written, _freed) = verus_exec_expr! { unsafe {
+                   slot_word.publish_linked::<Chunk<T, S>>(
+                       Tracked(shared), Tracked(writer), Tracked(claim), Tracked(&mut *view), Tracked(staged_link), Tracked(&*successor), Ghost(vacant),
+                   )
+               } };
+               ()"#,
+        ),
+    ] {
+        if file == source {
+            let head = "#[verus_verify] impl<'a, T, S: SlotStorage<T>> Growing<'a, T, S> {";
+            let growing = unique_item_body(tokens, head).unwrap_or(&[]);
+            let signature = if name == "mp_resize" {
+                "pub(in crate::queues::core) unsafe fn mp_resize("
+            } else if name == "link" {
+                "pub(in crate::queues::core) unsafe fn link("
+            } else {
+                "pub(in crate::queues::core) fn allocate_chunk<const CONSUMER_ENTERED: bool>("
+            };
+            if unconditional_item_start(tokens, &super::tokens::tokens(head)).is_none()
+                || unique_item_start(growing, &super::tokens::tokens(signature)).is_none()
+                || unique_item_start(tokens, &super::tokens::tokens(&format!("fn {name}")))
+                    .is_none()
+            {
+                problems.push((
+                    1,
+                    format!("bounded offer dispatch: {name} requires the growth receiver"),
+                ));
+            }
+            if !growing.is_empty() {
+                problems.extend(required_effects(
+                    growing,
+                    &[(name, body)],
+                    "chunk successor dispatch",
+                ));
+            }
+        }
+    }
+    if file == "queues/core/assembly/growth.rs"
+        && unique_item_start(
+            tokens,
+            &super::tokens::tokens("struct Growing<'a, T, S: SlotStorage<T>>(&'a Core<T, S>);"),
+        )
+        .is_none()
+    {
+        problems.push((
+            1,
+            "bounded offer dispatch: the growth receiver must keep its core private".to_owned(),
+        ));
+    }
+    if file == "queues/queue.rs" && !unconditional_private_module(tokens, "mod spsc;") {
+        problems.push((1, "queue must mount its audited spsc module".to_owned()));
+    }
+    if file == "queues/core/assembly/single_producer.rs" {
+        let head = "#[verus_verify] impl<'a, T, S: SlotStorage<T>> Growing<'a, T, S> {";
+        let growing = unique_item_body(tokens, head).unwrap_or(&[]);
+        if unconditional_item_start(tokens, &super::tokens::tokens(head)).is_none()
+            || unique_item_start(growing, &super::tokens::tokens("unsafe fn sp_grow(")).is_none()
+            || unique_item_start(tokens, &super::tokens::tokens("fn sp_grow")).is_none()
+        {
+            problems.push((
+                1,
+                "bounded offer dispatch: sp_grow requires the growth receiver".to_owned(),
+            ));
+        }
+    }
+    if file == "queues/queue/role_types.rs" {
+        if !unconditional_private_module(tokens, "mod multi_producer;") {
+            problems.push((
+                1,
+                "bounded offer dispatch: role_types must mount its audited multi_producer module"
+                    .to_owned(),
+            ));
+        }
+        if !unconditional_private_module(tokens, "mod single_producer;") {
+            problems.push((
+                1,
+                "bounded offer dispatch: role_types must mount its audited single_producer module"
+                    .to_owned(),
+            ));
+        }
+    }
+    if file == "queues/queue/role_types/multi_producer.rs" {
+        let owner = "#[verus_verify] impl<T, S: SlotStorage<T>> Producer<T, Multi, S> {";
+        let producer = unique_item_body(tokens, owner).unwrap_or(&[]);
+        if unconditional_item_start(tokens, &super::tokens::tokens(owner)).is_none()
+            || unique_item_start(producer, &super::tokens::tokens("pub fn offer(")).is_none()
+        {
+            problems.push((
+                1,
+                "bounded offer dispatch: expected an unconditional producer method".to_owned(),
+            ));
+        }
+        problems.extend(required_effects(
+            tokens,
+            &[(
+                "offer",
+                "let result = unsafe { self.core.mp_offer(item) }; result",
+            )],
+            "bounded offer dispatch",
+        ));
+    }
+    if file == "queues/core/assembly/mp_reserve.rs" {
+        problems.extend(required_effects(
+            tokens,
+            &[(
+                "mp_offer",
+                "let reserved = unsafe { self.mp_reserve::<true>(INCREMENT) };
+                 match reserved {
+                    Reservation::Reserved { chunk, tail, .. } => {
+                        let result = unsafe { self.mp_publish_offer(chunk, tail, item) };
+                        result
+                    }
+                    Reservation::Full => { Err(item) }
+                 }",
+            )],
+            "chunk successor dispatch",
+        ));
+    }
+    if file == "queues/queue/role_types/single_producer.rs" {
+        let owner = "#[verus_verify] impl<T, S: SlotStorage<T>> Producer<T, Single, S> {";
+        let producer = unique_item_body(tokens, owner).unwrap_or(&[]);
+        if unconditional_item_start(tokens, &super::tokens::tokens(owner)).is_none()
+            || unique_item_start(producer, &super::tokens::tokens("pub fn offer(")).is_none()
+            || unique_item_start(producer, &super::tokens::tokens("pub fn fill(")).is_none()
+        {
+            problems.push((
+                1,
+                "bounded offer dispatch: expected an unconditional producer method".to_owned(),
+            ));
+        }
+        problems.extend(required_effects(
+            tokens,
+            &[
+                (
+                    "offer",
+                    "let result = unsafe { self.core.sp_offer(item) }; result",
+                ),
+                (
+                    "fill",
+                    "let taken = unsafe { self.core.sp_fill(items) }; taken",
+                ),
+            ],
+            "bounded offer dispatch",
+        ));
+    }
+    if file == "queues/queue/spsc.rs" {
+        for name in ["offer", "fill"] {
+            if tokens
+                .windows(2)
+                .any(|pair| pair[0].text == "fn" && pair[1].text == name)
+            {
+                problems.push((
+                    1,
+                    format!(
+                        "bounded offer dispatch: duplicate {name} outside the checked single_producer module"
+                    ),
+                ));
+            }
+        }
+    }
+    if file == "queues/queue/mpmc.rs" {
+        for name in ["offer", "fill"] {
+            if tokens
+                .windows(2)
+                .any(|pair| pair[0].text == "fn" && pair[1].text == name)
+            {
+                problems.push((
+                    1,
+                    format!(
+                        "bounded offer dispatch: duplicate {name} outside the checked multi_producer module"
+                    ),
+                ));
+            }
+        }
+    }
+    if file == "queues/core.rs" {
+        if !unconditional_private_module(tokens, "pub(super) mod assembly;") {
+            problems.push((
+                1,
+                "queue core must use its audited assembly module".to_owned(),
+            ));
+        }
+        if !unconditional_private_module(tokens, "mod storage;") {
+            problems.push((
+                1,
+                "queue core must use its audited storage module".to_owned(),
+            ));
+        }
+        for name in [
+            "allocate_chunk",
+            "link",
+            "mp_resize",
+            "mp_offer",
+            "mp_fill",
+            "mp_reserve",
+            "sp_offer",
+            "sp_fill",
+            "sp_make_room",
+            "sp_refresh_credit",
+            "sp_grow",
+        ] {
+            if tokens
+                .windows(2)
+                .any(|pair| pair[0].text == "fn" && pair[1].text == name)
+            {
+                problems.push((
+                    1,
+                    format!(
+                        "bounded offer dispatch: duplicate {name} outside the checked growth module"
+                    ),
+                ));
+            }
+        }
+    }
+    if file == "queues/chunk/raw_owner.rs" {
+        problems.extend(required_effects(
+            tokens,
+            &[(
+                "reclaim_chunk",
+                "let boxed = verus_exec_expr! { unsafe { recover_raw(pointer, Tracked(custody), Tracked(*view)) } };
+                 let successor = { boxed.successor().load(Ordering::Relaxed) };
+                 (boxed, successor)",
+            )],
+            "queue final allocation recovery",
+        ));
+    }
+    if file == "queues/queue/role_types/handle_assembly.rs" {
+        problems.extend(required_effects(
+            tokens,
+            &[(
+                "from_core",
+                "let queue = Self { core: Arc::new(core), roles: PhantomData,
+                    checkout: verus_exec_expr! { Tracked(Some(access)) }, };
+                 proof! { queue.bind_arc(); }
+                 let _published = verus_exec_expr! { Core::register_arc(&queue.core, Tracked(pending)) };
+                 queue",
+            )],
+            "queue owning Arc construction",
+        ));
+    }
+    if file == "queues/core/assembly/arc_adoption.rs" {
+        problems.extend(required_effects(
+            tokens,
+            &[(
+                "register_arc",
+                "let tracked published;
+                 open_atomic_invariant!(_owner.adoption.borrow().tracked_borrow().invariant.inner() => phase => {
+                     proof {
+                         let tracked Unpublished { permit: mut adopted } = pending;
+                         phase.0.agree(&adopted);
+                         assert(phase.1.is_none());
+                         phase.0.update(&mut adopted, true);
+                         phase.1 = Some(adopted);
+                         published = Published::mint(&phase.0, &phase.1, _owner.head_chunk_id());
+                     }
+                 });
+                 Tracked(published)",
+            )],
+            "queue owning Arc adoption",
+        ));
+    }
+    if file == "queues/core.rs" {
+        if !unconditional_private_module(tokens, "pub(super) mod trusted_drop;") {
+            problems.push((
+                1,
+                "queue core must mount its audited trusted_drop module".to_owned(),
+            ));
+        }
+        problems.extend(required_effects(
+            tokens,
+            &[
+                (
+                    "try_acquire_consumer_lock_at",
+                    "let acquired = { consumer_claim::try_acquire_claim_at(self.mc_lock_ref()) }; acquired",
+                ),
+                (
+                    "consumer_lock_guard",
+                    "consumer_claim::guard_acquired_claim(self.mc_lock_ref())",
+                ),
+                (
+                    "try_lock_consumers",
+                    "let guard = { consumer_claim::try_lock_claim(self.mc_lock_ref()) }; guard",
+                ),
+                (
+                    "with_consumer_lock",
+                    r#"let guard = { self.try_lock_consumers() };
+                     #[allow(
+                         clippy::unnecessary_unwrap,
+                         reason = "moving the guard out with `if let` leaves a resolved-value assumption in the proof log"
+                     )]
+                     let result = if guard.is_some() {
+                         let lock = guard.unwrap();
+                         let value = use_lock();
+                         let _released = consumer_lock::finish_consumer_lock(lock);
+                         value
+                     } else {
+                         unavailable
+                     };
+                     result"#,
+                ),
+            ],
+            "queue consumer lock scope",
+        ));
+    }
+    if file == "queues/core/trusted_drop.rs"
+        && !unconditional_module_item(
+            tokens,
+            "impl Drop for ConsumerLock<'_> {",
+            "#[inline] fn drop(&mut self) { self.release(); } }",
+        )
+    {
+        problems.push((
+            1,
+            "queue consumer lock scope: Drop must release the held lock".to_owned(),
+        ));
+    }
+    if file == "queues/queue.rs" && !unconditional_private_module(tokens, "mod mpmc;") {
+        problems.push((
+            1,
+            "queue consumer lock scope: queue must mount its audited mpmc module".to_owned(),
+        ));
+    }
+    if file == "queues/queue/mpmc.rs" {
+        problems.extend(required_effects(
+            tokens,
+            &[
+                (
+                    "poll",
+                    "let acquired = { self.core.try_acquire_consumer_lock_at() };
+                     let item = if acquired {
+                         let lock = self.core.consumer_lock_guard();
+                         let item = unsafe { self.core.sc_poll() };
+                         { consumer_lock::finish_consumer_lock_with_right(lock); }
+                         item
+                     } else {
+                         None
+                     };
+                     item",
+                ),
+                (
+                    "peek_with_inner",
+                    "let acquired = { self.core.try_acquire_consumer_lock_at() };
+                     let outcome = if acquired {
+                         let lock = self.core.consumer_lock_guard();
+                         let outcome = unsafe { self.core.sc_peek_with(look) };
+                         { consumer_lock::finish_consumer_lock_with_right(lock); }
+                         outcome
+                     } else {
+                         Err(look)
+                     };
+                     outcome",
+                ),
+                (
+                    "peek_with",
+                    "let outcome = { self.peek_with_inner(look) };
+                     let result = outcome.ok();
+                     result",
+                ),
+                (
+                    "drain",
+                    "let never_stop = verus_exec_expr! { |_x: &T| -> (res: bool) ensures !res { false } };
+                     let total = { self.drain_while(consume, never_stop, limit) };
+                     total",
+                ),
+                (
+                    "drain_all",
+                    "let total = { self.drain(consume, u64::MAX) };
+                     total",
+                ),
+            ],
+            "queue consumer lock scope",
+        ));
+        problems.extend(required_effects(
+            unique_item_body(
+                tokens,
+                "#[verus_verify] impl<T, S: SlotStorage<T>> McDrainBatch<T, S> for Consumer<T, Multi, S> {",
+            )
+            .unwrap_or(&[]),
+            &[(
+                "drain_while_batch",
+                "let acquired = { consumer.core.try_acquire_consumer_lock_at() };
+                 if !acquired {
+                     return (
+                         false,
+                         verus_exec_expr! { Ghost(Seq::empty()) },
+                         verus_exec_expr! { Ghost(None) },
+                     );
+                 }
+                 let lock = consumer.core.consumer_lock_guard();
+                 let batch = (limit - *total).min(consumer.core.max_consume_batch());
+                 let drained = unsafe { consumer.core.sc_drain(consume, stop, batch) };
+                 *total += drained;
+                 let done = drained >= batch;
+                 { consumer_lock::finish_consumer_lock_with_right(lock); }
+                 (
+                     done,
+                     verus_exec_expr! { Ghost(batch_items) },
+                     verus_exec_expr! { Ghost(batch_stopped) },
+                 )",
+            )],
+            "queue consumer lock scope",
+        ));
+    }
+    let owner_route = match file {
+        "queues/core.rs" => Some(("set_max_consume_batch", "self.set_batch_config(batch);")),
+        "queues/core/trusted_drop.rs" => Some((
+            "set_unique_core_max_consume_batch",
+            "Arc::get_mut(core)
+                 .expect()
+                 .set_max_consume_batch(batch);",
+        )),
+        "queues/queue/mpmc.rs" => Some((
+            "with_max_consume_batch",
+            "let Self { mut core, roles, checkout, } = self;
+             assert!(batch > 0, );
+             set_unique_core_max_consume_batch(&mut core, batch);
+             let out = Self { core, roles, checkout, };
+             out",
+        )),
+        _ => None,
+    };
+    if let Some((method, effects)) = owner_route {
+        problems.extend(required_effects(
+            tokens,
+            &[(method, effects)],
+            "queue owning Arc configuration",
+        ));
+    }
+    if file == "queues/queue.rs"
+        || file.starts_with("queues/queue/")
+        || file == "queues/core.rs"
+        || file == "queues/core/trusted_drop.rs"
+    {
+        let mut configuration_access = false;
+        let owning_arc_escape = tokens.iter().find(|token| match token.text.as_str() {
+            "get_mut" if file == "queues/core/trusted_drop.rs" => {
+                std::mem::replace(&mut configuration_access, true)
+            }
+            "into_inner"
+            | "try_unwrap"
+            | "unwrap_or_clone"
+            | "into_raw"
+            | "into_raw_with_allocator"
+            | "from_raw"
+            | "from_raw_in"
+            | "increment_strong_count"
+            | "increment_strong_count_in"
+            | "decrement_strong_count"
+            | "decrement_strong_count_in"
+            | "make_mut"
+            | "get_mut"
+            | "get_mut_unchecked" => true,
+            _ => false,
+        });
+        if let Some(token) = owning_arc_escape {
+            problems.push((
+                token.line,
+                "queue owning Arc must retain its Core through final destruction".to_owned(),
+            ));
+        }
+    }
+    if file == "queues/chunk/raw_owner/native.rs" {
+        problems.extend(required_effects(
+            tokens,
+            &[(
+                "expose",
+                "(Box::into_raw(owned), Tracked::assume_new(), Tracked::assume_new(), Tracked::assume_new())",
+            )],
+            "queue raw chunk ownership",
+        ));
+    }
+    if file == "queues/chunk/boxed_storage.rs" {
+        if unconditional_item_start(
+            tokens,
+            &super::tokens::tokens("const _: () = assert!(EMPTY == 0);"),
+        )
+        .is_none()
+        {
+            problems.push((
+                1,
+                "queue boxed ownership and order: must assert EMPTY == 0 before zeroed slice allocation".to_owned(),
+            ));
+        }
+        problems.extend(required_effects(
+            tokens,
+            &[
+                (
+                    "alloc_zeroed_tagged_slots",
+                    "let slots = unsafe { Box::<[TaggedSlot<T>]>::new_zeroed_slice(len).assume_init() }; (slots, Tracked::assume_new())",
+                ),
+                (
+                    "alloc_zeroed_compact_slots",
+                    "let slots = unsafe { Box::<[PointerSlot<T>]>::new_zeroed_slice(len).assume_init() }; (slots, Tracked::assume_new())",
+                ),
+                ("box_recycler_cells", "cells.into_boxed_slice()"),
+            ],
+            "queue boxed ownership and order",
+        ));
+    }
+    let slot_allocator = match file {
+        "queues/chunk/tagged_allocation.rs" => {
+            Some(("boxed_tagged", "alloc_zeroed_tagged_slots(len)"))
+        }
+        "queues/chunk/compact_allocation.rs" => {
+            Some(("boxed_compact", "alloc_zeroed_compact_slots(len)"))
+        }
+        _ => None,
+    };
+    if let Some((method, delegate)) = slot_allocator {
+        problems.extend(required_effects(
+            tokens,
+            &[(method, delegate)],
+            "queue slot initialization",
+        ));
+    }
+    if file == "queues/chunk/ring.rs" {
+        let native = native_queue_ring_tokens(path, tokens);
+        problems.extend(required_effects(
+            &native,
+            &[
+                (
+                    "allocate_cells",
+                    "let mut cells = vec_with_capacity(length);
+                     let mut index = 0;
+                     while index < length {
+                         let cell = { Cell::new() };
+                         vec_push_reserved(&mut cells, cell);
+                         index += 1;
+                     }
+                     cells",
+                ),
+                (
+                    "len",
+                    "let tail = { padded_get(&self.tail).observe::<T>() };
+                     let count = { self.len_from_tail_sample(max, tail) }; count",
+                ),
+                (
+                    "len_from_tail_sample",
+                    "let head = { padded_get(&self.head).observe::<T>() };
+                     if let Some(count) = observed_count(max, tail, head) { return { count }; }
+                     let tail = { padded_get(&self.tail).observe::<T>() };
+                     let count = match observed_count(max, tail, head) {
+                         Some(count) => count, None => 0,
+                     }; count",
+                ),
+                (
+                    "push",
+                    "if max > 0 {
+                         let tail_cursor = padded_get(&self.tail);
+                         let tail = { tail_cursor.sample::<T>(Ordering::Relaxed) };
+                         let head = { padded_get(&self.head).sample::<T>(Ordering::Acquire) };
+                         if has_room(max, tail, head) {
+                             let index = cell_index(tail, mask);
+                             let cell = &self.cells[index];
+                             let (raw, _lease, _ready) = box_lease::into_raw(chunk);
+                             { cell.stage(raw); }
+                             { tail_cursor.publish::<T>(tail.wrapping_add(1)); }
+                             return { () };
+                         }
+                     } else { }
+                     let _dropped = drop_value(chunk); ()",
+                ),
+                (
+                    "pop",
+                    "if max == 0 { return { None }; }
+                     let head_cursor = padded_get(&self.head);
+                     let head = { head_cursor.sample::<T>(Ordering::Relaxed) };
+                     let tail = { padded_get(&self.tail).sample::<T>(Ordering::Acquire) };
+                     if head == tail { return { None }; }
+                     let index = cell_index(head, mask);
+                     let raw = { self.cells[index].read() };
+                     { head_cursor.publish::<T>(head.wrapping_add(1)); }
+                     let chunk = unsafe { Cell::recover(raw) }; Some(chunk)",
+                ),
+                (
+                    "prepare_teardown",
+                    "let head = { padded_get(&self.head).load(Ordering::Relaxed) };
+                     let tail = { padded_get(&self.tail).load(Ordering::Relaxed) };
+                     (head, tail)",
+                ),
+                (
+                    "destroy",
+                    "let (head, tail) = { self.prepare_teardown(mask) };
+                     let mut at = head;
+                     while at != tail {
+                         let index = cell_index(at, mask);
+                         { self.destroy_entry(index); }
+                         at = at.wrapping_add(1);
+                     } ()",
+                ),
+                (
+                    "destroy_entry",
+                    "let raw = { self.cells[index].read_detached() };
+                     let _dropped = drop_value(unsafe { Cell::recover(raw) }); ()",
+                ),
+            ],
+            "chunk reuse ring",
+        ));
+    }
+    if file == "queues/chunk/access.rs"
+        && !one_word_effect(
+            tokens,
+            "observe",
+            "self.atomic.load(Ordering::Acquire, Tracked(view), Tracked(&cursor.point))",
+        )
+    {
+        problems.push((
+            1,
+            "chunk reuse observation must acquire its cursor once".to_owned(),
+        ));
+    }
+    if file == "queues/chunk/successor/native.rs" {
+        for method in LINK_ATOMICS {
+            if link_atomic_attribute(tokens, method).is_none() {
+                problems.push((1, format!("chunk successor {method} must perform exactly its recorded atomic operation")));
+            }
+        }
+        for (method, effect) in [
+            (
+                "observe_pointer_link",
+                "tag.load(Ordering::Acquire, Tracked(view), Tracked(point))",
+            ),
+            ("new", "PAtomicWeakPtr::new(ptr::null_mut())"),
+            (
+                "stage",
+                "self.atomic.store(raw, Ordering::Relaxed, Tracked(view), Tracked(point))",
+            ),
+            (
+                "follow",
+                "self.atomic.load(Ordering::Acquire, Tracked(view), Tracked(point))",
+            ),
+            (
+                "follow_share",
+                "self.atomic.load(Ordering::Acquire, Tracked(view), Tracked(point))",
+            ),
+            (
+                "clear",
+                "self.atomic.store(ptr::null_mut(), Ordering::Relaxed, Tracked(view), Tracked(point))",
+            ),
+            (
+                "load",
+                "self.atomic.load(order, Tracked(view), Tracked(point))",
+            ),
+        ] {
+            if !one_word_effect(tokens, method, effect) {
+                problems.push((1, format!("chunk successor {method} must perform exactly its recorded atomic operation")));
+            }
+        }
     }
     let methods: &[(&str, &str)] = match file {
+        "queues/chunk/access.rs" => &[
+            (
+                "recover",
+                "verus_exec_expr! { unsafe { box_lease::into_box(raw, Tracked(lease), Tracked(view)) } }",
+            ),
+        ],
+        "queues/chunk/loom_access.rs" => &[
+            ("sample", "self.0.load(order)"),
+            ("observe", "self.0.load(Ordering::Acquire)"),
+            ("publish", "self.0.store(next, Ordering::Release);"),
+            ("stage", "self.0.store(raw, Ordering::Relaxed);"),
+            ("read_detached", "self.read()"),
+            ("read", "self.0.load(Ordering::Relaxed)"),
+            ("recover", "unsafe { Box::from_raw(raw) }"),
+        ],
         "cleanup.rs" => &[
             (
                 "drop_and_record",
@@ -1088,6 +3556,126 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
     };
     problems.extend(required_effects(tokens, methods, "cleanup effects"));
     problems
+}
+
+fn compact_payload_effects(tokens: &[Token]) -> Vec<(usize, String)> {
+    required_effects(
+        tokens,
+        &[
+            ("initialize_payload", "let ptr = { PointerTag::new(ptr::null_mut()) }; Self { ptr, marker: PhantomData, }"),
+            ("stage_payload", "let (raw, _lease, _seen) = native::encode(value);
+                debug_assert!(raw.addr() != 0 && raw.addr() != LINK_ADDRESS && (raw.addr() & 1) == 0,);
+                raw"),
+            ("publish_payload", "let raw = { Self::stage_payload(value) };
+                { self.ptr.publish_value(raw); }
+                proof! {
+                    before.get_timestamp_monotonic(owner.thread_view(), start);
+                    let ghost recorded = StoreData { timestamp: write.timestamp(), message_view: write.message_view(),
+                        order: Ordering::Release };
+                    published_latest(before, *point, owner.thread_view(), view@, raw, empty, recorded);
+                    let raw_address = raw.addr();
+                    assert(raw_address != LINK_ADDRESS) by (bit_vector)
+                        requires raw_address & 1usize == 0, LINK_ADDRESS == 1;
+                    assert(write.recorded_by(*point));
+                    write.recorded_message(*point);
+                    assert(write.value() == owner.value().pointer());
+                    assert(write.message_view().contains(owner.thread_view()));
+                }
+                ()"),
+            ("peek_payload", "proof! { readable.write.recorded_message(*point); }
+                let word = unsafe { self.ptr.borrow_word_for_peek() };
+                verus_exec_expr! { unsafe { native::borrow(word, Tracked(&readable.lease), Tracked(view)) } }"),
+            ("take_payload", "let raw = { self.ptr.load(Ordering::Relaxed) };
+                { self.ptr.store(ptr::null_mut(), Ordering::Relaxed); }
+                proof! {
+                    readable.write.recorded_message(before);
+                    assert(read.timestamp == readable.stamp());
+                    assert(raw == readable.raw());
+                    before.get_timestamp_monotonic(loaded, start);
+                    published_latest(before, *point, loaded, view@, ptr::null_mut(), readable.stamp(), cleared);
+                    record_retirement(before, *point, readable.stamp(), ptr::null_mut(), cleared);
+                }
+                let value = verus_exec_expr! { unsafe { native::recover(raw, Tracked(readable.lease), Tracked(&*view)) } };
+                value"),
+            ("drop_payload_if_full", "let word = { self.ptr.word_for_drop() }; let raw = *word;
+                if raw.addr() != 0 && raw.addr() != LINK_ADDRESS {
+                    *word = ptr::null_mut();
+                    proof! { full.write.recorded_message(snapshot); }
+                    let _discarded = verus_exec_expr! { unsafe { native::discard::<T>(raw, Tracked(full.lease), Tracked(&view)) } };
+                } ()"),
+        ],
+        "compact pointer storage",
+    )
+}
+
+fn unconditional_credit_macro(tokens: &[Token], name: &str, body: &str) -> bool {
+    let head = format!("macro_rules! {name} {{");
+    let conditional_module = tokens.windows(4).any(|site| {
+        site[0].text == "#"
+            && site[1].text == "!"
+            && site[2].text == "["
+            && matches!(site[3].text.as_str(), "cfg" | "cfg_attr")
+    });
+    if conditional_module || !one_pool_item(tokens, &head, body) {
+        return false;
+    }
+    let mut at = 0;
+    while let Some(token) = tokens.get(at) {
+        if token.text == "macro_rules" && tokens.get(at + 2).is_some_and(|token| token.text == name)
+        {
+            return at == 0 || matches!(tokens[at - 1].text.as_str(), ";" | "}");
+        }
+        at = if matches!(token.text.as_str(), "{" | "[" | "(") {
+            close_of(tokens, at) + 1
+        } else {
+            at + 1
+        };
+    }
+    false
+}
+
+fn one_credit_effect(tokens: &[Token], method: &str, name: &str, effect: &str) -> bool {
+    let expected = super::tokens::tokens(effect);
+    if name == "claim_tail_word" && tokens.iter().filter(|token| token.text == name).count() != 1 {
+        return false;
+    }
+    method_body(tokens, method).is_some_and(|body| {
+        body.windows(2)
+            .filter(|pair| {
+                (matches!(
+                    pair[0].text.as_str(),
+                    "load" | "store" | "compare_exchange" | "compare_exchange_weak"
+                ) && pair[1].text == "(")
+                    || (pair[0].text == name && pair[1].text == "!")
+            })
+            .count()
+            == 1
+            && body.windows(expected.len()).any(|site| {
+                site.iter()
+                    .map(|token| &token.text)
+                    .eq(expected.iter().map(|token| &token.text))
+            })
+    })
+}
+
+fn one_word_effect(tokens: &[Token], method: &str, effect: &str) -> bool {
+    let expected = super::tokens::tokens(effect);
+    method_body(tokens, method).is_some_and(|body| {
+        body.windows(2)
+            .filter(|pair| {
+                matches!(
+                    pair[0].text.as_str(),
+                    "load" | "new" | "store" | "release_head_word"
+                ) && pair[1].text == "("
+            })
+            .count()
+            == 1
+            && body.windows(expected.len()).any(|site| {
+                site.iter()
+                    .map(|token| &token.text)
+                    .eq(expected.iter().map(|token| &token.text))
+            })
+    })
 }
 
 /// Pins trusted synchronization boundaries: `unsafe impl` counts across `src/sync/` and the
@@ -1369,45 +3957,23 @@ fn item_body_matches(tokens: &[Token], open: usize, expected: &str) -> bool {
         })
 }
 
-fn unconditional_module_item(tokens: &[Token], head: &str, body: &str) -> bool {
-    let head = super::tokens::tokens(head);
-    let Some(start) = unique_item_start(tokens, &head) else {
-        return false;
-    };
-    let mut at = 0;
-    let mut attributed = false;
-    while at < start {
-        let rest = &tokens[at..];
-        let matches = |prefix: &[&str]| {
-            rest.iter()
-                .take(prefix.len())
-                .map(|token| token.text.as_str())
-                .eq(prefix.iter().copied())
-        };
-        if matches(&["#", "!", "["]) {
-            if rest
-                .get(3)
-                .is_some_and(|name| matches!(name.text.as_str(), "cfg" | "cfg_attr"))
-            {
-                return false;
-            }
-            at = close_of(tokens, at + 2) + 1;
-        } else if matches(&["#", "["]) {
-            attributed = true;
-            at = close_of(tokens, at + 1) + 1;
-        } else {
-            attributed = false;
-            at = if matches!(tokens[at].text.as_str(), "(" | "[" | "{") {
-                close_of(tokens, at) + 1
-            } else {
-                at + 1
-            };
-        }
-    }
-    at == start && !attributed && item_body_matches(tokens, start + head.len() - 1, body)
+pub(super) fn unconditional_private_module(tokens: &[Token], declaration: &str) -> bool {
+    let head = super::tokens::tokens(declaration);
+    unconditional_item_start(tokens, &head).is_some_and(|start| {
+        // A visibility prefix before `mod` must not hide an attribute on the declaration.
+        tokens[..start]
+            .last()
+            .is_none_or(|before| matches!(before.text.as_str(), ";" | "}"))
+    })
 }
 
-fn unconditional_item_start(tokens: &[Token], head: &[Token]) -> Option<usize> {
+fn unconditional_module_item(tokens: &[Token], head: &str, body: &str) -> bool {
+    let head = super::tokens::tokens(head);
+    unconditional_item_start(tokens, &head)
+        .is_some_and(|start| item_body_matches(tokens, start + head.len() - 1, body))
+}
+
+pub(super) fn unconditional_item_start(tokens: &[Token], head: &[Token]) -> Option<usize> {
     let start = unique_item_start(tokens, head)?;
     let mut at = 0;
     let mut attributed = false;
@@ -1442,14 +4008,14 @@ fn unconditional_item_start(tokens: &[Token], head: &[Token]) -> Option<usize> {
     (at == start && !attributed).then_some(start)
 }
 
-fn unique_item_body<'a>(tokens: &'a [Token], head: &str) -> Option<&'a [Token]> {
+pub(super) fn unique_item_body<'a>(tokens: &'a [Token], head: &str) -> Option<&'a [Token]> {
     let head = super::tokens::tokens(head);
     let start = unique_item_start(tokens, &head)?;
     let open = start + head.len() - 1;
     tokens.get(open + 1..=close_of(tokens, open))
 }
 
-fn unique_item_start(tokens: &[Token], head: &[Token]) -> Option<usize> {
+pub(super) fn unique_item_start(tokens: &[Token], head: &[Token]) -> Option<usize> {
     let mut declarations = tokens
         .windows(head.len())
         .enumerate()
@@ -1464,6 +4030,243 @@ fn unique_item_start(tokens: &[Token], head: &[Token]) -> Option<usize> {
         return None;
     }
     Some(start)
+}
+
+/// Whether a `requires` list has a clause that is `false` or `!true`, alone or as one of its `&&&` or `&&` parts,
+/// at any parenthesis depth of that part. The check is textual and stops honest mistakes, not every contradiction:
+/// a `&&&` line or `&&` part with `||`, `==>` or `<==` beside it is never judged, a block's last expression counts as
+/// its clauses, a `false` inside a call, a generic argument list, or a struct literal is not a clause, and a list ends at the first `{` outside parentheses that follows a
+/// name or a closing bracket, unless an `if` or `match` of the same clause is still waiting for its block.
+fn requires_a_false_clause(tokens: &[Token], at: usize) -> bool {
+    const NEXT_CLAUSE: &[&str] = &[
+        "ensures",
+        "returns",
+        "decreases",
+        "opens_invariants",
+        "no_unwind",
+        "recommends",
+    ];
+    // What may stand before the `{` of a block that is part of a clause, not the function body.
+    const BEFORE_BLOCK: &[&str] = &["=", ">", "&", "|", "(", "!", "else"];
+    let mut clause: Vec<&str> = Vec::new();
+    let (mut depth, mut generic, mut headers) = (0_usize, 0_usize, 0_usize);
+    for token in &tokens[at + 1..] {
+        let text = token.text.as_str();
+        let before = clause.last().copied();
+        if generic > 0 {
+            match text {
+                "<" => generic += 1,
+                ">" => generic -= 1,
+                _ => {}
+            }
+            continue;
+        }
+        match text {
+            "<" if before == Some("::") => {
+                generic = 1;
+                clause.push("G");
+                continue;
+            }
+            "(" | "[" => depth += 1,
+            ")" | "]" | "}" if depth > 0 => depth -= 1,
+            ")" | "]" | "}" | ";" if depth == 0 => break,
+            "{" if depth > 0 => depth += 1,
+            "{" if headers > 0 => {
+                headers -= 1;
+                depth += 1;
+            }
+            "{" if before.is_some_and(|text| BEFORE_BLOCK.contains(&text)) => depth += 1,
+            "{" => break,
+            "if" | "match" if depth == 0 => headers += 1,
+            _ if depth == 0 && NEXT_CLAUSE.contains(&text) => break,
+            "," if depth == 0 => {
+                if is_contradiction(&clause) {
+                    return true;
+                }
+                clause.clear();
+                headers = 0;
+                continue;
+            }
+            _ => {}
+        }
+        clause.push(text);
+    }
+    is_contradiction(&clause)
+}
+
+/// Whether a clause, or one of its top-level `&&&` or `&&` parts, is `false` or `!true`, under any parentheses.
+/// A `&&&` list binds looser than `==>`, `||` and `<==`, and `&&` binds tighter, so a `&&&` line that has one
+/// of those is skipped before it is split on `&&`.
+fn is_contradiction(clause: &[&str]) -> bool {
+    split_at_and(clause, 3).iter().any(|line| {
+        !has_looser_operator(line)
+            && split_at_and(line, 2)
+                .iter()
+                .any(|part| is_contradictory_part(part))
+    })
+}
+
+/// The parts of `clause` between top-level runs of exactly `run` or more `&`.
+fn split_at_and<'a>(clause: &'a [&'a str], run: usize) -> Vec<&'a [&'a str]> {
+    let (mut depth, mut start, mut at) = (0_usize, 0_usize, 0_usize);
+    let mut parts = Vec::new();
+    while at < clause.len() {
+        match clause[at] {
+            "(" | "[" | "{" => depth += 1,
+            ")" | "]" | "}" => depth = depth.saturating_sub(1),
+            "&" if depth == 0 => {
+                let length = clause[at..].iter().take_while(|text| **text == "&").count();
+                if length >= run {
+                    parts.push(&clause[start..at]);
+                    start = at + length;
+                }
+                at += length;
+                continue;
+            }
+            _ => {}
+        }
+        at += 1;
+    }
+    parts.push(&clause[start..]);
+    parts
+}
+
+/// Whether the top level of `clause` has `||`, `==>`, `<==` or `<==>`.
+fn has_looser_operator(clause: &[&str]) -> bool {
+    let mut depth = 0_usize;
+    for (at, text) in clause.iter().enumerate() {
+        match *text {
+            "(" | "[" | "{" => depth += 1,
+            ")" | "]" | "}" => depth = depth.saturating_sub(1),
+            "|" if depth == 0 && clause.get(at + 1) == Some(&"|") => return true,
+            "=" if depth == 0 && clause.get(at + 1..at + 3) == Some(&["=", ">"][..]) => {
+                return true;
+            }
+            "<" if depth == 0 && clause.get(at + 1..at + 3) == Some(&["=", "="][..]) => {
+                return true;
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+fn is_contradictory_part(part: &[&str]) -> bool {
+    if let [first, inner @ .., last] = part
+        && *first == "("
+        && *last == ")"
+        && closes_at_end(part)
+    {
+        return is_contradiction(inner);
+    }
+    if let [first, inner @ .., last] = part
+        && *first == "{"
+        && *last == "}"
+        && closes_at_end(part)
+    {
+        return is_contradiction(block_value(inner));
+    }
+    matches!(part, ["false"] | ["!", "true"])
+}
+
+/// The tokens after the last top-level `;` of a block's contents: the block's value is its clauses.
+fn block_value<'a>(inner: &'a [&'a str]) -> &'a [&'a str] {
+    let mut depth = 0_usize;
+    let mut start = 0_usize;
+    for (at, text) in inner.iter().enumerate() {
+        match *text {
+            "(" | "[" | "{" => depth += 1,
+            ")" | "]" | "}" => depth = depth.saturating_sub(1),
+            ";" if depth == 0 => start = at + 1,
+            _ => {}
+        }
+    }
+    &inner[start..]
+}
+
+/// Whether the opening parenthesis of `part` is closed by its last token.
+fn closes_at_end(part: &[&str]) -> bool {
+    let mut depth = 0_usize;
+    for (at, text) in part.iter().enumerate() {
+        match *text {
+            "(" | "[" | "{" => depth += 1,
+            ")" | "]" | "}" => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return at + 1 == part.len();
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Only `Consumer<T, Single, S>::clear` in `queue/spsc.rs` may omit a decreases clause, because a
+/// concurrent producer can keep refilling the queue across passes.
+fn allows_consumer_clear_attribute(path: &str, tokens: &[Token], start: usize) -> bool {
+    if path != "euhedral-data-structures/src/queues/queue/spsc.rs" {
+        return false;
+    }
+    let prefix = [
+        "#",
+        "[",
+        "cfg_attr",
+        "(",
+        "verus_keep_ghost",
+        ",",
+        "verifier",
+        "::",
+        "exec_allows_no_decreases_clause",
+        ")",
+        "]",
+    ];
+    let Some(head) = tokens.get(start..start + prefix.len()) else {
+        return false;
+    };
+    if !head.iter().map(|token| token.text.as_str()).eq(prefix) {
+        return false;
+    }
+    let mut after = start + prefix.len();
+    // Skip the immediately following #[verus_spec(...)] attribute on `pub fn clear`.
+    if tokens.get(after).is_some_and(|t| t.text == "#")
+        && tokens.get(after + 1).is_some_and(|t| t.text == "[")
+    {
+        after = close_of(tokens, after + 1) + 1;
+    }
+    let declaration: Vec<_> = tokens
+        .get(after..after + 7)
+        .unwrap_or(&[])
+        .iter()
+        .map(|token| token.text.as_str())
+        .collect();
+    declaration == ["pub", "fn", "clear", "(", "&", "mut", "self"]
+        && implementation_item(
+            tokens,
+            start,
+            &[
+                "impl",
+                "<",
+                "T",
+                ",",
+                "S",
+                ":",
+                "SlotStorage",
+                "<",
+                "T",
+                ">",
+                ">",
+                "Consumer",
+                "<",
+                "T",
+                ",",
+                "Single",
+                ",",
+                "S",
+                ">",
+                "{",
+            ],
+        )
 }
 
 /// Each CAS retry can lose to another writer or fail spuriously.
@@ -1519,6 +4322,17 @@ fn allows_atomic_cas_retry(path: &str, tokens: &[Token], start: usize) -> bool {
                 && matches!(name(1), Some("scan_after_miss" | "claim_from_word"))
                 && implementation_item(tokens, start, &["impl", "AvailableSlots", "{"])
         }
+        "euhedral-data-structures/src/queues/core/mp_reserve.rs" => {
+            is_declared(&["pub", "(", "in", "crate", "::", "queues", ")", "fn"])
+                && name(8) == Some("mp_claim_bounded_loop")
+        }
+        "euhedral-data-structures/src/queues/queue/role_types/mpmc_ops.rs" => {
+            is_declared(&["pub", "(", "crate", ")", "fn"])
+                && name(5) == Some("clear_bounded_single")
+        }
+        "euhedral-data-structures/src/queues/queue/role_types/spsc_drain.rs" => {
+            is_declared(&["pub", "(", "crate", ")", "fn"]) && name(5) == Some("clear_bounded")
+        }
         _ => false,
     }
 }
@@ -1565,6 +4379,139 @@ fn epoch_retry(tokens: &[Token]) -> Option<(usize, std::ops::Range<usize>)> {
         && body.iter().filter(|token| token.text == "cfg_attr").count() == 1
         && body.iter().filter(|token| token.text == "loop").count() == 1)
         .then_some((attribute, open + 1..end))
+}
+
+pub(super) const MP_RESERVE: &str =
+    "euhedral-data-structures/src/queues/core/assembly/mp_reserve.rs";
+
+/// Only `Core::mp_reserve` may omit a termination bound for competing CAS retries.
+/// `Core::mp_fill`, `Core::mp_offer`, and all helpers stay strictly bounded.
+fn mp_reserve_retry_attribute(path: &str, tokens: &[Token], start: usize) -> bool {
+    if path != MP_RESERVE {
+        return false;
+    }
+    let prefix = [
+        "#",
+        "[",
+        "cfg_attr",
+        "(",
+        "verus_keep_ghost",
+        ",",
+        "verifier",
+        "::",
+        "exec_allows_no_decreases_clause",
+        ")",
+        "]",
+    ];
+    let Some(head) = tokens.get(start..start + prefix.len()) else {
+        return false;
+    };
+    if !head.iter().map(|token| token.text.as_str()).eq(prefix) {
+        return false;
+    }
+    let decl = super::tokens::tokens(
+        "pub(in crate::queues::core) unsafe fn mp_reserve<const SINGLE: bool>(",
+    );
+    let matches_decl = tokens
+        .get(start + prefix.len()..start + prefix.len() + decl.len())
+        .is_some_and(|tail| {
+            tail.iter()
+                .map(|token| token.text.as_str())
+                .eq(decl.iter().map(|token| token.text.as_str()))
+        });
+    matches_decl
+        && implementation_item(
+            tokens,
+            start,
+            &[
+                "impl",
+                "<",
+                "T",
+                ",",
+                "S",
+                ":",
+                "SlotStorage",
+                "<",
+                "T",
+                ">",
+                ">",
+                "Core",
+                "<",
+                "T",
+                ",",
+                "S",
+                ">",
+                "{",
+            ],
+        )
+}
+
+/// Loop invariants in `mp_reserve.rs` stay bound to `mp_reserve`'s retry loop and `mp_fill`'s
+/// decreasing prefix-drain loop.
+fn mp_reserve_loop_invariant(path: &str, tokens: &[Token], start: usize) -> bool {
+    if path != MP_RESERVE {
+        return false;
+    }
+    let prefix = [
+        "#",
+        "[",
+        "cfg_attr",
+        "(",
+        "verus_keep_ghost",
+        ",",
+        "verus_spec",
+        "(",
+        "invariant",
+    ];
+    let Some(head) = tokens.get(start..start + prefix.len()) else {
+        return false;
+    };
+    if !head.iter().map(|token| token.text.as_str()).eq(prefix) {
+        return false;
+    }
+    let spec_end = close_of(tokens, start + prefix.len() - 2);
+    let suffix: Vec<_> = tokens
+        .get(spec_end..)
+        .unwrap_or_default()
+        .iter()
+        .take(10)
+        .map(|token| token.text.as_str())
+        .collect();
+    if suffix.starts_with(&[")", ")", "]", "loop", "{"]) {
+        return method_body(tokens, "mp_reserve")
+            .is_some_and(|body| body.iter().any(|token| std::ptr::eq(token, &tokens[start])));
+    }
+    if suffix.starts_with(&[
+        ")",
+        ")",
+        "]",
+        "while",
+        "drain",
+        ".",
+        "remaining",
+        "(",
+        ")",
+        ">",
+    ]) {
+        let has_decreases = tokens[start + prefix.len()..spec_end]
+            .windows(8)
+            .any(|part| {
+                part.iter().map(|token| token.text.as_str()).eq([
+                    "decreases",
+                    "incoming",
+                    ".",
+                    "len",
+                    "(",
+                    ")",
+                    "-",
+                    "drain",
+                ])
+            });
+        return has_decreases
+            && method_body(tokens, "mp_fill")
+                .is_some_and(|body| body.iter().any(|token| std::ptr::eq(token, &tokens[start])));
+    }
+    false
 }
 
 pub(super) const COHORT_PUSH: &str =
@@ -1991,6 +4938,135 @@ fn allows_waiter_loop(path: &str, tokens: &[Token], start: usize) -> bool {
     implementation_item(tokens, start, &["impl", "Waiters", "{"])
 }
 
+/// Remove the proof statements and audited loop contract attributes from native ring and slot bodies.
+fn native_queue_ring_tokens(path: &str, tokens: &[Token]) -> Vec<Token> {
+    let mut native = Vec::new();
+    let mut at = 0;
+    while at < tokens.len() {
+        let proof_block = tokens.get(at..at + 5).is_some_and(|prefix| {
+            prefix.iter().map(|token| token.text.as_str()).eq([
+                "verus_exec_expr",
+                "!",
+                "{",
+                "proof",
+                "{",
+            ])
+        });
+        if proof_block {
+            let proof_end = close_of(tokens, at + 4);
+            let macro_end = close_of(tokens, at + 2);
+            if proof_end + 1 == macro_end {
+                at = macro_end + 1;
+                continue;
+            }
+        }
+        if let Some(loop_start) = chunk_teardown_loop_start(path, tokens, at)
+            .or_else(|| queue_allocation_loop_start(path, tokens, at))
+        {
+            at = loop_start;
+            continue;
+        }
+        native.push(tokens[at].clone());
+        at += 1;
+    }
+    native
+}
+
+/// Only the checked ring initialization loop may attach a ghost-only loop contract.
+fn queue_allocation_loop_start(path: &str, tokens: &[Token], start: usize) -> Option<usize> {
+    const PREFIX: &[&str] = &[
+        "#",
+        "[",
+        "cfg_attr",
+        "(",
+        "verus_keep_ghost",
+        ",",
+        "verus_spec",
+        "(",
+        "invariant",
+    ];
+    if path != "euhedral-data-structures/src/queues/chunk/ring.rs" {
+        return None;
+    }
+    let (method, length) = ("allocate_cells", "length");
+    let matches = |at, expected: &[&str]| {
+        tokens.get(at..at + expected.len()).is_some_and(|part| {
+            part.iter()
+                .map(|token| token.text.as_str())
+                .eq(expected.iter().copied())
+        })
+    };
+    if !matches(start, PREFIX) {
+        return None;
+    }
+    let end = close_of(tokens, start + PREFIX.len() - 2);
+    let measure = ["decreases", length, "-", "index"];
+    let measure_start = end.checked_sub(measure.len())?;
+    if measure_start < start + PREFIX.len()
+        || !matches(measure_start, &measure)
+        || !matches(end, &[")", ")", "]", "while", "index", "<", length, "{"])
+    {
+        return None;
+    }
+    method_body(tokens, method)?
+        .iter()
+        .any(|token| std::ptr::eq(token, &tokens[start]))
+        .then_some(end + 3)
+}
+
+/// The invariant attribute leaves the Rust teardown loop active in every build.
+fn chunk_teardown_loop_start(path: &str, tokens: &[Token], start: usize) -> Option<usize> {
+    const PREFIX: &[&str] = &[
+        "#",
+        "[",
+        "cfg_attr",
+        "(",
+        "verus_keep_ghost",
+        ",",
+        "verus_spec",
+        "(",
+        "invariant",
+    ];
+    let (methods, measure, loop_head): (&[&str], &[&str], &[&str]) = match path {
+        "euhedral-data-structures/src/queues/chunk/ring.rs" => (
+            &["destroy"],
+            &["decreases", "snapshot", ".", "end", "(", ")", "-", "ticket"],
+            &[")", ")", "]", "while", "at", "!", "=", "tail", "{"],
+        ),
+        "euhedral-data-structures/src/queues/chunk/retirement/slots.rs" => (
+            &["drop_tagged_slice", "drop_compact_slice"],
+            &["decreases", "original", ".", "len", "(", ")", "-", "index"],
+            &[")", ")", "]", "loop", "{"],
+        ),
+        _ => return None,
+    };
+    let matches = |at, expected: &[&str]| {
+        tokens.get(at..at + expected.len()).is_some_and(|part| {
+            part.iter()
+                .map(|token| token.text.as_str())
+                .eq(expected.iter().copied())
+        })
+    };
+    if !matches(start, PREFIX) {
+        return None;
+    }
+    let spec_end = close_of(tokens, start + PREFIX.len() - 2);
+    let measure_start = spec_end.checked_sub(measure.len())?;
+    if measure_start < start + PREFIX.len()
+        || !matches(measure_start, measure)
+        || !matches(spec_end, loop_head)
+    {
+        return None;
+    }
+    methods
+        .iter()
+        .any(|method| {
+            method_body(tokens, method)
+                .is_some_and(|body| body.iter().any(|token| std::ptr::eq(token, &tokens[start])))
+        })
+        .then_some(spec_end + 3)
+}
+
 /// The callback contract names the final state of its mutable argument.
 fn allows_owned_write_transition(path: &str, tokens: &[Token], start: usize) -> bool {
     const DECLARATION: &[&str] = &[
@@ -2075,6 +5151,7 @@ fn allows_collection_prophecy(path: &str, tokens: &[Token], start: usize) -> boo
         "queues/partition_traversal.rs" => &["future_partitions", "ready"],
         "queues/partitioned/drains.rs" => &["future_partitions", "ready", "callbacks_ready"],
         "queues/plain_queue.rs" => &["delivered_prefix", "observed_drain"],
+        "queues/vec_prefix.rs" => &["restored"],
         "queues/plain_queue/callbacks.rs" => &["ready"],
         "queues/plain_queue/callbacks/invocation.rs" => {
             &["consume_ready", "stop_ready", "stop_observation"]
@@ -2282,7 +5359,7 @@ fn executable_callback_body(tokens: &[Token]) -> Option<Vec<&str>> {
 }
 
 /// The index of the bracket that closes the one at `open`, or the last token.
-fn close_of(tokens: &[Token], open: usize) -> usize {
+pub(super) fn close_of(tokens: &[Token], open: usize) -> usize {
     let mut depth = 0usize;
     for (at, token) in tokens.iter().enumerate().skip(open) {
         match token.text.as_str() {

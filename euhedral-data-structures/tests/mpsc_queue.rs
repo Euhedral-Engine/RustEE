@@ -3,7 +3,7 @@
     clippy::disallowed_types,
     reason = "test fixtures: the test thread runs peer threads and waits on them and locks its records"
 )]
-use euhedral_data_structures::queues::{Consumer, MpscQueue, Multi, Producer, Single};
+use euhedral_data_structures::queues::{Consumer, MpmcQueue, MpscQueue, Multi, Producer, Single};
 use std::collections::HashMap;
 use std::hint;
 #[cfg(not(miri))]
@@ -67,8 +67,8 @@ fn assert_exactly_once_and_ordered(received: &[u64], producers: u64, per_produce
 #[test]
 fn a_single_thread_gets_fifo_order_across_chunk_rollovers() {
     let count = if cfg!(miri) { 20 } else { 100 };
-    let queue = MpscQueue::new(4);
-    let (producer, mut consumer) = (queue.producer(), queue.consumer());
+    let (queue, queue_producer, queue_consumer) = MpscQueue::new_with_handles(4);
+    let (producer, mut consumer) = (queue_producer, queue_consumer);
 
     for value in 0..count {
         assert_eq!(producer.offer(value), Ok(()));
@@ -94,6 +94,7 @@ fn a_bounded_queue_holds_exactly_its_capacity() {
             Err(usize::MAX),
             "capacity {capacity}"
         );
+        assert_eq!(queue.chunks_allocated(), 0);
         assert_eq!(queue.size_long(), capacity as u64);
     }
 }
@@ -101,8 +102,8 @@ fn a_bounded_queue_holds_exactly_its_capacity() {
 #[test]
 fn a_bounded_queue_wraps_its_ring_many_times() {
     let rounds = if cfg!(miri) { 20 } else { 300 };
-    let queue = MpscQueue::bounded(3);
-    let (producer, mut consumer) = (queue.producer(), queue.consumer());
+    let (queue, queue_producer, queue_consumer) = MpscQueue::bounded_with_handles(3);
+    let (producer, mut consumer) = (queue_producer, queue_consumer);
     let (mut next_in, mut next_out) = (0, 0);
 
     for _ in 0..rounds {
@@ -119,8 +120,8 @@ fn a_bounded_queue_wraps_its_ring_many_times() {
 
 #[test]
 fn fill_moves_everything_into_an_unbounded_queue_in_order() {
-    let queue = MpscQueue::new(4);
-    let (producer, mut consumer) = (queue.producer(), queue.consumer());
+    let (_, queue_producer, queue_consumer) = MpscQueue::new_with_handles(4);
+    let (producer, mut consumer) = (queue_producer, queue_consumer);
     let mut items: Vec<u32> = (0..50).collect();
 
     assert_eq!(producer.fill(&mut items), 50);
@@ -152,8 +153,7 @@ fn fill_into_a_full_bounded_queue_returns_zero_instead_of_spinning() {
 #[test]
 fn fill_into_an_unbounded_queue_that_has_just_run_out_of_ring_succeeds() {
     // Upstream hit the same zero-claim spin when three scalar offers had filled a chunk of four.
-    let queue = MpscQueue::new(4);
-    let producer = queue.producer();
+    let (_, producer, mut consumer) = MpscQueue::new_with_handles(4);
     for value in 0..3 {
         producer.offer(value).unwrap();
     }
@@ -164,7 +164,6 @@ fn fill_into_an_unbounded_queue_that_has_just_run_out_of_ring_succeeds() {
     });
 
     assert_eq!((inserted, rest), (1, vec![]));
-    let mut consumer = queue.consumer();
     let mut seen = Vec::new();
     consumer.drain_all(|v| seen.push(v));
     assert_eq!(seen, [0, 1, 2, 3]);
@@ -173,8 +172,8 @@ fn fill_into_an_unbounded_queue_that_has_just_run_out_of_ring_succeeds() {
 #[test]
 fn an_oversized_first_fill_does_not_overwrite_its_own_items() {
     // Upstream claimed the whole input on a fresh queue, wrapping the ring over items it had just written.
-    let queue = MpscQueue::new(4);
-    let (producer, mut consumer) = (queue.producer(), queue.consumer());
+    let (_, queue_producer, queue_consumer) = MpscQueue::new_with_handles(4);
+    let (producer, mut consumer) = (queue_producer, queue_consumer);
     let mut items: Vec<u32> = (0..8).collect();
 
     let inserted = within(5, move || {
@@ -190,8 +189,8 @@ fn an_oversized_first_fill_does_not_overwrite_its_own_items() {
 
 #[test]
 fn an_oversized_first_fill_into_a_bounded_queue_takes_only_what_fits() {
-    let queue = MpscQueue::bounded(4);
-    let (producer, mut consumer) = (queue.producer(), queue.consumer());
+    let (_, queue_producer, queue_consumer) = MpscQueue::bounded_with_handles(4);
+    let (producer, mut consumer) = (queue_producer, queue_consumer);
     let mut items: Vec<u32> = (0..8).collect();
 
     let inserted = within(5, move || {
@@ -207,8 +206,8 @@ fn an_oversized_first_fill_into_a_bounded_queue_takes_only_what_fits() {
 
 #[test]
 fn fill_and_offer_interleave_in_order() {
-    let queue = MpscQueue::new(2);
-    let (producer, mut consumer) = (queue.producer(), queue.consumer());
+    let (_, queue_producer, queue_consumer) = MpscQueue::new_with_handles(2);
+    let (producer, mut consumer) = (queue_producer, queue_consumer);
 
     producer.offer(0).unwrap();
     producer.fill(&mut vec![1, 2, 3, 4, 5]);
@@ -225,14 +224,13 @@ fn producers_are_cloneable_and_many_can_exist() {
     fn assert_clone_send_sync<T: Clone + Send + Sync>() {}
     assert_clone_send_sync::<Producer<String, Multi>>();
 
-    let queue = MpscQueue::new(4);
-    let (first, second) = (queue.producer(), queue.producer());
+    let (_, first, mut consumer) = MpscQueue::new_with_handles(4);
+    let second = first.clone();
     let third = first.clone();
     first.offer(1).unwrap();
     second.offer(2).unwrap();
     third.offer(3).unwrap();
 
-    let mut consumer = queue.consumer();
     assert_eq!(
         (consumer.poll(), consumer.poll(), consumer.poll()),
         (Some(1), Some(2), Some(3))
@@ -240,11 +238,9 @@ fn producers_are_cloneable_and_many_can_exist() {
 }
 
 #[test]
-#[should_panic(expected = "single consumer handle is already in use")]
 fn only_one_consumer_may_exist() {
-    let queue = MpscQueue::<i32>::new(4);
-    let _first = queue.consumer();
-    let _second = queue.consumer();
+    let (queue, _, _first) = MpscQueue::<i32>::new_with_handles(4);
+    assert!(queue.try_consumer().is_none());
 }
 
 #[test]
@@ -260,14 +256,13 @@ fn many_producers_deliver_every_item_once_and_in_per_producer_order() {
     } else {
         (8_u64, 20_000_u64, 64, 256)
     };
-    let queue = MpscQueue::new(chunk_size);
-    let mut consumer = queue.consumer();
+    let (queue, queue_producer, mut consumer) = MpscQueue::new_with_handles(chunk_size);
     let start = Arc::new(Barrier::new(producers as usize + 1));
 
     let mut received = Vec::new();
     thread::scope(|scope| {
         for id in 0..producers {
-            let (producer, start) = (queue.producer(), Arc::clone(&start));
+            let (producer, start) = (queue_producer.clone(), Arc::clone(&start));
             scope.spawn(move || {
                 start.wait();
                 for sequence in 0..per_producer {
@@ -300,13 +295,12 @@ fn heavy_resizing_with_the_smallest_chunks_loses_nothing() {
     } else {
         (8_u64, 10_000_u64)
     };
-    let queue = MpscQueue::with_pool(2, 4);
-    let mut consumer = queue.consumer();
+    let (_, producer, mut consumer) = MpscQueue::with_pool_and_handles(2, 4);
     let mut received = Vec::new();
 
     thread::scope(|scope| {
         for id in 0..producers {
-            let producer = queue.producer();
+            let producer = producer.clone();
             scope.spawn(move || {
                 for sequence in 0..per_producer {
                     producer.offer(tag(id, sequence)).unwrap();
@@ -339,13 +333,12 @@ fn concurrent_bulk_fills_keep_every_item_and_each_producers_order() {
         (6_u64, 400_u64, 7_u64)
     };
     let per_producer = batches * batch_len;
-    let queue = MpscQueue::with_pool(4, 4);
-    let mut consumer = queue.consumer();
+    let (_, producer, mut consumer) = MpscQueue::with_pool_and_handles(4, 4);
     let mut received = Vec::new();
 
     thread::scope(|scope| {
         for id in 0..producers {
-            let producer = queue.producer();
+            let producer = producer.clone();
             scope.spawn(move || {
                 for batch in 0..batches {
                     let mut items: Vec<u64> = (0..batch_len)
@@ -376,8 +369,7 @@ fn concurrent_bulk_fills_keep_every_item_and_each_producers_order() {
 #[test]
 fn offers_and_fills_from_different_producers_mix_safely() {
     let per_producer = if cfg!(miri) { 24_u64 } else { 30_000_u64 };
-    let queue = MpscQueue::new(8);
-    let mut consumer = queue.consumer();
+    let (queue, _, mut consumer) = MpscQueue::new_with_handles(8);
     let mut received = Vec::new();
 
     thread::scope(|scope| {
@@ -418,13 +410,12 @@ fn a_bounded_queue_carries_every_item_from_many_producers() {
     } else {
         (4_u64, 15_000_u64)
     };
-    let queue = MpscQueue::bounded(8);
-    let mut consumer = queue.consumer();
+    let (_, producer, mut consumer) = MpscQueue::bounded_with_handles(8);
     let mut received = Vec::new();
 
     thread::scope(|scope| {
         for id in 0..producers {
-            let producer = queue.producer();
+            let producer = producer.clone();
             scope.spawn(move || {
                 let limit = deadline();
                 for sequence in 0..per_producer {
@@ -470,13 +461,12 @@ fn heap_data_written_before_offer_is_visible_to_drain_and_poll() {
     } else {
         (4_u64, 10_000_u64, 12)
     };
-    let queue = MpscQueue::new(8);
-    let mut consumer = queue.consumer();
+    let (_, producer, mut consumer) = MpscQueue::new_with_handles(8);
     let mut checked = 0_u64;
 
     thread::scope(|scope| {
         for id in 0..producers {
-            let producer = queue.producer();
+            let producer = producer.clone();
             scope.spawn(move || {
                 for n in 0..per_producer {
                     let value = tag(id, n);
@@ -533,11 +523,10 @@ fn dropping_a_queue_with_in_flight_producers_drops_each_remaining_item_once() {
     };
     let dropped = Arc::new(Mutex::new(Vec::new()));
     {
-        let queue = MpscQueue::with_pool(4, 2);
-        let mut consumer = queue.consumer();
+        let (_, queue_producer, mut consumer) = MpscQueue::with_pool_and_handles(4, 2);
         thread::scope(|scope| {
             for id in 0..producers {
-                let (producer, dropped) = (queue.producer(), Arc::clone(&dropped));
+                let (producer, dropped) = (queue_producer.clone(), Arc::clone(&dropped));
                 scope.spawn(move || {
                     for n in 0..per_producer {
                         assert!(
@@ -561,4 +550,111 @@ fn dropping_a_queue_with_in_flight_producers_drops_each_remaining_item_once() {
         .collect();
     expected.sort_unstable();
     assert_eq!(ids, expected);
+}
+
+#[test]
+fn repeated_peek_across_growing_link_boundaries_preserves_order_and_drops_once() {
+    struct Tracked(usize, Arc<Mutex<Vec<usize>>>);
+    impl Drop for Tracked {
+        fn drop(&mut self) {
+            self.1.lock().unwrap().push(self.0);
+        }
+    }
+
+    let (_full_q, full_sink_prod, _full_c) = MpscQueue::<usize>::bounded_with_handles(1);
+    full_sink_prod.offer(999).unwrap();
+    let mut full_sink = full_sink_prod.clone();
+
+    // 1. Tagged growing MPSC: repeated peek across LINK boundaries followed by every consumer op.
+    {
+        let (queue, producer, mut consumer) = MpscQueue::<usize>::with_pool_and_handles(4, 2);
+        for v in 0..20 {
+            producer.offer(v).unwrap();
+        }
+        for expected in 0..3 {
+            assert_eq!(consumer.poll(), Some(expected));
+        }
+        assert_eq!(consumer.peek(), Some(&3));
+        assert_eq!(consumer.peek(), Some(&3));
+        assert_eq!(consumer.peek(), Some(&3));
+        // limit == 0 drain keeps the front intact.
+        assert_eq!(consumer.drain(|_| panic!("limit 0 must not consume"), 0), 0);
+        assert_eq!(consumer.peek(), Some(&3));
+        assert_eq!(consumer.poll(), Some(3));
+        assert_eq!(consumer.poll(), Some(4));
+        assert_eq!(consumer.poll(), Some(5));
+
+        // Second LINK boundary (6): repeated peek, drain_while stopping early, then drain.
+        assert_eq!(consumer.peek(), Some(&6));
+        assert_eq!(consumer.peek(), Some(&6));
+        assert_eq!(
+            consumer.drain_while(|_| panic!("stop on 6"), |x| *x == 6, 4),
+            0
+        );
+        assert_eq!(consumer.peek(), Some(&6));
+        let mut drained = Vec::new();
+        assert_eq!(consumer.drain(|x| drained.push(x), 3), 3);
+        assert_eq!(drained, [6, 7, 8]);
+
+        // Third LINK boundary (9): repeated peek, drain_to refusal + republish, then Vec sink.
+        assert_eq!(consumer.peek(), Some(&9));
+        assert_eq!(consumer.peek(), Some(&9));
+        assert_eq!(consumer.drain_to(&mut full_sink, 4), 0);
+        assert_eq!(consumer.peek(), Some(&9));
+        let mut transferred = Vec::new();
+        assert_eq!(consumer.drain_to(&mut transferred, 3), 3);
+        assert_eq!(transferred, [9, 10, 11]);
+
+        // Fourth LINK boundary (12): repeated peek, drop handle, re-checkout.
+        assert_eq!(consumer.peek(), Some(&12));
+        assert_eq!(consumer.peek(), Some(&12));
+        drop(consumer);
+        let mut consumer = queue.try_consumer().expect("mpsc consumer re-acquired");
+        assert_eq!(consumer.peek(), Some(&12));
+        assert_eq!(consumer.peek(), Some(&12));
+        assert_eq!(consumer.poll(), Some(12));
+        assert_eq!(consumer.poll(), Some(13));
+        assert_eq!(consumer.poll(), Some(14));
+
+        // Fifth LINK boundary (15): repeated peek then clear().
+        assert_eq!(consumer.peek(), Some(&15));
+        assert_eq!(consumer.peek(), Some(&15));
+        consumer.clear();
+        assert_eq!(consumer.peek(), None);
+        assert_eq!(consumer.poll(), None);
+    }
+
+    // 2. Tagged growing MPSC: drop after crossing LINK drops every remaining item once.
+    {
+        let dropped = Arc::new(Mutex::new(Vec::new()));
+        {
+            let (_queue, producer, mut consumer) =
+                MpscQueue::<Tracked>::with_pool_and_handles(4, 2);
+            for id in 0..8 {
+                assert!(producer.offer(Tracked(id, Arc::clone(&dropped))).is_ok());
+            }
+            for expected in 0..3 {
+                assert_eq!(consumer.poll().unwrap().0, expected);
+            }
+            assert_eq!(consumer.peek().unwrap().0, 3);
+            assert_eq!(consumer.peek().unwrap().0, 3);
+        }
+        let mut ids = dropped.lock().unwrap().clone();
+        ids.sort_unstable();
+        assert_eq!(ids, (0..8).collect::<Vec<_>>());
+    }
+
+    // 3. Growing MpmcQueue peek_with across LINK boundaries.
+    {
+        let (_q, prod, cons) = MpmcQueue::<usize>::with_pool_and_handles(4, 2);
+        for v in 0..10 {
+            prod.offer(v).unwrap();
+        }
+        for expected in 0..10 {
+            assert_eq!(cons.peek_with::<usize>(|x| *x), Some(expected));
+            assert_eq!(cons.peek_with::<usize>(|x| *x), Some(expected));
+            assert_eq!(cons.poll(), Some(expected));
+        }
+        assert_eq!(cons.peek_with::<usize>(|x| *x), None);
+    }
 }

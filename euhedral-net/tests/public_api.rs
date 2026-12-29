@@ -45,7 +45,9 @@ impl CollectingReceiver {
     }
 
     fn drain(&self) -> Vec<FrameBox> {
-        let mut consumer = self.pushed.consumer();
+        let Some(mut consumer) = self.pushed.try_consumer() else {
+            panic!("expected the test consumer to be available");
+        };
         let mut out = Vec::new();
         while let Some(frame) = consumer.poll() {
             out.push(frame);

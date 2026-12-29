@@ -150,7 +150,9 @@ fn communication_method_and_stream_token_round_trip() {
 fn frame_manager_checkout_resets_header_so_unordered_never_sticks() {
     let mut manager = FrameManager::<(), HttpFrame<TestBehavior>>::with_capacity(4).unwrap();
     let outbound = MpscQueue::<OutboundCmd>::bounded(8);
-    let mut out_rx = outbound.consumer();
+    let Some(mut out_rx) = outbound.try_consumer() else {
+        panic!("expected the test consumer to be available");
+    };
     let control = MpscQueue::<ControlEvent>::with_pool(8, 2);
     let token = StreamToken::new(1, 1);
 
@@ -261,15 +263,17 @@ fn frame_manager_checkout_resets_header_so_unordered_never_sticks() {
 fn http_frame_lifecycle_auto_500_error_path_credit_wakeup_and_header_reuse() {
     let mut manager = FrameManager::<(), HttpFrame<TestBehavior>>::with_capacity(4).unwrap();
     let outbound = MpscQueue::<OutboundCmd>::bounded(8);
-    let mut out_rx = outbound.consumer();
-    let control = MpscQueue::<ControlEvent>::with_pool(8, 2);
-    let mut ctrl_rx = control.consumer();
+    let Some(mut out_rx) = outbound.try_consumer() else {
+        panic!("expected the test consumer to be available");
+    };
+    let (control, control_producer, mut ctrl_rx) =
+        MpscQueue::<ControlEvent>::with_pool_and_handles(8, 2);
     let wake = Arc::new(CountingWake::default());
     let token = StreamToken::new(2, 7);
     let credit = Arc::new(StreamCredit::new(
         token,
         NonZeroU32::new(100).unwrap(),
-        control.producer(),
+        control_producer,
         Some(wake.clone()),
     ));
 
@@ -420,7 +424,9 @@ fn http_frame_lifecycle_auto_500_error_path_credit_wakeup_and_header_reuse() {
 #[test]
 fn bounded_outbound_refusal_returns_payload_untouched_and_allows_retry() {
     let outbound = MpscQueue::<OutboundCmd>::bounded(1);
-    let mut out_rx = outbound.consumer();
+    let Some(mut out_rx) = outbound.try_consumer() else {
+        panic!("expected the test consumer to be available");
+    };
     let control = MpscQueue::<ControlEvent>::with_pool(8, 2);
     let token = StreamToken::new(3, 9);
 
@@ -588,7 +594,9 @@ fn fail_from_frame_delivers_via_control_inbox_even_when_outbound_is_full() {
     let mut manager = FrameManager::<(), HttpFrame<TestBehavior>>::with_capacity(2).unwrap();
     let outbound = MpscQueue::<OutboundCmd>::bounded(1);
     let control = MpscQueue::<ControlEvent>::with_pool(8, 2);
-    let mut ctrl_rx = control.consumer();
+    let Some(mut ctrl_rx) = control.try_consumer() else {
+        panic!("expected the test consumer to be available");
+    };
     let wake = Arc::new(CountingWake::default());
     let token = StreamToken::new(9, 4);
 
@@ -682,11 +690,10 @@ fn fail_from_frame_delivers_via_control_inbox_even_when_outbound_is_full() {
 
 #[test]
 fn repeated_client_cancel_queues_one_reset() {
-    let outbound = MpscQueue::<OutboundCmd>::with_pool(8, 2);
-    let mut out_rx = outbound.consumer();
+    let (_, outbound_producer, mut out_rx) = MpscQueue::<OutboundCmd>::with_pool_and_handles(8, 2);
     let token = StreamToken::new(3, 9);
     let cancel = CancelHandle::new(Arc::new(AtomicBool::new(false)));
-    let handle = ClientStreamHandle::new(token, outbound.producer(), cancel.clone(), None);
+    let handle = ClientStreamHandle::new(token, outbound_producer, cancel.clone(), None);
 
     handle.cancel();
     handle.cancel();
@@ -817,7 +824,9 @@ fn on_cancel_and_on_drain_fire_once_before_or_after_registration() {
     cancel.cancel();
     assert!(cancel.is_canceled());
     assert_eq!(sink.count.load(Ordering::Acquire), 2);
-    let mut sink_rx = sink.frames.consumer();
+    let Some(mut sink_rx) = sink.frames.try_consumer() else {
+        panic!("expected the test consumer to be available");
+    };
     assert_eq!(sink_rx.poll().unwrap().header().id_hash(), 20);
     assert_eq!(sink_rx.poll().unwrap().header().id_hash(), 11);
     assert!(sink_rx.poll().is_none());
@@ -886,7 +895,9 @@ fn stream_source_handle_implements_lattice_source_demand_pull_and_complete() {
         Some(wake.clone()),
     );
     let receiver = RecordingReceiver::new(8);
-    let mut rx_consumer = receiver.pushed.consumer();
+    let Some(mut rx_consumer) = receiver.pushed.try_consumer() else {
+        panic!("expected the test consumer to be available");
+    };
 
     source.clone().add_downstream(receiver.clone());
 
@@ -984,7 +995,9 @@ fn stream_source_handle_finish_drains_queued_frames_before_completing() {
     );
 
     let receiver = RecordingReceiver::new(8);
-    let mut rx_consumer = receiver.pushed.consumer();
+    let Some(mut rx_consumer) = receiver.pushed.try_consumer() else {
+        panic!("expected the test consumer to be available");
+    };
     source.clone().add_downstream(receiver.clone());
     assert_eq!(receiver.completed.load(Ordering::Acquire), 0);
 
@@ -1054,7 +1067,9 @@ fn stream_source_handle_enqueue_final_handles_full_queue_and_drains_cleanly() {
 #[test]
 fn respond_marks_end_stream_true_across_all_communication_methods() {
     let outbound = MpscQueue::<OutboundCmd>::bounded(8);
-    let mut out_rx = outbound.consumer();
+    let Some(mut out_rx) = outbound.try_consumer() else {
+        panic!("expected the test consumer to be available");
+    };
     let control = MpscQueue::<ControlEvent>::with_pool(8, 2);
 
     for (idx, method) in [
@@ -1221,12 +1236,18 @@ impl Frame for AsyncReplyFrame {
 fn detached_responder_single_owner_refusal_retry_and_async_frame_completion() {
     let mut manager = FrameManager::<(), HttpFrame<DetachingService>>::with_capacity(4).unwrap();
     let outbound = MpscQueue::<OutboundCmd>::bounded(1);
-    let mut out_rx = outbound.consumer();
+    let Some(mut out_rx) = outbound.try_consumer() else {
+        panic!("expected the test consumer to be available");
+    };
     let control = MpscQueue::<ControlEvent>::with_pool(8, 2);
-    let mut ctrl_rx = control.consumer();
+    let Some(mut ctrl_rx) = control.try_consumer() else {
+        panic!("expected the test consumer to be available");
+    };
     let wake = Arc::new(CountingWake::default());
     let handoff = Arc::new(MpscQueue::<DetachedResponder>::bounded(4));
-    let mut handoff_rx = handoff.consumer();
+    let Some(mut handoff_rx) = handoff.try_consumer() else {
+        panic!("expected the test consumer to be available");
+    };
     let svc = DetachingService {
         handoff: Arc::clone(&handoff),
     };
@@ -1329,7 +1350,9 @@ fn detached_responder_single_owner_refusal_retry_and_async_frame_completion() {
 
     // 2. Async open_stream and send_error inside TypedFrame execution.
     let outbound_wide = MpscQueue::<OutboundCmd>::with_pool(8, 2);
-    let mut out_wide_rx = outbound_wide.consumer();
+    let Some(mut out_wide_rx) = outbound_wide.try_consumer() else {
+        panic!("expected the test consumer to be available");
+    };
 
     let mut r_open = make_responder(
         StreamToken::new(4, 3),
@@ -1470,7 +1493,9 @@ fn detached_responder_single_owner_refusal_retry_and_async_frame_completion() {
 fn dropping_unanswered_detached_responder_emits_responder_dropped_across_all_methods() {
     let outbound = MpscQueue::<OutboundCmd>::bounded(1);
     let control = MpscQueue::<ControlEvent>::with_pool(8, 2);
-    let mut ctrl_rx = control.consumer();
+    let Some(mut ctrl_rx) = control.try_consumer() else {
+        panic!("expected the test consumer to be available");
+    };
     let wake = Arc::new(CountingWake::default());
 
     // Fill outbound queue to prove DetachedResponder::drop still delivers via non-refusable ControlInbox.
@@ -1540,9 +1565,13 @@ fn dropping_unanswered_detached_responder_emits_responder_dropped_across_all_met
 #[test]
 fn fail_from_frame_wins_over_in_flight_sending_and_queue_full_rollback() {
     let outbound = MpscQueue::<OutboundCmd>::bounded(1);
-    let mut out_rx = outbound.consumer();
+    let Some(mut out_rx) = outbound.try_consumer() else {
+        panic!("expected the test consumer to be available");
+    };
     let control = MpscQueue::<ControlEvent>::with_pool(8, 2);
-    let mut ctrl_rx = control.consumer();
+    let Some(mut ctrl_rx) = control.try_consumer() else {
+        panic!("expected the test consumer to be available");
+    };
     let wake = Arc::new(CountingWake::default());
 
     // Fill the 1-slot outbound queue so respond / send_error hit QueueFull.
@@ -1707,7 +1736,9 @@ fn peer_eof_handle_one_shot_and_delegation_across_responders_and_sender() {
     assert!(peer_eof.is_peer_eof());
     assert_eq!(sink.count.load(Ordering::Acquire), 1);
 
-    let mut sink_rx = sink.frames.consumer();
+    let Some(mut sink_rx) = sink.frames.try_consumer() else {
+        panic!("expected the test consumer to be available");
+    };
     assert_eq!(sink_rx.poll().unwrap().header().id_hash(), 101);
     assert!(sink_rx.poll().is_none());
 
@@ -1781,7 +1812,9 @@ fn peer_eof_handle_one_shot_and_delegation_across_responders_and_sender() {
 #[test]
 fn stream_tx_budget_reserve_rollback_and_rearmable_on_writable() {
     let sink = RecordingSink::new(16);
-    let mut sink_rx = sink.frames.consumer();
+    let Some(mut sink_rx) = sink.frames.try_consumer() else {
+        panic!("expected the test consumer to be available");
+    };
     let budget = Arc::new(StreamTxBudget::new(10, Some(sink.clone())));
 
     // Direct budget reservation and refusal at cap.
@@ -1797,7 +1830,9 @@ fn stream_tx_budget_reserve_rollback_and_rearmable_on_writable() {
 
     // Wire into a ServerStreamSender.
     let outbound = MpscQueue::<OutboundCmd>::with_pool(8, 2);
-    let mut out_rx = outbound.consumer();
+    let Some(mut out_rx) = outbound.try_consumer() else {
+        panic!("expected the test consumer to be available");
+    };
     let control = MpscQueue::<ControlEvent>::with_pool(4, 1);
     let kill = Arc::new(AtomicBool::new(false));
     let cancel = CancelHandle::with_control(
@@ -1971,7 +2006,9 @@ fn stream_tx_budget_reserve_rollback_and_rearmable_on_writable() {
 #[test]
 fn cancel_handle_closes_tx_budget_and_wakes_parked_on_writable_without_shard() {
     let sink = RecordingSink::new(8);
-    let mut sink_rx = sink.frames.consumer();
+    let Some(mut sink_rx) = sink.frames.try_consumer() else {
+        panic!("expected the test consumer to be available");
+    };
     let outbound = MpscQueue::<OutboundCmd>::bounded(4);
     let control = MpscQueue::<ControlEvent>::with_pool(4, 1);
 
@@ -2061,7 +2098,9 @@ fn cancel_handle_closes_tx_budget_and_wakes_parked_on_writable_without_shard() {
 #[test]
 fn attach_tx_budget_reattaching_same_budget_succeeds() {
     let sink = RecordingSink::new(8);
-    let mut sink_rx = sink.frames.consumer();
+    let Some(mut sink_rx) = sink.frames.try_consumer() else {
+        panic!("expected the test consumer to be available");
+    };
     let outbound = MpscQueue::<OutboundCmd>::bounded(4);
     let control = MpscQueue::<ControlEvent>::with_pool(4, 1);
 
@@ -2221,7 +2260,9 @@ fn stream_tx_budget_atomic_target_frame_pairing_and_wake_on_release_and_close() 
     // Part 1: replacing a waiter with a tighter threshold never wakes early and never drops the
     // parked frame when intermediate releases do not satisfy the new threshold.
     let sink = RecordingSink::new(16);
-    let mut sink_rx = sink.frames.consumer();
+    let Some(mut sink_rx) = sink.frames.try_consumer() else {
+        panic!("expected the test consumer to be available");
+    };
     let budget = StreamTxBudget::new(10, Some(sink.clone()));
     assert_eq!(budget.try_reserve(8), ReserveOutcome::Reserved);
 
@@ -2253,7 +2294,9 @@ fn stream_tx_budget_atomic_target_frame_pairing_and_wake_on_release_and_close() 
 
     for round in 0..ROUNDS {
         let round_sink = RecordingSink::new(8);
-        let mut round_rx = round_sink.frames.consumer();
+        let Some(mut round_rx) = round_sink.frames.try_consumer() else {
+            panic!("expected the test consumer to be available");
+        };
         let round_budget = StreamTxBudget::new(10, Some(round_sink));
         assert_eq!(round_budget.try_reserve(8), ReserveOutcome::Reserved);
 
@@ -2336,7 +2379,9 @@ fn frame_notify_slot_concurrent_register_and_trigger_never_strands_or_duplicates
 
     for round in 0..ROUNDS {
         let sink = RecordingSink::new(8);
-        let mut sink_rx = sink.frames.consumer();
+        let Some(mut sink_rx) = sink.frames.try_consumer() else {
+            panic!("expected the test consumer to be available");
+        };
         let slot = FrameNotifySlot::new(Arc::new(AtomicBool::new(false)), Some(sink));
         let frame_id = 3000 + round as u64;
 
@@ -2424,7 +2469,9 @@ fn frame_notify_slot_without_sink_refuses_before_and_after_trigger() {
 #[test]
 fn frame_notify_slot_contended_claim_refuses_untriggered_and_dispatches_triggered() {
     let sink = RecordingSink::new(4);
-    let mut sink_rx = sink.frames.consumer();
+    let Some(mut sink_rx) = sink.frames.try_consumer() else {
+        panic!("expected the test consumer to be available");
+    };
     let flag = Arc::new(AtomicBool::new(false));
     let slot = FrameNotifySlot::new(Arc::clone(&flag), Some(sink));
 
@@ -2457,7 +2504,9 @@ fn stream_source_handle_request_drains_both_ordered_and_unordered_frames() {
         None,
     );
     let receiver = RecordingReceiver::new(8);
-    let mut rx_consumer = receiver.pushed.consumer();
+    let Some(mut rx_consumer) = receiver.pushed.try_consumer() else {
+        panic!("expected the test consumer to be available");
+    };
     source.clone().add_downstream(receiver);
 
     let ordered = BenchmarkFrame::new(401, None).into_box();
@@ -2483,7 +2532,9 @@ fn stream_source_handle_request_drains_both_ordered_and_unordered_frames() {
 #[test]
 fn server_stream_send_pieces_refuses_a_chain_larger_than_the_cap_as_too_large() {
     let outbound = MpscQueue::<OutboundCmd>::with_pool(8, 2);
-    let mut out_rx = outbound.consumer();
+    let Some(mut out_rx) = outbound.try_consumer() else {
+        panic!("expected the test consumer to be available");
+    };
     let control = MpscQueue::<ControlEvent>::with_pool(4, 1);
     let budget = Arc::new(StreamTxBudget::new(10, None));
     let mut responder = make_responder(
@@ -2537,13 +2588,12 @@ fn server_stream_send_pieces_refuses_a_chain_larger_than_the_cap_as_too_large() 
 
 #[test]
 fn client_send_pieces_refuses_a_chain_larger_than_the_limit_as_too_large() {
-    let outbound = MpscQueue::<OutboundCmd>::with_pool(8, 2);
-    let mut out_rx = outbound.consumer();
+    let (_, outbound_producer, mut out_rx) = MpscQueue::<OutboundCmd>::with_pool_and_handles(8, 2);
     let budget = Arc::new(PendingByteBudget::new(8, None));
     let cancel = CancelHandle::new(Arc::new(AtomicBool::new(false)));
     let handle = ClientStreamHandle::with_byte_budget(
         StreamToken::new(4, 1),
-        outbound.producer(),
+        outbound_producer,
         cancel,
         None,
         Arc::clone(&budget),
@@ -2575,9 +2625,13 @@ fn client_send_pieces_refuses_a_chain_larger_than_the_limit_as_too_large() {
 fn unanswered_server_stream_and_ordered_bidi_terminal_frames_emit_responder_dropped() {
     let mut manager = FrameManager::<(), HttpFrame<TestBehavior>>::with_capacity(8).unwrap();
     let outbound = MpscQueue::<OutboundCmd>::bounded(8);
-    let mut out_rx = outbound.consumer();
+    let Some(mut out_rx) = outbound.try_consumer() else {
+        panic!("expected the test consumer to be available");
+    };
     let control = MpscQueue::<ControlEvent>::with_pool(16, 2);
-    let mut ctrl_rx = control.consumer();
+    let Some(mut ctrl_rx) = control.try_consumer() else {
+        panic!("expected the test consumer to be available");
+    };
     let wake = Arc::new(CountingWake::default());
 
     // 1. Unanswered terminal ServerStream (ordered and unordered) emits ResponderDropped.
@@ -2852,13 +2906,21 @@ fn answered_opened_or_detached_server_stream_and_ordered_bidi_do_not_emit_respon
 
     let mut manager = FrameManager::<(), HttpFrame<ReplyAction>>::with_capacity(8).unwrap();
     let outbound = MpscQueue::<OutboundCmd>::with_pool(16, 2);
-    let mut out_rx = outbound.consumer();
+    let Some(mut out_rx) = outbound.try_consumer() else {
+        panic!("expected the test consumer to be available");
+    };
     let control = MpscQueue::<ControlEvent>::with_pool(16, 2);
-    let mut ctrl_rx = control.consumer();
+    let Some(mut ctrl_rx) = control.try_consumer() else {
+        panic!("expected the test consumer to be available");
+    };
     let senders = Arc::new(MpscQueue::<super::ServerStreamSender>::with_pool(8, 1));
-    let mut senders_rx = senders.consumer();
+    let Some(mut senders_rx) = senders.try_consumer() else {
+        panic!("expected the test consumer to be available");
+    };
     let detached_q = Arc::new(MpscQueue::<DetachedResponder>::with_pool(8, 1));
-    let mut detached_rx = detached_q.consumer();
+    let Some(mut detached_rx) = detached_q.try_consumer() else {
+        panic!("expected the test consumer to be available");
+    };
 
     let actions = [
         ReplyAction::OpenStream(Arc::clone(&senders)),
@@ -3041,10 +3103,9 @@ fn canceled_responder_alive_terminal_stream_aborted_does_not_emit_responder_drop
 
     let mut manager =
         FrameManager::<(), HttpFrame<ObserveStreamAborted>>::with_capacity(4).unwrap();
-    let outbound = MpscQueue::<OutboundCmd>::bounded(8);
-    let mut out_rx = outbound.consumer();
-    let control = MpscQueue::<ControlEvent>::with_pool(16, 2);
-    let mut ctrl_rx = control.consumer();
+    let (_, outbound_producer, mut out_rx) = MpscQueue::<OutboundCmd>::bounded_with_handles(8);
+    let (_, control_producer, mut ctrl_rx) =
+        MpscQueue::<ControlEvent>::with_pool_and_handles(16, 2);
     let wake = Arc::new(CountingWake::default());
 
     for (idx, (method, ordered)) in [
@@ -3064,8 +3125,8 @@ fn canceled_responder_alive_terminal_stream_aborted_does_not_emit_responder_drop
         let responder = ServerResponder::new(
             token,
             method,
-            outbound.producer(),
-            control.producer(),
+            outbound_producer.clone(),
+            control_producer.clone(),
             Some(wake.clone()),
             cancel,
             drain,

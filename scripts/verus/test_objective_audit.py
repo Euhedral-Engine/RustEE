@@ -3,7 +3,9 @@
 
 import pathlib
 import sys
+import tempfile
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import objective_audit  # noqa: E402
@@ -44,6 +46,171 @@ class ExclusionClassifications(unittest.TestCase):
                 "vstd::simple_pptr::PointsTo is missing a `contains-negative` entry for its inherited type check",
             ],
         )
+
+
+class LocalEvidence(unittest.TestCase):
+    claim = ("euhedral-data-structures/src/queue.rs", "Claim")
+    other = ("euhedral-data-structures/src/other.rs", "Other")
+    declaration = "verus! {\n    tracked struct Claim {}\n}\n"
+    check = """
+#[cfg(verus_keep_ghost)]
+const _: fn() = || {
+    use euhedral_weak_memory::thread_view::Objective;
+    trait AmbiguousIfObjective<Marker> {
+        fn check() {}
+    }
+    impl<T> AmbiguousIfObjective<()> for T {}
+    impl<T: Objective> AmbiguousIfObjective<u8> for T {}
+    let _ = <crate::queue::Claim<u64, Slot<u64>> as AmbiguousIfObjective<_>>::check;
+};
+"""
+
+    def check_is_active(self, claim_text, other_text=""):
+        with tempfile.TemporaryDirectory() as directory, patch.object(
+            objective_audit, "ROOT", pathlib.Path(directory)
+        ):
+            for location, source in ((self.claim, claim_text), (self.other, other_text)):
+                file = objective_audit.ROOT / location[0]
+                file.parent.mkdir(parents=True, exist_ok=True)
+                file.write_text(source)
+            inherited = objective_audit.local_inherited_exclusions({self.claim, self.other})
+        return not list(
+            objective_audit.exclusion_problems({self.claim: "contains-negative"}, set(), inherited)
+        )
+
+    def test_accepts_the_active_ambiguity_check_in_the_claim_source(self):
+        self.assertTrue(self.check_is_active(self.declaration + self.check))
+
+    def test_queue_probes_must_be_active_in_the_pinned_files(self):
+        for key, location in objective_audit.QUEUE_PROBE_SOURCES.items():
+            with self.subTest(location=location, key=key), tempfile.TemporaryDirectory() as directory, patch.object(
+                objective_audit, "ROOT", pathlib.Path(directory)
+            ):
+                source = objective_audit.ROOT / key[0]
+                source.parent.mkdir(parents=True, exist_ok=True)
+                source.write_text(self.declaration)
+                pinned = objective_audit.ROOT / location
+                pinned.parent.mkdir(parents=True, exist_ok=True)
+                name = objective_audit.qualified_name(key)
+                rust_name = name.replace("euhedral_data_structures", "crate")
+                check = self.check.replace("crate::queue::Claim<u64, Slot<u64>>", f"{rust_name}<u64>")
+                check = check.replace("let _ = <", "let _ =\n        <")
+                pinned.write_text("fn containing_item() {\n}\n" + check)
+                self.assertEqual(objective_audit.local_inherited_exclusions({key}), {name})
+
+                for mutation in [
+                    check.replace("verus_keep_ghost", "any()"),
+                    "#[cfg(any())]\n" + check,
+                    check.replace("fn check() {}", "fn check() { std::process::abort(); }"),
+                    check.replace(rust_name, "crate::wrong::Type"),
+                    check.replace("<u64>", "<ViewSeen>"),
+                ]:
+                    pinned.write_text("fn containing_item() {\n}\n" + mutation)
+                    self.assertEqual(objective_audit.local_inherited_exclusions({key}), set())
+                pinned.write_text("fn containing_item() {\n}\n" + check)
+                pinned.rename(pinned.with_name("unrelated.rs"))
+                self.assertEqual(objective_audit.local_inherited_exclusions({key}), set())
+
+    def test_core_storage_evidence_requires_the_exact_active_mount_and_types(self):
+        with tempfile.TemporaryDirectory() as directory, patch.object(
+            objective_audit, "ROOT", pathlib.Path(directory)
+        ):
+            root = objective_audit.ROOT
+            check = root / objective_audit.CORE_STORAGE_PROBE
+            check.parent.mkdir(parents=True)
+            expected = objective_audit.CORE_STORAGE_TYPES
+            probes = "\n".join(
+                f"    let _ = <{name.replace('euhedral_data_structures', 'crate')}{witness}"
+                " as AmbiguousIfObjective<_>>::check;"
+                for name, witness in expected.items()
+            )
+            marker = next(line for line in self.check.splitlines() if "let _" in line)
+            candidate = "mod existing {\n}\n" + self.check.replace(marker, probes)
+            check.write_text(candidate)
+            found = {
+                ("euhedral-data-structures/src/queues/chunk/unified_consumer/proof_types.rs", "UnifiedBmpHeld"),
+                ("euhedral-data-structures/src/queues/chunk/unified_consumer/proof_types.rs", "UnifiedMpHeld"),
+                ("euhedral-data-structures/src/queues/chunk/unified_consumer/proof_types.rs", "UnifiedObserveOut"),
+                ("euhedral-data-structures/src/queues/core/assembly/activation.rs", "BoundedStart"),
+                ("euhedral-data-structures/src/queues/core/assembly/activation.rs", "GrowingDetached"),
+                ("euhedral-data-structures/src/queues/core/assembly/activation.rs", "GrowingStart"),
+                ("euhedral-data-structures/src/queues/core/assembly/activation.rs", "InitialQueueWords"),
+                ("euhedral-data-structures/src/queues/core/assembly/activation/handles.rs", "BoundedActors"),
+                ("euhedral-data-structures/src/queues/core/assembly/activation/handles.rs", "BoundedHandleStart"),
+                ("euhedral-data-structures/src/queues/core/assembly/chunk_link.rs", "SlotRight"),
+                (
+                    "euhedral-data-structures/src/queues/core/assembly/growing_protocol/consumer_cursor.rs",
+                    "ConsumerCursor",
+                ),
+                (
+                    "euhedral-data-structures/src/queues/core/assembly/growing_protocol/consumer_cursor.rs",
+                    "SpscActiveFront",
+                ),
+                (
+                    "euhedral-data-structures/src/queues/core/assembly/growing_protocol/cursor.rs",
+                    "ProducerCursor",
+                ),
+                ("euhedral-data-structures/src/queues/core/assembly/mp_protocol.rs", "MpActiveFront"),
+                ("euhedral-data-structures/src/queues/core/assembly/mp_protocol.rs", "MpStartBundle"),
+                ("euhedral-data-structures/src/queues/core/assembly/mp_protocol.rs", "UnifiedActiveFront"),
+                ("euhedral-data-structures/src/queues/core/assembly/single_producer/state.rs", "CursorBody"),
+                ("euhedral-data-structures/src/queues/core/initial_chunk.rs", "InitialChunk"),
+                ("euhedral-data-structures/src/queues/sp_access/verus/multi_producer/custody.rs", "ChunkGenerations"),
+                (
+                    "euhedral-data-structures/src/queues/sp_access/verus/multi_producer/live_consumer_transitions.rs",
+                    "MpCrossLinkRetirement",
+                ),
+            }
+            for file, _ in found:
+                declared = root / file
+                declared.parent.mkdir(parents=True, exist_ok=True)
+                declared.touch()
+            self.assertEqual(objective_audit.local_inherited_exclusions(found), set(expected))
+
+            check.write_text(candidate.replace("verus_keep_ghost", "any()"))
+            self.assertEqual(objective_audit.local_inherited_exclusions(found), set())
+            check.write_text('const FAKE: &str = r#"' + candidate + '"#;')
+            self.assertEqual(objective_audit.local_inherited_exclusions(found), set())
+            check.write_text(candidate.replace("InitialQueueWords", "AnotherType"))
+            self.assertEqual(objective_audit.local_inherited_exclusions(found), set())
+            check.write_text(candidate.replace("BoundedActors<u64,", "BoundedActors<u128,"))
+            self.assertEqual(objective_audit.local_inherited_exclusions(found), set())
+            check.write_text(candidate.replace("GrowingStart<u64,", "GrowingStart<u128,"))
+            self.assertEqual(objective_audit.local_inherited_exclusions(found), set())
+
+            check.write_text(candidate.replace("SlotRight<u64,", "SlotRight<u128,"))
+            self.assertEqual(objective_audit.local_inherited_exclusions(found), set())
+
+            check.write_text(candidate.replace("ChunkGenerations<u64,", "ChunkGenerations<u128,"))
+            self.assertEqual(objective_audit.local_inherited_exclusions(found), set())
+
+    def test_rejects_disabled_ambiguity_checks(self):
+        checks = {
+            "replaced guard": self.check.replace("verus_keep_ghost", "any()"),
+            "additional guard": "#[cfg(any())]\n" + self.check,
+            "disabled module": "#[cfg(any())]\nmod ignored {\n" + self.check + "}\n",
+        }
+        self.assertFalse(self.check_is_active("#![cfg(any())]\n" + self.declaration + self.check))
+        for name, check in checks.items():
+            with self.subTest(name=name):
+                self.assertFalse(self.check_is_active(self.declaration + check))
+
+    def test_rejects_evidence_without_the_actual_ambiguity_check(self):
+        cases = {
+            "wrong file": (self.declaration, self.check),
+            "string literal": (self.declaration + 'const TEXT: &str = r#"' + self.check + '"#;', ""),
+            "disabled type probe": (
+                self.declaration + self.check.replace("    let _", "    #[cfg(any())]\n    let _"),
+                "",
+            ),
+            "missing conditional impl": (
+                self.declaration + self.check.replace("impl<T: Objective> AmbiguousIfObjective<u8> for T {}", ""),
+                "",
+            ),
+        }
+        for name, (claim_text, other_text) in cases.items():
+            with self.subTest(name=name):
+                self.assertFalse(self.check_is_active(claim_text, other_text))
 
 
 class HandWrittenImpls(unittest.TestCase):

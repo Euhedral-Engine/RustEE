@@ -232,9 +232,9 @@ fn quanta_reuse_pools_single_threaded_and_across_8_workers() {
         )
         .unwrap(),
     );
-    let queue = MpmcQueue::<FrameBox>::bounded(4096);
-    let frames: Consumer<FrameBox, Multi> = queue.consumer();
-    let collect = Arc::new(Collect(queue.producer()));
+    let (_, queue_producer, queue_consumer) = MpmcQueue::<FrameBox>::bounded_with_handles(4096);
+    let frames: Consumer<FrameBox, Multi> = queue_consumer;
+    let collect = Arc::new(Collect(queue_producer));
     // A diamond over four lanes: the root feeds two branches on other lanes, and the join follows both.
     let mut spec = StageGraphSpec::new();
     for lane in 0..4u16 {

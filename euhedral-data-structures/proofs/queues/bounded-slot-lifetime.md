@@ -1,0 +1,95 @@
+# Bounded slot lifetime and publication
+
+## The original allocation
+
+A bounded queue uses the slot array allocated by its constructor for its
+whole lifetime. Its initial permissions identify that allocation, both
+physical chunk cursors, and each slot's initialized history. Registering
+the owning Arc preserves those identities. The consumer reads the head
+chunk through its owned cursor. The producer reads the tail chunk with
+Relaxed. Both resolve to the original pointer, including its provenance.
+A slot reference borrows the Core, so removing the owning Arc cannot
+end the allocation while the reference is still in use. See the
+[bounded slot loans](../../src/queues/core/assembly/bounded_loan.rs).
+
+The bounded SPSC constructors install the slot protocol before sharing
+the Core. The sealed storage code uses the original slot permissions
+for either tagged or compact items. The startup proof retains the
+original full pointer and ties the initial reader and writer to the
+installed protocol. Construction with handles puts the original reader
+in the initial consumer. Construction without handles leaves it in the
+free consumer flag. The [constructor clients](../../tests/unit/queues/bounded_activation.rs)
+check both storage types and the detached startup used by a queue with
+a multi-producer role.
+
+## Publishing to the rear
+
+The producer's cached head observation establishes room for a specific
+ticket. Its mapped slot must be vacant in the producer's view. On a
+later turn through that slot, the head Release that passed the previous
+ticket carries the view of the prior EMPTY write. The producer must
+have acquired that head message before it can reuse the slot.
+
+For compact items, the conversion stages custody before the shared
+invariant opens. The pointer Release writes one word at the selected
+slot. Its receipt identifies the physical history entry and the
+original item placed in the FIFO. A consumer Acquire can observe that
+publication or an earlier EMPTY allowed by its view. A reader can
+return its progress permission after finishing any front claim.
+
+For tagged items, reserving the rear lends the producer only the original
+uninitialized value cell. The tag and its EMPTY history stay available
+to the consumer during the value write. The producer's FULL Release
+then installs ownership of the initialized item in the FIFO. Its receipt
+identifies the exact append after the prior EMPTY, the existing tag, and
+the view carried by the new FULL write. Teardown requires the producer to finish
+the reservation and return every slot permission to the invariant.
+
+See [rear admission](../../src/queues/verus/bounded_physical/rear.rs)
+and the [tagged](../../src/queues/chunk/tagged_payload/bounded_release.rs)
+and [compact](../../src/queues/chunk/compact_payload/bounded_release.rs)
+publication paths.
+
+## From an offer to the advertised tail
+
+The [bounded slot proof clients](../../tests/unit/queues/chunk/typed_terminal.rs)
+construct a real Core, attach the original slot permissions, and
+register the owning Arc. They exercise the original slot loans, tagged
+and compact Acquire, publication, tail commit, and reader handback.
+
+The bounded tail commit uses the queue's existing Release after the slot
+publication. It advances the advertised tail and leaves the FIFO's
+published end fixed. The tagged and compact clients each check both
+operations on the same adopted Core.
+
+The checked bounded offer uses the writer owned by the current producer
+handle. The public constructor or a successful checkout gives the handle
+that writer for the original slot protocol. The receiving view must
+cover the writer's progress and the allocation's initialization.
+The [producer clients](../../tests/unit/queues/bounded_activation.rs)
+exercise successive tagged and compact offers with this custody.
+
+Each offer reads tail and epoch with Relaxed, in that order. When the
+epoch is exhausted, the head Acquire either confirms the existing floor
+or grants credit from a later head message. The invariant remembers the
+exact message until the Relaxed epoch store records the new floor in the
+cache. A refusal returns the original item and retains the old cache and
+writer progress. No slot is borrowed on that path.
+
+An admitted offer uses the same physical ticket calculation after signed
+counter wrap. Its receipt identifies the selected cell, the preceding
+EMPTY write, and the exact tag or pointer write made by the slot Release.
+For a compact slot it retains the full pointer, including provenance, and
+the logical item. The following tail Release carries the publication view.
+
+[Bounded producer ownership](bounded-producer-ownership.md) follows the
+writer through startup, the flag's Release, and successful Acquire.
+The public offer and the checked bounded path share the same
+[producer slot selection](../../src/queues/core/assembly/producer_slot.rs)
+after admission. The leaf proves that the Relaxed cursor sample identifies
+the live allocation and selects its slot. The public Core caller still
+needs to establish that custody and carry the producer rights through
+admission, publication, and tail commit.
+
+The [bounded consumer](bounded-consumer.md) checks the front slot. It can
+observe EMPTY even after a producer has reserved that position.

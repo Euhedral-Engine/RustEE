@@ -1208,7 +1208,7 @@ impl Drop for UpstreamInterceptor {
 
 impl UpstreamInterceptor {
     fn new(vertex: &LatticeVertex) -> Arc<Self> {
-        let actions = MpscQueue::new(16);
+        let (_, actions_producer, actions_consumer) = MpscQueue::new_with_handles(16);
         Arc::new_cyclic(|this| Self {
             vertex: vertex.this.clone(),
             core: vertex.core.clone(),
@@ -1220,8 +1220,8 @@ impl UpstreamInterceptor {
             serving_by: AtomicU64::new(0),
             serving_pushed: AtomicU8::new(0),
             pending: AtomicBool::new(false),
-            actions: actions.producer(),
-            drain: SourceCell::new(actions.consumer()),
+            actions: actions_producer,
+            drain: SourceCell::new(actions_consumer),
             upstream: UpstreamSlot::new(),
             identity: AtomicPtr::new(ptr::null_mut()),
             complete: AtomicBool::new(false),

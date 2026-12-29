@@ -1,8 +1,13 @@
 # Proofs for euhedral-data-structures
 
-[Verus](https://github.com/verus-lang/verus) verifies the release build. The
-[file manifest](../verus-files.toml) lists the proven sources and records a SHA-256
-digest for each trusted file that needs manual review. The workspace
+[Verus](https://github.com/verus-lang/verus) verifies the release build across
+all five subsystems of `euhedral-data-structures`: atomics, collections, pools,
+queues, and synchronization. Every operational source file is labeled
+`// verus: proven`; the [file manifest](../verus-files.toml) lists every proven
+source and proof-client test file and pins a SHA-256 digest for each minimal
+trusted boundary that needs manual review. The only plain files in `src/` are
+non-operational formatting, Loom shims, test-only helpers, erased non-Verus
+type aliases, and module roots. The workspace
 [trust checks](../../docs/verus/trust-checks.md) enforce those labels and check
 which functions Verus verified.
 
@@ -32,7 +37,18 @@ which functions Verus verified.
 ## Queues
 
 - [Queue sizing and indexing](queues/sizing-and-indexing.md)
+- [Chunk reuse](queues/chunk-reuse.md)
+- [Slot payload ownership](queues/slot-payload-ownership.md)
+- [Bounded slot lifetime and publication](queues/bounded-slot-lifetime.md)
+- [Bounded poll, peek and slot reuse](queues/bounded-consumer.md)
+- [Single-role queue handles](queues/single-role-handles.md)
+- [Bounded producer ownership](queues/bounded-producer-ownership.md)
+- [Single-producer queue credit](queues/single-producer-credit.md)
+- [Multi-producer reservation and resize](queues/multi-producer-resize.md)
+- [Counter limits for multi-producer queues](queues/counter-limits.md)
+- [Vector prefix fill](queues/vector-prefix-fill.md)
 - [PlainQueue](queues/plain-queue.md)
+- [Concurrent consumers](queues/concurrent-consumers.md)
 - [Partitioned queues](queues/partitioned-queues.md)
 - [Automatic queue and pool cleanup](queues/automatic-cleanup.md)
 

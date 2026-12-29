@@ -1099,18 +1099,14 @@ impl Mover {
             .unwrap_or_else(|error| panic!("cannot construct Mover free resident slots: {error}"));
         let n = (residents as usize).next_power_of_two().max(16);
         let pool_cap = n.min(MAX_CAPACITY);
-        let incoming_q = MpscQueue::<TypedFrame<MoveFrame>>::new(n);
-        let incoming_moves = incoming_q.producer();
-        let incoming_consumer = incoming_q.consumer();
-        let ready_q = MpscQueue::<TypedFrame<MoveFrame>>::new(n);
-        let ready_frames = ready_q.producer();
-        let ready_consumer = ready_q.consumer();
+        let (_, incoming_moves, incoming_consumer) =
+            MpscQueue::<TypedFrame<MoveFrame>>::new_with_handles(n);
+        let (_, ready_frames, ready_consumer) =
+            MpscQueue::<TypedFrame<MoveFrame>>::new_with_handles(n);
         let frame_manager = FrameManager::<(), MoveFrame>::with_capacity(pool_cap)
             .expect("pool_cap is a non-zero power of two within MAX_CAPACITY");
         let frame_recycler = frame_manager.recycler();
-        let evict_q = MpscQueue::<EvictRequest>::new(16);
-        let evict_producer = evict_q.producer();
-        let evict_consumer = evict_q.consumer();
+        let (_, evict_producer, evict_consumer) = MpscQueue::<EvictRequest>::new_with_handles(16);
         let tier_count = pools.len();
         let staging = staging.and_then(|l| pools.iter().position(|p| p.location == l));
         // The slots the pools were made with are not a change: nothing is due until one frees.

@@ -104,12 +104,13 @@ impl TaskPool {
     /// untouched and [`execute_or_run`](Self::execute_or_run) runs them on the calling thread.
     pub fn new(name: &str, threads: usize) -> Self {
         let count = threads.max(1);
-        let queue = MpscQueue::with_pool(JOB_CHUNK_SIZE, JOB_POOLED_CHUNKS);
+        let (_, queue_producer, queue_consumer) =
+            MpscQueue::with_pool_and_handles(JOB_CHUNK_SIZE, JOB_POOLED_CHUNKS);
         let workers: Box<[WorkerSlot]> = (0..count).map(|_| WorkerSlot::new()).collect();
         let shared = Arc::new(Shared {
             state: AtomicU64::new(0),
-            jobs_producer: queue.producer(),
-            jobs_consumer: ClaimCell::new(queue.consumer()),
+            jobs_producer: queue_producer,
+            jobs_consumer: ClaimCell::new(queue_consumer),
             needs_poll: AtomicBool::new(false),
             workers,
             wake_cursor: AtomicUsize::new(0),

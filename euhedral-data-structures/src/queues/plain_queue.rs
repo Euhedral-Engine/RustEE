@@ -1,5 +1,4 @@
 // verus: proven
-use super::queue::Sink;
 use super::queue_utils::RingLayout;
 #[cfg(verus_keep_ghost)]
 use super::queue_utils::rounded_slots;
@@ -726,14 +725,6 @@ fn without_stop<T, S: FnMut(&T) -> bool>(_: S) -> (stop: Option<S>)
     ensures stop.is_none(),
 {
     None
-}
-
-impl<T> Sink<T> for PlainQueue<T> {
-    #[inline]
-    fn push(&mut self, item: T) -> Result<(), T> {
-        proof { use_type_invariant(&*self); }
-        self.offer(item)
-    }
 }
 
 } // verus!

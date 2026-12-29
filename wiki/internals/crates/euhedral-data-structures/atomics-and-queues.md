@@ -26,10 +26,28 @@
 
 [`Queue<T, P, C, S>`](../../../../euhedral-data-structures/src/queues/queue.rs) (`SpscQueue`, `MpscQueue`, `SpmcQueue`, `MpmcQueue`, plus `Pointer*` aliases) separates the shared storage from its producer (`Producer<T, P, S>`) and consumer (`Consumer<T, C, S>`) handles:
 
-- **`Single` role:** At most one live handle may exist at a time (`producer_taken` / `consumer_taken` `AtomicBool` in `Shared`). Requesting a second handle while the first is live panics; dropping the handle clears the flag so a new handle can be acquired. All `Single` methods take `&mut self`, proving exclusive access at compile time with zero runtime lock overhead on `sp_*` / `sc_*` paths.
-- **`Multi` role:** Handle implements `Clone` and takes `&self`.
-  - Multiple producers coordinate via atomic `tail` / `epoch` CAS and `RESIZING` bit handoff.
-  - Multiple consumers coordinate via `Core::try_lock_consumers()` (`mc_lock: CachePadded<AtomicU64>` storing `thread_token()`): `poll()` returns `None` and `drain*()` stops early if another consumer holds `mc_lock`, bounded per hold by `with_max_consume_batch`. Only `Consumer<_, Multi>::clear()` spins via `lock_consumers()` (`LIFECYCLE(D2)`), panicking on reentrant self-deadlock if called from inside a consumer callback of the same queue.
+- **`Single` role:** At most one live handle may exist at a time. `try_producer` and `try_consumer` return `None` while the role is held. Dropping the handle makes the role available again. A `Single` handle uses `&mut self` to produce or consume items and `&self` to observe queue state.
+- **`Multi` role:** `producer` and `consumer` issue cloneable handles. Their methods take `&self`. A contended consumer returns `None` from `poll`, stops early from `drain`, or returns `false` from `clear`.
+
+The constructors ending in `_with_handles` or `_and_handles` issue the initial producer and consumer with the queue.
+
+### Multi-producer proof scope
+
+The multi-producer proof requires less than one full counter cycle between each tail or epoch write actually
+observed and a dependent compare-and-exchange. Signed counters use two counter units per item position, leaving
+the tail's low bit available for resize. Starting from zero, the sign changes after `2^62` item positions and the same bits
+recur after `2^63`. The proof condition applies to each observation independently of elapsed time, throughput,
+or total queue lifetime. The queue-level proof still needs to establish coherence across tail, epoch, and head
+observations, logical ticket progress, and custody of chunks and slots. Native tests exercise ordinary signed
+wrap. The runtime can accept a stale sample after a full cycle, and safe-API behavior in that case remains unresolved.
+[Multi-producer proof scope](../../../../euhedral-data-structures/proofs/queues/multi-producer-resize.md#counter-cycle-scope)
+
+### Queue size observations
+
+`size_long` is an estimate during offers and removals. At rest, it is exact
+for bounded queues and for unbounded backlogs with `2 * backlog < 2^64 - W`,
+where `W` is the chunk's window in counter units. A consumer still checks
+the front slot for an item. [Idle queue size](../../../../euhedral-data-structures/proofs/queues/sizing-and-indexing.md#idle-queue-size)
 
 ### Six-Block 128-Byte Padded `Core` Layout
 
@@ -62,7 +80,19 @@
    - `ptr::without_provenance_mut(1)` (`LINK_PTR`) -> `LINK`
    - Any non-null, `>= 2`-byte aligned pointer (`addr & 1 == 0`) -> `FULL`
 
-   **`unsafe trait CompactPointer` safety contract:** `Self` must have the exact size, alignment, and bit pattern of `*mut u8` (e.g., `#[repr(transparent)]` around `NonNull<U>`), `into_raw` must return a non-null pointer aligned to at least 2 bytes preserving allocation provenance, and `from_raw` must reconstruct `Self` losslessly. Eight `PointerSlot`s fit into a single 64-byte cache line, and publishing is a single `Release` store.
+   A compact slot lends a shared reference directly from the stored pointer word. Shared access
+   preserves the word without writing to it and retains the original pointer and ownership for
+   recovery. Each conversion preserves the logical item. A shared view already exposes that item
+   before recovery, and recovery preserves any changes made through valid shared access to the
+   separate pointee. The [`CompactPointer` safety contract](../../../../euhedral-data-structures/src/queues/chunk.rs)
+   covers representation, shared access, and conversions. Eight `PointerSlot`s fit into a single
+   64-byte cache line on 64-bit targets, and publishing is a single `Release` store.
+
+   The [compact slot proof](../../../../euhedral-data-structures/src/queues/chunk/compact_payload.rs)
+   binds the publication to an affine lease for the actual pointer, including its provenance.
+   Repeated peeks borrow that lease. Taking or exclusively disposing of a full slot consumes
+   it, and the consuming side needs the view that covers publication. The queue's role and
+   cursor handoff supplies the slot authority and that view.
 
 ### `PartitionedQueue` and `PlainQueue`
 

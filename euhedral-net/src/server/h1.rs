@@ -70,9 +70,7 @@ pub(crate) struct H1Pipeline {
 
 impl H1Pipeline {
     pub(crate) fn new(max_pipelined: usize) -> Self {
-        let queue = MpscQueue::<H1SequencedOut>::with_pool(16, 2);
-        let tx = queue.producer();
-        let rx = queue.consumer();
+        let (_, tx, rx) = MpscQueue::<H1SequencedOut>::with_pool_and_handles(16, 2);
         let ticket_cap = max_pipelined.clamp(2, POOL_MAX_CAPACITY);
         let sequencer = Sequencer::ordered_with_capacity(
             move |item: H1SequencedOut| {

@@ -1,0 +1,110 @@
+# Counter limits for multi-producer queues
+
+A queue can run through many counter cycles. A single reservation attempt
+has a tighter limit. For each tail or epoch observation, count the advances
+from the write the producer actually read until the compare-and-exchange
+that depends on it. Each counter must advance less than one full cycle
+over its own interval. After renewing the epoch, a producer can use the
+new write as the starting point for its next reservation.
+
+Tail and epoch use signed 64-bit counters that advance by two per item
+position. The tail's low bit marks resize. Starting from zero, the sign
+changes after `2^62` item positions, and the same counter bits recur after
+`2^63` positions (`2^64` counter units). The bound counts counter advances
+for each observation independently of elapsed time, throughput, or total
+queue lifetime. The [native wrap tests](../../tests/unit/queues/core.rs)
+cross the signed boundary in ordinary reservation and resize.
+
+At a billion item positions per second on one queue, a full tail cycle
+takes about 292 years. If a producer reads the current tail, ordinary
+OS preemption is extremely unlikely to delay its CAS for centuries.
+A read can already be stale, so the proof counts advances from the
+observed write instead of timing the pause.
+
+The [reservation proof](multi-producer-resize.md) and the stationary bounded
+multi-producer protocol (`src/queues/verus/bounded_mp/`) rely on these
+per-observation bounds, discharged at the exact executable atomic operations in
+[counter_limits.rs](../../src/queues/sp_access/native/counter_limits.rs):
+`load_tail_obs`, `load_epoch_obs`, and `load_head_obs` mint linear tracked
+observation tokens (`LiveTailObs`, `LiveEpochObs`, and `LiveHeadObs`, with no
+`Copy`, `Clone`, or `proof` constructors), and `tail_cas_no_wrap`,
+`epoch_renewal_cas_no_wrap`, and `bounded_refusal_head_no_wrap` consume those
+tokens by value under same-queue `coherent`, `head_covered`,
+`tail_step_bounded`, and `epoch_grounded` premises. The queue does not enforce
+these bounds at runtime. Safe operation outside the bounds remains unproved.
+
+## Observed head distance
+
+For an epoch renewal that succeeds, let `E` be the logical position of
+the epoch write read by the CAS, and `H` the logical position of the actual
+head write the producer observed. The unsigned check needs
+`0 <= E - H < 2^64` counter units. By the epoch recurrence bound, `E`
+equals the sampled logical epoch. The producer's earlier tail sample can
+have the same bits in another cycle. Subtracting the observed head from
+those bits yields `E - H` under this condition. If the result is below the
+window, the CAS grants `H + window`, strictly above `E`. If the physical
+history permits only a failed CAS, there is no new grant and the head
+distance condition is unnecessary.
+
+## Observed head distance at a resize
+
+A resize installs an epoch at the frozen logical tail plus the window. The
+same condition applies to it: the installed epoch position must be at or
+ahead of the head write the producer observed by less than one full cycle,
+`L + W - H < P` for the frozen tail `L`, the window `W` and the observed
+head `H`. The proof states it in the form the renewal uses
+(`head_no_wrap`, evaluated on the history that holds the installed epoch
+as its latest write) and `install_won` takes it as the premise on the
+position it installs. It is not a new bound. The producer observed `H`
+before it froze the tail, and the covering tail write of that head lies at
+or below `L + 1`, so the premise asks only that the consumer progress
+this producer has yet to observe, together with the frozen tail's lead,
+stay under the cycle.
+
+## Bounded refusal
+
+Let `T` and `H` be the logical positions of the actual tail and head
+writes read by the producer. The bounded check returns full when the
+unsigned distance equals the configured window `W`. To exclude a head
+that has advanced almost a full cycle past the sampled tail, the check
+requires `H - T < P - W`, where `P = 2^64` counter units. The condition
+uses the tail write even when the epoch sample has the same bits.
+
+The checked comparison establishes `T - H >= W` and a residue of `W`
+modulo `P`. If the backward distance is below `P`, then `T - H = W`.
+An observed distance above `W` retries. Refusal performs no CAS, so the
+two CAS recurrence bounds cannot establish this read-distance condition.
+The whole-queue proof still needs to bound the backward distance. The
+producer may refuse when its observations show no free slot. A consumer
+can be publishing newly freed space or can advance after the sample.
+The observations need not witness a simultaneous full state during the
+call. They do not establish when a previous head advance becomes visible.
+
+## Storage and head visibility
+
+Unbounded queues have no configured item cap. With no consumer progress,
+each resize can advance the logical epoch by a whole chunk window.
+For a ring of 1024 slots the window is 2046 counter units. Let `P = 2^64`.
+After `k` resizes with `k * 2046 = P - 16` and a final fill, both tail and
+epoch are logically `P + 2030` while head is still zero. The unsigned check
+evaluates to 2030 and permits another eight item positions in the already
+full chunk. The `k + 1` retained slot arrays are separate allocations.
+With one-byte slots for zero-sized items with byte alignment, the arrays
+alone require about 9.23 EB. With two or more bytes per slot they exceed
+the entire 64-bit address space. Eight-byte slots alone would require
+about 73.86 EB. Ordinary 64-bit user address spaces are much smaller
+than this even for one-byte slots. [Linux x86 address space](https://docs.kernel.org/arch/x86/x86_64/5level-paging.html#user-space-and-large-virtual-address-space)
+
+The same storage constraints apply to the earlier
+[idle-size cutoff](sizing-and-indexing.md#idle-queue-size). They address a
+persistently undrained backlog. An old observed head can include already
+retired positions that no longer occupy that storage.
+
+Live storage can bound the gap from the actual consumer position. The
+producer uses an observed head write, which can predate retirements.
+A successful reuse-ring pop acquires a view of a chunk retirement
+published after consumer head advancement. A resize that allocates a
+fresh chunk can skip that handoff, including when reuse is disabled. A
+proof from allocation or reuse would need both a bound on storage ahead
+of a published head and a chain importing that publication into the
+producer's view.

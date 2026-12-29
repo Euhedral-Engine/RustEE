@@ -55,10 +55,9 @@ fn dns_reload_preserves_family_timer_reservations_until_the_query_finishes() {
             actor: Arc::clone(&actor),
         }),
     };
-    let queue = MpscQueue::<FrameBox>::with_pool(16, 2);
-    let mut frames = queue.consumer();
+    let (_, queue_producer, mut frames) = MpscQueue::<FrameBox>::with_pool_and_handles(16, 2);
     Arc::clone(&actor).add_downstream(Arc::new(Capture {
-        producer: queue.producer(),
+        producer: queue_producer,
     }));
     let mut visit = || {
         actor.request(16);
@@ -161,10 +160,9 @@ fn an_attempt_timeout_fires_at_its_deadline_and_not_before() {
             actor: actor.clone(),
         }),
     };
-    let queue = MpscQueue::<FrameBox>::with_pool(16, 2);
-    let mut frames = queue.consumer();
+    let (_, queue_producer, mut frames) = MpscQueue::<FrameBox>::with_pool_and_handles(16, 2);
     actor.clone().add_downstream(Arc::new(Capture {
-        producer: queue.producer(),
+        producer: queue_producer,
     }));
     let mut visit = || {
         actor.request(1);
@@ -219,11 +217,10 @@ fn dns_actor_delivers_unordered_results_and_stop_waiters_via_pull_without_ingest
         }),
     };
 
-    let queue = MpscQueue::<FrameBox>::with_pool(16, 2);
-    let mut pushed = queue.consumer();
+    let (_, queue_producer, mut pushed) = MpscQueue::<FrameBox>::with_pool_and_handles(16, 2);
     let completes = Arc::new(AtomicUsize::new(0));
     actor.clone().add_downstream(Arc::new(CountingCapture {
-        producer: queue.producer(),
+        producer: queue_producer,
         completes: completes.clone(),
     }));
     let exec = DefaultExecutor::new();
@@ -350,11 +347,10 @@ fn dns_actor_delivers_ordered_and_unordered_frames_via_request_and_drains_stop_b
         }),
     };
 
-    let queue = MpscQueue::<FrameBox>::with_pool(16, 2);
-    let mut pushed = queue.consumer();
+    let (_, queue_producer, mut pushed) = MpscQueue::<FrameBox>::with_pool_and_handles(16, 2);
     let completes = Arc::new(AtomicUsize::new(0));
     actor.clone().add_downstream(Arc::new(CountingCapture {
-        producer: queue.producer(),
+        producer: queue_producer,
         completes: completes.clone(),
     }));
     let exec = DefaultExecutor::new();

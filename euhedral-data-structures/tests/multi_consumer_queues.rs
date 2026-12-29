@@ -33,7 +33,10 @@ trait Feed {
 
 impl<C: Role> Feed for Queue<u64, euhedral_data_structures::queues::Single, C> {
     fn feed(&self, value: u64) {
-        self.producer().offer(value).unwrap();
+        let Some(mut producer) = self.try_producer() else {
+            panic!("feed requires the test queue's producer role");
+        };
+        producer.offer(value).unwrap();
     }
 }
 
@@ -371,13 +374,11 @@ macro_rules! multi_consumer_tests {
                 };
                 let dropped = Arc::new(Mutex::new(Vec::new()));
                 {
-                    let queue: Queue<Tracked, _, Multi> = $queue::with_pool(4, 2);
-                    #[allow(unused_mut)] // only the single-producer flavour needs `mut`
-                    let mut producer = queue.producer();
+                    #[allow(unused_mut)] // only the single-producer flavours need `mut`
+                    let (_, mut producer, consumer) = $queue::with_pool_and_handles(4, 2);
                     for id in 0..total {
                         assert!(producer.offer(Tracked(id, Arc::clone(&dropped))).is_ok());
                     }
-                    let consumer = queue.consumer();
                     for _ in 0..polled {
                         consumer.poll();
                     }
@@ -401,14 +402,13 @@ fn spmc_one_producer_feeds_many_consumers_in_order_per_consumer() {
     } else {
         (100_000_u64, 32)
     };
-    let queue = SpmcQueue::new(chunk_size);
-    let mut producer = queue.producer();
+    let (_, mut producer, consumer) = SpmcQueue::new_with_handles(chunk_size);
     let consumed = AtomicUsize::new(0);
 
     thread::scope(|scope| {
         for _ in 0..3 {
-            let consumer = queue.consumer();
             let consumed = &consumed;
+            let consumer = consumer.clone();
             scope.spawn(move || {
                 let limit = deadline();
                 let mut last = None;
@@ -445,13 +445,13 @@ fn mpmc_many_producers_and_many_consumers_deliver_everything_once() {
         (4_u64, 4, 10_000_u64)
     };
     let total = (producers * per_producer) as usize;
-    let queue = MpmcQueue::with_pool(8, 2);
+    let (queue, producer, consumer) = MpmcQueue::with_pool_and_handles(8, 2);
     let seen = Mutex::new(HashSet::new());
     let consumed = AtomicUsize::new(0);
 
     thread::scope(|scope| {
         for id in 0..producers {
-            let producer = queue.producer();
+            let producer = producer.clone();
             scope.spawn(move || {
                 for n in 0..per_producer {
                     producer.offer(id << 32 | n).unwrap();
@@ -459,8 +459,8 @@ fn mpmc_many_producers_and_many_consumers_deliver_everything_once() {
             });
         }
         for _ in 0..consumers {
-            let consumer = queue.consumer();
             let (seen, consumed) = (&seen, &consumed);
+            let consumer = consumer.clone();
             scope.spawn(move || {
                 let limit = deadline();
                 while consumed.load(Ordering::Relaxed) < total {
@@ -485,9 +485,7 @@ fn mpmc_many_producers_and_many_consumers_deliver_everything_once() {
 
 #[test]
 fn a_bounded_multi_consumer_queue_keeps_its_capacity() {
-    let queue = SpmcQueue::bounded(3);
-    let mut producer = queue.producer();
-    let consumer = queue.consumer();
+    let (queue, mut producer, consumer) = SpmcQueue::bounded_with_handles(3);
 
     for value in 0..3 {
         producer.offer(value).unwrap();
@@ -496,4 +494,21 @@ fn a_bounded_multi_consumer_queue_keeps_its_capacity() {
     assert_eq!(consumer.poll(), Some(0));
     assert_eq!(producer.offer(9), Ok(()));
     assert_eq!(queue.capacity(), 3);
+}
+
+#[test]
+fn configured_queues_and_cloned_handles_report_the_original_capacity() {
+    for (queue, expected) in [
+        (MpmcQueue::<u64>::bounded(3), 3),
+        (MpmcQueue::with_pool(4, 2), u64::MAX),
+    ] {
+        let queue = queue.with_max_consume_batch(1);
+        let producer = queue.producer();
+        let consumer = queue.consumer();
+        assert_eq!(queue.capacity(), expected);
+        assert_eq!(producer.capacity(), expected);
+        assert_eq!(consumer.capacity(), expected);
+        assert_eq!(producer.clone().capacity(), expected);
+        assert_eq!(consumer.clone().capacity(), expected);
+    }
 }

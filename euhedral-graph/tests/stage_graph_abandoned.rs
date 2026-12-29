@@ -38,11 +38,10 @@ struct Driver {
 impl Driver {
     fn new<Q: Send + Sync + 'static>(graph: &Arc<StageGraph<Q>>) -> Self {
         let source = graph.source().expect("unattached graph has a source");
-        let queue = MpscQueue::<FrameBox>::bounded(1024);
-        let frames = queue.consumer();
+        let (_, queue_producer, frames) = MpscQueue::<FrameBox>::bounded_with_handles(1024);
         source
             .clone()
-            .add_downstream(Arc::new(Collect(queue.producer())));
+            .add_downstream(Arc::new(Collect(queue_producer)));
         Self { source, frames }
     }
 
@@ -151,9 +150,8 @@ fn held_quantum_ref_never_delays_abandoned_behind_completion_edge_only_retiremen
         }),
     ];
 
-    let retired_q = MpscQueue::<(u64, QuantumOutcome)>::bounded(8);
-    let retired_tx = retired_q.producer();
-    let mut retired_rx = retired_q.consumer();
+    let (_, retired_tx, mut retired_rx) =
+        MpscQueue::<(u64, QuantumOutcome)>::bounded_with_handles(8);
 
     let runtime = GraphRuntime {
         lanes,
@@ -259,9 +257,8 @@ fn held_quantum_ref_never_delays_abandoned_on_lane_less_graph_only_retirement() 
         }),
     ];
 
-    let retired_q = MpscQueue::<(u64, QuantumOutcome)>::bounded(8);
-    let retired_tx = retired_q.producer();
-    let mut retired_rx = retired_q.consumer();
+    let (_, retired_tx, mut retired_rx) =
+        MpscQueue::<(u64, QuantumOutcome)>::bounded_with_handles(8);
 
     let runtime = GraphRuntime {
         lanes,

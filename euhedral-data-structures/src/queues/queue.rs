@@ -1,76 +1,27 @@
-//! Queue flavours and their producer and consumer handles.
+// verus: proven
+//! Queue variants and their producer and consumer handles.
 //!
-//! Upstream lets any thread call any method and documents who may call what. Here a queue hands out
-//! role handles instead: a *single* role has at most one live handle and takes `&mut self`; a *multi*
-//! role can be cloned freely. That keeps the whole API safe.
+//! A [`Queue`] enforces single-role exclusion by issuing at most one live handle for that role.
+//! Producing or consuming items through that handle requires `&mut self`. Multi-role handles can be
+//! cloned.
 
 use super::chunk::{PointerSlot, SlotStorage, TaggedSlot};
 use super::core::Core;
-use std::collections::VecDeque;
-use std::marker::PhantomData;
-use std::sync::Arc;
-use std::sync::atomic::Ordering;
+#[cfg(verus_keep_ghost)]
+use euhedral_weak_memory::thread_view::ViewSeen;
+use vstd::prelude::*;
 
+mod batch;
+mod construction;
 pub(super) mod consumer_claims;
+mod mpmc;
+pub(super) mod role_types;
+pub(super) mod sink;
+mod spsc;
 
-pub(super) mod sealed {
-    pub trait Sealed {}
-}
-
-/// Whether a queue side is used by one thread or many.
-pub trait Role: sealed::Sealed {
-    const MULTI: bool;
-}
-
-/// At most one handle exists at a time and its operations take `&mut self`.
-pub struct Single;
-/// Handles are cloneable and may be used from many threads at once.
-pub struct Multi;
-
-impl sealed::Sealed for Single {}
-impl sealed::Sealed for Multi {}
-impl Role for Single {
-    const MULTI: bool = false;
-}
-impl Role for Multi {
-    const MULTI: bool = true;
-}
-
-/// Somewhere a [`Consumer`] can move elements to: a queue's producer, or a collection.
-pub trait Sink<T> {
-    /// Takes `item`, or hands it back if the sink is full.
-    fn push(&mut self, item: T) -> Result<(), T>;
-}
-
-impl<T> Sink<T> for Vec<T> {
-    #[inline]
-    fn push(&mut self, item: T) -> Result<(), T> {
-        Vec::push(self, item);
-        Ok(())
-    }
-}
-
-impl<T> Sink<T> for VecDeque<T> {
-    #[inline]
-    fn push(&mut self, item: T) -> Result<(), T> {
-        self.push_back(item);
-        Ok(())
-    }
-}
-
-impl<T, S: SlotStorage<T>> Sink<T> for Producer<T, Single, S> {
-    #[inline]
-    fn push(&mut self, item: T) -> Result<(), T> {
-        self.offer(item)
-    }
-}
-
-impl<T, S: SlotStorage<T>> Sink<T> for Producer<T, Multi, S> {
-    #[inline]
-    fn push(&mut self, item: T) -> Result<(), T> {
-        self.offer(item)
-    }
-}
+pub use batch::QueuedBatch;
+pub use role_types::{Consumer, Multi, Producer, Queue, Role, Single};
+pub use sink::Sink;
 
 /// Single producer, single consumer.
 pub type SpscQueue<T> = Queue<T, Single, Single, TaggedSlot<T>>;
@@ -90,415 +41,50 @@ pub type PointerSpmcQueue<T> = Queue<T, Single, Multi, PointerSlot<T>>;
 /// Multiple producers, multiple consumers backed by single-word [`PointerSlot`]s.
 pub type PointerMpmcQueue<T> = Queue<T, Multi, Multi, PointerSlot<T>>;
 
-/// An unbounded or bounded FIFO queue, generic over its producer and consumer roles and slot
-/// storage.
-/// When its last handle drops, cleanup contains individual item destructor panics and continues
-/// across the remaining items and chunks.
-///
-/// The queue's tail, head, epoch, configuration and consumer lock each live alone in a 128-byte block,
-/// in the order and with the isolation upstream gets from its `TailPad`/`MidPad` chain; see
-/// the private `Core` in `queues/core.rs` for the layout.
-pub struct Queue<T, P: Role, C: Role, S: SlotStorage<T> = TaggedSlot<T>> {
-    core: Arc<Core<T, S>>,
-    roles: PhantomData<(P, C)>,
-}
+verus! {
 
 impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
-    /// An unbounded queue whose chunks hold `chunk_size` slots, rounded up to a power of two.
-    pub fn new(chunk_size: usize) -> Self {
-        Self::with_pool(chunk_size, 0)
+    /// Invariant namespace used by the chunk recycler ring.
+    pub open spec fn recycler_namespace(&self) -> int {
+        1
     }
+}
 
-    /// Like [`new`](Self::new), keeping up to `max_pooled_chunks` retired chunks for reuse.
-    pub fn with_pool(chunk_size: usize, max_pooled_chunks: usize) -> Self {
-        Self::from_core(Core::new(chunk_size, max_pooled_chunks))
-    }
+} // verus!
 
-    /// A queue that holds exactly `capacity` elements: `offer` fails when it is full.
-    ///
-    /// # Panics
-    ///
-    /// Panics if `capacity` is zero.
-    pub fn bounded(capacity: usize) -> Self {
-        Self::from_core(Core::bounded(capacity))
-    }
-
-    fn from_core(core: Core<T, S>) -> Self {
-        Self {
-            core: Arc::new(core),
-            roles: PhantomData,
-        }
-    }
-
-    /// The producer handle.
-    ///
-    /// # Panics
-    ///
-    /// For a [`Single`] producer, panics if its handle is still alive.
-    pub fn producer(&self) -> Producer<T, P, S> {
-        if !P::MULTI {
-            assert!(
-                self.core
-                    .shared
-                    .producer_taken
-                    .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
-                    .is_ok(),
-                "the single producer handle is already in use"
-            );
-        }
-        Producer {
-            core: Arc::clone(&self.core),
-            role: PhantomData,
-        }
-    }
-
-    /// The consumer handle.
-    ///
-    /// # Panics
-    ///
-    /// For a [`Single`] consumer, panics if its handle is still alive.
-    pub fn consumer(&self) -> Consumer<T, C, S> {
-        if !C::MULTI {
-            assert!(
-                self.core
-                    .shared
-                    .consumer_taken
-                    .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
-                    .is_ok(),
-                "the single consumer handle is already in use"
-            );
-        }
-        Consumer {
-            core: Arc::clone(&self.core),
-            role: PhantomData,
-        }
-    }
-
-    /// Reserved slots, including any a producer has claimed but not yet published.
-    #[inline]
-    pub fn size_long(&self) -> u64 {
-        self.core.size_long()
-    }
-
-    #[inline]
-    pub fn is_empty(&self) -> bool {
-        self.size_long() == 0
-    }
-
-    /// `u64::MAX` for an unbounded queue.
-    #[inline]
-    pub fn capacity(&self) -> u64 {
-        self.core.capacity()
-    }
-
-    pub fn max_pooled_chunks(&self) -> usize {
-        self.core.max_pooled_chunks()
-    }
-
-    /// Retired chunks currently idle in the pool.
+#[verus_verify]
+impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
+    /// Retired chunks idle in the pool at rest, or a bounded estimate during concurrent reuse.
+    #[verus_spec(count =>
+        ensures
+            count <= self.pool_limit(),
+            self.requested_bounded_capacity().is_some() ==> count == 0,
+        opens_invariants [self.recycler_namespace()]
+        no_unwind
+    )]
     pub fn pooled_chunks(&self) -> usize {
-        self.core.pooled_chunks()
+        proof_decl! {
+            let tracked mut view = ViewSeen::new();
+            let ghost _sampled;
+            self.bind_arc();
+            self.bind_pool_limit();
+        }
+        {
+            proof_with! { Tracked(&mut view), Tracked(None) => Ghost(_sampled) }
+            self.core.pooled_chunks()
+        }
     }
 
     /// Chunks allocated fresh over the queue's lifetime, not counting the first or reused ones.
+    #[verus_spec(count =>
+        ensures true,
+        no_unwind
+    )]
     pub fn chunks_allocated(&self) -> usize {
         self.core.chunks_allocated()
     }
 }
 
-impl<T, P: Role, S: SlotStorage<T>> Queue<T, P, Multi, S> {
-    /// Caps how many elements one consumer takes per lock hold. A `drain` above the cap releases the
-    /// lock between batches so other consumers can interleave.
-    ///
-    /// # Panics
-    ///
-    /// Panics if `batch` is zero, or if a producer or consumer handle has already been created.
-    pub fn with_max_consume_batch(mut self, batch: u64) -> Self {
-        assert!(batch > 0, "max consume batch must be positive");
-        Arc::get_mut(&mut self.core)
-            .expect("configure the queue before creating its handles")
-            .set_max_consume_batch(batch);
-        self
-    }
-
-    pub fn max_consume_batch(&self) -> u64 {
-        self.core.max_consume_batch()
-    }
-}
-
-/// The producing side of a [`Queue`].
-pub struct Producer<T, P: Role, S: SlotStorage<T> = TaggedSlot<T>> {
-    core: Arc<Core<T, S>>,
-    role: PhantomData<P>,
-}
-
-impl<T, P: Role, S: SlotStorage<T>> Producer<T, P, S> {
-    #[inline]
-    pub fn size_long(&self) -> u64 {
-        self.core.size_long()
-    }
-
-    #[inline]
-    pub fn is_empty(&self) -> bool {
-        self.size_long() == 0
-    }
-
-    #[inline]
-    pub fn capacity(&self) -> u64 {
-        self.core.capacity()
-    }
-}
-
-impl<T, P: Role, S: SlotStorage<T>> Drop for Producer<T, P, S> {
-    fn drop(&mut self) {
-        if !P::MULTI {
-            self.core
-                .shared
-                .producer_taken
-                .store(false, Ordering::Release);
-        }
-    }
-}
-
-impl<T, S: SlotStorage<T>> Producer<T, Single, S> {
-    /// Appends `item`, or returns it if a bounded queue is full.
-    #[inline]
-    pub fn offer(&mut self, item: T) -> Result<(), T> {
-        // SAFETY: this is the only live single-producer handle, and `&mut self` excludes concurrent use.
-        unsafe { self.core.sp_offer(item) }
-    }
-
-    /// Moves items from the front of `items` into the queue and returns how many it took. Items it
-    /// could not take (a bounded queue filled up) stay in `items`, in order.
-    #[inline]
-    pub fn fill(&mut self, items: &mut Vec<T>) -> usize {
-        // SAFETY: as for `offer`.
-        unsafe { self.core.sp_fill(items) }
-    }
-}
-
-impl<T, S: SlotStorage<T>> Clone for Producer<T, Multi, S> {
-    fn clone(&self) -> Self {
-        Self {
-            core: Arc::clone(&self.core),
-            role: PhantomData,
-        }
-    }
-}
-
-impl<T, S: SlotStorage<T>> Producer<T, Multi, S> {
-    /// Appends `item`, or returns it if a bounded queue is full.
-    #[inline]
-    pub fn offer(&self, item: T) -> Result<(), T> {
-        // SAFETY: a queue with multiple producers never uses the single-producer methods.
-        unsafe { self.core.mp_offer(item) }
-    }
-
-    /// Moves items from the front of `items` into the queue and returns how many it took. Items it
-    /// could not take (a bounded queue filled up) stay in `items`, in order.
-    #[inline]
-    pub fn fill(&self, items: &mut Vec<T>) -> usize {
-        // SAFETY: as for `offer`.
-        unsafe { self.core.mp_fill(items) }
-    }
-}
-
-/// The consuming side of a [`Queue`].
-pub struct Consumer<T, C: Role, S: SlotStorage<T> = TaggedSlot<T>> {
-    core: Arc<Core<T, S>>,
-    role: PhantomData<C>,
-}
-
-impl<T, C: Role, S: SlotStorage<T>> Consumer<T, C, S> {
-    #[inline]
-    pub fn size_long(&self) -> u64 {
-        self.core.size_long()
-    }
-
-    #[inline]
-    pub fn is_empty(&self) -> bool {
-        self.size_long() == 0
-    }
-
-    #[inline]
-    pub fn capacity(&self) -> u64 {
-        self.core.capacity()
-    }
-}
-
-impl<T, C: Role, S: SlotStorage<T>> Drop for Consumer<T, C, S> {
-    fn drop(&mut self) {
-        if !C::MULTI {
-            self.core
-                .shared
-                .consumer_taken
-                .store(false, Ordering::Release);
-        }
-    }
-}
-
-impl<T, S: SlotStorage<T>> Consumer<T, Single, S> {
-    /// Removes and returns the oldest published element.
-    #[inline]
-    pub fn poll(&mut self) -> Option<T> {
-        // SAFETY: this is the only live single-consumer handle, and `&mut self` excludes concurrent use.
-        unsafe { self.core.sc_poll() }
-    }
-
-    /// The oldest published element, left in place. The borrow ends before the next `poll` or `drain`.
-    #[inline]
-    pub fn peek(&mut self) -> Option<&T> {
-        // SAFETY: as for `poll`; the returned borrow keeps `&mut self` alive, so nothing can consume it.
-        unsafe { self.core.sc_peek() }
-    }
-
-    /// Hands up to `limit` elements to `consume`, oldest first, and returns how many.
-    #[inline]
-    pub fn drain(&mut self, mut consume: impl FnMut(T), limit: u64) -> u64 {
-        // SAFETY: as for `poll`.
-        unsafe { self.core.sc_drain(&mut consume, &mut |_| false, limit) }
-    }
-
-    /// [`drain`](Self::drain) without a limit.
-    #[inline]
-    pub fn drain_all(&mut self, consume: impl FnMut(T)) -> u64 {
-        self.drain(consume, u64::MAX)
-    }
-
-    /// Like [`drain`](Self::drain), but stops before the first element for which `stop` returns true,
-    /// leaving it queued.
-    #[inline]
-    pub fn drain_while(
-        &mut self,
-        mut consume: impl FnMut(T),
-        mut stop: impl FnMut(&T) -> bool,
-        limit: u64,
-    ) -> u64 {
-        // SAFETY: as for `poll`.
-        unsafe { self.core.sc_drain(&mut consume, &mut stop, limit) }
-    }
-
-    /// Removes every published element.
-    pub fn clear(&mut self) {
-        while self.drain_all(drop) > 0 {}
-    }
-
-    /// Moves up to `limit` elements, oldest first, into `sink` and returns how many moved. Stops at the
-    /// first element the sink rejects, which stays at the front of this queue.
-    #[inline]
-    pub fn drain_to(&mut self, sink: &mut impl Sink<T>, limit: u64) -> u64 {
-        self.drain_to_inspect(sink, |_| {}, limit)
-    }
-
-    /// Like [`drain_to`](Self::drain_to), calling `inspect` on each element just before it is pushed.
-    /// An element the sink rejects has been inspected already and is inspected again on the next call.
-    #[inline]
-    pub fn drain_to_inspect(
-        &mut self,
-        sink: &mut impl Sink<T>,
-        mut inspect: impl FnMut(&T),
-        limit: u64,
-    ) -> u64 {
-        // SAFETY: as for `poll`.
-        unsafe { self.core.sc_transfer(sink, &mut inspect, limit) }
-    }
-}
-
-/// The elements a single consumer may take in one visit: the count queued when the batch was made. An element
-/// offered while the visit runs waits for the next batch, so a stream of offers cannot hold the visit back.
-/// Plain state: the holder of the consumer owns it.
-pub struct QueuedBatch {
-    left: u64,
-}
-
-impl QueuedBatch {
-    /// A batch of what `consumer` holds now.
-    pub fn of<T, S: SlotStorage<T>>(consumer: &Consumer<T, Single, S>) -> Self {
-        Self {
-            left: consumer.size_long(),
-        }
-    }
-
-    /// The next element of the batch, or `None` once it is spent or the queue is empty.
-    pub fn next<T, S: SlotStorage<T>>(
-        &mut self,
-        consumer: &mut Consumer<T, Single, S>,
-    ) -> Option<T> {
-        if self.left == 0 {
-            return None;
-        }
-        self.left -= 1;
-        let item = consumer.poll();
-        if item.is_none() {
-            self.left = 0;
-        }
-        item
-    }
-}
-
-impl<T, S: SlotStorage<T>> Clone for Consumer<T, Multi, S> {
-    fn clone(&self) -> Self {
-        Self {
-            core: Arc::clone(&self.core),
-            role: PhantomData,
-        }
-    }
-}
-
-impl<T, S: SlotStorage<T>> Consumer<T, Multi, S> {
-    /// Removes and returns the oldest published element, or `None` if there is none or another
-    /// consumer is active.
-    #[inline]
-    pub fn poll(&self) -> Option<T> {
-        let _lock = self.core.try_lock_consumers()?;
-        // SAFETY: the lock makes this thread the only consumer until `_lock` drops.
-        unsafe { self.core.sc_poll() }
-    }
-
-    /// Runs `look` on the oldest published element, leaving it queued. Returns `None` if there is none
-    /// or another consumer is active.
-    #[inline]
-    pub fn peek_with<R>(&self, look: impl FnOnce(&T) -> R) -> Option<R> {
-        let _lock = self.core.try_lock_consumers()?;
-        // SAFETY: as for `poll`; the borrow ends inside `look`, before the lock is released.
-        unsafe { self.core.sc_peek() }.map(look)
-    }
-
-    /// Hands up to `limit` elements to `consume`, oldest first, and returns how many. It stops early if
-    /// another consumer is active.
-    #[inline]
-    pub fn drain(&self, consume: impl FnMut(T), limit: u64) -> u64 {
-        self.drain_while(consume, |_| false, limit)
-    }
-
-    /// [`drain`](Self::drain) without a limit.
-    #[inline]
-    pub fn drain_all(&self, consume: impl FnMut(T)) -> u64 {
-        self.drain(consume, u64::MAX)
-    }
-
-    /// Like [`drain`](Self::drain), but stops before the first element for which `stop` returns true,
-    /// leaving it queued.
-    #[inline]
-    pub fn drain_while(
-        &self,
-        mut consume: impl FnMut(T),
-        mut stop: impl FnMut(&T) -> bool,
-        limit: u64,
-    ) -> u64 {
-        let mut total = 0;
-        while total < limit {
-            let Some(_lock) = self.core.try_lock_consumers() else {
-                break;
-            };
-            let batch = (limit - total).min(self.core.max_consume_batch());
-            // SAFETY: as for `poll`.
-            let drained = unsafe { self.core.sc_drain(&mut consume, &mut stop, batch) };
-            total += drained;
-            if drained < batch {
-                break;
-            }
-        }
-        total
-    }
-}
+#[cfg(test)]
+#[path = "../../tests/unit/queues/queue.rs"]
+mod tests;

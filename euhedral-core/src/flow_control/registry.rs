@@ -376,10 +376,11 @@ impl UpstreamRegistry {
     }
 
     fn new_thread_queue(self: &Arc<Self>, cpu: Option<usize>) -> ThreadQueue {
-        let handles = MpscQueue::new(HANDLE_QUEUE_CHUNK);
+        let (_, producer, consumer) = MpscQueue::new_with_handles(HANDLE_QUEUE_CHUNK);
         let queue = UpstreamQueue::new(
             cpu,
-            &handles,
+            consumer,
+            producer.clone(),
             self.upstream_count.clone(),
             self.shuffle_window,
         );
@@ -389,7 +390,7 @@ impl UpstreamRegistry {
             queue_id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
             cpu,
             queue: Rc::new(RefCell::new(queue)),
-            producer: handles.producer(),
+            producer,
             location: Cell::new(None),
         }
     }

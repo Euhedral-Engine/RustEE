@@ -154,8 +154,7 @@ fn build_graph() -> Harness {
         ])
         .unwrap(),
     );
-    let queue = MpscQueue::<FrameBox>::bounded(1024);
-    let frames = queue.consumer();
+    let (_, queue_producer, frames) = MpscQueue::<FrameBox>::bounded_with_handles(1024);
     let mut spec = StageGraphSpec::new();
     for _ in 0..2 {
         spec.stage(StageSpec {
@@ -193,7 +192,7 @@ fn build_graph() -> Harness {
     let source = graph.source().expect("an unattached graph has a source");
     source
         .clone()
-        .add_downstream(Arc::new(Collect(queue.producer())));
+        .add_downstream(Arc::new(Collect(queue_producer)));
     Harness {
         graph,
         source,

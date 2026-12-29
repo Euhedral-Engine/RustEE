@@ -256,12 +256,8 @@ impl<S: Stream, T: Send + 'static> RetirePool<S, T> {
     /// Returns `Err(GpuError::Invalid)` if `spec`'s chunk size is out of range.
     pub fn unattached(spec: RetirePoolSpec) -> Result<Arc<Self>, GpuError> {
         validate_chunk_size(spec.chunk_size)?;
-        let ready = PointerMpscQueue::new(spec.chunk_size);
-        let ready_tx = ready.producer();
-        let ready_rx = ready.consumer();
-        let pending = MpscQueue::new(spec.chunk_size);
-        let pending_tx = pending.producer();
-        let pending_rx = pending.consumer();
+        let (_, ready_tx, ready_rx) = PointerMpscQueue::new_with_handles(spec.chunk_size);
+        let (_, pending_tx, pending_rx) = MpscQueue::new_with_handles(spec.chunk_size);
         Ok(Arc::new(Self {
             ready_tx,
             ready_state: ClaimCell::new(ReadyState {

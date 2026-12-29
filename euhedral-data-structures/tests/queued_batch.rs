@@ -1,8 +1,8 @@
 use euhedral_data_structures::queues::{Consumer, MpscQueue, Multi, Producer, QueuedBatch, Single};
 
 fn queue() -> (Producer<u32, Multi>, Consumer<u32, Single>) {
-    let queue = MpscQueue::<u32>::with_pool(16, 2);
-    (queue.producer(), queue.consumer())
+    let (_, queue_producer, queue_consumer) = MpscQueue::<u32>::with_pool_and_handles(16, 2);
+    (queue_producer, queue_consumer)
 }
 
 #[test]

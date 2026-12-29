@@ -9,7 +9,7 @@ one line per type: `<scope>/<file> <Name> <class>`, class `negative` (a negative
 it), `contains-negative` (holds a negative type, so is not objective through the auto-trait rule) or `objective`
 (reviewed: it holds nothing that depends on a thread's view). A type that is not listed, a listed type that is gone and a
 `negative` claim without a negative impl all fail. Each `contains-negative` claim must have a Rust type check
-in objective_auto/verus/exclusions.rs. The audit also rejects an `Objective` impl written by hand outside
+as the final item in its defining source or the pinned queue probe source, under `cfg(verus_keep_ghost)` alone, or in objective_auto/verus/exclusions.rs. The audit also rejects an `Objective` impl written by hand outside
 euhedral-weak-memory/src, under its own name or a renamed import (`use ...::Objective as X; unsafe impl X for T {}`):
 other crates get `Objective` only from `objective_tokens!`.
 
@@ -29,6 +29,71 @@ INHERITED = NEGATIVES.with_suffix("") / "verus" / "exclusions.rs"
 VSTD_VERSION = re.search(r'vstd = "=([^"]+)"', (ROOT / "euhedral-weak-memory" / "Cargo.toml").read_text()).group(1)
 ITEM = re.compile(r"^\s*(?:pub(?:\([^)]*\))?\s+)?(?:(tracked|ghost)\s+)?(struct|enum)\s+(\w+)")
 SKIP_DIRS = {"target", "probes", ".git", "node_modules"}
+
+# Several types may share one pinned source for their Rustc-only probes.
+QUEUE_CHUNK = "euhedral-data-structures/src/queues/chunk"
+QUEUE_PROBE_SOURCES = {
+    (f"{QUEUE_CHUNK}/compact_payload/held_front.rs", "HeldCompactFront"): f"{QUEUE_CHUNK}/boxed_storage.rs",
+    (f"{QUEUE_CHUNK}/compact_payload/held_front.rs", "RestoredCompactFront"): f"{QUEUE_CHUNK}/boxed_storage.rs",
+    (f"{QUEUE_CHUNK}/raw_owner.rs", "ChunkLease"): f"{QUEUE_CHUNK}/raw_owner/native.rs",
+    (f"{QUEUE_CHUNK}/compact_payload.rs", "CompactRead"): f"{QUEUE_CHUNK}/compact_payload/native.rs",
+    (f"{QUEUE_CHUNK}/tagged_payload.rs", "ReadableValue"): f"{QUEUE_CHUNK}/tagged_payload/drop.rs",
+}
+
+CORE_STORAGE_PROBE = "euhedral-data-structures/src/queues/mod.rs"
+CORE_STORAGE_TYPES = {
+    "euhedral_data_structures::queues::chunk::unified_consumer::proof_types::UnifiedBmpHeld":
+        "<u64,crate::queues::chunk::TaggedSlot<u64>,crate::queues::chunk::Chunk<u64,crate::queues::chunk::TaggedSlot<u64>>>",
+    "euhedral_data_structures::queues::chunk::unified_consumer::proof_types::UnifiedMpHeld":
+        "<u64,crate::queues::chunk::TaggedSlot<u64>,crate::queues::chunk::Chunk<u64,crate::queues::chunk::TaggedSlot<u64>>>",
+    "euhedral_data_structures::queues::chunk::unified_consumer::proof_types::UnifiedObserveOut":
+        "<u64,crate::queues::chunk::TaggedSlot<u64>,crate::queues::chunk::Chunk<u64,crate::queues::chunk::TaggedSlot<u64>>>",
+    "euhedral_data_structures::queues::core::assembly::activation::BoundedStart":
+        "<u64,crate::queues::chunk::TaggedSlot<u64>>",
+    "euhedral_data_structures::queues::core::assembly::activation::GrowingDetached":
+        "<u64,crate::queues::chunk::TaggedSlot<u64>>",
+    "euhedral_data_structures::queues::core::assembly::activation::GrowingStart":
+        "<u64,crate::queues::chunk::TaggedSlot<u64>>",
+    "euhedral_data_structures::queues::core::assembly::activation::InitialQueueWords": "",
+    "euhedral_data_structures::queues::core::assembly::activation::handles::BoundedActors":
+        "<u64,crate::queues::chunk::TaggedSlot<u64>>",
+    "euhedral_data_structures::queues::core::assembly::activation::handles::BoundedHandleStart":
+        "<u64,crate::queues::chunk::TaggedSlot<u64>>",
+    "euhedral_data_structures::queues::core::assembly::chunk_link::SlotRight":
+        "<u64,crate::queues::chunk::TaggedSlot<u64>>",
+    "euhedral_data_structures::queues::core::assembly::growing_protocol::consumer_cursor::ConsumerCursor":
+        "<u64,crate::queues::chunk::TaggedSlot<u64>>",
+    "euhedral_data_structures::queues::core::assembly::growing_protocol::consumer_cursor::SpscActiveFront":
+        "<u64,crate::queues::chunk::TaggedSlot<u64>>",
+    "euhedral_data_structures::queues::core::assembly::growing_protocol::cursor::ProducerCursor":
+        "<u64,crate::queues::chunk::TaggedSlot<u64>>",
+    "euhedral_data_structures::queues::core::assembly::mp_protocol::MpActiveFront":
+        "<u64,crate::queues::chunk::TaggedSlot<u64>>",
+    "euhedral_data_structures::queues::core::assembly::mp_protocol::MpStartBundle":
+        "<u64,crate::queues::chunk::TaggedSlot<u64>>",
+    "euhedral_data_structures::queues::core::assembly::mp_protocol::UnifiedActiveFront":
+        "<u64,crate::queues::chunk::TaggedSlot<u64>>",
+    "euhedral_data_structures::queues::core::assembly::single_producer::state::CursorBody":
+        "<u64,crate::queues::chunk::TaggedSlot<u64>>",
+    "euhedral_data_structures::queues::core::initial_chunk::InitialChunk":
+        "<u64,crate::queues::chunk::TaggedSlot<u64>>",
+    "euhedral_data_structures::queues::sp_access::verus::multi_producer::custody::ChunkGenerations":
+        "<u64,crate::queues::chunk::TaggedSlot<u64>>",
+    "euhedral_data_structures::queues::sp_access::verus::multi_producer::live_consumer_transitions::MpCrossLinkRetirement":
+        "<u64,crate::queues::chunk::TaggedSlot<u64>>",
+}
+
+# The whole compile check consists of the ambiguity trait and its type probes.
+LOCAL_CHECK = re.compile(r"""
+    \s*const\s+_\s*:\s*fn\(\)\s*=\s*\|\|\s*\{
+    \s*use\s+euhedral_weak_memory::thread_view::Objective\s*;
+    \s*trait\s+AmbiguousIfObjective<Marker>\s*\{\s*fn\s+check\(\)\s*\{\s*\}\s*\}
+    \s*impl<T>\s+AmbiguousIfObjective<\(\)>\s+for\s+T\s*\{\s*\}
+    \s*impl<T:\s*Objective>\s+AmbiguousIfObjective<u8>\s+for\s+T\s*\{\s*\}
+    (?P<probes>(?:\s*let\s+_\s*=\s*<crate::[\w:]+(?:<[\w\s:,<>]+>)?
+    \s+as\s+AmbiguousIfObjective<_>>::check\s*;)+)
+    \s*\}\s*;\s*
+""", re.VERBOSE)
 
 
 def strip_comments(text):
@@ -99,13 +164,13 @@ def hand_impls():
     return found
 
 
-def exclusion_paths(text, pattern):
+def exclusion_paths(text, pattern, crate="euhedral_weak_memory"):
     """Qualified identities of direct negative impls or inherited type checks."""
     paths = set()
     for path in re.findall(pattern, strip_comments(text)):
         path = path.removeprefix("::")
         if path.startswith("crate::"):
-            path = "euhedral_weak_memory::" + path.removeprefix("crate::")
+            path = crate + "::" + path.removeprefix("crate::")
         paths.add(path)
     return paths
 
@@ -114,8 +179,59 @@ def direct_exclusions(text):
     return exclusion_paths(text, r"\bimpl(?:\s*<[^>]*>)?\s+!Objective\s+for\s+([\w:]+)")
 
 
-def inherited_exclusions(text):
-    return exclusion_paths(text, r"\blet _ = <([\w:]+)(?:<[^;]*>)? as AmbiguousIfObjective<_>>::check;")
+def inherited_exclusions(text, crate="euhedral_weak_memory"):
+    return exclusion_paths(text, r"\blet _ = <([\w:]+)(?:<[^;]*>)? as AmbiguousIfObjective<_>>::check;", crate)
+
+
+def local_inherited_exclusions(found):
+    """Count top-level Verus-enabled probes in their defining or pinned source."""
+    paths = {}
+    for key in found:
+        file, _ = key
+        if not file.startswith("vstd/"):
+            paths.setdefault(file, set()).add(qualified_name(key))
+    for key, file in QUEUE_PROBE_SOURCES.items():
+        if key in found and (ROOT / file).is_file():
+            paths.setdefault(file, set()).add(qualified_name(key))
+
+    if (ROOT / CORE_STORAGE_PROBE).is_file() and set(CORE_STORAGE_TYPES) <= {
+        qualified_name(key) for key in found
+    }:
+        paths[CORE_STORAGE_PROBE] = set(CORE_STORAGE_TYPES)
+
+    checked = set()
+    for file, defined in paths.items():
+        source = (ROOT / file).read_text()
+        before, guard, block = source.rpartition("\n#[cfg(verus_keep_ghost)]\n")
+        if not guard or re.search(r"(?m)^\s*#!\s*\[\s*cfg(?:_attr)?\s*\(", before):
+            continue
+        # A closing brace on its own line puts this guard after an item, not a second attribute.
+        if not before.rstrip().endswith(("\n}", "\n};")):
+            continue
+        # The final item cannot be nested in a disabled module, comment, or string literal.
+        check = LOCAL_CHECK.fullmatch(block)
+        if check:
+            crate = file.split("/", 1)[0].replace("-", "_")
+            probes = re.findall(
+                r"\blet\s+_\s*=\s*<(crate::[\w:]+)(<[\w\s:,<>]+>)?\s+as\s+AmbiguousIfObjective<_>>::check\s*;",
+                check["probes"],
+            )
+            if file in QUEUE_PROBE_SOURCES.values():
+                if any(re.sub(r"\s+", "", witness) != "<u64>" for _, witness in probes):
+                    continue
+            elif file == CORE_STORAGE_PROBE:
+                actual = {
+                    crate + "::" + name.removeprefix("crate::"): re.sub(r",(?=>)", "", re.sub(r"\s+", "", witness))
+                    for name, witness in probes
+                }
+                if actual != CORE_STORAGE_TYPES or len(probes) != len(actual):
+                    continue
+            elif len(probes) != 1:
+                continue
+            names = {crate + "::" + name.removeprefix("crate::") for name, _ in probes}
+            if names <= defined:
+                checked.update(names)
+    return checked
 
 
 def qualified_name(key):
@@ -168,9 +284,9 @@ def main(argv):
     direct = direct_exclusions(objective_source)
     inherited_path = INHERITED.relative_to(NEGATIVES.parent).as_posix()
     inherited_module = f'#[path = "{inherited_path}"]\nmod exclusions;'
-    inherited = set()
+    inherited = local_inherited_exclusions(found)
     if inherited_module in strip_comments(objective_source):
-        inherited = inherited_exclusions(INHERITED.read_text())
+        inherited.update(inherited_exclusions(INHERITED.read_text()))
     missing = sorted(found - listed.keys())
     if "--propose" in argv:
         for key in missing:

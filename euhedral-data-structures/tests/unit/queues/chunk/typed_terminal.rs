@@ -1,0 +1,488 @@
+// verus: proven
+//! A bounded Core supplies role and cursor authority for two detached native slots.
+
+use crate::queues::chunk::compact_payload::{CompactPublication, physical as compact};
+use crate::queues::chunk::tagged_allocation::{
+    match_tagged_vacancy, tagged_vacancy, take_tagged_vacancy,
+};
+use crate::queues::chunk::tagged_payload::{PublishedValue, physical as tagged};
+use crate::queues::chunk::{CompactPointer, EMPTY, FULL, PointerSlot, SlotStorage, TaggedSlot};
+use crate::queues::core::Core;
+use crate::queues::core::assembly::activation::BoundedStart;
+use crate::queues::role_access::RoleRight;
+use crate::queues::verus::bounded_physical::terminal::{
+    TerminalParts, prepare_terminal, take_terminal,
+};
+use crate::queues::verus::bounded_physical::{
+    CellHistory, PhysicalKey, ReaderProgress, pack_physical,
+};
+use crate::queues::verus::bounded_spsc::{BoundedKey, RearReservation, Window};
+use crate::queues::verus::front_history::{FrontMessage, record_publication};
+use euhedral_weak_memory::atomic_weak::{
+    AtomicPointsTo, StoreData, group_view_history, store_insert_history,
+};
+use euhedral_weak_memory::thread_view::{
+    Objective, ThreadView, ViewAt, ViewSeen, group_thread_view_axioms,
+};
+use std::ptr;
+use std::sync::atomic::Ordering;
+use vstd::cell::CellId;
+use vstd::prelude::*;
+use vstd::resource::ghost_var::GhostVarAuth;
+
+verus! {
+
+broadcast use {group_view_history, group_thread_view_axioms};
+
+proof fn reserve_first<T, S: SlotStorage<T>, R>(
+    core: &Core<T, S>, tracked start: BoundedStart<T, S>, tracked role: RoleRight,
+    cells: Seq<CellId>,
+) -> (tracked out: (Ghost<BoundedKey>, Window<R>, RearReservation))
+    requires core.starts_bounded(1, start), cells.len() == 2,
+        role.matches(&core.role_fields().producer_flag()),
+    ensures
+        out.0@.cells == cells, out.0@.capacity == 1,
+        out.1.valid(out.0@), out.1.end() == 0, out.1.first() == 0,
+        out.1.reservation() == Some(0), out.2.matches(out.0@, 0),
+        out.1.claim.is_none(), out.1.retired == Map::empty(),
+{
+    let tracked (_, tickets, head, entry, _, _) = core.into_bounded_start(1, start);
+    let ghost key = BoundedKey {
+        head: core.head_counter().loc(), epoch: core.epoch_counter().loc(),
+        tail: core.tail_counter().loc(), head_chunk: core.head_chunk_id(),
+        tail_chunk: core.tail_chunk_loc(), capacity: 1, cells,
+    };
+    reveal_with_fuel(vstd::arithmetic::power::pow, 4);
+    assert(vstd::arithmetic::power2::pow2(1) == 2) by (compute);
+    crate::queues::queue_utils::rounded_power_of_two(2, 1);
+    let tracked mut window = Window::<R>::empty(key, head, tickets);
+    let ghost floor = entry.origin();
+    let tracked reservation = window.reserve(core, key, floor, role);
+    (Ghost(key), window, reservation)
+}
+
+proof fn prepare_pair<R: Objective, E: Objective, V>(
+    key: BoundedKey, vacancy: V, payload: spec_fn(V) -> bool,
+    records: spec_fn(usize, R, AtomicPointsTo<V>, FrontMessage<V>) -> bool,
+    vacant: spec_fn(usize, E, ThreadView) -> bool,
+    tracked window: Window<R>, tracked reservation: RearReservation, tracked full: R,
+    before: AtomicPointsTo<V>, empty_first: (nat, ThreadView),
+    tracked first: AtomicPointsTo<V>, message: V, release: StoreData,
+    tracked second: CellHistory<V>, tracked empty: E, seen: ThreadView,
+) -> (tracked out: (Ghost<PhysicalKey<R, E, V>>, TerminalParts<R, E, V>))
+    requires
+        key.cells.len() == 2, window.valid(key), window.end() == 0, window.first() == 0,
+        window.reservation() == Some(0), reservation.matches(key, 0),
+        window.claim.is_none(), window.retired == Map::empty(),
+        first.loc() == key.cells[0], second.0.loc() == key.cells[1],
+        before.hist().is_singleton(empty_first.0, (vacancy, empty_first.1)),
+        before.get_timestamp(empty_first.1) matches Some(stamp) && empty_first.0 <= stamp,
+        second.0.hist().is_singleton(second.1@.0, (vacancy, second.1@.1)),
+        second.0.get_timestamp(second.1@.1) matches Some(stamp) && second.1@.0 <= stamp,
+        release.order == Ordering::Release, first.hist().is_max_timestamp(release.timestamp),
+        first.get_timestamp(release.message_view) matches Some(stamp) && release.timestamp <= stamp,
+        store_insert_history(before, first, message, release.timestamp, release.message_view),
+        payload(message), message != vacancy,
+        records(0, full, first, FrontMessage { stamp: release.timestamp, word: message, message: release.message_view }),
+        vacant(1, empty, seen),
+        seen.contains(empty_first.1), seen.contains(second.1@.1), seen.contains(release.message_view),
+    ensures
+        out.0@.vacancy == vacancy, out.0@.records == records, out.0@.vacant == vacant,
+        out.1.0.contains_key(0), out.1.0.contains_key(1),
+        out.1.0[0].0 == first, out.1.0[1] == second,
+        out.1.3@.0 == Map::empty().insert(0usize,
+            (0int, FrontMessage { stamp: release.timestamp, word: message, message: release.message_view })),
+        out.1.1[0] == (full, Ghost(release.timestamp)), out.1.2[1] == empty,
+        crate::queues::verus::bounded_physical::terminal::terminal_valid(out.0@, out.1, seen, None),
+{
+    let tracked mut window = window;
+    let ghost stamped = FrontMessage { stamp: release.timestamp, word: message, message: release.message_view };
+    record_publication(before, first, empty_first.0, vacancy, stamped);
+    let tracked _role = window.release_slot(key, full, &first, before, message, release, reservation);
+    let tracked (authority, reader) = GhostVarAuth::new(ReaderProgress { ticket: 0, published: 0, claim: None, loan_floor: None, parked: false, seen, taken: false, republished: false, front_parked: false });
+    let ghost physical = PhysicalKey {
+        window: key, vacancy, payload, claim_history: |_point: AtomicPointsTo<V>| arbitrary::<crate::queues::consumer_reader::ClaimedHistory>(),
+        records, vacant, same_item: |a: R, b: R| a == b, initial: seen, reader: reader.id(), writer: reader.id(), parking: reader.id(), front_park: reader.id(),
+        registry: None,
+    };
+    assert(physical.index(0) == 0) by (compute);
+    let tracked mut cells = Map::tracked_empty();
+    cells.tracked_insert(0usize, (first, Ghost(empty_first)));
+    cells.tracked_insert(1usize, second);
+    let tracked mut vacancies = Map::tracked_empty();
+    vacancies.tracked_insert(1usize, empty);
+    let ghost publications = Map::empty().insert(0usize, (0int, stamped));
+    assert forall |stamp: nat| #[trigger] first.hist().contains_timestamp(stamp) implies
+        first.hist().value(stamp) == vacancy || payload(first.hist().value(stamp)) by {
+        if stamp != release.timestamp {
+            assert(before.hist().contains_timestamp(stamp));
+            assert(stamp == empty_first.0);
+        }
+    };
+    assert forall |stamp: nat| #[trigger] second.0.hist().contains_timestamp(stamp) implies
+        second.0.hist().value(stamp) == vacancy by {
+        assert(stamp == second.1@.0);
+    };
+    let tracked parts = pack_physical(physical, window, cells, publications, authority, vacancies, None);
+    let tracked terminal = prepare_terminal(physical, parts, reader, seen);
+    (Ghost(physical), terminal)
+}
+
+} // verus!
+
+#[verus_verify]
+fn compact_terminal_recovers_the_written_item_and_spare<T: CompactPointer>(value: T) {
+    proof! { assert(1 < crate::queues::queue_utils::MAX_SIZE) by (compute); }
+    proof_decl! {
+        let tracked role;
+        let tracked start;
+        let tracked mut first;
+        let tracked first_seen;
+        let ghost first_stamp;
+        let tracked second;
+        let tracked second_seen;
+        let ghost second_stamp;
+        let tracked published;
+    }
+    let core = {
+        proof_with! { Ghost(false) => (Tracked(role), _, _, _, Tracked(start), _, _) }
+        Core::<T, PointerSlot<T>>::bounded(1, true, false)
+    };
+    let mut occupied = {
+        proof_with! { => (Tracked(first), Tracked(first_seen), Ghost(first_stamp)) }
+        PointerSlot::<T>::initialize_payload()
+    };
+    let mut spare = {
+        proof_with! { => (Tracked(second), Tracked(second_seen), Ghost(second_stamp)) }
+        PointerSlot::<T>::initialize_payload()
+    };
+    proof_decl! {
+        let ghost slots = seq![occupied, spare];
+        let tracked (key, window, reserved) = reserve_first::<T, PointerSlot<T>, compact::PublicationParts<T>>(
+            &core, start, role.tracked_unwrap(), seq![first.loc(), second.loc()]);
+        let ghost before = first;
+        let tracked mut seen = first_seen.join(second_seen);
+        first.get_timestamp_monotonic(seen@, first_seen@);
+    }
+    {
+        proof_with! { Tracked(&mut first), Tracked(&mut seen), Ghost(first_stamp) => Tracked(published) }
+        occupied.publish_payload(value);
+    }
+    proof_decl! {
+        let ghost receipt = published.receipt();
+        let ghost raw = published.raw();
+        let tracked original = published.pack_recorded(slots, 0, first);
+        let tracked (physical, state) = prepare_pair(
+            key@, ptr::null_mut::<u8>(), |word: *mut u8| word.addr() != 0 && word.addr() != crate::queues::queue_utils::LINK_ADDRESS,
+            |index, data, point, message| compact::records(slots, index, data, point, message),
+            |_, _: (), _| true, window, reserved, original, before, (first_stamp, first_seen@),
+            first, raw, receipt, (second, Ghost((second_stamp, second_seen@))), (), seen@,
+        );
+        let tracked (rest, full, full_tip, result) = take_terminal(physical@, state, 0, seen@, None);
+        let tracked recovered = CompactPublication::unpack_recorded(
+            slots, 0, result.tracked_unwrap(), full,
+            FrontMessage { stamp: receipt.timestamp, word: raw, message: receipt.message_view },
+        );
+        assert(recovered.item() == value);
+        assert(recovered.raw() == raw);
+        assert(recovered.stamp() == full_tip@);
+        let tracked readable = recovered.access(&occupied, full, seen);
+        let tracked (_, empty, empty_tip, missing) = take_terminal(physical@, rest, 1, seen@, None);
+        missing.tracked_unwrap_err();
+    }
+    {
+        proof_with! { Tracked(full), Tracked(Some(readable)), Tracked(seen), Ghost(full_tip@) }
+        occupied.drop_payload_if_full();
+    }
+    {
+        proof_with! { Tracked(empty), Tracked(None), Tracked(seen), Ghost(empty_tip@) }
+        spare.drop_payload_if_full();
+    }
+}
+
+#[verus_verify]
+fn tagged_terminal_recovers_the_written_item_and_uninitialized_spare(value: u64) {
+    proof! { assert(1 < crate::queues::queue_utils::MAX_SIZE) by (compute); }
+    proof_decl! {
+        let tracked role;
+        let tracked start;
+        let tracked token;
+        let tracked mut first;
+        let tracked first_seen;
+        let ghost first_stamp;
+        let tracked vacant;
+        let tracked second;
+        let tracked second_seen;
+        let ghost second_stamp;
+        let tracked published;
+    }
+    let core = {
+        proof_with! { Ghost(false) => (Tracked(role), _, _, _, Tracked(start), _, _) }
+        Core::<u64, TaggedSlot<u64>>::bounded(1, true, false)
+    };
+    let mut occupied = {
+        proof_with! { => (Tracked(token), Tracked(first), Tracked(first_seen), Ghost(first_stamp)) }
+        TaggedSlot::<u64>::initialize_payload()
+    };
+    let mut spare = {
+        proof_with! { => (Tracked(vacant), Tracked(second), Tracked(second_seen), Ghost(second_stamp)) }
+        TaggedSlot::<u64>::initialize_payload()
+    };
+    proof_decl! {
+        let ghost slots = seq![occupied, spare];
+        let tracked (key, window, reserved) = reserve_first::<u64, TaggedSlot<u64>, tagged::PublicationParts<u64>>(
+            &core, start, role.tracked_unwrap(), seq![first.loc(), second.loc()]);
+        let ghost before = first;
+        let tracked (empty, mut seen) = ViewAt::new_incl(vacant, first_seen.join(second_seen));
+        first.get_timestamp_monotonic(seen@, first_seen@);
+    }
+    {
+        proof_with! { Tracked(token), Tracked(&mut first), Tracked(&mut seen), Ghost(first_stamp) => Tracked(published) }
+        occupied.publish_payload(value);
+    }
+    proof_decl! {
+        let ghost receipt = published.receipt();
+        let tracked original = published.pack_recorded(slots, 0, first);
+        match_tagged_vacancy(slots, 1, empty, seen@);
+        let tracked (physical, state) = prepare_pair(
+            key@, EMPTY, |word: u8| word == FULL,
+            |index, data, point, message| tagged::records(slots, index, data, point, message),
+            |index, data, floor| tagged_vacancy(slots, index, data, floor),
+            window, reserved, original, before, (first_stamp, first_seen@),
+            first, FULL, receipt, (second, Ghost((second_stamp, second_seen@))), empty, seen@,
+        );
+        let tracked (rest, full, full_tip, result) = take_terminal(physical@, state, 0, seen@, None);
+        let tracked recovered = PublishedValue::unpack_recorded(
+            slots, 0, result.tracked_unwrap(), full,
+            FrontMessage { stamp: receipt.timestamp, word: FULL, message: receipt.message_view },
+        );
+        assert(recovered.item() == value);
+        assert(recovered.receipt().timestamp == full_tip@);
+        let tracked readable = recovered.access(&occupied, full, seen);
+        let ghost floor = (rest.3@.1)(1);
+        let tracked (_, empty_tag, empty_tip, missing) = take_terminal(physical@, rest, 1, seen@, None);
+        let tracked reclaimed = take_tagged_vacancy(slots, 1, missing.tracked_unwrap_err(), floor, seen);
+        assert(reclaimed == vacant);
+    }
+    {
+        proof_with! { Tracked(full), Tracked(Some(readable)), Tracked(seen), Ghost(full_tip@) }
+        occupied.drop_payload_if_full();
+    }
+    {
+        proof_with! { Tracked(empty_tag), Tracked(None), Tracked(seen), Ghost(empty_tip@) }
+        spare.drop_payload_if_full();
+    }
+}
+
+#[verus_verify]
+fn acquires_the_head_slot_in_the_original_bounded_allocation() {
+    proof! { assert(1 < crate::queues::queue_utils::MAX_SIZE) by (compute); }
+    proof_decl! { let tracked role; let tracked role_seen; let tracked start; let tracked pending; }
+    let mut core = {
+        proof_with! { Ghost(false) => (_, _, Tracked(role), Tracked(role_seen), Tracked(start), Tracked(pending), _) }
+        Core::<u64, TaggedSlot<u64>>::bounded(1, false, true)
+    };
+    proof_decl! { let tracked attached; }
+    {
+        proof_with! { Ghost(1), Ghost(3), Tracked(start), Tracked(&pending) => Tracked(attached) }
+        core.attach_tagged_bounded_protocol();
+    }
+    let owner = std::sync::Arc::new(core);
+    verus_exec_expr! { Core::register_arc(&owner, Tracked(pending)) };
+    let core = &*owner;
+    let protocol = verus_exec_expr! { core.borrow_tagged_bounded_protocol() };
+    proof_decl! {
+        let tracked (reader, _, _, allocation, slot_view, _) = attached;
+        let tracked role = role.tracked_unwrap();
+        let tracked protocol = protocol.get();
+        let tracked invariant = protocol.borrow_slots(core);
+        let ghost binding = core.binding_for_slots(protocol.slot_values());
+        let tracked mut seen = role_seen.join(allocation).join(slot_view);
+        let ghost key = invariant.constant();
+        reveal_with_fuel(vstd::arithmetic::power::pow, 4);
+        assert(vstd::arithmetic::power2::pow2(1) == 2) by (compute);
+        crate::queues::queue_utils::rounded_power_of_two(2, 1);
+        assert(key.window.cells.len() == 2);
+        assert(key.index(reader@.ticket) == 0) by (compute);
+        assert(core.slot_index(0) == 0) by (compute);
+    }
+    let slot = unsafe {
+        proof_with! { Ghost(binding), Tracked(&role), Tracked(&seen) }
+        core.bounded_head_slot(0)
+    };
+    proof_decl! {
+        assert(slot.bounded_word() == key.window.cells[0]);
+        slot.bounded_word_is_tag();
+        let ghost observed_read;
+    }
+    let observed = {
+        proof_with! {
+            Tracked(invariant), Tracked(&reader), Tracked(&mut seen) => Ghost(observed_read)
+        }
+        slot.state
+            .observe_bounded::<tagged::PublicationParts<u64>, tagged::Vacancy<u64>>()
+    };
+    proof! {
+        assert(observed == EMPTY || observed == FULL);
+        let acquired = observed_read.read;
+        let published = observed_read.publication;
+        assert(acquired.order == Ordering::Acquire);
+        assert(published matches Some(actual) ==> actual.word == FULL
+            && actual.stamp == acquired.timestamp && seen@.contains(actual.message));
+    }
+}
+
+#[verus_verify]
+fn acquires_the_pointer_word_from_the_adopted_bounded_allocation<T: CompactPointer>() {
+    proof! { assert(1 < crate::queues::queue_utils::MAX_SIZE) by (compute); }
+    proof_decl! { let tracked role; let tracked role_seen; let tracked start; let tracked pending; }
+    let mut core = {
+        proof_with! { Ghost(false) => (_, _, Tracked(role), Tracked(role_seen), Tracked(start), Tracked(pending), _) }
+        Core::<T, PointerSlot<T>>::bounded(1, false, true)
+    };
+    proof_decl! { let tracked attached; }
+    {
+        proof_with! { Ghost(1), Ghost(3), Tracked(start), Tracked(&pending) => Tracked(attached) }
+        core.attach_compact_bounded_protocol();
+    }
+    let owner = std::sync::Arc::new(core);
+    verus_exec_expr! { Core::register_arc(&owner, Tracked(pending)) };
+    let core = &*owner;
+    let protocol = verus_exec_expr! { core.borrow_compact_bounded_protocol() };
+    proof_decl! {
+        let tracked (reader, _, _, allocation, slot_view, _) = attached;
+        let tracked role = role.tracked_unwrap();
+        let tracked protocol = protocol.get();
+        let tracked invariant = protocol.borrow_slots(core);
+        let ghost binding = core.binding_for_slots(protocol.slot_values());
+        let tracked mut seen = role_seen.join(allocation).join(slot_view);
+        let ghost key = invariant.constant();
+        reveal_with_fuel(vstd::arithmetic::power::pow, 4);
+        assert(vstd::arithmetic::power2::pow2(1) == 2) by (compute);
+        crate::queues::queue_utils::rounded_power_of_two(2, 1);
+        assert(key.window.cells.len() == 2);
+        assert(key.index(reader@.ticket) == 0) by (compute);
+        assert(core.slot_index(0) == 0) by (compute);
+    }
+    let slot = unsafe {
+        proof_with! { Ghost(binding), Tracked(&role), Tracked(&seen) }
+        core.bounded_head_slot(0)
+    };
+    proof_decl! {
+        assert(slot.bounded_word() == key.window.cells[0]);
+        slot.bounded_word_is_tag();
+        let ghost observed_read;
+    }
+    let observed = {
+        proof_with! {
+            Tracked(invariant), Tracked(&reader), Tracked(&mut seen) => Ghost(observed_read)
+        }
+        slot.ptr
+            .observe_bounded::<compact::PublicationParts<T>, ()>()
+    };
+    proof! {
+        assert(observed.addr() != crate::queues::queue_utils::LINK_ADDRESS);
+        let acquired = observed_read.read;
+        let published = observed_read.publication;
+        assert(acquired.order == Ordering::Acquire);
+        assert(published.is_none() ==> observed == ptr::null_mut::<u8>());
+        assert(published matches Some(actual) ==> actual.word == observed && observed.addr() != 0
+            && actual.stamp == acquired.timestamp && seen@.contains(actual.message));
+    }
+}
+
+#[verus_verify]
+fn publishes_acquires_and_takes_the_item_in_the_original_compact_slot<T: CompactPointer>(item: T) {
+    proof! { assert(1 < crate::queues::queue_utils::MAX_SIZE) by (compute); }
+    proof_decl! { let tracked consumer; let tracked consumer_seen; let tracked start; }
+    let core = {
+        proof_with! { Ghost(false) => (_, _, Tracked(consumer), Tracked(consumer_seen), Tracked(start), _, _) }
+        Core::<T, PointerSlot<T>>::bounded(1, true, true)
+    };
+    proof_decl! {
+        let tracked role = consumer.tracked_unwrap();
+        let tracked (initial, _, _, _, _, allocation_seen) = core.into_bounded_start(1, start);
+        core.first_slot_custody(initial);
+        let tracked (binding, init) = initial;
+        let ghost slots = binding@.slot_values();
+        crate::queues::chunk::empty_slots::compact_initialization_matches(slots, init);
+        crate::queues::chunk::compact_allocation::initialized_cell_matches(slots, init, 0);
+        let tracked (mut cells, init_seen) = init;
+        let tracked (mut point, receipt) = cells.tracked_remove(0usize);
+        let ghost (initial_stamp, ready) = receipt@;
+        let tracked mut seen = consumer_seen.join(allocation_seen).join(init_seen);
+        point.get_timestamp_monotonic(seen@, ready);
+        assert(core.slot_index(0) == 0);
+        let tracked publication;
+    }
+    let slot = unsafe {
+        proof_with! { Ghost(binding@), Tracked(&role), Tracked(&seen) }
+        core.bounded_head_slot(0)
+    };
+    proof! { slot.bounded_word_is_tag(); }
+    {
+        proof_with! { Tracked(&mut point), Tracked(&mut seen), Ghost(initial_stamp) => Tracked(publication) }
+        slot.publish_payload(item);
+    }
+    proof_decl! {
+        let ghost full = publication.stamp();
+        let ghost raw = publication.raw();
+        let ghost read;
+        publication.recorded_message(slot, point);
+    }
+    let observed = {
+        proof_with! { Tracked(&point), Tracked(&mut seen), Tracked(None) => (_, Ghost(read)) }
+        slot.ptr.observe_link::<()>()
+    };
+    proof_decl! {
+        assert(read.order == Ordering::Acquire);
+        assert(read.timestamp == full && observed == raw);
+        assert(read.message_view == publication.required_view());
+        let tracked readable = publication.access(slot, point, seen);
+        let ghost cleared;
+    }
+    let recovered = {
+        proof_with! { Tracked(readable), Tracked(&mut point), Tracked(&mut seen) => (Ghost(cleared), _, _) }
+        slot.take_payload()
+    };
+    proof! {
+        assert(recovered == item);
+        assert(cleared.order == Ordering::Relaxed);
+        assert(point.hist().get_value(cleared.timestamp) == Some(ptr::null_mut::<u8>()));
+    }
+}
+
+mod canonical_parking_allocation;
+mod canonical_parking_handoff;
+mod compact_reuse;
+mod front_loan;
+mod growing_boundary;
+mod multi_producer_head;
+mod parked_compact_front;
+mod payload_clearance;
+mod publication_registry;
+mod shared_front;
+mod terminal_scan;
+
+mod tagged_reuse;
+mod typed_poll;
+
+verus! {
+
+proof fn a_tagged_release_cannot_reuse_an_earlier_receipt_for_the_same_item<T>(
+    slot: &TaggedSlot<T>, item: T,
+    current: crate::queues::chunk::slot_link::TaggedCommit<T>,
+    tracked historical: PublishedValue<T>, start: ThreadView, after: ThreadView,
+)
+    requires
+        current.appends(slot, item, start, after),
+        historical.matches(slot, current.before), historical.item() == item,
+    ensures current.release.timestamp != historical.receipt().timestamp,
+{
+    let ghost older = historical.receipt();
+    historical.recorded_tag(slot, current.before);
+    assert(current.before.hist().contains_timestamp(older.timestamp));
+    assert(!current.before.hist().contains_timestamp(current.release.timestamp));
+}
+
+} // verus!

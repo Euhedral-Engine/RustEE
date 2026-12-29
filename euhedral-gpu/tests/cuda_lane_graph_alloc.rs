@@ -211,8 +211,8 @@ fn warm_stages_replay_cached_graphs_and_quanta_run_without_allocating() {
         ("b", StreamOptions::default()),
     ];
     let lanes = open_shared_lanes(&gpu, &specs).unwrap();
-    let queue = MpscQueue::<FrameBox>::bounded(1024);
-    let mut frames: Consumer<FrameBox, Single> = queue.consumer();
+    let (_, queue_producer, queue_consumer) = MpscQueue::<FrameBox>::bounded_with_handles(1024);
+    let mut frames: Consumer<FrameBox, Single> = queue_consumer;
     let mut spec = StageGraphSpec::new();
     let first = spec.stage(StageSpec {
         name: "first",
@@ -256,7 +256,7 @@ fn warm_stages_replay_cached_graphs_and_quanta_run_without_allocating() {
     let source = graph.source().expect("an unattached graph has a source");
     source
         .clone()
-        .add_downstream(Arc::new(Collect(queue.producer())));
+        .add_downstream(Arc::new(Collect(queue_producer)));
     let mut started = 0usize;
     // One hang guard over the whole test: a device that never retires its quanta fails the test by name.
     let deadline = Instant::now() + Duration::from_secs(300);

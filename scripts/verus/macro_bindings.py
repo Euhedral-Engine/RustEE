@@ -114,14 +114,22 @@ def crate_externs(text):
 
 
 def source_macro_calls(text, module, outer_rules=(), externs=()):
-    """Yield canonically bound macro items in active module scopes."""
-    tokens = list(source_tokens(text))
+    """Yield active, canonically bound macro items and the source span of a simple generic machine."""
+    text = text.removeprefix("\ufeff")
+    offsets = []
+    tokens = list(source_tokens(text, offsets))
     ends = group_ends(tokens)
+    macro_starts = {}
+
+    def location(at):
+        line = text.count("\n", 0, at) + 1
+        column = at - text.rfind("\n", 0, at)
+        return f"{line}:{column}"
 
     def active_items(start, stop):
         if active_scope(tokens, ends, start):
             yield from (
-                item for item in scope_items(tokens, ends, start, stop)
+                item for item in scope_items(tokens, ends, start, stop, macro_starts)
                 if proof_attributes(item[2]) is not None
             )
 
@@ -147,6 +155,16 @@ def source_macro_calls(text, module, outer_rules=(), externs=()):
                 yield from calls(*body, f"{owner}::{name}", bindings.rules)
             elif kind == "macro" and body not in wrappers and (macro := bindings.resolve(name)):
                 first, end = body
-                yield owner, macro, tokens[first:min(first + 2, end)]
+                span = None
+                if (
+                    macro == "tokenized_state_machine" and first + 5 < end
+                    and tokens[first + 1] == "<" and IDENTIFIER.fullmatch(tokens[first + 2])
+                    and tokens[first] != "_" and tokens[first + 2] != "_"
+                    and tokens[first + 3:first + 5] == [">", "{"]
+                    and ends[first + 4] == end - 1
+                ):
+                    # The compiler spans the complete call from the first path token through the closing delimiter.
+                    span = f"{location(offsets[macro_starts[first]])}: {location(offsets[end] + 1)}"
+                yield owner, macro, tokens[first:min(first + 2, end)], span
 
     yield from calls(0, len(tokens), module, outer_rules)

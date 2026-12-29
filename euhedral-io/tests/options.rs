@@ -613,10 +613,10 @@ mod linux_wiring {
 
     impl QueueReceiver {
         fn new() -> Arc<Self> {
-            let queue = MpscQueue::with_pool(64, 2);
+            let (_, queue_producer, queue_consumer) = MpscQueue::with_pool_and_handles(64, 2);
             Arc::new(Self {
-                producer: queue.producer(),
-                consumer: SourceCell::new(queue.consumer()),
+                producer: queue_producer,
+                consumer: SourceCell::new(queue_consumer),
             })
         }
 

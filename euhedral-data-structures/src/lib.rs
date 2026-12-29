@@ -5,9 +5,8 @@
 //! job, applied to the same groups of fields in the same order. Java's `getPlain`/`setPlain` have no
 //! atomic-free counterpart on a shared `&self`, so they map to relaxed operations.
 //!
-//! The queues replace "any thread may call any method, by convention" with role handles: a queue hands
-//! out producer and consumer handles, a *single* role has at most one live handle and takes `&mut self`,
-//! and a *multi* role is `Clone`. The public API is entirely safe.
+//! A [`queues::Queue`] issues at most one live handle for a single role. Producing or consuming items
+//! through that handle requires `&mut self`. Multi-role handles can be cloned.
 
 #![cfg_attr(verus_keep_ghost, feature(proc_macro_hygiene))]
 #![cfg_attr(
@@ -27,11 +26,28 @@
 use vstd::prelude::*;
 
 pub mod atomics;
+mod box_lease;
 mod cleanup;
 pub mod collections;
 pub mod pool;
 pub mod queues;
 pub mod sync;
+
+#[cfg(verus_keep_ghost)]
+#[path = "../tests/unit/queue_checkout.rs"]
+mod queue_checkout;
+
+#[cfg(verus_keep_ghost)]
+#[path = "../tests/unit/spsc_consumer_client.rs"]
+mod spsc_consumer_client;
+
+#[cfg(verus_keep_ghost)]
+#[path = "../tests/unit/mpmc_consumer_client.rs"]
+mod mpmc_consumer_client;
+
+#[cfg(verus_keep_ghost)]
+#[path = "../tests/unit/partitioned_queue_client.rs"]
+mod partitioned_queue_client;
 
 /// Compiles and runs the examples in the crate README as doctests.
 #[cfg(doctest)]

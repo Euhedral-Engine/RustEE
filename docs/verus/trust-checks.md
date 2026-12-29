@@ -139,6 +139,69 @@ matches the file, direct implementation, and method name. The VIR check
 still covers the entire method body, including every attempt's bounds,
 effects, and return contract.
 
+The same scoped decreases exception applies to three bounded multi-producer
+queue loops at their exact paths and declarations:
+`Core::mp_claim_bounded_loop` in `queues/core/mp_reserve.rs` (tail and epoch
+CAS retry under concurrent producers), `Consumer::clear_bounded` in
+`queues/queue/role_types/spsc_drain.rs`, and `Consumer::clear_bounded_single`
+in `queues/queue/role_types/mpmc_ops.rs` (draining batches until a pass
+observes an empty front under concurrent producers). Verus checks their
+executable bodies, invariants, and partial-correctness contracts; no
+starvation-freedom or termination bound under unbounded concurrent offers is
+claimed. The per-observation counter-cycle bounds used by
+`Core::mp_claim_bounded_loop` live in the trusted boundary
+`queues/sp_access/native/counter_limits.rs` (`load_tail_obs`, `load_epoch_obs`,
+`load_head_obs`, `tail_cas_no_wrap`, `epoch_renewal_cas_no_wrap`, and
+`bounded_refusal_head_no_wrap`), coupled to linear tracked observation tokens
+(`LiveTailObs`, `LiveEpochObs`, and `LiveHeadObs`) consumed by value at each
+dependent executable step rather than proof-callable axioms.
+
+The source check refuses `requires false` in every proven file with no
+exceptions. Growing slot selection (`sc_slot_select`, `sc_slot_select_step`,
+`sc_advance_chunk_spsc`, and `sc_advance_chunk_unified` in `slot_selection.rs`
+and `growing_handoff.rs`) proves the bounded two-iteration `LINK` traversal
+directly across both single-producer and multi-producer queues. The check
+is textual: it refuses a clause that is `false`, `!true` or a parenthesized
+`false`, as well as the last expression of a block that is one of the clauses
+(`({ let k = ..; &&& a &&& false })`). It does not look inside a call, a
+generic argument list or a struct literal (`s == S { a: 1 }, false` and
+`x matches S { a, .. } && b, false` are not caught), so it cannot catch every
+contradiction. It guards against honest mistakes.
+
+`Consumer<T, Single, S>::clear` in `euhedral-data-structures/src/queues/queue/spsc.rs`
+carries a scoped `exec_allows_no_decreases_clause` exception. Each inner
+`sc_drain` pass is bounded and proven to terminate, but a concurrent producer
+can continuously replenish an unbounded queue while `clear` repeats full
+`u64::MAX` passes. The source check matches the exact file, `impl`, and `clear`
+method signature; Verus verifies the full body, loop invariant, and
+partial-correctness contract. All operational queue modules, including
+`queues/core.rs`, `queues/queue.rs`, `queues/queue/mpmc.rs` (`Consumer<T, Multi, S>`
+over `with_consumer_lock` and `sc_*`), `queues/partitioned/trusted.rs` (all
+twelve partitioned queue bridges), `SinkPush<T>` for `Producer<T, Multi, S>`,
+and `discard_claimed` in `queues/queue/consumer_claims/trusted.rs`, are verified
+directly by Verus. Three minimal trusted leaves remain at the queue handle and
+unwind boundaries: `queues/core/trusted_drop.rs` (`Send`/`Sync` for `Core`,
+`Drop` for `ConsumerLock`, `Core`, `BoundedHeadCommit`, and `HeadCommit`, and
+`set_unique_core_max_consume_batch`), `queues/queue/consumer_claims/trusted.rs`
+(`singleton`, `forget_empty_claims`, and unwind-only `Drop` for
+`ConsumerClaims`), and `queues/queue/sink/trait_def.rs` (the blanket `Sink<T>`
+to `SinkPush<T>` trait erasure bridge).
+
+The [single-role checkout audit](../../euhedral-hashing/tests/verus_trust/role_checkout.rs)
+checks the queue module mounts, implementation headers, receipt factory
+and method bodies along both checkout paths. The private fields make
+the whole receipt module a construction boundary. Before changing a pin,
+check the selected flag and the single strong Acquire compare-exchange
+with Relaxed failure, then trace its result and receipt to the public
+wrappers. Check method resolution through the shared Arc in both builds.
+The [role proof](../../euhedral-data-structures/proofs/queues/single-role-handles.md)
+explains which history facts Verus establishes independently.
+
+The queue's inline `QueueWord::release_head_word` performs one Release store.
+The source check permits `#[verifier::atomic]` on that exact leaf and
+requires both head publication paths to call it. Verus checks the body and
+rejects a second atomic operation.
+
 The atomic traversal and callback audit checks the named methods for a
 single loop with the recorded operations directly in its body. An extra
 load can leave a thread view unchanged, so the audit also checks effectful
@@ -146,6 +209,39 @@ call sites and view arguments throughout the method. The `next_u64` body
 check requires a single TLS advance and passes that step to the verified
 mixer and receipt. The scoped source checks run alongside Verus's view and
 result proofs.
+
+The chunk reuse teardown uses a Verus-only statement attribute for the
+invariant and decreasing count on its bounded loop. The source check binds
+that attribute to the teardown loop and checks the shared Rust traversal,
+including recovery of each cell before the cursor advances.
+
+The queue fill source pins bind the multi-producer reservation, native `mp_fill` and
+`mp_reserve` dispatch, the multi-producer entry, and the checked vector prefix cursor in
+`queues/core/assembly/mp_reserve.rs`, `queues/vec_prefix.rs`, and
+`queues/queue/role_types/multi_producer.rs`. Single-producer
+`offer`, `fill`, `sp_offer`, `sp_fill`, `sp_make_room`, `sp_refresh_credit`,
+and `sp_grow` are verified directly by Verus in
+`queues/queue/role_types/single_producer.rs` and
+`queues/core/assembly/single_producer.rs`; the source check forbids duplicate
+definitions in `queues/core.rs`, `queues/queue/spsc.rs`, and `queues/queue/mpmc.rs`,
+enforces the `Growing` receiver on `sp_grow`, and audits the single-producer atomic word
+effects in `queues/sp_access/native/spsc_words.rs`.
+The batch loop pin binds one callback invocation to each moved index and
+item. The pins include literal values so changes to the dispatch and
+reservation counts require review.
+
+The multi-producer reservation loop in
+`euhedral-data-structures/src/queues/core/assembly/mp_reserve.rs` permits
+`exec_allows_no_decreases_clause` strictly on `Core::mp_reserve` and permits
+the proof-only loop specification attribute only on `Core::mp_reserve`'s retry
+loop and on `Core::mp_fill`'s decreasing drain loop (`decreases incoming.len()
+- drain.cursor()`). Competing producers can retry `mp_reserve` indefinitely,
+so Verus checks its partial-correctness contract while `Core::mp_fill` proves
+loop termination directly. The workspace test
+`only_mp_reserve_may_omit_its_decreases_clause` rejects the decreases opt-out
+on `mp_fill`, `mp_offer`, any helper method, or any other file. The allowed
+`vstd` path list includes `vstd::tokens::CountToken` for the proven sliding-floor
+cycle budget machine in `sp_access/verus/multi_producer/cycle_budget.rs`.
 
 A crate with labelled files depends (in `[dependencies]`) only on path crates with labelled files or on Verus's own
 crates, each non-path one at an exact `=` version (rules "crate dependency", "loose version"); the workspace root has no
@@ -177,10 +273,14 @@ A changed list is reviewed with the change that caused it.
 reads each crate's log: every function of a proven file was verified, none has an unchecked body, an assumption or an
 external specification, and none was compiled without being verified. It accepts what Verus's own macros write in a
 proven file: the stub `#[verus_spec]` writes beside each verified function, the token methods
-`tokenized_state_machine!` writes in the machine's module, and the `const _` of `objective_tokens!`. A crate whose
+`tokenized_state_machine!` writes in the machine's module, and the `const _` of `objective_tokens!`.
+For machines with one plain type parameter, a generated method must have a unique path, the expected owner
+and the exact source span of the macro call in one compiler expansion. Only the machine owns generated assumptions.
+The machine and its direct `show` and `take_step` modules own generated external bodies. Handwritten proofs inside the machine
+retain their own source spans and undergo the ordinary checks. A crate whose
 manifest sets `[package.metadata.verus] verify = true` with no log fails. The audit also
 recognizes the pinned verifier's inferred resolution records for enum moves. In the
-named pool and completion methods, these records must test the exact enum variant, resolve its
+named pool, cleanup, and completion methods, these records must test the exact enum variant, resolve its
 matching payload and type, and use the verifier's inferred read kind for both reads.
 In `FastHead::guard_current`, the record must refer to the success payload of
 `attempt: Result<BankReader, u64>`. In `FastHead::pop_tagged`, it must

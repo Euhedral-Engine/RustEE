@@ -3901,7 +3901,8 @@ impl<P: RetryPolicy> EuhedralHttpClient<P> {
             .stream_max_pending_send_bytes
             .unwrap_or(self.inner.coordinator.max_pending_send_bytes)
             .max(1);
-        let outbound_q = MpscQueue::<OutboundCmd>::with_pool(64, 4);
+        let (_, outbound_q_producer, outbound_q_consumer) =
+            MpscQueue::<OutboundCmd>::with_pool_and_handles(64, 4);
         let budget = Arc::new(PendingByteBudget::new(
             byte_cap,
             Some(Arc::clone(&self.inner.cancel_sink)),
@@ -3909,7 +3910,7 @@ impl<P: RetryPolicy> EuhedralHttpClient<P> {
         let conn_info = self.conn_info_link_for(&options);
         let stream_handle = ClientStreamHandle::with_byte_budget(
             token,
-            outbound_q.producer(),
+            outbound_q_producer,
             cancel_handle.clone(),
             Some(Arc::clone(&wake)),
             Arc::clone(&budget),
@@ -3934,7 +3935,7 @@ impl<P: RetryPolicy> EuhedralHttpClient<P> {
                 body: PieceChain::empty(),
                 options,
                 cancel_handle,
-                outbound_rx: Some(outbound_q.consumer()),
+                outbound_rx: Some(outbound_q_consumer),
                 byte_budget: Some(budget),
                 conn_info,
                 delivery,
@@ -4037,7 +4038,8 @@ impl<P: RetryPolicy> EuhedralHttpClient<P> {
             .stream_max_pending_send_bytes
             .unwrap_or(self.inner.coordinator.max_pending_send_bytes)
             .max(1);
-        let outbound_q = MpscQueue::<OutboundCmd>::with_pool(64, 4);
+        let (_, outbound_q_producer, outbound_q_consumer) =
+            MpscQueue::<OutboundCmd>::with_pool_and_handles(64, 4);
         let budget = Arc::new(PendingByteBudget::new(
             byte_cap,
             Some(Arc::clone(&self.inner.cancel_sink)),
@@ -4045,7 +4047,7 @@ impl<P: RetryPolicy> EuhedralHttpClient<P> {
         let conn_info = self.conn_info_link_for(&options);
         let stream_handle = ClientStreamHandle::with_byte_budget(
             token,
-            outbound_q.producer(),
+            outbound_q_producer,
             cancel_handle.clone(),
             Some(wake),
             Arc::clone(&budget),
@@ -4061,7 +4063,7 @@ impl<P: RetryPolicy> EuhedralHttpClient<P> {
                 body: PieceChain::empty(),
                 options,
                 cancel_handle,
-                outbound_rx: Some(outbound_q.consumer()),
+                outbound_rx: Some(outbound_q_consumer),
                 byte_budget: Some(budget),
                 conn_info,
                 delivery,
