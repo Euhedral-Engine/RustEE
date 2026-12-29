@@ -3275,8 +3275,12 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
             .unwrap_or(&[]),
             &[(
                 "drain_while_batch",
-                "let acquired = { consumer.core.try_acquire_consumer_lock_at() };
+                r#"let acquired = { consumer.core.try_acquire_consumer_lock_at() };
                  if !acquired {
+                     if has_next_partition {
+                         #[allow(clippy::disallowed_methods, reason = "Space out contended partition claims")]
+                         std::hint::spin_loop();
+                     }
                      return (
                          false,
                          verus_exec_expr! { Ghost(Seq::empty()) },
@@ -3293,7 +3297,7 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
                      done,
                      verus_exec_expr! { Ghost(batch_items) },
                      verus_exec_expr! { Ghost(batch_stopped) },
-                 )",
+                 )"#,
             )],
             "queue consumer lock scope",
         ));

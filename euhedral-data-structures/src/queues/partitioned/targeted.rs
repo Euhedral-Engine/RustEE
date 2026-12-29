@@ -891,6 +891,7 @@ impl<T, S: SlotStorage<T>> PartitionedConsumer<T, Multi, S> {
             &mut consume,
             &mut stop,
             limit,
+            false,
             Tracked(view), Tracked(pass), Tracked(token), Tracked(prefix),
             Tracked(&mut *history),
             Tracked(&mut callbacks),
