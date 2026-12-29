@@ -220,3 +220,49 @@ fn a_guard_held_in_thread_local_storage_closes_on_thread_exit() {
     .join()
     .unwrap();
 }
+
+#[cfg(debug_assertions)]
+#[test]
+fn a_thread_local_destructor_can_enter_and_suspend_hot_scopes() {
+    use std::sync::mpsc::channel;
+    use std::time::Duration;
+
+    struct Destructor(std::sync::mpsc::Sender<[bool; 5]>);
+    impl Drop for Destructor {
+        fn drop(&mut self) {
+            let hot = HotScope::enter();
+            let entered = HotScope::active();
+            let cold = HotScope::leave();
+            let suspended = HotScope::active();
+            let nested = HotScope::enter();
+            let reentered = HotScope::active();
+            drop(nested);
+            drop(cold);
+            let restored = HotScope::active();
+            drop(hot);
+            let closed = HotScope::active();
+            let _ = self
+                .0
+                .send([entered, suspended, reentered, restored, closed]);
+        }
+    }
+
+    thread_local! {
+        static DESTRUCTOR: RefCell<Option<Destructor>> = const { RefCell::new(None) };
+    }
+
+    let (report, observed) = channel();
+    std::thread::spawn(move || {
+        DESTRUCTOR.with_borrow_mut(|slot| *slot = Some(Destructor(report)));
+        drop(HotScope::enter());
+    })
+    .join()
+    .unwrap();
+
+    assert_eq!(
+        observed
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the destructor did not report scope state"),
+        [true, false, true, true, false],
+    );
+}
