@@ -530,19 +530,55 @@ the bound. The payment for admission does not identify a later tip.
 
 Both [free-index](../../src/pool/free_index_stack.rs) and
 [size-class](../../src/pool/size_class_pool/dispatch.rs) publications
-retain the selector stamp used on the actual path. This stamp is
-either the installing update or the switch observed on the way to
-the cohort. The read recognizes that stamp in the selector history
-and can include subsequent changes by peers. It takes place while
-the caller is still unfinished. A successful size-class push
-separately reads the catalog after recording its response.
+carry the selector stamp through the guarded read. The read
+recognizes the installing update or the switch observed on the way
+to the cohort. It can include subsequent changes by peers while the
+caller is still unfinished. The free-index receipt keeps the push
+evidence and relates it to the selector retries. The size-class
+receipt keeps the sample, including the rank and history. Its
+`stamp()` identifies the value publication. A successful size-class
+push separately reads the catalog after recording its response.
 
 With at most `W` pending calls, more than
 `C + 2 + 8 * (S + W + d)` changes across the two words of this head
 imply more than `d` responses in the catalog. This implication uses
 the histories at the guard and the actual catalog entries. Several
 workers can lose to one change. They cannot independently count it
-as several physical updates.
+as several physical updates. This bound applies to one head at one
+guarded read. Summing across heads or cumulative snapshots can
+count the same work more than once.
+
+Only the index stack can start full. Its constructor gives the initial
+publication rights to head zero. Size classes all start empty. The
+catalog permits one initial binding per head and bounds `S` by `C`.
+Thus more than `9 * C + 2 + 8 * (W + d)` changes force more than `d`
+responses without a separate startup parameter.
+
+## Cohort losses on one worker
+
+Each successful push, admission, drain, removal or clear changes the
+encoded pair of count and record identity. An observation that writes
+the same word also preserves the root identity and publication.
+The [loss count](../../src/pool/banked_lifo/tagged/cohort/sample/proof/verus/mod.rs)
+checks the point history against the published messages at each
+timestamp. This includes reuse of a record position. An interval
+that starts and ends at the same word with different publications
+must contain a physical change.
+
+The admission loops check their disjoint intervals after each loss.
+The retained pop checks each retry prefix. The push checks its prefix
+before each attempt. With `W` pending invocations and `d` recorded responses
+at that read, each such prefix has at most `5 * C + 1 + 4 * (W + d)`
+losses charged to the cohort word. A newly failed push can pause
+before the next prefix check. The completed push includes all losses
+in the prefix checked before its final attempt.
+
+A [free-index push](../../src/pool/free_index_stack.rs) that uses
+the cohort exposes the catalog totals observed at that last check.
+The check precedes the successful comparison. A bound on all attempts
+also includes the final attempt, records held at the first miss and
+twice the record reservations between the first and last miss.
+Those bitmap terms still depend on the reservation history.
 
 ## From changing words to completed operations
 

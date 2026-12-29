@@ -57,6 +57,7 @@ impl HeadChanges {
         &&& contiguous(self.selector.hist(), self.first, last_of(self.selector, self.first))
         &&& contiguous(self.root.hist(), self.initial, last_of(self.root, self.initial))
         &&& self.calls.bounded() && self.calls.unfinished > 0 && self.invocation < self.calls.entered
+        &&& self.calls.startup <= capacity
         &&& self.transfers <= self.calls.published + self.calls.withdrawn
         &&& self.edits() <= 2 * self.transfers + 1
         &&& self.retries.0 + self.retries.1 <= self.retries.2
@@ -70,6 +71,8 @@ impl HeadChanges {
         requires self.charged(capacity), self.calls.unfinished <= width,
         ensures self.edits() + self.root_edits() > capacity + 2 + 8 * (self.calls.startup + width + limit)
             ==> self.calls.returned > limit,
+            self.edits() + self.root_edits() > 9 * capacity + 2 + 8 * (width + limit)
+                ==> self.calls.returned > limit,
     {}
 }
 

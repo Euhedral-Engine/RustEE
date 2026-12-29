@@ -28,7 +28,7 @@ use super::super::TaggedHead;
 #[cfg(verus_keep_ghost)]
 use super::super::{CohortHeld, cohort_encoding};
 #[cfg(verus_keep_ghost)]
-use super::verus::{CensusAnchor, advance_cohort, cohort_valid, sampled_availability};
+use super::verus::{CensusAnchor, advance_cohort, cohort_valid};
 #[cfg(verus_keep_ghost)]
 use crate::pool::trusted::history::last_of;
 use core::sync::atomic::Ordering;
@@ -604,22 +604,8 @@ impl TaggedHead {
                     } else { None };
                     if let Some(acc) = access {
                         if acc.private() {
-                            let pair = sampled_availability(self.invariant@.constant(), (point, held), word, step.load_timestamp + 1);
                             let tracked held_actors = actors.0.read(&actors.1);
-                            acc.observe_count(self.actor_registration().1, &held_actors.2);
-                            assert forall|count: u32, id: usize| encoding.valid(count, id)
-                                && #[trigger] encoding.word(count, id) == word
-                                implies acc.count(self.actor_registration().1) == count by {
-                                encoding.same_word((count, id), pair);
-                            };
-                            if pair.0 == 0 {
-                                assert(held_actors.1.actors().dom().is_empty());
-                                acc.observe_empty(self.actor_registration().1, &held_actors.2);
-                            }
-                            assert forall|id: usize| encoding.valid(0, id) && #[trigger] encoding.word(0, id) == word
-                                implies acc.count(self.actor_registration().1) == 0 by {
-                                encoding.same_word((0, id), pair);
-                            };
+                            self.private_count(acc, &held_actors.2, (point, held), word, step.load_timestamp + 1);
                         }
                     }
                     assert(actors.0 == original_actors.0);

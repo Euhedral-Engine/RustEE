@@ -119,6 +119,7 @@ impl FastHead {
             top(chain.order) == slot,
             catalog.capacity() == capacity, old(rosters).catalog() == catalog.id(), old(rosters).unbound(),
             old(rosters).pending().contains(ordinal), actors.is_some() ==> fresh_permits(*catalog, actors.unwrap()),
+            actors.is_some() ==> ordinal == 0,
             chain.order.len() == if actors.is_some() { capacity as nat } else { 0nat },
         ensures
             head.wf(), head.tagged.record_registry() == registry.0, head.tagged.registered_records() == registry.1,

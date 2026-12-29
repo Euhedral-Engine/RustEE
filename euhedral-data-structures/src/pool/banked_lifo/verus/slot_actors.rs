@@ -458,6 +458,8 @@ tokenized_state_machine! {
         // Each later authorization spends a different invocation.
         #[invariant]
         pub fn sources(&self) -> bool {
+            &&& self.seeded.len() <= 1
+            &&& self.seeded.subset_of(set![0nat])
             &&& self.seeded.subset_of(self.heads.dom())
             &&& forall|h: nat| #[trigger] self.seeded.contains(h)
                 ==> self.heads[h].selector.is_some()
@@ -720,6 +722,26 @@ tokenized_state_machine! {
         }
 
         transition! {
+            inspect_roster(head: nat, current: HeadRosterValue) {
+                have heads >= [head => current];
+                birds_eye let rows = pre.invocations;
+                assert numbered(rows);
+                birds_eye let added = pre.publications;
+                birds_eye let removed = pre.removals;
+                birds_eye let starts = pre.seeded.len();
+                assert removed <= added && current.transfers <= added + removed && starts <= 1;
+                assert added <= starts * (pre.capacity as nat) + rows.len() by {
+                    lemma_len_subset(pre.funded, rows.dom());
+                };
+                assert starts <= pre.head_count by {
+                    lemma_len_subset(pre.seeded, pre.heads.dom());
+                    range_set_properties(0nat, pre.head_count);
+                };
+                add observations (union)= set { (rows, added, removed, starts) };
+            }
+        }
+
+        transition! {
             inspect_registered(head: nat, current: HeadRosterValue, id: nat, active: Invocation) {
                 have heads >= [head => current];
                 have invocations >= [id => active];
@@ -728,7 +750,7 @@ tokenized_state_machine! {
                 birds_eye let added = pre.publications;
                 birds_eye let removed = pre.removals;
                 birds_eye let starts = pre.seeded.len();
-                assert removed <= added && current.transfers <= added + removed;
+                assert removed <= added && current.transfers <= added + removed && starts <= 1;
                 assert added <= starts * (pre.capacity as nat) + rows.len() by {
                     lemma_len_subset(pre.funded, rows.dom());
                 };
@@ -844,6 +866,9 @@ tokenized_state_machine! {
         #[inductive(inspect)]
         fn inspect_inductive(pre: Self, post: Self) {}
 
+        #[inductive(inspect_roster)]
+        fn inspect_roster_inductive(pre: Self, post: Self, head: nat, current: HeadRosterValue) {}
+
         #[inductive(inspect_registered)]
         fn inspect_registered_inductive(pre: Self, post: Self, head: nat, current: HeadRosterValue, id: nat, active: Invocation) {}
 
@@ -861,6 +886,7 @@ tokenized_state_machine! {
 
         transition! {
             bind_head(head: nat, selector: InstanceId, full: bool) {
+                require full ==> head == 0;
                 remove heads -= [head => HeadRosterValue::unbound()];
                 add seeds += (if full {pre.capacity as nat} else {0nat});
                 update seeded = if full { pre.seeded.insert(head) } else { pre.seeded };
@@ -1680,6 +1706,7 @@ tokenized_state_machine! {
         #[inductive(bind_head)]
         fn bind_head_inductive(pre: Self, post: Self, head: nat, selector: InstanceId, full: bool) {
             assert(!pre.seeded.contains(head));
+            if full { assert(pre.seeded =~= Set::empty()); }
             let n = pre.seeded.len();
             let cap = pre.capacity as nat;
             assert((n+1) * cap == n * cap + cap) by(nonlinear_arith);
@@ -2199,6 +2226,21 @@ impl slot_actors::observations {
 }
 
 impl slot_actors::Instance {
+    pub(in crate::pool::banked_lifo) proof fn at_retry(
+        tracked &self, tracked token: &slot_actors::heads,
+    ) -> (counts: TransferCounts)
+        requires token.instance_id() == self.id(),
+        ensures
+            counts.bounded(), counts.startup <= self.head_count() * (self.capacity() as nat),
+            token.value().transfers <= counts.published + counts.withdrawn, counts.startup <= self.capacity() as nat,
+    {
+        let tracked observed = self.inspect_roster(token.key(), token.value(), token).1.get();
+        invocation_counts(observed.element().0);
+        cap_initial(observed.element().3, self.head_count(), self.capacity() as nat);
+        cap_initial(observed.element().3, 1, self.capacity() as nat);
+        observed.totals(*self)
+    }
+
     /// Read the actual head's transfer allowance under the guard
     /// that owns this roster and its physical head histories.
     pub(in crate::pool::banked_lifo) proof fn at_head(
@@ -2207,13 +2249,14 @@ impl slot_actors::Instance {
         requires token.instance_id() == self.id(), active.instance_id() == self.id(), active.value().result.is_none(),
         ensures
             counts.bounded(), counts.startup <= self.head_count() * (self.capacity() as nat),
-            token.value().transfers <= counts.published + counts.withdrawn,
+            token.value().transfers <= counts.published + counts.withdrawn, counts.startup <= self.capacity() as nat,
             counts.unfinished > 0, active.key() < counts.entered,
     {
         let tracked observed = self.inspect_registered(token.key(), token.value(), active.key(), active.value(), token, active).1.get();
         assert(live(observed.element().0).contains(active.key()));
         invocation_counts(observed.element().0);
         cap_initial(observed.element().3, self.head_count(), self.capacity() as nat);
+        cap_initial(observed.element().3, 1, self.capacity() as nat);
         observed.totals(*self)
     }
 

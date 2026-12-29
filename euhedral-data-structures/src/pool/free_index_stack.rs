@@ -297,6 +297,11 @@ impl FreeIndexStack {
         progress::outside_growth(receipt.publication.unwrap().1, index, event)
     }
 
+    /// The catalog read just before the successful cohort attempt.
+    pub closed spec fn retry_read(&self, receipt: FreeIndexPush<'_>) -> Option<TransferCounts> {
+        progress::retry_read(receipt.publication.unwrap().1)
+    }
+
     pub proof fn account_pin(
         &self, namespace: int, idx: u32, invoked: ThreadView, returned: ThreadView,
         receipt: FreeIndexPush<'_>, index: nat,
@@ -304,6 +309,14 @@ impl FreeIndexStack {
         requires self.wf(namespace), self.pushed(idx, true, invoked, returned, receipt),
         ensures ({
             let (attempts, failures) = self.pin_losses(receipt, index);
+            &&& self.retry_read(receipt).is_some() == self.selector_change(receipt).5
+            &&& self.retry_read(receipt).is_some() ==> {
+                let counts = self.retry_read(receipt).unwrap();
+                let (_, edits, initial, claims) = receipt.publication_delays();
+                &&& counts.bounded()
+                &&& edits <= 5 * self.slots() + 1 + 4 * counts.entered
+                &&& attempts <= edits + initial + 2 * claims + 1
+            }
             &&& attempts == if self.selector_change(receipt).5 { receipt.publication_delays().0 + 1 } else { 0nat }
             &&& outside.is_some() == (exists|event: (bool, nat)| #[trigger] self.outside_growth(receipt, index, event))
             &&& outside.is_some() ==> self.outside_growth(receipt, index, outside.unwrap())

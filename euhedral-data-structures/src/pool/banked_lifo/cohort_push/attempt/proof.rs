@@ -1,6 +1,7 @@
 // verus: proven
 //! One physical sample and its complete choice of push, clear or retry.
 
+use crate::pool::banked_lifo::cohort_admission::progress::charged_roots;
 use crate::pool::banked_lifo::cohort_clear_pinned::PinnedClear;
 use crate::pool::banked_lifo::cohort_push::extend::ExtendedPush;
 use crate::pool::banked_lifo::cohort_push::first::FirstPush;
@@ -8,6 +9,7 @@ use crate::pool::banked_lifo::dispatch::SlotCustody;
 use crate::pool::banked_lifo::encoding::FIRST_EPOCH;
 use crate::pool::banked_lifo::trusted::refs_model::carries_raw;
 use crate::pool::banked_lifo::trusted::root_records::{CohortPin, CohortSample};
+use crate::pool::banked_lifo::trusted::slot_actors::TransferCounts;
 use crate::pool::banked_lifo::trusted::{ActorPhase, SlotActor};
 use crate::pool::banked_lifo::{BankedLifo, LifoHead};
 use core::sync::atomic::Ordering::Acquire;
@@ -19,6 +21,7 @@ verus! {
 
 pub(in crate::pool::banked_lifo) tracked struct PushAttempt<'a> {
     pub tracked initial: CohortSample,
+    pub ghost counts: TransferCounts,
     pub ghost history: (crate::pool::banked_lifo::cohort_admission::progress::Flights,
         Map<nat, crate::pool::banked_lifo::trusted::root_records::CohortMessage>),
     pub tracked delay: Option<crate::pool::banked_lifo::cohort_admission::progress::Delay>,
@@ -44,6 +47,7 @@ impl PushAttempt<'_> {
         &&& !pushed ==> lifo.holds_slot(slot, self.retry.unwrap(), ActorPhase::Reserved(slot), finished)
             && self.retry.unwrap().0.attached_to(lifo.attachment(), slot as nat, head.actor_ordinal(), finished)
             && self.retry.unwrap().1 == original.1
+        &&& charged_roots(self.history.0.0, self.history.1, self.counts, lifo.capacity() as nat)
         &&& self.sampled_head(lifo, head, original, entered)
         &&& self.revalidated(lifo, head, original, finished, pushed)
         &&& self.publication(lifo, head, slot, original, finished, pushed)

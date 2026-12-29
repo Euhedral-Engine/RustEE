@@ -305,6 +305,10 @@ proof fn pin_ordinal(
     }
 }
 
+pub(in crate::pool) closed spec fn retry_read(pushed: Pushed) -> Option<TransferCounts> {
+    if pushed.fallback.is_some() { Some(pushed.fallback.unwrap().installed.counts) } else { None }
+}
+
 pub(in crate::pool) proof fn bound_pin(
     stack: BankedLifo, head: LifoHead, pushed: Pushed, index: nat,
     slot: u32, input: SlotCustody, invoked: ThreadView, returned: ThreadView,
@@ -316,6 +320,14 @@ pub(in crate::pool) proof fn bound_pin(
         &&& outside.is_some() ==> outside_growth(pushed, index, outside.unwrap())
         &&& failures <= (stack.capacity() + 3) * attempts || outside.is_some()
         &&& index >= attempts ==> failures == 0 && outside.is_none()
+        &&& retry_read(pushed).is_some() == selector_step(head, pushed).5
+        &&& retry_read(pushed).is_some() ==> {
+            let counts = retry_read(pushed).unwrap();
+            let (_, edits, initial, claims) = crate::pool::banked_lifo::dispatch::publication_delays(pushed);
+            &&& counts.bounded()
+            &&& edits <= 5 * stack.capacity() + 1 + 4 * counts.entered
+            &&& attempts <= edits + initial + 2 * claims + 1
+        }
         &&& attempts == if selector_step(head, pushed).5 { crate::pool::banked_lifo::dispatch::publication_delays(pushed).0 + 1 } else { 0nat }
     }),
 {

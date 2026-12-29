@@ -91,6 +91,7 @@ pub(super) fn private_empty_word_boundary_reuse()
         assert(sample.edits() > 0 && sample.invocation < sample.calls.entered);
         assert(sample.selector.loc() == stack.identity().0 && sample.root.loc() == stack.cohort_location());
         sample.force_returns(70, sample.calls.unfinished, sample.calls.returned);
+        assert(sample.edits() + sample.root_edits() <= 632 + 8 * (sample.calls.unfinished + sample.calls.returned));
         assert(sample.edits() + sample.root_edits()
             <= 72 + 8 * (sample.calls.startup + sample.calls.unfinished + sample.calls.returned));
         let (switches, losses, total) = stack.selector_retries(accepted);
@@ -116,6 +117,11 @@ pub(super) fn private_empty_word_boundary_reuse()
         assert(after.hist().value(at) != after.hist().value(at + 1));
         stack.account_birth(3, prior, view@, accepted);
         if switched {
+            assert(stack.retry_read(accepted).is_some());
+            let counts = stack.retry_read(accepted).unwrap();
+            let (_, edits, held, claims) = accepted.publication_delays();
+            assert(edits <= 351 + 4 * (counts.unfinished + counts.returned));
+            assert(proposals <= 352 + 4 * (counts.unfinished + counts.returned) + held + 2 * claims);
             assert(stack.matched_birth(accepted).is_some());
             let (published, birth, row, matched) = stack.matched_birth(accepted).unwrap();
             assert(matched && row + 1 == proposals);
