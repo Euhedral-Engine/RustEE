@@ -2234,6 +2234,7 @@ impl<T, S: SlotStorage<T>> MpLiveSession<T, S> {
                 &&& published_on_tail(sent, self.shared@.constant().words.tail())
                 &&& published_item(sent, old_items@[i])
                 &&& 0 <= p
+                &&& observer.floor() <= 2 * p
                 &&& observations::pub_issued(sent.auth.0, self.shared@.constant().pub_log)
                 &&& sent.auth.0.1@.0 == p
                 &&& sent.auth.0.1@.3 == old_items@[i]
@@ -2272,7 +2273,7 @@ impl<T, S: SlotStorage<T>> MpLiveSession<T, S> {
             forall |i: int| 0 <= i < moved ==>
                 #[trigger] self.published_fill_at(&receipt, i, old_items@[i]),
             forall |i: int| 0 <= i < moved ==>
-                0 <= #[trigger] receipt.slot_position(i),
+                0 <= #[trigger] receipt.slot_position(i) && observer.floor() <= 2 * receipt.slot_position(i),
             forall |i: int, j: int| 0 <= i < j < moved ==>
                 #[trigger] receipt.slot_position(i) < #[trigger] receipt.slot_position(j),
     {
@@ -2303,7 +2304,7 @@ impl<T, S: SlotStorage<T>> MpLiveSession<T, S> {
             assert(pub_receipts.contains_key(i));
         };
         assert forall |i: int| 0 <= i < moved implies
-            0 <= #[trigger] receipt.slot_position(i) by {
+            0 <= #[trigger] receipt.slot_position(i) && observer.floor() <= 2 * receipt.slot_position(i) by {
             assert(events.contains_key(i));
             assert(entries.contains_key(i));
         };
