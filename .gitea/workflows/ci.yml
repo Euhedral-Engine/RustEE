@@ -554,16 +554,6 @@ jobs:
           rustc --version
           cargo --version
 
-      # The image's `rustup` is a `sh` script, and `sh` drops the environment variables whose names hold a hyphen, which
-      # are how `cargo verus` tells `rust_verify` to verify a crate: through it, `rust_verify` only compiles, exits 0 and
-      # verifies nothing. The image's own rustup binary, first on PATH, passes them on. Its toolchain is installed by the
-      # step before.
-      - name: Use the image's own rustup (gitea)
-        run: |
-          mkdir -p "$RUNNER_TEMP/rustup-bin"
-          ln -sf "${CI_RUSTUP:?CI_RUSTUP names the image rustup}" "$RUNNER_TEMP/rustup-bin/rustup"
-          echo "$RUNNER_TEMP/rustup-bin" >> "$GITHUB_PATH"
-
       # Verus's own release, from scripts/ci/verus-version (the release, the SHA-256 of its Linux archive, and where to
       # fetch it). The release names the Rust toolchain it needs; the step before installed the
       # one RustEE pins, so a Verus release whose pin differs fails here and the pins move together.
