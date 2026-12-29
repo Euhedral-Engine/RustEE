@@ -52,6 +52,7 @@ use super::session::{
 #[cfg(feature = "fake")]
 std::thread_local! {
     static FAIL_NEXT_ENCODE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static LOSE_DEVICE_ON_STAGING_QUERY_AFTER: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
     static SIMULATED_DEVICE_LOSS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static LOSE_DEVICE_ON_UNMAP_AFTER: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
     static FAIL_UNMAP_AFTER: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
@@ -297,12 +298,20 @@ impl NvencEncoder {
         LOSE_DEVICE_ON_UNMAP_AFTER.set(Some(calls));
     }
 
+    /// Simulates device loss after querying a staging marker, following the given prior queries.
+    #[cfg(feature = "fake")]
+    #[doc(hidden)]
+    pub fn lose_device_on_staging_query_after_for_tests(queries: usize) {
+        LOSE_DEVICE_ON_STAGING_QUERY_AFTER.set(Some(queries));
+    }
+
     /// Clears simulated loss so a test can release the real driver resources safely.
     #[cfg(feature = "fake")]
     #[doc(hidden)]
     pub fn clear_simulated_device_loss_for_tests() {
         SIMULATED_DEVICE_LOSS.set(false);
         LOSE_DEVICE_ON_UNMAP_AFTER.set(None);
+        LOSE_DEVICE_ON_STAGING_QUERY_AFTER.set(None);
     }
 
     /// Injects a picture refusal after mapping on the calling thread.
@@ -741,8 +750,7 @@ impl NvencEncoder {
             return Err(device_lost());
         }
         if !has_ready_input {
-            self.reap_host_staging();
-            return Ok(());
+            return self.reap_host_staging();
         }
         let staging_held = &mut self.host_staging_held;
         let threshold = self.config.slow_driver_call_threshold_ns;
@@ -766,9 +774,7 @@ impl NvencEncoder {
             })
             .map_err(|err| gpu_error_to_media(&self.gpu, err))?;
         unmap_result?;
-        self.check_alive()?;
-        self.reap_host_staging();
-        Ok(())
+        self.reap_host_staging()
     }
 
     #[inline]
@@ -787,39 +793,52 @@ impl NvencEncoder {
         Ok(())
     }
 
-    fn reap_host_staging(&mut self) {
-        let poisoned = self.is_poisoned();
-        for (slot_marker, held) in self
-            .host_staging_markers
-            .iter_mut()
-            .zip(&self.host_staging_held)
-        {
-            if let Some(marker) = *slot_marker
-                && !*held
-                && (poisoned || self.lanes.reached(marker) || self.lanes.is_dead())
-            {
-                *slot_marker = None;
+    fn reap_host_staging(&mut self) -> Result<(), MediaError> {
+        self.check_alive()?;
+        for slot in 0..self.host_staging_markers.len() {
+            let Some(marker) = self.host_staging_markers[slot] else {
+                continue;
+            };
+            if self.host_staging_held[slot] {
+                continue;
+            }
+            self.check_alive()?;
+            let complete = self.lanes.reached(marker);
+            #[cfg(feature = "fake")]
+            if let Some(remaining) = LOSE_DEVICE_ON_STAGING_QUERY_AFTER.get() {
+                LOSE_DEVICE_ON_STAGING_QUERY_AFTER.set(remaining.checked_sub(1));
+                if remaining == 0 {
+                    SIMULATED_DEVICE_LOSS.set(true);
+                }
+            }
+            self.check_alive()?;
+            if complete {
+                self.host_staging_markers[slot] = None;
             }
         }
+        Ok(())
     }
 
-    fn has_unretired_lane_work(&mut self) -> bool {
-        self.reap_host_staging();
-        if let Some(marker) = self.last_lane_marker
-            && (self.lanes.reached(marker) || self.lanes.is_dead())
-        {
-            self.last_lane_marker = None;
+    fn has_unretired_lane_work(&mut self) -> Result<bool, MediaError> {
+        self.reap_host_staging()?;
+        if let Some(marker) = self.last_lane_marker {
+            self.check_alive()?;
+            let complete = self.lanes.reached(marker);
+            self.check_alive()?;
+            if complete {
+                self.last_lane_marker = None;
+            }
         }
-        !self.pending_inputs.is_empty()
+        Ok(!self.pending_inputs.is_empty()
             || self.host_staging_markers.iter().any(Option::is_some)
             || self.host_staging_held.iter().any(|held| *held)
-            || self.last_lane_marker.is_some()
+            || self.last_lane_marker.is_some())
     }
 
     /// Cold teardown/re-registration backstop: synchronizes `self.lane`'s CUDA stream when input
     /// copies or reads are still in flight on a healthy device.
     fn sync_lane_if_in_flight(&mut self) -> Result<(), MediaError> {
-        if self.is_poisoned() || !self.has_unretired_lane_work() {
+        if !self.has_unretired_lane_work()? {
             return Ok(());
         }
         let gpu = Arc::clone(&self.gpu);
@@ -1288,7 +1307,9 @@ impl VideoEncoder for NvencEncoder {
                     ));
                 }
 
-                self.reap_host_staging();
+                if let Err(err) = self.reap_host_staging() {
+                    return Err((input, err));
+                }
                 let Some(staging_idx) = self
                     .host_staging_markers
                     .iter()
@@ -1511,8 +1532,7 @@ impl NvencEncoder {
     /// Sends end of stream, which makes the encoder output every frame it holds.
     fn send_eos(&mut self) -> Result<(), MediaError> {
         self.drain_lock_timings();
-        self.check_alive()?;
-        self.reap_host_staging();
+        self.reap_host_staging()?;
         let Some(session) = self.session.clone() else {
             return Ok(());
         };
