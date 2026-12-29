@@ -1863,11 +1863,7 @@ pub(super) struct Bitmap {
 
 impl Bitmap {
     closed spec fn registers_handles(&self, handles: WordHandles) -> bool {
-        forall|i: nat| i < self.words@.len() ==> {
-            &&& #[trigger] handles.dom().contains(i)
-            &&& handles[i].0@ == self.words@[i as int].invariant@@
-            &&& handles[i].1 == self.words@[i as int].owners@
-        }
+        registered_prefix(self.words@, handles)
     }
 
     closed spec fn registered(&self, id: InstanceId) -> bool {
@@ -1896,6 +1892,14 @@ impl Bitmap {
 
 spec fn bitmap_wf(words: Seq<Word>, capacity: nat, namespace: int, directory: LinkDirectory, catalog: InstanceId) -> bool {
     words.len() == word_count(capacity) && shaped_words(words, capacity, namespace, directory, catalog)
+}
+
+spec fn registered_prefix(words: Seq<Word>, handles: WordHandles) -> bool {
+    forall|i: nat| i < words.len() ==> {
+        &&& #[trigger] handles.dom().contains(i)
+        &&& handles[i].0@ == words[i as int].invariant@@
+        &&& handles[i].1 == words[i as int].owners@
+    }
 }
 
 spec fn initialized_prefix(
@@ -1991,11 +1995,7 @@ impl Bitmap {
                     private.is_some(), private.unwrap().instance_id() == instance.id(),
                     private.unwrap().value() == bitmap::access::initial_words(len as nat, full),
                     tokens.instance_id() == instance.id(),
-                    forall|i: nat| i < word ==> {
-                        &&& #[trigger] handles.dom().contains(i)
-                        &&& handles[i].0@ == in_use@[i as int].invariant@@
-                        &&& handles[i].1 == in_use@[i as int].owners@
-                    },
+                    registered_prefix(in_use@, handles),
                     forall|i: nat| word <= i < words ==> #[trigger] tokens.dom().contains(i),
                     forall|i: nat| word <= i < words ==> #[trigger] tokens[i] == initial_value(word_width(len as nat, i), full),
                     forall|i: int| 0 <= i < word ==> #[trigger] in_use@[i].initial().access == instance.id(),
@@ -2029,7 +2029,7 @@ impl Bitmap {
                 in_use.push(cell);
                 proof {
                     view = updated;
-                    assert forall|i: nat| i <= word implies {
+                    assert forall|i: nat| i < in_use@.len() implies {
                         &&& #[trigger] handles.dom().contains(i)
                         &&& handles[i].0@ == in_use@[i as int].invariant@@
                         &&& handles[i].1 == in_use@[i as int].owners@
@@ -2039,9 +2039,11 @@ impl Bitmap {
                             assert(handles[i] == prior[i]);
                             assert(in_use@[i as int] == before[i as int]);
                         } else {
+                            assert(i == word);
                             assert(in_use@[i as int] == cell);
                         }
                     }
+                    assert(registered_prefix(in_use@, handles));
                     assert forall|i: int| 0 <= i < in_use@.len() implies {
                         let entry = #[trigger] in_use@[i];
                         &&& entry.wf() && entry.word() == i && entry.width() == word_width(len as nat, i as nat)
