@@ -71,26 +71,32 @@ reservation and scan history. While that push waits for an epoch,
 each scan prefix is checked with one occupied execution slot and no
 completed calls. This includes the point just after the epoch claim.
 
-A missing event in the observed histories has a physical position.
-It is either a change to a nonempty selector with no matching initial
-transition or successful comparison, or a valid bitmap claim with no
-matching candidate in the same inventory and revision. The
-[dispatch proof](../../src/pool/banked_lifo/dispatch/proof/verus/progress.rs)
-projects returned operations, including empty results. Two private
-empty checkouts from a fresh free-index stack have no such omissions.
-The pair proof reserves separate slots until both calls return, so
-its count also works for overlapping invocations. With two entries
-the formula below gives `L(2) = 1500`. A publication and a positive
-checkout have this bound unless the pair observed a physical event
-that neither receipt covers. In that case the caller obtains the
-selector timestamp, record birth or epoch birth.
+The omission flag checks two kinds of events. For each admission or
+attempt prefix it checks changes to nonvacant selector destinations
+through the last recorded loss, excluding initialization. A prefix
+with no losses contributes no selector checks. For the flag to stay clear,
+each change must match a successful comparison. In the retained allocator snapshots
+the flag checks all valid record and epoch births, including claims
+that have since been released. An unmatched birth also sets the flag. The candidate
+must use the same inventory at that revision.
 
-The execution argument supplies all actual invocations, their entry
-and return chronology, and their receipts at the chosen cutoff.
-Verus checks the slot constraints and the bound for the supplied
-history. A caller-selected subset cannot show that every invocation
-was included. An omitted caller whose events are never observed can
-be invisible to the subset. No scheduler trace is inferred from
+The [dispatch proof](../../src/pool/banked_lifo/dispatch/proof/verus/progress.rs)
+projects returned operations, including empty results. The pair proof
+reserves separate slots until both calls return, so its count also
+works for overlapping invocations. With two entries the formula below
+gives `L(2) = 1500`. Two private empty checkouts from a fresh free-index
+stack establish the bound with the flag clear. For a publication and
+a positive checkout, a clear flag implies the bound. A set flag gives
+the caller an unmatched selector timestamp, record birth or epoch
+birth. The bound may still hold in that case.
+
+A clear flag does not rule out interference. For example, a winning
+comparison can observe another caller's admission after the last
+loss or without losing a comparison at all. The execution argument
+supplies all actual invocations, their entry and return chronology
+and their complete receipts at the cutoff. Verus checks the slot
+constraints and the bound for that history. A caller-selected subset
+cannot establish completeness. No scheduler trace is inferred from
 a Rust execution.
 
 ## Physical sources of retry

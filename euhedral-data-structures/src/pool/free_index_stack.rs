@@ -251,9 +251,10 @@ impl FreeIndexStack {
         }
     }
 
-    /// Measured cohort retries for a successful publication and a checkout,
-    /// the two-call bound, and whether a physical edit or reservation seen
-    /// by either operation has no matching author among these two calls.
+    /// Measured cohort retries, the two-call bound and an omission flag.
+    /// The flag checks unmatched changes to nonvacant selectors through
+    /// each prefix's last loss, excluding initialization, and unmatched
+    /// births in retained inventory snapshots. Other edits can go unflagged.
     pub closed spec fn publication_checkout_progress(
         &self, pushed: FreeIndexPush<'_>, published: ThreadView, checkout: FreeIndexPop,
     ) -> (nat, nat, bool) {
