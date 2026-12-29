@@ -240,15 +240,16 @@ fn an_unpublished_first_ticket_stops_reads_until_its_owner_publishes() {
 
 /// Hold one input vector open across its reservations. A two-slot chunk
 /// grants one value per reservation. For two or more inputs a peer wins
-/// the second position. A poll after each publication releases the space
-/// for the next reservation, even across either ticket boundary.
+/// the second position with an offer or the next two with a fill.
+/// The consumer releases that space before the first writer resumes.
 #[verus_verify(spinoff_prover)]
 #[verus_spec(taken =>
     ensures taken == old(items)@.len(), final(items)@.len() == 0,
 )]
-fn a_peer_can_offer_between_the_first_two_parts_of_a_fill<T>(
+fn a_peer_can_offer_or_fill_between_the_first_two_parts_of_a_fill<T>(
     items: &mut Vec<T>,
     peer_item: T,
+    mut follow: Option<T>,
 ) -> usize {
     use crate::queues::queue_utils::mp_fill_wanted;
     use crate::queues::vec_prefix::VecPrefixDrain;
@@ -285,7 +286,11 @@ fn a_peer_can_offer_between_the_first_two_parts_of_a_fill<T>(
         session.observer_ready_monotonic(&obs, activated, view@);
         session.consumer_head_ready_monotonic(&head, activated, view@);
         let ghost middle = peer_item;
-        let ghost order = if input.len() > 1 { input.insert(1, middle) } else { input };
+        let ghost later = follow;
+        let ghost width = if later.is_some() { 2int } else { 1int };
+        let ghost order = if input.len() <= 1 { input } else if later.is_some() {
+            input.insert(1, middle).insert(2, later.unwrap())
+        } else { input.insert(1, middle) };
     }
     let length = items.len();
     let mut left = length;
@@ -299,11 +304,15 @@ fn a_peer_can_offer_between_the_first_two_parts_of_a_fill<T>(
             left == drain.pending().len(), drain.cursor() + left == input.len(),
             extra.is_some() ==> extra == Some(middle) && drain.cursor() <= 1,
             extra.is_none() ==> input.len() > 1 && drain.cursor() >= 1,
-            order == if input.len() > 1 { input.insert(1, middle) } else { input },
+            extra.is_some() ==> later == follow,
+            width == if later.is_some() { 2int } else { 1int },
+            order == if input.len() <= 1 { input } else if later.is_some() {
+                input.insert(1, middle).insert(2, later.unwrap())
+            } else { input.insert(1, middle) },
             *core == *producer.arc(),
             session.matches_producer(&producer), session.matches_producer(&peer),
             session.matches_consumer(&consumer), consumer.mp_attached_at(view@),
-            consumer.mp_consumed() == drain.cursor() + (if extra.is_some() { 0int } else { 1int }),
+            consumer.mp_consumed() == drain.cursor() + (if extra.is_some() { 0int } else { width }),
             !session.is_bounded(), session.window() == 2,
             session.consumer_head_ready(&head, view@),
             session.observer_ready(&obs, view@), obs.is_sole(),
@@ -314,30 +323,86 @@ fn a_peer_can_offer_between_the_first_two_parts_of_a_fill<T>(
     while left > 0 {
         proof_decl! {
             let ghost begin = drain.cursor() as int;
-            let ghost i = consumer.mp_consumed() as int;
+            let ghost mut i = consumer.mp_consumed() as int;
             let ghost before = view@;
             let tracked front;
             assert(0 <= i < order.len());
         }
         if left < length && extra.is_some() {
             let value = extra.take().unwrap();
-            let accepted = {
-                proof_with! {
-                    Tracked(&session), Tracked(&obs), Tracked(&mut budget), Tracked(&mut view)
-                        => Tracked(front)
+            if let Some(second) = follow.take() {
+                let mut pair = Vec::new();
+                pair.push(value);
+                pair.push(second);
+                proof_decl! {
+                    assert(i == 1 && obs.floor() == 2);
+                    assert(pair@[0] == middle && pair@[1] == second);
+                    let ghost both = pair@;
+                    let tracked filled;
                 }
-                peer.offer(value)
-            };
-            proof! {
-                assert(accepted == Ok(()) && i == 1 && value == middle);
-                ThreadView::contains_refl(view@);
-                consumer.mp_attached_later(before, view@);
-                session.consumer_head_ready_monotonic(&head, before, view@);
-                session.offer_position_budget_bound(
-                    create_open_invariant_credit(), &head, &budget, &front, middle, view@,
-                );
-                session.visible_offer(&consumer, &front, middle, view@);
-                assert(front.slot_position() == 1 && front.item() == Some(order[1]));
+                let count = {
+                    proof_with! {
+                        Tracked(&session), Tracked(&obs), Tracked(&mut budget), Tracked(&mut view),
+                        Tracked(None) => Tracked(filled)
+                    }
+                    peer.fill(&mut pair)
+                };
+                proof_decl! {
+                    assert(count == 2 && pair@.len() == 0);
+                    consumer.mp_attached_later(before, view@);
+                    session.consumer_head_ready_monotonic(&head, before, view@);
+                    session.fill_position_budget_bound(
+                        create_open_invariant_credit(), &head, &budget, &filled, 2, view@,
+                    );
+                    assert(1 <= filled.slot_position(0) < filled.slot_position(1) <= 2);
+                    assert(filled.slot_position(0) == 1 && filled.slot_position(1) == 2);
+                    assert(session.published_fill_at(&filled, 0, both[0]));
+                    assert(session.published_fill_at(&filled, 1, both[1]));
+                    let tracked first = session.project_fill(create_open_invariant_credit(), &filled, 0, middle);
+                    session.fill_publication(&filled, 0, middle);
+                    session.visible_fill(&consumer, &first, &filled, 0, middle, view@);
+                    let ghost from = view@;
+                    let ghost prior = consumer;
+                    let tracked receipt;
+                }
+                let one = {
+                    proof_with! {
+                        Tracked(&mut view), Tracked(Some(&first)) => (_, _, Tracked(receipt), _, _)
+                    }
+                    consumer.poll()
+                };
+                proof! {
+                    assert(one == Some(order[1]) && receipt.unwrap().position() == 1);
+                    assert(consumer.mp_consumed() == 2);
+                    i = i + 1;
+                    session.bind_same_consumer(&prior, &consumer);
+                    session.consumer_head_ready_monotonic(&head, from, view@);
+                    session.observer_ready_monotonic(&obs, from, view@);
+                    session.fill_publication(&filled, 1, second);
+                    ThreadView::contains_trans(view@, from, filled.publication_at(1));
+                    front = session.project_fill(create_open_invariant_credit(), &filled, 1, second);
+                    session.visible_fill(&consumer, &front, &filled, 1, second, view@);
+                    assert(front.slot_position() == 2 && front.item() == Some(order[2]));
+                }
+            } else {
+                let accepted = {
+                    proof_with! {
+                        Tracked(&session), Tracked(&obs), Tracked(&mut budget), Tracked(&mut view)
+                            => Tracked(front)
+                    }
+                    peer.offer(value)
+                };
+                proof! {
+                    assert(accepted == Ok(()) && i == 1 && value == middle);
+                    ThreadView::contains_refl(view@);
+                    consumer.mp_attached_later(before, view@);
+                    session.consumer_head_ready_monotonic(&head, before, view@);
+                    session.offer_position_budget_bound(
+                        create_open_invariant_credit(), &head, &budget, &front, middle, view@,
+                    );
+                    session.visible_offer(&consumer, &front, middle, view@);
+                    assert(front.slot_position() == 1 && front.item() == Some(order[1]));
+                }
             }
         } else {
             let rem = drain.remaining();
@@ -410,7 +475,7 @@ fn a_peer_can_offer_between_the_first_two_parts_of_a_fill<T>(
         }
         proof_decl! {
             assert(front.slot_position() == i && front.item() == Some(order[i]));
-            assert(drain.cursor() + (if extra.is_some() { 0int } else { 1int }) == i + 1);
+            assert(drain.cursor() + (if extra.is_some() { 0int } else { width }) == i + 1);
             let ghost at_front = view@;
             let ghost handle = consumer;
             let tracked taken;

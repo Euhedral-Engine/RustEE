@@ -913,6 +913,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                 &&& published_on_tail(sent, shared.constant().words.tail())
                 &&& published_item(sent, old(items)@[i])
                 &&& 0 <= p
+                &&& obs_floor(obs.token) <= 2 * p
                 &&& observations::pub_issued(sent.auth.0, shared.constant().pub_log)
                 &&& sent.auth.0.1@.0 == p
                 &&& sent.auth.0.1@.3 == old(items)@[i]
@@ -1018,6 +1019,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                     &&& published_on_tail(sent, shared.constant().words.tail())
                     &&& published_item(sent, incoming[i])
                     &&& 0 <= p
+                    &&& obs_floor(obs.token) <= 2 * p
                     &&& observations::pub_issued(sent.auth.0, shared.constant().pub_log)
                     &&& sent.auth.0.1@.0 == p
                     &&& sent.auth.0.1@.3 == incoming[i]
@@ -1135,6 +1137,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                             &&& published_on_tail(sent, shared.constant().words.tail())
                             &&& published_item(sent, incoming[i])
                             &&& 0 <= p
+                            &&& obs_floor(obs.token) <= 2 * p
                             &&& observations::pub_issued(sent.auth.0, shared.constant().pub_log)
                             &&& sent.auth.0.1@.0 == p
                             &&& sent.auth.0.1@.3 == incoming[i]
