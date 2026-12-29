@@ -8,6 +8,16 @@ refusing destination to return the same item. A custom implementation of
 the public Rust trait must honor this rule. Its return type alone allows
 it to return a different value.
 
+An inspector sees each accepted item and the item the destination
+refuses. The [source check](../../../euhedral-hashing/tests/verus_trust/drain_callbacks.rs)
+covers the public forwarding call, the transfer loop, its step and the
+slot attempt. A second inspection could satisfy the same callback
+postcondition. The source check also detects an extra call on refusal.
+The [native transfer check](../../tests/queue_transfer.rs) records the
+size visible to the inspector across a chunk boundary. The head stays
+at the start of the batch until the consumer enters the next chunk.
+The refused item remains at the front.
+
 The [built-in adapters](../../src/queues/queue/sink/trait_def.rs)
 use the following operations in an ordinary build.
 

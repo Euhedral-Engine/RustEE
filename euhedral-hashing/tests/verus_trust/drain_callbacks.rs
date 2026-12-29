@@ -71,7 +71,8 @@ fn routes(source: &[Token]) -> Vec<(&str, Vec<&str>)> {
                 || !(name == "drain"
                     || name == "take_partition"
                     || name.starts_with("drain_")
-                    || name.starts_with("sc_drain"))
+                    || name.starts_with("sc_drain")
+                    || name.starts_with("sc_transfer"))
             {
                 return None;
             }
@@ -101,8 +102,8 @@ fn fingerprint(source: &str) -> (usize, String) {
 const ROUTES: &[(&str, usize, &str)] = &[
     (
         "core/assembly/single_consumer.rs",
-        3,
-        "7b798cac30a73c631537935d7bb60986ef6138d38de5667f41864673ea6aa965",
+        6,
+        "ef8165d8801753ce1dd44e7beb66b400c07aa8458b895a2c4d9a4a7b18fa8a0b",
     ),
     (
         "queue/spsc.rs",
@@ -183,6 +184,31 @@ fn each_drain_route_preserves_its_actual_callback_invocations() {
             "core/assembly/single_consumer.rs",
             "Self::sc_drain_step(",
             "Self::skip_step(",
+        ),
+        (
+            "core/assembly/single_consumer.rs",
+            "let item = pushed.unwrap_err();",
+            "let item = pushed.unwrap_err(); inspect(&item);",
+        ),
+        (
+            "core/assembly/single_consumer.rs",
+            "inspect(item_ref);",
+            "let _ = item_ref;",
+        ),
+        (
+            "core/assembly/single_consumer.rs",
+            "Self::sc_transfer_step(",
+            "Self::skip_transfer(",
+        ),
+        (
+            "core/assembly/single_consumer.rs",
+            "Self::sc_transfer_slot_attempt(",
+            "Self::skip_slot(",
+        ),
+        (
+            "queue/spsc.rs",
+            "self.core.sc_transfer(sink, &mut inspect, limit)",
+            "self.core.sc_transfer(sink, &mut inspect, 0)",
         ),
         (
             "queue/spsc.rs",
