@@ -27,6 +27,106 @@ pub(in crate::pool::banked_lifo) type Probe = (
 );
 pub(in crate::pool::banked_lifo) type Failures = Seq<Seq<Probe>>;
 
+/// Record each failed CAS separately from the selector trace assembled
+/// by the caller. The direct comparison path owns this ledger until return.
+pub(in crate::pool::banked_lifo) type Raw = (CountObservation, CountObservation, GateRefusal);
+
+pub(in crate::pool::banked_lifo) tracked struct Ledger {
+    pub ghost totals: (nat, nat),
+    pub ghost rows: Seq<Seq<Raw>>,
+}
+
+impl Ledger {
+    pub(in crate::pool::banked_lifo) proof fn new() -> (tracked out: Self)
+        ensures out.totals == (0nat, 0nat), out.rows == seq![Seq::<Raw>::empty(), Seq::<Raw>::empty()],
+            out.explains(empty()),
+    {
+        reveal(Ledger::matching);
+        Ledger { totals: (0, 0), rows: seq![Seq::empty(), Seq::empty()] }
+    }
+
+    pub(in crate::pool::banked_lifo) open spec fn exact(self, raw: Seq<Seq<Raw>>) -> bool {
+        &&& self.rows == raw && raw.len() == 2
+        &&& raw[0].len() == self.totals.0 && raw[1].len() == self.totals.1
+    }
+
+    pub(in crate::pool::banked_lifo) open spec fn explains(self, log: Failures) -> bool {
+        self.rows.len() == 2 && self.matching(log)
+    }
+
+    #[verifier::opaque]
+    pub(in crate::pool::banked_lifo) open spec fn matching(self, log: Failures) -> bool {
+        &&& self.exact(self.rows)
+        &&& log.len() == 2
+        &&& forall|b: int| 0 <= b < 2 ==> {
+            &&& (#[trigger] log[b]).len() == self.rows[b].len()
+            &&& forall|i: int| 0 <= i < log[b].len() ==> {
+                let e = #[trigger] log[b][i];
+                self.rows[b][i] == (e.0, e.1, e.2)
+            }
+        }
+    }
+
+    #[verifier::opaque]
+    pub(in crate::pool::banked_lifo) open spec fn after(self, b: int, event: Raw, next: Self) -> bool {
+        &&& next.rows == self.rows.update(b, self.rows[b].push(event))
+        &&& next.totals == if b == 0 { (self.totals.0 + 1, self.totals.1) }
+            else { (self.totals.0, self.totals.1 + 1) }
+    }
+
+    pub(in crate::pool::banked_lifo) proof fn record(tracked &mut self, bank: int, event: Raw)
+        requires old(self).rows.len() == 2, 0 <= bank < 2,
+        ensures old(self).after(bank, event, *final(self)),
+    {
+        reveal(Ledger::after);
+        self.rows = self.rows.update(bank, self.rows[bank].push(event));
+        if bank == 0 { self.totals = (self.totals.0 + 1, self.totals.1); }
+        else { self.totals = (self.totals.0, self.totals.1 + 1); }
+    }
+
+    pub(in crate::pool::banked_lifo) proof fn report(
+        self, entries: Readers, losses: Failures, attempts: Seq<SwitchAttempt>,
+    ) -> (history: ReaderHistory)
+        requires self.explains(losses),
+        ensures
+            history.entries == entries, history.losses == losses, history.attempts == attempts,
+            history.ledger == self, self.explains(history.losses),
+    {
+        let history = ReaderHistory { entries, losses, attempts, ledger: self };
+        assert(self.explains(history.losses));
+        history
+    }
+
+    pub(in crate::pool::banked_lifo) proof fn extend(
+        self, bank: int, probe: Probe, log: Failures, updated: Failures, next: Self,
+    )
+        requires
+            0 <= bank < 2, self.explains(log),
+            self.after(bank, (probe.0, probe.1, probe.2), next),
+            updated == log.update(bank, log[bank].push(probe)),
+        ensures next.explains(updated),
+    {
+        reveal(Ledger::matching);
+        reveal(Ledger::after);
+        assert(bank == 0 || bank == 1);
+        assert forall|b: int| 0 <= b < 2 implies {
+            &&& (#[trigger] updated[b]).len() == next.rows[b].len()
+            &&& forall|i: int| 0 <= i < updated[b].len() ==> {
+                let e = #[trigger] updated[b][i];
+                next.rows[b][i] == (e.0, e.1, e.2)
+            }
+        } by {
+            assert(log[b].len() == self.rows[b].len());
+            assert forall|i: int| 0 <= i < updated[b].len() implies {
+                let e = #[trigger] updated[b][i];
+                next.rows[b][i] == (e.0, e.1, e.2)
+            } by {
+                if i < log[b].len() { assert(updated[b][i] == log[b][i]); }
+            }
+        }
+    }
+}
+
 pub(in crate::pool::banked_lifo) open spec fn empty() -> Failures {
     seq![Seq::empty(), Seq::empty()]
 }
@@ -48,6 +148,29 @@ pub(in crate::pool::banked_lifo) open spec fn follows(log: Seq<Probe>, read: Cou
 }
 
 impl FastHead {
+    pub(in crate::pool::banked_lifo) proof fn initial_sample(self, stamp: MarkObservation, view: ThreadView)
+        ensures self.sampled(stamp, None, view),
+    {
+        reveal(FastHead::sampled);
+    }
+
+    pub(in crate::pool::banked_lifo) proof fn refresh_selection(
+        self, first: u64, stamp: MarkObservation, view: ThreadView, floor: nat,
+        before: ThreadView, after: ThreadView, sample: LatestSample,
+    )
+        requires
+            self.tagged.selected(first, stamp, view), floor <= stamp.element().0, before.contains(view),
+            sample.witnessed(self.tagged.loc(), self.tagged.history_id(), sample.stamp.element().1.word, before, after),
+            covers_updates(sample.before.hist(), after),
+        ensures floor <= sample.stamp.element().0, self.sampled(sample.stamp, Some((sample, before)), after),
+    {
+        self.selection_floor(first, stamp, view, floor);
+        super::readers::carry(self.tagged.loc(), view, before, floor);
+        self.refresh_floor(floor, before, after, sample);
+        reveal(FastHead::sampled);
+    }
+
+    #[verifier::opaque]
     pub(in crate::pool::banked_lifo) open spec fn sampled(
         self, stamp: MarkObservation, acquired: Anchor, view: ThreadView,
     ) -> bool {
@@ -110,6 +233,13 @@ impl FastHead {
         &&& self.retires(bank, event)
     }
 
+    pub(in crate::pool::banked_lifo) proof fn no_losses(self)
+        ensures self.failures(empty()),
+    {
+        reveal(FastHead::ordered_counts);
+    }
+
+    #[verifier::opaque]
     pub(in crate::pool::banked_lifo) open spec fn ordered_counts(self, bank: int, log: Seq<Probe>) -> bool {
         forall|i: int| 0 <= i < log.len() ==> {
             let event = #[trigger] log[i];
@@ -132,6 +262,7 @@ impl FastHead {
             read.point.get_timestamp(view).is_some() ==> read.point.get_timestamp(view).unwrap() <= read.at(),
         ensures follows(logs[bank], read),
     {
+        reveal(FastHead::ordered_counts);
         reveal(FastHead::probe);
         assert(bank == 0 || bank == 1);
         let row = logs[bank];
@@ -154,6 +285,7 @@ impl FastHead {
             self.failures(next), seen(next, event.1.view), follows(next[bank], event.1), retained_prefix(initial, next),
             next == logs.update(bank, logs[bank].push(event)),
     {
+        reveal(FastHead::ordered_counts);
         reveal(FastHead::probe);
         let log = logs[bank];
         let row = log.push(event);
@@ -184,6 +316,7 @@ impl FastHead {
 }
 
 pub(in crate::pool) ghost struct ReaderHistory {
+    pub(in crate::pool::banked_lifo) ledger: Ledger,
     pub(in crate::pool::banked_lifo) entries: Readers,
     pub(in crate::pool::banked_lifo) losses: Failures,
     pub(in crate::pool::banked_lifo) attempts: Seq<SwitchAttempt>,
@@ -198,7 +331,7 @@ impl FastHead {
     }
 
     pub(in crate::pool::banked_lifo) open spec fn counted(self, history: ReaderHistory) -> bool {
-        self.readers(history.entries) && self.failures(history.losses)
+        self.readers(history.entries) && self.failures(history.losses) && history.ledger.explains(history.losses)
     }
 
     pub(in crate::pool::banked_lifo) open spec fn retained(
@@ -289,6 +422,7 @@ impl FastHead {
                 && start.unwrap().switch.reopening.unwrap().during(
                     self.banks[bank].loc(), start.unwrap().invoked, start.unwrap().returned),
     {
+        reveal(FastHead::sampled);
         reveal(FastHead::probe);
         let h = event.1.point.hist();
         assert(h.contains_timestamp(event.0.at()));
@@ -327,6 +461,69 @@ impl FastHead {
         ||| missing(rows, self.banks[bank].loc(), h, opened, end)
     }
 
+    pub(in crate::pool::banked_lifo) proof fn record_loss(
+        self, bank: int, logs: Failures, event: Probe, initial: Failures, before: Ledger, after: Ledger,
+        entries: Readers, attempts: Seq<SwitchAttempt>,
+    ) -> (next: Failures)
+        requires
+            self.wf(), self.readers(entries), entries.1.is_none(),
+            0 <= bank < 2, self.failures(logs), seen(logs, event.0.view), retained_prefix(initial, logs),
+            self.probe(bank, event), follows(logs[bank], event.0), event.1.view.contains(event.0.view),
+            before.explains(logs), before.after(bank, (event.0, event.1, event.2), after),
+        ensures
+            self.failures(next), seen(next, event.1.view), follows(next[bank], event.1), retained_prefix(initial, next),
+            after.explains(next), next == logs.update(bank, logs[bank].push(event)),
+    {
+        let next = self.count_failed(bank, logs, event, initial);
+        before.extend(bank, event, logs, next, after);
+        let pending = ReaderHistory { entries, losses: next, attempts, ledger: after };
+        self.pending_loss(bank, event, pending);
+        next
+    }
+
+    /// At the failed comparison the caller has no final entry yet.
+    /// Any mismatch in this row has already happened.
+    pub(in crate::pool::banked_lifo) proof fn pending_loss(
+        self, bank: int, event: Probe, history: ReaderHistory,
+    )
+        requires
+            self.wf(), self.counted(history), history.entries.1.is_none(), 0 <= bank < 2,
+            history.losses[bank].len() > 0, history.losses[bank].last() == event,
+        ensures
+            history.ledger.rows[bank].last() == (event.0, event.1, event.2),
+            bank == 0 ==> 0 < history.ledger.totals.0 == history.losses[0].len(),
+            bank == 1 ==> 0 < history.ledger.totals.1 == history.losses[1].len(),
+            bank == 0 ==> history.ledger.totals.0 <= 2
+                || self.interference(0, event, None, seq![history.entries], 0),
+    {
+        reveal(Ledger::matching);
+        let log = history.losses[bank];
+        assert(history.ledger.rows[bank].len() == log.len());
+        assert(log[log.len()-1] == event);
+        if bank == 0 {
+            self.order_readers(history.entries);
+            self.bound_counts(0, log, log.len()-1, None, history, 0,
+                seq![history.entries], seq![0nat], Map::empty(), 1, 0);
+        }
+    }
+
+    proof fn observed_loss(self, history: ReaderHistory, bank: int, i: int)
+        requires self.counted(history), 0 <= bank < 2, 0 <= i < history.losses[bank].len(),
+        ensures ({
+            let event = history.losses[bank][i];
+            &&& self.probe(bank, event)
+            &&& self.banks[bank].first() + i <= event.0.at() < event.1.at()
+            &&& physical(event.1.point.hist(), self.banks[bank].first(), last_of(event.1.point, self.banks[bank].first()))
+            &&& event.1.point.hist().contains_timestamp(event.1.at())
+        }),
+    {
+        reveal(FastHead::ordered_counts);
+        assert(bank == 0 || bank == 1);
+        assert(self.ordered_counts(bank, history.losses[bank]));
+        assert(self.probe(bank, history.losses[bank][i]));
+        reveal(FastHead::probe);
+    }
+
     /// A prefix can stop at any failed strong comparison, including
     /// before the first return. Earlier failed entries on this bank
     /// consume distinct positions even across releases and reopens.
@@ -346,11 +543,9 @@ impl FastHead {
                 + 2 * ((width + returned.len()) * (cut + 1))
                 || self.interference(bank, log[i], start, rows, cut),
     {
-        assert(bank == 0 || bank == 1);
-        assert(self.ordered_counts(bank, log));
+        self.observed_loss(history, bank, i);
         let event = log[i];
         self.opening_floor(bank, event, start);
-        reveal(FastHead::probe);
         let h = event.1.point.hist();
         let gate = self.banks[bank];
         assert(h.contains_timestamp(event.1.at()));

@@ -2,7 +2,7 @@
 //! The invocation counted by each public dispatch receipt.
 
 use super::{Detached, Popped, Pushed, SlotCustody};
-use crate::pool::banked_lifo::banks::readers::{changed, missing, ordered, recorded, turnover};
+use crate::pool::banked_lifo::banks::readers::{changed, missing, recorded, turnover};
 use crate::pool::banked_lifo::cohort_admission::progress::no_delays;
 use crate::pool::banked_lifo::cohort_admission::proof::verus::execution::{
     Call, completed_pair, identify_event, omitted, outside_event, steps, vacancy,
@@ -236,11 +236,11 @@ pub(in crate::pool) proof fn account_startup(stack: BankedLifo, head: LifoHead, 
     turnover(Seq::empty(), Seq::empty(), Map::empty(), 0, gate.loc(), h, first, first, first, first, 0);
 }
 
-/// A single invocation is still pending at its last failed comparison.
-/// The proposed interval starts at the constructor's open bank zero.
+/// The last failed comparison precedes return. Its gate evidence ends
+/// there, while a mismatch can come from the whole completed invocation.
 pub(in crate::pool) closed spec fn initial_losses(head: LifoHead, popped: Popped) -> (nat, bool) {
     let log = popped.readers.losses[0];
-    (log.len(), log.len() > 0 && head.fast.interference(0, log.last(), None, seq![popped.readers.entries], 0))
+    (popped.readers.ledger.totals.0, log.len() > 0 && head.fast.interference(0, log.last(), None, seq![popped.readers.entries], 0))
 }
 
 pub(in crate::pool) closed spec fn reader_event(
@@ -293,13 +293,16 @@ proof fn identify_reader_event(head: LifoHead, popped: Popped) -> (event: (Optio
 }
 
 proof fn one_reader(head: LifoHead, popped: Popped)
-    requires head.fast.wf(), head.fast.failures(popped.readers.losses), head.fast.readers(popped.readers.entries),
+    requires head.fast.wf(), head.fast.counted(popped.readers),
     ensures initial_losses(head, popped).0 <= 2 || initial_losses(head, popped).1,
 {
     let log = popped.readers.losses[0];
     let row = popped.readers.entries;
+    reveal(crate::pool::banked_lifo::banks::counts::Ledger::matching);
+    assert(log.len() == popped.readers.ledger.totals.0);
+    assert(popped.readers.losses[1].len() == popped.readers.ledger.totals.1);
     if log.len() > 0 {
-        assert(ordered(row));
+        head.fast.order_readers(row);
         head.fast.bound_counts(0, log, log.len()-1, None, popped.readers, 0, seq![row], seq![0nat], Map::empty(), 1, 0);
     }
 }
