@@ -411,6 +411,7 @@ impl Call {
         &&& self.valid(stack) && self.head == head && !self.returned
         &&& self.current.is_none() && self.immediate.is_none()
         &&& self.admission.3.is_none() && self.installation.is_none()
+        &&& self.covers_trials(stack) && self.trials.len() == retries(self.attempts.0)
     }
 
     pub(in crate::pool::banked_lifo) open spec fn awaiting_epoch(self, stack: BankedLifo, slot: int) -> bool {
@@ -418,6 +419,7 @@ impl Call {
         &&& self.current.is_some() && self.current.unwrap().1.is_none() && self.current.unwrap().3.is_none()
         &&& slot == 2 * stack.capacity() + self.current.unwrap().2.1
         &&& self.admission.3.is_none() && self.installation.is_none()
+        &&& self.covers_trials(stack) && self.trials.len() == retries(self.attempts.0)
     }
 
     pub(in crate::pool::banked_lifo) proof fn reserve(
@@ -459,6 +461,8 @@ impl Call {
             pending.valid(stack), !pending.returned, pending.installation.is_none(),
             pending.current == Some((self.current.unwrap().0, epoch, self.current.unwrap().2, Some(scans))),
             pending.attempts == self.attempts,
+            pending.trials == self.trials, pending.covers_trials(stack),
+            pending.trials.len() == retries(pending.attempts.0),
             pending.epochs(vacancy(stack))[1] == scans,
             !omitted(stack, seq![pending]) ==> steps(stack, seq![pending]) <= retry_limit(1),
     {

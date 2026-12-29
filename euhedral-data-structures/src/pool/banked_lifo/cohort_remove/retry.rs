@@ -111,7 +111,7 @@ impl BankedLifo {
                             head.project_cohort_location();
                             let ghost trials = pins.report(self, captured);
                             let tracked outcome = CohortPop {
-                                trials,
+                                journal: pins, trials,
                                 admissions: (losses, observed, before, None), immediate: None, installed: None,
                                 attempts: super::super::cohort_admission::progress::no_delays(),
                                 empty: attempt.empty, custody: None, update: None,
@@ -134,7 +134,7 @@ impl BankedLifo {
                         proof_decl! {
                             let ghost trials = pins.report(self, captured.push(attempt.trial));
                             let tracked outcome = CohortPop {
-                                trials,
+                                journal: pins, trials,
                                 admissions: (losses, observed, before, attempt.admission_cas), immediate: None,
                                 installed: attempt.candidate, attempts: super::super::cohort_admission::progress::no_delays(),
                                 empty: None, custody: attempt.removed, update: attempt.update,
@@ -224,7 +224,7 @@ impl BankedLifo {
                         proof_decl! {
                             let ghost trials = pins.report(self, captured);
                             let tracked outcome = CohortPop {
-                                trials,
+                                journal: pins, trials,
                                 admissions, immediate, attempts: history, installed: attempt.candidate,
                                 empty: None, custody: attempt.removed, update: attempt.update,
                             };
@@ -250,7 +250,7 @@ impl BankedLifo {
             let ghost update = PopUpdate::Cursor(epoch_id, finished.cursor, finished.before_word, finished.after_word);
             let ghost trials = pins.report(self, captured);
             let tracked outcome = CohortPop {
-                trials,
+                journal: pins, trials,
                 admissions, immediate, attempts: history, installed: None,
                 empty: None, custody: Some(custody), update: Some(update),
             };

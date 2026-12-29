@@ -338,9 +338,10 @@ impl BankedLifo {
             let ghost entered = view@;
             let tracked validated;
         }
+        proof_decl! { let tracked mut recorded = super::super::pin::growth::PopJournal::new(self); }
         let pinned = {
             proof_with! { Tracked(&mut *view), Tracked(ready), Tracked(cohort), Tracked(initial), Tracked(None), Tracked(actor),
-            Tracked(raw), Ghost(link_ns), Ghost(available) => Tracked(validated) }
+            Tracked(raw), Ghost(link_ns), Ghost(available), Tracked(&mut recorded) => Tracked(validated) }
             self.pin(head, expected, id)
         };
         proof! {

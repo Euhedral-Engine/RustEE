@@ -33,11 +33,7 @@ impl<'a> PushAttempt<'a> {
     }
 
     pub(in crate::pool::banked_lifo) open spec fn row(self) -> TrialRow {
-        let item = if self.record_pin().is_some() {
-            let raw = self.record_pin().unwrap();
-            Some((self.pair.1, raw.history, raw.terminal, raw.failures, Some(raw.units.is_some())))
-        } else { None };
-        (self.trial().0, item)
+        (self.trial().0, observation(self.pair.1, self.record_pin()))
     }
 
     pub(in crate::pool::banked_lifo) proof fn check_row(
@@ -85,23 +81,27 @@ pub(in crate::pool::banked_lifo) open spec fn pending(history: PushHistory) -> S
 /// validation may have failed and released the pin before return.
 /// A pending comparison has no terminal outcome. A completed one
 /// reports whether it took a reference or confirmed a zero.
-pub(in crate::pool::banked_lifo) type Snapshot = (usize, PinHistory, PinUpdate, nat, Option<bool>);
+pub(in crate::pool::banked_lifo) type Snapshot = (usize, PinHistory, PinUpdate, nat, Option<bool>, Option<Publication>);
 pub(in crate::pool::banked_lifo) type TrialRow = (Option<Publication>, Option<Snapshot>);
 
 pub(in crate::pool::banked_lifo) open spec fn recorded(stack: &BankedLifo, item: Option<Snapshot>) -> bool {
-    item.is_some() ==> {
-        let (id, history, terminal, failures, positive) = item.unwrap();
-        let count = stack.records@[id as int].ref_count();
-        &&& stack.record_at(id)
-        &&& terminal.before.loc() == count.loc()
-        &&& positive.is_none() ==> failures > 0 && history.losses.last() == terminal
-        &&& positive == Some(false) ==> terminal.sampled(count.loc(), 0)
-        &&& positive == Some(true) ==> pays(count, terminal.after.hist(), terminal.event.load_timestamp+1,
-            false, seq![(None, Some(terminal))], 0)
-        &&& history.valid(count.history_id(), count.loc())
-        &&& history.counted(terminal.before.hist())
-        &&& history.windows.len() == failures
-    }
+    item.is_some() ==> confirms(stack, item.unwrap())
+}
+
+#[verifier::opaque]
+pub(in crate::pool::banked_lifo) open spec fn confirms(stack: &BankedLifo, snap: Snapshot) -> bool {
+    let (id, history, terminal, failures, positive, origin) = snap;
+    let count = stack.records@[id as int].ref_count();
+    &&& stack.record_at(id)
+    &&& terminal.before.loc() == count.loc()
+    &&& origin.is_some() == (positive == Some(true))
+    &&& positive.is_none() ==> failures > 0 && history.losses.last() == terminal
+    &&& positive == Some(false) ==> terminal.sampled(count.loc(), 0)
+    &&& positive == Some(true) ==> pays(count, terminal.after.hist(), terminal.event.load_timestamp+1,
+        false, seq![(None, Some(terminal))], 0)
+    &&& history.valid(count.history_id(), count.loc())
+    &&& history.counted(terminal.before.hist())
+    &&& history.windows.len() == failures
 }
 
 /// The row of an operation paused immediately after a failed pin CAS.
@@ -119,23 +119,31 @@ pub(in crate::pool::banked_lifo) proof fn interrupted(
             &&& history.losses.last() == step
         }),
     ensures
-        row == (None, Some((id, history, step, failures, None))),
+        row == (None, Some((id, history, step, failures, None, None))),
         recorded(stack, row.1),
         pop_losses(seq![row], 0) == failures,
         pop_trials(seq![row])[0] == (None, None),
 {
+    reveal(confirms);
     reveal(PinHistory::valid);
     let i = (failures - 1) as nat;
     assert(history.observations.dom().contains(i));
     let (before, after) = history.observations[i];
     assert(step.failed(before, after, stack.records@[id as int].ref_count().loc()));
-    (None, Some((id, history, step, failures, None)))
+    (None, Some((id, history, step, failures, None, None)))
+}
+
+pub(in crate::pool::banked_lifo) open spec fn origin(pin: RawRecordPin) -> Option<Publication> {
+    if pin.units.is_none() { None } else {
+        let units = pin.units.unwrap();
+        Some(((units.publication.instance_id(), units.birth), units.publication.value()))
+    }
 }
 
 pub(in crate::pool::banked_lifo) open spec fn observation(id: usize, pin: Option<RawRecordPin>) -> Option<Snapshot> {
     if pin.is_none() { None } else {
         let raw = pin.unwrap();
-        Some((id, raw.history, raw.terminal, raw.failures, Some(raw.units.is_some())))
+        Some((id, raw.history, raw.terminal, raw.failures, Some(raw.units.is_some()), origin(raw)))
     }
 }
 
@@ -151,12 +159,13 @@ pub(in crate::pool::banked_lifo) proof fn snapshot(
     ensures
         recorded(stack, item), item == observation(id, pin), item.is_some() == pin.is_some(),
         item.is_some() ==> item.unwrap() ==
-            (id, pin.unwrap().history, pin.unwrap().terminal, pin.unwrap().failures, Some(pin.unwrap().units.is_some())),
+            (id, pin.unwrap().history, pin.unwrap().terminal, pin.unwrap().failures, Some(pin.unwrap().units.is_some()), origin(pin.unwrap())),
 {
+    reveal(confirms);
     if pin.is_some() {
         let raw = pin.unwrap();
         if raw.units.is_some() { incremented(raw, invoked); }
-        Some((id, raw.history, raw.terminal, raw.failures, Some(raw.units.is_some())))
+        Some((id, raw.history, raw.terminal, raw.failures, Some(raw.units.is_some()), origin(raw)))
     } else { None }
 }
 
@@ -181,28 +190,54 @@ pub(in crate::pool::banked_lifo) proof fn append_pending(
     }
 }
 
+/// The pin and proposal operations fill the pending row at their
+/// physical source. A retry may only report that same pair.
 pub(in crate::pool::banked_lifo) tracked struct PopJournal {
     pub ghost rows: Seq<TrialRow>,
+    pub ghost pending: TrialRow,
 }
 
 impl PopJournal {
     pub(in crate::pool::banked_lifo) open spec fn matches(self, stack: &BankedLifo, rows: Seq<TrialRow>) -> bool {
-        self.rows == rows && records(stack, rows)
+        self.rows == rows && records(stack, rows) && self.pending == (None, None)
     }
 
     pub(in crate::pool::banked_lifo) proof fn new(stack: &BankedLifo) -> (tracked out: Self)
         ensures out.matches(stack, Seq::empty()),
     {
         reveal(all_records);
-        PopJournal { rows: Seq::empty() }
+        PopJournal { rows: Seq::empty(), pending: (None, None) }
+    }
+
+    pub(in crate::pool::banked_lifo) proof fn pinned(
+        tracked &mut self, id: usize, raw: RawRecordPin,
+    )
+        requires old(self).pending.1.is_none(),
+        ensures
+            final(self).rows == old(self).rows,
+            final(self).pending == (old(self).pending.0, observation(id, Some(raw))),
+    {
+        self.pending = (self.pending.0, observation(id, Some(raw)));
+    }
+
+    pub(in crate::pool::banked_lifo) proof fn published(
+        tracked &mut self, proposal: Publication,
+    )
+        requires old(self).pending.0.is_none(),
+        ensures
+            final(self).rows == old(self).rows,
+            final(self).pending == (Some(proposal), old(self).pending.1),
+    {
+        self.pending = (Some(proposal), self.pending.1);
     }
 
     pub(in crate::pool::banked_lifo) proof fn append(tracked &mut self, stack: &BankedLifo, item: TrialRow)
-        requires records(stack, old(self).rows), recorded(stack, item.1),
+        requires records(stack, old(self).rows), recorded(stack, item.1), item == old(self).pending,
         ensures final(self).matches(stack, old(self).rows.push(item)),
     {
         append_pending(stack, self.rows, item);
         self.rows = self.rows.push(item);
+        self.pending = (None, None);
     }
 
     pub(in crate::pool::banked_lifo) proof fn report(self, stack: &BankedLifo, rows: Seq<TrialRow>) -> (items: Seq<TrialRow>)
@@ -230,7 +265,7 @@ pub(in crate::pool::banked_lifo) open spec fn pop_outside(
     stack: &BankedLifo, rows: Seq<TrialRow>, index: nat, event: (bool, nat),
 ) -> bool {
     let item = rows[index as int].1;
-    let (id, _, step, _, _) = item.unwrap();
+    let (id, _, step, _, _, _) = item.unwrap();
     &&& index < rows.len() && item.is_some()
     &&& omitted(stack.records@[id as int].ref_count(), step.before.hist(), pop_trials(rows), event)
 }
@@ -245,13 +280,14 @@ pub(in crate::pool::banked_lifo) proof fn pop_limit(
         pop_losses(rows, index) <= (stack.capacity() + 3) * rows.len() || outside.is_some(),
         index >= rows.len() ==> pop_losses(rows, index) == 0 && outside.is_none(),
 {
+    reveal(confirms);
     reveal(all_records);
     let item = rows[index as int].1;
     if index >= rows.len() || item.is_none() {
         assert forall|e: (bool, nat)| !(#[trigger] pop_outside(stack, rows, index, e)) by {}
         return None;
     }
-    let (id, history, step, losses, _) = item.unwrap();
+    let (id, history, step, losses, _, _) = item.unwrap();
     assert(recorded(stack, item));
     stack.project_record_at(id);
     let count = stack.records@[id as int].ref_count();

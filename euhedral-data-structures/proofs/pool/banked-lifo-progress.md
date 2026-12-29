@@ -306,6 +306,14 @@ same counter. One row cannot pay for two different rises of one
 kind in that history. A paused owner keeps its reference and the
 bound needs no eventual release.
 
+A push waiting for a new epoch still reports every prior proposal
+in retry order. On a pop the pin and publication steps record their
+own observations before the caller reports the attempt. The last
+proposal of a successful root removal must match the identity and
+publication installed by its winning comparison. Immediate removal
+uses an existing reference. A retained retry that replaces a record
+must report its successful pin on that record.
+
 [Across calls](../../src/pool/banked_lifo/pin/proof/verus/aggregate.rs),
 let `P` be the number of supplied proposal rows. A cohort push
 contributes its retries and its winning or pending row. Pop can also

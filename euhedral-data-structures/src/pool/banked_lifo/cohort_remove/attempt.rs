@@ -106,7 +106,7 @@ impl BankedLifo {
             Tracked(access): Tracked<&mut RosterAccess>, Tracked(pins): Tracked<&mut PopJournal>
             -> outcome: Tracked<AdmitOutcome<'a>>
         requires
-            growth::records(self, old(pins).rows),
+            old(pins).matches(self, old(pins).rows),
             self.cohort_pop_ready(head, *ready, *cohort, *mark, *roster, link_ns, old(view)@),
             old(access).valid(), old(access).id() == self.slot_actor_id(),
         ensures
@@ -130,6 +130,7 @@ impl BankedLifo {
                     &&& outcome@.empty.is_none() && outcome@.removed.is_none() && outcome@.retained.is_none()
                 },
                 AdmitStep::Removed(slot) => {
+                    &&& outcome@.update.unwrap().winner(outcome@.trial, false)
                     &&& final(pins).matches(self, old(pins).rows.push(outcome@.trial))
                     &&& outcome@.candidate.is_some() && self.reserved_candidate(outcome@.candidate.unwrap())
                     &&& outcome@.update.unwrap().comparison().is_some()
@@ -326,7 +327,7 @@ impl BankedLifo {
             let removed = {
                 proof_with! { Tracked(&mut *view), Tracked(ready), Tracked(mark), Tracked(&following),
                 Tracked((ticket, handle)), Tracked(None), Tracked(counter), Tracked(commit),
-                Ghost(None), Tracked(actor), Tracked(roster), Ghost(link_ns), Tracked(None) => Tracked(removal) }
+                Ghost(None), Tracked(actor), Tracked(roster), Ghost(link_ns), Tracked(None), Tracked(&mut *pins) => Tracked(removal) }
                 self.remove_pinned(head, claimed_word, available - 1, id, epoch_id)
             };
             proof! {
@@ -356,6 +357,7 @@ impl BankedLifo {
                 proof_decl! {
                     let ghost update = PopUpdate::Root(removal.comparison.unwrap(),
                         removal.compared.unwrap().0, removal.compared.unwrap().1);
+                    update.confirm(trial, false, following.value());
                     let tracked custody = (removal.owner.tracked_unwrap(), moved, idle);
                     let tracked outcome = AdmitOutcome { trial, admission_cas, candidate, loss: None, empty: None, removed: Some(custody), update: Some(update), retained: None };
                 }
@@ -465,7 +467,7 @@ impl BankedLifo {
             Ghost(link_ns): Ghost<int>, Tracked(prefix): Tracked<&Flights>, Tracked(pins): Tracked<&mut PopJournal>
             -> outcome: Tracked<RetryOutcome<'a>>
         requires
-            growth::records(self, old(pins).rows),
+            old(pins).matches(self, old(pins).rows),
             self.cohort_pop_ready(head, *ready, *cohort, *mark, *roster, link_ns, old(view)@),
             state.valid(self, head, epoch_id, old(view)@), self.ordered_prefix(head, *prefix),
         ensures
@@ -485,6 +487,7 @@ impl BankedLifo {
                     &&& outcome@.retained.unwrap().cursor_visible(final(view)@)
                 },
                 RetryStep::Removed(slot) => {
+                    &&& outcome@.update.unwrap().winner(outcome@.trial, true)
                     &&& outcome@.candidate.is_some() && self.reserved_candidate(outcome@.candidate.unwrap())
                     &&& outcome@.update.unwrap().comparison().is_some()
                     &&& outcome@.removed.is_some()
@@ -550,14 +553,14 @@ impl BankedLifo {
         }
         let pinned = {
             proof_with! { Tracked(&mut *view), Tracked(ready), Tracked(cohort), Tracked(&initial),
-            Tracked(Some(&floor)), Tracked(&actor), Tracked(idle), Ghost(link_ns), Ghost(available) => Tracked(confirmed) }
+            Tracked(Some(&floor)), Tracked(&actor), Tracked(idle), Ghost(link_ns), Ghost(available), Tracked(&mut *pins) => Tracked(confirmed) }
             self.pin(head, expected, id)
         };
         proof_decl! {
             // The journal takes the physical pin. Its checked projection
             // is returned separately through the retry outcome.
-            let ghost actual = growth::observation(id, confirmed.raw);
-            let ghost seen = growth::snapshot(self, id, confirmed.raw, sampled_at);
+            let ghost actual = pins.pending.1;
+            let ghost seen = growth::observation(id, confirmed.raw);
         }
         if !pinned {
             proof_decl! {
@@ -744,7 +747,7 @@ impl BankedLifo {
         let removed = {
             proof_with! { Tracked(&mut *view), Tracked(ready), Tracked(mark), Tracked(&sample_val.message),
             Tracked(pop), Tracked(raw_units_opt), Tracked(counter), Tracked(commit),
-            Ghost(raw_actor), Tracked(actor), Tracked(roster), Ghost(link_ns), Tracked(previous.1) => Tracked(removal) }
+            Ghost(raw_actor), Tracked(actor), Tracked(roster), Ghost(link_ns), Tracked(previous.1), Tracked(&mut *pins) => Tracked(removal) }
             self.remove_pinned(head, expected, available, id, epoch_id)
         };
         if let Some(top) = removed {
@@ -784,6 +787,7 @@ impl BankedLifo {
                 owner.point.get_timestamp_monotonic(view@, removed_at);
                 owner.preserve_attachment(self.attachment(), top as nat, head.actor_ordinal(), removed_at, view@);
                 let ghost trial = (removal.proposed, seen);
+                update.confirm(trial, true, read.message.value());
                 pins.append(self, (removal.proposed, actual));
                 let tracked outcome = RetryOutcome { trial, candidate, delay: None, removed: Some((owner, returning, returned_idle)), update: Some(update), retained: None };
             }

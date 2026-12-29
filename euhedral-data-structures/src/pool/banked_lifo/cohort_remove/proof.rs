@@ -142,6 +142,53 @@ pub(in crate::pool::banked_lifo) ghost enum PopUpdate {
 }
 
 impl PopUpdate {
+    /// Immediate removal uses the member's existing reference. A retained
+    /// retry takes a fresh pin on the record it displaces, if any.
+    #[verifier::opaque]
+    pub(in crate::pool::banked_lifo) open spec fn winner(self, row: TrialRow, retained: bool) -> bool {
+        let comparison = self.comparison().unwrap().0;
+        let (prior, next) = comparison.roots.unwrap();
+        &&& self.comparison().is_some() && comparison.roots.is_some()
+        &&& row.0.is_some()
+        &&& next.value().identity == Some(row.0.unwrap().0)
+        &&& next.value().publication == Some(row.0.unwrap().1)
+        &&& row.1.is_some() == (retained && prior.value().identity.is_some())
+        &&& row.1.is_some() ==> {
+            let snapshot = row.1.unwrap();
+            &&& snapshot.4 == Some(true)
+            &&& snapshot.5 == Some((prior.value().identity.unwrap(), prior.value().publication.unwrap()))
+            &&& prior.value().publication.is_some()
+            &&& prior.value().publication.unwrap().binding.key.index == snapshot.0
+        }
+    }
+
+    pub(super) proof fn confirm(
+        self, row: TrialRow, retained: bool, observed: CohortMessage,
+    )
+        requires
+            self.comparison().is_some(),
+            ({
+                let cas = self.comparison().unwrap().0;
+                let (prior, next) = cas.roots.unwrap();
+                &&& cas.roots.is_some()
+                &&& row.0.is_some()
+                &&& next.value().identity == Some(row.0.unwrap().0)
+                &&& next.value().publication == Some(row.0.unwrap().1)
+                &&& prior.value().identity == observed.identity
+                &&& prior.value().publication == observed.publication
+            }),
+            row.1.is_some() == (retained && observed.identity.is_some()),
+            row.1.is_some() ==> {
+                let pin = row.1.unwrap();
+                &&& pin.4 == Some(true) && observed.publication.is_some()
+                &&& pin.5 == Some((observed.identity.unwrap(), observed.publication.unwrap()))
+                &&& observed.publication.unwrap().binding.key.index == pin.0
+            },
+        ensures self.winner(row, retained),
+    {
+        reveal(PopUpdate::winner);
+    }
+
     pub(in crate::pool::banked_lifo) open spec fn comparison(self) -> Option<Success> {
         match self {
             Self::Root(cas, entered, returned) => Some((cas, entered, returned)),
@@ -212,6 +259,7 @@ pub(super) tracked struct RetryOutcome<'a> {
 }
 
 pub(in crate::pool::banked_lifo) tracked struct CohortPop {
+    pub ghost journal: growth::PopJournal,
     pub ghost trials: Seq<TrialRow>,
     pub ghost admissions: Admissions,
     pub ghost immediate: Option<Candidate>,
@@ -226,7 +274,8 @@ impl CohortPop {
     pub(in crate::pool::banked_lifo) open spec fn progress(self, lifo: &BankedLifo, head: &LifoHead) -> bool {
         let won = self.update.is_some() && self.update.unwrap().comparison().is_some();
         let retries = super::super::cohort_admission::progress::retries(self.attempts.0);
-        &&& growth::records(lifo, self.trials)
+        &&& self.journal.matches(lifo, self.trials)
+        &&& won ==> self.update.unwrap().winner(self.trials.last(), self.trials.len() > 1)
         &&& if self.update.is_none() {
             self.trials.len() == 0
         } else {
