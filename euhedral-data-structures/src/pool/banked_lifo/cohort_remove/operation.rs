@@ -120,7 +120,8 @@ impl BankedLifo {
     #[verus_verify(rlimit(25))]
     #[verus_verify(spinoff_prover)]
     #[verus_spec(slot =>
-        with Tracked(view): Tracked<&mut ViewSeen>, Tracked(ready): Tracked<&BankedReady>,
+        with Tracked(grant): Tracked<&mut crate::pool::banked_lifo::trusted::slot_actors::RecordGrant>,
+            Tracked(view): Tracked<&mut ViewSeen>, Tracked(ready): Tracked<&BankedReady>,
             Tracked(mark): Tracked<&MarkObservation>, Tracked(observed): Tracked<&CohortRoots::messages>,
             Tracked(member): Tracked<BackedPop>, Tracked(raw): Tracked<Option<ReferenceUnits>>,
             Tracked(counter): Tracked<Option<&ReferenceCount>>, Tracked(commit): Tracked<Option<&DebtCommitted>>,
@@ -130,6 +131,7 @@ impl BankedLifo {
             Tracked(journal): Tracked<&mut crate::pool::banked_lifo::pin::growth::PopJournal>
             -> receipt: Tracked<CohortRemoval>
         requires
+            old(grant).instance_id() == self.slot_actor_id(), old(grant).count() == 1,
             old(journal).pending.0.is_none(),
             head.uses(self, link_ns), self.record_allocation_shape(), self.owns_debt_registry(),
             previous_scan.is_some() ==> previous_scan.unwrap().instance_id() == self.free_records.inventory_id(),
@@ -190,6 +192,8 @@ impl BankedLifo {
                 }
             },
         ensures
+            final(grant).instance_id() == self.slot_actor_id(),
+            final(grant).count() == if receipt@.miss.is_some() { 1nat } else { 0nat },
             {
                 let root = observed.value();
                 let subject = if root.publication.is_some() { Some((root.identity.unwrap(), root.publication.unwrap())) }
@@ -478,7 +482,7 @@ impl BankedLifo {
             let tracked prepared;
         }
         let proposal = {
-            proof_with! { Tracked(&mut *view), Tracked(ready), Tracked(&origin), Ghost(head), Ghost(link_ns), Ghost(tip), Ghost(id), Tracked(source), Tracked(snapshot.2), Tracked(Some(current_floor)) => Tracked(prepared) }
+            proof_with! { Tracked(&mut *grant), Tracked(&mut *view), Tracked(ready), Tracked(&origin), Ghost(head), Ghost(link_ns), Ghost(tip), Ghost(id), Tracked(source), Tracked(snapshot.2), Tracked(Some(current_floor)) => Tracked(prepared) }
             self.propose_removal(top, available, epoch)
         };
         proof_decl! {

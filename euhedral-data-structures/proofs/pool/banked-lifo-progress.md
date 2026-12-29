@@ -389,6 +389,14 @@ is at most the revision sampled under the word permission. A terminal
 miss still covers the retries. A winning claim strictly exceeds their
 count because it includes the winning edit.
 
+For the record bitmap, each of the two retry paths also checks the
+actual sampled revision against the grants held by that inventory.
+The word can retry at most `2*N*(5*C + 3 + 4*N)` times by the last
+checked loss, including when the worker never returns. The count and
+its catalog totals travel with the last physical conflict through
+the rest of that word's scan. Epoch allocations still use the
+complete-history argument below.
+
 Apply the [invocation bound](../../src/pool/banked_lifo/cohort_admission/proof/verus/execution.rs)
 to each prefix with `n = W + d`. Even a worker waiting inside a scan can
 spend at most `2*R` retries on that word unless there is an unmatched
@@ -556,9 +564,12 @@ responses without a separate startup parameter.
 
 ## Cohort losses on one worker
 
-Each successful push, admission, drain, removal or clear changes the
-encoded pair of count and record identity. An observation that writes
-the same word also preserves the root identity and publication.
+A successful cohort root comparison for push, admission, drain, removal
+or clear changes the encoded pair of available count and record index.
+An empty drain and a pop returning an item from a detached chain can
+finish without changing this word. A separate publication identity
+distinguishes reuse of an index. An observation that writes the same
+word preserves the root identity and publication.
 The [loss count](../../src/pool/banked_lifo/tagged/cohort/sample/proof/verus/mod.rs)
 checks the point history against the published messages at each
 timestamp. This includes reuse of a record position. An interval
@@ -573,12 +584,42 @@ losses charged to the cohort word. A newly failed push can pause
 before the next prefix check. The completed push includes all losses
 in the prefix checked before its final attempt.
 
+## Record reservations and responses
+
+[Dispatch](../../src/pool/banked_lifo/verus/slot_actors.rs) assigns one
+allocation position to each invocation entering the stack. The position
+starts at zero and can advance once per attempted reservation. A retained
+pop can already have spent one position immediately after its admission.
+A bitmap miss inside a retry loop returns the grant before the
+next attempt. Every retry that retains a charge must account for a distinct
+cohort change. A pending or final attempt needs one more position.
+
+Let `N = W + d`. Each worker can therefore use at most `5*C + 3 + 4*N`
+positions. Each [successful record claim](../../src/pool/banked_lifo/free_ids/verus/inventory/proposal_operations.rs)
+moves one grant into the inventory. A worker paused before its comparison
+can hold a grant without yet adding a claim. A miss can return that grant,
+but a successful claim leaves it with the inventory even after rejection,
+removal and reuse. The inventory starts empty. Its revision plus the
+number of occupied positions equals twice the number of claims. Hence
+the revision is at most `2*N*(5*C + 3 + 4*N)`.
+
+The [prefix check](../../src/pool/banked_lifo/cohort_admission/proof/verus/progress.rs)
+reads the roster under the cohort guard. If earlier retries include
+bitmap misses, it checks their final sample against the current inventory
+and reads the roster again there. The earlier entry and startup counts
+cannot exceed the corresponding later counts. Both the root losses
+and the disjoint scan intervals therefore fit the bound at that last
+read. No caller-supplied record history is required.
+
 A [free-index push](../../src/pool/free_index_stack.rs) that uses
-the cohort exposes the catalog totals observed at that last check.
-The check precedes the successful comparison. A bound on all attempts
-also includes the final attempt, records held at the first miss and
-twice the record reservations between the first and last miss.
-Those bitmap terms still depend on the reservation history.
+the cohort exposes those totals before its successful attempt. Its
+attempt count is at most `5*C + 2 + 4*N + 2*N*(5*C + 3 + 4*N)`.
+For example, at capacity 70, with at most two pending calls, more
+than 4,102 attempts imply more than three responses by the read.
+The retained pop checks the same bound before each retry attempt.
+Its earlier admission loop has a separate root-loss bound. These
+bounds apply to one worker at a time. Several workers can all lose
+to a single successful comparison.
 
 ## From changing words to completed operations
 

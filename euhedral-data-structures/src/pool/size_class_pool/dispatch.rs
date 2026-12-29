@@ -2,7 +2,9 @@
 //! Verified public operations for `SizeClassPool`: construction, push, pop, and drain.
 
 #[cfg(verus_keep_ghost)]
-use crate::pool::banked_lifo::dispatch::progress::{Invocation, InvocationRight, Operation};
+use crate::pool::banked_lifo::dispatch::progress::{
+    Invocation, InvocationRight, Operation, RecordCounter,
+};
 #[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::thread_view::{ThreadView, ViewSeen};
 #[cfg(verus_keep_ghost)]
@@ -48,7 +50,7 @@ impl<const CLASSES: usize> SizeClassPool<CLASSES> {
     pub(super) proof fn authorize_checkout(
         tracked &self, idx: u32, view: ThreadView, tracked invocation: InvocationRight,
         tracked claimed: SlotCheckout, class: usize, request: nat,
-    ) -> (tracked paid: (InvocationRight, SlotCheckout))
+    ) -> (tracked paid: (InvocationRight, SlotCheckout, RecordCounter))
         requires
             self.slots.slot_actor_id() == self.lifo.slot_actor_id(),
             self.slots.acquired(idx, claimed, view),
@@ -59,10 +61,11 @@ impl<const CLASSES: usize> SizeClassPool<CLASSES> {
             paid.0.value() == invocation.value().authorized(idx),
             self.slots.checked_out(idx, paid.1, view),
             paid.1.lease == claimed.lease, paid.1.link == claimed.link,
+            paid.2.valid(invocation.instance_id()), paid.2.index() == invocation.key(), paid.2.used() == 0,
     {
         let tracked SlotCheckout { lease, link, actors } = claimed;
-        let tracked (launched, actor) = invocation.authorize_push(self.lifo.slot_actor_catalog(), actors.actor, idx);
-        (launched, SlotCheckout { lease, link, actors: SlotActors { actor, raw: actors.raw } })
+        let tracked (launched, actor, counter) = invocation.authorize_push(self.lifo.slot_actor_catalog(), actors.actor, idx);
+        (launched, SlotCheckout { lease, link, actors: SlotActors { actor, raw: actors.raw } }, counter)
     }
 
     /// Location of the class's physical rollover word.
@@ -313,7 +316,7 @@ impl<const CLASSES: usize> SizeClassPool<CLASSES> {
         proof_decl! {
             let ghost mid_view = view@;
             self.carry_ready(max_entries, base, before_view, mid_view, *startup);
-            let tracked (launched, checkout) = self.authorize_checkout(
+            let tracked (launched, checkout, counter) = self.authorize_checkout(
                 idx, mid_view, invocation, admission.checkout.tracked_unwrap(), class, request,
             );
             let tracked credit = admission.receipt;
@@ -326,7 +329,7 @@ impl<const CLASSES: usize> SizeClassPool<CLASSES> {
         {
             proof_with! {
                 Ghost(max_entries), Ghost(base), Tracked(&mut *view), Tracked(startup),
-                Tracked(&mut *access), Tracked(checkout), Tracked(&launched) => Tracked(pub_rec)
+                Tracked(&mut *access), Tracked(checkout), Tracked(&launched), Tracked(counter) => Tracked(pub_rec)
             }
             self.publish(class, idx, value);
         }
@@ -355,13 +358,15 @@ impl<const CLASSES: usize> SizeClassPool<CLASSES> {
             Tracked(view): Tracked<&mut ViewSeen>,
             Tracked(startup): Tracked<&SizeClassPoolInitial>,
             Tracked(access): Tracked<&mut SizeClassPoolAccess>,
-            Tracked(checkout): Tracked<SlotCheckout>, Tracked(active): Tracked<&InvocationRight>
+            Tracked(checkout): Tracked<SlotCheckout>, Tracked(active): Tracked<&InvocationRight>,
+            Tracked(counter): Tracked<RecordCounter>
             -> pub_rec: Tracked<ValuePublication>
         requires
             class < CLASSES,
             self.ready(max_entries, base, old(view)@, *startup),
             self.slots.checked_out(idx, checkout, old(view)@),
             active.instance_id() == self.slot_actor_id(), active.value().result.is_none(),
+            counter.valid(self.slot_actor_id()), counter.index() == active.key(), counter.used() == 0,
             active.value().banked, active.value().slot == Some(idx),
             old(access).valid(),
             old(access).vault_id() == self.vault_id(),
@@ -426,7 +431,7 @@ impl<const CLASSES: usize> SizeClassPool<CLASSES> {
                 Tracked(&mut *view), Ghost(class_link_namespace(base)),
                 Ghost(startup.head_view(class as nat)), Tracked(startup.borrow_banked()),
                 Tracked(startup.borrow_actor_census()), Tracked(held),
-                Tracked(&mut roster_access) => Tracked(pushed)
+                Tracked(&mut roster_access), Tracked(counter) => Tracked(pushed)
             }
             self.lifo.push(head, idx);
         }
@@ -545,7 +550,7 @@ impl<const CLASSES: usize> SizeClassPool<CLASSES> {
             };
         };
         proof_decl! {
-            let tracked launched = invocation.launch(calls);
+            let tracked (launched, counter) = invocation.launch(calls);
             let ghost before_view = view@;
             let ghost initial_access = *access;
             self.project_ready_class(max_entries, base, before_view, *startup, class as nat);
@@ -561,7 +566,7 @@ impl<const CLASSES: usize> SizeClassPool<CLASSES> {
             proof_with! {
                 Tracked(&mut *view), Ghost(class_link_namespace(base)),
                 Ghost(startup.head_view(class as nat)), Tracked(startup.borrow_banked()),
-                Tracked(startup.borrow_actor_census()), Tracked(&mut roster_access) => Tracked(popped)
+                Tracked(startup.borrow_actor_census()), Tracked(&mut roster_access), Tracked(counter) => Tracked(popped)
             }
             self.lifo.pop(head)
         };
@@ -725,7 +730,7 @@ impl<const CLASSES: usize> SizeClassPool<CLASSES> {
             };
         };
         proof_decl! {
-            let tracked launched = invocation.launch(calls);
+            let tracked (launched, _) = invocation.launch(calls);
             let ghost before_view = view@;
             let ghost initial_access = *access;
             self.project_ready_class(max_entries, base, before_view, *startup, class as nat);

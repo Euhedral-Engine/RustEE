@@ -1,14 +1,19 @@
 // verus: proven
 //! Physical value changes that drive retries on one bitmap word.
 
+use crate::pool::banked_lifo::trusted::Inventory;
 use crate::pool::banked_lifo::trusted::id_model::{changes, word_ids};
 use crate::pool::banked_lifo::trusted::inventory::bitmap_inventory;
+use crate::pool::banked_lifo::trusted::slot_actors::{
+    PaidActor, SlotActorCatalog, TransferCounts, claim_limit,
+};
 use crate::pool::trusted::history::contiguous;
 use euhedral_weak_memory::atomic_weak::{
     AtomicHistory, AtomicPointsTo, group_view_history, load_timestamp_in_view,
 };
 use euhedral_weak_memory::thread_view::ThreadView;
 use vstd::cell::CellId;
+use vstd::invariant::OpenInvariantCredit;
 use vstd::prelude::*;
 use vstd::tokens::InstanceId;
 
@@ -20,7 +25,7 @@ pub(in crate::pool::banked_lifo) tracked struct ObservedWord {
     pub tracked sample: word_ids::samples,
     pub ghost point: AtomicPointsTo<u64>,
     pub ghost view: ThreadView,
-    pub ghost snapshot: Option<bitmap_inventory::samples>,
+    pub tracked snapshot: Option<bitmap_inventory::samples>,
 }
 
 impl ObservedWord {
@@ -108,6 +113,38 @@ impl WordConflict {
     ) -> bool {
         forall|cutoff: nat| #[trigger] unchanged_after(self.point.hist(), cutoff) ==>
             initial + retries <= cutoff
+    }
+
+    pub(in crate::pool::banked_lifo) open spec fn funded(
+        self, sponsor: Option<PaidActor>, observed: Option<TransferCounts>, retries: nat,
+    ) -> bool {
+        &&& observed.is_some() == sponsor.is_some()
+        &&& observed.is_some() ==> {
+            let calls = observed.unwrap();
+            let n = calls.unfinished + calls.returned;
+            &&& calls.bounded()
+            &&& retries <= self.observed.key() <= 2 * n * claim_limit(sponsor.unwrap().2.capacity(), n)
+        }
+    }
+
+    /// Check each failed iteration before the next read. All losses
+    /// in this worker's prefix occupy disjoint physical intervals.
+    pub(in crate::pool::banked_lifo) proof fn bound_worker(
+        self, tracked measured: &ObservedWord, tracked inventory: &Inventory,
+        tracked catalog: &SlotActorCatalog, retries: nat, tracked credit: OpenInvariantCredit,
+    ) -> (counts: TransferCounts)
+        requires
+            inventory.valid(), inventory.proposal_registry().is_some(),
+            inventory.proposal_registry().unwrap().0 == catalog.id(),
+            measured.snapshot == Some(self.observed), self.charged(inventory.id(), retries), retries > 0,
+        ensures
+            counts.bounded(),
+            retries <= self.observed.key() <= 2 * counts.entered * claim_limit(catalog.capacity(), counts.entered),
+            retries <= 2 * (counts.unfinished + counts.returned) * claim_limit(catalog.capacity(), counts.entered),
+        opens_invariants [inventory.namespace()]
+    {
+        let tracked prior = catalog.inspect().1.get();
+        inventory.funded_sample(credit, measured.snapshot.tracked_borrow(), catalog, &prior)
     }
 
     pub(in crate::pool::banked_lifo) proof fn bound_prefix(self, initial: nat, retries: nat)

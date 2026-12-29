@@ -24,12 +24,14 @@ broadcast use group_thread_view_axioms;
 #[verus_verify]
 impl BankedLifo {
     #[verus_spec(result =>
-        with Tracked(view): Tracked<&mut ViewSeen>, Tracked(ready): Tracked<&BankedReady>,
+        with Tracked(counter): Tracked<super::super::trusted::slot_actors::RecordCounter>,
+            Tracked(view): Tracked<&mut ViewSeen>, Tracked(ready): Tracked<&BankedReady>,
             Tracked(cohort): Tracked<&CohortReady>, Tracked(mark): Tracked<&MarkObservation>,
             Tracked(roster): Tracked<&RosterInvariant>, Ghost(link_ns): Ghost<int>,
             Tracked(access): Tracked<&mut RosterAccess>
             -> outcome: Tracked<CohortPop>
         requires
+            counter.valid(self.slot_actor_id()), counter.used() == 0,
             self.cohort_pop_ready(head, *ready, *cohort, *mark, *roster, link_ns, old(view)@),
             old(access).valid(), old(access).id() == self.slot_actor_id(),
         ensures
@@ -60,6 +62,7 @@ impl BankedLifo {
     #[cfg_attr(verus_keep_ghost, verifier::exec_allows_no_decreases_clause)]
     pub(in crate::pool::banked_lifo) fn pop_cohort(&self, head: &LifoHead) -> Option<u32> {
         proof_decl! {
+            let tracked mut cursor = counter;
             let ghost entered = view@;
             let tracked mut pins = super::super::pin::growth::PopJournal::new(self);
             let ghost mut captured = Seq::empty();
@@ -82,10 +85,12 @@ impl BankedLifo {
                 self.cohort_pop_ready(head, *ready, *cohort, *mark, *roster, link_ns, view@),
             invariant_except_break
                 captured.len() == 0,
+                cursor.valid(self.slot_actor_id()), cursor.index() == counter.index(), cursor.used() == 0,
                 *access == *old(access),
                 access.valid(), access.id() == self.slot_actor_id(),
             ensures
                 pins.matches(self, captured), captured.len() == 1,
+                cursor.valid(self.slot_actor_id()), cursor.index() == counter.index(), cursor.used() <= 1,
                 head.has_admission(admissions, true),
                 immediate.is_some() ==> self.reserved_candidate(immediate.unwrap()),
                 retained_opt.is_some() && retained_opt.unwrap().valid(self, head, epoch_id, view@),
@@ -98,7 +103,7 @@ impl BankedLifo {
                 let tracked attempt;
             }
             let step = {
-                proof_with! { Tracked(&mut *view), Tracked(ready), Tracked(cohort), Tracked(mark),
+                proof_with! { Tracked(&mut cursor), Tracked(&mut *view), Tracked(ready), Tracked(cohort), Tracked(mark),
                 Tracked(roster), Ghost(link_ns), Tracked(&mut *access), Tracked(&mut pins) => Tracked(attempt) }
                 self.try_admit_pop(head)
             };
@@ -179,6 +184,7 @@ impl BankedLifo {
                 pins.matches(self, captured), captured.len() == attempts + 1,
                 state.valid(self, head, epoch_id, view@),
                 self.ordered_prefix(head, prefix),
+                cursor.valid(self.slot_actor_id()), cursor.index() == counter.index(), cursor.used() <= prefix.0.len() + 1,
                 super::super::cohort_admission::progress::retries(prefix) == attempts,
             ensures
                 pins.matches(self, captured), captured.len() == attempts + 2,
@@ -192,7 +198,7 @@ impl BankedLifo {
                 let tracked attempt;
             }
             let step = {
-                proof_with! { Tracked(&mut *view), Tracked(ready), Tracked(cohort), Tracked(mark),
+                proof_with! { Tracked(&mut cursor), Tracked(&mut *view), Tracked(ready), Tracked(cohort), Tracked(mark),
                 Tracked(roster), Tracked(state), Ghost(link_ns), Tracked(&prefix), Tracked(&mut pins) => Tracked(attempt) }
                 self.try_retry_pop(head, epoch_id)
             };

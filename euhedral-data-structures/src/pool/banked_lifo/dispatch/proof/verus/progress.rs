@@ -24,7 +24,7 @@ use crate::pool::banked_lifo::trusted::chain::OwnedChain;
 use crate::pool::banked_lifo::trusted::root_records::CohortPin;
 pub use crate::pool::banked_lifo::trusted::slot_actors::TransferCounts;
 pub(in crate::pool) use crate::pool::banked_lifo::trusted::slot_actors::{
-    Invocation, Operation, slot_actors::invocations as InvocationRight,
+    Invocation, Operation, RecordCounter, slot_actors::invocations as InvocationRight,
     slot_actors::observations as TransferSample,
 };
 use crate::pool::banked_lifo::trusted::tags::{HeadMark, MarkObservation};
@@ -327,6 +327,7 @@ pub(in crate::pool) proof fn bound_pin(
             &&& counts.bounded()
             &&& edits <= 5 * stack.capacity() + 1 + 4 * counts.entered
             &&& attempts <= edits + initial + 2 * claims + 1
+            &&& attempts <= TransferCounts::attempt_bound(stack.capacity() as nat, counts.entered)
         }
         &&& attempts == if selector_step(head, pushed).5 { crate::pool::banked_lifo::dispatch::publication_delays(pushed).0 + 1 } else { 0nat }
     }),

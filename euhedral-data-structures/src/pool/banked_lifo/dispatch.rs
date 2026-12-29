@@ -433,9 +433,10 @@ impl BankedLifo {
     #[verus_spec(result =>
         with Tracked(view): Tracked<&mut ViewSeen>, Ghost(link_ns): Ghost<int>, Ghost(initial): Ghost<ThreadView>,
             Tracked(ready): Tracked<&BankedReady>, Tracked(roster): Tracked<&RosterInvariant>,
-            Tracked(access): Tracked<&mut RosterAccess>
+            Tracked(access): Tracked<&mut RosterAccess>, Tracked(counter): Tracked<progress::RecordCounter>
             -> receipt: Tracked<(Option<SlotCustody>, Ghost<Popped>)>
         requires
+            counter.valid(self.slot_actor_id()), counter.used() == 0,
             head.uses(self, link_ns), head.record_operations_ready(self, *ready), head.census_ready(self, *roster),
             old(access).valid(), old(access).id() == self.slot_actor_id(),
             self.storage_ready(*ready), head.inline_visible(initial), old(view)@.contains(initial),
@@ -493,7 +494,7 @@ impl BankedLifo {
             let tracked outcome;
         }
         let result = {
-            proof_with! { Tracked(&mut *view), Tracked(ready), Tracked(&active), Tracked(step.2.tracked_borrow()),
+            proof_with! { Tracked(counter), Tracked(&mut *view), Tracked(ready), Tracked(&active), Tracked(step.2.tracked_borrow()),
             Tracked(roster), Ghost(link_ns), Tracked(&mut *access) => Tracked(outcome) }
             self.pop_cohort(head)
         };
@@ -520,9 +521,10 @@ impl BankedLifo {
     #[verus_spec(
         with Tracked(view): Tracked<&mut ViewSeen>, Ghost(link_ns): Ghost<int>, Ghost(initial): Ghost<ThreadView>,
             Tracked(ready): Tracked<&BankedReady>, Tracked(roster): Tracked<&RosterInvariant>, Tracked(input): Tracked<SlotCustody>,
-            Tracked(access): Tracked<&mut RosterAccess>
+            Tracked(access): Tracked<&mut RosterAccess>, Tracked(counter): Tracked<progress::RecordCounter>
             -> result: Tracked<(Ghost<Pushed<'a>>, super::trusted::tags::MarkObservation)>
         requires
+            counter.valid(self.slot_actor_id()), counter.used() == 0,
             head.uses(self, link_ns), head.record_operations_ready(self, *ready), head.census_ready(self, *roster),
             old(access).valid(), old(access).id() == self.slot_actor_id(),
             self.storage_ready(*ready), head.inline_visible(initial), old(view)@.contains(initial),
@@ -561,7 +563,7 @@ impl BankedLifo {
                 let tracked held = reservation.tracked_unwrap();
                 let tracked pushed;
             }
-            proof_with! { Tracked(&mut *view), Tracked(ready), Tracked(&active), Tracked(tagged.2.tracked_borrow()),
+            proof_with! { Tracked(counter), Tracked(&mut *view), Tracked(ready), Tracked(&active), Tracked(tagged.2.tracked_borrow()),
             Tracked(roster), Tracked(held), Ghost(link_ns), Tracked(access) => Tracked(pushed) }
             self.push_cohort(head, slot);
             return {

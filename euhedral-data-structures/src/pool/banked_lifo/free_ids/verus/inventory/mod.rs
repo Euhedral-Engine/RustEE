@@ -3,6 +3,10 @@
 
 use core::sync::atomic::Ordering;
 
+use crate::pool::banked_lifo::trusted::lemma_len_subset;
+use crate::pool::banked_lifo::trusted::slot_actors::{
+    RecordGrant, SlotActorCatalog, TransferCounts, claim_limit, slot_actors,
+};
 use euhedral_weak_memory::atomic_weak::{
     AtomicPointsTo, UpdateData, group_view_history, update_success,
 };
@@ -568,7 +572,7 @@ type ProposalRegistry = (InstanceId, InstanceId, InstanceId);
 type InventoryKey = (InstanceId, nat, Seq<CellId>, Option<AnchorBudget>, Option<ProposalRegistry>);
 type InventoryState = (
     bitmap_inventory::current,
-    ((Option<EpochAnchors>, Option<ProposalState>), Map<nat, RejectedHandoff>),
+    ((Option<EpochAnchors>, Option<ProposalState>), (Map<nat, RejectedHandoff>, Option<RecordGrant>)),
 );
 
 /// The reverse direction matters at a missed scan. No occupied generation
@@ -603,11 +607,15 @@ impl InvariantPredicate<InventoryKey, InventoryState> for InventoryPred {
         &&& proposals.is_some() ==> {
             let ledger = proposals.unwrap();
             let registration = key.4.unwrap();
+            &&& if state.1.1.1.is_some() {
+                &&& state.1.1.1.unwrap().instance_id() == registration.0
+                &&& state.1.1.1.unwrap().count() == current.value().births.len()
+            } else { current.value().births.len() == 0 }
             &&& ProposalCustody::wf(ledger)
             &&& ProposalCustody::registry(ledger) == (key.0, registration.0, registration.1)
             &&& ProposalCustody::id(ledger) == registration.2
             &&& ProposalCustody::installed_live(ledger, current.value())
-            &&& covered(ledger, state.1.1, current.value())
+            &&& covered(ledger, state.1.1.0, current.value())
         }
         &&& anchors.is_some() == key.3.is_some()
         &&& anchors.is_some() ==> {
@@ -903,8 +911,46 @@ impl Inventory {
         } else { None };
         let tracked invariant = ObjectiveInvariant::new(
             (machine.id(), machine.capacity(), locations, anchor_budget, sponsor_registry),
-            (current, ((anchors, proposals), Map::tracked_empty())), namespace);
+            (current, ((anchors, proposals), (Map::tracked_empty(), None))), namespace);
         Self { machine, invariant, genesis }
+    }
+
+    /// Each physical claim moves one grant into this inventory, including
+    /// claims whose proposals are stalled, rejected, or already retired.
+    pub(in crate::pool::banked_lifo) proof fn funded_sample(
+        tracked &self, tracked credit: OpenInvariantCredit, tracked sample: &bitmap_inventory::samples,
+        tracked catalog: &SlotActorCatalog, tracked prior: &slot_actors::observations,
+    ) -> (counts: TransferCounts)
+        requires
+            self.valid(), sample.instance_id() == self.id(), sample.key() > 0,
+            prior.instance_id() == catalog.id(),
+            self.proposal_registry().is_some(), self.proposal_registry().unwrap().0 == catalog.id(),
+        ensures
+            prior.element().0.len() <= counts.entered,
+            prior.element().3 * (catalog.capacity() as nat) <= counts.startup <= catalog.capacity() as nat,
+            counts.bounded(), sample.value().counted(), sample.value().revision == sample.key(),
+            sample.value().births.len() <= counts.entered * claim_limit(catalog.capacity(), counts.entered),
+            sample.key() <= 2 * counts.entered * claim_limit(catalog.capacity(), counts.entered),
+        opens_invariants [self.namespace()]
+    {
+        let ghost totals;
+        open_atomic_invariant_in_proof!(credit => self.invariant.inner() => state => {
+            self.machine.earlier_sample(sample.key(), sample.value(), &state.0, sample);
+            let now = state.0.value();
+            assert(sample.value().births.dom().subset_of(now.births.dom())) by {
+                assert forall|id: nat| #[trigger] sample.value().births.dom().contains(id) implies
+                    now.births.dom().contains(id) by {
+                    assert(now.births.get(id) == sample.value().births.get(id));
+                }
+            }
+            lemma_len_subset(sample.value().births.dom(), now.births.dom());
+            assert(now.births.len() > 0);
+            totals = catalog.funded(state.1.1.1.tracked_borrow(), prior);
+            assert(sample.value().births.len() <= totals.entered * claim_limit(catalog.capacity(), totals.entered));
+        });
+        assert(2 * (totals.entered * claim_limit(catalog.capacity(), totals.entered))
+            == 2 * totals.entered * claim_limit(catalog.capacity(), totals.entered)) by (nonlinear_arith);
+        totals
     }
 
     pub(in crate::pool::banked_lifo) proof fn checked_interval(

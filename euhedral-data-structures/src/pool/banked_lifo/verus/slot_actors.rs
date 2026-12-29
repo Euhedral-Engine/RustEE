@@ -34,7 +34,9 @@ euhedral_weak_memory::objective_tokens!(slot_actors {
     custodians,
     invocations,
     observations,
-    seeds
+    seeds,
+    positions,
+    funding
 });
 
 verus! {
@@ -96,6 +98,28 @@ impl TransferCounts {
         &&& self.withdrawn <= self.published
     }
 
+    /// Failed attempts in one cohort loop and at most one more
+    /// attempt in progress or returning its result.
+    pub open spec fn attempt_bound(capacity: nat, entries: nat) -> nat {
+        5 * capacity + 2 + 4 * entries + 2 * entries * (5 * capacity + 3 + 4 * entries)
+    }
+
+    /// A prefix beyond the threshold forces completed calls even if
+    /// one worker stalls while holding its record.
+    pub proof fn retry_returns(self, capacity: nat, width: nat, limit: nat)
+        requires self.bounded(), self.unfinished <= width,
+        ensures
+            Self::attempt_bound(capacity, self.entered) > Self::attempt_bound(capacity, width + limit)
+                ==> self.returned > limit,
+    {
+        if self.returned <= limit {
+            let a = self.entered;
+            let b = width + limit;
+            assert(2 * a * (5 * capacity + 3 + 4 * a) <= 2 * b * (5 * capacity + 3 + 4 * b))
+                by(nonlinear_arith) requires a <= b;
+        }
+    }
+
     /// Width counts pending public calls, including reentrant work.
     pub proof fn force_returns(self, width: nat, limit: nat)
         requires self.bounded(), self.unfinished <= width,
@@ -110,6 +134,50 @@ pub open spec fn numbered(rows: Operations) -> bool {
         &&& id < rows.len()
         &&& rows[id].result.is_some() ==> id < rows[id].result.unwrap().1 <= rows.len()
         &&& rows[id].result.is_some() && rows[id].result.unwrap().0 > 0 ==> rows[id].banked
+    }
+}
+
+/// One immediate pop attempt, one final attempt, and the bounded
+/// number of earlier retries that consumed a physical root change.
+pub open spec fn claim_limit(capacity: u32, entries: nat) -> nat {
+    (5 * capacity + 3 + 4 * entries) as nat
+}
+
+pub open spec fn used(positions: Map<nat, nat>, i: nat) -> nat {
+    if positions.dom().contains(i) { positions[i] } else { 0 }
+}
+
+pub open spec fn issued(positions: Map<nat, nat>, length: nat) -> nat
+    decreases length,
+{
+    if length == 0 { 0 }
+    else {
+        let prior = (length - 1) as nat;
+        issued(positions, prior) + used(positions, prior)
+    }
+}
+
+proof fn charge_difference(positions: Map<nat, nat>, n: nat, i: nat, next: nat)
+    ensures issued(positions.insert(i, next), n) + (if i < n { used(positions, i) } else { 0nat })
+        == issued(positions, n) + (if i < n { next } else { 0nat }),
+    decreases n,
+{
+    if n > 0 {
+        charge_difference(positions, (n - 1) as nat, i, next);
+    }
+}
+
+proof fn funding_limit(positions: Map<nat, nat>, n: nat, limit: nat)
+    requires forall|id: nat| #[trigger] positions.dom().contains(id) ==> positions[id] <= limit,
+    ensures issued(positions, n) <= n * limit,
+    decreases n,
+{
+    if n > 0 {
+        let prior = (n - 1) as nat;
+        funding_limit(positions, prior, limit);
+        assert(used(positions, prior) <= limit);
+        assert(n * limit == prior * limit + limit) by(nonlinear_arith)
+            requires prior + 1 == n;
     }
 }
 
@@ -471,11 +539,26 @@ tokenized_state_machine! {
             pub removals: nat,
             #[sharding(count)]
             pub seeds: nat,
+            #[sharding(map)]
+            pub positions: Map<nat, nat>,
+            #[sharding(count)]
+            pub funding: nat,
         }
 
         #[invariant]
         pub fn public_entries(&self) -> bool {
             numbered(self.invocations)
+        }
+
+        #[invariant]
+        pub fn reservation_funding(&self) -> bool {
+            &&& self.funding == issued(self.positions, self.invocations.len())
+            &&& forall|id: nat| #[trigger] self.positions.dom().contains(id) ==> {
+                &&& self.invocations.dom().contains(id) && self.invocations[id].banked
+                &&& self.positions[id] <= claim_limit(self.capacity, self.invocations.len())
+            }
+            &&& forall|sample: (Operations, nat, nat, nat)| #[trigger] self.observations.contains(sample)
+                ==> sample.0.len() <= self.invocations.len() && sample.3 <= self.seeded.len()
         }
 
         // A head can fund initialization only while it is unbound.
@@ -663,6 +746,8 @@ tokenized_state_machine! {
                 init invocations = Map::empty();
                 init observations = Set::empty();
                 init seeds = 0;
+                init positions = Map::empty();
+                init funding = 0;
                 init seeded = Set::empty();
                 init funded = Set::empty();
                 init ready_to_publish = Set::empty();
@@ -694,6 +779,7 @@ tokenized_state_machine! {
                 require !call.banked && call.result.is_none();
                 remove invocations -= [id => call];
                 add invocations += [id => call.dispatched()];
+                add positions += [id => 0nat];
             }
         }
 
@@ -704,6 +790,7 @@ tokenized_state_machine! {
                 update funded = pre.funded.insert(id);
                 remove invocations -= [id => call];
                 add invocations += [id => call.authorized(slot)];
+                add positions += [id => 0nat];
                 remove actors -= [actor => ActorPhase::Outside(slot)];
                 add actors += [actor => ActorPhase::Reserved(slot)];
                 update ready_to_publish = pre.ready_to_publish.insert(actor);
@@ -713,6 +800,8 @@ tokenized_state_machine! {
         #[inductive(authorize)]
         fn authorize_inductive(pre: Self, post: Self, actor: nat, slot: u32, id: nat, call: Invocation) {
             assert(!pre.funded.contains(id));
+            assert(!pre.positions.dom().contains(id));
+            charge_difference(pre.positions, pre.invocations.len(), id, 0);
             assert(post.actors.dom() =~= pre.actors.dom());
             assert(post.invocations.dom() =~= pre.invocations.dom());
         }
@@ -725,6 +814,63 @@ tokenized_state_machine! {
                 add invocations += [id => call.completed(count, ordinal)];
             }
         }
+
+        transition! {
+            charge(id: nat, position: nat, observed: (Operations, nat, nat, nat)) {
+                have observations >= set { observed };
+                require position < claim_limit(pre.capacity, observed.0.len());
+                remove positions -= [id => position];
+                add positions += [id => position + 1];
+                add funding += (1);
+            }
+        }
+
+        transition! {
+            refund(id: nat, position: nat) {
+                remove positions -= [id => position + 1];
+                add positions += [id => position];
+                remove funding -= (1);
+            }
+        }
+
+        transition! {
+            inspect_funded(amount: nat, prior: (Operations, nat, nat, nat)) {
+                have observations >= set { prior };
+                have funding >= (amount);
+                birds_eye let rows = pre.invocations;
+                assert numbered(rows);
+                assert prior.0.len() <= rows.len();
+                assert amount <= rows.len() * claim_limit(pre.capacity, rows.len()) by {
+                    funding_limit(pre.positions, rows.len(), claim_limit(pre.capacity, rows.len()));
+                };
+                birds_eye let added = pre.publications;
+                birds_eye let removed = pre.removals;
+                birds_eye let starts = pre.seeded.len();
+                assert prior.3 <= starts;
+                assert removed <= added && starts <= 1;
+                assert added <= starts * (pre.capacity as nat) + rows.len() by {
+                    lemma_len_subset(pre.funded, rows.dom());
+                };
+                add observations (union)= set { (rows, added, removed, starts) };
+            }
+        }
+
+        #[inductive(charge)]
+        fn charge_inductive(pre: Self, post: Self, id: nat, position: nat, observed: (Operations, nat, nat, nat)) {
+            assert(pre.invocations.dom().contains(id));
+            assert(post.positions =~= pre.positions.insert(id, position + 1));
+            charge_difference(pre.positions, pre.invocations.len(), id, position + 1);
+        }
+
+        #[inductive(refund)]
+        fn refund_inductive(pre: Self, post: Self, id: nat, position: nat) {
+            assert(pre.invocations.dom().contains(id));
+            assert(post.positions =~= pre.positions.insert(id, position));
+            charge_difference(pre.positions, pre.invocations.len(), id, position);
+        }
+
+        #[inductive(inspect_funded)]
+        fn inspect_funded_inductive(pre: Self, post: Self, amount: nat, prior: (Operations, nat, nat, nat)) {}
 
         transition! {
             inspect() {
@@ -861,6 +1007,8 @@ tokenized_state_machine! {
         fn invoke_inductive(pre: Self, post: Self, operation: Operation) {
             assert(!pre.invocations.dom().contains(pre.invocations.len()));
             assert(post.invocations.len() == pre.invocations.len() + 1);
+            assert(!pre.positions.dom().contains(pre.invocations.len()));
+            assert(issued(post.positions, post.invocations.len()) == pre.funding);
             assert(numbered(post.invocations));
         }
 
@@ -868,11 +1016,15 @@ tokenized_state_machine! {
         fn invoke_after_inductive(pre: Self, post: Self, operation: Operation, delayed: nat, waiting: Invocation) {
             assert(!pre.invocations.dom().contains(pre.invocations.len()));
             assert(post.invocations.len() == pre.invocations.len() + 1);
+            assert(!pre.positions.dom().contains(pre.invocations.len()));
+            assert(issued(post.positions, post.invocations.len()) == pre.funding);
             assert(numbered(post.invocations));
         }
 
         #[inductive(dispatch)]
         fn dispatch_inductive(pre: Self, post: Self, id: nat, call: Invocation) {
+            assert(!pre.positions.dom().contains(id));
+            charge_difference(pre.positions, pre.invocations.len(), id, 0);
             assert(post.invocations.dom() =~= pre.invocations.dom());
         }
 
@@ -2273,20 +2425,125 @@ impl slot_actors::observations {
     }
 }
 
+pub(in crate::pool::banked_lifo) type RecordGrant = slot_actors::funding;
+pub(in crate::pool::banked_lifo) type PaidActor = (SlotActor, RecordGrant, SlotActorCatalog);
+
+/// Dispatch issues a single cursor. A worker can retry after a failed
+/// scan without consuming another position, because the grant comes back.
+pub(in crate::pool) tracked struct RecordCounter {
+    tracked position: Option<slot_actors::positions>,
+}
+
+impl RecordCounter {
+    pub(in crate::pool) closed spec fn valid(self, id: InstanceId) -> bool {
+        self.position.is_some() && self.position.unwrap().instance_id() == id
+    }
+
+    pub(in crate::pool) closed spec fn index(self) -> nat {
+        self.position.unwrap().key()
+    }
+
+    pub(in crate::pool) closed spec fn used(self) -> nat {
+        self.position.unwrap().value()
+    }
+
+    /// An admission can spend its single immediate position only
+    /// after winning the count comparison.
+    pub(in crate::pool::banked_lifo) proof fn immediate(
+        tracked &mut self, tracked catalog: &SlotActorCatalog,
+    ) -> (tracked grant: RecordGrant)
+        requires old(self).valid(catalog.id()), old(self).used() == 0,
+        ensures
+            final(self).valid(catalog.id()), final(self).index() == old(self).index(), final(self).used() == 1,
+            grant.instance_id() == catalog.id(), grant.count() == 1,
+    {
+        let tracked observed = catalog.inspect().1.get();
+        self.pay(catalog, &observed)
+    }
+
+    pub(in crate::pool::banked_lifo) proof fn pay(
+        tracked &mut self, tracked catalog: &SlotActorCatalog, tracked observed: &slot_actors::observations,
+    ) -> (tracked grant: RecordGrant)
+        requires
+            old(self).valid(catalog.id()), observed.instance_id() == catalog.id(),
+            old(self).used() < claim_limit(catalog.capacity(), observed.element().0.len()),
+        ensures
+            final(self).valid(catalog.id()), final(self).index() == old(self).index(),
+            final(self).used() == old(self).used() + 1,
+            grant.instance_id() == catalog.id(), grant.count() == 1,
+    {
+        let tracked prior = self.position.tracked_take();
+        let tracked (Tracked(next), Tracked(grant)) =
+            catalog.charge(prior.key(), prior.value(), observed.element(), observed, prior);
+        self.position = Some(next);
+        grant
+    }
+
+    pub(in crate::pool::banked_lifo) proof fn settle(
+        tracked &mut self, tracked catalog: &SlotActorCatalog, tracked grant: RecordGrant,
+    )
+        requires
+            old(self).valid(catalog.id()), old(self).used() > 0,
+            grant.instance_id() == catalog.id(), grant.count() <= 1,
+        ensures
+            final(self).valid(catalog.id()), final(self).index() == old(self).index(),
+            final(self).used() + grant.count() == old(self).used(),
+    {
+        if grant.count() == 1 { self.refund(catalog, grant); }
+    }
+
+    pub(in crate::pool::banked_lifo) proof fn refund(
+        tracked &mut self, tracked catalog: &SlotActorCatalog, tracked grant: RecordGrant,
+    )
+        requires
+            old(self).valid(catalog.id()), old(self).used() > 0,
+            grant.instance_id() == catalog.id(), grant.count() == 1,
+        ensures
+            final(self).valid(catalog.id()), final(self).index() == old(self).index(),
+            final(self).used() + 1 == old(self).used(),
+    {
+        let tracked prior = self.position.tracked_take();
+        self.position = Some(catalog.refund(prior.key(), (prior.value()-1) as nat, prior, grant));
+    }
+}
+
+impl slot_actors::Instance {
+    pub(in crate::pool::banked_lifo) proof fn funded(
+        tracked &self, tracked grant: &RecordGrant, tracked prior: &slot_actors::observations,
+    ) -> (counts: TransferCounts)
+        requires grant.instance_id() == self.id(), prior.instance_id() == self.id(),
+        ensures
+            counts.bounded(), counts.startup <= self.capacity() as nat,
+            prior.element().0.len() <= counts.entered,
+            prior.element().3 * (self.capacity() as nat) <= counts.startup,
+            grant.count() <= counts.entered * claim_limit(self.capacity(), counts.entered),
+    {
+        let tracked observed = self.inspect_funded(grant.count(), prior.element(), prior, grant).1.get();
+        cap_initial(prior.element().3, observed.element().3, self.capacity() as nat);
+        invocation_counts(observed.element().0);
+        cap_initial(observed.element().3, 1, self.capacity() as nat);
+        observed.totals(*self)
+    }
+}
+
 impl slot_actors::Instance {
     pub(in crate::pool::banked_lifo) proof fn at_retry(
         tracked &self, tracked token: &slot_actors::heads,
-    ) -> (counts: TransferCounts)
+    ) -> (tracked observed: slot_actors::observations)
         requires token.instance_id() == self.id(),
         ensures
-            counts.bounded(), counts.startup <= self.head_count() * (self.capacity() as nat),
-            token.value().transfers <= counts.published + counts.withdrawn, counts.startup <= self.capacity() as nat,
+            observed.instance_id() == self.id(),
+            ({
+                let counts = observed.totals(*self);
+                &&& counts.bounded() && counts.startup <= self.capacity() as nat
+                &&& token.value().transfers <= counts.published + counts.withdrawn
+            }),
     {
         let tracked observed = self.inspect_roster(token.key(), token.value(), token).1.get();
         invocation_counts(observed.element().0);
         cap_initial(observed.element().3, self.head_count(), self.capacity() as nat);
         cap_initial(observed.element().3, 1, self.capacity() as nat);
-        observed.totals(*self)
+        observed
     }
 
     /// Read the actual head's transfer allowance under the guard
@@ -2412,7 +2669,7 @@ impl slot_actors::invocations {
     /// out of circulation, even before the call spends its right.
     pub(in crate::pool) proof fn authorize_push(
         tracked self, tracked catalog: &slot_actors::Instance, tracked actor: SlotActor, slot: u32,
-    ) -> (tracked paid: (Self, SlotActor))
+    ) -> (tracked paid: (Self, SlotActor, RecordCounter))
         requires
             self.instance_id() == catalog.id(), !self.value().banked, self.value().result.is_none(),
             matches!(self.value().operation, Operation::Push(_, _) | Operation::IndexPush(_)),
@@ -2422,21 +2679,24 @@ impl slot_actors::invocations {
             paid.0.value() == self.value().authorized(slot),
             paid.1.instance_id() == catalog.id(), paid.1.key() == actor.key(),
             paid.1.value() == ActorPhase::Reserved(slot),
+            paid.2.valid(catalog.id()), paid.2.index() == self.key(), paid.2.used() == 0,
     {
-        let tracked (Tracked(reserved), Tracked(launched)) =
+        let tracked (Tracked(reserved), Tracked(launched), Tracked(position)) =
             catalog.authorize(actor.key(), slot, self.key(), self.value(), actor, self);
-        (launched, reserved)
+        (launched, reserved, RecordCounter { position: Some(position) })
     }
 
     pub(in crate::pool) proof fn launch(
         tracked self, tracked catalog: &slot_actors::Instance,
-    ) -> (tracked active: Self)
+    ) -> (tracked active: (Self, RecordCounter))
         requires self.instance_id() == catalog.id(), !self.value().banked, self.value().result.is_none(),
         ensures
-            active.instance_id() == catalog.id(), active.key() == self.key(),
-            active.value() == self.value().dispatched(),
+            active.0.instance_id() == catalog.id(), active.0.key() == self.key(),
+            active.0.value() == self.value().dispatched(),
+            active.1.valid(catalog.id()), active.1.index() == self.key(), active.1.used() == 0,
     {
-        catalog.dispatch(self.key(), self.value(), self)
+        let tracked (Tracked(call), Tracked(position)) = catalog.dispatch(self.key(), self.value(), self);
+        (call, RecordCounter { position: Some(position) })
     }
 
     pub(in crate::pool) proof fn close(

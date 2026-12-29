@@ -48,6 +48,8 @@ impl PushAttempt<'_> {
             && self.retry.unwrap().0.attached_to(lifo.attachment(), slot as nat, head.actor_ordinal(), finished)
             && self.retry.unwrap().1 == original.1
         &&& charged_roots(self.history.0.0, self.history.1, self.counts, lifo.capacity() as nat)
+        &&& crate::pool::banked_lifo::cohort_admission::progress::retries(self.history.0)
+            <= crate::pool::banked_lifo::cohort_admission::progress::attempt_limit(lifo.capacity(), self.counts.entered)
         &&& self.sampled_head(lifo, head, original, entered)
         &&& self.revalidated(lifo, head, original, finished, pushed)
         &&& self.publication(lifo, head, slot, original, finished, pushed)

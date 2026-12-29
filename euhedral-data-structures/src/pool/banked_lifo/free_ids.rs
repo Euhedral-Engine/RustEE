@@ -6,6 +6,8 @@ use super::cohort_admission::proof::verus::execution::pending_word;
 #[cfg(verus_keep_ghost)]
 use super::trusted::RawActorRight;
 #[cfg(verus_keep_ghost)]
+use super::trusted::axiom_u64_trailing_zeros;
+#[cfg(verus_keep_ghost)]
 use super::trusted::backings::BackingInvariant;
 #[cfg(verus_keep_ghost)]
 use super::trusted::epoch_anchors::EpochAnchorNumber;
@@ -24,7 +26,7 @@ use super::trusted::inventory::{
 use super::trusted::metadata::MetadataVacancy;
 use super::trusted::{IdStart, Inventory};
 #[cfg(verus_keep_ghost)]
-use super::trusted::{SlotActor, axiom_u64_trailing_zeros};
+use crate::pool::banked_lifo::trusted::slot_actors::{PaidActor, TransferCounts};
 #[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::thread_view::{ThreadView, ViewSeen, group_thread_view_axioms};
 #[cfg(verus_keep_ghost)]
@@ -400,6 +402,58 @@ impl FreeIds {
             ==> checks[later].entered.contains(checks[earlier].returned)
     }
 
+    proof fn extend_scan(
+        &self, bound: usize, index: nat, earlier: Map<nat, WordObservation>,
+        missed: WordObservation, initial: ThreadView, entered: ThreadView, returned: ThreadView,
+    )
+        requires
+            self.missed(bound, index, earlier), index < ceil_words(bound as nat),
+            Self::scanned_in(earlier, initial, entered), Self::scanned_in(earlier, initial, returned),
+            self.masked_zero(bound, index, missed), missed.entered.contains(entered), missed.returned == returned,
+            entered.contains(initial), index > 0 ==> ordered_observations(earlier[(index-1) as nat], missed),
+        ensures
+            self.missed(bound, index + 1, earlier.insert(index, missed)),
+            Self::scanned_in(earlier.insert(index, missed), initial, returned),
+    {
+        let inspected = earlier.insert(index, missed);
+        assert forall|i: nat| #[trigger] inspected.dom().contains(i) <==> i < index + 1 by {
+            assert(earlier.dom().contains(i) == (i < index));
+        }
+        assert forall|i: nat| #[trigger] inspected.dom().contains(i) implies
+            inspected[i].entered.contains(initial) && returned.contains(inspected[i].returned) by {
+            if i != index {
+                assert(earlier.dom().contains(i));
+            }
+        }
+        assert forall|a: nat, b: nat| a < b && #[trigger] inspected.dom().contains(a)
+            && #[trigger] inspected.dom().contains(b)
+            implies inspected[b].entered.contains(inspected[a].returned) by {
+            assert(earlier.dom().contains(a));
+            if b == index {
+                assert(entered.contains(earlier[a].returned));
+            } else {
+                assert(earlier.dom().contains(b));
+            }
+        }
+        assert forall|i: nat| #[trigger] inspected.dom().contains(i) implies
+            self.masked_zero(bound, i, inspected[i]) by {
+            if i != index {
+                assert(earlier.dom().contains(i));
+            }
+        }
+        assert forall|a: nat, b: nat| a <= b && #[trigger] inspected.dom().contains(a)
+            && #[trigger] inspected.dom().contains(b) implies ordered_observations(inspected[a], inspected[b]) by {
+            if b < index {
+                assert(earlier.dom().contains(a) && earlier.dom().contains(b));
+            } else if a < index {
+                let last = (index - 1) as nat;
+                assert(earlier.dom().contains(a) && earlier.dom().contains(last));
+                assert(ordered_observations(earlier[a], earlier[last]));
+                assert(ordered_observations(earlier[last], missed));
+            }
+        }
+    }
+
     proof fn finish_sweep(&self, bound: usize, checks: Map<nat, WordObservation>) -> (outcome: SweepResult)
         requires self.wf(), bound <= self.capacity(), self.missed(bound, ceil_words(bound as nat), checks),
         ensures self.completed(bound, checks, outcome), outcome.witnessed(self.inventory_id(), bound as nat),
@@ -693,17 +747,19 @@ impl FreeIds {
     #[verus_spec(out =>
         with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(ready): Tracked<&IdStart::ready>,
             Tracked(floor): Tracked<Option<&bitmap_inventory::samples>>, Tracked(charge): Tracked<Option<epoch_charges::slots>>,
-            Tracked(sponsor): Tracked<Option<SlotActor>>, Tracked(backing): Tracked<Option<&BackingInvariant>>
+            Tracked(sponsor): Tracked<Option<PaidActor>>, Tracked(backing): Tracked<Option<&BackingInvariant>>
             -> scanned: Tracked<(Option<IdLease>, Map<nat, WordObservation>, Option<MetadataVacancy>,
                 Option<bitmap_inventory::samples>, Ghost<Option<SweepResult>>, Option<epoch_charges::slots>,
-                Option<EpochAnchorNumber>, Option<CandidateLoan>, Option<SlotActor>)>
+                Option<EpochAnchorNumber>, Option<CandidateLoan>, Option<PaidActor>)>
         requires self.wf(), bound <= self.capacity(), self.started(*ready), self.accepts_charge(charge),
             sponsor.is_some() == charge.is_none(), backing.is_some() == sponsor.is_some(),
             sponsor.is_some() ==> {
-                    &&& CandidateLoan::accepts(sponsor.unwrap()) && self.proposal_registry().is_some()
-                    &&& self.proposal_registry().unwrap().0 == sponsor.unwrap().instance_id()
+                    &&& CandidateLoan::accepts(sponsor.unwrap().0) && sponsor.unwrap().1.count() == 1
+                    &&& sponsor.unwrap().2.id() == sponsor.unwrap().0.instance_id()
+                    &&& sponsor.unwrap().1.instance_id() == sponsor.unwrap().0.instance_id() && self.proposal_registry().is_some()
+                    &&& self.proposal_registry().unwrap().0 == sponsor.unwrap().0.instance_id()
                     &&& backing.unwrap().constant().1 == self.proposal_registry().unwrap().1
-                    &&& backing.unwrap().constant().2 == sponsor.unwrap().instance_id()
+                    &&& backing.unwrap().constant().2 == sponsor.unwrap().0.instance_id()
                     &&& backing.unwrap().namespace() != self.namespace()
                     &&& backing.unwrap().namespace() != self.inventory_namespace()
                 },
@@ -725,7 +781,7 @@ impl FreeIds {
                     &&& scanned@.6.is_some() == charge.is_some()
                     &&& scanned@.7.is_some() == sponsor.is_some() && scanned@.8.is_none()
                     &&& sponsor.is_some() ==> {
-                        &&& scanned@.7.unwrap().issued(sponsor.unwrap(), scanned@.0.unwrap(), scanned@.3.unwrap())
+                        &&& scanned@.7.unwrap().issued(sponsor.unwrap().0, scanned@.0.unwrap(), scanned@.3.unwrap())
                         &&& scanned@.7.unwrap().belongs_to(self.inventory_id(), self.proposal_registry())
                     }
                     &&& charge.is_some() ==> scanned@.6.unwrap().value() == charge.unwrap().element()
@@ -774,10 +830,12 @@ impl FreeIds {
                 self.started(*ready), self.accepts_charge(charge), pending_charge == charge,
                 pending_sponsor == sponsor, sponsor.is_some() == charge.is_none(), backing.is_some() == sponsor.is_some(),
                 sponsor.is_some() ==> {
-                    &&& CandidateLoan::accepts(sponsor.unwrap()) && self.proposal_registry().is_some()
-                    &&& self.proposal_registry().unwrap().0 == sponsor.unwrap().instance_id()
+                    &&& CandidateLoan::accepts(sponsor.unwrap().0) && sponsor.unwrap().1.count() == 1
+                    &&& sponsor.unwrap().2.id() == sponsor.unwrap().0.instance_id()
+                    &&& sponsor.unwrap().1.instance_id() == sponsor.unwrap().0.instance_id() && self.proposal_registry().is_some()
+                    &&& self.proposal_registry().unwrap().0 == sponsor.unwrap().0.instance_id()
                     &&& backing.unwrap().constant().1 == self.proposal_registry().unwrap().1
-                    &&& backing.unwrap().constant().2 == sponsor.unwrap().instance_id()
+                    &&& backing.unwrap().constant().2 == sponsor.unwrap().0.instance_id()
                     &&& backing.unwrap().namespace() != self.namespace()
                     &&& backing.unwrap().namespace() != self.inventory_namespace()
                 },
@@ -821,11 +879,12 @@ impl FreeIds {
                     assert(entered.contains(inspected[word].returned));
                 }
                 assert(Self::scanned_in(inspected, initial, vs@));
-                let (_, retries, conflict) = attempt.6@;
+                let (_, retries, conflict, observed) = attempt.6@;
                 let end = if selected.is_some() { attempt.3.unwrap() } else { attempt.1.unwrap().snapshot };
                 pending_word(end, charge.is_some(), retries);
                 if retries > 0 {
                     assert(conflict.is_some());
+                    assert(conflict.unwrap().funded(sponsor, observed, retries));
                     assert(retries <= 2 * conflict.unwrap().observed.value().births.len());
                 }
             }
@@ -863,42 +922,7 @@ impl FreeIds {
                         assert(inspected[0] == earlier[0]);
                     }
                 }
-                assert forall|i: nat| #[trigger] inspected.dom().contains(i) <==> i < index + 1 by {
-                    assert(earlier.dom().contains(i) == (i < index));
-                }
-                assert forall|i: nat| #[trigger] inspected.dom().contains(i) implies
-                    inspected[i].entered.contains(initial) && vs@.contains(inspected[i].returned) by {
-                    if i != index {
-                        assert(earlier.dom().contains(i));
-                    }
-                }
-                assert forall|a: nat, b: nat| a < b && #[trigger] inspected.dom().contains(a)
-                    && #[trigger] inspected.dom().contains(b)
-                    implies inspected[b].entered.contains(inspected[a].returned) by {
-                    assert(earlier.dom().contains(a));
-                    if b == index {
-                        assert(entered.contains(earlier[a].returned));
-                    } else {
-                        assert(earlier.dom().contains(b));
-                    }
-                }
-                assert forall|i: nat| #[trigger] inspected.dom().contains(i) implies
-                    self.masked_zero(bound, i, inspected[i]) by {
-                    if i != index {
-                        assert(earlier.dom().contains(i));
-                    }
-                }
-                assert forall|a: nat, b: nat| a <= b && #[trigger] inspected.dom().contains(a)
-                    && #[trigger] inspected.dom().contains(b) implies ordered_observations(inspected[a], inspected[b]) by {
-                    if b < index {
-                        assert(earlier.dom().contains(a) && earlier.dom().contains(b));
-                    } else if a < index {
-                        let last = (index - 1) as nat;
-                        assert(earlier.dom().contains(a) && earlier.dom().contains(last));
-                        assert(ordered_observations(earlier[a], earlier[last]));
-                        assert(ordered_observations(earlier[last], missed));
-                    }
-                }
+                self.extend_scan(bound, index as nat, earlier, missed, initial, entered, vs@);
             }
             index += 1;
         }
@@ -914,18 +938,20 @@ impl FreeIds {
     #[verus_spec(out =>
         with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(ready): Tracked<&IdStart::ready>,
             Tracked(inventory): Tracked<&Inventory>, Tracked(prior): Tracked<Option<&bitmap_inventory::samples>>,
-            Tracked(charge): Tracked<Option<epoch_charges::slots>>, Tracked(sponsor): Tracked<Option<SlotActor>>,
+            Tracked(charge): Tracked<Option<epoch_charges::slots>>, Tracked(sponsor): Tracked<Option<PaidActor>>,
             Tracked(backing): Tracked<Option<&BackingInvariant>>
             -> held: Tracked<(Option<IdLease>, Option<WordObservation>, Option<MetadataVacancy>,
                 Option<bitmap_inventory::samples>, Option<epoch_charges::slots>, Option<EpochAnchorNumber>,
-                Ghost<(nat, nat, Option<WordConflict>)>, Option<CandidateLoan>, Option<SlotActor>)>
+                Ghost<(nat, nat, Option<WordConflict>, Option<TransferCounts>)>, Option<CandidateLoan>, Option<PaidActor>)>
         requires word.wf(), word.matches_inventory(inventory), inventory.accepts_charge(charge),
             sponsor.is_some() == charge.is_none(), backing.is_some() == sponsor.is_some(),
             sponsor.is_some() ==> {
-                    &&& CandidateLoan::accepts(sponsor.unwrap()) && inventory.proposal_registry().is_some()
-                    &&& inventory.proposal_registry().unwrap().0 == sponsor.unwrap().instance_id()
+                    &&& CandidateLoan::accepts(sponsor.unwrap().0) && sponsor.unwrap().1.count() == 1
+                    &&& sponsor.unwrap().2.id() == sponsor.unwrap().0.instance_id()
+                    &&& sponsor.unwrap().1.instance_id() == sponsor.unwrap().0.instance_id() && inventory.proposal_registry().is_some()
+                    &&& inventory.proposal_registry().unwrap().0 == sponsor.unwrap().0.instance_id()
                     &&& backing.unwrap().constant().1 == inventory.proposal_registry().unwrap().1
-                    &&& backing.unwrap().constant().2 == sponsor.unwrap().instance_id()
+                    &&& backing.unwrap().constant().2 == sponsor.unwrap().0.instance_id()
                     &&& backing.unwrap().namespace() != word.namespace()
                     &&& backing.unwrap().namespace() != inventory.namespace()
                 },
@@ -934,7 +960,7 @@ impl FreeIds {
         ensures
             final(vs)@.contains(old(vs)@),
             {
-                let (initial, retries, last) = held@.6@;
+                let (initial, retries, last, observed) = held@.6@;
                 &&& last.is_some() == (retries > 0)
                 &&& last.is_some() ==> {
                     let conflict = last.unwrap();
@@ -943,6 +969,7 @@ impl FreeIds {
                     &&& initial + retries <= conflict.at
                     &&& conflict.bounds_prefix(initial, retries)
                     &&& conflict.charged(inventory.id(), retries)
+                    &&& conflict.funded(sponsor, observed, retries)
                 }
             },
             match out {
@@ -960,7 +987,7 @@ impl FreeIds {
                     &&& inventory.owns_number(held@.0.unwrap(), held@.5) &&& held@.4.is_none()
                     &&& held@.7.is_some() == sponsor.is_some() && held@.8.is_none()
                     &&& sponsor.is_some() ==> {
-                        &&& held@.7.unwrap().issued(sponsor.unwrap(), held@.0.unwrap(), held@.3.unwrap())
+                        &&& held@.7.unwrap().issued(sponsor.unwrap().0, held@.0.unwrap(), held@.3.unwrap())
                         &&& held@.7.unwrap().belongs_to(inventory.id(), inventory.proposal_registry())
                     }
                     &&& charge.is_some() ==> held@.5.unwrap().value() == charge.unwrap().element()
@@ -1014,6 +1041,7 @@ impl FreeIds {
             let tracked mut previous = read.1;
             let ghost mut retries = 0nat;
             let ghost mut last: Option<WordConflict> = None;
+            let ghost mut totals: Option<TransferCounts> = None;
         }
         #[cfg_attr(verus_keep_ghost, verus_spec(
             invariant word.wf(), word.matches_inventory(inventory), initial == old(vs)@, vs@.contains(initial),
@@ -1021,22 +1049,26 @@ impl FreeIds {
                 inventory.accepts_charge(charge), pending_charge == charge,
                 pending_sponsor == sponsor, sponsor.is_some() == charge.is_none(), backing.is_some() == sponsor.is_some(),
                 sponsor.is_some() ==> {
-                    &&& CandidateLoan::accepts(sponsor.unwrap()) && inventory.proposal_registry().is_some()
-                    &&& inventory.proposal_registry().unwrap().0 == sponsor.unwrap().instance_id()
+                    &&& CandidateLoan::accepts(sponsor.unwrap().0) && sponsor.unwrap().1.count() == 1
+                    &&& sponsor.unwrap().2.id() == sponsor.unwrap().0.instance_id()
+                    &&& sponsor.unwrap().1.instance_id() == sponsor.unwrap().0.instance_id() && inventory.proposal_registry().is_some()
+                    &&& inventory.proposal_registry().unwrap().0 == sponsor.unwrap().0.instance_id()
                     &&& backing.unwrap().constant().1 == inventory.proposal_registry().unwrap().1
-                    &&& backing.unwrap().constant().2 == sponsor.unwrap().instance_id()
+                    &&& backing.unwrap().constant().2 == sponsor.unwrap().0.instance_id()
                     &&& backing.unwrap().namespace() != word.namespace()
                     &&& backing.unwrap().namespace() != inventory.namespace()
                 },
                 previous.witnessed(word.identity(), word.loc()), previous.bits() == current,
                 first <= previous.at(), vs@.contains(previous.view), retries <= previous.count(),
                 last.is_some() == (retries > 0),
+                totals.is_some() == (retries > 0 && sponsor.is_some()),
                 last.is_some() ==> {
                     &&& last.unwrap().point.loc() == word.loc()
                     &&& last.unwrap().changed()
                     &&& first + retries <= last.unwrap().at <= previous.at()
                     &&& last.unwrap().bounds_prefix(first, retries)
                     &&& last.unwrap().charged(inventory.id(), retries)
+                    &&& last.unwrap().funded(sponsor, totals, retries)
                 },
                 prior.is_some() ==> prior.unwrap().instance_id() == inventory.id(),
         ))]
@@ -1058,7 +1090,7 @@ impl FreeIds {
                                 before: atomic.0, after: atomic.1, event: atomic.2,
                             };
                             let tracked held = (None, Some(missed), None, None, pending_charge, None,
-                                Ghost((first, retries, last)), None, pending_sponsor);
+                                Ghost((first, retries, last, totals)), None, pending_sponsor);
                         }
                         proof_with! { |= Tracked(held) }
                         None
@@ -1070,6 +1102,10 @@ impl FreeIds {
                     retries = retries + 1;
                     conflict.bound_prefix(first, retries);
                     pending_word(conflict.observed, charge.is_some(), retries);
+                    if pending_sponsor.is_some() {
+                        let tracked calls = &pending_sponsor.tracked_borrow().2;
+                        totals = Some(conflict.bound_worker(&seen.5, inventory, calls, retries, super::trusted::create_open_invariant_credit()));
+                    }
                     last = Some(conflict);
                     previous = seen.5;
                 }
@@ -1096,7 +1132,7 @@ impl FreeIds {
                             let change = claim.3.unwrap().value().change.unwrap();
                             assert(change.acquired(lease.unwrap(), entered, vs@));
                         }
-                        proof_decl! { let tracked held = (lease, None, zero, claim.3, claim.4, claim.5, Ghost((first, retries, last)), claim.7, claim.8); }
+                        proof_decl! { let tracked held = (lease, None, zero, claim.3, claim.4, claim.5, Ghost((first, retries, last, totals)), claim.7, claim.8); }
                         proof_with! { |= Tracked(held) }
                         Some(bit)
                     };
@@ -1109,6 +1145,10 @@ impl FreeIds {
                         retries = retries + 1;
                         conflict.bound_prefix(first, retries);
                         pending_word(conflict.observed, charge.is_some(), retries);
+                        if pending_sponsor.is_some() {
+                            let tracked calls = &pending_sponsor.tracked_borrow().2;
+                            totals = Some(conflict.bound_worker(&claim.6, inventory, calls, retries, super::trusted::create_open_invariant_credit()));
+                        }
                         last = Some(conflict);
                         previous = claim.6;
                     }
