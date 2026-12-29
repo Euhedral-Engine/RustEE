@@ -683,6 +683,106 @@ fn immediate_inputs_retire_only_after_their_own_bitstream_is_locked() {
 }
 
 #[test]
+fn refused_picture_keeps_its_mapping_after_a_failed_unmap() {
+    let Some(gpu) = open_gpu() else { return };
+    let lanes =
+        open_shared_lanes(&gpu, &[("nvenc-refused-map", StreamOptions::default())]).unwrap();
+    let Some(mut encoder) = open_test_nvenc(&gpu, &lanes.pool) else {
+        return;
+    };
+    encoder
+        .configure(&encode_config_test(VideoCodec::H264, 2))
+        .unwrap();
+    let meta = EncodeMeta {
+        tag: 31,
+        pts: Timestamp(123),
+        force_idr: true,
+    };
+    NvencEncoder::fail_next_encode_for_tests();
+    NvencEncoder::fail_unmap_after_for_tests(0);
+    let (input, refusal) = encoder.submit(immediate_host_input(), meta, 0).unwrap_err();
+    let message = refusal.to_string();
+    assert!(message.contains("nvEncEncodePicture"), "{message}");
+    assert!(message.contains("nvEncUnmapInputResource"), "{message}");
+    assert_eq!(encoder.pending_input_count(), 0);
+    assert_eq!(encoder.driver_stats().unmap_input.count, 0);
+
+    let lane = lanes.pool.lane(LaneId(0)).unwrap();
+    let issued = lane.issued();
+    wait_for("refused picture's staging copy completes", || {
+        lane.completed() == issued
+    });
+    let mut consumed = Vec::new();
+    assert_eq!(encoder.try_poll_input_consumed(&mut consumed).unwrap(), 0);
+    assert!(consumed.is_empty());
+    assert_eq!(encoder.pending_input_count(), 0);
+    assert_eq!(encoder.driver_stats().unmap_input.count, 1);
+
+    assert_eq!(
+        encoder.submit(input, meta, 0).unwrap(),
+        EncodeStatus::Queued
+    );
+    let mut bitstream = Vec::new();
+    encoder.locker().lock_bitstream(0, &mut bitstream).unwrap();
+    assert!(has_annex_b_start_code(&bitstream));
+    let issued = lane.issued();
+    wait_for("retried picture's staging marker completes", || {
+        lane.completed() == issued
+    });
+    assert_eq!(encoder.try_poll_input_consumed(&mut consumed).unwrap(), 1);
+    assert_eq!(consumed[0].0, 31);
+    assert_eq!(encoder.driver_stats().unmap_input.count, 2);
+}
+
+#[test]
+fn device_loss_reports_only_inputs_cleaned_before_the_failure() {
+    let Some(gpu) = open_gpu() else { return };
+    let lanes =
+        open_shared_lanes(&gpu, &[("nvenc-device-loss", StreamOptions::default())]).unwrap();
+    let Some(mut encoder) = open_test_nvenc(&gpu, &lanes.pool) else {
+        return;
+    };
+    encoder
+        .configure(&encode_config_test(VideoCodec::H264, 2))
+        .unwrap();
+    for buffer in 0..2 {
+        submit_immediate_input(&mut encoder, buffer, buffer as u64);
+    }
+    let locker = encoder.locker();
+    for buffer in 0..2 {
+        locker.lock_bitstream(buffer, &mut Vec::new()).unwrap();
+    }
+    let lane = lanes.pool.lane(LaneId(0)).unwrap();
+    let issued = lane.issued();
+    wait_for("input markers retire before simulated device loss", || {
+        lane.completed() == issued
+    });
+
+    NvencEncoder::lose_device_on_unmap_after_for_tests(1);
+    let mut consumed = Vec::new();
+    assert!(matches!(
+        encoder.try_poll_input_consumed(&mut consumed),
+        Err(MediaError::DeviceLost(_))
+    ));
+    assert_eq!(consumed.len(), 1);
+    assert_eq!(consumed[0].0, 0);
+    assert_eq!(encoder.pending_input_count(), 1);
+    assert_eq!(encoder.driver_stats().unmap_input.count, 1);
+    assert!(matches!(
+        encoder.try_poll_input_consumed(&mut consumed),
+        Err(MediaError::DeviceLost(_))
+    ));
+    assert_eq!(encoder.poll_input_consumed(&mut consumed), 0);
+    assert_eq!(consumed.len(), 1);
+    assert_eq!(encoder.pending_input_count(), 1);
+    assert_eq!(encoder.driver_stats().unmap_input.count, 1);
+
+    NvencEncoder::clear_simulated_device_loss_for_tests();
+    assert_eq!(encoder.try_poll_input_consumed(&mut consumed).unwrap(), 1);
+    assert_eq!(consumed[1].0, 1);
+}
+
+#[test]
 fn host_copy_without_a_marker_requires_reset_before_reusing_staging() {
     let Some(gpu) = open_gpu() else { return };
     let lanes = open_shared_lanes(&gpu, &[("nvenc-copy-error", StreamOptions::default())])
