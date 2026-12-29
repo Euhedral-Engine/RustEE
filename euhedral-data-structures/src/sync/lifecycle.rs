@@ -40,7 +40,7 @@ mod locks;
 mod specifications;
 
 #[cfg(debug_assertions)]
-use std::cell::Cell;
+use std::cell::RefCell;
 #[cfg(debug_assertions)]
 use std::io::Write;
 use std::marker::PhantomData;
@@ -55,8 +55,33 @@ use std::thread::ThreadId;
 
 #[cfg(debug_assertions)]
 thread_local! {
-    /// How many hot scopes the current thread is inside.
-    static DEPTH: Cell<u32> = const { Cell::new(0) };
+    static SCOPES: RefCell<Vec<(usize, bool)>> = const { RefCell::new(Vec::new()) };
+}
+
+#[cfg(debug_assertions)]
+fn open_scope(hot: bool) -> usize {
+    SCOPES.with_borrow_mut(|scopes| {
+        let id = scopes.last().map_or(0, |&(id, _)| {
+            id.checked_add(1).expect("hot scope identity exhausted")
+        });
+        scopes.push((id, hot));
+        id
+    })
+}
+
+#[cfg(debug_assertions)]
+fn close_scope(id: usize) {
+    SCOPES.with_borrow_mut(|scopes| {
+        if scopes.last().is_some_and(|&(last, _)| last == id) {
+            scopes.pop();
+            return;
+        }
+        let index = scopes
+            .iter()
+            .rposition(|&(live, _)| live == id)
+            .expect("closing a scope that is not open");
+        scopes.remove(index);
+    });
 }
 
 /// The installed violation hook, or `None` for the default (print and abort). Read only when a violation happens.
@@ -132,7 +157,9 @@ pub struct HotScope;
 /// Keeps one hot scope open; dropping it closes the scope.
 #[must_use = "the scope closes when the guard drops"]
 pub struct HotGuard {
-    // The depth is the current thread's: the guard stays on it.
+    #[cfg(debug_assertions)]
+    id: usize,
+    // The scope belongs to the current thread.
     _thread: PhantomData<*const ()>,
 }
 
@@ -140,8 +167,8 @@ pub struct HotGuard {
 #[must_use = "the scopes return when the guard drops"]
 pub struct ColdGuard {
     #[cfg(debug_assertions)]
-    saved: u32,
-    // The depth is the current thread's: the guard stays on it.
+    id: usize,
+    // The scope belongs to the current thread.
     _thread: PhantomData<*const ()>,
 }
 
@@ -149,9 +176,9 @@ impl HotScope {
     /// Opens a hot scope on this thread.
     #[inline]
     pub fn enter() -> HotGuard {
-        #[cfg(debug_assertions)]
-        DEPTH.with(|depth| depth.set(depth.get() + 1));
         HotGuard {
+            #[cfg(debug_assertions)]
+            id: open_scope(true),
             _thread: PhantomData,
         }
     }
@@ -161,7 +188,7 @@ impl HotScope {
     pub fn leave() -> ColdGuard {
         ColdGuard {
             #[cfg(debug_assertions)]
-            saved: DEPTH.with(|depth| depth.replace(0)),
+            id: open_scope(false),
             _thread: PhantomData,
         }
     }
@@ -171,7 +198,7 @@ impl HotScope {
     pub fn active() -> bool {
         #[cfg(debug_assertions)]
         {
-            DEPTH.with(|depth| depth.get() > 0)
+            SCOPES.with_borrow(|scopes| scopes.last().is_some_and(|&(_, hot)| hot))
         }
         #[cfg(not(debug_assertions))]
         {
@@ -282,10 +309,7 @@ impl Drop for HotGuard {
     #[inline]
     fn drop(&mut self) {
         #[cfg(debug_assertions)]
-        DEPTH.with(|depth| {
-            debug_assert!(depth.get() > 0, "a hot scope closed twice");
-            depth.set(depth.get().saturating_sub(1));
-        });
+        close_scope(self.id);
     }
 }
 
@@ -293,7 +317,7 @@ impl Drop for ColdGuard {
     #[inline]
     fn drop(&mut self) {
         #[cfg(debug_assertions)]
-        DEPTH.with(|depth| depth.set(self.saved));
+        close_scope(self.id);
     }
 }
 

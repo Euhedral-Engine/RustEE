@@ -157,3 +157,49 @@ fn reacquiring_a_lifecycle_lock_observes_the_last_write() {
     assert_eq!(mutex.into_inner(), 42);
     assert_eq!(rw.into_inner(), 43);
 }
+
+#[cfg(debug_assertions)]
+#[test]
+fn closing_a_suspended_hot_scope_leaves_the_thread_cold() {
+    let hot = HotScope::enter();
+    let cold = HotScope::leave();
+
+    drop(hot);
+    assert!(!HotScope::active());
+    drop(cold);
+    assert!(!HotScope::active());
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn a_hot_scope_opened_during_suspension_stays_hot_until_closed() {
+    let outer = HotScope::enter();
+    let cold = HotScope::leave();
+    let inner = HotScope::enter();
+
+    assert!(HotScope::active());
+    drop(outer);
+    assert!(HotScope::active());
+    drop(cold);
+    assert!(HotScope::active());
+    drop(inner);
+    assert!(!HotScope::active());
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn nested_suspensions_restore_only_live_hot_scopes() {
+    let outer = HotScope::enter();
+    let first = HotScope::leave();
+    let inner = HotScope::enter();
+    let second = HotScope::leave();
+
+    drop(inner);
+    assert!(!HotScope::active());
+    drop(second);
+    assert!(!HotScope::active());
+    drop(first);
+    assert!(HotScope::active());
+    drop(outer);
+    assert!(!HotScope::active());
+}
