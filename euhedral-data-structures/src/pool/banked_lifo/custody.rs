@@ -758,7 +758,7 @@ impl BankedLifo {
     pub(in crate::pool) fn is_empty(&self, head: &LifoHead) -> bool {
         proof_decl! { let ghost invoked = vs@; let tracked observed; }
         let tagged = {
-            proof_with! { Tracked(&mut *vs), Tracked(None) => Tracked(observed) }
+            proof_with! { Tracked(&mut *vs), Tracked(None), Tracked(None) => Tracked(observed) }
             head.fast.tagged.sample()
         };
         proof_decl! { let ghost sample_view = vs@; let ghost sampled = observed; }

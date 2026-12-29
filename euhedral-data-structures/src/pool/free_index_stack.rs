@@ -360,6 +360,70 @@ impl FreeIndexStack {
         event
     }
 
+    /// Bank switches, failed selector comparisons and total physical
+    /// changes through the mark returned to this publisher.
+    pub closed spec fn selector_retries(&self, receipt: FreeIndexPush<'_>) -> (nat, nat, nat) {
+        progress::selector_retries(receipt.publication.unwrap().1)
+    }
+
+    pub closed spec fn missing_selector(&self, receipt: FreeIndexPush<'_>, at: nat) -> bool {
+        progress::missing_selector(padded_inner(self.head), receipt.publication.unwrap().1, at)
+    }
+
+    pub proof fn count_selector(
+        &self, idx: u32, invoked: ThreadView, returned: ThreadView, receipt: FreeIndexPush<'_>,
+    ) -> (gap: Option<nat>)
+        requires self.pushed(idx, true, invoked, returned, receipt),
+        ensures ({
+            let (switches, losses, total) = self.selector_retries(receipt);
+            &&& switches + losses <= total
+            &&& total <= 3 || gap.is_some()
+            &&& gap.is_some() ==> self.missing_selector(receipt, gap.unwrap())
+            &&& gap.is_none() ==> forall|at: nat| !(#[trigger] self.missing_selector(receipt, at))
+        }),
+    {
+        let (input, pushed) = receipt.publication.unwrap();
+        let outside = progress::count_selector(self.lifo, padded_inner(self.head), pushed, idx, input, receipt.checked, returned);
+        if outside.is_none() {
+            assert forall|at: nat| !(#[trigger] self.missing_selector(receipt, at)) by {
+                assert(!progress::missing_selector(padded_inner(self.head), pushed, at));
+            }
+        }
+        outside
+    }
+
+    /// Help attempts, closed gate refreshes and physical changes through the checkout's
+    /// final selector read, tagged removal or rollover.
+    pub closed spec fn reader_rank(&self, receipt: FreeIndexPop) -> (nat, nat, nat) {
+        progress::reader_rank(receipt.popped)
+    }
+
+    pub closed spec fn missing_reader_edit(&self, receipt: FreeIndexPop, at: nat) -> bool {
+        progress::missing_reader(padded_inner(self.head), receipt.popped, at)
+    }
+
+    pub proof fn count_reader(
+        &self, result: Option<u32>, invoked: ThreadView, returned: ThreadView, receipt: FreeIndexPop,
+    ) -> (gap: Option<nat>)
+        requires self.popped(result, invoked, returned, receipt),
+        ensures ({
+            let (switches, closed, total) = self.reader_rank(receipt);
+            &&& switches + closed + self.reader_visits(receipt).1 <= total
+            &&& total <= 3 || gap.is_some()
+            &&& gap.is_some() ==> self.missing_reader_edit(receipt, gap.unwrap())
+            &&& gap.is_none() ==> forall|at: nat| !(#[trigger] self.missing_reader_edit(receipt, at))
+        }),
+    {
+        let outside = progress::count_reader(self.lifo, padded_inner(self.head), receipt.popped,
+            result, receipt.custody, invoked, receipt.removed_at);
+        if outside.is_none() {
+            assert forall|at: nat| !(#[trigger] self.missing_reader_edit(receipt, at)) by {
+                assert(!progress::missing_reader(padded_inner(self.head), receipt.popped, at));
+            }
+        }
+        outside
+    }
+
     /// The installed tagged edit, or the switch that made fallback
     /// permanent. A switch may predate this invocation. The final two
     /// values count changes and indicate omitted edits for that step.
@@ -377,7 +441,7 @@ impl FreeIndexStack {
             let (before, after, step, entered, exited, fallback, changes, outside) = self.selector_change(receipt);
             let old = before.hist().value(step.load_timestamp);
             let new = after.hist().value(step.load_timestamp + 1);
-            &&& changes == 1 && !outside
+            &&& changes == 1 && !outside && self.selector_retries(receipt).2 > 0
             &&& before.loc() == self.identity().0 && after.loc() == self.identity().0
             &&& step.weak == Some(false) && step.success_order == Ordering::AcqRel
             &&& step.failure_order == Some(Ordering::Acquire)

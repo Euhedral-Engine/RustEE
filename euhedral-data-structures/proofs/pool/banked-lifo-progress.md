@@ -196,9 +196,26 @@ edit inside the call. A cohort push identifies the switch to
 permanent fallback seen on handoff. That switch may predate the
 call. The checked interval for this client is just the identified
 step. Its history contains one change and no unreported active edit.
-The general bound uses the supplied history and rows. Applying it
-to all retries also requires linking their observations to that
-history in order.
+
+The [retry count](../../src/pool/banked_lifo/banks/proof/verus/turns.rs)
+starts at construction. Each changed word records its physical
+history up to the new mark. A read or a same-word sample preserves
+that mark. A later word with the same bits after intervening changes
+has a different mark and a higher count. Each attempt carries its
+previous observation into the next acquire. A failed comparison, a
+changed empty confirmation and a switch attempt each spend at least
+one change. A pop also spends one change for a closed gate or a
+reader that fails validation. The pending prefix is checked on the
+next attempt, before the caller needs to finish. This charges the
+inner and outer loops against the same history.
+
+The returned count for an accepted push is positive. The single-call
+bounds for push and pop use just the caller's edit and report any
+unmatched active edit by position. For a complete execution prefix
+with width `W` and `d` returns, every such pending count is at most
+`2 * (W + d) + 1`. Applying this bound requires an invocation row
+for each active edit, including edits by paused callers. Repeated
+help alone cannot pay for infinitely many retries.
 
 ## Reader traffic after a stable selector observation
 
@@ -222,6 +239,16 @@ cannot predate `p`. The initial selector load may be historical. A
 count comparison that still sees an older message can spend a
 position in the prefix before `p`. On a closed bank only existing
 readers can decrement the count until another physical reopening.
+
+A [closed read](../../src/pool/banked_lifo/gate.rs) names the physical
+gate and its exact message time. An active bank was either open at
+construction or reopened after every such closed message. Entry and
+departure preserve this fact. The selector publishes the opening
+with the active generation. Even a historical acquire of that mark
+orders the gate read after that opening. If this read finds the bank
+closed, the next current selector sample must therefore have moved
+on. A caller paused after closing a bank cannot leave peers retrying
+a closed read on the same selector mark.
 
 Take a proposed selector cutoff timestamp `c`. The
 [reader entries](../../src/pool/banked_lifo/banks/proof/verus/readers.rs)
@@ -363,9 +390,8 @@ interference ends.
   change or hand off to the cohort. A missed comparison reads a
   different word. An empty observation is confirmed by a current
   sample. A changed confirmation identifies a later write in the
-  same history. The selector bound counts
-  changes across freezes and activations. Its use for all retries
-  still needs coverage of the corresponding observation intervals.
+  same history. The selector bound counts changes across freezes
+  and activations using the active edits in the supplied prefix.
   A suspended reader can prevent reuse of a bank. The fallback
   does not wait for that reader. The reader count bound applies
   during a continuous opening when the selector stays stable.

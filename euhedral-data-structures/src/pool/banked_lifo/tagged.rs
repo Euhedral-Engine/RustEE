@@ -2,7 +2,7 @@
 //! Shared tagged-head state and construction.
 
 #[cfg(verus_keep_ghost)]
-use super::banks::selectors;
+use super::banks::{selectors, turns};
 #[cfg(verus_keep_ghost)]
 use super::dispatch::{OrderObservation, RosterAccess, slot_attachment};
 #[cfg(verus_keep_ghost)]
@@ -149,6 +149,7 @@ impl InvariantPredicate<Key, Contents> for TagPred {
         &&& contiguous(history, key.1, last)
         &&& selectors::physical(history, key.1, last)
         &&& selectors::issued(ledger.value(), key.0)
+        &&& turns::ranked(ledger.value(), history, key.1, last)
         &&& tags::covers_updates(history, history.thread_view(last))
         &&& ledger.instance_id() == key.4
         &&& stored.instance_id() == key.6
@@ -202,7 +203,7 @@ impl InvariantPredicate<Key, Contents> for TagPred {
             &&& permit.is_some()
             &&& permit.unwrap().instance_id() == bank_of(key.3, current)
             &&& published.is_some()
-            &&& permit.unwrap().value() == (published.unwrap().element(), true)
+            &&& permit.unwrap().value() == (published.unwrap().element(), true, ledger.value().marks[last].opening)
             &&& ledger.value().marks[last].generation == Some(permit.unwrap().value().0)
         }
         &&& tag(history.value(last)) == FROZEN ==> permit.is_none()
@@ -633,7 +634,7 @@ impl TaggedHead {
             inline.domain == (init.directory, capacity),
             cohort_encoding(capacity).wf(),
             activation.instance_id() == models.0.id(),
-            activation.value() == (0nat, false),
+            activation.value() == (0nat, false, None),
         ensures
             head.wf(), head.record_registry() == registry.0, head.registered_records() == registry.1,
             head.capacity() == capacity, head.backing_id() == backing, head.debt_id() == debt,
@@ -659,6 +660,7 @@ impl TaggedHead {
                 tags::first_update(pt.hist(), time);
                 selectors::initial(pt.hist(), time);
                 selectors::start(ledger.value(), pt.loc(), time);
+                turns::initial(ledger.value(), pt.hist(), time);
                 assert(contiguous(cohort_point.hist(), cohort_first, cohort_first));
                 last_is_unique(cohort_point, cohort_first, cohort_first);
                 chain.publish_top(directory, pt.hist().thread_view(time));
@@ -675,7 +677,7 @@ impl TaggedHead {
                     assert(at == time);
                 }
             }
-            let tracked (Tracked(active), Tracked(published)) = models.0.publish(0, activation);
+            let tracked (Tracked(active), Tracked(published)) = models.0.publish(0, None, activation);
             let tracked (Tracked(chain_storage), Tracked(stored)) = ChainStorage::Instance::initialize(chain, chain.owners);
             let tracked pending_root = RootChain { dormant: Some(pending), active: None, detached: None };
             let tracked (Tracked(rooted_chain), Tracked(cohort_held)) = RootChainStorage::Instance::initialize(pending_root, Some(pending_root));
