@@ -250,6 +250,175 @@ fn an_idle_single_writer_excludes_phantom_front_items() {
     }
 }
 
+verus! {
+
+/// Each dequeue and enqueue at the same ticket name the same publication.
+proof fn matching_fill_and_drain<T>(
+    tracked filled: &Map<int, crate::queues::SpscEnqueue<T, crate::queues::TaggedSlot<T>>>,
+    tracked taken: &Map<int, crate::queues::SpscDequeue<T, crate::queues::TaggedSlot<T>>>,
+    end: int,
+)
+    requires
+        0 <= end,
+        forall |k: int| 0 <= k < end ==> {
+            &&& #[trigger] filled.contains_key(k)
+            &&& taken.contains_key(k)
+            &&& filled[k].ticket() == taken[k].ticket()
+            &&& filled[k].registry() == taken[k].registry()
+        },
+    ensures
+        forall |k: int| 0 <= k < end ==> {
+            &&& #[trigger] taken[k].item() == filled[k].item()
+            &&& taken[k].published_view() == filled[k].published_view()
+        },
+    decreases end
+{
+    if end > 0 {
+        matching_fill_and_drain(filled, taken, end - 1);
+        let k = end - 1;
+        assert(filled.contains_key(k));
+        taken.tracked_borrow(k).agrees_with(filled.tracked_borrow(k));
+    }
+}
+
+} // verus!
+
+/// A published front survives an arbitrary fill. Peek keeps it in place,
+/// poll takes it once and the next drain returns the original vector in order.
+#[verus_verify(spinoff_prover)]
+#[verus_spec(output =>
+    ensures
+        output.0 == first,
+        output.1@ == old(batch)@,
+        final(batch)@.len() == 0,
+)]
+fn a_growing_queue_returns_the_offered_item_and_the_whole_fill<T>(
+    first: T,
+    batch: &mut Vec<T>,
+) -> (T, Vec<T>) {
+    proof_decl! {
+        Single::requires_exclusive_ownership();
+        let tracked mut writer;
+        let tracked reader;
+        let ghost input = batch@;
+    }
+    let (_queue, mut producer, mut consumer) = {
+        proof_with! { Ghost(false) => (Tracked(writer), Tracked(reader), _, _) }
+        SpscQueue::<T>::new_with_handles(2)
+    };
+    proof_decl! { let tracked offered; }
+    let sent = {
+        proof_with! { Tracked(&mut writer) => Tracked(offered) }
+        producer.offer(first)
+    };
+    proof_decl! {
+        assert(sent.is_ok());
+        let tracked front = offered.tracked_unwrap();
+        let ghost after_offer = writer@;
+        let tracked filled;
+    }
+    let moved = {
+        proof_with! { Tracked(&mut writer) => Tracked(filled) }
+        producer.fill(batch)
+    };
+    proof_decl! {
+        assert(moved == input.len() && batch@.len() == 0);
+        let ghost published = writer@;
+        ThreadView::contains_trans(published, after_offer, front.published_view());
+        ThreadView::join_contains(reader@, published);
+        let tracked mut view = reader.join(writer);
+        consumer.spsc_attached_later(reader@, view@);
+        let ghost joined = view@;
+        ThreadView::contains_trans(joined, published, front.published_view());
+    }
+    {
+        proof_decl! { let tracked peek; let tracked empty; }
+        let value = {
+            proof_with! { Tracked(&mut view), Tracked(None) => (Tracked(peek), Tracked(empty), _) }
+            consumer.peek()
+        };
+        proof! {
+            if value.is_none() {
+                empty.tracked_unwrap().excludes_visible(&front, joined);
+                assert(false);
+            }
+            peek.tracked_unwrap().agrees_with(&front);
+            assert(*value.unwrap() == first);
+        }
+    }
+    proof_decl! {
+        assert(consumer.spsc_ticket() == 0 && consumer.spsc_front_ready());
+        let ghost after_peek = view@;
+        let tracked polled;
+    }
+    let head = {
+        proof_with! { Tracked(&mut view), Tracked(None) => (Tracked(polled), _, _, _, _) }
+        consumer.poll()
+    };
+    let mut result = Vec::<T>::new();
+    proof_decl! {
+        assert(head.is_some());
+        polled.tracked_unwrap().agrees_with(&front);
+        assert(head == Some(first) && consumer.spsc_ticket() == 1);
+        let ghost before_drain = view@;
+        ThreadView::contains_trans(before_drain, after_peek, joined);
+        ThreadView::contains_trans(before_drain, joined, published);
+        let ghost initial = result;
+        let tracked taken;
+        let tracked stopped;
+        let ghost trace;
+    }
+    let count = {
+        proof_with! {
+            Tracked(&mut view), Tracked(None), Tracked(None)
+                => (Tracked(taken), Ghost(trace), Tracked(stopped), _, _, _, _, _)
+        }
+        consumer.drain_to(&mut result, moved as u64)
+    };
+    proof! {
+        if count < moved {
+            let tracked next = filled.tracked_borrow(count as int);
+            ThreadView::contains_trans(before_drain, published, next.published_view());
+            assert(trace.refused.is_none());
+            stopped.tracked_unwrap().excludes_visible(next, before_drain);
+            assert(false);
+        }
+        assert(count == moved && consumer.spsc_ticket() == producer.spsc_ticket());
+        let ghost items = Seq::new(count as nat, |k: int| taken[k].item());
+        assert forall |k: int| 0 <= k < count implies {
+            &&& #[trigger] filled.contains_key(k)
+            &&& taken.contains_key(k)
+            &&& filled[k].ticket() == taken[k].ticket()
+            &&& filled[k].registry() == taken[k].registry()
+        } by {
+            assert(filled[k].ticket() == 1 + k && taken[k].ticket() == 1 + k);
+        }
+        matching_fill_and_drain(&filled, &taken, count as int);
+        assert forall |k: int| 0 <= k < count implies #[trigger] items[k] == input[k] by {
+            assert(taken[k].item() == filled[k].item());
+            assert(filled[k].item() == input[k]);
+        }
+        assert(items =~= input);
+        vec_transfer_appends(initial, result, items);
+        assert(result@ =~= input);
+    }
+    proof_decl! { let tracked extra; }
+    let more = {
+        proof_with! { Tracked(&mut view), Tracked(None) => (Tracked(extra), _, _, _, _) }
+        consumer.poll()
+    };
+    proof! {
+        if more.is_some() {
+            extra.tracked_unwrap().before_writer(
+                &producer, vstd::invariant::create_open_invariant_credit(), published,
+            );
+            assert(false);
+        }
+        assert(more.is_none());
+    }
+    (head.unwrap(), result)
+}
+
 #[verus_verify]
 fn growing_spsc_tagged_poll_peek_drain_clear_and_batch(discard: bool) {
     proof_decl! {
