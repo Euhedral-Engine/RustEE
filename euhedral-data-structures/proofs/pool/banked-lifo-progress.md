@@ -737,19 +737,107 @@ from different reads or different heads.
 
 ## From changing words to completed operations
 
-Supply every relevant public and inner entry, its actual owner and
-return clock, and all physical receipts through the cutoff, including
-unfinished attempts. The projection checks distinct public hosts and
-allows at most `W+d` banked invocations when at most `W` public calls
-overlap and `d` have returned. With complete observations this gives
-the public bound `L(W+d)` for the four cohort loops. The helper bounds
-above apply separately to each finite sequence of visits. A bounded
-number of public returns would therefore leave only finitely many
-stack steps, including the pending work on behalf of paused callers.
+Consider ordinary control flow after successful construction. Let
+`C` be capacity and `W` a finite limit on simultaneous public calls,
+including nested calls. A worker may pause permanently. It keeps
+one place until its call returns. Reentry uses another place even
+on the same thread. Suppose at most `D` public calls have returned
+since construction. Set `N = W + D`.
 
-This last composition is an execution argument using the local
-proofs. It presumes that the execution continues taking stack steps
-and that the underlying atomic operations complete. It gives no
-fairness, time bound, guarantee of successful input acceptance when
-full, or termination of arbitrary callbacks. Initialization can fail
-before an instance is available. A paused caller need never run again.
+Each public mutation enters its catalog once and dispatches at most
+once. Invalid inputs, unsuccessful checkouts and empty calls can use
+fewer resources. Every catalog read sees at most `N` entries. The
+[credit reads](size-class-pool.md) also see at most `N` decisions.
+A returning call may already have recorded its answer, yet still be
+paused before the caller receives it. It still occupies a place in
+`W` and counts only once in the entry bound. No synchronized read
+across heads, words or catalogs is required.
+
+### Checked ranks
+
+Use the same upper bounds for every read in this prefix. For one
+execution of a retry loop the [common allowance](../../src/pool/banked_lifo/verus/slot_actors.rs)
+is
+
+```
+A = 5*C + 2 + 4*N + 2*N*(5*C + 3 + 4*N)
+G = 1 + 4*N*(4*(C + N) + 2)
+P = 2*N*(1 + A)*(2*C + 2)
+M = A + G + P
+```
+
+These are upper bounds. No measured changes from different observations
+are added. Verus checks at a charged ordinal `i` that `i <= M` and, if
+positive, `M - i < M - (i - 1)`. The bound is conditional on the entry
+or decision count at that read fitting `W + D`. It applies to these
+actual steps.
+
+* Selecting a tagged bank spends a passage before trying an opening
+  or a reader entry. The cursor increases across visits, including
+  lost validations and outer retries. It can spend at most
+  `4*(C + N) + 2 <= A` passages. Each lost strong entry comparison
+  also advances the checkout's failure count for that bank, bounded
+  by `G`. A stale initial read remains legal.
+* A lost admission for a pop or detach advances the observed cohort
+  loss count. A push or retained pop charges its next attempt using
+  the combined prefix of cohort losses and missed reservations.
+  Both ordinals fit `A`. A caller that pauses immediately after a
+  loss spends no further attempt until it checks this prefix.
+* A missed epoch scan or a failed bitmap word iteration advances
+  the local ordinal bounded by that inventory's funded revision,
+  at most `A`. A lost pin comparison advances the current pin
+  loop's count, at most `P`.
+* A lost class credit comparison, lost slot comparison or failed
+  fallback sweep advances its local count by one. The upper bound
+  `2*N` fits `A`, including confirmed full decisions and pending
+  reservations.
+
+### Finite nesting
+
+The remaining step is a control-flow argument for ordinary returns. Verus checks the local
+ranks and the loops with explicit decreases. It does not execute a
+scheduler or prove a temporal property over all interleavings.
+
+In one class push, at most one credit reservation precedes the read-only
+scan and fallback. A fallback sweep visits finitely many preallocated
+words. Each word claim can take at most `M` retries and a final attempt.
+There are at most `M` failed sweeps before a last sweep or suspension.
+The public operation can dispatch at most one banked mutation.
+
+In a tagged mutation, a bank switch or retried tagged comparison
+requires another passage before another attempt. A non-tagged
+observation ends that path. A dispatch can enter the cohort at most
+once. One admission loop and one candidate loop suffice, with at
+most one immediate removal between them. Each proposal can try one
+pin and one record allocation. A push against an empty encoding can
+also try one epoch allocation, even if it later loses installation.
+Each allocation scan visits finitely many words. Each word visit,
+epoch scan sequence and pin attempt has its own decreasing rank.
+A paused proposal needs no future release to keep these bounds.
+
+A detached chain has at most `C` members. Returning the slots and
+credits does not add another mutation to that dispatch. Any reentry
+is a separate public invocation. Callback code can block forever.
+It keeps the drain's place in `W` until that call returns. Code
+running only in the callback contributes no pool steps. A particular
+drain needs normal callback returns to finish normally. The separate
+[unwind handoff](size-class-pool.md) remains outside this claim.
+Construction can fail before the instance exists. Subsequent stack
+operations use preallocated storage.
+
+Consequently finitely many invocations can take only finitely many
+pool steps under the fixed cap when the atomic primitives complete.
+If continued pool execution with bounded overlap had only finitely
+many returns, all its prefixes would have one common finite `M`.
+The finite nesting above excludes that execution. This gives
+system-wide progress. It gives no per-thread fairness, successful
+acceptance on a full pool, deadline or guarantee that any particular
+callback finishes.
+
+### Separate aggregate bound
+
+With complete histories, the four cohort loops also have the
+cumulative bound `L(W+D)` above. That projection needs every relevant
+public and inner entry, its owner, return clock and physical receipts
+through the cutoff, including unfinished attempts. The per-loop ranks
+use actual reads at the charged steps and require no supplied history.

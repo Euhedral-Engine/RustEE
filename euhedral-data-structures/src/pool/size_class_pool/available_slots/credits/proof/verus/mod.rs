@@ -3,7 +3,7 @@
 
 use super::super::model::{Availability, Receipt};
 use crate::pool::banked_lifo::dispatch::progress::{
-    count_entries, distinct_entries, outstanding, slots,
+    TransferCounts, count_entries, distinct_entries, outstanding, slots,
 };
 use vstd::prelude::*;
 
@@ -93,6 +93,11 @@ pub(in crate::pool::size_class_pool) proof fn pending(observed: Availability::sn
                 ==> observed.element().responses > completed,
 {
     reveal(bounded);
+    assert forall|capacity: u32, width: nat, answers: nat|
+        observed.element().pending + observed.element().responses <= width + answers
+        implies #[trigger] TransferCounts::advances(capacity, width, answers, used) by {
+        assert(used <= 2 * (width + answers));
+    }
     assert forall|entries: Entries, hosts: Seq<nat>, owners: Seq<nat>, returned: Map<nat, nat>, width: nat|
         #[trigger] supplied(entries, hosts, owners, returned, width) implies used <= 2 * (width + returned.len())
             || exists|e: Receipt| #[trigger] missing(observed, entries, e) by {

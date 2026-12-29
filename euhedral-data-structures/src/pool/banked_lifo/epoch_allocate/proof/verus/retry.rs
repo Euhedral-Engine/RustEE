@@ -48,6 +48,7 @@ impl BankedLifo {
         let tracked catalog = self.slot_actor_catalog();
         let tracked observed = catalog.inspect().1.get();
         let tracked (Ghost(latest), _) = self.free_epochs.inventory().funded_sample(credit, last, catalog, &observed);
+        latest.rank(self.capacity(), misses.len());
         latest
     }
 

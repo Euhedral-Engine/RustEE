@@ -547,6 +547,7 @@ impl TaggedHead {
             let tracked (Tracked(next), Tracked(grant)) =
                 actors.0.passage(prior.key(), prior.value(), reading.element(), &reading, prior);
             result = (next, grant, actors.0.clone(), Ghost(reading.totals(actors.0)));
+            result.3@.rank(self.capacity(), result.0.value());
         });
         result
     }

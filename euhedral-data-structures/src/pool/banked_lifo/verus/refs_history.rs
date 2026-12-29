@@ -321,6 +321,7 @@ impl PinHistory {
         assert(supply.count() * limit <= budget * limit)
             by(nonlinear_arith) requires supply.count() <= budget;
         self.payment = Some(counts);
+        counts.rank(catalog.capacity(), self.losses.len());
     }
 
     pub(in crate::pool::banked_lifo) proof fn confirm(
