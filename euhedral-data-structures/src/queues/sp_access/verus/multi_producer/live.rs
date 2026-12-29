@@ -3618,6 +3618,10 @@ proof fn pending_excludes_publication<T, S: SlotStorage<T>>(
     ensures
         0 <= granted.0.right().position,
         !state.pub_table@.contains_key(granted.0.right().position),
+        state.generations.contains_key(granted.2.1@.0),
+        gen_frozen(GenEntry::from_parts(state.generations[granted.2.1@.0])) matches Some(fr)
+            ==> granted.0.right().position < fr,
+        2 * (granted.0.right().position + 1) <= state.tails@.positions()[state.tails@.tip()],
 {
     reveal(live_inv);
     reveal(gen_entry_valid_fields);
@@ -3665,6 +3669,7 @@ proof fn pending_excludes_publication<T, S: SlotStorage<T>>(
     if life.frozen.is_some() {
         assert(p < life.frozen.unwrap());
     }
+    live_mark_before_tail(key, *state, g, p);
     if state.pub_table@.contains_key(p) {
         reveal(pub_valid);
         reveal(gen_intervals_valid);
@@ -4819,6 +4824,41 @@ pub(in crate::queues) proof fn tail_read_behind_capacity<T, S: SlotStorage<T>>(
     });
 }
 
+/// An issued data-slot grant records a tail update that already
+/// covers its position, even when the producer has yet to publish.
+#[verifier::spinoff_prover]
+proof fn live_mark_before_tail<T, S: SlotStorage<T>>(
+    key: LiveKey<T, S>, state: LiveState<T, S>, g: nat, p: int,
+)
+    requires
+        live_inv(key, state),
+        state.generations.contains_key(g),
+        GenEntry::from_parts(state.generations[g]).life matches Some(lp)
+            && Life::from_parts(lp).marks.contains_key(p) && Some(p) != Life::from_parts(lp).frozen,
+    ensures
+        2 * (p + 1) <= state.tails@.positions()[state.tails@.tip()],
+{
+    reveal(live_inv);
+    reveal(gen_entry_valid_fields);
+    assert(gen_entry_valid(key, state, g));
+    let life = Life::from_parts(GenEntry::from_parts(state.generations[g]).life.unwrap());
+    let tails = state.tails@;
+    tails.positions_cover(state.tail);
+    assert(life.marks.contains_key(p) && Some(p) != life.frozen);
+    let stamp = choose |t: nat| #[trigger] tails.positions().contains_key(t)
+        && 2 * (p + 1) <= tails.positions()[t]
+        && view_covers_tail(
+            tails, state.tail, state.epochs@, state.epoch, key.words.window() as int,
+            life.marks[p]@.granted, t,
+        );
+    assert(tails.positions().contains_key(stamp));
+    assert(state.tail.hist().contains_timestamp(stamp));
+    assert(stamp <= tails.tip());
+    if stamp < tails.tip() {
+        assert(tails.positions()[stamp] < tails.positions()[tails.tip()]);
+    }
+}
+
 /// Every published ticket is covered by a successful earlier reservation.
 /// A retired generation ends before the first position of the current generation.
 #[verifier::spinoff_prover]
@@ -4844,12 +4884,8 @@ proof fn publication_before_tail<T, S: SlotStorage<T>>(
     let stamp = if eg.life.is_some() {
         let life = Life::from_parts(eg.life.unwrap());
         assert(life.marks.contains_key(pos) && Some(pos) != life.frozen);
-        choose |t: nat| #[trigger] tails.positions().contains_key(t)
-            && 2 * (pos + 1) <= tails.positions()[t]
-            && view_covers_tail(
-                tails, state.tail, state.epochs@, state.epoch, key.words.window() as int,
-                life.marks[pos]@.granted, t,
-            )
+        live_mark_before_tail(key, state, g, pos);
+        return;
     } else {
         reveal(gen_intervals_valid);
         let current = GenEntry::from_parts(state.generations[active]);
@@ -5006,6 +5042,59 @@ proof fn publication_generation<T, S: SlotStorage<T>>(
             end <= GenEntry::from_parts(state.generations[active]).fixed@.key.first);
         assert(position < gen_frozen(entry).unwrap());
     }
+}
+
+/// While the single consumer holds a published front, a reservation
+/// beyond its chunk window must belong to a later generation. Its owner
+/// can delay publishing across the link without giving up the slot.
+#[verifier::spinoff_prover]
+pub(in crate::queues) proof fn pending_after_front<T, S: SlotStorage<T>>(
+    tracked shared: &LiveShared<T, S>, tracked credit: OpenInvariantCredit,
+    tracked floor: &CycleFloorTok, tracked budget: &CycleBudgetTok,
+    tracked held: &ConsumerHeadTok,
+    tracked front: &PubReceipt<T>, tracked granted: &LiveGrant<T, S>,
+)
+    requires
+        !shared.constant().words.bounded(),
+        shared.constant().words.window() == 2 * (shared.constant().slots as int - 1),
+        floor.id() == shared.constant().cycle_floor_id,
+        budget.instance_id() == shared.constant().cycle.id(),
+        held.id() == shared.constant().consumer_id,
+        observations::pub_issued(*front, shared.constant().pub_log),
+        observations::gen_issued(granted.2, shared.constant().gen_log),
+        granted.0.right().ticket.instance_id() == granted.2.1@.1.key.registry,
+        held@.head_pos == 2 * front.1@.0,
+        held@.head_pos + shared.constant().words.window() < 2 * (granted.0.right().position + 1),
+        floor@ + (TICKET_PERIOD - 1 - shared.constant().words.window() - budget.count() as int)
+            == 2 * (granted.0.right().position + 1),
+    ensures front.1@.1 < granted.2.1@.0,
+    opens_invariants [shared.namespace()]
+{
+    open_atomic_invariant_in_proof!(credit => shared.objective().inner() => parts => {
+        reveal(live_inv);
+        reveal(gen_intervals_valid);
+        let tracked state = LiveState::unpack(parts);
+        state.cycle_floor_auth.agree(floor);
+        state.consumer_auth.agree(held);
+        state.cycle_inst.budget_tail_upper_bound(
+            budget.count(), &state.cycle_tail, &state.cycle_floor, budget,
+        );
+        observations::authenticate_pub(&state.pub_log, &state.pub_log_inst, front, state.pub_table@);
+        pending_excludes_publication(shared.constant(), &state, granted);
+        let ghost p = granted.0.right().position;
+        let ghost g = granted.2.1@.0;
+        let ghost active = state.ledger@.generation_at(state.tails@.tip());
+        assert(state.cycle_tail.value() == 2 * (p + 1));
+        active_window_limit(shared.constant(), state, p);
+        publication_generation(shared.constant(), state, front.1@.0);
+        if g < active {
+            let ghost entry = GenEntry::from_parts(state.generations[g]);
+            assert(gen_frozen(entry) matches Some(fr)
+                && fr <= GenEntry::from_parts(state.generations[active]).fixed@.key.first);
+            assert(false);
+        }
+        parts = state.pack();
+    });
 }
 
 /// A held item and a later publication beyond its window cannot belong to

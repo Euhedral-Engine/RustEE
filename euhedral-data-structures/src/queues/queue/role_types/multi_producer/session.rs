@@ -15,14 +15,14 @@ use crate::queues::sp_access::verus::multi_producer::cycle_budget::{
     obs_weight, retired_weight,
 };
 use crate::queues::sp_access::verus::multi_producer::live::{
-    CycleFloorTok, CycleObserver, FullSample, HeadRead, LiveShared, ObserverShare,
+    CycleFloorTok, CycleObserver, FullSample, HeadRead, LiveGrant, LiveShared, ObserverShare,
     advance_observer_with_head, authenticate_pub_unique, bounded_publication, clone_head_read,
     clone_publication, distinct_pub_positions, enter_peer_observer as live_enter_peer_observer,
     enter_peer_observer_at_head as live_enter_peer_observer_at_head, fifo_order_positions,
     head_bound_after_observer as live_head_bound_after_observer,
     head_bound_order as live_head_bound_order, head_read_budget_upper_bound,
-    leave_observer as live_leave_observer, publication_budget_bound, publications_span_chunks,
-    reclaim_observer_share as live_reclaim_observer_share,
+    leave_observer as live_leave_observer, pending_after_front, publication_budget_bound,
+    publications_span_chunks, reclaim_observer_share as live_reclaim_observer_share,
     slide_cycle_floor_pair as live_slide_cycle_floor_pair,
     slide_cycle_floor_sole as live_slide_cycle_floor_sole, tail_read_behind_capacity,
     tail_read_budget_upper_bound,
@@ -1593,6 +1593,37 @@ impl<T, S: SlotStorage<T>> MpLiveSession<T, S> {
         publications_span_chunks(
             self.shared.borrow(), credit, &head.floor, &budget.inner, held,
             first.pub_receipt.tracked_borrow(), last.pub_receipt.tracked_borrow(),
+        );
+    }
+
+    /// Locate the unfilled reservation while the consumer holds the front.
+    pub(in crate::queues) proof fn pending_chunk_order(
+        tracked &self, tracked credit: OpenInvariantCredit,
+        tracked consumer: &Consumer<T, Single, S>, view: ThreadView,
+        tracked head: &MpConsumerHead<T, S>, tracked budget: &MpCycleBudget,
+        tracked first: &MpOfferReceipt<T, S>, first_item: T,
+        tracked granted: &LiveGrant<T, S>,
+    )
+        requires
+            !self.is_bounded(),
+            self.window() == 2 * (self.chunk_slots() as int - 1),
+            self.matches_consumer(consumer),
+            consumer.mp_attached_at(view), consumer.mp_held_item().is_some(),
+            self.consumer_head_ready(head, view), self.owns_budget(budget),
+            self.published_offer(first, first_item),
+            first.slot_position() == consumer.mp_consumed(),
+            observations::gen_issued(granted.2, self.shared@.constant().gen_log),
+            granted.0.right().ticket.instance_id() == granted.2.1@.1.key.registry,
+            2 * first.slot_position() + self.window() < 2 * (granted.0.right().position + 1),
+            head.cycle_floor() + (MP_TICKET_PERIOD - 1 - self.window() - budget.remaining() as int)
+                == 2 * (granted.0.right().position + 1),
+        ensures first.generation() < granted.2.1@.0,
+        opens_invariants [self.namespace()]
+    {
+        let tracked held = consumer.held_mp_head(view);
+        pending_after_front(
+            self.shared.borrow(), credit, &head.floor, &budget.inner, held,
+            first.pub_receipt.tracked_borrow(), granted,
         );
     }
 
