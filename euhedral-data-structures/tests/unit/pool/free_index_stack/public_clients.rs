@@ -320,6 +320,10 @@ pub(super) fn checkout_between_accepted_returns(
         let (steps, limit, outside) = stack.publication_checkout_progress(first_receipt, first_out, checkout);
         assert(limit == 1_500);
         assert(steps <= limit || outside);
+        let (record, epoch) = stack.bitmap_revisions(first_receipt, first_out);
+        assert((record > 0) == stack.selector_change(first_receipt).5);
+        assert(record == 0 ==> epoch == 0);
+        assert(outside || (record <= 52 && epoch <= 52));
         let growth = stack.account_pins(namespace, idx, first_in, first_out, first_receipt,
             popped, checkout_in, view@, checkout);
         let (n, failures) = stack.pin_totals(first_receipt, first_out, checkout);

@@ -1,7 +1,8 @@
 // verus: proven
 //! Physical value changes that drive retries on one bitmap word.
 
-use crate::pool::banked_lifo::trusted::id_model::word_ids;
+use crate::pool::banked_lifo::trusted::id_model::{changes, word_ids};
+use crate::pool::banked_lifo::trusted::inventory::bitmap_inventory;
 use crate::pool::trusted::history::contiguous;
 use euhedral_weak_memory::atomic_weak::{
     AtomicHistory, AtomicPointsTo, group_view_history, load_timestamp_in_view,
@@ -19,6 +20,7 @@ pub(in crate::pool::banked_lifo) tracked struct ObservedWord {
     pub tracked sample: word_ids::samples,
     pub ghost point: AtomicPointsTo<u64>,
     pub ghost view: ThreadView,
+    pub ghost snapshot: Option<bitmap_inventory::samples>,
 }
 
 impl ObservedWord {
@@ -26,8 +28,18 @@ impl ObservedWord {
 
     pub(in crate::pool::banked_lifo) open spec fn bits(self) -> u64 { self.sample.element().1 }
 
+    pub(in crate::pool::banked_lifo) open spec fn count(self) -> nat { self.sample.element().2 }
+
+    pub(in crate::pool::banked_lifo) open spec fn measured(self, inventory: InstanceId) -> bool {
+        let observed = self.snapshot.unwrap();
+        &&& self.snapshot.is_some() && observed.instance_id() == inventory
+        &&& observed.value().counted() && observed.key() == observed.value().revision
+        &&& self.count() <= observed.key()
+    }
+
     pub(in crate::pool::banked_lifo) open spec fn witnessed(self, word: InstanceId, loc: CellId) -> bool {
         &&& self.sample.instance_id() == word
+        &&& self.count() == changes(self.point.hist(), self.at()).len()
         &&& self.point.loc() == loc
         &&& self.point.hist().get_value(self.at()) == Some(self.bits())
         &&& self.point.get_timestamp(self.view).is_some()
@@ -43,9 +55,12 @@ impl ObservedWord {
             entered.contains(previous.view), previous.bits() != self.bits(),
             load_timestamp_in_view(self.point, entered, self.view, self.at()),
             self.point.hist().get_value(previous.at()) == Some(previous.bits()),
+            previous.count() == changes(self.point.hist(), previous.at()).len(),
+            self.snapshot.is_some(),
             contiguous(self.point.hist(), first, last),
         ensures
-            conflict.point == self.point,
+            conflict.point == self.point, previous.count() < self.count(),
+            conflict.limit == self.count(), conflict.observed == self.snapshot.unwrap(),
             previous.at() < conflict.at <= self.at(),
             conflict.changed(),
     {
@@ -53,16 +68,33 @@ impl ObservedWord {
         previous.point.get_timestamp_loc(self.point, entered);
         assert(previous.at() < self.at());
         let at = changing_write(self.point.hist(), first, last, previous.at(), self.at());
-        WordConflict { point: self.point, at }
+        reveal(changes);
+        let old = changes(self.point.hist(), previous.at());
+        let new = changes(self.point.hist(), self.at());
+        assert(new.contains(at) && !old.contains(at));
+        assert(old.insert(at).subset_of(new));
+        crate::pool::banked_lifo::trusted::lemma_len_subset(old.insert(at), new);
+        WordConflict { point: self.point, at, limit: self.count(), observed: self.snapshot.unwrap() }
     }
 }
 
 pub(in crate::pool::banked_lifo) ghost struct WordConflict {
     pub point: AtomicPointsTo<u64>,
     pub at: nat,
+    pub limit: nat,
+    pub observed: bitmap_inventory::samples,
 }
 
 impl WordConflict {
+    /// Claims and releases change exactly one inventory bit. Aggregate
+    /// claims pay for all changes, including releases of earlier claims.
+    pub(in crate::pool::banked_lifo) open spec fn charged(self, id: InstanceId, retries: nat) -> bool {
+        let snapshot = self.observed.value();
+        &&& self.observed.instance_id() == id && snapshot.counted()
+        &&& self.observed.key() == snapshot.revision
+        &&& retries <= self.limit <= snapshot.revision <= 2 * snapshot.births.len()
+    }
+
     pub(in crate::pool::banked_lifo) open spec fn changed(self) -> bool {
         let h = self.point.hist();
         let previous = (self.at - 1) as nat;

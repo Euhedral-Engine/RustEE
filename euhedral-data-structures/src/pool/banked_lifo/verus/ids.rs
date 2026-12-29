@@ -30,6 +30,70 @@ verus! {
 
 broadcast use {group_view_history, group_thread_view_axioms};
 
+/// A same-word RMW publishes a timestamp without changing availability.
+#[verifier::opaque]
+pub open spec fn changes(h: AtomicHistory<u64>, through: nat) -> Set<nat> {
+    h.dom().filter(|at: nat| 0 < at <= through && h.contains_timestamp((at - 1) as nat)
+        && h.value(at) != h.value((at - 1) as nat))
+}
+
+pub(in crate::pool::banked_lifo) proof fn first_word(h: AtomicHistory<u64>, first: nat)
+    requires h.dom() == set![first],
+    ensures changes(h, first).len() == 0,
+{
+    reveal(changes);
+    assert(changes(h, first) =~= Set::empty());
+}
+
+pub(in crate::pool::banked_lifo) proof fn contained(
+    h: AtomicHistory<u64>, observed: nat, latest: nat,
+)
+    requires observed <= latest,
+    ensures changes(h, observed).len() <= changes(h, latest).len(),
+{
+    reveal(changes);
+    assert(changes(h, observed).subset_of(changes(h, latest)));
+    super::lemma_len_subset(changes(h, observed), changes(h, latest));
+}
+
+proof fn same_prefix(h: AtomicHistory<u64>, at: nat, bits: u64, view: ThreadView, through: nat)
+    requires through < at,
+    ensures changes(h.insert(at, bits, view), through) == changes(h, through),
+{
+    reveal(changes);
+    assert(changes(h.insert(at, bits, view), through) =~= changes(h, through)) by {
+        assert forall|i: nat| 0 < i <= through implies
+            #[trigger] h.get(i) == h.insert(at, bits, view).get(i)
+            && h.get((i - 1) as nat) == h.insert(at, bits, view).get((i - 1) as nat) by {}
+    }
+}
+
+pub(in crate::pool::banked_lifo) proof fn extend_word(
+    before: AtomicPointsTo<u64>, after: AtomicPointsTo<u64>, first: nat, last: nat,
+)
+    requires
+        contiguous(before.hist(), first, last),
+        euhedral_weak_memory::atomic_weak::store_insert_history(
+            before, after, after.hist().value(last + 1), last + 1, after.hist().thread_view(last + 1)),
+    ensures
+        changes(after.hist(), last + 1).len() == changes(before.hist(), last).len()
+            + if before.hist().value(last) == after.hist().value(last + 1) { 0nat } else { 1nat },
+{
+    same_prefix(before.hist(), last + 1, after.hist().value(last + 1), after.hist().thread_view(last + 1), last);
+    assert(changes(after.hist(), last) == changes(before.hist(), last));
+    reveal(changes);
+    let prev = changes(after.hist(), last);
+    let next = changes(after.hist(), last + 1);
+    assert(before.hist().contains_timestamp(last));
+    assert(after.hist().value(last) == before.hist().value(last));
+    if before.hist().value(last) != after.hist().value(last + 1) {
+        assert(!prev.contains(last + 1));
+        assert(next =~= prev.insert(last + 1));
+    } else {
+        assert(next =~= prev);
+    }
+}
+
 pub open spec fn has_bit(bits: u64, at: u32) -> bool {
     (bits >> at as u64) & 1 == 1
 }
@@ -162,7 +226,7 @@ tokenized_state_machine! {
             #[sharding(variable)]
             pub stamps: IdStamps,
             #[sharding(persistent_set)]
-            pub samples: Set<(nat, u64)>,
+            pub samples: Set<(nat, u64, nat)>,
             #[sharding(variable)]
             pub writes: AtomicHistory<u64>,
         }
@@ -177,8 +241,9 @@ tokenized_state_machine! {
 
         #[invariant]
         pub fn samples_match_history(&self) -> bool {
-            forall|sample: (nat, u64)| #[trigger] self.samples.contains(sample) ==>
+            forall|sample: (nat, u64, nat)| #[trigger] self.samples.contains(sample) ==>
                 self.writes.get_value(sample.0) == Some(sample.1)
+                && changes(self.writes, sample.0).len() == sample.2
         }
 
         init! {
@@ -211,6 +276,7 @@ tokenized_state_machine! {
         transition! {
             record_write(at: nat, bits: u64, view: ThreadView) {
                 require(!pre.writes.contains_timestamp(at));
+                require(forall|t: nat| #[trigger] pre.writes.contains_timestamp(t) ==> t < at);
                 update writes = pre.writes.insert(at, bits, view);
             }
         }
@@ -218,7 +284,7 @@ tokenized_state_machine! {
         transition! {
             record_sample(at: nat, bits: u64) {
                 require(pre.writes.get_value(at) == Some(bits));
-                add samples (union)= set { (at, bits) };
+                add samples (union)= set { (at, bits, changes(pre.writes, at).len()) };
             }
         }
 
@@ -230,9 +296,10 @@ tokenized_state_machine! {
         }
 
         property! {
-            sample_in_history(observation: (nat, u64)) {
+            sample_in_history(observation: (nat, u64, nat)) {
                 have samples >= set { observation };
                 assert(pre.writes.get_value(observation.0) == Some(observation.1));
+                assert(changes(pre.writes, observation.0).len() == observation.2);
             }
         }
 
@@ -251,7 +318,13 @@ tokenized_state_machine! {
         }
 
         #[inductive(record_write)]
-        fn record_write_inductive(pre: Self, post: Self, at: nat, bits: u64, view: ThreadView) {}
+        fn record_write_inductive(pre: Self, post: Self, at: nat, bits: u64, view: ThreadView) {
+            assert forall|sample: (nat, u64, nat)| #[trigger] post.samples.contains(sample)
+                implies changes(post.writes, sample.0).len() == sample.2 by {
+                assert(pre.writes.contains_timestamp(sample.0));
+                same_prefix(pre.writes, at, bits, view, sample.0);
+            }
+        }
 
         #[inductive(record_sample)]
         fn record_sample_inductive(pre: Self, post: Self, at: nat, bits: u64) {}

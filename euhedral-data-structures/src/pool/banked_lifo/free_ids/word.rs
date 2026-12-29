@@ -29,7 +29,8 @@ use super::super::trusted::epoch_charges::epoch_charges;
 use super::super::trusted::id_model::IdRelease;
 #[cfg(verus_keep_ghost)]
 use super::super::trusted::id_model::{
-    IdLease, advance_stamps, has_bit, toggle, toggle_bit, valid_stamps,
+    IdLease, advance_stamps, changes, contained, extend_word, first_word, has_bit, toggle,
+    toggle_bit, valid_stamps,
 };
 #[cfg(verus_keep_ghost)]
 use super::super::trusted::inventory::{
@@ -107,7 +108,7 @@ impl InvariantPredicate<Key, State> for FreeWordPred {
         &&& valid_stamps(point, key.1, last, free.value(), stamps.value())
         &&& forall|bit: u32| #[trigger] key.4.dom().contains(bit) ==> bit < 64 && has_bit(key.3, bit)
         &&& bitmap.instance_id() == key.7.0 && bitmap.key() == key.7.1
-        &&& bitmap.value() == (Some(key.0), free.value(), last)
+        &&& bitmap.value() == (Some(key.0), free.value(), last, changes(point.hist(), last).len())
         &&& zeroes.instance_id() == key.5
         &&& zeroes_match(key.4, zeroes.value(), free.value(), point, stamps.value())
     }
@@ -152,9 +153,13 @@ impl FreeWord {
             load_timestamp_in_view(next.point, entered, next.view, next.at()),
             previous.bits() != next.bits(),
             next.point.hist().get_value(previous.at()) == Some(previous.bits()),
+            previous.count() == changes(next.point.hist(), previous.at()).len(),
+            next.measured(self.inventory_id()),
             contiguous(next.point.hist(), self.history_start(), last_of(next.point, self.history_start())),
         ensures
             conflict.point == next.point, previous.at() < conflict.at <= next.at(), conflict.changed(),
+            previous.count() < next.count(), conflict.limit == next.count(),
+            conflict.charged(self.inventory_id(), next.count()),
     {
         next.changed_since(previous, entered, self.history_start(), last_of(next.point, self.history_start()))
     }
@@ -192,7 +197,7 @@ impl FreeWord {
             -> installed: Tracked<ViewSeen>
         requires initial_zeroes(keys, zeroes, bits, initial@),
             index < ceil_words(inventory.capacity()), bits == prefix_mask(inventory.capacity(), index),
-            bitmap.instance_id() == inventory.id(), bitmap.key() == index, bitmap.value() == (None, bits, 0nat),
+            bitmap.instance_id() == inventory.id(), bitmap.key() == index, bitmap.value() == (None, bits, 0nat, 0nat),
         ensures word.wf(), word.allowed() == bits, word.namespace() == ns,
             word.keys() == keys, word.start_id() == start, installed@@.contains(initial@),
             word.inventory_id() == inventory.id(), word.inventory_capacity() == inventory.capacity(),
@@ -210,6 +215,7 @@ impl FreeWord {
                 assert(contiguous(point.hist(), first, first));
                 assert(writes.value().0 =~= point.hist().0);
                 assert(writes.value() == point.hist());
+                first_word(point.hist(), first);
                 last_is_unique(point, first, first);
                 assert forall|bit: u32| bit < 64 && #[trigger] has_bit(bits, bit) implies {
                     &&& first <= initial_stamps[bit as int] <= first
@@ -268,7 +274,7 @@ impl FreeWord {
                 result = bits;
                 proof {
                     let tracked sample = self.ids.borrow().record_sample(event.timestamp, bits, writes);
-                    evidence = (Ghost((*point, event)), ObservedWord { sample, point: *point, view: vs@ });
+                    evidence = (Ghost((*point, event)), ObservedWord { sample, point: *point, view: vs@, snapshot: None });
                 }
             });
             result
@@ -295,10 +301,13 @@ impl FreeWord {
             &&& evidence.0.hist().is_max_timestamp(evidence.2.load_timestamp)
             &&& evidence.1.hist().is_max_timestamp(evidence.2.load_timestamp + 1)
             &&& seen@.0.instance_id() == self.identity()
-            &&& seen@.0.element() == (evidence.2.load_timestamp + 1, bits)
+            &&& seen@.0.element() == (evidence.2.load_timestamp + 1, bits, changes(evidence.1.hist(), evidence.2.load_timestamp + 1).len())
             &&& evidence.0.hist().get_value(previous_read.at()) == Some(previous_read.bits())
             &&& contiguous(evidence.0.hist(), self.history_start(), last_of(evidence.0, self.history_start()))
             &&& seen@.5.witnessed(self.identity(), self.loc())
+            &&& seen@.5.measured(self.inventory_id()) && seen@.5.snapshot == Some(seen@.2)
+            &&& previous_read.count() <= seen@.2.key()
+            &&& previous_read.count() == changes(evidence.0.hist(), previous_read.at()).len()
             &&& seen@.5.point == evidence.0 && seen@.5.view == evidence.2.intermediate_thread_view
             &&& seen@.5.at() == evidence.2.load_timestamp && seen@.5.bits() == bits
             &&& load_timestamp_in_view(evidence.0, old(vs)@, seen@.5.view, seen@.5.at())
@@ -345,17 +354,21 @@ impl FreeWord {
                     let last = last_of(before, first);
                     assert(bits | 0u64 == bits) by (bit_vector);
                     advance(before, point, first, last, bits, bits, event);
+                    extend_word(before, point, first, last);
                     last_is_unique(point, first, last + 1);
                     ThreadView::contains_strict_contains(event.store_message_view, event.load_message_view);
                     advance_stamps(before, point, first, last, bits, bits, stamps.value(), None);
                     evidence = (before, point, event);
                     self.ids.borrow().sample_in_history(previous_read.sample.element(), &previous_read.sample, &writes);
+                    contained(before.hist(), previous_read.at(), last);
                     let tracked sample = self.ids.borrow().record_sample(last, bits, &writes);
-                    loaded = ObservedWord { sample, point: before, view: event.intermediate_thread_view };
+                    let tracked observed_word = sample;
                     self.ids.borrow().record_write(last + 1, bits, event.store_message_view, &mut writes);
                     receipt = self.ids.borrow().record_sample(last + 1, bits, &writes);
                     let sample = InventorySample { bits, before, after: point, event, entered, returned: vs@ };
                     let tracked (bitmap, latest, accounting, held) = inventory.observe(credit, bitmap, sample, previous, requester);
+                    loaded = ObservedWord { sample: observed_word, point: before, view: event.intermediate_thread_view,
+                        snapshot: Some(latest) };
                     observed = latest;
                     charges = accounting;
                     retained = held;
@@ -399,6 +412,7 @@ impl FreeWord {
             receipt@.1@.2.weak == Some(false),
             receipt@.6.witnessed(self.identity(), self.loc()),
             receipt@.6.point == receipt@.1@.0,
+            previous_read.count() == changes(receipt@.6.point.hist(), previous_read.at()).len(),
             receipt@.6.at() == receipt@.1@.2.load_timestamp,
             receipt@.6.point.hist().get_value(previous_read.at()) == Some(previous_read.bits()),
             contiguous(receipt@.6.point.hist(), self.history_start(), last_of(receipt@.6.point, self.history_start())),
@@ -408,6 +422,8 @@ impl FreeWord {
                     let lease = receipt@.0.unwrap();
                     let (before, after, event) = receipt@.1@;
                     &&& observed == expected
+                    &&& previous_read.count() < receipt@.3.unwrap().key()
+                    &&& receipt@.3.unwrap().value().counted()
                     &&& receipt@.0.is_some() && receipt@.4.is_none()
                     &&& receipt@.7.is_some() == sponsor.is_some() && receipt@.8.is_none()
                     &&& sponsor.is_some() ==> {
@@ -438,7 +454,7 @@ impl FreeWord {
                 },
                 Err(actual) => receipt@.7.is_none() && receipt@.8 == sponsor && receipt@.0.is_none() && receipt@.2.is_none() && receipt@.3.is_none()
                     && receipt@.5.is_none() && actual != expected && receipt@.4 == charge
-                    && receipt@.6.view == final(vs)@
+                    && receipt@.6.view == final(vs)@ && receipt@.6.measured(self.inventory_id())
                     && load_timestamp_in_view(receipt@.6.point, old(vs)@, receipt@.6.view, receipt@.6.at())
                     && update_fail(receipt@.1@.0, receipt@.1@.1, old(vs)@, final(vs)@, actual, Ordering::Relaxed, receipt@.1@.2),
             },
@@ -477,9 +493,11 @@ impl FreeWord {
                     self.ids.borrow().sample_in_history(previous_read.sample.element(), &previous_read.sample, &writes);
                     let tracked sample = self.ids.borrow().record_sample(event.load_timestamp, observed, &writes);
                     let view = if result_value.is_ok() { event.intermediate_thread_view } else { vs@ };
-                    loaded = ObservedWord { sample, point: before, view };
                     if result_value.is_ok() {
+                        contained(before.hist(), previous_read.at(), last);
+                        loaded = ObservedWord { sample, point: before, view, snapshot: None };
                         advance(before, point, first, last, expected, next, event);
+                        extend_word(before, point, first, last);
                         self.ids.borrow().record_write(last + 1, next, event.store_message_view, &mut writes);
                         last_is_unique(point, first, last + 1);
                         ThreadView::contains_strict_contains(event.store_message_view, event.load_message_view);
@@ -555,6 +573,11 @@ impl FreeWord {
                     } else {
                         lease = None;
                         returned = None;
+                        assert(before.hist().contains_timestamp(event.load_timestamp));
+                        contained(before.hist(), event.load_timestamp, last);
+                        let tracked measured = inventory.conflict(credit, &bitmap);
+                        loaded = ObservedWord { sample, point: before, view, snapshot: Some(measured) };
+                        assert(loaded.measured(self.inventory_id()));
                         revision = None;
                         retained_charge = charge;
                         loan = None;
@@ -638,6 +661,7 @@ impl FreeWord {
                     let last = last_of(before, first);
                     let next = word | mask;
                     advance(before, point, first, last, word, next, event);
+                    extend_word(before, point, first, last);
                     self.ids.borrow().record_write(last + 1, next, event.store_message_view, &mut writes);
                     last_is_unique(point, first, last + 1);
                     self.ids.borrow().can_return(bit, &free, &lease.token);

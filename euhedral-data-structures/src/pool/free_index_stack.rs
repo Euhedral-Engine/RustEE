@@ -473,6 +473,15 @@ impl FreeIndexStack {
             pushed.publication.unwrap().1, published, checkout.popped)
     }
 
+    /// Inventory revisions of the record and epoch reserved for
+    /// publication. Zero denotes an unused inventory. A positive
+    /// revision strictly exceeds the retries on that winning word.
+    pub closed spec fn bitmap_revisions(
+        &self, pushed: FreeIndexPush<'_>, published: ThreadView,
+    ) -> (nat, nat) {
+        progress::bitmap_revisions(padded_inner(self.head), pushed.publication.unwrap().1, published)
+    }
+
     /// Proposal rows and failed pin comparisons across a push and pop.
     pub closed spec fn pin_totals(
         &self, pushed: FreeIndexPush<'_>, published: ThreadView, checkout: FreeIndexPop,
@@ -536,6 +545,10 @@ impl FreeIndexStack {
             self.popped(result, entered, returned, checkout),
         ensures ({
             let (count, limit, outside) = self.publication_checkout_progress(pushed, published, checkout);
+            let (record, epoch) = self.bitmap_revisions(pushed, published);
+            &&& (record > 0) == self.selector_change(pushed).5
+            &&& !self.selector_change(pushed).5 ==> epoch == 0
+            &&& !outside ==> record <= 52 && epoch <= 52
             &&& limit == 1_500
             &&& count <= limit || outside
             &&& event.is_some() == outside
