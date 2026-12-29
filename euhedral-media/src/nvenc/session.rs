@@ -410,7 +410,6 @@ impl NvencSessionInner {
             validate_codec_pixel_format(config.codec, config.pixel_format)?;
         validate_422_config(config)?;
         validate_reorder_depth(config)?;
-        validate_host_staging_depth(config, backend_cfg.host_staging_slots)?;
         if matches!(
             config.pixel_format,
             PixelFormat::Nv12 | PixelFormat::P010 | PixelFormat::Iyuv
@@ -517,6 +516,7 @@ impl NvencSessionInner {
             };
             check_reorder_caps(config, max_bframes, lookahead != 0)?;
         }
+        validate_host_staging_depth(config, backend_cfg.host_staging_slots)?;
 
         let preset_guid = preset_to_guid(config.preset);
         let tuning = tuning_to_nvenc(config.tuning);
