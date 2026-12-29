@@ -115,13 +115,14 @@ impl<'a, T, S: SlotStorage<T>, C: FnMut(T), F: FnMut(&T) -> bool> PartitionDrain
         proof {
             assert(self.partitions().contains(canonical));
         }
-        let result = drain_single(
+        let (count, event, _) = drain_single(
             &mut self.consumers[partition],
             Ghost(canonical),
             &mut self.consume,
             &mut self.stop,
             limit,
             Tracked(self.view.borrow_mut()),
+            Tracked(None),
             Tracked(history),
             Tracked(callbacks),
         );
@@ -145,7 +146,7 @@ impl<'a, T, S: SlotStorage<T>, C: FnMut(T), F: FnMut(&T) -> bool> PartitionDrain
                 }
             };
         }
-        result
+        (count, event)
     }
 }
 
@@ -182,6 +183,7 @@ impl<'a, T, S: SlotStorage<T>, C: FnMut(T), F: FnMut(&T) -> bool> PartitionDrain
     closed spec fn ready(&self) -> bool {
         &&& forall |i: int| 0 <= i < self.consumers@.len() ==>
             (#[trigger] self.consumers@[i]).permits_shared(None)
+                && (self.consumers@[i].spsc_ready() || self.consumers@[i].mp_ready())
         &&& callbacks_ready::<T, C, F>(self.consume, self.stop)
     }
 
@@ -193,14 +195,17 @@ impl<'a, T, S: SlotStorage<T>, C: FnMut(T), F: FnMut(&T) -> bool> PartitionDrain
         Tracked(history): Tracked<&mut DispatchHistory<Self::Partition, T>>,
         Tracked(callbacks): Tracked<&mut CallbackHistory<Self::Callbacks>>,
     ) -> PartitionResult<Self::Partition> {
-        drain_multi(
+        let tracked mut view = ViewSeen::new();
+        let (count, event, _, _) = drain_multi(
             &self.consumers[partition],
             &mut self.consume,
             &mut self.stop,
             limit,
+            Tracked(&mut view), Tracked(None), Tracked(None), Tracked(None),
             Tracked(history),
             Tracked(callbacks),
-        )
+        );
+        (count, event)
     }
 }
 

@@ -16,7 +16,7 @@ use crate::queues::MpOfferReceipt;
 use crate::queues::consumer_claim::{Checkout, McIdle};
 use crate::queues::erased_queue_types::{IdleSize, SizeObservation};
 use crate::queues::queue::consumer_claims::Known;
-use crate::queues::{PartitionPeek, PartitionPoll, SingleClear};
+use crate::queues::{MpPublications, PartitionBatch, PartitionPeek, PartitionPoll, SingleClear};
 #[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::thread_view::ThreadView;
 use euhedral_weak_memory::thread_view::ViewSeen;
@@ -250,7 +250,10 @@ impl<C> CallbackHistory<C> {
     }
 }
 
-type ObservedDrain<P> = (u64, Ghost<PartitionEvent<P>>);
+type ObservedDrain<T, P, S> = (u64, Ghost<PartitionEvent<P>>, Tracked<PartitionBatch<T, S>>);
+type SharedDrain<T, P, S> = (
+    u64, Ghost<PartitionEvent<P>>, Tracked<PartitionBatch<T, S>>, Tracked<Option<McIdle>>,
+);
 type SharedPoll<T, S> = (
     Option<T>, Ghost<(Consumer<T, Multi, S>, Option<T>)>, Tracked<PartitionPoll<T, S>>,
     Tracked<Option<McIdle>>,
@@ -280,9 +283,10 @@ trait PartitionOps {
         stop: &mut Option<F>,
         limit: u64,
         Tracked(view): Tracked<&mut ViewSeen>,
+        Tracked(prefix): Tracked<Option<&MpPublications<T>>>,
         Tracked(history): Tracked<&mut DispatchHistory<Consumer<T, Single, S>, T>>,
         Tracked(callbacks): Tracked<&mut CallbackHistory<(C, Option<F>)>>,
-    ) -> ((count, observation): ObservedDrain<Consumer<T, Single, S>>)
+    ) -> ((count, observation, batch): ObservedDrain<T, Consumer<T, Single, S>, S>)
         requires
             old(consumer).spsc_attached_at(old(view)@) || old(consumer).mp_attached_at(old(view)@),
             old(consumer).same_handle_as(&canonical@),
@@ -290,6 +294,12 @@ trait PartitionOps {
             old(callbacks).current() == (*old(consume), *old(stop)),
             old(history).handles().contains(canonical@),
         ensures
+            batch@.before == old(view)@,
+            batch@.after == final(view)@,
+            batch@.delivered(*old(consume)),
+            batch@.tested(*old(stop)),
+            batch@.observed(old(consumer), final(consumer), limit, count,
+            if prefix.is_some() { Some(*prefix.unwrap()) } else { None }),
             final(history).matches(old(history).identity(), old(history).handles()),
             final(history).events() == old(history).events().push(Dispatch::Drain {
                 drain_handle: canonical@,
@@ -315,20 +325,44 @@ trait PartitionOps {
             limit == 0 || callbacks_ready::<T, C, F>(*final(consume), *final(stop)),
         opens_invariants any;
 
+    #[allow(clippy::too_many_arguments, reason = "the drain view, publication prefix and checkout rights are erased")]
     fn drain_multi_op<T, S: SlotStorage<T>, C: FnMut(T), F: FnMut(&T) -> bool>(
         consumer: &Consumer<T, Multi, S>,
         consume: &mut C,
         stop: &mut Option<F>,
         limit: u64,
+        Tracked(view): Tracked<&mut ViewSeen>,
+        Tracked(extra): Tracked<Option<&Checkout>>,
+        Tracked(idle): Tracked<Option<McIdle>>,
+        Tracked(prefix): Tracked<Option<MpPublications<T>>>,
         Tracked(history): Tracked<&mut DispatchHistory<Consumer<T, Multi, S>, T>>,
         Tracked(callbacks): Tracked<&mut CallbackHistory<(C, Option<F>)>>,
-    ) -> ((count, observation): ObservedDrain<Consumer<T, Multi, S>>)
+    ) -> ((count, observation, batch, returned): SharedDrain<T, Consumer<T, Multi, S>, S>)
         requires
-            consumer.permits_shared(None),
+            consumer.spsc_ready() || consumer.mp_ready(),
+            idle matches Some(token) ==> consumer.reserved_consumption(token),
+            idle.is_none() ==> consumer.permits_shared(extra),
             limit == 0 || callbacks_ready::<T, C, F>(*old(consume), *old(stop)),
             old(callbacks).current() == (*old(consume), *old(stop)),
             old(history).handles().contains(*consumer),
         ensures
+            batch@.before == old(view)@,
+            batch@.after == final(view)@,
+            batch@.delivered(*old(consume)),
+            batch@.tested(*old(stop)),
+            batch@.observed(consumer, consumer, limit, count, prefix),
+            final(view)@.contains(old(view)@),
+            returned@.is_some() == idle.is_some(),
+            idle matches Some(token) ==> {
+                &&& consumer.reserved_consumption(returned@.unwrap())
+                &&& returned@.unwrap().published() == token.published() + count as int
+                &&& (consumer.mp_ready() ==> forall |i: int| 0 <= i < count as int ==>
+                    (#[trigger] batch@.mp[i]).position() == token.published() + i)
+                &&& (consumer.spsc_ready() ==> forall |i: int| 0 <= i < count as int ==>
+                    (#[trigger] batch@.spsc[i]).ticket() == token.published() + i)
+                &&& (batch@.miss matches Some(read) ==> read.position() == Some(returned@.unwrap().published()))
+                &&& (batch@.stop matches Some(read) ==> read.position() == Some(returned@.unwrap().published()))
+            },
             final(history).matches(old(history).identity(), old(history).handles()),
             final(history).events() == old(history).events().push(Dispatch::Drain {
                 drain_handle: *consumer,
@@ -620,9 +654,10 @@ pub(super) fn drain_single<T, S: SlotStorage<T>, C: FnMut(T), F: FnMut(&T) -> bo
     stop: &mut Option<F>,
     limit: u64,
     Tracked(view): Tracked<&mut ViewSeen>,
+    Tracked(prefix): Tracked<Option<&MpPublications<T>>>,
     Tracked(history): Tracked<&mut DispatchHistory<Consumer<T, Single, S>, T>>,
     Tracked(callbacks): Tracked<&mut CallbackHistory<(C, Option<F>)>>,
-) -> ((count, observation): ObservedDrain<Consumer<T, Single, S>>)
+) -> ((count, observation, batch): ObservedDrain<T, Consumer<T, Single, S>, S>)
     requires
         old(consumer).spsc_attached_at(old(view)@) || old(consumer).mp_attached_at(old(view)@),
         old(consumer).same_handle_as(&canonical@),
@@ -630,6 +665,12 @@ pub(super) fn drain_single<T, S: SlotStorage<T>, C: FnMut(T), F: FnMut(&T) -> bo
         old(callbacks).current() == (*old(consume), *old(stop)),
         old(history).handles().contains(canonical@),
     ensures
+        batch@.before == old(view)@,
+        batch@.after == final(view)@,
+        batch@.delivered(*old(consume)),
+        batch@.tested(*old(stop)),
+        batch@.observed(old(consumer), final(consumer), limit, count,
+            if prefix.is_some() { Some(*prefix.unwrap()) } else { None }),
         final(history).matches(old(history).identity(), old(history).handles()),
         final(history).events() == old(history).events().push(Dispatch::Drain {
             drain_handle: canonical@,
@@ -655,25 +696,49 @@ pub(super) fn drain_single<T, S: SlotStorage<T>, C: FnMut(T), F: FnMut(&T) -> bo
         limit == 0 || callbacks_ready::<T, C, F>(*final(consume), *final(stop)),
 {
     PartitionBridge::drain_single_op(
-        consumer, canonical, consume, stop, limit, Tracked(view), Tracked(history), Tracked(callbacks),
+        consumer, canonical, consume, stop, limit, Tracked(view), Tracked(prefix), Tracked(history), Tracked(callbacks),
     )
 }
 
 #[inline]
+#[allow(clippy::too_many_arguments, reason = "the drain view, publication prefix and checkout rights are erased")]
 pub(super) fn drain_multi<T, S: SlotStorage<T>, C: FnMut(T), F: FnMut(&T) -> bool>(
     consumer: &Consumer<T, Multi, S>,
     consume: &mut C,
     stop: &mut Option<F>,
     limit: u64,
+    Tracked(view): Tracked<&mut ViewSeen>,
+    Tracked(extra): Tracked<Option<&Checkout>>,
+    Tracked(idle): Tracked<Option<McIdle>>,
+    Tracked(prefix): Tracked<Option<MpPublications<T>>>,
     Tracked(history): Tracked<&mut DispatchHistory<Consumer<T, Multi, S>, T>>,
     Tracked(callbacks): Tracked<&mut CallbackHistory<(C, Option<F>)>>,
-) -> ((count, observation): ObservedDrain<Consumer<T, Multi, S>>)
+) -> ((count, observation, batch, returned): SharedDrain<T, Consumer<T, Multi, S>, S>)
     requires
-        consumer.permits_shared(None),
+        consumer.spsc_ready() || consumer.mp_ready(),
+        idle matches Some(token) ==> consumer.reserved_consumption(token),
+        idle.is_none() ==> consumer.permits_shared(extra),
         limit == 0 || callbacks_ready::<T, C, F>(*old(consume), *old(stop)),
         old(callbacks).current() == (*old(consume), *old(stop)),
         old(history).handles().contains(*consumer),
     ensures
+        batch@.before == old(view)@,
+        batch@.after == final(view)@,
+        batch@.delivered(*old(consume)),
+        batch@.tested(*old(stop)),
+        batch@.observed(consumer, consumer, limit, count, prefix),
+        final(view)@.contains(old(view)@),
+        returned@.is_some() == idle.is_some(),
+        idle matches Some(token) ==> {
+            &&& consumer.reserved_consumption(returned@.unwrap())
+            &&& returned@.unwrap().published() == token.published() + count as int
+            &&& (consumer.mp_ready() ==> forall |i: int| 0 <= i < count as int ==>
+                (#[trigger] batch@.mp[i]).position() == token.published() + i)
+            &&& (consumer.spsc_ready() ==> forall |i: int| 0 <= i < count as int ==>
+                (#[trigger] batch@.spsc[i]).ticket() == token.published() + i)
+            &&& (batch@.miss matches Some(read) ==> read.position() == Some(returned@.unwrap().published()))
+            &&& (batch@.stop matches Some(read) ==> read.position() == Some(returned@.unwrap().published()))
+        },
         final(history).matches(old(history).identity(), old(history).handles()),
         final(history).events() == old(history).events().push(Dispatch::Drain {
             drain_handle: *consumer,
@@ -692,7 +757,7 @@ pub(super) fn drain_multi<T, S: SlotStorage<T>, C: FnMut(T), F: FnMut(&T) -> boo
         limit == 0 || callbacks_ready::<T, C, F>(*final(consume), *final(stop)),
 {
     PartitionBridge::drain_multi_op(
-        consumer, consume, stop, limit, Tracked(history), Tracked(callbacks),
+        consumer, consume, stop, limit, Tracked(view), Tracked(extra), Tracked(idle), Tracked(prefix), Tracked(history), Tracked(callbacks),
     )
 }
 
@@ -1013,14 +1078,20 @@ impl PartitionOps for PartitionBridge {
         stop: &mut Option<F>,
         limit: u64,
         _view: Tracked<&mut ViewSeen>,
+        _prefix: Tracked<Option<&MpPublications<T>>>,
         _history: Tracked<&mut DispatchHistory<Consumer<T, Single, S>, T>>,
         _callbacks: Tracked<&mut CallbackHistory<(C, Option<F>)>>,
-    ) -> ObservedDrain<Consumer<T, Single, S>> {
+    ) -> ObservedDrain<T, Consumer<T, Single, S>, S> {
         proof_decl! {
             let tracked view = _view.get();
             let tracked history = _history.get();
             let tracked callbacks = _callbacks.get();
+            let ghost before = view@;
             let tracked _spsc_deqs;
+            let tracked miss;
+            let tracked rejected;
+            let ghost items: Seq<T>;
+            let ghost stopped: Option<T>;
             let tracked _empty;
             let tracked _mp_deqs;
             let tracked _mp_head;
@@ -1028,22 +1099,63 @@ impl PartitionOps for PartitionBridge {
         let count = match stop.as_mut() {
             Some(predicate) => {
                 proof_decl! { let ghost _trace; }
-                proof_with! {
-                    Tracked(view), Tracked(None) => (Tracked(_spsc_deqs), Ghost(_trace), Tracked(_empty), Tracked(_mp_deqs), Tracked(_mp_head), _, _)
+                let delivered = {
+                    proof_with! {
+                        Tracked(&mut *view), _prefix => (Tracked(_spsc_deqs), Ghost(_trace), Tracked(_empty), Tracked(_mp_deqs), Tracked(_mp_head), Tracked(miss), Tracked(rejected))
+                    }
+                    consumer.drain_while_mut(consume, predicate, limit)
+                };
+                proof! {
+                    items = _trace.deliveries.map_values(|step: (C, T, C)| step.1);
+                    stopped = if _trace.checked.len() > delivered { Some(_trace.checked[delivered as int].1) } else { None };
+                    assert forall |i: int| 0 <= i < delivered implies
+                        #[trigger] call_ensures(*old(consume), (items[i],), ()) by {
+                        assert(_trace.deliveries[i].1 == items[i]);
+                    }
+                    assert forall |i: int| 0 <= i < delivered implies {
+                        let item = #[trigger] items[i];
+                        exists |v: &T| *v == item && #[trigger] call_ensures(old(stop).unwrap(), (v,), false)
+                    } by {
+                        assert(_trace.checked[i].1 == items[i]);
+                    }
                 }
-                consumer.drain_while_mut(consume, predicate, limit)
+                delivered
             }
             None => {
                 proof_decl! { let ghost _trace; }
                 let mut never_stop =
                     verus_exec_expr! { |_x: &T| -> (res: bool) ensures !res { false } };
-                proof_with! {
-                    Tracked(view), Tracked(None) => (Tracked(_spsc_deqs), Ghost(_trace), Tracked(_empty), Tracked(_mp_deqs), Tracked(_mp_head), _, _)
+                let delivered = {
+                    proof_with! {
+                        Tracked(&mut *view), _prefix => (Tracked(_spsc_deqs), Ghost(_trace), Tracked(_empty), Tracked(_mp_deqs), Tracked(_mp_head), Tracked(miss), Tracked(rejected))
+                    }
+                    consumer.drain_while_mut(consume, &mut never_stop, limit)
+                };
+                proof! {
+                    items = _trace.deliveries.map_values(|step: (C, T, C)| step.1);
+                    stopped = if _trace.checked.len() > delivered { Some(_trace.checked[delivered as int].1) } else { None };
+                    assert forall |i: int| 0 <= i < delivered implies
+                        #[trigger] call_ensures(*old(consume), (items[i],), ()) by {
+                        assert(_trace.deliveries[i].1 == items[i]);
+                    }
+                    if stopped.is_some() {
+                        let checked = _trace.checked[delivered as int];
+                        let v = choose |v: &T| *v == checked.1 && #[trigger] call_ensures(checked.0, (v,), true);
+                        assert(false);
+                    }
                 }
-                consumer.drain_while_mut(consume, &mut never_stop, limit)
+                delivered
             }
         };
-        proof! {
+        proof_decl! {
+            Single::requires_exclusive_ownership();
+            let tracked held = if stopped.is_some() && old(consumer).spsc_attached_at(before) {
+                Some(consumer.retained_spsc_front(view@))
+            } else { None };
+            let tracked batch = PartitionBatch {
+                before, after: view@, items, stopped, spsc: _spsc_deqs, mp: _mp_deqs,
+                head: _mp_head, empty: _empty, held, miss, stop: rejected,
+            };
             consumer.same_handle_trans(old(consumer), &_canonical@);
             history.append(Dispatch::Drain {
                 drain_handle: _canonical@,
@@ -1055,6 +1167,7 @@ impl PartitionOps for PartitionBridge {
         (
             count,
             verus_exec_expr! { Ghost((_canonical@, limit, count)) },
+            verus_exec_expr! { Tracked(batch) },
         )
     }
 
@@ -1064,36 +1177,74 @@ impl PartitionOps for PartitionBridge {
         consume: &mut C,
         stop: &mut Option<F>,
         limit: u64,
+        _view: Tracked<&mut ViewSeen>,
+        _extra: Tracked<Option<&Checkout>>,
+        _idle: Tracked<Option<McIdle>>,
+        _prefix: Tracked<Option<MpPublications<T>>>,
         _history: Tracked<&mut DispatchHistory<Consumer<T, Multi, S>, T>>,
         _callbacks: Tracked<&mut CallbackHistory<(C, Option<F>)>>,
-    ) -> ObservedDrain<Consumer<T, Multi, S>> {
+    ) -> SharedDrain<T, Consumer<T, Multi, S>, S> {
         proof_decl! {
-            let tracked mut view = ViewSeen::new();
+            let tracked view = _view.get();
             let tracked history = _history.get();
             let tracked callbacks = _callbacks.get();
+            let ghost before = view@;
             let tracked _spsc_deqs;
+            let tracked miss;
+            let tracked rejected;
             let tracked _mp_deqs;
             let tracked _mp_head;
             let ghost _items;
             let ghost _stopped;
+            let tracked returned;
         }
         let count = match stop.as_mut() {
             Some(predicate) => {
                 proof_with! {
-                    Tracked(&mut view), Tracked(None), Tracked(None), Tracked(None) => (Tracked(_spsc_deqs), Tracked(_mp_deqs), Tracked(_mp_head), Ghost(_items), Ghost(_stopped), _, _, _)
+                    Tracked(&mut *view), _extra, _idle, _prefix => (Tracked(_spsc_deqs), Tracked(_mp_deqs), Tracked(_mp_head), Ghost(_items), Ghost(_stopped), Tracked(returned), Tracked(miss), Tracked(rejected))
                 }
                 consumer.drain_while_mut(consume, predicate, limit)
             }
             None => {
                 let mut never_stop =
                     verus_exec_expr! { |_x: &T| -> (res: bool) ensures !res { false } };
-                proof_with! {
-                    Tracked(&mut view), Tracked(None), Tracked(None), Tracked(None) => (Tracked(_spsc_deqs), Tracked(_mp_deqs), Tracked(_mp_head), Ghost(_items), Ghost(_stopped), _, _, _)
+                let delivered = {
+                    proof_with! {
+                        Tracked(&mut *view), _extra, _idle, _prefix => (Tracked(_spsc_deqs), Tracked(_mp_deqs), Tracked(_mp_head), Ghost(_items), Ghost(_stopped), Tracked(returned), Tracked(miss), Tracked(rejected))
+                    }
+                    consumer.drain_while_mut(consume, &mut never_stop, limit)
+                };
+                proof! {
+                    if _stopped.is_some() {
+                        let item = _stopped.unwrap();
+                        let witness = choose |v: &T| *v == item && #[trigger] call_ensures(never_stop, (v,), true);
+                        assert(false);
+                    }
                 }
-                consumer.drain_while_mut(consume, &mut never_stop, limit)
+                delivered
             }
         };
-        proof! {
+        proof_decl! {
+            Multi::permits_shared_ownership();
+            let tracked batch = PartitionBatch {
+                before, after: view@, items: _items, stopped: _stopped, spsc: _spsc_deqs, mp: _mp_deqs,
+                head: _mp_head, empty: None, held: None, miss, stop: rejected,
+            };
+            if let Some(test) = *old(stop) {
+                assert forall |j: int| 0 <= j < batch.items.len() implies {
+                    let item = #[trigger] batch.items[j];
+                    exists |v: &T| *v == item && #[trigger] call_ensures(test, (v,), false)
+                } by {
+                    let value = _items[j];
+                    assert(call_ensures(test, (&value,), false));
+                }
+                if let Some(item) = batch.stopped {
+                    assert(exists |v: &T| *v == item && #[trigger] call_ensures(test, (v,), true));
+                }
+            } else {
+                assert(batch.stopped.is_none());
+            }
+            assert(batch.tested(*old(stop)));
             history.append(Dispatch::Drain {
                 drain_handle: *consumer,
                 drain_limit: limit,
@@ -1101,7 +1252,12 @@ impl PartitionOps for PartitionBridge {
             });
             callbacks.append((*consume, *stop));
         }
-        (count, verus_exec_expr! { Ghost((*consumer, limit, count)) })
+        (
+            count,
+            verus_exec_expr! { Ghost((*consumer, limit, count)) },
+            verus_exec_expr! { Tracked(batch) },
+            verus_exec_expr! { Tracked(returned) },
+        )
     }
 
     #[inline(always)]

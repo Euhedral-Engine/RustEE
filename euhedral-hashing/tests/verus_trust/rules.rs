@@ -5179,6 +5179,7 @@ fn allows_collection_prophecy(path: &str, tokens: &[Token], start: usize) -> boo
         | "collections/verus/u32_slot_map.rs" => &["remaining", "produces", "peek"],
         "queues/partition_traversal.rs" => &["future_partitions", "ready"],
         "queues/partitioned/drains.rs" => &["future_partitions", "ready", "callbacks_ready"],
+        "queues/verus/partitioned.rs" => &["delivered", "tested"],
         "queues/plain_queue.rs" => &["delivered_prefix", "observed_drain"],
         "queues/queue/role_types/single_consumer.rs" => &["checked_prefix"],
         "queues/vec_prefix.rs" => &["restored"],

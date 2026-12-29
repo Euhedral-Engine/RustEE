@@ -71,10 +71,16 @@ Each drain visit consumes only the available FIFO prefix of that partition.
 An unpublished front item, a matching stop item, or a busy multi-consumer
 role can end the visit and leave budget for later partitions.
 
-A [targeted drain](../../src/queues/partitioned/targeted.rs) records the actual
-consumer, requested budget, and callback arguments sent to that consumer.
-Poll, peek, clear, and targeted drain calls refuse an absent partition before
-dispatch.
+A [targeted drain](../../src/queues/partitioned/targeted.rs) records the
+selected consumer, budget and callback arguments. Its
+[batch](../../src/queues/verus/partitioned.rs) ties each callback value to
+the ticket or reservation removed and the publication that became visible.
+A short batch records a vacant front, a refused claim or the actual item
+that matched the predicate. That item stays at the front for a single
+consumer. A shared consumer needs uninterrupted checkout to keep another
+consumer from taking it. An exclusive checkout advances only by the number
+removed. A zero budget still records the selected visit. Poll, peek, clear
+and targeted drain calls refuse an absent partition before dispatch.
 
 A successful single-producer offer advances just the selected writer.
 The next offer there uses the next ticket in the same publication registry.
