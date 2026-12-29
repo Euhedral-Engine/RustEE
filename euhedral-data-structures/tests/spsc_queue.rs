@@ -56,18 +56,23 @@ fn the_last_handle_drops_only_items_still_in_the_queue() {
 #[test]
 fn the_pool_reuses_its_retired_chunks_at_rest() {
     let (queue, mut producer, mut consumer) = SpscQueue::with_pool_and_handles(4, 2);
-    for value in 0..9 {
+    assert_eq!(queue.chunks_allocated(), 0);
+    for value in 0..4 {
         producer.offer(value).unwrap();
     }
-    let allocated = queue.chunks_allocated();
-    assert!(allocated > 0);
+    assert_eq!(queue.chunks_allocated(), 1);
+    for value in 4..9 {
+        producer.offer(value).unwrap();
+    }
+    assert_eq!(queue.chunks_allocated(), 2);
     consumer.clear();
     assert_eq!(queue.pooled_chunks(), 2);
 
     for value in 9..18 {
         producer.offer(value).unwrap();
     }
-    assert_eq!(queue.chunks_allocated(), allocated);
+    assert_eq!(queue.chunks_allocated(), 2);
+    assert_eq!(queue.pooled_chunks(), 0);
     for value in 9..18 {
         assert_eq!(consumer.poll(), Some(value));
     }

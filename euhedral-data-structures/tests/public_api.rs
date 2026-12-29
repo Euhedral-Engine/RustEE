@@ -372,12 +372,13 @@ fn owned_drops_its_value_once_after_a_callback_unwinds() {
 
 mod consumer_auto_traits {
     use euhedral_data_structures::queues::{
-        CompactPointer, Consumer, PartitionedConsumer, PartitionedPointerSpscQueue,
-        PartitionedSpscQueue, PointerSlot, PointerSpscQueue, Single, SlotStorage, SpscQueue,
-        TaggedSlot,
+        CompactPointer, Consumer, Multi, PartitionedConsumer, PartitionedPointerSpscQueue,
+        PartitionedProducer, PartitionedSpscQueue, PointerSlot, PointerSpscQueue, Producer, Single,
+        SlotStorage, SpscQueue, TaggedSlot,
     };
 
     fn send<T: Send>() {}
+    fn share<T: Clone + Send + Sync>() {}
     fn sync<T: Sync>() {}
     fn unpin<T: Unpin>() {}
 
@@ -386,6 +387,12 @@ mod consumer_auto_traits {
         sync::<Consumer<T, Single, S>>();
         send::<PartitionedConsumer<T, Single, S>>();
         sync::<PartitionedConsumer<T, Single, S>>();
+        send::<Producer<T, Single, S>>();
+        send::<PartitionedProducer<T, Single, S>>();
+        share::<Producer<T, Multi, S>>();
+        share::<Consumer<T, Multi, S>>();
+        share::<PartitionedProducer<T, Multi, S>>();
+        share::<PartitionedConsumer<T, Multi, S>>();
     }
 
     fn generic_unpin<T, S: SlotStorage<T>>() {
