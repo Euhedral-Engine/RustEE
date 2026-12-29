@@ -34,6 +34,14 @@ pub mod queues;
 pub mod sync;
 
 #[cfg(verus_keep_ghost)]
+#[path = "../tests/unit/collections_client.rs"]
+mod collections_client;
+
+#[cfg(verus_keep_ghost)]
+#[path = "../tests/unit/plain_queue_client.rs"]
+mod plain_queue_client;
+
+#[cfg(verus_keep_ghost)]
 #[path = "../tests/unit/queue_checkout.rs"]
 mod queue_checkout;
 

@@ -26,6 +26,7 @@ impl ListHead {
                 &&& Self::preserves_other_slots(old(store).slots(), final(store).slots(), old(self).order().push(slot))
                 &&& final(self).writes_own_links(old(store).slots(), final(store).slots(), projection)
             },
+            !pushed ==> *final(self) == *old(self) && final(store).slots() == old(store).slots(),
             pushed ==> final(self).order() == old(self).order().push(slot),
     )]
     pub fn push_back<S: SlotStore + ?Sized>(
@@ -133,6 +134,7 @@ impl ListHead {
                 &&& Self::preserves_other_slots(old(store).slots(), final(store).slots(), old(self).order().push(slot))
                 &&& final(self).writes_own_links(old(store).slots(), final(store).slots(), projection)
             },
+            !pushed ==> *final(self) == *old(self) && final(store).slots() == old(store).slots(),
             pushed ==> final(self).order() == seq![slot] + old(self).order(),
     )]
     pub fn push_front<S: SlotStore + ?Sized>(

@@ -516,8 +516,10 @@ proven = [
     "tests/unit/atomics/ordered_adders.rs",
     "tests/unit/atomics/ordered_arrays.rs",
     "tests/unit/atomics/ordered_words.rs",
+    "tests/unit/collections_client.rs",
     "tests/unit/mpmc_consumer_client.rs",
     "tests/unit/partitioned_queue_client.rs",
+    "tests/unit/plain_queue_client.rs",
     "tests/unit/pool/banked_lifo/cohort_detached/checkout.rs",
     "tests/unit/pool/banked_lifo/cohort_remove/attempt.rs",
     "tests/unit/pool/banked_lifo/custody/raw_release.rs",
@@ -590,7 +592,7 @@ proven = [
 "src/collections/verus/indexed_heap_std.rs" = "21142fb5fedb75bc61cb44dbb5752672a75a6bc4630c7902b66f00176393bb0c"
 "src/collections/verus/std_specs.rs" = "5c49bcb7ea9115ed7e9e74716548f2d80ff4be9971e23911a360ce82cf33e404"
 "src/collections/verus/u32_slot_map_support.rs" = "f57199b813533e35a551f4f0b996763c8407ab987347168a0981b4d4a1f4115d"
-"src/lib.rs" = "59aa87dde97133529b0ed211a3b1dd8d5843221c8bde9e93fd8d7f1dc6c27a90"
+"src/lib.rs" = "b2c38064e4eeb363b4404a202023f54e8102deccca03f66dc0ec74a3acda139e"
 "src/pool/banked_lifo/gate/guard_drop.rs" = "d8d3819b3c1685f52a40e8417ad10b24236c037f2f666d509714d46975de31cc"
 "src/pool/banked_lifo/trusted.rs" = "194cf7fff1afe4db78f23d21fa681e278e1aa60cced0af7de4d5c669e9415198"
 "src/pool/recycler/native.rs" = "531878b843776f5c79edddc605f4d53b1798ccb0c937dbe6acd2fb20c604da59"
