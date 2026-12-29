@@ -141,6 +141,7 @@ Compact index of RustEE changes, newest first. Scan [Breaking Changes](#breaking
 
 | Date | Crates | Label | Upgrade Impact | Summary | Details |
 |---|---|---|---|---|---|
+| 2026-12-22 | gpu | `fix` | Behavior | Continuations of different streams of a `RetirePool` may run at the same time on different workers; those of one stream still follow each other | [Details](docs/changelog/2026-12.md#continuations-of-different-streams-in-a-retirement-pool-run-in-parallel-euhedral-gpu-2026-12-22) |
 | 2026-12-20 | data-structures | `fix` | Behavior | Verify synchronization contracts, preserve nested wait registrations, and retire duplicate collection and queue tests | [Details](docs/changelog/2026-12.md#verify-synchronization-contracts-euhedral-data-structures-2026-12-20) |
 | 2026-12-20 | net, gpu, io | `breaking` | Breaking | Reserve caller capacity explicitly and return refused timer factories and stream leases | [Details](docs/changelog/2026-12.md#network-and-gpu-callers-reserve-collection-capacity-euhedral-net-euhedral-gpu-euhedral-io-2026-12-20) |
 | 2026-12-20 | net | `breaking` | Breaking | Return ownership of foreign or stale permits and HTTP/1 connections on refusal | [Details](docs/changelog/2026-12.md#connection-pools-return-foreign-and-stale-handles-euhedral-net-2026-12-20) |
