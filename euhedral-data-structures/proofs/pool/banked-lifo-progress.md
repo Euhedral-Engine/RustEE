@@ -19,7 +19,10 @@ empty while its drain is still delivering entries.
 The [finite-prefix proof](../../src/pool/banked_lifo/cohort_admission/proof/verus/system.rs)
 assigns each invocation the next ordinal at entry and an execution
 slot. The slot can be reused only after the previous call returns.
-A suspended call keeps its slot. Two simultaneous calls on clones or
+Each return records how many calls had entered. Even if both calls have
+returned by the end of the prefix, an earlier call using the same slot
+must have returned by the later entry. A suspended call keeps its slot.
+Two simultaneous calls on clones or
 on the same shared reference need two slots. A nested call needs its
 own slot if its parent is still in the primitive. Use one execution
 across all heads sharing the allocation tables. Each instance has
@@ -59,11 +62,36 @@ following evidence for every finite prefix, including suspended work.
   waiting for an epoch. The counts measure back edges of the loops.
   Calling one attempt, or leaving on success, needs no retry charge.
 
-Verus checks the local receipts and the implications of these trace
-conditions. The execution argument supplies the complete rows across
-calls. An individual return receipt cannot enumerate concurrent calls.
-The proof does not construct a global scheduler trace from a Rust
-execution or infer completeness from a caller-selected subset.
+The [invocation proof](../../src/pool/banked_lifo/cohort_admission/proof/verus/execution.rs)
+projects the attempt, admission and epoch histories of each receipt
+together. Each successful comparison records the two physical messages
+and the thread views of the actual update. A record reservation names
+its sponsor. For a first push the same candidate holds the epoch
+reservation and scan history. While that push waits for an epoch,
+each scan prefix is checked with one occupied execution slot and no
+completed calls. This includes the point just after the epoch claim.
+
+A missing event in the observed histories has a physical position.
+It is either a change to a nonempty selector with no matching initial
+transition or successful comparison, or a valid bitmap claim with no
+matching candidate in the same inventory and revision. The
+[dispatch proof](../../src/pool/banked_lifo/dispatch/proof/verus/progress.rs)
+projects returned operations, including empty results. Two private
+empty checkouts from a fresh free-index stack have no such omissions.
+The pair proof reserves separate slots until both calls return, so
+its count also works for overlapping invocations. With two entries
+the formula below gives `L(2) = 1500`. A publication and a positive
+checkout have this bound unless the pair observed a physical event
+that neither receipt covers. In that case the caller obtains the
+selector timestamp, record birth or epoch birth.
+
+The execution argument supplies all actual invocations, their entry
+and return chronology, and their receipts at the chosen cutoff.
+Verus checks the slot constraints and the bound for the supplied
+history. A caller-selected subset cannot show that every invocation
+was included. An omitted caller whose events are never observed can
+be invisible to the subset. No scheduler trace is inferred from
+a Rust execution.
 
 ## Physical sources of retry
 
@@ -89,8 +117,10 @@ A complete miss needs a later revision. The next scan starts at or
 after that revision. Consecutive scans retain all earlier births,
 including those released before the next scan. The first and last
 snapshots therefore bound all the misses by the original occupations
-plus twice the new claims. Once a layout is constructed, the proof does not depend on an allocation by another
-thread or on a suspended owner releasing a scarce position.
+plus twice the new claims. The checks at individual births use one
+snapshot to recover its revision and count. The retry bound uses
+both endpoints. After construction the proof does not depend on
+another thread allocating or a suspended owner releasing a position.
 
 [Retry prefixes](../../src/pool/banked_lifo/cohort_admission/proof/verus/progress.rs)
 keep disjoint observation intervals on each physical clock. The

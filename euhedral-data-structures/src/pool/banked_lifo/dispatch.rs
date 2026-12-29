@@ -35,6 +35,8 @@ use vstd::prelude::*;
 #[cfg(verus_keep_ghost)]
 mod proof;
 #[cfg(verus_keep_ghost)]
+pub(in crate::pool) use proof::progress;
+#[cfg(verus_keep_ghost)]
 pub(in crate::pool) use proof::{
     Detached, Popped, Pushed, ReadyOnRollover, SlotAttachment, SlotCustody, TaggedStep,
     slot_attachment, slot_custody,
@@ -149,6 +151,15 @@ pub(in crate::pool) closed spec fn witnessed_push(
     }
 }
 
+pub(in crate::pool) closed spec fn quiet_pop(receipt: Popped) -> bool {
+    receipt.fallback.is_some() ==> {
+        let outcome = receipt.fallback.unwrap().outcome;
+        &&& outcome.admissions.0.len() == 0
+        &&& outcome.attempts == super::cohort_admission::progress::no_delays()
+        &&& outcome.immediate.is_none()
+    }
+}
+
 pub(in crate::pool) closed spec fn used_tagged_pop(receipt: Popped) -> bool {
     receipt.fallback.is_none()
 }
@@ -184,6 +195,7 @@ pub(in crate::pool) closed spec fn witnessed_pop(
             &&& head.rolled_over(path.word, receipt.tagged, path.entered)
             &&& path.ready.instance_id() == head.selector_identity().1
             &&& returned.contains(path.entered) && path.entered.contains(receipt.checked)
+            &&& path.outcome.progress(lifo, head)
             &&& path.outcome.custody == custody
             &&& path.outcome.update.is_some() == result.is_some()
             &&& result.is_some() ==> path.outcome.update.unwrap().witnessed(
@@ -223,6 +235,7 @@ pub(in crate::pool) closed spec fn witnessed_detach(
             &&& head.rolled_over(path.word, receipt.tagged, path.entered)
             &&& path.ready.instance_id() == head.selector_identity().1
             &&& returned.contains(path.entered) && path.entered.contains(receipt.checked)
+            &&& head.has_admission(path.outcome.admissions, first != END)
             &&& path.outcome.chain == chain
             &&& path.outcome.actors == actors
             &&& path.outcome.empty.is_some() == (first == END)
@@ -417,6 +430,7 @@ impl BankedLifo {
                 &&& *final(access) == *old(access)
                 &&& old(access).private() ==> old(access).count(head.actor_ordinal()) == 0
             },
+            old(access).private() && result.is_none() ==> quiet_pop(receipt@.1@),
             witnessed_pop(receipt@.1@, self, head, result, receipt@.0, old(view)@, final(view)@),
     )]
     pub(in crate::pool) fn pop(&self, head: &LifoHead) -> Option<u32> {
@@ -572,6 +586,7 @@ impl BankedLifo {
     )]
     pub(in crate::pool) fn detach(&self, head: &LifoHead) -> u32 {
         proof_decl! {
+            let ghost invoked = view@;
             head.project_cohort(self, link_ns);
             head.project_actor_ordinal();
             head.project_cohort_namespace();
@@ -603,6 +618,7 @@ impl BankedLifo {
                     };
                     let ghost step: TaggedStep = (mut_opt, empty_opt, mark_opt);
                     let ghost detached = Detached { tagged: step, checked: view@, fallback: None };
+                    progress::account_drain(*self, *head, detached, slot, chain_out, actors_out, invoked, view@);
                     let tracked receipt = (chain_out, actors_out, Ghost(detached));
                 }
                 return {
@@ -634,6 +650,7 @@ impl BankedLifo {
         proof_decl! {
             let ghost fallback = CohortDetachFallback { word: cohort, ready: active, entered, outcome };
             let ghost detached = Detached { tagged: step, checked, fallback: Some(fallback) };
+            progress::account_drain(*self, *head, detached, first, outcome.chain, outcome.actors, invoked, view@);
             let tracked receipt = (outcome.chain, outcome.actors, Ghost(detached));
         }
         proof_with! { |= Tracked(receipt) }

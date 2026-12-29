@@ -116,6 +116,7 @@ impl BankedLifo {
             let link = receipt.link.unwrap();
             &&& link.id == owner.write.instance_id() && link.point.loc() == node.loc()
             &&& link.witnessed() && link.write.successor == pin.sample.unwrap().message.value().tip.0 && link.write.at > owner.write.value().at
+            &&& claim.revision.value().change.unwrap().record_sponsor == Some((actor.instance_id(), actor.key()))
             &&& self.witnessed_record_claim(claim.key.index, self.encoding.physical_bound((available + 1) as u32) as usize,
                 claim, receipt.paid, receipt.reserved)
             &&& cas.before.loc() == head.fast.tagged.cohort_loc() && cas.after.loc() == cas.before.loc()

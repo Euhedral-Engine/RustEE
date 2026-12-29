@@ -34,6 +34,10 @@ impl BankedLifo {
             old(access).valid(), old(access).id() == self.slot_actor_id(),
         ensures
             final(view)@.contains(old(view)@),
+            outcome@.progress(self, head),
+            old(access).private() && result.is_none() ==> outcome@.admissions.0.len() == 0
+                && outcome@.attempts == super::super::cohort_admission::progress::no_delays()
+                && outcome@.immediate.is_none(),
             outcome@.custody.is_some() == result.is_some(),
             outcome@.empty.is_some() == result.is_none(),
             outcome@.update.is_some() == result.is_some(),
@@ -59,6 +63,9 @@ impl BankedLifo {
         proof_decl! {
             let ghost entered = view@;
             let tracked mut losses = Map::tracked_empty();
+            let ghost mut observed = Map::empty();
+            let ghost mut admissions = (losses, observed, view@, None);
+            let ghost mut immediate = None;
             let tracked mut retained_opt: Option<RetainedPop<'_>> = None;
         }
         let epoch_id;
@@ -66,12 +73,17 @@ impl BankedLifo {
             invariant
                 entered == old(view)@,
                 head.awaiting_admission(losses, view@),
+                old(access).private() && old(access).count(head.fast.tagged.actor_registration().1) == 0
+                    ==> losses.len() == 0,
+                super::super::cohort_admission::recorded_losses(losses, observed),
                 view@.contains(entered),
                 self.cohort_pop_ready(head, *ready, *cohort, *mark, *roster, link_ns, view@),
             invariant_except_break
                 *access == *old(access),
                 access.valid(), access.id() == self.slot_actor_id(),
             ensures
+                head.has_admission(admissions, true),
+                immediate.is_some() ==> self.reserved_candidate(immediate.unwrap()),
                 retained_opt.is_some() && retained_opt.unwrap().valid(self, head, epoch_id, view@),
                 old(access).private() ==> old(access).count(head.fast.tagged.actor_registration().1) > 0,
                 old(access).advanced(*access, head.fast.tagged.actor_registration().1, -1int),
@@ -92,7 +104,11 @@ impl BankedLifo {
                         proof_decl! {
                             head.project_cohort(self, link_ns);
                             head.project_cohort_location();
-                            let tracked outcome = CohortPop { empty: attempt.empty, custody: None, update: None };
+                            let tracked outcome = CohortPop {
+                                admissions: (losses, observed, before, None), immediate: None, installed: None,
+                                attempts: super::super::cohort_admission::progress::no_delays(),
+                                empty: attempt.empty, custody: None, update: None,
+                            };
                         }
                         proof_with! { |= Tracked(outcome) }
                         None
@@ -101,14 +117,20 @@ impl BankedLifo {
                 AdmitStep::Retry => {
                     proof! {
                         head.project_cohort(self, link_ns);
-                        head.append_loss(&mut losses, attempt.loss.tracked_unwrap(), before, view@,
+                        observed = head.append_loss(&mut losses, attempt.loss.tracked_unwrap(), before, view@,
                             super::super::trusted::create_open_invariant_credit());
                         self.carry_cohort_pop_ready(head, *ready, *cohort, *mark, *roster, link_ns, before, view@);
                     }
                 }
                 AdmitStep::Removed(top) => {
                     return {
-                        proof_decl! { let tracked outcome = CohortPop { empty: None, custody: attempt.removed, update: attempt.update }; }
+                        proof_decl! {
+                            let tracked outcome = CohortPop {
+                                admissions: (losses, observed, before, attempt.admission_cas), immediate: None,
+                                installed: attempt.candidate, attempts: super::super::cohort_admission::progress::no_delays(),
+                                empty: None, custody: attempt.removed, update: attempt.update,
+                            };
+                        }
                         proof_with! { |= Tracked(outcome) }
                         Some(top)
                     };
@@ -117,6 +139,8 @@ impl BankedLifo {
                     proof! {
                         self.carry_cohort_pop_ready(head, *ready, *cohort, *mark, *roster, link_ns, before, view@);
                         head.preserve_losses(losses, before, view@);
+                        admissions = (losses, observed, before, attempt.admission_cas);
+                        immediate = attempt.candidate;
                         retained_opt = attempt.retained;
                     }
                     epoch_id = id;
@@ -128,11 +152,16 @@ impl BankedLifo {
             let tracked mut state = retained_opt.tracked_unwrap();
             let tracked mut prefix: super::super::cohort_admission::progress::Flights = (Map::tracked_empty(), None);
             let ghost mut attempts = 0nat;
+            let ghost mut history = super::super::cohort_admission::progress::no_delays();
             let tracked mut detached_opt: Option<RetainedPop<'_>> = None;
         }
         #[cfg_attr(verus_keep_ghost, verus_spec(
             invariant
                 entered == old(view)@,
+                head.has_admission(admissions, true),
+                immediate.is_some() ==> self.reserved_candidate(immediate.unwrap()),
+                self.bounds_delays(head, history, attempts),
+                history.0 == prefix,
                 view@.contains(entered),
                 self.cohort_pop_ready(head, *ready, *cohort, *mark, *roster, link_ns, view@),
                 old(access).private() ==> old(access).count(head.fast.tagged.actor_registration().1) > 0,
@@ -166,6 +195,7 @@ impl BankedLifo {
                         attempts = attempts + 1;
                         let log = self.count_delays(head, &prefix, super::super::trusted::create_open_invariant_credit());
                         assert(self.bounds_delays(head, (prefix, log), attempts));
+                        history = (prefix, log);
                         state = attempt.retained.tracked_unwrap();
                     }
                 }
@@ -178,7 +208,12 @@ impl BankedLifo {
                 }
                 RetryStep::Removed(top) => {
                     return {
-                        proof_decl! { let tracked outcome = CohortPop { empty: None, custody: attempt.removed, update: attempt.update }; }
+                        proof_decl! {
+                            let tracked outcome = CohortPop {
+                                admissions, immediate, attempts: history, installed: attempt.candidate,
+                                empty: None, custody: attempt.removed, update: attempt.update,
+                            };
+                        }
                         proof_with! { |= Tracked(outcome) }
                         Some(top)
                     };
@@ -198,7 +233,10 @@ impl BankedLifo {
         proof_decl! {
             let tracked custody = (finished.owner, finished.actors.0, finished.actors.1);
             let ghost update = PopUpdate::Cursor(epoch_id, finished.cursor, finished.before_word, finished.after_word);
-            let tracked outcome = CohortPop { empty: None, custody: Some(custody), update: Some(update) };
+            let tracked outcome = CohortPop {
+                admissions, immediate, attempts: history, installed: None,
+                empty: None, custody: Some(custody), update: Some(update),
+            };
         }
         proof_with! { |= Tracked(outcome) }
         Some(slot)

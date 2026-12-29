@@ -413,6 +413,10 @@ impl TaggedHead {
             evidence@.before.hist().is_max_timestamp(evidence@.event.load_timestamp),
             evidence@.after.hist().is_max_timestamp(evidence@.event.load_timestamp + 1),
             update_success(evidence@.before, evidence@.after, old(vs)@, final(vs)@, word, word, Ordering::Acquire, evidence@.event),
+            access.is_some() && access.unwrap().private() ==> forall|count: u32, id: usize|
+                cohort_encoding(self.capacity()).valid(count, id)
+                && #[trigger] cohort_encoding(self.capacity()).word(count, id) == word
+                ==> access.unwrap().count(self.actor_registration().1) == count,
             access.is_some() && access.unwrap().private() ==> forall|id: usize|
                 cohort_encoding(self.capacity()).valid(0, id)
                 && #[trigger] cohort_encoding(self.capacity()).word(0, id) == word
@@ -533,6 +537,10 @@ impl TaggedHead {
             evidence@.after.hist().is_max_timestamp(evidence@.event.load_timestamp + 1),
             update_success(evidence@.before, evidence@.after, old(vs)@, final(vs)@, word, word, order, evidence@.event),
             word != UNINITIALIZED && cohort_encoding(self.capacity()).valid_word(word),
+            access.is_some() && access.unwrap().private() ==> forall|count: u32, id: usize|
+                cohort_encoding(self.capacity()).valid(count, id)
+                && #[trigger] cohort_encoding(self.capacity()).word(count, id) == word
+                ==> access.unwrap().count(self.actor_registration().1) == count,
             access.is_some() && access.unwrap().private() ==> forall|id: usize|
                 cohort_encoding(self.capacity()).valid(0, id)
                 && #[trigger] cohort_encoding(self.capacity()).word(0, id) == word
@@ -597,8 +605,14 @@ impl TaggedHead {
                     if let Some(acc) = access {
                         if acc.private() {
                             let pair = sampled_availability(self.invariant@.constant(), (point, held), word, step.load_timestamp + 1);
+                            let tracked held_actors = actors.0.read(&actors.1);
+                            acc.observe_count(self.actor_registration().1, &held_actors.2);
+                            assert forall|count: u32, id: usize| encoding.valid(count, id)
+                                && #[trigger] encoding.word(count, id) == word
+                                implies acc.count(self.actor_registration().1) == count by {
+                                encoding.same_word((count, id), pair);
+                            };
                             if pair.0 == 0 {
-                                let tracked held_actors = actors.0.read(&actors.1);
                                 assert(held_actors.1.actors().dom().is_empty());
                                 acc.observe_empty(self.actor_registration().1, &held_actors.2);
                             }

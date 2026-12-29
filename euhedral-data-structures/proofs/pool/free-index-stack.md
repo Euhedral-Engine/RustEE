@@ -145,7 +145,11 @@ a selector edit, a possible return from the starting inventory or one
 of the two changes enabled by a new claim. A duplicate refusal has
 zero publication retries. The [system bound](banked-lifo-progress.md)
 relates cohort retries to returned banked operations given complete
-execution prefixes. An individual producer can lose every race.
+execution prefixes. The proof client checks a successful push and
+positive pop together. Their histories either satisfy the two-call
+bound or include an unmatched selector update or bitmap reservation.
+Two private empty pops directly establish the bound and the absence of
+unmatched events. An individual producer can lose every race.
 
 The existing native integration tests exercise construction, word
 boundaries, duplicate and invalid returns, LIFO order, and concurrent
