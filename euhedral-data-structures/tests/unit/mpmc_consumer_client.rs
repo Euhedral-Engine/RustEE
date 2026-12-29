@@ -2200,6 +2200,54 @@ fn a_drain_acquires_each_publication_from_a_fill(batch: &mut Vec<u64>) {
 
 verus! {
 
+/// Each reservation needs a different position in the available range.
+proof fn count_positions(positions: Seq<int>, n: nat, available: Set<int>)
+    requires
+        n <= positions.len(),
+        forall |i: int| 0 <= i < n ==> available.contains(#[trigger] positions[i]),
+        forall |i: int, j: int| 0 <= i < j < n ==>
+            #[trigger] positions[i] != #[trigger] positions[j],
+    ensures n <= available.len(),
+    decreases n
+{
+    if n > 0 {
+        let last = positions[n - 1];
+        let rest = available.remove(last);
+        assert(available.contains(last));
+        assert forall |i: int| 0 <= i < n - 1 implies rest.contains(#[trigger] positions[i]) by {
+            assert(positions[i] != positions[n - 1]);
+        }
+        count_positions(positions, (n - 1) as nat, rest);
+    }
+}
+
+/// Distinct positions that fit inside their own prefix leave no gap.
+proof fn every_position_is_filled(positions: Seq<int>)
+    requires
+        forall |i: int| 0 <= i < positions.len() ==>
+            0 <= #[trigger] positions[i] < positions.len(),
+        forall |i: int, j: int| 0 <= i < j < positions.len() ==>
+            #[trigger] positions[i] != #[trigger] positions[j],
+    ensures
+        forall |p: int| 0 <= p < positions.len() ==> #[trigger] positions.contains(p),
+{
+    broadcast use vstd::set_lib::range_set_properties;
+    let all = Set::<int>::range(0, positions.len() as int);
+    assert(all.len() == positions.len());
+    assert forall |p: int| 0 <= p < positions.len() implies #[trigger] positions.contains(p) by {
+        if !positions.contains(p) {
+            assert(all.contains(p));
+            let rest = all.remove(p);
+            assert forall |i: int| 0 <= i < positions.len() implies
+                rest.contains(#[trigger] positions[i]) by {
+                assert(positions[i] != p);
+            }
+            count_positions(positions, positions.len(), rest);
+            assert(false);
+        }
+    }
+}
+
 /// Removing the peer position leaves an increasing sequence. A batch
 /// with n positions inside the first n + 1 tickets must fill every gap.
 proof fn reservation_spacing(positions: Seq<int>, lo: int, hi: int)
@@ -2518,6 +2566,252 @@ fn a_drain_places_a_peer_at_its_winning_position_in_a_fill(
             assert(items =~= input.insert(peer, peer_item));
         }
         assert(items == input.insert(peer, peer_item));
+    }
+}
+
+/// Both producers may reserve several times, with no handoff between
+/// them. The consumer acquires their publications before draining.
+#[verus_verify(spinoff_prover)]
+fn two_fills_drain_in_the_order_their_reservations_won(left: &mut Vec<u64>, right: &mut Vec<u64>) {
+    proof_decl! {
+        Multi::permits_shared_ownership();
+        assert(pow2(0) == 1) by { reveal(vstd::arithmetic::power::pow); }
+        lemma_pow2_unfold(1);
+        assert(pow2(1) == 2);
+        rounded_power_of_two(2, 1);
+        let tracked start;
+        let tracked initial;
+    }
+    let queue = {
+        proof_with! { Ghost(true) => (Tracked(start), Tracked(initial)) }
+        MpmcQueue::<u64>::new(2)
+    };
+    let first = queue.producer();
+    let second = queue.producer();
+    let consumer = queue.consumer();
+    let left_bytes = core::mem::size_of_val(left.as_slice());
+    let right_bytes = core::mem::size_of_val(right.as_slice());
+    proof_decl! {
+        let ghost a = left@;
+        let ghost b = right@;
+        assert(left_bytes == 8 * a.len() && right_bytes == 8 * b.len());
+        queue.consumer_reservation(&consumer, initial.unwrap());
+        let tracked (session, mut budget, obs, head, mut view) = queue.start_live_mp_growing(0, start);
+        session.bind_producer(&queue, &first);
+        session.bind_producer(&queue, &second);
+        session.bind_consumer(&queue, &consumer);
+        let ghost fresh = view@;
+        let tracked mut other = view;
+        let tracked mut share = budget.split_for(&session, 2 * b.len());
+        assert(2 * a.len() <= budget.remaining());
+        let tracked mut l;
+        let tracked r;
+    }
+    let m = {
+        proof_with! {
+            Tracked(&session), Tracked(&obs), Tracked(&mut budget), Tracked(&mut view),
+            Tracked(None) => Tracked(l)
+        }
+        first.fill(left)
+    };
+    let n = {
+        proof_with! {
+            Tracked(&session), Tracked(&obs), Tracked(&mut share), Tracked(&mut other),
+            Tracked(None) => Tracked(r)
+        }
+        second.fill(right)
+    };
+    proof! {
+        assert(m == a.len() && n == b.len());
+        assert(left@.len() == 0 && right@.len() == 0);
+    }
+    let total = m + n;
+    proof_decl! {
+        session.disjoint_fills(create_open_invariant_credit(), &mut l, a, &r, b);
+        let ghost before = view@;
+        ThreadView::join_contains(before, other@);
+        view = view.join(other);
+        let ghost visible = view@;
+        ThreadView::contains_trans(visible, before, fresh);
+        session.consumer_head_ready_monotonic(&head, fresh, visible);
+        if m > 0 {
+            session.fill_position_budget_bound(
+                create_open_invariant_credit(), &head, &budget, &l, m as nat, visible,
+            );
+            assert(l.slot_position(m - 1) < total);
+        }
+        if n > 0 {
+            session.fill_position_budget_bound(
+                create_open_invariant_credit(), &head, &budget, &r, n as nat, visible,
+            );
+            assert(r.slot_position(n - 1) < total);
+        }
+        let ghost positions = Seq::new(total as nat, |k: int|
+            if k < m { l.slot_position(k) } else { r.slot_position(k - m) });
+        let ghost inputs = a + b;
+        assert forall |k: int| 0 <= k < total implies 0 <= #[trigger] positions[k] < total by {
+            if k < m {
+                if k < m - 1 { assert(l.slot_position(k) < l.slot_position(m - 1)); }
+            } else {
+                if k - m < n - 1 { assert(r.slot_position(k - m) < r.slot_position(n - 1)); }
+            }
+        }
+        assert forall |i: int, j: int| 0 <= i < j < total implies
+            #[trigger] positions[i] != #[trigger] positions[j] by {
+            if j < m {
+                assert(l.slot_position(i) < l.slot_position(j));
+            } else if i < m {
+                assert(l.slot_position(i) != r.slot_position(j - m));
+            } else {
+                assert(r.slot_position(i - m) < r.slot_position(j - m));
+            }
+        }
+        every_position_is_filled(positions);
+        let tracked mut pubs = MpPublications::empty();
+    }
+    let mut i = 0usize;
+    #[verus_spec(
+        invariant
+            i <= total,
+            total == m + n,
+            m == a.len(), n == b.len(),
+            positions.len() == total,
+            session.matches_consumer(&consumer),
+            forall |k: int| 0 <= k < m ==>
+                #[trigger] session.published_fill_at(&l, k, a[k]),
+            forall |k: int| 0 <= k < n ==>
+                #[trigger] session.published_fill_at(&r, k, b[k]),
+            forall |k: int| 0 <= k < total ==>
+                #[trigger] positions[k] == (if k < m { l.slot_position(k) } else { r.slot_position(k - m) }),
+            view@ == visible,
+            visible.contains(l.completed_at()) && visible.contains(r.completed_at()),
+            forall |k: int| 0 <= k < i ==>
+                #[trigger] pubs.visible(&consumer, positions[k], visible),
+        decreases total - i
+    )]
+    while i < total {
+        proof! {
+            let ghost old_pubs = pubs;
+            if i < m {
+                session.fill_publication(&l, i as int, a[i as int]);
+                ThreadView::contains_trans(visible, l.completed_at(), l.publication_at(i as int));
+                pubs.include_fill(
+                    create_open_invariant_credit(), &session, &consumer,
+                    &l, i as int, a[i as int], visible,
+                );
+            } else {
+                let k = i - m;
+                session.fill_publication(&r, k, b[k]);
+                ThreadView::contains_trans(visible, r.completed_at(), r.publication_at(k));
+                pubs.include_fill(
+                    create_open_invariant_credit(), &session, &consumer,
+                    &r, k, b[k], visible,
+                );
+            }
+            assert forall |k: int| 0 <= k <= i implies
+                #[trigger] pubs.visible(&consumer, positions[k], visible) by {
+                if k < i {
+                    assert(old_pubs.visible(&consumer, positions[k], visible));
+                } else {
+                    assert(k == i);
+                }
+            }
+        }
+        i += 1;
+    }
+    proof_decl! {
+        let tracked deqs;
+        let ghost items;
+        let tracked next;
+        let tracked miss;
+    }
+    let count = {
+        proof_with! {
+            Tracked(&mut view), Tracked(None), Tracked(initial), Tracked(Some(pubs))
+            => (_, Tracked(deqs), _, Ghost(items), Tracked(next), Tracked(miss))
+        }
+        consumer.drain(|_x: u64| {}, total as u64)
+    };
+    proof! {
+        assert(next.unwrap().published() == count);
+        if count < total {
+            assert(miss.unwrap().position() == Some(count as int));
+            assert(!pubs.visible(&consumer, count as int, visible));
+            assert(positions.contains(count as int));
+            let k = choose |k: int| 0 <= k < total && positions[k] == count;
+            assert(pubs.visible(&consumer, positions[k], visible));
+            assert(false);
+        }
+        assert(count == total && miss.is_none());
+    }
+    let mut j = 0usize;
+    #[verus_spec(
+        invariant
+            j <= total,
+            total == m + n,
+            m == a.len(), n == b.len(),
+            positions.len() == total,
+            session.matches_consumer(&consumer),
+            forall |k: int| 0 <= k < m ==>
+                #[trigger] session.published_fill_at(&l, k, a[k]),
+            forall |k: int| 0 <= k < n ==>
+                #[trigger] session.published_fill_at(&r, k, b[k]),
+            forall |k: int| 0 <= k < total ==>
+                #[trigger] positions[k] == (if k < m { l.slot_position(k) } else { r.slot_position(k - m) }),
+            count == total,
+            items.len() == count,
+            inputs == a + b,
+            forall |k: int| 0 <= k < total ==> 0 <= #[trigger] positions[k] < total,
+            forall |p: int| #[trigger] deqs.contains_key(p) <==> 0 <= p < count,
+            forall |p: int| 0 <= p < count ==> {
+                let d = #[trigger] deqs[p];
+                &&& d.matches_consumer(&consumer)
+                &&& d.position() == p
+                &&& d.item() == items[p]
+                &&& view@.contains(d.published_view())
+            },
+            forall |k: int| 0 <= k < j ==> items[#[trigger] positions[k]] == inputs[k],
+        decreases total - j
+    )]
+    while j < total {
+        proof! {
+            let p = positions[j as int];
+            let tracked taken = deqs.tracked_borrow(p);
+            session.bind_dequeue(&consumer, taken);
+            if j < m {
+                session.dequeued_matches_fill_at(
+                    create_open_invariant_credit(), taken, &l, j as int, a[j as int],
+                );
+                assert(items[p] == a[j as int]);
+            } else {
+                let k = j - m;
+                session.dequeued_matches_fill_at(
+                    create_open_invariant_credit(), taken, &r, k, b[k],
+                );
+                assert(items[p] == b[k]);
+            }
+            assert(items[p] == inputs[j as int]);
+        }
+        j += 1;
+    }
+    proof! {
+        assert(items.len() == a.len() + b.len());
+        assert forall |k: int| 0 <= k < m implies items[#[trigger] l.slot_position(k)] == a[k] by {
+            assert(positions[k] == l.slot_position(k));
+        }
+        assert forall |k: int| 0 <= k < n implies items[#[trigger] r.slot_position(k)] == b[k] by {
+            assert(positions[m + k] == r.slot_position(k));
+        }
+        assert forall |p: int| 0 <= p < items.len() implies {
+            #[trigger] positions.contains(p) && exists |k: int| 0 <= k < total
+                && positions[k] == p && inputs[k] == items[p]
+        } by {
+            assert(positions.contains(p));
+            let k = choose |k: int| 0 <= k < total && positions[k] == p;
+            assert(inputs[k] == items[p]);
+        }
+        assert forall |i: int, j: int| 0 <= i < j < total && (j < m || i >= m)
+            implies #[trigger] positions[i] < #[trigger] positions[j] by {};
     }
 }
 
