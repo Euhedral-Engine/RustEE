@@ -244,10 +244,8 @@ impl BankedLifo {
             reveal(CohortPin::push_validation);
             let tracked observed = validated.sample.tracked_borrow().message.clone();
             let ghost read = validated.sample.unwrap();
-            let ghost pin_entered = validated.sampled.unwrap().0;
-            initial.after.get_timestamp_monotonic(pin_entered, sampled);
-            initial.after.get_timestamp_loc(read.before, pin_entered);
-            assert(initial.stored.key() <= observed.key());
+            let ghost (entered_pin, returned_pin) = validated.sampled.unwrap();
+            initial.before_validation(read.before, sampled, entered_pin, returned_pin, observed.key());
         }
         let pushed = {
             proof_with! { Tracked(&mut grant), Tracked(&mut *view), Tracked(ready), Tracked(mark), Tracked(roster), Tracked(validated),

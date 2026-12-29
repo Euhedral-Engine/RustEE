@@ -113,8 +113,7 @@ impl TaggedHead {
             sample.stored.value().word != read.value().word,
         ensures sample.stored.key() < read.key(),
     {
-        sample.after.get_timestamp_monotonic(entered, sampled);
-        sample.after.get_timestamp_loc(point, entered);
+        sample.before_validation(point, sampled, entered, returned, read.key());
         if sample.stored.key() == read.key() {
             self.record_roots.borrow().agree_message(
                 read.key(), sample.stored.value(), read.value(), &sample.stored, read,

@@ -466,7 +466,7 @@ impl BankedLifo {
     }
 
     #[inline(always)]
-    #[verus_verify(rlimit(35))]
+    #[verus_verify(rlimit(50))]
     #[verus_verify(spinoff_prover)]
     #[verus_spec(step =>
         with Tracked(cursor): Tracked<&mut super::super::trusted::slot_actors::RecordCounter>,
@@ -600,10 +600,8 @@ impl BankedLifo {
         proof_decl! {
             let ghost pinned_at = view@;
             let ghost read = confirmed.sample.unwrap();
-            let ghost pin_entered = confirmed.sampled.unwrap().0;
-            initial.after.get_timestamp_monotonic(pin_entered, sampled_at);
-            initial.after.get_timestamp_loc(read.before, pin_entered);
-            assert(initial.stored.key() <= read.message.key());
+            let ghost (entered_pin, returned_pin) = confirmed.sampled.unwrap();
+            initial.before_validation(read.before, sampled_at, entered_pin, returned_pin, read.message.key());
             let tracked CohortPin { mut pin, sample, sampled, idle: pin_idle, raw: pin_raw, released: pin_released, zero: pin_zero } = confirmed;
             let tracked mut raw_support_opt = if id != FIRST_EPOCH {
                 let tracked mut raw_pin = pin.tracked_unwrap();
