@@ -5,7 +5,7 @@ use crate::pool::banked_lifo::trusted::Inventory;
 use crate::pool::banked_lifo::trusted::id_model::{changes, word_ids};
 use crate::pool::banked_lifo::trusted::inventory::bitmap_inventory;
 use crate::pool::banked_lifo::trusted::slot_actors::{
-    PaidActor, SlotActorCatalog, TransferCounts, claim_limit,
+    BitmapFunding, SlotActorCatalog, TransferCounts, claim_limit,
 };
 use crate::pool::trusted::history::contiguous;
 use euhedral_weak_memory::atomic_weak::{
@@ -116,14 +116,14 @@ impl WordConflict {
     }
 
     pub(in crate::pool::banked_lifo) open spec fn funded(
-        self, sponsor: Option<PaidActor>, observed: Option<TransferCounts>, retries: nat,
+        self, sponsor: BitmapFunding, observed: Option<TransferCounts>, retries: nat,
     ) -> bool {
-        &&& observed.is_some() == sponsor.is_some()
+        &&& observed.is_some()
         &&& observed.is_some() ==> {
             let calls = observed.unwrap();
             let n = calls.unfinished + calls.returned;
             &&& calls.bounded()
-            &&& retries <= self.observed.key() <= 2 * n * claim_limit(sponsor.unwrap().2.capacity(), n)
+            &&& retries <= self.observed.key() <= 2 * n * claim_limit(sponsor.2.capacity(), n)
         }
     }
 
@@ -134,8 +134,7 @@ impl WordConflict {
         tracked catalog: &SlotActorCatalog, retries: nat, tracked credit: OpenInvariantCredit,
     ) -> (counts: TransferCounts)
         requires
-            inventory.valid(), inventory.proposal_registry().is_some(),
-            inventory.proposal_registry().unwrap().0 == catalog.id(),
+            inventory.valid(), inventory.claim_catalog() == catalog.id(),
             measured.snapshot == Some(self.observed), self.charged(inventory.id(), retries), retries > 0,
         ensures
             counts.bounded(),

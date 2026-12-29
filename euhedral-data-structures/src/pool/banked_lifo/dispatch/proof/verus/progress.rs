@@ -305,6 +305,68 @@ proof fn pin_ordinal(
     }
 }
 
+/// The empty encoding and candidate birth are independent inputs to
+/// this projection. An epoch can be claimed before another root wins.
+pub(in crate::pool) closed spec fn epoch_attempt(
+    stack: BankedLifo, pushed: Pushed, index: nat,
+) -> (bool, bool, Option<(nat, bool, nat, Option<TransferCounts>)>) {
+    let attempts = push_attempts(pushed);
+    if index >= attempts.len() { (false, false, None) } else {
+        let step = attempts[index as int];
+        let empty = step.pair.1 == stack.encoding.empty_id();
+        let birth = step.trial().0.is_some();
+        let first = step.first.unwrap();
+        let epoch = if step.first.is_some() && first.epoch_revision.is_some() {
+            Some((first.epoch_revision.unwrap().key(), first.settlement.unwrap().comparison.roots.is_some(),
+                first.retries.len(), first.epoch_counts))
+        } else { None };
+        (empty, birth, epoch)
+    }
+}
+
+pub(in crate::pool) proof fn account_epoch(
+    stack: BankedLifo, head: LifoHead, pushed: Pushed, index: nat,
+    slot: u32, input: SlotCustody, invoked: ThreadView, returned: ThreadView,
+)
+    requires witnessed_push(pushed, &stack, &head, slot, input, invoked, returned),
+    ensures ({
+        let attempts = pin_losses(pushed, 0).0;
+        let (empty, birth, epoch) = epoch_attempt(stack, pushed, index);
+        &&& epoch.is_some() == (empty && birth)
+        &&& index + 1 == attempts ==> birth
+        &&& index >= attempts ==> !empty && !birth
+        &&& epoch.is_some() ==> {
+            let (at, installed, misses, counts) = epoch.unwrap();
+            &&& at > 0 && installed == (index + 1 == attempts)
+            &&& counts.is_some() == (misses > 0)
+            &&& counts.is_some() ==> {
+                let observed = counts.unwrap();
+                let n = observed.entered;
+                &&& observed.bounded()
+                &&& misses <= 2 * n * (5 * stack.capacity() + 3 + 4 * n)
+            }
+        }
+    }),
+{
+    if index < push_attempts(pushed).len() {
+        let path = pushed.fallback.unwrap();
+        let step = push_attempts(pushed)[index as int];
+        if index < path.retries.len() {
+            assert(step == path.retries[index as int].2);
+        } else {
+            assert(step == path.installed);
+        }
+        reveal(BankedLifo::first_push_result);
+        reveal(BankedLifo::extended_push_result);
+        assert(step.first.is_some() == (step.pair.1 == stack.encoding.empty_id()));
+        if step.first.is_some() {
+            let first = step.first.unwrap();
+            assert(first.epoch_revision.is_some() == first.settlement.is_some());
+            assert(first.epoch_revision.is_some() ==> first.epoch_revision.unwrap().key() > 0);
+        }
+    }
+}
+
 pub(in crate::pool) closed spec fn retry_read(pushed: Pushed) -> Option<TransferCounts> {
     if pushed.fallback.is_some() { Some(pushed.fallback.unwrap().installed.counts) } else { None }
 }

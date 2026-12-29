@@ -135,6 +135,31 @@ pub(super) fn private_empty_word_boundary_reuse()
             assert(stack.matched_birth(accepted).is_some());
             let (published, birth, row, matched) = stack.matched_birth(accepted).unwrap();
             assert(matched && row + 1 == proposals);
+            stack.account_epoch(namespace, 3, prior, view@, accepted, row);
+            let (empty, candidate, epoch) = stack.epoch_attempt(accepted, row);
+            assert(candidate && epoch.is_some() == empty);
+            if empty {
+                let (at, installed, misses, sample) = epoch.unwrap();
+                assert(at > 0 && installed);
+                if misses > 0 {
+                    assert(sample.is_some());
+                    let calls = sample.unwrap();
+                    let n = calls.unfinished + calls.returned;
+                    assert(misses <= 2 * n * (353 + 4 * n));
+                    if calls.unfinished <= 2 && misses > 3730 {
+                        assert(calls.returned > 3) by (nonlinear_arith)
+                            requires calls.unfinished <= 2, misses > 3730, misses <= 2 * n * (353 + 4 * n),
+                                n == calls.unfinished + calls.returned;
+                    }
+                }
+            }
+            if row > 0 {
+                stack.account_epoch(namespace, 3, prior, view@, accepted, 0);
+                let (started_empty, published_candidate, reserved) = stack.epoch_attempt(accepted, 0);
+                if started_empty && published_candidate {
+                    assert(reserved.is_some() && !reserved.unwrap().1 && reserved.unwrap().0 > 0);
+                }
+            }
             assert(published.hist().is_max_timestamp(birth) && published.hist().value(birth) > 0);
             assert(view@.contains(step.store_message_view));
         } else {

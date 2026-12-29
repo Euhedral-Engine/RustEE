@@ -110,7 +110,7 @@ impl BankedLifo {
             let tracked scan;
         }
         let id = {
-            proof_with! { Tracked(&mut *vs), Tracked(ready), Tracked(floor), Tracked(None), Tracked(Some((actor, fee, self.slot_actor_catalog().clone()))), Tracked(Some(backing)) => Tracked(scan) }
+            proof_with! { Tracked(&mut *vs), Tracked(ready), Tracked(floor), Tracked(None), Tracked((Some((actor, fee)), None, self.slot_actor_catalog().clone())), Tracked(Some(backing)) => Tracked(scan) }
             self.free_records.take_below(bound)
         };
         proof_decl! {
@@ -132,7 +132,7 @@ impl BankedLifo {
                 (allocation, scan.7, None)
             } else {
                 self.free_records.missed_domain(bound, ceil_words(bound as nat), scan.1);
-                let tracked (actor, returned, _) = scan.8.tracked_unwrap();
+                let tracked (actor, returned) = scan.8.tracked_unwrap().0.tracked_unwrap();
                 grant.join(returned);
                 (RecordAllocation { claim: None, inspected: scan.1, sweep: scan.4@ }, scan.7, Some(actor))
             };

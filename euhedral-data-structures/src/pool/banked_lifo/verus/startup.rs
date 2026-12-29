@@ -287,6 +287,7 @@ impl BankedLifo {
     pub(in crate::pool) closed spec fn epoch_storage_started(&self, ready: BankedReady) -> bool {
         &&& self.free_epochs.wf() && self.free_epochs.capacity() == self.epochs@.len() < FIRST_EPOCH
         &&& self.free_epochs.anchor_budget().is_some()
+        &&& self.free_epochs.claim_catalog() == self.slot_actor_id()
         &&& (self.free_epochs.anchor_budget().unwrap().0, self.free_epochs.anchor_budget().unwrap().1)
             == (self.backing_budget(), self.epochs@.len() as int)
         &&& self.free_epochs.inventory_namespace() > self.backing_namespace()
@@ -483,6 +484,11 @@ impl BankedLifo {
         self.free_epochs.registered_key(id);
     }
 
+    pub(in crate::pool::banked_lifo) proof fn epoch_catalog(&self, ready: BankedReady)
+        requires self.epoch_storage_started(ready),
+        ensures self.free_epochs.claim_catalog() == self.slot_actor_id(), self.slot_actor_capacity() == self.capacity(),
+    {}
+
     pub(in crate::pool::banked_lifo) proof fn epoch_allocation_range(&self, ready: BankedReady)
         requires self.epoch_storage_started(ready),
         ensures self.free_epochs.wf(), self.free_epochs.started(ready.epoch_registration().0),
@@ -562,6 +568,7 @@ impl BankedLifo {
         &&& self.owns_debt_registry()
         &&& self.free_epochs.wf() && self.free_epochs.capacity() == epoch_count
         &&& self.free_epochs.anchor_budget().is_some()
+        &&& self.free_epochs.claim_catalog() == self.slot_actor_id()
         &&& (self.free_epochs.anchor_budget().unwrap().0, self.free_epochs.anchor_budget().unwrap().1)
             == (initial.charges.instance_id(), epoch_count)
         &&& self.free_epochs.inventory_namespace() == epoch_inventory_namespace(record_ns, epoch_ns)

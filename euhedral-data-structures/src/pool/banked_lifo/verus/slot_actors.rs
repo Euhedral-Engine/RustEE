@@ -36,7 +36,8 @@ euhedral_weak_memory::objective_tokens!(slot_actors {
     observations,
     seeds,
     positions,
-    funding
+    funding,
+    epoch_grants
 });
 
 verus! {
@@ -543,6 +544,8 @@ tokenized_state_machine! {
             pub positions: Map<nat, nat>,
             #[sharding(count)]
             pub funding: nat,
+            #[sharding(count)]
+            pub epoch_grants: nat,
         }
 
         #[invariant]
@@ -553,6 +556,7 @@ tokenized_state_machine! {
         #[invariant]
         pub fn reservation_funding(&self) -> bool {
             &&& self.funding == issued(self.positions, self.invocations.len())
+            &&& self.epoch_grants == self.funding
             &&& forall|id: nat| #[trigger] self.positions.dom().contains(id) ==> {
                 &&& self.invocations.dom().contains(id) && self.invocations[id].banked
                 &&& self.positions[id] <= claim_limit(self.capacity, self.invocations.len())
@@ -748,6 +752,7 @@ tokenized_state_machine! {
                 init seeds = 0;
                 init positions = Map::empty();
                 init funding = 0;
+                init epoch_grants = 0;
                 init seeded = Set::empty();
                 init funded = Set::empty();
                 init ready_to_publish = Set::empty();
@@ -822,6 +827,7 @@ tokenized_state_machine! {
                 remove positions -= [id => position];
                 add positions += [id => position + 1];
                 add funding += (1);
+                add epoch_grants += (1);
             }
         }
 
@@ -830,6 +836,7 @@ tokenized_state_machine! {
                 remove positions -= [id => position + 1];
                 add positions += [id => position];
                 remove funding -= (1);
+                remove epoch_grants -= (1);
             }
         }
 
@@ -837,6 +844,28 @@ tokenized_state_machine! {
             inspect_funded(amount: nat, prior: (Operations, nat, nat, nat)) {
                 have observations >= set { prior };
                 have funding >= (amount);
+                birds_eye let rows = pre.invocations;
+                assert numbered(rows);
+                assert prior.0.len() <= rows.len();
+                assert amount <= rows.len() * claim_limit(pre.capacity, rows.len()) by {
+                    funding_limit(pre.positions, rows.len(), claim_limit(pre.capacity, rows.len()));
+                };
+                birds_eye let added = pre.publications;
+                birds_eye let removed = pre.removals;
+                birds_eye let starts = pre.seeded.len();
+                assert prior.3 <= starts;
+                assert removed <= added && starts <= 1;
+                assert added <= starts * (pre.capacity as nat) + rows.len() by {
+                    lemma_len_subset(pre.funded, rows.dom());
+                };
+                add observations (union)= set { (rows, added, removed, starts) };
+            }
+        }
+
+        transition! {
+            inspect_epochs(amount: nat, prior: (Operations, nat, nat, nat)) {
+                have observations >= set { prior };
+                have epoch_grants >= (amount);
                 birds_eye let rows = pre.invocations;
                 assert numbered(rows);
                 assert prior.0.len() <= rows.len();
@@ -871,6 +900,9 @@ tokenized_state_machine! {
 
         #[inductive(inspect_funded)]
         fn inspect_funded_inductive(pre: Self, post: Self, amount: nat, prior: (Operations, nat, nat, nat)) {}
+
+        #[inductive(inspect_epochs)]
+        fn inspect_epochs_inductive(pre: Self, post: Self, amount: nat, prior: (Operations, nat, nat, nat)) {}
 
         transition! {
             inspect() {
@@ -2426,7 +2458,9 @@ impl slot_actors::observations {
 }
 
 pub(in crate::pool::banked_lifo) type RecordGrant = slot_actors::funding;
-pub(in crate::pool::banked_lifo) type PaidActor = (SlotActor, RecordGrant, SlotActorCatalog);
+pub(in crate::pool::banked_lifo) type EpochGrant = slot_actors::epoch_grants;
+pub(in crate::pool::banked_lifo) type PaidActor = (SlotActor, RecordGrant);
+pub(in crate::pool::banked_lifo) type BitmapFunding = (Option<PaidActor>, Option<EpochGrant>, SlotActorCatalog);
 
 /// Dispatch issues a single cursor. A worker can retry after a failed
 /// scan without consuming another position, because the grant comes back.
@@ -2458,52 +2492,55 @@ impl RecordCounter {
             grant.instance_id() == catalog.id(), grant.count() == 1,
     {
         let tracked observed = catalog.inspect().1.get();
-        self.pay(catalog, &observed)
+        self.pay(catalog, &observed).0
     }
 
     pub(in crate::pool::banked_lifo) proof fn pay(
         tracked &mut self, tracked catalog: &SlotActorCatalog, tracked observed: &slot_actors::observations,
-    ) -> (tracked grant: RecordGrant)
+    ) -> (tracked pair: (RecordGrant, EpochGrant))
         requires
             old(self).valid(catalog.id()), observed.instance_id() == catalog.id(),
             old(self).used() < claim_limit(catalog.capacity(), observed.element().0.len()),
         ensures
             final(self).valid(catalog.id()), final(self).index() == old(self).index(),
             final(self).used() == old(self).used() + 1,
-            grant.instance_id() == catalog.id(), grant.count() == 1,
+            pair.0.instance_id() == catalog.id(), pair.0.count() == 1,
+            pair.1.instance_id() == catalog.id(), pair.1.count() == 1,
     {
         let tracked prior = self.position.tracked_take();
-        let tracked (Tracked(next), Tracked(grant)) =
+        let tracked (Tracked(next), Tracked(grant), Tracked(epoch)) =
             catalog.charge(prior.key(), prior.value(), observed.element(), observed, prior);
         self.position = Some(next);
-        grant
+        (grant, epoch)
     }
 
     pub(in crate::pool::banked_lifo) proof fn settle(
-        tracked &mut self, tracked catalog: &SlotActorCatalog, tracked grant: RecordGrant,
+        tracked &mut self, tracked catalog: &SlotActorCatalog, tracked grant: RecordGrant, tracked epoch: EpochGrant,
     )
         requires
             old(self).valid(catalog.id()), old(self).used() > 0,
             grant.instance_id() == catalog.id(), grant.count() <= 1,
+            epoch.instance_id() == catalog.id(), grant.count() <= epoch.count() <= 1,
         ensures
             final(self).valid(catalog.id()), final(self).index() == old(self).index(),
             final(self).used() + grant.count() == old(self).used(),
     {
-        if grant.count() == 1 { self.refund(catalog, grant); }
+        if grant.count() == 1 { self.refund(catalog, grant, epoch); }
     }
 
     pub(in crate::pool::banked_lifo) proof fn refund(
-        tracked &mut self, tracked catalog: &SlotActorCatalog, tracked grant: RecordGrant,
+        tracked &mut self, tracked catalog: &SlotActorCatalog, tracked grant: RecordGrant, tracked epoch: EpochGrant,
     )
         requires
             old(self).valid(catalog.id()), old(self).used() > 0,
             grant.instance_id() == catalog.id(), grant.count() == 1,
+            epoch.instance_id() == catalog.id(), epoch.count() == 1,
         ensures
             final(self).valid(catalog.id()), final(self).index() == old(self).index(),
             final(self).used() + 1 == old(self).used(),
     {
         let tracked prior = self.position.tracked_take();
-        self.position = Some(catalog.refund(prior.key(), (prior.value()-1) as nat, prior, grant));
+        self.position = Some(catalog.refund(prior.key(), (prior.value()-1) as nat, prior, grant, epoch));
     }
 }
 
@@ -2519,6 +2556,25 @@ impl slot_actors::Instance {
             grant.count() <= counts.entered * claim_limit(self.capacity(), counts.entered),
     {
         let tracked observed = self.inspect_funded(grant.count(), prior.element(), prior, grant).1.get();
+        cap_initial(prior.element().3, observed.element().3, self.capacity() as nat);
+        invocation_counts(observed.element().0);
+        cap_initial(observed.element().3, 1, self.capacity() as nat);
+        observed.totals(*self)
+    }
+}
+
+impl slot_actors::Instance {
+    pub(in crate::pool::banked_lifo) proof fn funded_epochs(
+        tracked &self, tracked grant: &EpochGrant, tracked prior: &slot_actors::observations,
+    ) -> (counts: TransferCounts)
+        requires grant.instance_id() == self.id(), prior.instance_id() == self.id(),
+        ensures
+            counts.bounded(), counts.startup <= self.capacity() as nat,
+            prior.element().0.len() <= counts.entered,
+            prior.element().3 * (self.capacity() as nat) <= counts.startup,
+            grant.count() <= counts.entered * claim_limit(self.capacity(), counts.entered),
+    {
+        let tracked observed = self.inspect_epochs(grant.count(), prior.element(), prior, grant).1.get();
         cap_initial(prior.element().3, observed.element().3, self.capacity() as nat);
         invocation_counts(observed.element().0);
         cap_initial(observed.element().3, 1, self.capacity() as nat);

@@ -749,7 +749,7 @@ impl BankedLifo {
             };
         }
         proof_decl! {
-            let tracked mut grant = cursor.pay(self.slot_actor_catalog(), &accounting.1);
+            let tracked (mut grant, epoch_grant) = cursor.pay(self.slot_actor_catalog(), &accounting.1);
             let tracked commit = if sample_val.debt.is_some() { Some(sample_val.debt.tracked_borrow()) } else { None };
             let tracked counter = read_epoch.1;
             let ghost raw_actor = if id != FIRST_EPOCH { Some(actor.key()) } else { None };
@@ -763,7 +763,7 @@ impl BankedLifo {
             Ghost(raw_actor), Tracked(actor), Tracked(roster), Ghost(link_ns), Tracked(previous.1), Tracked(&mut *pins) => Tracked(removal) }
             self.remove_pinned(head, expected, available, id, epoch_id)
         };
-        proof! { cursor.settle(self.slot_actor_catalog(), grant); }
+        proof! { cursor.settle(self.slot_actor_catalog(), grant, epoch_grant); }
         if let Some(top) = removed {
             proof_decl! {
                 let ghost candidate = Some((removal.allocation.claim.unwrap().revision, None,
