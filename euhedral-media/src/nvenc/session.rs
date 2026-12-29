@@ -22,7 +22,7 @@ use euhedral_memory::LocationId;
 use euhedral_memory::backend::{Backend, Block};
 use euhedral_memory::cuda::{CuStream, CudaError, PinnedHost, PitchedAllocation};
 
-use crate::encode::{EncodeConfig, EncodeTuning, MultiPassMode, RateControl};
+use crate::encode::{EncodeConfig, EncodePreset, EncodeTuning, MultiPassMode, RateControl};
 use crate::error::MediaError;
 use crate::lock_runner::{BitstreamLocker, LockedFrame};
 use crate::stats::duration_to_ns;
@@ -32,9 +32,9 @@ use crate::types::{PixelFormat, Timestamp, VideoCodec};
 use super::config::NvencConfig;
 use super::ffi::{
     NV_ENC_AV1_PROFILE_MAIN_GUID, NV_ENC_BIT_DEPTH_8, NV_ENC_BIT_DEPTH_10,
-    NV_ENC_CAPS_NUM_MAX_BFRAMES, NV_ENC_CAPS_SUPPORT_LOOKAHEAD, NV_ENC_CAPS_SUPPORT_YUV422_ENCODE,
-    NV_ENC_CONFIG_VER, NV_ENC_CREATE_BITSTREAM_BUFFER_VER, NV_ENC_DEVICE_TYPE_CUDA,
-    NV_ENC_ERR_ENCODER_BUSY, NV_ENC_ERR_INVALID_PTR, NV_ENC_ERR_LOCK_BUSY,
+    NV_ENC_BUFFER_FORMAT_NV12, NV_ENC_CAPS_NUM_MAX_BFRAMES, NV_ENC_CAPS_SUPPORT_LOOKAHEAD,
+    NV_ENC_CAPS_SUPPORT_YUV422_ENCODE, NV_ENC_CONFIG_VER, NV_ENC_CREATE_BITSTREAM_BUFFER_VER,
+    NV_ENC_DEVICE_TYPE_CUDA, NV_ENC_ERR_ENCODER_BUSY, NV_ENC_ERR_INVALID_PTR, NV_ENC_ERR_LOCK_BUSY,
     NV_ENC_ERR_OUT_OF_MEMORY, NV_ENC_ERR_UNIMPLEMENTED, NV_ENC_ERR_UNSUPPORTED_DEVICE,
     NV_ENC_ERR_UNSUPPORTED_PARAM, NV_ENC_H264_PROFILE_HIGH_422_GUID,
     NV_ENC_H264_PROFILE_HIGH_444_GUID, NV_ENC_H264_PROFILE_HIGH_GUID,
@@ -54,6 +54,162 @@ use super::ffi::{
 };
 
 const SEQUENCE_PARAM_BUFFER_BYTES: usize = 4096;
+
+/// Opens a session on the GPU whose CUDA context is current.
+fn open_encoder(nvenc: &NvencLib, gpu: &CudaGpu) -> Result<*mut c_void, MediaError> {
+    let mut open_params = Box::new(NvencOpenEncodeSessionExParams {
+        version: NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS_VER,
+        device_type: NV_ENC_DEVICE_TYPE_CUDA,
+        device: gpu.device().ctx,
+        api_version: NVENCAPI_VERSION,
+        ..NvencOpenEncodeSessionExParams::default()
+    });
+    let mut encoder: *mut c_void = ptr::null_mut();
+    #[allow(unsafe_code)]
+    // SAFETY: `open_params` is versioned, `gpu.device().ctx` is the retained primary context,
+    // and the context is current.
+    let status = unsafe { (nvenc.fns.open_encode_session_ex)(&mut *open_params, &mut encoder) };
+    check_nvenc(
+        nvenc,
+        gpu,
+        ptr::null_mut(),
+        "nvEncOpenEncodeSessionEx",
+        status,
+    )?;
+    if encoder.is_null() {
+        return Err(MediaError::Driver {
+            call: "nvEncOpenEncodeSessionEx",
+            code: NV_ENC_ERR_INVALID_PTR,
+            message: "driver returned null encoder handle".into(),
+        });
+    }
+
+    Ok(encoder)
+}
+
+struct KeepaliveSession {
+    encoder: *mut c_void,
+    nvenc: Arc<NvencLib>,
+    gpu: Arc<CudaGpu>,
+}
+
+#[allow(unsafe_code)]
+// SAFETY: The keepalive handle is idle, its lifecycle is serialized, and its original CUDA
+// context is entered on the thread opening or destroying it.
+unsafe impl Send for KeepaliveSession {}
+
+impl KeepaliveSession {
+    fn open(
+        nvenc: &Arc<NvencLib>,
+        gpu: &Arc<CudaGpu>,
+        codec: VideoCodec,
+    ) -> Result<Self, MediaError> {
+        let (encode_guid, _) = validate_codec_pixel_format(codec, PixelFormat::Nv12)?;
+        let session = Self {
+            encoder: open_encoder(nvenc, gpu)?,
+            nvenc: Arc::clone(nvenc),
+            gpu: Arc::clone(gpu),
+        };
+        let mut params = Box::new(NvencInitializeParams {
+            version: NV_ENC_INITIALIZE_PARAMS_VER,
+            encode_guid,
+            preset_guid: preset_to_guid(EncodePreset::P1),
+            encode_width: 256,
+            encode_height: 256,
+            dar_width: 256,
+            dar_height: 256,
+            frame_rate_num: 30,
+            frame_rate_den: 1,
+            enable_ptd: 1,
+            max_encode_width: 256,
+            max_encode_height: 256,
+            tuning_info: tuning_to_nvenc(EncodeTuning::LowLatency),
+            buffer_format: NV_ENC_BUFFER_FORMAT_NV12,
+            ..NvencInitializeParams::default()
+        });
+        #[allow(unsafe_code)]
+        // SAFETY: The session is live, params is versioned, and its CUDA context is current.
+        let status = unsafe { (nvenc.fns.initialize_encoder)(session.encoder, &mut *params) };
+        check_nvenc(
+            nvenc,
+            gpu,
+            session.encoder,
+            "nvEncInitializeEncoder",
+            status,
+        )?;
+        Ok(session)
+    }
+}
+
+impl Drop for KeepaliveSession {
+    fn drop(&mut self) {
+        if let Ok(_ctx) = self.gpu.device().enter() {
+            #[allow(unsafe_code)]
+            // SAFETY: This idle session owns no submitted work or registered resources. Its
+            // original CUDA context is current, and no real session still depends on it.
+            unsafe {
+                (self.nvenc.fns.destroy_encoder)(self.encoder);
+            }
+        }
+    }
+}
+
+struct KeepaliveState<S> {
+    session: Option<S>,
+    leases: usize,
+}
+
+impl<S> KeepaliveState<S> {
+    const fn new() -> Self {
+        Self {
+            session: None,
+            leases: 0,
+        }
+    }
+
+    fn acquire<E>(&mut self, open: impl FnOnce() -> Result<S, E>) -> Result<(), E> {
+        if self.session.is_none() {
+            self.session = Some(open()?);
+        }
+        self.leases += 1;
+        Ok(())
+    }
+
+    fn release(&mut self) {
+        self.leases -= 1;
+        if self.leases == 0 {
+            drop(self.session.take());
+        }
+    }
+}
+
+static KEEPALIVE: LifecycleMutex<KeepaliveState<KeepaliveSession>> =
+    LifecycleMutex::new(KeepaliveState::new());
+
+/// Pins the first initialized session until the last real encoder or locker is gone.
+struct KeepaliveLease;
+
+impl KeepaliveLease {
+    fn acquire(
+        nvenc: &Arc<NvencLib>,
+        gpu: &Arc<CudaGpu>,
+        codec: VideoCodec,
+    ) -> Result<Self, MediaError> {
+        let _cold = HotScope::leave();
+        KEEPALIVE
+            .lock()
+            .acquire(|| KeepaliveSession::open(nvenc, gpu, codec))?;
+        Ok(Self)
+    }
+}
+
+impl Drop for KeepaliveLease {
+    fn drop(&mut self) {
+        let _cold = HotScope::leave();
+        // Destroy under the same lock that admits a new first session.
+        KEEPALIVE.lock().release();
+    }
+}
 
 /// One lock/unlock driver timing sample handed off from [`NvencBitstreamLocker`] to
 /// [`NvencEncoder`](super::NvencEncoder).
@@ -107,6 +263,7 @@ pub(crate) struct NvencSessionInner {
     pub(crate) pixel_format: PixelFormat,
     pub(crate) nvenc_buffer_fmt: u32,
     initialized: bool,
+    _keepalive: KeepaliveLease,
 }
 
 #[allow(unsafe_code)]
@@ -217,32 +374,8 @@ impl NvencSessionInner {
             .enter()
             .map_err(|err| cuda_error_to_media(&gpu, err))?;
 
-        let mut open_params = Box::new(NvencOpenEncodeSessionExParams {
-            version: NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS_VER,
-            device_type: NV_ENC_DEVICE_TYPE_CUDA,
-            device: gpu.device().ctx,
-            api_version: NVENCAPI_VERSION,
-            ..NvencOpenEncodeSessionExParams::default()
-        });
-        let mut encoder: *mut c_void = ptr::null_mut();
-        #[allow(unsafe_code)]
-        // SAFETY: `open_params` is versioned, `gpu.device().ctx` is the retained primary context,
-        // and the context is current.
-        let status = unsafe { (nvenc.fns.open_encode_session_ex)(&mut *open_params, &mut encoder) };
-        check_nvenc(
-            &nvenc,
-            &gpu,
-            ptr::null_mut(),
-            "nvEncOpenEncodeSessionEx",
-            status,
-        )?;
-        if encoder.is_null() {
-            return Err(MediaError::Driver {
-                call: "nvEncOpenEncodeSessionEx",
-                code: NV_ENC_ERR_INVALID_PTR,
-                message: "driver returned null encoder handle".into(),
-            });
-        }
+        let keepalive = KeepaliveLease::acquire(&nvenc, &gpu, config.codec)?;
+        let encoder = open_encoder(&nvenc, &gpu)?;
 
         // Wrap immediately in `NvencSessionInner` so any subsequent failure tears down cleanly.
         let mut session = Self {
@@ -263,6 +396,7 @@ impl NvencSessionInner {
             pixel_format: config.pixel_format,
             nvenc_buffer_fmt,
             initialized: false,
+            _keepalive: keepalive,
         };
 
         if matches!(config.pixel_format, PixelFormat::Nv16 | PixelFormat::P210) {

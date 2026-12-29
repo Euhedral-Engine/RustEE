@@ -246,3 +246,38 @@ fn reorder_caps_refuse_what_the_device_cannot_do() {
     assert!(check_reorder_caps(&reorder_config(2, 3), 4, true, 6).is_ok());
     assert!(check_reorder_caps(&reorder_config(2, 3), 4, true, 0).is_ok());
 }
+
+#[test]
+fn first_initialized_session_is_released_after_the_last_encoder() {
+    use std::cell::Cell;
+
+    struct Session<'a>(&'a Cell<bool>);
+
+    impl Drop for Session<'_> {
+        fn drop(&mut self) {
+            self.0.set(false);
+        }
+    }
+
+    let live = Cell::new(false);
+    let mut keepalive = super::KeepaliveState::new();
+    let open = || {
+        assert!(!live.replace(true));
+        Ok::<_, ()>(Session(&live))
+    };
+
+    assert!(keepalive.acquire(|| Err(())).is_err());
+    keepalive.acquire(open).unwrap();
+    keepalive
+        .acquire::<()>(|| panic!("a second sentinel would replace the first"))
+        .unwrap();
+    keepalive.release();
+    assert!(live.get());
+    keepalive.release();
+    assert!(!live.get());
+
+    keepalive.acquire(open).unwrap();
+    assert!(live.get());
+    keepalive.release();
+    assert!(!live.get());
+}
