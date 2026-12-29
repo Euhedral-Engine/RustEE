@@ -174,6 +174,48 @@ impl TransferCounts {
         }
     }
 
+    /// One bound for each retry loop. Only the upper bounds are
+    /// added, so the reads can occur at different times.
+    pub(in crate::pool) open spec fn allowance(capacity: u32, width: nat, answers: nat) -> nat {
+        let n = width + answers;
+        Self::attempt_bound(capacity as nat, n) + Self::gate_bound(capacity, n) + Self::pin_bound(capacity, n)
+    }
+
+    pub(in crate::pool) open spec fn remaining(
+        capacity: u32, width: nat, answers: nat, ordinal: nat,
+    ) -> nat {
+        (Self::allowance(capacity, width, answers) - ordinal) as nat
+    }
+
+    pub(in crate::pool) open spec fn advances(
+        capacity: u32, width: nat, answers: nat, ordinal: nat,
+    ) -> bool {
+        &&& ordinal <= Self::allowance(capacity, width, answers)
+        &&& ordinal > 0 ==> Self::remaining(capacity, width, answers, ordinal)
+            < Self::remaining(capacity, width, answers, (ordinal - 1) as nat)
+    }
+
+    /// Apply at a charged edge. The same width and answer caps can
+    /// cover every visit, even when the worker pauses between visits.
+    pub(in crate::pool) proof fn rank(self, capacity: u32, ordinal: nat)
+        requires
+            self.bounded(),
+            ordinal <= Self::attempt_bound(capacity as nat, self.entered)
+                || ordinal <= Self::gate_bound(capacity, self.entered)
+                || ordinal <= Self::pin_bound(capacity, self.entered),
+        ensures
+            forall|width: nat, answers: nat| self.entered <= width + answers
+                ==> #[trigger] Self::advances(capacity, width, answers, ordinal),
+    {
+        assert forall|width: nat, answers: nat| self.entered <= width + answers
+            implies #[trigger] Self::advances(capacity, width, answers, ordinal) by {
+            let rest = (width + answers - self.unfinished) as nat;
+            self.retry_returns(capacity as nat, self.unfinished, rest);
+            self.gate_returns(capacity, self.unfinished, rest);
+            self.pin_returns(capacity, self.unfinished, rest);
+        }
+    }
+
     /// Width counts pending public calls, including reentrant work.
     pub proof fn force_returns(self, width: nat, limit: nat)
         requires self.bounded(), self.unfinished <= width,

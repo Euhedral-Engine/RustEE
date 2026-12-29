@@ -98,9 +98,15 @@ class does not reach the credit counter.
 
 At every lost credit or word comparison and every failed sweep,
 the [prefix proof](../../src/pool/size_class_pool/available_slots/credits/proof/verus/mod.rs)
-counts decisions as pending plus answered. With at most `W`
-outstanding invocations and `d` cumulative recorded answers, each
-of these three loops can retry at most `2*(W+d)` times in one
+counts decisions as pending plus answered. Let `W` bound unanswered
+credit decisions at the measured read and let `d` count all answers
+recorded in this credit history by then. A push can close its actor
+entry first and still owe the credit answer. Counting only unfinished
+actor entries would miss that interval. A bound on all outstanding
+public calls including reentry also bounds unanswered decisions.
+A push can record an answer and pause before its public return.
+
+Each of these three loops can retry at most `2*(W+d)` times in one
 execution of that loop. A further failure requires either a larger
 pending population or another recorded answer. Earlier pushes on any
 class can contribute to `d`. No external receipt list is needed.

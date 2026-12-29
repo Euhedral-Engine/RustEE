@@ -189,6 +189,7 @@ impl LifoHead {
         assert(observed.dom().contains(loss.1.key()));
         count_edits(observed, loss.1.key(), high);
         assert(losses.len() <= 5 * self.fast.tagged.capacity() + 1 + 4 * (counts.unfinished + counts.returned));
+        counts.rank(self.fast.tagged.capacity(), losses.len());
         observed
     }
 }
@@ -485,8 +486,10 @@ impl BankedLifo {
             );
             assert(charged_roots(prefix.0, log, latest, head.fast.tagged.capacity() as nat));
             assert(retries(*prefix) <= attempt_limit(self.slot_actor_capacity(), latest.entered));
+            latest.rank(self.slot_actor_capacity(), retries(*prefix) + 1);
             (Ghost((log, latest)), observation)
         } else {
+            counts.rank(self.slot_actor_capacity(), retries(*prefix) + 1);
             sample
         }
     }

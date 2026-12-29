@@ -144,6 +144,7 @@ impl WordConflict {
     {
         let tracked prior = catalog.inspect().1.get();
         let tracked (Ghost(latest), _) = inventory.funded_sample(credit, measured.snapshot.tracked_borrow(), catalog, &prior);
+        latest.rank(catalog.capacity(), retries);
         latest
     }
 

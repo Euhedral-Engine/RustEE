@@ -313,7 +313,10 @@ impl FastHead {
         reveal(FastHead::probe);
         assert(bank == 0 || bank == 1);
         let row = logs[bank];
-        if row.len() > 0 { assert(self.probe(bank, row.last())); }
+        if row.len() > 0 {
+            assert(self.probe(bank, row.last()));
+            row.last().2.payment.unwrap().rank(self.capacity(), row.len());
+        }
     }
 
     pub(in crate::pool::banked_lifo) proof fn resume_counts(
