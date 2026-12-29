@@ -3,7 +3,7 @@
 
 #[cfg(verus_keep_ghost)]
 use crate::queues::chunk::compact_payload::ParkingMark;
-use crate::queues::{ReleaseHistory, ReleaseObservation, ReleaseViewToken};
+use crate::queues::{ReleaseHistory, ReleaseObservation, ReleaseViewToken, RemovedPositions};
 #[cfg(verus_keep_ghost)]
 use core::sync::atomic::Ordering;
 use euhedral_weak_memory::atomic_weak::{AtomicHistory, StoreData, UpdateData};
@@ -33,6 +33,7 @@ pub tracked struct FlagReleased {
     tracked history: ReleaseHistory,
     tracked entry: ReleaseObservation,
     tracked view_tok: ReleaseViewToken,
+    tracked passed: RemovedPositions,
 }
 
 impl FlagReleased {
@@ -71,10 +72,43 @@ impl FlagReleased {
         &&& self.view_tok.element() == (self.store().timestamp, self.store().message_view)
     }
 
+    pub(in crate::queues) closed spec fn accounts_from(&self, prior: Option<int>) -> bool {
+        &&& self.passed.instance_id() == self.history()
+        &&& self.monotonic() ==> (self.spsc_progress() matches Some((end, _, _)) ==>
+            forall |p: int| #[trigger] self.passed.contains(p) <==>
+                (if prior.is_some() { prior.unwrap() } else { 0int }) <= p < end)
+    }
+
+    /// Leave an observation with the next reader and take the positions
+    /// crossed under this claim. The observation has no removal rights.
+    pub(in crate::queues) proof fn split_passed(tracked self, base: int, delivered: int)
+        -> (tracked out: (Self, RemovedPositions))
+        requires
+            self.accounts_from(Some(base)),
+            self.monotonic(),
+            self.spsc_progress() matches Some((end, _, _)) && end == base + delivered,
+            0 <= delivered,
+        ensures
+            out.0.flag() == self.flag(),
+            out.0.cell() == self.cell(),
+            out.0.history() == self.history(),
+            out.0.monotonic() == self.monotonic(),
+            out.0.store() == self.store(),
+            out.0.spsc_progress() == self.spsc_progress(),
+            out.1.instance_id() == self.history(),
+            forall |p: int| #[trigger] out.1.contains(p) <==> base <= p < base + delivered,
+    {
+        let tracked observed = self.copy_observation();
+        (observed, self.passed)
+    }
+
     /// The signaled head and its view stay in the release log. A caller can retain
     /// that observation while returning the separate exclusive checkout.
     pub(in crate::queues) proof fn copy_observation(tracked &self) -> (tracked copy: Self)
         ensures
+            copy.flag() == self.flag(),
+            copy.cell() == self.cell(),
+            copy.monotonic() == self.monotonic(),
             copy.history() == self.history(),
             copy.store() == self.store(),
             copy.spsc_progress() == self.spsc_progress(),
@@ -83,7 +117,7 @@ impl FlagReleased {
         Self {
             flag: self.flag, role: self.role, cell: self.cell, acquired: self.acquired,
             store: self.store, history: self.history.clone(), entry: self.entry.clone(),
-            view_tok: self.view_tok.clone(),
+            view_tok: self.view_tok.clone(), passed: RemovedPositions::empty(self.history()),
         }
     }
 
@@ -126,10 +160,14 @@ impl FlagReleased {
         tracked authority: &GhostVarAuth<V>, role: Option<Loc>, acquired: nat,
         before: AtomicPointsTo<bool>, after: AtomicPointsTo<bool>, old_view: ThreadView, new_view: ThreadView,
         store: StoreData, tracked history: &ReleaseHistory, tracked entry: ReleaseObservation,
-        tracked view_tok: ReleaseViewToken,
+        tracked view_tok: ReleaseViewToken, tracked passed: RemovedPositions, prior: Option<int>,
     ) -> (tracked receipt: Self)
         requires
             entry.instance_id() == history.id(), entry.element().0 == store.timestamp,
+            passed.instance_id() == history.id(),
+            history.monotonic() ==> (entry.element().1@.1 matches Some((end, _, _)) ==>
+                forall |p: int| #[trigger] passed.contains(p) <==>
+                    (if prior.is_some() { prior.unwrap() } else { 0int }) <= p < end),
             view_tok.instance_id() == history.id(),
             view_tok.element() == (store.timestamp, store.message_view),
             before.hist().is_max_timestamp(acquired),
@@ -142,10 +180,11 @@ impl FlagReleased {
             receipt.acquired() == acquired,
             receipt.store() == store, receipt.history() == history.id(),
             receipt.monotonic() == history.monotonic(),
+            receipt.accounts_from(prior),
             receipt.parked() == entry.element().1@.0,
             receipt.spsc_progress() == entry.element().1@.1,
     {
-        Self { flag: authority.id(), role, cell: after.loc(), acquired, store, history: history.clone(), entry, view_tok }
+        Self { flag: authority.id(), role, cell: after.loc(), acquired, store, history: history.clone(), entry, view_tok, passed }
     }
 }
 

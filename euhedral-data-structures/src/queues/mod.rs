@@ -17,7 +17,8 @@ mod verus;
 #[cfg(verus_keep_ghost)]
 use verus::publication_registry::release_marks::{
     Instance as ReleaseHistory, latest as LatestRelease, observed as ReleaseObservation,
-    recorded_views as ReleaseViews, view_tokens as ReleaseViewToken,
+    passed as RemovedPosition, passed_set as RemovedPositions, recorded_views as ReleaseViews,
+    view_tokens as ReleaseViewToken,
 };
 #[cfg(not(verus_keep_ghost))]
 type ReleaseHistory = ();
@@ -29,6 +30,10 @@ type ReleaseObservation = ();
 type ReleaseViews = ();
 #[cfg(not(verus_keep_ghost))]
 type ReleaseViewToken = ();
+#[cfg(not(verus_keep_ghost))]
+type RemovedPosition = ();
+#[cfg(not(verus_keep_ghost))]
+type RemovedPositions = ();
 #[cfg(verus_keep_ghost)]
 use verus::producer_writer::{WriterLease, WriterState};
 #[cfg(not(verus_keep_ghost))]

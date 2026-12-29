@@ -145,6 +145,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             acquired ==> (out.0@ matches Some(right) && {
                 &&& belongs_to(right, self.claim_flag())
                 &&& right.1@ == final(view)@
+                &&& (right.2 matches Some(lease) ==> right.0@.5 == Some(lease.physical()@.published))
                 &&& (forall |id: Loc| #[trigger] self.mc_reader_enrolled(id) ==> {
                     &&& right.2 matches Some(lease)
                     &&& lease.physical().id() == id

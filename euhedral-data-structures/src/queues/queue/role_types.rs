@@ -21,11 +21,11 @@ pub(in crate::queues) use multi_producer::MpSinkAttachment;
 #[cfg(verus_keep_ghost)]
 pub(in crate::queues) use multi_producer::session::MpSinkAttachment as RawMpSinkAttachment;
 #[cfg(verus_keep_ghost)]
-pub(in crate::queues) use multi_producer::session::wrap_mp_dequeue_map;
-#[cfg(verus_keep_ghost)]
 pub(in crate::queues::queue) use multi_producer::session::{
     append_mp_dequeue_map, head_bound_order_in_core,
 };
+#[cfg(verus_keep_ghost)]
+pub(in crate::queues) use multi_producer::session::{wrap_mp_batch, wrap_mp_dequeue_map};
 #[cfg(verus_keep_ghost)]
 pub use multi_producer::{
     MP_TICKET_PERIOD, MpConsumerHead, MpCycleBudget, MpCycleObserver, MpDequeue, MpFillReceipt,
@@ -315,6 +315,7 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
     )
         requires self.issued_consumer(first), self.issued_consumer(other),
         ensures
+            C::MULTI ==> first.same_handle_as(other),
             forall |extra: Option<&Checkout>|
                 #![trigger first.permits_shared(extra)]
                 #![trigger other.permits_shared(extra)]

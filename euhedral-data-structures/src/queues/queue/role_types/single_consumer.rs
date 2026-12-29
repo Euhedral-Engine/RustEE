@@ -2,15 +2,21 @@
 //! Proof receipt types for public single-consumer operations.
 
 #[cfg(verus_keep_ghost)]
-use super::SpscEnqueue;
-use crate::queues::SpscEmptyObs;
+use super::{Consumer, Multi, Role, SpscEnqueue};
 use crate::queues::chunk::SlotStorage;
 use crate::queues::chunk::spsc_ops_types::{SpscClaimed, SpscRetained};
 #[cfg(verus_keep_ghost)]
 use crate::queues::verus::publication_registry::EmptyObservation;
 #[cfg(verus_keep_ghost)]
+use crate::queues::verus::publication_registry::release_marks::passed_set as Passes;
+use crate::queues::{RemovedPosition, SpscEmptyObs};
+#[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::thread_view::{ThreadView, group_thread_view_axioms};
 use vstd::prelude::*;
+#[cfg(verus_keep_ghost)]
+use vstd::tokens::ElementToken;
+#[cfg(verus_keep_ghost)]
+use vstd::tokens::UniqueElementToken;
 
 verus! {
 
@@ -139,6 +145,8 @@ pub ghost struct SpscInspectTrace<T, I> {
 pub tracked struct SpscDequeue<T, S: SlotStorage<T>> {
     phantom: core::marker::PhantomData<T>,
     tracked inner: SpscClaimed<S>,
+    #[allow(dead_code, reason = "only the proof reads the shared removal position")]
+    tracked removal: Option<RemovedPosition>,
 }
 
 impl<T, S: SlotStorage<T>> super::Producer<T, super::Single, S> {
@@ -187,6 +195,46 @@ proof fn writer_bounds_claim<T, S: SlotStorage<T>>(
 }
 
 impl<T, S: SlotStorage<T>> SpscDequeue<T, S> {
+    /// A successful shared poll or drain crossed this position while
+    /// holding the consumer claim.
+    pub closed spec fn removed_by<C: Role>(&self, consumer: &Consumer<T, C, S>) -> bool {
+        self.removal matches Some(p) && p.instance_id() == consumer.arc().claim_history()
+            && p.element() == self.ticket()
+    }
+
+    /// Independent consumers cannot both remove the same occurrence.
+    pub proof fn distinct_removals(
+        tracked &mut self, tracked other: &Self,
+        first: &Consumer<T, Multi, S>, second: &Consumer<T, Multi, S>,
+    )
+        requires
+            first.same_handle_as(second),
+            old(self).removed_by(first),
+            other.removed_by(second),
+        ensures
+            *final(self) == *old(self),
+            old(self).ticket() != other.ticket(),
+    {
+        first.bind_same_handle(second);
+        self.removal.tracked_borrow_mut().unique(other.removal.tracked_borrow());
+    }
+
+    pub(in crate::queues) proof fn record_removal<C: Role>(
+        tracked &mut self, consumer: &Consumer<T, C, S>, tracked position: RemovedPosition,
+    )
+        requires
+            position.instance_id() == consumer.arc().claim_history(),
+            position.element() == old(self).ticket(),
+        ensures
+            final(self).removed_by(consumer),
+            final(self).ticket() == old(self).ticket(),
+            final(self).item() == old(self).item(),
+            final(self).published_view() == old(self).published_view(),
+            final(self).registry() == old(self).registry(),
+    {
+        self.removal = Some(position);
+    }
+
     pub closed spec fn registry(&self) -> vstd::tokens::InstanceId {
         self.inner.registry()
     }
@@ -211,7 +259,7 @@ impl<T, S: SlotStorage<T>> SpscDequeue<T, S> {
             receipt.item() == S::item(inner.record().payload),
             receipt.published_view() == inner.record().message.message,
     {
-        Self { phantom: core::marker::PhantomData, inner }
+        Self { phantom: core::marker::PhantomData, inner, removal: None }
     }
 
     /// A live exclusive writer fixes the next unissued ticket, including after a chunk change.
@@ -401,6 +449,41 @@ pub(in crate::queues) proof fn wrap_dequeue_map<T, S: SlotStorage<T>>(
             &&& d.item() == S::item(raw[i].record().payload)
             &&& d.published_view() == raw[i].record().message.message
         },
+{
+    wrap_spsc_batch(None, raw, len, reg, base_ticket, None)
+}
+
+pub(in crate::queues) proof fn wrap_spsc_batch<T, S: SlotStorage<T>>(
+    consumer: Option<&Consumer<T, Multi, S>>,
+    tracked raw: Map<int, SpscClaimed<S>>,
+    len: int,
+    reg: vstd::tokens::InstanceId,
+    base_ticket: int,
+    tracked passed: Option<Passes>,
+) -> (tracked wrapped: Map<int, SpscDequeue<T, S>>)
+    requires
+        passed matches Some(set) ==> {
+            &&& consumer.is_some()
+            &&& set.instance_id() == consumer.unwrap().arc().claim_history()
+            &&& forall |p: int| base_ticket <= p < base_ticket + len ==> #[trigger] set.contains(p)
+        },
+        0 <= len,
+        forall |i: int| #[trigger] raw.contains_key(i) <==> 0 <= i < len,
+        forall |i: int| 0 <= i < len ==> {
+            let c = #[trigger] raw[i];
+            &&& c.registry() == reg
+            &&& c.record().ticket == base_ticket + i
+        },
+    ensures
+        forall |i: int| #[trigger] wrapped.contains_key(i) <==> 0 <= i < len,
+        forall |i: int| 0 <= i < len ==> {
+            let d = #[trigger] wrapped[i];
+            &&& d.registry() == reg
+            &&& d.ticket() == base_ticket + i
+            &&& d.item() == S::item(raw[i].record().payload)
+            &&& d.published_view() == raw[i].record().message.message
+            &&& (passed.is_some() ==> d.removed_by(consumer.unwrap()))
+        },
     decreases len,
 {
     if len == 0 {
@@ -408,8 +491,14 @@ pub(in crate::queues) proof fn wrap_dequeue_map<T, S: SlotStorage<T>>(
     } else {
         let tracked mut rest = raw;
         let tracked last = rest.tracked_remove(len - 1);
-        let tracked mut out = wrap_dequeue_map(rest, len - 1, reg, base_ticket);
-        out.tracked_insert(len - 1, SpscDequeue::wrap(last));
+        let tracked mut passed = passed;
+        let tracked mut deq = SpscDequeue::wrap(last);
+        if passed.is_some() {
+            let tracked position = passed.tracked_borrow_mut().remove(base_ticket + len - 1);
+            deq.record_removal(consumer.unwrap(), position);
+        }
+        let tracked mut out = wrap_spsc_batch(consumer, rest, len - 1, reg, base_ticket, passed);
+        out.tracked_insert(len - 1, deq);
         out
     }
 }

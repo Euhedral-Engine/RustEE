@@ -33,6 +33,7 @@ pub(in crate::queues) fn finish_consumer_lock_with_view(
         released@.history() == lock.release_history(),
         released@.monotonic() == lock.monotonic_reader(),
         lock.held_right() matches Some(right) ==> {
+            &&& released@.accounts_from(right.0@.5)
             &&& released@.store().message_view.contains(right.1@)
             &&& released@.spsc_progress() == match right.2 {
                 Some(lease) => Some((
@@ -61,6 +62,7 @@ pub(in crate::queues) fn finish_consumer_lock(mut lock: ConsumerLock<'_>) -> (re
         released@.history() == lock.release_history(),
         released@.monotonic() == lock.monotonic_reader(),
         lock.held_right() matches Some(right) ==> {
+            &&& released@.accounts_from(right.0@.5)
             &&& released@.store().message_view.contains(right.1@)
             &&& released@.spsc_progress() == match right.2 {
                 Some(lease) => Some((
@@ -139,6 +141,7 @@ pub(in crate::queues) fn take_consumer_right(lock: &mut ConsumerLock<'_>) {
         released@.cell() == lock.flag_cell(),
         released@.history() == lock.release_history(),
         released@.monotonic() == lock.monotonic_reader(),
+        released@.accounts_from(right.0@.5),
         released@.store().message_view.contains(right.1@),
         released@.spsc_progress() == match right.2 {
             Some(lease) => Some((
