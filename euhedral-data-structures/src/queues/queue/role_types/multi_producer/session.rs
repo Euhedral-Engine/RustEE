@@ -11,8 +11,8 @@ use crate::queues::core::assembly::mp_reserve::{published_item, published_on_tai
 use crate::queues::queue::sink::TransferBound;
 use crate::queues::queue_utils::MAX_SIZE;
 use crate::queues::sp_access::verus::multi_producer::cycle_budget::{
-    CycleBudgetTok, budget_count, budget_id, budget_join, budget_split, obs_floor, obs_id,
-    obs_weight, retired_weight,
+    CycleBudgetTok, PER_RESERVATION, budget_count, budget_id, budget_join, budget_split, obs_floor,
+    obs_id, obs_weight, retired_weight,
 };
 use crate::queues::sp_access::verus::multi_producer::live::{
     CycleFloorTok, CycleObserver, FullSample, HeadRead, LiveGrant, LiveShared, ObserverShare,
@@ -21,8 +21,9 @@ use crate::queues::sp_access::verus::multi_producer::live::{
     enter_peer_observer_at_head as live_enter_peer_observer_at_head, fifo_order_positions,
     head_bound_after_observer as live_head_bound_after_observer,
     head_bound_order as live_head_bound_order, head_read_budget_upper_bound,
-    leave_observer as live_leave_observer, pending_after_front, publication_budget_bound,
-    publications_span_chunks, reclaim_observer_share as live_reclaim_observer_share,
+    leave_observer as live_leave_observer, pending_after_front, prepare_reservation,
+    publication_budget_bound, publications_span_chunks,
+    reclaim_observer_share as live_reclaim_observer_share, retire_cycle_ceiling,
     slide_cycle_floor_pair as live_slide_cycle_floor_pair,
     slide_cycle_floor_sole as live_slide_cycle_floor_sole, tail_read_behind_capacity,
     tail_read_budget_upper_bound,
@@ -400,7 +401,54 @@ impl<T, S: SlotStorage<T>> MpLiveSession<T, S> {
         view: ThreadView,
     ) -> bool {
         &&& head.floor.id() == self.shared@.constant().cycle_floor_id
+        &&& 0 <= head.floor@
         &&& view.contains(self.shared@.constant().base)
+    }
+
+    /// A producer can request credit for one reservation at a time on this session.
+    pub closed spec fn per_reservation(&self, head: &MpConsumerHead<T, S>) -> bool {
+        &&& head.floor.id() == self.shared@.constant().cycle_floor_id
+        &&& head.floor@ == PER_RESERVATION
+    }
+
+    /// Surrender the aggregate tail ceiling. The resulting witness may be shared
+    /// between simultaneous calls. It cannot be used to attest an idle queue.
+    pub proof fn use_per_reservation_limits(
+        tracked &self, tracked credit: OpenInvariantCredit,
+        tracked head: &mut MpConsumerHead<T, S>, view: ThreadView,
+    )
+        requires self.consumer_head_ready(old(head), view),
+        ensures
+            self.per_reservation(final(head)),
+            forall |v: ThreadView| !#[trigger] self.consumer_head_ready(final(head), v),
+        opens_invariants [self.namespace()]
+    {
+        retire_cycle_ceiling(self.shared.borrow(), credit, &mut head.floor);
+    }
+
+    /// Supply one offer after giving up the shared tail ceiling. The two
+    /// units account for the reserved slot, including either resize step.
+    /// They carry no information about a producer's saved observations.
+    pub proof fn prepare_offer(
+        tracked &self, tracked credit: OpenInvariantCredit, tracked head: &MpConsumerHead<T, S>,
+    ) -> (tracked grant: MpCycleBudget)
+        requires self.per_reservation(head),
+        ensures self.owns_budget(&grant), grant.remaining() == 2,
+        opens_invariants [self.namespace()]
+    {
+        let tracked inner = prepare_reservation(self.shared.borrow(), credit, &head.floor, 2);
+        MpCycleBudget { inner }
+    }
+
+    pub(super) proof fn open_reservation_limits<'a>(
+        &self, tracked head: &'a MpConsumerHead<T, S>,
+    ) -> (tracked floor: &'a CycleFloorTok)
+        requires self.per_reservation(head),
+        ensures
+            floor.id() == self.shared@.constant().cycle_floor_id,
+            floor@ == PER_RESERVATION,
+    {
+        &head.floor
     }
 
     /// Other producers may spend all credits outside this borrow before the next push.
@@ -434,7 +482,9 @@ impl<T, S: SlotStorage<T>> MpLiveSession<T, S> {
         bound
     }
 
-    /// The maximum counter position reachable without returning the borrowed credits.
+    /// With a ready consumer head and this session's budget, the maximum
+    /// counter position reachable without returning the borrowed credits.
+    /// This expression has no bound interpretation after the ceiling is retired.
     pub open spec fn tail_ceiling(&self, head: &MpConsumerHead<T, S>, budget: &MpCycleBudget) -> int {
         head.cycle_floor() + MP_TICKET_PERIOD - 1 - self.window() - budget.remaining() as int
     }
@@ -1863,6 +1913,31 @@ impl<T, S: SlotStorage<T>> MpLiveSession<T, S> {
         tail_read_budget_upper_bound(self.shared.borrow(), credit, &head.floor, &budget.inner, er);
     }
 
+    /// The refusal reads the bounded tail while the consumer still holds
+    /// the peeked item. It cannot cite a head beyond the held reader.
+    pub proof fn offer_refusal_behind_held_head(
+        tracked &self, tracked credit: OpenInvariantCredit,
+        tracked consumer: &Consumer<T, Single, S>, view: ThreadView,
+        tracked receipt: &MpOfferReceipt<T, S>, observer: &MpCycleObserver,
+    )
+        requires
+            self.matches_consumer(consumer),
+            consumer.mp_attached_at(view),
+            consumer.mp_held_item().is_some(),
+            self.refused_offer(receipt, observer),
+        ensures
+            self.is_bounded(),
+            receipt.full_observation() matches Some((tail, front)) && {
+                &&& observer.floor() <= front <= 2 * consumer.mp_consumed()
+                &&& tail - front == self.window()
+            },
+        opens_invariants [self.namespace()]
+    {
+        let tracked held = consumer.held_mp_head(view);
+        let tracked full = receipt.refusal.tracked_borrow();
+        tail_read_behind_capacity(self.shared.borrow(), credit, held, &full.tail);
+    }
+
     /// An outstanding peek keeps the bounded reader at a known head.
     pub proof fn offer_behind_held_head(
         tracked &self, tracked credit: OpenInvariantCredit,
@@ -2122,8 +2197,7 @@ impl<T, S: SlotStorage<T>> MpLiveSession<T, S> {
             budget_count(budget.inner) + units == MP_TICKET_PERIOD - 1 - self.window(),
             observations::issued(*read, self.shared@.constant().tail_reads),
             observations::reached(*read, start + units),
-            head.cycle_floor() == obs.floor(),
-            obs_floor(obs.inner.token) <= start,
+            head.cycle_floor() <= start + 1,
             head.cycle_floor() % 2 == 0,
             start % 2 == 0,
         ensures
@@ -2191,6 +2265,10 @@ impl<T, S: SlotStorage<T>> MpLiveSession<T, S> {
             receipt.completed_at() == end_view,
             receipt.full_observation().is_some() == result.is_err(),
             result.is_err() ==> self.refused_offer(&receipt, observer),
+            result.is_err() ==> (receipt.full_observation() matches Some((tail, front)) && {
+                &&& observer.floor() <= front
+                &&& tail - front == self.window()
+            }),
             result.is_ok() ==> {
                 &&& self.published_offer(&receipt, item)
                 &&& receipt.slot_position() == published_pos(event.unwrap())
@@ -2299,6 +2377,10 @@ impl<T, S: SlotStorage<T>> MpLiveSession<T, S> {
             receipt.completed_at() == end_view,
             receipt.full_observation().is_some() == (moved < old_items@.len()),
             (moved < old_items@.len()) ==> self.refused_fill(&receipt, observer),
+            moved < old_items@.len() ==> (receipt.full_observation() matches Some((tail, front)) && {
+                &&& observer.floor() <= front
+                &&& tail - front == self.window()
+            }),
             moved > 0 ==> receipt.slot_position(moved as int - 1) == published_pos(events[moved as int - 1]),
             receipt.count() == moved as nat,
             self.published_fill(&receipt, moved as nat),
@@ -2862,7 +2944,8 @@ pub(in crate::queues) proof fn head_bound_order_in_core<T, S: SlotStorage<T>>(
 }
 
 impl<T, S: SlotStorage<T>> MpConsumerHead<T, S> {
-    /// Current shared cycle floor tracked by the session.
+    /// The shared cycle floor while the consumer head is ready. A retired
+    /// ceiling is marked by a negative value and cannot bound a position.
     pub closed spec fn cycle_floor(&self) -> int {
         self.floor@
     }

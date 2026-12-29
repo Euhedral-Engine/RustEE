@@ -19,7 +19,8 @@ use crate::queues::queue_utils::{
     INCREMENT, MAX_SIZE, RESIZING, rounded_power_of_two, rounded_slots,
 };
 use crate::queues::sp_access::verus::multi_producer::cycle_budget::{
-    CycleBudgetTok, budget_count, budget_id, budget_join, budget_split, obs_floor, obs_weight,
+    CycleBudgetTok, CycleFloor, CycleInstance, CycleTail, PER_RESERVATION, budget_count, budget_id,
+    budget_join, budget_split, obs_floor, obs_weight, start_cycle_budget,
 };
 use crate::queues::sp_access::verus::multi_producer::head_cover::{
     view_covers_tail, view_covers_tail_seen,
@@ -46,9 +47,50 @@ use vstd::arithmetic::power2::pow2;
 use vstd::invariant::create_open_invariant_credit;
 use vstd::prelude::*;
 use vstd::tokens::CountToken;
+use vstd::tokens::ValueToken;
 
 verus! {
 broadcast use {group_view_history, group_thread_view_axioms};
+
+/// This exercises only the counter protocol. An actual fill obtains
+/// its grant at the reservation step and must establish its observations.
+proof fn spend_reservations(
+    tracked cycle: &CycleInstance, tracked floor: &CycleFloor,
+    tracked tail: &mut CycleTail, positions: nat,
+)
+    requires
+        cycle.period() == TICKET_PERIOD,
+        floor.instance_id() == cycle.id(), floor.value() == PER_RESERVATION,
+        old(tail).instance_id() == cycle.id(),
+    ensures
+        final(tail).instance_id() == cycle.id(),
+        final(tail).value() == old(tail).value() + 2 * positions,
+    decreases positions,
+{
+    if positions > 0 {
+        let tracked two = cycle.prepare_reservation(2, floor);
+        cycle.spend_tail(2, tail, two);
+        spend_reservations(cycle, floor, tail, (positions - 1) as nat);
+    }
+}
+
+/// A live observer rooted at zero can span both the signed rollover and
+/// one full physical cycle. The old budget alone cannot bound this tail.
+proof fn reservation_accounting_can_cross_a_full_cycle_with_one_observer() {
+    let tracked (cycle, mut tail, mut floor, mut next, mut active, _, original) = start_cycle_budget(2, 0);
+    let tracked observer = cycle.enter_initial(0, &floor, &mut next, &mut active);
+    cycle.retire_ceiling(&mut floor);
+    spend_reservations(&cycle, &floor, &mut tail, 0x3fff_ffff_ffff_ffffnat);
+    assert(tail.value() == i64::MAX - 1);
+    spend_reservations(&cycle, &floor, &mut tail, 1);
+    assert(represents(i64::MIN, tail.value()));
+    spend_reservations(&cycle, &floor, &mut tail, 0x4000_0000_0000_0001nat);
+    cycle.observer_above_floor(0, 0, 1 as real, &tail, &floor, &active, &observer);
+    cycle.budget_tail_upper_bound(original.count(), &tail, &floor, &original);
+    assert(tail.value() == TICKET_PERIOD + 2);
+    assert(represents(2, tail.value()));
+    assert(obs_floor(observer) == 0 && original.count() == TICKET_PERIOD - 3);
+}
 
 /// End the live invariant before the first offer. The real constructor
 /// supplies one allocation, all its slots and the consumer's cursor.
@@ -334,6 +376,7 @@ proof fn linked_final_owner<T, S: FinalSlot<T>>(
         cursor.head_tok@.gen_consumed == 0,
         shared.constant().observer == witness_id(witness),
         floor.id() == shared.constant().cycle_floor_id,
+        0 <= floor@,
         budget_id(*budget) == shared.constant().cycle.id(),
         floor@ + (TICKET_PERIOD - 1 - shared.constant().words.window() - budget_count(*budget) as int) == 4,
         observations::pub_issued(*first, shared.constant().pub_log),
@@ -453,7 +496,7 @@ fn unbounded_offer_and_fill_grow_across_generations_with_peer_observer<T, S: Slo
     };
     let moved = {
         proof_with! {
-            Tracked(&session), Tracked(&peer_obs), Tracked(&mut peer_budget), Tracked(&mut peer_view), Tracked(None)
+            Tracked(&session), Tracked(&peer_obs), Tracked(&mut peer_budget), Tracked(&mut peer_view), Tracked(None), Tracked(None)
             => Tracked(fill_receipt)
         }
         peer.fill(batch)
@@ -531,7 +574,7 @@ fn bounded_offer_and_fill_preserve_item_and_suffix_on_refusal<T, S: SlotStorage<
     }
     let moved = {
         proof_with! {
-            Tracked(&session), Tracked(&obs), Tracked(&mut budget), Tracked(&mut view), Tracked(None)
+            Tracked(&session), Tracked(&obs), Tracked(&mut budget), Tracked(&mut view), Tracked(None), Tracked(None)
             => Tracked(fill_receipt)
         }
         producer.fill(items)
@@ -680,7 +723,7 @@ fn paused_older_generation_winner_publishes_after_peer_growth<T, S: SlotStorage<
     // Producer B fills 4 items into a 2-slot growing queue (forcing resize into newer generations)
     // while Producer A is STILL paused holding its generation-`g` batch.
     let moved_b = unsafe {
-        proof_with! { Tracked(&shared), Tracked(Some(ring.borrow())), Tracked(&peer_obs), Tracked(None),
+        proof_with! { Tracked(&shared), Tracked(Some(ring.borrow())), Tracked(&peer_obs), Tracked(None), Tracked(None),
         Tracked(&mut peer_budget), Tracked(&mut witness), Tracked(&mut peer_seen)
         => (Tracked(peer_receipts), _, _, _) }
         peer.mp_fill(peer_items)
@@ -715,6 +758,7 @@ fn paused_older_generation_winner_publishes_after_peer_growth<T, S: SlotStorage<
     with Tracked(shared): Tracked<&LiveShared<T, S>>,
         Tracked(cursor): Tracked<&mut ConsumerCursor<T, S>>,
         Tracked(pr): Tracked<&PubReceipt<T>>,
+        Tracked(floor): Tracked<&CycleFloorTok>,
         Tracked(obs): Tracked<&CycleObserver>,
         Tracked(witness): Tracked<&mut LiveWitness<T, S>>,
         Tracked(view): Tracked<&mut ViewSeen>
@@ -741,6 +785,7 @@ fn paused_older_generation_winner_publishes_after_peer_growth<T, S: SlotStorage<
         shared.constant().words.bounded() || old(cursor).head_tok@.gen_stamp == pr.1@.1,
         observations::pub_issued(*pr, shared.constant().pub_log),
         pr.1@.0 == old(cursor).head_tok@.gen_consumed,
+        floor.id() == shared.constant().cycle_floor_id, 0 <= floor@,
         old(view)@.contains(pr.1@.4),
         shared.constant().observer_ready(*obs, old(view)@),
         obs_floor(obs.token) <= 2 * old(cursor).head_tok@.gen_consumed,
@@ -803,7 +848,7 @@ fn consume_hinted_and_publish_head<T, S: LiveConsume<T>>(core: &Core<T, S>) -> T
     }
     // SAFETY: Caller owns the sole consumer cursor.
     let step = unsafe {
-        proof_with! { Tracked(shared), Tracked(&mut *cursor), Tracked(Some((pr, obs))), Tracked(&mut *view) }
+        proof_with! { Tracked(shared), Tracked(&mut *cursor), Tracked(Some((pr, obs, floor))), Tracked(&mut *view) }
         core.mp_consume_slot_shared(pos_ticket)
     };
     let item = step.item.unwrap();
@@ -1025,7 +1070,7 @@ fn growing_live_frozen_link_crossing_and_positive_floor_slide<
         let _tail = {
             proof_with! {
                 Tracked(&shared), Tracked(&obs), Tracked(Some(&er1)), Tracked(&witness), Tracked(&mut seen)
-                => Tracked(last)
+                => (Tracked(last), _)
             }
             core.tail_word().mp_read_tail::<T, S>()
         };
@@ -1083,7 +1128,7 @@ fn growing_live_frozen_link_crossing_and_positive_floor_slide<
         };
     }
     let step0 = unsafe {
-        proof_with! { Tracked(&shared), Tracked(&mut cursor), Tracked(Some((&ev0.auth.0, &obs))), Tracked(&mut seen) }
+        proof_with! { Tracked(&shared), Tracked(&mut cursor), Tracked(Some((&ev0.auth.0, &obs, &floor_tok))), Tracked(&mut seen) }
         core.mp_consume_slot_shared(pos0_ticket)
     };
     // Because `g0.first == 0`, `g0` can never freeze at `0`, so `step0` is unconditionally `Item(x0)` or `Crossed`?
@@ -1095,7 +1140,7 @@ fn growing_live_frozen_link_crossing_and_positive_floor_slide<
             ThreadView::contains_trans(seen@, pre_c0, shared.constant().base);
         }
         unsafe {
-            proof_with! { Tracked(&shared), Tracked(&mut cursor), Tracked(Some((&ev0.auth.0, &obs))), Tracked(&mut seen) }
+            proof_with! { Tracked(&shared), Tracked(&mut cursor), Tracked(Some((&ev0.auth.0, &obs, &floor_tok))), Tracked(&mut seen) }
             core.mp_consume_slot_shared(pos0_ticket)
         }
     } else {
@@ -1150,7 +1195,7 @@ fn growing_live_frozen_link_crossing_and_positive_floor_slide<
     // and offer 1 ran while head was 0, forcing a resize at tail = 2).
     // Calling `mp_consume_slot_shared` at `pos = 1` crosses `LINK` (`g0 -> g1`) and then consumes `x1`!
     let step1_a = unsafe {
-        proof_with! { Tracked(&shared), Tracked(&mut cursor), Tracked(Some((&ev1.auth.0, &obs))), Tracked(&mut seen) }
+        proof_with! { Tracked(&shared), Tracked(&mut cursor), Tracked(Some((&ev1.auth.0, &obs, &floor_tok))), Tracked(&mut seen) }
         core.mp_consume_slot_shared(head_ticket_2)
     };
     let step1_final = if step1_a.crossed {
@@ -1161,7 +1206,7 @@ fn growing_live_frozen_link_crossing_and_positive_floor_slide<
             ThreadView::contains_trans(after_cross, post_pub2, obs.anchor.unwrap().1@.0.observation().seen);
         }
         unsafe {
-            proof_with! { Tracked(&shared), Tracked(&mut cursor), Tracked(Some((&ev1.auth.0, &obs))), Tracked(&mut seen) }
+            proof_with! { Tracked(&shared), Tracked(&mut cursor), Tracked(Some((&ev1.auth.0, &obs, &floor_tok))), Tracked(&mut seen) }
             core.mp_consume_slot_shared(head_ticket_2)
         }
     } else {
@@ -1352,18 +1397,19 @@ fn serial_bounded_renew_epoch<T, S: SlotStorage<T>>(core: &Core<T, S>, window: i
         let ghost start_view = view@;
         let tracked sample_opt;
         let tracked head_read;
+        let tracked head_load;
     }
     let sampled = {
         proof_with! { Tracked(shared), Tracked(obs), Tracked(None), Tracked(&*witness), Tracked(&mut *view) => Tracked(sample_opt) }
         core.mp_sample()
     };
     let (tail, epoch, _chunk) = sampled.unwrap();
+    proof_decl! { let tracked sample = sample_opt.tracked_unwrap(); }
     let head = {
-        proof_with! { Tracked(shared), Tracked(obs), Tracked(&*witness), Tracked(&mut *view) => Tracked(head_read) }
+        proof_with! { Tracked(shared), Tracked(obs), Tracked(&*witness), Tracked(&mut *view), Tracked(Some(&sample.epoch)) => (Tracked(head_read), Tracked(head_load)) }
         core.head_word().mp_read_head::<T, S>()
     };
     proof_decl! {
-        let tracked sample = sample_opt.tracked_unwrap();
         let ghost w0 = witness.unwrap()@;
         assert(sample.tail.1@.1 == w0.tails.positions()[w0.tails.tip()]);
         assert(sample.epoch.1@.1 == w0.epochs.positions()[w0.epochs.tip()]);
@@ -1376,11 +1422,14 @@ fn serial_bounded_renew_epoch<T, S: SlotStorage<T>>(core: &Core<T, S>, window: i
                 requires epoch == head;
         };
         w0.epoch.get_timestamp_monotonic(view@, start_view);
+        let tracked mut sample = sample;
+        let tracked epoch_load = sample.epoch_load.tracked_take();
         let tracked _renewed;
     }
     let (_next, res) = {
         proof_with! { Tracked(shared), Tracked(obs), Tracked(&mut *witness),
-        Tracked(&sample), Tracked(&head_read), Tracked(&mut *view) => (Tracked(_renewed), _) }
+        Tracked(&sample), Tracked(&head_read), Tracked(epoch_load), Tracked(head_load),
+        Tracked(&mut *view) => (Tracked(_renewed), _) }
         core.epoch_word()
             .mp_renew_shared::<T, S>(epoch, head, window)
     };
@@ -1519,7 +1568,7 @@ fn bounded_live_second_round_ring_wrap_and_positive_floor_slide<
         };
     }
     let c0 = {
-        proof_with! { Tracked(&shared), Tracked(&mut cursor), Tracked(&ev0.auth.0), Tracked(&obs), Tracked(&mut witness), Tracked(&mut seen) => Tracked(hr0) }
+        proof_with! { Tracked(&shared), Tracked(&mut cursor), Tracked(&ev0.auth.0), Tracked(&floor_tok), Tracked(&obs), Tracked(&mut witness), Tracked(&mut seen) => Tracked(hr0) }
         consume_hinted_and_publish_head(core_ref)
     };
     proof! {
@@ -1536,7 +1585,7 @@ fn bounded_live_second_round_ring_wrap_and_positive_floor_slide<
     }
     // Consume slot 1 -> head_pos = 4, then renew epoch 4 -> 8!
     let c1 = {
-        proof_with! { Tracked(&shared), Tracked(&mut cursor), Tracked(&ev1.auth.0), Tracked(&obs), Tracked(&mut witness), Tracked(&mut seen) => Tracked(hr1) }
+        proof_with! { Tracked(&shared), Tracked(&mut cursor), Tracked(&ev1.auth.0), Tracked(&floor_tok), Tracked(&obs), Tracked(&mut witness), Tracked(&mut seen) => Tracked(hr1) }
         consume_hinted_and_publish_head(core_ref)
     };
     proof! {
@@ -1572,7 +1621,7 @@ fn bounded_live_second_round_ring_wrap_and_positive_floor_slide<
         };
     }
     let c2 = {
-        proof_with! { Tracked(&shared), Tracked(&mut cursor), Tracked(&ev2.auth.0), Tracked(&obs), Tracked(&mut witness), Tracked(&mut seen) => Tracked(hr2) }
+        proof_with! { Tracked(&shared), Tracked(&mut cursor), Tracked(&ev2.auth.0), Tracked(&floor_tok), Tracked(&obs), Tracked(&mut witness), Tracked(&mut seen) => Tracked(hr2) }
         consume_hinted_and_publish_head(core_ref)
     };
     proof! {
@@ -1580,7 +1629,7 @@ fn bounded_live_second_round_ring_wrap_and_positive_floor_slide<
         ThreadView::contains_trans(seen@, hr2.1@.0.observation().seen, ev3.auth.0.1@.4);
     }
     let c3 = {
-        proof_with! { Tracked(&shared), Tracked(&mut cursor), Tracked(&ev3.auth.0), Tracked(&obs), Tracked(&mut witness), Tracked(&mut seen) => Tracked(hr3) }
+        proof_with! { Tracked(&shared), Tracked(&mut cursor), Tracked(&ev3.auth.0), Tracked(&floor_tok), Tracked(&obs), Tracked(&mut witness), Tracked(&mut seen) => Tracked(hr3) }
         consume_hinted_and_publish_head(core_ref)
     };
     proof! {
@@ -1619,7 +1668,7 @@ fn bounded_live_second_round_ring_wrap_and_positive_floor_slide<
         return;
     }
     let c4 = {
-        proof_with! { Tracked(&shared), Tracked(&mut cursor), Tracked(&ev4.auth.0), Tracked(&obs), Tracked(&mut witness), Tracked(&mut seen) => Tracked(hr4) }
+        proof_with! { Tracked(&shared), Tracked(&mut cursor), Tracked(&ev4.auth.0), Tracked(&floor_tok), Tracked(&obs), Tracked(&mut witness), Tracked(&mut seen) => Tracked(hr4) }
         consume_hinted_and_publish_head(core_ref)
     };
     proof! {

@@ -925,6 +925,53 @@ proof fn renew_keeps_generations<T, S: SlotStorage<T>>(
     };
 }
 
+/// The new epoch carries the exact head acquired by the renewing producer.
+/// Older epochs keep their original head witnesses when the CAS inserts in a gap.
+#[verifier::spinoff_prover]
+proof fn renewal_preserves_head_credit<T, S: SlotStorage<T>>(
+    key: LiveKey<T, S>, prior: LiveState<T, S>, state: LiveState<T, S>,
+    before: ThreadView, event: UpdateData, next: i64, evidence: TicketEvidence,
+)
+    requires
+        epoch_reuse_valid(key, prior),
+        state.phase_auth@.epoch_reuse_floor == prior.phase_auth@.epoch_reuse_floor,
+        state.head == prior.head,
+        evidence.recorded(HeadRight::from_parts(state.head).word(), before),
+        HeadRight::from_parts(state.head).positions().contains_key(evidence.observation().stamp),
+        event.store_message_view.contains(before),
+        store_insert_history(prior.epoch, state.epoch, next, event.load_timestamp + 1, event.store_message_view),
+        state.epochs@.positions() == prior.epochs@.positions().insert(
+            event.load_timestamp + 1,
+            HeadRight::from_parts(state.head).positions()[evidence.observation().stamp] + key.words.window(),
+        ),
+        prior.epochs@.valid(prior.epoch),
+    ensures epoch_reuse_valid(key, state),
+{
+    let head = HeadRight::from_parts(state.head);
+    let write = event.load_timestamp + 1;
+    let h = evidence.observation().stamp;
+    prior.epochs@.positions_cover(prior.epoch);
+    assert forall |e: nat| #[trigger] state.epochs@.positions().contains_key(e) implies {
+        state.epochs@.positions()[e] <= initial_epoch_limit(key, state.phase_auth@.epoch_reuse_floor)
+        || exists |j: nat| #[trigger] head.positions().contains_key(j)
+            && state.epochs@.positions()[e] <= head.positions()[j] + key.words.window()
+            && state.epoch.hist().thread_view(e).contains(head.word().hist().thread_view(j))
+            && seen_by(head.word(), state.epoch.hist().thread_view(e), j)
+    } by {
+        if e != write {
+            assert(prior.epochs@.positions().contains_key(e));
+            assert(state.epoch.hist().thread_view(e) == prior.epoch.hist().thread_view(e));
+        } else {
+            head.word().get_timestamp_monotonic(event.store_message_view, before);
+            assert(seen_by(head.word(), event.store_message_view, h));
+            assert(evidence.observation().message == head.word().hist().thread_view(h));
+            ThreadView::contains_trans(before, evidence.observation().seen, evidence.observation().message);
+            ThreadView::contains_trans(event.store_message_view, before, head.word().hist().thread_view(h));
+            assert(state.epoch.hist().thread_view(e) == event.store_message_view);
+        }
+    };
+}
+
 /// Commits a successful epoch renewal CAS inside `mp_renew_shared` (0 budget spent).
 #[verifier::spinoff_prover]
 pub(in crate::queues) proof fn commit_renew<T, S: SlotStorage<T>>(
@@ -1054,28 +1101,9 @@ pub(in crate::queues) proof fn commit_renew<T, S: SlotStorage<T>>(
     assert(pub_valid(key, state.generations, state.pub_table@, state.pub_slots_map.value()));
     assert(active_gen_valid(key, *state));
     assert(tail_views_valid(key, state.tail, state.tails@, state.ledger@, state.generations));
-    assert(epoch_reuse_valid(key, *state)) by {
-        assert forall |e: nat| #[trigger] epochs_after.positions().contains_key(e) implies {
-            epochs_after.positions()[e] <= initial_epoch_limit(key, state.phase_auth@.epoch_reuse_floor)
-            || exists |h: nat| #[trigger] head.positions().contains_key(h)
-                && epochs_after.positions()[e] <= head.positions()[h] + key.words.window()
-                && state.epoch.hist().thread_view(e).contains(head.word().hist().thread_view(h))
-        } by {
-            if e != write_stamp {
-                assert(prior_epochs.positions().contains_key(e));
-                assert(epoch_reuse_valid(key, prior_state));
-                assert(state.epoch.hist().thread_view(e) == prior_epoch.hist().thread_view(e));
-            } else {
-                assert(head.positions().contains_key(h_stamp));
-                assert(head_read.1@.0.observation().message == head.word().hist().thread_view(h_stamp));
-                ThreadView::contains_trans(
-                    event.store_message_view,
-                    head_read.1@.0.observation().seen,
-                    head.word().hist().thread_view(h_stamp),
-                );
-            }
-        };
-    };
+    ThreadView::contains_trans(after, event.intermediate_thread_view, before);
+    ThreadView::contains_trans(event.store_message_view, after, before);
+    renewal_preserves_head_credit(key, prior_state, *state, before, event, next, head_read.1@.0);
     assert(logs_valid(key, *state));
     assert(cycle_valid(key, *state));
     assert(observer_valid(key, *state));
@@ -2288,6 +2316,7 @@ pub(in crate::queues) proof fn commit_install<T, S: SlotStorage<T>>(
             || exists |h: nat| #[trigger] head.positions().contains_key(h)
                 && epochs_after.positions()[e] <= head.positions()[h] + key.words.window()
                 && state.epoch.hist().thread_view(e).contains(head.word().hist().thread_view(h))
+                && seen_by(head.word(), state.epoch.hist().thread_view(e), h)
         } by {
             if e != write.timestamp {
                 assert(prior_epochs.positions().contains_key(e));
@@ -2535,6 +2564,43 @@ pub(in crate::queues) proof fn open_mp_link_state<T, S: SlotStorage<T>>(
     (link_word, staged_link, Ghost(vacant_stamp), Ghost(succ_snap), rest)
 }
 
+/// An earlier link still leads to the same successor and the same first reservation.
+/// Only the last generation publishes a new link.
+#[verifier::spinoff_prover]
+proof fn link_keeps_earlier_entry<T, S: SlotStorage<T>>(
+    key: LiveKey<T, S>, before: LiveState<T, S>, after: LiveState<T, S>, g: nat,
+)
+    requires
+        gen_entry_valid(key, before, g),
+        before.staged_next.is_none(),
+        after.tail == before.tail,
+        after.tails == before.tails,
+        after.epoch == before.epoch,
+        after.epochs == before.epochs,
+        after.ledger == before.ledger,
+        after.consumer_auth == before.consumer_auth,
+        before.generations.contains_key(g),
+        after.generations.contains_key(g),
+        after.generations[g] == before.generations[g],
+        forall |next: nat| #[trigger] before.generations.contains_key(next) ==> {
+            let prior = GenEntry::from_parts(before.generations[next]);
+            let current = GenEntry::from_parts(after.generations[next]);
+            &&& after.generations.contains_key(next)
+            &&& current.fixed == prior.fixed
+            &&& current.consumer_start == prior.consumer_start
+            &&& current.life == prior.life
+        },
+    ensures gen_entry_valid(key, after, g),
+{
+    reveal(gen_entry_valid_fields);
+    let entry = GenEntry::from_parts(before.generations[g]);
+    if entry.link_handoff.is_some() {
+        let next = FrozenLinkHandoff::from_parts(entry.link_handoff.unwrap()).next_gen;
+        assert(before.generations.contains_key(next));
+        assert(after.generations.contains_key(next));
+    }
+}
+
 /// Only the tip generation's LINK changes. Its payloads, intervals and recorded tails remain valid.
 #[verifier::spinoff_prover]
 proof fn preserve_link_history<T, S: SlotStorage<T>>(
@@ -2574,21 +2640,22 @@ proof fn preserve_link_history<T, S: SlotStorage<T>>(
         tail_views_valid(key, state.tail, state.tails@, state.ledger@, state.generations),
 {
     reveal(live_inv);
-    assert forall |gx: nat| gx != old_gen && #[trigger] state.generations.contains_key(gx) implies gen_entry_valid(key, state, gx) by {
-        reveal(gen_entry_valid_fields);
-        assert(prior_state.generations.contains_key(gx));
-        assert(gen_entry_valid(key, prior_state, gx));
-        let e_gx = GenEntry::from_parts(state.generations[gx]);
-        assert(e_gx == GenEntry::from_parts(prior_state.generations[gx]));
-        if e_gx.link_handoff.is_some() {
-            let lh_gx = FrozenLinkHandoff::from_parts(e_gx.link_handoff.unwrap());
-            assert(prior_state.generations.contains_key(lh_gx.next_gen));
-            assert(state.generations.contains_key(lh_gx.next_gen));
-            assert(GenEntry::from_parts(state.generations[lh_gx.next_gen]).fixed
-                == GenEntry::from_parts(prior_state.generations[lh_gx.next_gen]).fixed);
-            assert(GenEntry::from_parts(state.generations[lh_gx.next_gen]).consumer_start
-                == GenEntry::from_parts(prior_state.generations[lh_gx.next_gen]).consumer_start);
+    assert forall |next: nat| #[trigger] prior_state.generations.contains_key(next) implies {
+        let prior = GenEntry::from_parts(prior_state.generations[next]);
+        let current = GenEntry::from_parts(state.generations[next]);
+        &&& state.generations.contains_key(next)
+        &&& current.fixed == prior.fixed
+        &&& current.consumer_start == prior.consumer_start
+        &&& current.life == prior.life
+    } by {
+        if next != old_gen {
+            assert(state.generations[next] == prior_state.generations[next]);
         }
+    };
+    assert forall |gx: nat| gx != old_gen && #[trigger] state.generations.contains_key(gx)
+        implies gen_entry_valid(key, state, gx) by {
+        assert(prior_state.generations.contains_key(gx));
+        link_keeps_earlier_entry(key, prior_state, state, gx);
     };
     assert(gen_intervals_valid(state.generations)) by {
         reveal(gen_intervals_valid);
@@ -3973,12 +4040,16 @@ pub(in crate::queues) proof fn commit_head_release<T, S: SlotStorage<T>>(
             || exists |h: nat| #[trigger] head_after.positions().contains_key(h)
                 && state.epochs@.positions()[e] <= head_after.positions()[h] + key.words.window()
                 && state.epoch.hist().thread_view(e).contains(head_after.word().hist().thread_view(h))
+                && seen_by(head_after.word(), state.epoch.hist().thread_view(e), h)
         } by {
             assert(epoch_reuse_valid(key, prior_state));
             if !(state.epochs@.positions()[e] <= initial_epoch_limit(key, state.phase_auth@.epoch_reuse_floor)) {
                 let h = choose |h: nat| #[trigger] prior_head.positions().contains_key(h)
                     && state.epochs@.positions()[e] <= prior_head.positions()[h] + key.words.window()
-                    && state.epoch.hist().thread_view(e).contains(prior_head.word().hist().thread_view(h));
+                    && state.epoch.hist().thread_view(e).contains(prior_head.word().hist().thread_view(h))
+                    && seen_by(prior_head.word(), state.epoch.hist().thread_view(e), h);
+                prior_head.word().get_timestamp_loc(head_after.word(), state.epoch.hist().thread_view(e));
+                assert(seen_by(head_after.word(), state.epoch.hist().thread_view(e), h));
                 assert(head_after.positions().contains_key(h));
                 assert(head_after.word().hist().thread_view(h) == prior_head.word().hist().thread_view(h));
             }

@@ -3,6 +3,7 @@
 
 use super::QueueWord;
 use crate::queues::chunk::SlotStorage;
+#[cfg(verus_keep_ghost)]
 use std::sync::atomic::Ordering;
 use vstd::open_atomic_invariant;
 use vstd::prelude::*;
@@ -63,6 +64,7 @@ impl QueueWord {
             call_start_view.contains(shared.constant().base),
             shared.constant().observer_ready(*obs, old(view)@),
             shared.constant().sample_ready(sample, *obs, old(view)@),
+            sample.has_tail_load(),
             budget_id(*old(budget)) == shared.constant().cycle.id(),
             budget_count(*old(budget)) >= count as nat,
             current == sample.tail.1@.0.observation().ticket,
@@ -135,7 +137,14 @@ impl QueueWord {
         count: i64,
     ) -> Result<i64, i64> {
         let next = current.wrapping_add(count);
-        proof_decl! { let tracked grant; let tracked start_bound; let tracked end_read; let ghost event; }
+        proof_decl! {
+            let tracked grant;
+            let tracked start_bound;
+            let tracked end_read;
+            let ghost event;
+            let tracked mut sample = sample;
+            let tracked tail_load = sample.tail_load.tracked_take();
+        }
         let result;
         verus_exec_expr! {{
             open_atomic_invariant!(shared.objective().inner() => parts => {
@@ -149,9 +158,9 @@ impl QueueWord {
                 proof {
                     if witness.is_some() { state.auth.tracked_borrow().agree(witness.tracked_borrow()); }
                     authenticate_observer(key, &state, obs, before);
+                    assert(tail_load.matches_read(sample.tail, sample.tail.1@.0.observation()));
                     let tail_stamp = sample.tail.1@.0.observation().stamp;
                     let epoch_stamp = sample.epoch.1@.0.observation().stamp;
-                    observer_period_bounds(key, &state, obs, tail_stamp);
                     ThreadView::contains_trans(before, sample.chunk.1@.2, sample.tail.1@.0.observation().seen);
                     observations::authenticate_word(
                         &state.tail_reads, &state.tail_reads_inst, &sample.tail,
@@ -162,6 +171,10 @@ impl QueueWord {
                         state.epoch, state.epochs@.positions(), before,
                     );
                     state.tails@.positions_cover(state.tail);
+                    if 0 <= state.cycle_floor.value() {
+                        observer_period_bounds(key, &state, obs, tail_stamp);
+                        assert(state.tails@.before_recurrence(tail_stamp));
+                    }
                     if state.tail.hist().is_max_timestamp(tail_stamp) {
                         assert(state.tails@.tip() == tail_stamp);
                         super::super::verus::multi_producer::coherence::coherent_epoch_bounds(
@@ -173,8 +186,11 @@ impl QueueWord {
                         );
                     }
                 }
+                let tracked limit = super::shared_sample::ReservationLimit::tail(
+                    key, &state, &sample, *obs, before, tail_load,
+                );
                 let tracked mut tail = state.tail;
-                let (status, _event) = claim_tail_word!(self, current, next, &mut *view, &mut tail);
+                let (status, _event) = claim_tail_word!(self, current, next, &mut *view, &mut tail, limit);
                 result = status;
                 proof {
                     state.tail = tail;

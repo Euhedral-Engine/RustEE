@@ -6,6 +6,10 @@
 //! Observer quorum weights partition `1` across active observers and retired shares inside the
 //! protocol state machine so sole-observer and two-observer quorums can slide the shared floor
 //! forward and replenish the budget pool without any lifetime operation limit.
+//!
+//! Relinquishing the shared floor permanently retires its tail ceiling. Each reservation can
+//! then draw units independently. These units account for the claimed prefix only. They carry
+//! no evidence about the distance between a saved observation and the current counter.
 
 use crate::queues::verus::sp_credit::TICKET_PERIOD;
 use euhedral_weak_memory::objective_tokens;
@@ -16,6 +20,9 @@ use vstd::tokens::InstanceId;
 use vstd::tokens::UniqueElementToken;
 
 verus! {
+
+/// Logical positions start at zero. This marker belongs to the proof state alone.
+pub spec const PER_RESERVATION: int = -1;
 
 pub open spec fn sum_real(s: Seq<real>) -> real
     decreases s.len(),
@@ -149,7 +156,7 @@ tokenized_state_machine! { cycle_budget {
         #[sharding(variable)]
         pub tail_pos: int,
 
-        /// Sliding logical floor at or below every active observer floor and the tail tip.
+        /// Shared lower bound or PER_RESERVATION once the aggregate ceiling is retired.
         #[sharding(variable)]
         pub floor: int,
 
@@ -173,7 +180,7 @@ tokenized_state_machine! { cycle_budget {
         #[sharding(set)]
         pub retired: Set<(nat, real)>,
 
-        /// Renewable tail-advance units remaining in the current cycle above `floor`.
+        /// Outstanding tail-advance units. Only a live shared floor gives them a ceiling.
         #[sharding(count)]
         pub budget: nat,
     }
@@ -181,11 +188,13 @@ tokenized_state_machine! { cycle_budget {
     #[invariant]
     pub fn within_cycle(&self) -> bool {
         &&& 0 < self.window < self.period
-        &&& self.floor <= self.tail_pos
-        &&& (self.tail_pos + self.window) - self.floor + (self.budget as int) < self.period
+        &&& PER_RESERVATION <= self.floor <= self.tail_pos
+        &&& 0 <= self.floor ==>
+            (self.tail_pos + self.window) - self.floor + (self.budget as int) < self.period
         &&& forall |i: int| 0 <= i < self.active_seq.len() ==> {
             let e = #[trigger] self.active_seq[i];
             &&& e.0 < self.next_id
+            &&& 0 <= e.1
             &&& self.floor <= e.1
             &&& (0 as real) < e.2 <= (1 as real)
         }
@@ -215,6 +224,7 @@ tokenized_state_machine! { cycle_budget {
     init! {
         initialize(period: int, window: int, initial_pos: int) {
             require(0 < window < period);
+            require(0 <= initial_pos);
             init period = period;
             init window = window;
             init tail_pos = initial_pos;
@@ -230,6 +240,7 @@ tokenized_state_machine! { cycle_budget {
 
     transition! {
         enter_initial(obs_floor: int) {
+            require(0 <= obs_floor);
             require(pre.floor <= obs_floor);
             require(pre.next_id == 0);
             update next_id = 1;
@@ -240,6 +251,7 @@ tokenized_state_machine! { cycle_budget {
 
     transition! {
         split_observer(idx: int, parent_id: nat, parent_floor: int, w: real, child_floor: int) {
+            require(0 <= child_floor);
             require(pre.floor <= child_floor);
             require(0 <= idx < pre.active_seq.len());
             require(pre.active_seq[idx] == (parent_id, parent_floor, w));
@@ -268,6 +280,7 @@ tokenized_state_machine! { cycle_budget {
 
     transition! {
         advance_observer(idx: int, id: nat, old_floor: int, new_floor: int, w: real) {
+            require(0 <= new_floor);
             require(pre.floor <= new_floor);
             require(0 <= idx < pre.active_seq.len());
             require(pre.active_seq[idx] == (id, old_floor, w));
@@ -301,6 +314,21 @@ tokenized_state_machine! { cycle_budget {
     }
 
     transition! {
+        retire_ceiling() {
+            require(0 <= pre.floor);
+            update floor = PER_RESERVATION;
+        }
+    }
+
+    transition! {
+        prepare_reservation(wanted: nat) {
+            require(pre.floor == PER_RESERVATION);
+            require(0 < wanted < pre.period);
+            add budget += (wanted);
+        }
+    }
+
+    transition! {
         spend_tail(delta: nat) {
             remove budget -= (delta);
             update tail_pos = pre.tail_pos + (delta as int);
@@ -309,7 +337,7 @@ tokenized_state_machine! { cycle_budget {
 
     transition! {
         slide_floor_sole(idx: int, id: nat, obs_floor: int, new_floor: int) {
-            require(pre.floor <= new_floor <= pre.tail_pos);
+            require(0 <= pre.floor <= new_floor <= pre.tail_pos);
             require(new_floor <= obs_floor);
             require(0 <= idx < pre.active_seq.len());
             require(pre.active_seq[idx] == (id, obs_floor, 1 as real));
@@ -325,7 +353,7 @@ tokenized_state_machine! { cycle_budget {
             i2: int, id2: nat, f2: int, w2: real,
             new_floor: int,
         ) {
-            require(pre.floor <= new_floor <= pre.tail_pos);
+            require(0 <= pre.floor <= new_floor <= pre.tail_pos);
             require(new_floor <= f1 && new_floor <= f2);
             require(id1 != id2);
             require(w1 + w2 == (1 as real));
@@ -342,10 +370,11 @@ tokenized_state_machine! { cycle_budget {
         observer_above_floor(id: nat, obs_floor: int, w: real) {
             have observers >= set { (id, obs_floor, w) };
             assert(exists |i: int| 0 <= i < pre.active_seq.len() && #[trigger] pre.active_seq[i] == (id, obs_floor, w));
+            assert(0 <= obs_floor);
             assert(pre.floor <= obs_floor);
             assert((0 as real) < w <= (1 as real));
-            assert((pre.tail_pos + pre.window) - pre.floor < pre.period);
-            assert((pre.tail_pos + pre.window) - obs_floor < pre.period);
+            assert(0 <= pre.floor ==> (pre.tail_pos + pre.window) - pre.floor < pre.period);
+            assert(0 <= pre.floor ==> (pre.tail_pos + pre.window) - obs_floor < pre.period);
         }
     }
 
@@ -360,7 +389,7 @@ tokenized_state_machine! { cycle_budget {
     property! {
         budget_tail_upper_bound(held: nat) {
             have budget >= (held);
-            assert(pre.tail_pos <= pre.floor + (pre.period - 1 - pre.window - held as int));
+            assert(0 <= pre.floor ==> pre.tail_pos <= pre.floor + (pre.period - 1 - pre.window - held as int));
         }
     }
 
@@ -617,6 +646,12 @@ tokenized_state_machine! { cycle_budget {
         assert(post.observers =~= pre.observers);
     }
 
+    #[inductive(retire_ceiling)]
+    fn retire_ceiling_inductive(pre: Self, post: Self) {}
+
+    #[inductive(prepare_reservation)]
+    fn prepare_reservation_inductive(pre: Self, post: Self, wanted: nat) {}
+
     #[inductive(spend_tail)]
     fn spend_tail_inductive(pre: Self, post: Self, delta: nat) {}
 
@@ -733,7 +768,7 @@ pub(in crate::queues) proof fn start_cycle_budget(window: int, initial_pos: int)
         CycleInstance, CycleTail, CycleFloor, CycleNextId,
         CycleActiveSeq, CycleRetiredSeq, CycleBudgetTok,
     ))
-    requires 0 < window < TICKET_PERIOD,
+    requires 0 < window < TICKET_PERIOD, 0 <= initial_pos,
     ensures
         out.0.period() == TICKET_PERIOD,
         out.0.window() == window,

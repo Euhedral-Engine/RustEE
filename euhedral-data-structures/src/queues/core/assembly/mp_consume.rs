@@ -17,7 +17,7 @@ use crate::queues::queue_utils::RESIZING;
 use crate::queues::sp_access::verus::multi_producer::cycle_budget::obs_floor;
 #[cfg(verus_keep_ghost)]
 use crate::queues::sp_access::verus::multi_producer::live::{
-    ConsumerCursor, CycleObserver, LiveShared, mp_entry_right_monotonic,
+    ConsumerCursor, CycleFloorTok, CycleObserver, LiveShared, mp_entry_right_monotonic,
 };
 #[cfg(verus_keep_ghost)]
 use crate::queues::sp_access::verus::multi_producer::observations::{self, PubReceipt};
@@ -54,7 +54,7 @@ impl<T, S: LiveConsume<T>> Core<T, S> {
     #[verus_spec(step =>
         with Tracked(shared): Tracked<&LiveShared<T, S>>,
             Tracked(cursor): Tracked<&mut ConsumerCursor<T, S>>,
-            Tracked(pub_hint): Tracked<Option<(&PubReceipt<T>, &CycleObserver)>>,
+            Tracked(pub_hint): Tracked<Option<(&PubReceipt<T>, &CycleObserver, &CycleFloorTok)>>,
             Tracked(view): Tracked<&mut ViewSeen>
         requires
             self.live_publication_ready(shared),
@@ -75,7 +75,9 @@ impl<T, S: LiveConsume<T>> Core<T, S> {
             shared.constant().consumer_cursor_ready(*old(cursor), old(view)@),
             represents(pos_ticket, 2 * old(cursor).head_tok@.gen_consumed),
             pos_ticket & RESIZING == 0,
-            pub_hint matches Some((pr, obs)) ==> {
+            pub_hint matches Some((pr, obs, floor)) ==> {
+                &&& floor.id() == shared.constant().cycle_floor_id
+                &&& 0 <= floor@
                 &&& observations::pub_issued(*pr, shared.constant().pub_log)
                 &&& pr.1@.0 == old(cursor).head_tok@.gen_consumed
                 &&& old(view)@.contains(pr.1@.4)
@@ -101,7 +103,7 @@ impl<T, S: LiveConsume<T>> Core<T, S> {
             final(cursor).gen_receipt.1@.1.owner.1@.binds(final(cursor).gen_receipt.1@.1.pointer),
             final(cursor).gen_receipt.1@.1.owner.1@.chunk_value().slot_values().len() == shared.constant().slots,
             final(cursor).gen_receipt.1@.1.key.slots() == shared.constant().slots,
-            pub_hint matches Some((pr, _)) ==> {
+            pub_hint matches Some((pr, _, _)) ==> {
                 &&& (step.item.is_some() || step.crossed)
                 &&& (old(cursor).head_tok@.gen_stamp == pr.1@.1 ==> !step.crossed)
                 &&& (step.item matches Some(v) ==> v == pr.1@.3)
@@ -218,7 +220,7 @@ impl<T, S: LiveConsume<T>> Core<T, S> {
         let slot = unsafe { self.slot_at(chunk, pos_ticket) };
         proof_decl! {
             let tracked slot_hint: Option<&PubReceipt<T>> = match pub_hint {
-                Some((pr, _)) => {
+                Some((pr, _, _)) => {
                     ThreadView::contains_trans(view@, before_all, pr.1@.4);
                     Some(pr)
                 },

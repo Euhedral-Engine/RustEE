@@ -1,11 +1,11 @@
 # Counter limits for multi-producer queues
 
-A queue can run through many counter cycles. A single reservation attempt
-has a tighter limit. For each tail or epoch observation, count the advances
-from the write the producer actually read until the compare-and-exchange
-that depends on it. Each counter must advance less than one full cycle
-over its own interval. After renewing the epoch, a producer can use the
-new write as the starting point for its next reservation.
+A queue and a single fill can each span many counter cycles. A successful
+reservation or resize freeze must match a tail less than one cycle past
+the tail the producer read. A successful epoch renewal must match an
+epoch less than one cycle ahead of the observed head. Bounded refusal
+has a separate [distance limit](#bounded-refusal). A failed comparison
+requires no such bound.
 
 Tail and epoch use signed 64-bit counters that advance by two per item
 position. The tail's low bit marks resize. Starting from zero, the sign
@@ -23,11 +23,19 @@ observed write instead of timing the pause.
 
 The [live reservation protocol](multi-producer-resize.md) uses
 [shared samples](../../src/queues/sp_access/native/shared_sample.rs) and
-[atomic updates](../../src/queues/sp_access/native/live_ops.rs). Its
-[cycle budget](../../src/queues/sp_access/verus/multi_producer/cycle_budget.rs)
-limits the distance between the tail and the oldest active observer.
-The proof accounts for the window as well as outstanding reservations.
-Advancing the observation floor returns credit.
+[atomic updates](../../src/queues/sp_access/native/live_ops.rs). The
+[trusted operations](../../src/queues/sp_access/native/counter_limits.rs)
+apply these assumptions to the actual comparison or refusal. Each
+consumes proof of the relevant loads. The proof checks the queue,
+the order of the loads, and the write selected by a successful CAS.
+It does not assume the producer read the latest head.
+
+A [session](../../src/queues/queue/role_types/multi_producer/session.rs)
+can keep an aggregate tail bound to prove facts such as the absence of
+an intervening reservation. Its [counter budget](../../src/queues/sp_access/verus/multi_producer/cycle_budget.rs)
+then establishes the distance limits. Giving up this bound permanently
+switches the session to per-reservation limits, including for its other
+producers. They can share that proof permission while the consumer runs.
 
 The separate [stationary bounded protocol](../../src/queues/sp_access/native/bounded_mp.rs)
 uses six [trusted wrappers](../../src/queues/sp_access/native/counter_limits.rs).
@@ -126,14 +134,11 @@ that has advanced almost a full cycle past the sampled tail, the check
 requires `H - T < P - W`, where `P = 2^64` counter units. The condition
 uses the tail write even when the epoch sample has the same bits.
 
-The checked comparison establishes `T - H >= W` and a residue of `W`
-modulo `P`. If the backward distance is below `P`, then `T - H = W`.
-An observed distance above `W` retries. Refusal performs no CAS, so the
-two CAS recurrence bounds cannot establish this read-distance condition.
-The [live queue protocol](../../src/queues/sp_access/verus/multi_producer/live.rs)
-uses the observer's lower bound on the sampled head and its limit on
-tail advances. These bounds exclude a backward distance of a full
-period. The [refusal path](../../src/queues/core/assembly/mp_reserve.rs)
+The sampled tail cannot exceed the observed head by more than the
+window. The cached epoch grants at most that much room. Together with
+the refusal limit, this makes `T - H = W` the only possible distance with
+the observed bits. A distance above `W` in the unsigned check retries.
+The [refusal path](../../src/queues/core/assembly/mp_reserve.rs)
 keeps both sampled writes and their views. The
 [public receipts](../../src/queues/queue/role_types/multi_producer/session.rs)
 therefore give the exact distance `W` on a bounded offer refusal or the

@@ -6,21 +6,15 @@ slot then tells the consumer when its item is ready.
 
 ## Counter-cycle scope
 
-The [counter limits](counter-limits.md) apply separately to the tail and
-epoch writes a producer observes. Signed rollover is allowed. The proof
-requires each observation to stay within one cycle until the CAS that
-uses it. It also bounds the distance between the observed head and the
-other counters. These conditions have no runtime checks.
+The [counter limits](counter-limits.md) apply to each successful tail
+claim, resize freeze, epoch renewal and bounded refusal. Signed rollover
+is allowed. No check is added to the running queue.
 
-The live proof uses a shared counter window to establish these limits.
-It requires two units of available credit at entry to an offer. For a
-fill it normally requires twice the input length, even for a bounded
-queue. A bounded fill can instead hold the consumer and cover only the
-area up to its fixed limit. This is a restriction of the current proof.
-The queue takes the next reservation based on the space it observes.
-A long fill can satisfy every individual observation limit while a
-consumer frees space between reservations and the counters complete
-a cycle. The shared window alone does not cover that call.
+A fill can reserve one batch at a time without setting aside credit for
+the input or for competing calls. Its next attempt uses the counters it
+reads then. One fill can cross a full counter cycle while the consumer
+frees slots. A caller that needs an upper bound on the final tail can
+instead keep the session's shared counter window.
 
 The checked [ticket receipt](../../src/queues/sp_access/verus/history.rs)
 identifies the physical atomic word and the exact write stamp. The
@@ -35,10 +29,9 @@ reads exactly the stamp the producer sampled.
 The epoch history is nondecreasing, with each write recorded at its actual
 stamp. A renewal and a resize install can grant the same logical epoch.
 The epoch CAS returns the actual read event and the successful write event.
-The recurrence bound identifies the sampled and matched logical epochs
-even when their write stamps differ. The [live renewal proof](counter-limits.md#observed-head-distance)
-uses the position of the matched write directly. It proves the new grant
-advances beyond that position.
+The [live renewal proof](counter-limits.md#observed-head-distance)
+uses the position of the matched write directly. It proves that the
+new grant advances beyond that position.
 
 ## A renewal racing a resize
 
@@ -225,7 +218,7 @@ ticket wraps, and chunk resizes.
   drain releases each batch after the callbacks for that batch. See
   [consumer claims](concurrent-consumers.md) and
   [best-effort recycling](chunk-reuse.md).
-- **Renewing the counter window.** The
+- **Renewing the optional counter window.** The
   [counter budget](../../src/queues/sp_access/verus/multi_producer/cycle_budget.rs)
   keeps a shared floor at or below the tail and every producer's
   observed head. The floor can advance after a single observer or a pair
@@ -321,9 +314,14 @@ ticket wraps, and chunk resizes.
     the head observation. Another consumer can free space before the call
     returns. A short fill records the same pair of observations after its
     accepted prefix. An empty input produces no refusal receipt.
-  - For a growing queue or a bounded queue with concurrent consumption,
-    the proof reserves enough credit for the whole input. A bounded caller can instead borrow the single consumer
-    or hold its exclusive checkout for the entire fill. The published
+  - The [public fill callers](../../tests/unit/mpmc_consumer_client.rs)
+    start with zero credit on both bounded and growing queues. Even for
+    zero-sized items, the growing call has no input length assumption.
+    Each iteration obtains credit for its own request and leaves the
+    caller's balance unchanged. Only the request has a size cap.
+  - When retaining the optional shared window, a producer can cover
+    the input in advance or, on a bounded queue, hold the single
+    consumer or its exclusive checkout for the fill. The published
     head then stays at counter position H. Every observed epoch, including
     a renewal, is at most H plus the requested capacity in counter units.
     An earlier reservation or the observer's floor gives a lower bound T
@@ -383,7 +381,7 @@ ticket wraps, and chunk resizes.
 | `producer_state` and `LiveShared` startup | `Core::start_mp` (`activation.rs`), `start_live_growing` / `start_live_bounded` (`live.rs`), `Queue::start_live_mp_*` (`session.rs`) | verified for growing and bounded construction and handle issuance |
 | Window bounds (`0 < window <= 2 * (MAX_SIZE - 1)`, even) and `slots == ring_slots()` | `Config::valid_credit_window` (`core_config.rs`), `slots_are_power_of_two` (`queue_utils.rs`), `live_mp_ready` (`mp_reserve.rs`) | verified on `Core::{mp_reserve, mp_offer, mp_fill}` and `Producer<T, Multi, S>::{offer, fill}` |
 | Generation ledger, active generation, and retained prior generations across loops and resizes | `LiveShared<T, S>` (`live.rs`, `live_transitions.rs`) | verified across arbitrary claims, renewals, and chunk resizes |
-| Counter observations and renewal | [Counter budget](../../src/queues/sp_access/verus/multi_producer/cycle_budget.rs) and [handle callers](../../tests/unit/queue_checkout.rs) | A sole observer or a pair can recover credit. The live proof normally requires credit for the whole input. A held bounded head limits the required amount. |
+| Counter observations and renewal | [Counter budget](../../src/queues/sp_access/verus/multi_producer/cycle_budget.rs) and [handle callers](../../tests/unit/queue_checkout.rs) | A fill can obtain credit per reservation. With an optional shared window, a sole observer or a pair can recover credit. |
 | Allocation, pre-reopen successor split, LINK publication, resizer first-slot claim, and recycler `take` restoration | `Growing::mp_resize` (`mp_resize.rs`), `mp_freeze_shared` / `mp_install_shared` / `mp_finish_shared` (`live_ops.rs`) | verified end-to-end inside `Core::mp_reserve` |
 | Producer results on normal return | [Reservation loop](../../src/queues/core/assembly/mp_reserve.rs) and [session](../../src/queues/queue/role_types/multi_producer/session.rs) | Positions increase within each fill. Handoffs order calls. Independent calls can interleave. Growing queues accept all input. A bounded refusal preserves the item or exact suffix and vector capacity. |
 | Consumer order | [Public callers](../../tests/unit/mpmc_consumer_client.rs) and [core caller](../../tests/unit/queues/core/mp_live.rs) | Each occurrence can be removed once. A shared drain may have gaps between batches. A reserved drain with the next prefix visible delivers it in order up to its limit. The core caller also crosses a link and reuses a fixed ring. |

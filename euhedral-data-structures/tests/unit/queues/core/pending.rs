@@ -717,7 +717,7 @@ fn a_peer_can_offer_or_fill_between_the_first_two_parts_of_a_fill<T>(
                 let count = {
                     proof_with! {
                         Tracked(&session), Tracked(&obs), Tracked(&mut budget), Tracked(&mut view),
-                        Tracked(None) => Tracked(filled)
+                        Tracked(None), Tracked(None) => Tracked(filled)
                     }
                     peer.fill(&mut pair)
                 };
