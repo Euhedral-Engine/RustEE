@@ -1,0 +1,61 @@
+--- a/cc/private/toolchain/windows_cc_toolchain_config.bzl
++++ b/cc/private/toolchain/windows_cc_toolchain_config.bzl
+@@ -685,3 +685,5 @@
++        release_dynamic_msvcrt_feature = feature(name = "release_dynamic_msvcrt")
++
+         dynamic_link_msvcrt_feature = feature(
+             name = "dynamic_link_msvcrt",
+             enabled = True,
+@@ -689,22 +691,40 @@
+                 flag_set(
+                     actions = [ACTION_NAMES.c_compile, ACTION_NAMES.cpp_compile],
+                     flag_groups = [flag_group(flags = ["/MD"])],
+-                    with_features = [with_feature_set(not_features = ["dbg", "static_link_msvcrt"])],
++                    with_features = [
++                        with_feature_set(not_features = ["dbg", "static_link_msvcrt"]),
++                        with_feature_set(
++                            features = ["release_dynamic_msvcrt"],
++                            not_features = ["static_link_msvcrt"],
++                        ),
++                    ],
+                 ),
+                 flag_set(
+                     actions = [ACTION_NAMES.c_compile, ACTION_NAMES.cpp_compile],
+                     flag_groups = [flag_group(flags = ["/MDd"])],
+-                    with_features = [with_feature_set(features = ["dbg"], not_features = ["static_link_msvcrt"])],
++                    with_features = [with_feature_set(
++                        features = ["dbg"],
++                        not_features = ["release_dynamic_msvcrt", "static_link_msvcrt"],
++                    )],
+                 ),
+                 flag_set(
+                     actions = all_link_actions,
+                     flag_groups = [flag_group(flags = ["/DEFAULTLIB:msvcrt.lib"])],
+-                    with_features = [with_feature_set(not_features = ["dbg", "static_link_msvcrt"])],
++                    with_features = [
++                        with_feature_set(not_features = ["dbg", "static_link_msvcrt"]),
++                        with_feature_set(
++                            features = ["release_dynamic_msvcrt"],
++                            not_features = ["static_link_msvcrt"],
++                        ),
++                    ],
+                 ),
+                 flag_set(
+                     actions = all_link_actions,
+                     flag_groups = [flag_group(flags = ["/DEFAULTLIB:msvcrtd.lib"])],
+-                    with_features = [with_feature_set(features = ["dbg"], not_features = ["static_link_msvcrt"])],
++                    with_features = [with_feature_set(
++                        features = ["dbg"],
++                        not_features = ["release_dynamic_msvcrt", "static_link_msvcrt"],
++                    )],
+                 ),
+             ],
+         )
+@@ -1354,6 +1374,7 @@
+             default_link_flags_feature,
+             linker_param_file_feature,
+             static_link_msvcrt_feature,
++            release_dynamic_msvcrt_feature,
+             dynamic_link_msvcrt_feature,
+             dbg_feature,
+             fastbuild_feature,
