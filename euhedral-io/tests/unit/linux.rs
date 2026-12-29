@@ -35,6 +35,7 @@ fn a_setup_the_system_refuses_selects_the_positional_engine() {
 }
 
 /// A ring that sets up but whose `io_uring_enter` is refused (as some seccomp profiles do) is not used.
+#[cfg(target_os = "linux")]
 #[test]
 fn an_enter_the_system_refuses_selects_the_positional_engine() {
     use io_uring::Submitter;

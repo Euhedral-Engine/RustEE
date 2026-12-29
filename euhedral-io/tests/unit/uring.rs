@@ -56,6 +56,7 @@ impl Ring {
 impl UringTransport {
     /// As [`with_options`](Self::with_options), after probing that the kernel accepts an
     /// `io_uring_enter` submission.
+    #[cfg(target_os = "linux")]
     pub(crate) fn probed(enter: Box<Enter>, max_piece: usize) -> io::Result<Self> {
         Self::probed_with_options(enter, max_piece, &AsyncIoOptions::default(), 1)
     }
@@ -4694,7 +4695,7 @@ fn ktls_uring_msgbuf_and_reap_result_handle_record_types_ctrunc_missing_and_send
         let hdr = &*hdr_ptr;
         let first = libc::CMSG_FIRSTHDR(hdr);
         assert!(!first.is_null());
-        assert_eq!((*first).cmsg_level, libc::SOL_TLS);
+        assert_eq!((*first).cmsg_level, ktls::unix::SOL_TLS);
         assert_eq!((*first).cmsg_type, ktls::unix::TLS_SET_RECORD_TYPE);
         assert_eq!(*libc::CMSG_DATA(first), TlsRecordType::ALERT.0);
     }

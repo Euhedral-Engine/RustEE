@@ -339,9 +339,9 @@ pub(crate) mod unix {
     // `SOL_TLS` is defined by libc for Linux only; Android kernels use the same value
     // (`include/linux/socket.h`).
     #[cfg(target_os = "linux")]
-    const SOL_TLS: libc::c_int = libc::SOL_TLS;
+    pub(crate) const SOL_TLS: libc::c_int = libc::SOL_TLS;
     #[cfg(target_os = "android")]
-    const SOL_TLS: libc::c_int = 282;
+    pub(crate) const SOL_TLS: libc::c_int = 282;
 
     // Constants from `/usr/include/linux/tls.h`.
     const TLS_TX: libc::c_int = 1;
