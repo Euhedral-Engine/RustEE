@@ -1,6 +1,4 @@
 //! Heap insertion and reuse of reserved storage.
-#![cfg(not(loom))]
-
 use std::hint::black_box;
 
 use euhedral_data_structures::collections::IndexedHeap;

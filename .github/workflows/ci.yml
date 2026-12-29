@@ -203,26 +203,18 @@ jobs:
           esac
 
       - name: Build the loom tests once
-        if: needs.changes.outputs.any == 'true' && (needs.changes.outputs.euhedral_data_structures == 'true' || needs.changes.outputs.euhedral_graph == 'true' || needs.changes.outputs.euhedral_gpu == 'true')
+        if: needs.changes.outputs.any == 'true' && (needs.changes.outputs.euhedral_graph == 'true' || needs.changes.outputs.euhedral_gpu == 'true')
         env:
-          DATA_STRUCTURES: ${{ needs.changes.outputs.euhedral_data_structures }}
           GRAPH: ${{ needs.changes.outputs.euhedral_graph }}
           GPU: ${{ needs.changes.outputs.euhedral_gpu }}
         run: |
-          for crate in euhedral-data-structures euhedral-graph euhedral-gpu; do
+          for crate in euhedral-graph euhedral-gpu; do
             case "$crate" in
-              euhedral-data-structures) selected=$DATA_STRUCTURES ;;
               euhedral-graph) selected=$GRAPH ;;
               euhedral-gpu) selected=$GPU ;;
             esac
             if [ "$selected" = true ]; then RUSTFLAGS="--cfg loom" cargo test -p "$crate" --release --lib --no-run; fi
           done
-
-      - name: Loom models (euhedral-data-structures)
-        if: needs.changes.outputs.any == 'true' && needs.changes.outputs.euhedral_data_structures == 'true'
-        env:
-          RUSTFLAGS: --cfg loom
-        run: cargo test -p euhedral-data-structures --release --lib -- sync::claim_cell::loom sync::completion_hook::loom sync::take_all::loom queues::chunk::loom
 
       - name: Loom models (euhedral-graph)
         if: needs.changes.outputs.any == 'true' && needs.changes.outputs.euhedral_graph == 'true'
@@ -241,7 +233,7 @@ jobs:
         env:
           LINT_CRATES: ${{ needs.changes.outputs.lint_crates }}
         run: |
-          for crate in euhedral-data-structures euhedral-graph euhedral-gpu; do
+          for crate in euhedral-graph euhedral-gpu; do
             case " $LINT_CRATES " in
               *" $crate "*) RUSTFLAGS="--cfg loom" cargo test -p "$crate" --release --lib --no-run ;;
             esac
@@ -402,8 +394,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: gh run cancel "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY"
 
-  # The proofs of euhedral-weak-memory and euhedral-data-structures (the closable count so far), checked by Verus, and the probes that check the weak-memory layer's hand-written rules grant no more than the hardware does (proven code has none). It runs when that crate is affected,
-  # and so on any change to the CI, the Rust pin or the Verus version, which affect every crate.
+  # Verify both crates in one release build. Check the verification counts and audit
+  # each crate's VIR from that build. Separate probes exercise the weak-memory rules.
   verus:
     needs: changes
     if: needs.changes.outputs.any == 'true' && needs.changes.outputs.euhedral_data_structures == 'true'

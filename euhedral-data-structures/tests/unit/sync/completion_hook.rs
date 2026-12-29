@@ -1,38 +1,20 @@
 use super::*;
-#[cfg(not(loom))]
 use crate::sync::ClaimGuard;
-#[cfg(not(loom))]
 use crate::sync::claim_cell::ReleaseSite;
-#[cfg(not(loom))]
 use euhedral_weak_memory::atomic_weak::full_fence::LocalOrder;
-#[cfg(not(loom))]
 use euhedral_weak_memory::thread_view::ViewSeen;
 use std::sync::atomic::{AtomicUsize, Ordering as StdOrdering};
 use std::sync::{Arc, OnceLock};
 use std::thread;
 
-#[cfg(not(loom))]
 type TestOrder = LocalOrder;
-#[cfg(loom)]
-type TestOrder = HookOrder;
-
-#[cfg(not(loom))]
 type TestStoredCallback = progress::Entry<Callback>;
-#[cfg(loom)]
-type TestStoredCallback = StoredCallback;
 
-#[cfg(not(loom))]
 fn load_fired(hook: &CompletionHook, order: &mut TestOrder) -> bool {
     // Assumed: a fresh view token; this test-only read has no caller view to pass on.
     hook.protocol.fired.recheck(order, Tracked::assume_new()).0
 }
 
-#[cfg(loom)]
-fn load_fired(hook: &CompletionHook, order: &mut TestOrder) -> bool {
-    hook.load_fired(order)
-}
-
-#[cfg(not(loom))]
 fn claim_slot<'a>(
     hook: &'a CompletionHook,
     _order: &mut TestOrder,
@@ -40,15 +22,6 @@ fn claim_slot<'a>(
     hook.protocol.slot.try_claim()
 }
 
-#[cfg(loom)]
-fn claim_slot<'a>(
-    hook: &'a CompletionHook,
-    order: &mut TestOrder,
-) -> Option<ClaimGuard<'a, Option<TestStoredCallback>>> {
-    hook.claim_slot(order)
-}
-
-#[cfg(not(loom))]
 fn register_with_view(
     hook: &CompletionHook,
     slot: ClaimGuard<'_, Option<TestStoredCallback>>,
@@ -80,7 +53,6 @@ fn register_with_view(
     .0
 }
 
-#[cfg(not(loom))]
 fn register_claimed(
     hook: &CompletionHook,
     slot: ClaimGuard<'_, Option<TestStoredCallback>>,
@@ -104,16 +76,6 @@ fn register_claimed(
         (call, ticket),
         (site, started),
     )
-}
-
-#[cfg(loom)]
-fn register_claimed(
-    hook: &CompletionHook,
-    slot: ClaimGuard<'_, Option<TestStoredCallback>>,
-    callback: Callback,
-    order: &mut TestOrder,
-) -> Result<(), Callback> {
-    hook.register_claimed(slot, callback, order)
 }
 
 fn counting(count: &Arc<AtomicUsize>) -> Callback {

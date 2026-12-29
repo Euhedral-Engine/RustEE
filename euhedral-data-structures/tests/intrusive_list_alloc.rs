@@ -1,6 +1,4 @@
 //! The list's steady-state operations allocate nothing after construction.
-#![cfg(not(loom))]
-
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::hint::black_box;
 use std::sync::atomic::{AtomicUsize, Ordering};

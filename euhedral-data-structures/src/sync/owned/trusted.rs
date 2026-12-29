@@ -1,8 +1,8 @@
 // verus: trusted
-//! Reference acquisition from the same cell used by the Loom build.
+//! Reference acquisition from the underlying cell.
 
-use super::super::loom::UnsafeCell;
 use super::Owned;
+use std::cell::UnsafeCell;
 use std::marker::PhantomData;
 use vstd::prelude::*;
 #[cfg(verus_keep_ghost)]
@@ -24,9 +24,6 @@ pub(super) struct RawCell<T>(UnsafeCell<T>);
 #[verifier::external_body]
 #[verifier::accept_recursive_types(T)]
 pub(super) struct RawRead<'a, T> {
-    #[cfg(loom)]
-    pointer: loom::cell::ConstPtr<T>,
-    #[cfg(not(loom))]
     pointer: *const T,
     lifetime: PhantomData<&'a T>,
 }
@@ -34,9 +31,6 @@ pub(super) struct RawRead<'a, T> {
 #[verifier::external_body]
 #[verifier::accept_recursive_types(T)]
 pub(super) struct RawWrite<'a, T> {
-    #[cfg(loom)]
-    pointer: loom::cell::MutPtr<T>,
-    #[cfg(not(loom))]
     pointer: *mut T,
     lifetime: PhantomData<&'a mut T>,
 }
@@ -65,10 +59,7 @@ impl<T> RawCell<T> {
         no_unwind
     {
         RawRead {
-            #[cfg(loom)]
-            pointer: self.0.get(),
-            #[cfg(not(loom))]
-            pointer: self.0.with(|pointer| pointer),
+            pointer: self.0.get().cast_const(),
             lifetime: PhantomData,
         }
     }
@@ -82,10 +73,7 @@ impl<T> RawCell<T> {
         no_unwind
     {
         RawWrite {
-            #[cfg(loom)]
-            pointer: self.0.get_mut(),
-            #[cfg(not(loom))]
-            pointer: self.0.with_mut(|pointer| pointer),
+            pointer: self.0.get(),
             lifetime: PhantomData,
         }
     }
@@ -102,9 +90,6 @@ impl<T> RawRead<'_, T> {
         no_unwind
     {
         // SAFETY: the guard holds the read permission for the reference's lifetime.
-        #[cfg(loom)]
-        unsafe { self.pointer.deref() }
-        #[cfg(not(loom))]
         unsafe { &*self.pointer }
     }
 }
@@ -124,9 +109,6 @@ impl<T> RawWrite<'_, T> {
         no_unwind
     {
         // SAFETY: the guard holds the exclusive permission for the reference's lifetime.
-        #[cfg(loom)]
-        unsafe { self.pointer.deref() }
-        #[cfg(not(loom))]
         unsafe { &mut *self.pointer }
     }
 }

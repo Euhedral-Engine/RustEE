@@ -1,5 +1,4 @@
 //! Steady-state operations on `U32SlotMap` perform zero heap allocations on the calling thread.
-#![cfg(not(loom))]
 
 use std::hint::black_box;
 

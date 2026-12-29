@@ -1,25 +1,11 @@
 // verus: trusted
-#[cfg(loom)]
-use super::ClaimCell;
-#[cfg(loom)]
-use super::ClaimGuard;
-#[cfg(loom)]
-use super::loom::AtomicBool;
-#[cfg(loom)]
-use super::loom::Ordering;
-#[cfg(not(loom))]
 use vstd::prelude::*;
-#[cfg(not(loom))]
 use vstd::thread::IsThread;
 
-#[cfg(not(loom))]
 mod fired;
-#[cfg(not(loom))]
 mod progress;
-#[cfg(not(loom))]
 #[path = "../../tests/unit/sync/completion_hook/publication.rs"]
 mod publication;
-#[cfg(not(loom))]
 mod registration;
 mod slot;
 
@@ -28,7 +14,7 @@ mod slot;
 mod protocol_key;
 #[cfg(verus_keep_ghost)]
 pub use protocol_key::ProtocolKey;
-#[cfg(all(not(loom), not(verus_keep_ghost)))]
+#[cfg(not(verus_keep_ghost))]
 type ProtocolKey = ();
 
 #[cfg(verus_keep_ghost)]
@@ -54,49 +40,49 @@ pub use progress_machine::{
 };
 #[cfg(verus_keep_ghost)]
 pub use registration::{Already, Evidence, Hook, UnsharedHook};
-#[cfg(all(not(loom), not(verus_keep_ghost)))]
+#[cfg(not(verus_keep_ghost))]
 type ProgressInstance = ();
-#[cfg(all(not(loom), not(verus_keep_ghost)))]
+#[cfg(not(verus_keep_ghost))]
 type Call = ();
-#[cfg(all(not(loom), not(verus_keep_ghost)))]
+#[cfg(not(verus_keep_ghost))]
 type Pending = ();
-#[cfg(all(not(loom), not(verus_keep_ghost)))]
+#[cfg(not(verus_keep_ghost))]
 type Submission = ();
-#[cfg(all(not(loom), not(verus_keep_ghost)))]
+#[cfg(not(verus_keep_ghost))]
 type Offer<T> = std::marker::PhantomData<T>;
-#[cfg(all(not(loom), not(verus_keep_ghost)))]
+#[cfg(not(verus_keep_ghost))]
 type MaybeRan<T> = std::marker::PhantomData<T>;
-#[cfg(all(not(loom), not(verus_keep_ghost)))]
+#[cfg(not(verus_keep_ghost))]
 type RegistrationStart = ();
-#[cfg(all(not(loom), not(verus_keep_ghost)))]
+#[cfg(not(verus_keep_ghost))]
 type RegistrationDecision = ();
-#[cfg(all(not(loom), not(verus_keep_ghost)))]
+#[cfg(not(verus_keep_ghost))]
 type FirstFireReceipt = ();
-#[cfg(all(not(loom), not(verus_keep_ghost)))]
+#[cfg(not(verus_keep_ghost))]
 type FirstGate = ();
-#[cfg(all(not(loom), not(verus_keep_ghost)))]
+#[cfg(not(verus_keep_ghost))]
 type PublishPermit = ();
-#[cfg(all(not(loom), not(verus_keep_ghost)))]
+#[cfg(not(verus_keep_ghost))]
 type Publication = ();
-#[cfg(all(not(loom), not(verus_keep_ghost)))]
+#[cfg(not(verus_keep_ghost))]
 type FirstClaim = ();
-#[cfg(all(not(loom), not(verus_keep_ghost)))]
+#[cfg(not(verus_keep_ghost))]
 type UnsharedMode = ();
-#[cfg(all(not(loom), not(verus_keep_ghost)))]
+#[cfg(not(verus_keep_ghost))]
 type SharedMode = ();
-#[cfg(all(not(loom), not(verus_keep_ghost)))]
+#[cfg(not(verus_keep_ghost))]
 type Placed = ();
-#[cfg(all(not(loom), not(verus_keep_ghost)))]
+#[cfg(not(verus_keep_ghost))]
 type Invoked = ();
-#[cfg(all(not(loom), not(verus_keep_ghost)))]
+#[cfg(not(verus_keep_ghost))]
 type Runs = ();
-#[cfg(all(not(loom), not(verus_keep_ghost)))]
+#[cfg(not(verus_keep_ghost))]
 type RecordedCall = ();
-#[cfg(all(not(loom), not(verus_keep_ghost)))]
+#[cfg(not(verus_keep_ghost))]
 type Phase = ();
-#[cfg(all(not(loom), not(verus_keep_ghost)))]
+#[cfg(not(verus_keep_ghost))]
 type ProgressInvariant = ();
-#[cfg(all(not(loom), not(verus_keep_ghost)))]
+#[cfg(not(verus_keep_ghost))]
 type ProgressSeed = ();
 
 #[cfg(verus_keep_ghost)]
@@ -108,7 +94,7 @@ mod wake;
 #[cfg(verus_keep_ghost)]
 pub use wake::{DeliveryCut, accepted_ran_once_refused_never};
 
-#[cfg(all(not(loom), not(verus_keep_ghost)))]
+#[cfg(not(verus_keep_ghost))]
 type FireInvariant = ();
 #[cfg(verus_keep_ghost)]
 type FireInvariant = euhedral_weak_memory::invariant::ObjectiveInvariant<
@@ -126,19 +112,6 @@ type FireInvariant = euhedral_weak_memory::invariant::ObjectiveInvariant<
     ),
     fired_history::FirePredicate,
 >;
-
-#[cfg(loom)]
-struct HookOrder;
-
-#[cfg(loom)]
-impl HookOrder {
-    fn begin() -> Self {
-        Self
-    }
-}
-
-#[cfg(loom)]
-type StoredCallback = Callback;
 
 /// What a [`CompletionHook`] runs.
 pub type Callback = Box<dyn FnOnce() + Send>;
@@ -159,119 +132,28 @@ pub type Callback = Box<dyn FnOnce() + Send>;
 /// A callback panic propagates on the thread that invokes it. Delivery and refusal guarantees
 /// describe calls that return normally.
 pub struct CompletionHook {
-    #[cfg(loom)]
-    fired: AtomicBool,
-    #[cfg(loom)]
-    slot: ClaimCell<Option<StoredCallback>>,
-    #[cfg(not(loom))]
     protocol: registration::Hook<Callback>,
 }
 
 impl CompletionHook {
-    #[cfg(not(loom))]
     pub const fn new() -> Self {
         Self {
             protocol: registration::Hook::new(Ghost::assume_new()),
         }
     }
 
-    #[cfg(loom)]
-    pub fn new() -> Self {
-        Self {
-            fired: AtomicBool::new(false),
-            slot: ClaimCell::new(None),
-        }
-    }
-
     /// Runs `callback` when the hook fires, or at once if it already has. Returns the callback untouched
     /// when one is already registered or another registration is in progress.
     pub fn register(&self, callback: Callback) -> Result<(), Callback> {
-        #[cfg(not(loom))]
-        {
-            self.protocol.register(callback, |callback| callback()).0
-        }
-        #[cfg(loom)]
-        {
-            let mut order = HookOrder::begin();
-            if self.load_fired(&mut order) {
-                callback();
-                return Ok(());
-            }
-            let Some(slot) = self.claim_slot(&mut order) else {
-                if self.load_fired(&mut order) {
-                    callback();
-                    return Ok(());
-                }
-                return Err(callback);
-            };
-            self.register_claimed(slot, callback, &mut order)
-        }
-    }
-
-    #[cfg(loom)]
-    #[inline]
-    fn register_claimed(
-        &self,
-        slot: ClaimGuard<'_, Option<StoredCallback>>,
-        callback: Callback,
-        order: &mut HookOrder,
-    ) -> Result<(), Callback> {
-        let mut slot = slot;
-        let result = slot::register(&mut *slot, callback);
-        slot.release_seq_cst();
-        if self.load_fired(order) {
-            self.run_stored(order);
-        }
-        result
+        self.protocol.register(callback, |callback| callback()).0
     }
 
     /// Marks the hook fired and tries to take the stored callback. An overlapping registration can
     /// run the stored callback after this call returns. Returns whether this call marked the hook fired.
     pub fn fire(&self) -> bool {
-        #[cfg(not(loom))]
-        {
-            self.protocol
-                .fire(|callback| callback(), verus_exec_expr! { Tracked(None) })
-                .0
-        }
-        #[cfg(loom)]
-        {
-            let mut order = HookOrder::begin();
-            if self.fired.swap(true, Ordering::SeqCst) {
-                return false;
-            }
-            self.run_stored(&mut order);
-            true
-        }
-    }
-
-    #[cfg(loom)]
-    #[inline]
-    fn load_fired(&self, _order: &mut HookOrder) -> bool {
-        self.fired.load(Ordering::SeqCst)
-    }
-
-    #[cfg(loom)]
-    #[inline]
-    fn claim_slot(&self, _order: &mut HookOrder) -> Option<ClaimGuard<'_, Option<StoredCallback>>> {
-        self.slot.try_claim()
-    }
-
-    #[cfg(loom)]
-    fn run_stored(&self, order: &mut HookOrder) {
-        Self::run_claimed(self.claim_slot(order));
-    }
-
-    #[cfg(loom)]
-    fn run_claimed(slot: Option<ClaimGuard<'_, Option<StoredCallback>>>) {
-        let Some(mut slot) = slot else {
-            return;
-        };
-        let callback = slot::take(&mut *slot);
-        drop(slot);
-        if let Some(callback) = callback {
-            callback();
-        }
+        self.protocol
+            .fire(|callback| callback(), verus_exec_expr! { Tracked(None) })
+            .0
     }
 }
 
@@ -283,10 +165,7 @@ impl Default for CompletionHook {
 
 impl std::fmt::Debug for CompletionHook {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        #[cfg(not(loom))]
         let fired = self.protocol.fired.hint();
-        #[cfg(loom)]
-        let fired = self.fired.load(Ordering::Relaxed);
         f.debug_struct("CompletionHook")
             .field("fired", &fired)
             .finish_non_exhaustive()
@@ -296,7 +175,3 @@ impl std::fmt::Debug for CompletionHook {
 #[cfg(test)]
 #[path = "../../tests/unit/sync/completion_hook.rs"]
 mod tests;
-
-#[cfg(all(loom, test))]
-#[path = "../../tests/unit/sync/completion_hook_loom.rs"]
-mod loom_tests;

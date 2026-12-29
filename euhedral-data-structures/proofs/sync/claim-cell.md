@@ -5,7 +5,7 @@ exclusive guard token. The token belongs to one flag and records the claim's
 write timestamp. A refusal carries no guard token. Its read can come from an
 older claimed modification.
 
-Under `not(loom)`, all public [`ClaimCell`](../../src/sync/claim_cell/guard.rs)
+All public [`ClaimCell`](../../src/sync/claim_cell/guard.rs)
 operations (`new`, `default`, `try_claim`, `is_claimed`, `get_mut`, `into_inner`)
 and [`ClaimGuard`](../../src/sync/claim_cell/guard.rs) operations (`release_seq_cst`,
 `Deref`, `DerefMut`) are verified directly in `proven` code. A freshly constructed
@@ -40,8 +40,7 @@ same thread. The native guard adapter supplies a local view when the live
 guard reaches a releasing thread by Rust synchronization, including when
 that thread drops it. The reviewed boundary binds initialization, the
 native `UnsafeCell` references, and Rust destructor dispatch to the
-points-to permission and its lifetime. The Loom
-configuration keeps the modeled atomic operations.
+points-to permission and its lifetime.
 
 The [weak-memory proof guide](../../../euhedral-weak-memory/PROOFS.md)
 describes the assumptions about actual atomic events, allocation identity,

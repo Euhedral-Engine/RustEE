@@ -1,7 +1,6 @@
 //! Steady-state operations on `SinglePool<Box<T>>` and `SharedPool<Box<T>>` (`Pooled<T>`) perform
 //! zero heap allocations once warmed up. This binary installs a process-wide counting allocator,
 //! so it holds one test and runs alone.
-#![cfg(not(loom))]
 #![allow(
     clippy::disallowed_methods,
     reason = "test fixture gates peer threads during zero-allocation concurrent churn"
