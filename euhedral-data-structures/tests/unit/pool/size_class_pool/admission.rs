@@ -2,9 +2,11 @@
 #![cfg(verus_keep_ghost)]
 //! A checked-out slot consumes capacity even before the class head publishes it.
 
+use super::super::available_slots::SlotCheckout;
 use super::super::construction::startup_bitmap_namespace;
-use super::super::value_slots::CreditRequest;
+use super::super::value_slots::{CreditRequest, SlotActors};
 use super::SizeClassPool;
+use crate::pool::banked_lifo::dispatch::progress::Operation;
 use euhedral_weak_memory::thread_view::{ThreadView, ViewSeen};
 use vstd::prelude::*;
 
@@ -133,9 +135,12 @@ pub(super) fn equal_payload_writes<const CLASSES: usize>(
         let tracked (mut view, startup, _) = construction;
         let tracked start = startup.tracked_unwrap();
         pool.startup_custody(limit, base, view@, start);
+        pool.started_class_walk(limit, base, view@, start, first_class as nat);
+        let tracked calls = pool.lifo.slot_actor_catalog();
         let tracked (_, mut issuer, _) = start.into_parts();
         let ghost bitmap = startup_bitmap_namespace(base);
         let tracked first_call = pool.slots.issue(&mut issuer, CreditRequest::Reserve, bitmap);
+        let tracked first_push = calls.public_call(Operation::Push(first_class, first_call.key()));
         let tracked first;
     }
     let a = {
@@ -149,7 +154,9 @@ pub(super) fn equal_payload_writes<const CLASSES: usize>(
     }
     let idx_a = a.unwrap();
     proof_decl! {
-        let tracked first_checkout = first.checkout.tracked_unwrap();
+        let tracked SlotCheckout { lease, link, actors } = first.checkout.tracked_unwrap();
+        let tracked (_, actor) = first_push.authorize_push(calls, actors.actor, idx_a);
+        let tracked first_checkout = SlotCheckout { lease, link, actors: SlotActors { actor, raw: actors.raw } };
         let tracked written_a;
     }
     {
@@ -159,6 +166,7 @@ pub(super) fn equal_payload_writes<const CLASSES: usize>(
     proof_decl! {
         let tracked (mut pub_a, _, _) = written_a;
         let tracked second_call = pool.slots.issue(&mut issuer, CreditRequest::Reserve, bitmap);
+        let tracked second_push = calls.public_call(Operation::Push(second_class, second_call.key()));
         let tracked second;
     }
     let b = {
@@ -173,7 +181,9 @@ pub(super) fn equal_payload_writes<const CLASSES: usize>(
     let idx_b = b.unwrap();
     proof_decl! {
         let ghost after_b_acquire = view@;
-        let tracked second_checkout = second.checkout.tracked_unwrap();
+        let tracked SlotCheckout { lease, link, actors } = second.checkout.tracked_unwrap();
+        let tracked (_, actor) = second_push.authorize_push(calls, actors.actor, idx_b);
+        let tracked second_checkout = SlotCheckout { lease, link, actors: SlotActors { actor, raw: actors.raw } };
         let tracked written_b;
     }
     {
@@ -238,6 +248,8 @@ pub(super) fn refusal_after_invalid_and_grant<const CLASSES: usize>(
         let tracked (mut view, startup, _) = construction;
         let tracked start = startup.tracked_unwrap();
         pool.startup_custody(limit, base, view@, start);
+        pool.started_class_walk(limit, base, view@, start, valid_class as nat);
+        let tracked calls = pool.lifo.slot_actor_catalog();
         let tracked (_, mut issuer, _) = start.into_parts();
         let ghost bitmap = startup_bitmap_namespace(base);
         let tracked first_call = pool.slots.issue(&mut issuer, CreditRequest::Reserve, bitmap);
@@ -250,6 +262,7 @@ pub(super) fn refusal_after_invalid_and_grant<const CLASSES: usize>(
     proof_decl! {
         let tracked unspent = first.invalid.tracked_unwrap();
         let tracked second_call = pool.slots.issue(&mut issuer, CreditRequest::Reserve, bitmap);
+        let tracked second_push = calls.public_call(Operation::Push(valid_class, second_call.key()));
         let tracked second;
     }
     let b = {
@@ -266,7 +279,9 @@ pub(super) fn refusal_after_invalid_and_grant<const CLASSES: usize>(
     let idx_b = b.unwrap();
     proof_decl! {
         let tracked second_receipt = second.receipt.tracked_unwrap();
-        let tracked second_checkout = second.checkout.tracked_unwrap();
+        let tracked SlotCheckout { lease, link, actors } = second.checkout.tracked_unwrap();
+        let tracked (_, actor) = second_push.authorize_push(calls, actors.actor, idx_b);
+        let tracked second_checkout = SlotCheckout { lease, link, actors: SlotActors { actor, raw: actors.raw } };
         let tracked written_b;
     }
     {
@@ -276,6 +291,7 @@ pub(super) fn refusal_after_invalid_and_grant<const CLASSES: usize>(
     proof_decl! {
         let tracked (mut pub_b, _, _) = written_b;
         let tracked third_call = pool.slots.issue(&mut issuer, CreditRequest::Reserve, bitmap);
+        let tracked third_push = calls.public_call(Operation::Push(valid_class, third_call.key()));
         let tracked third;
     }
     let c = {
@@ -285,7 +301,9 @@ pub(super) fn refusal_after_invalid_and_grant<const CLASSES: usize>(
     if let Ok(idx_c) = c {
         proof_decl! {
             let tracked third_receipt = third.receipt.tracked_unwrap();
-            let tracked third_checkout = third.checkout.tracked_unwrap();
+            let tracked SlotCheckout { lease, link, actors } = third.checkout.tracked_unwrap();
+            let tracked (_, actor) = third_push.authorize_push(calls, actors.actor, idx_c);
+            let tracked third_checkout = SlotCheckout { lease, link, actors: SlotActors { actor, raw: actors.raw } };
             let tracked written_c;
         }
         {
