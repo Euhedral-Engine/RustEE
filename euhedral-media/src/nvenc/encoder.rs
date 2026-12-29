@@ -51,6 +51,7 @@ use super::session::{
 
 #[cfg(feature = "fake")]
 std::thread_local! {
+    static FAIL_NEXT_ENCODE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static FAIL_UNMAP_AFTER: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
 }
 
@@ -198,6 +199,7 @@ pub struct NvencEncoder {
     registered_slots: Vec<RegisteredSlot>,
     host_staging_markers: Vec<Option<Marker>>,
     host_staging_held: Vec<bool>,
+    host_staging_error: Option<MediaError>,
     pending_inputs: VecDeque<PendingInput>,
     eos_pending_cleanup: bool,
     last_lane_marker: Option<Marker>,
@@ -229,6 +231,13 @@ impl NvencEncoder {
     #[doc(hidden)]
     pub fn fail_unmap_after_for_tests(calls: usize) {
         FAIL_UNMAP_AFTER.set(Some(calls));
+    }
+
+    /// Injects a picture refusal after mapping on the calling thread.
+    #[cfg(feature = "fake")]
+    #[doc(hidden)]
+    pub fn fail_next_encode_for_tests() {
+        FAIL_NEXT_ENCODE.set(true);
     }
 
     /// Constructs an unconfigured lane-native [`NvencEncoder`] bound to `lane` of `lanes`.
@@ -275,6 +284,7 @@ impl NvencEncoder {
             registered_slots: Vec::new(),
             host_staging_markers: Vec::new(),
             host_staging_held: Vec::new(),
+            host_staging_error: None,
             pending_inputs: VecDeque::with_capacity(16),
             eos_pending_cleanup: false,
             last_lane_marker: None,
@@ -858,6 +868,15 @@ impl NvencEncoder {
             unmapped: false,
         };
 
+        #[cfg(feature = "fake")]
+        if FAIL_NEXT_ENCODE.replace(false) {
+            return Err(MediaError::Driver {
+                call: "nvEncEncodePicture",
+                code: super::ffi::NV_ENC_ERR_INVALID_PTR,
+                message: "injected picture refusal".into(),
+            });
+        }
+
         let mut pic = Box::new(NvencPicParams {
             version: NV_ENC_PIC_PARAMS_VER,
             input_width: session.width,
@@ -959,6 +978,7 @@ impl VideoEncoder for NvencEncoder {
         self.encode_config = Some(config.clone());
         self.host_staging_markers = vec![None; staging_count];
         self.host_staging_held = vec![false; staging_count];
+        self.host_staging_error = None;
         self.pending_inputs.clear();
         self.eos_pending_cleanup = false;
         self.frame_seq = 0;
@@ -1103,6 +1123,10 @@ impl VideoEncoder for NvencEncoder {
                 pixel_format,
                 data,
             } => {
+                if let Some(err) = &self.host_staging_error {
+                    return Err((input, err.clone()));
+                }
+
                 let (w, h, s, pf, data_len) = (*width, *height, *stride, *pixel_format, data.len());
                 if session.host_staging.is_empty() {
                     return Err((
@@ -1232,11 +1256,12 @@ impl VideoEncoder for NvencEncoder {
                         Err((input, result.expect_err("NVENC refused the picture")))
                     }
                     Err(gpu_err) => {
-                        if any_copy_enqueued {
-                            self.host_staging_held[staging_idx] = true;
-                        }
                         let err =
                             nvenc_err.unwrap_or_else(|| gpu_error_to_media(&self.gpu, gpu_err));
+                        if any_copy_enqueued {
+                            self.host_staging_held[staging_idx] = true;
+                            self.host_staging_error = Some(err.clone());
+                        }
                         Err((input, err))
                     }
                 }
@@ -1324,6 +1349,7 @@ impl VideoEncoder for NvencEncoder {
         self.retire_inputs(true)?;
         self.pending_inputs.clear();
         self.host_staging_held.fill(false);
+        self.host_staging_error = None;
         self.host_staging_markers.fill(None);
         if let Some(session) = &self.session {
             for input in &session.immediate_inputs {

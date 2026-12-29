@@ -190,6 +190,9 @@ impl KeepaliveSession {
 
 impl Drop for KeepaliveSession {
     fn drop(&mut self) {
+        if self.gpu.poisoned().is_some() || self.gpu.device().failure_domain().is_dead() {
+            return;
+        }
         if let Ok(_ctx) = self.gpu.device().enter() {
             #[allow(unsafe_code)]
             // SAFETY: This idle session owns no submitted work or registered resources. Its
@@ -407,6 +410,7 @@ impl NvencSessionInner {
             validate_codec_pixel_format(config.codec, config.pixel_format)?;
         validate_422_config(config)?;
         validate_reorder_depth(config)?;
+        validate_host_staging_depth(config, backend_cfg.host_staging_slots)?;
         if matches!(
             config.pixel_format,
             PixelFormat::Nv12 | PixelFormat::P010 | PixelFormat::Iyuv
@@ -511,12 +515,7 @@ impl NvencSessionInner {
             } else {
                 0
             };
-            check_reorder_caps(
-                config,
-                max_bframes,
-                lookahead != 0,
-                backend_cfg.host_staging_slots,
-            )?;
+            check_reorder_caps(config, max_bframes, lookahead != 0)?;
         }
 
         let preset_guid = preset_to_guid(config.preset);
@@ -1218,7 +1217,6 @@ fn check_reorder_caps(
     config: &EncodeConfig,
     max_bframes: i32,
     lookahead_supported: bool,
-    host_staging_slots: usize,
 ) -> Result<(), MediaError> {
     if i32::from(config.b_frames) > max_bframes.max(0) {
         return Err(MediaError::Unsupported(format!(
@@ -1234,6 +1232,13 @@ fn check_reorder_caps(
             config.codec, config.lookahead_depth
         )));
     }
+    Ok(())
+}
+
+fn validate_host_staging_depth(
+    config: &EncodeConfig,
+    host_staging_slots: usize,
+) -> Result<(), MediaError> {
     // The encoder keeps each input until its frame is output; host staging must cover that.
     let needed = usize::from(config.b_frames)
         + usize::from(config.lookahead_depth)

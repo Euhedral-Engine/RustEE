@@ -168,35 +168,13 @@ fn drain_session_locks(
     session: &mut EncodeSession<NvencEncoder>,
     runner: &Arc<KeyFrameLockRunner>,
     inbox: &Arc<Mutex<VecDeque<LockOutcome>>>,
+    units: &mut Vec<AccessUnit>,
     expected: usize,
-) -> Vec<AccessUnit> {
-    let mut consumed = Vec::new();
-    let mut units = Vec::with_capacity(expected);
-    wait_for(
-        "NVENC EncodeSession + KeyFrameLockRunner completions",
-        || {
-            consumed.clear();
-            session.encoder_mut().poll_input_consumed(&mut consumed);
-            for &(tag, ts) in &consumed {
-                session.mark_input_consumed(tag, ts);
-            }
-
-            while let Some(outcome) = inbox.lock().expect("lock").pop_front() {
-                let done = session.on_lock_done(outcome);
-                let au = done.result.expect("bitstream lock must succeed");
-                units.push(au);
-            }
-
-            let now = Instant::now();
-            let sink = Arc::clone(inbox);
-            let _ = session.pump_locks(now, runner.as_ref(), move |outcome| {
-                sink.lock().expect("lock").push_back(outcome);
-            });
-
-            units.len() >= expected
-        },
-    );
-    units
+) {
+    wait_for("NVENC bitstreams and inputs retire", || {
+        pump_step(session, runner, inbox, units);
+        units.len() >= expected && session.encoder_mut().pending_input_count() == 0
+    });
 }
 
 #[test]
@@ -239,6 +217,7 @@ fn nvenc_h264_host_input_session_key_frame_runner_reconfigure_and_flush() {
 
     let inbox = Arc::new(Mutex::new(VecDeque::new()));
     let y_values = [200u8, 160u8, 100u8];
+    let mut units = Vec::with_capacity(y_values.len());
     for (idx, &y) in y_values.iter().enumerate() {
         let input = EncodeInput::Host {
             width: TEST_WIDTH,
@@ -262,6 +241,7 @@ fn nvenc_h264_host_input_session_key_frame_runner_reconfigure_and_flush() {
                 }
                 Err((returned, MediaError::Busy)) => {
                     pending = Some(returned);
+                    pump_step(&mut session, &runner, &inbox, &mut units);
                     false
                 }
                 Err((_, err)) => panic!("submit H.264 host frame: {err}"),
@@ -269,7 +249,7 @@ fn nvenc_h264_host_input_session_key_frame_runner_reconfigure_and_flush() {
         });
     }
 
-    let units = drain_session_locks(&mut session, &runner, &inbox, 3);
+    drain_session_locks(&mut session, &runner, &inbox, &mut units, 3);
     assert_eq!(units.len(), 3);
     assert!(units[0].key, "first frame must be marked key/IDR");
     assert!(!units[1].key, "second frame must be P frame");
@@ -316,7 +296,8 @@ fn nvenc_h264_host_input_session_key_frame_runner_reconfigure_and_flush() {
         .expect("submit after reconfigure and flush");
     assert_eq!(status, EncodeStatus::Queued);
 
-    let post_units = drain_session_locks(&mut session, &runner, &inbox, 1);
+    let mut post_units = Vec::with_capacity(1);
+    drain_session_locks(&mut session, &runner, &inbox, &mut post_units, 1);
     assert_eq!(post_units.len(), 1);
     assert!(post_units[0].key);
     assert!(has_annex_b_start_code(post_units[0].data.as_slice()));
@@ -699,6 +680,48 @@ fn immediate_inputs_retire_only_after_their_own_bitstream_is_locked() {
         assert_eq!(consumed[buffer].0, buffer as u64);
         assert_eq!(encoder.driver_stats().unmap_input.count, buffer as u64 + 1);
     }
+}
+
+#[test]
+fn host_copy_without_a_marker_requires_reset_before_reusing_staging() {
+    let Some(gpu) = open_gpu() else { return };
+    let lanes = open_shared_lanes(&gpu, &[("nvenc-copy-error", StreamOptions::default())])
+        .expect("open shared CUDA lane");
+    let Some(mut encoder) = open_test_nvenc(&gpu, &lanes.pool) else {
+        return;
+    };
+    encoder
+        .configure(&encode_config_test(VideoCodec::H264, 2))
+        .unwrap();
+    let meta = EncodeMeta {
+        tag: 21,
+        pts: Timestamp(123),
+        force_idr: true,
+    };
+    NvencEncoder::fail_next_encode_for_tests();
+    CudaQueue::fail_next_marker_record_for_tests();
+    let (returned, refusal) = encoder.submit(immediate_host_input(), meta, 0).unwrap_err();
+    assert!(matches!(
+        refusal,
+        MediaError::Gpu(euhedral_gpu::GpuError::Call {
+            call: "cuEventRecord",
+            ..
+        })
+    ));
+    assert_eq!(encoder.pending_input_count(), 0);
+    let (_, repeated) = encoder.submit(returned, meta, 0).unwrap_err();
+    assert_eq!(repeated, refusal);
+
+    encoder
+        .flush()
+        .expect("synchronize the unmarked staging copy");
+    submit_immediate_input(&mut encoder, 0, 22);
+    let mut bitstream = Vec::new();
+    encoder
+        .locker()
+        .lock_bitstream(0, &mut bitstream)
+        .expect("encode after staging reset");
+    assert!(has_annex_b_start_code(&bitstream));
 }
 
 #[test]
@@ -1293,6 +1316,7 @@ fn nvenc_to_nvdec_live_gpu_round_trip_preserves_luma_values() {
     assert!(has_annex_b_start_code(&headers));
 
     let expected_y = [200u8, 128u8, 60u8];
+    let mut encoded_units = Vec::with_capacity(expected_y.len());
     let inbox = Arc::new(Mutex::new(VecDeque::new()));
     for (idx, &y) in expected_y.iter().enumerate() {
         let input = EncodeInput::Host {
@@ -1317,6 +1341,7 @@ fn nvenc_to_nvdec_live_gpu_round_trip_preserves_luma_values() {
                 }
                 Err((returned, MediaError::Busy)) => {
                     pending = Some(returned);
+                    pump_step(&mut enc_session, &runner, &inbox, &mut encoded_units);
                     false
                 }
                 Err((_, err)) => panic!("submit frame for round-trip: {err}"),
@@ -1324,7 +1349,7 @@ fn nvenc_to_nvdec_live_gpu_round_trip_preserves_luma_values() {
         });
     }
 
-    let encoded_units = drain_session_locks(&mut enc_session, &runner, &inbox, 3);
+    drain_session_locks(&mut enc_session, &runner, &inbox, &mut encoded_units, 3);
     assert_eq!(encoded_units.len(), 3);
 
     // Feed encoded Annex-B access units directly into NvdecDecoder + DecodeSession.
@@ -1614,14 +1639,17 @@ fn pump_step(
     inbox: &Arc<Mutex<VecDeque<LockOutcome>>>,
     units: &mut Vec<AccessUnit>,
 ) {
-    let mut consumed = Vec::new();
-    session.encoder_mut().poll_input_consumed(&mut consumed);
-    for &(tag, ts) in &consumed {
-        session.mark_input_consumed(tag, ts);
-    }
     while let Some(outcome) = inbox.lock().expect("lock").pop_front() {
         let done = session.on_lock_done(outcome);
         units.push(done.result.expect("bitstream lock must succeed"));
+    }
+    let mut consumed = Vec::new();
+    session
+        .encoder_mut()
+        .try_poll_input_consumed(&mut consumed)
+        .expect("retire encoded inputs");
+    for &(tag, ts) in &consumed {
+        session.mark_input_consumed(tag, ts);
     }
     let sink = Arc::clone(inbox);
     let _ = session.pump_locks(Instant::now(), runner.as_ref(), move |outcome| {
