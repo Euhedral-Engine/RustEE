@@ -176,7 +176,12 @@ The [pair](../../src/pool/size_class_pool/proof/verus/custody.rs)
 holds the matching link permission and value lease until the slot
 is returned.
 
-A drain takes the entire chain present at its successful head update.
+A drain claims every available slot at its successful head update.
+In cohort mode, closing the head assigns the leading links to pending
+pops. The drain gets the remaining suffix. With 20 above 10 and one
+pop admitted, closing the head leaves 20 for that pop and gives the
+drain 10.
+
 For a nonempty chain, the [vault proof](../../src/pool/size_class_pool/proof/verus/vault.rs)
 withdraws the first slot's value and proves the same step for the
 remaining links. Each link names the next slot or the end of the chain.
@@ -248,10 +253,10 @@ withdrawal history (`value_history`):
   `PublishedValue` for `(slot, class)` from the vault together with an
   exclusive linear `WithdrawnEntry` for that stamp, reads the value through
   the published lease, and recycles the slot with one preissued return right.
-- `drain_class` detaches the full chain from `heads[class]`, withdraws
-  every detached slot's `PublishedValue` and `WithdrawnEntry` in chain order
-  to form a `PairChain`, and runs `drain_walk` so every detached value is
-  read, recycled, and passed to the callback `f` in chain order.
+- `drain_class` detaches the available slots from `heads[class]` and
+  withdraws each slot's `PublishedValue` and `WithdrawnEntry` in chain
+  order. On normal return, `drain_walk` has read every detached value,
+  recycled its slot and passed the value to the callback in that order.
 - Each `WithdrawnEntry` is backed by a unique stamp token in `value_history`,
   so two distinct withdrawals (`pop` or `drain_class`) have distinct stamps
   (`WithdrawnEntry::distinct_from`) and every withdrawal matches its
@@ -283,9 +288,8 @@ erased field. A verified owner can take it once with
 `take_default_startup`. The pool's storage, ledger and initial view stay
 bound to that permission.
 
-[External public clients](../../tests/unit/pool/size_class_pool/public_clients.rs)
-start strictly from public constructors (`with_max_entries`, `new`, `default`)
-with only public imports from `crate::pool::size_class_pool` and prove
+The [constructor clients](../../tests/unit/pool/size_class_pool/public_clients.rs)
+call `with_max_entries`, `new` or `default` and prove
 capacity-limit rejection (`0`, `usize::MAX`, `req > MAX_ENTRIES`),
 private round-trip across two classes (`0u64` and `u64::MAX`), invalid-class
 refusal, full-capacity refusal (`max_entries == 1`), zero-class behavior
@@ -411,6 +415,15 @@ can own the first one. A singleton gives one success, and an empty
 class gives none. The next pop after both workers return takes the
 third occurrence if present. The [competing pops](../../tests/unit/pool/size_class_pool/public_clients.rs)
 check the slot and publication stamp as well as the value.
+
+When a pop competes with one drain and no other operations, the pop
+either takes the top occurrence or misses. On normal return, the
+drain has delivered all other occurrences in order and the class is
+empty. For any input that fits a fresh default class, pushing the
+values in sequence and then combining the optional pop with the
+drain callbacks gives the reverse of that input. This describes
+which values each worker gets. The callback may run before the pop
+returns.
 
 The [system bound](banked-lifo-progress.md) relates cohort retries to
 returned banked operations given complete execution prefixes. The runtime unwind
