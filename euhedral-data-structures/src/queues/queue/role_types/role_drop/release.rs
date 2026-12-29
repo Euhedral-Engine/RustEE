@@ -35,6 +35,8 @@ impl<T, P: Role, S: SlotStorage<T>> Producer<T, P, S> {
             released.0@.timestamp > old(self).carried().unwrap().stamp(),
             released.0@.message_view == final(view)@,
             released.1@.flag() == old(self).arc().role_fields().producer_flag().id(),
+            released.1@.history() == old(self).arc().role_fields().producer_flag().release_history(),
+            old(self).spsc_attached_at(old(view)@) ==> released.1@.writer_end() == Some(old(self).spsc_ticket()),
             released.1@.store() == released.0@,
             final(view)@.contains(old(view)@),
         opens_invariants [old(self).arc().role_fields().producer_flag().namespace()]
@@ -45,6 +47,12 @@ impl<T, P: Role, S: SlotStorage<T>> Producer<T, P, S> {
         proof! {
             self.bind_arc();
             self.bind_custody();
+            self.expose_spsc_attached(view@);
+            self.bind_writer_enrollment();
+            if self.spsc_attached_at(view@) {
+                assert(self.arc().writer_enrolled(self.arc().spsc_writer_id()));
+                assert(self.carried_writer().is_some());
+            }
             self.can_use_at(view@);
         }
         proof_decl! {

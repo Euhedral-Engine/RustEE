@@ -60,6 +60,9 @@ impl FlagReleased {
     /// SPSC reader progress `(published_ticket, held_peek, front_ready)` handed off by the release.
     pub closed spec fn spsc_progress(&self) -> Option<(int, bool, bool)> { self.entry.element().1@.1 }
 
+    /// The next position handed back by the single writer at this release.
+    pub closed spec fn writer_end(&self) -> Option<int> { self.entry.element().1@.2 }
+
     pub(in crate::queues) closed spec fn history(&self) -> InstanceId { self.history.id() }
 
     pub(in crate::queues) closed spec fn monotonic(&self) -> bool { self.history.monotonic() }
@@ -135,6 +138,7 @@ impl FlagReleased {
         ensures
             read.element().1@.0 == self.parked(),
             read.element().1@.1 == self.spsc_progress(),
+            read.element().1@.2 == self.writer_end(),
     {
         use_type_invariant(self);
         self.history.agrees(self.entry.element(), read.element(), &self.entry, read);
@@ -183,6 +187,7 @@ impl FlagReleased {
             receipt.accounts_from(prior),
             receipt.parked() == entry.element().1@.0,
             receipt.spsc_progress() == entry.element().1@.1,
+            receipt.writer_end() == entry.element().1@.2,
     {
         Self { flag: authority.id(), role, cell: after.loc(), acquired, store, history: history.clone(), entry, view_tok, passed }
     }

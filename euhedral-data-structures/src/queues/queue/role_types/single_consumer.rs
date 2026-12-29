@@ -156,7 +156,7 @@ impl<T, S: SlotStorage<T>> super::Producer<T, super::Single, S> {
     }
 }
 
-proof fn writer_bounds_observation<T, S: SlotStorage<T>>(
+pub(super) proof fn writer_bounds_observation<T, S: SlotStorage<T>>(
     tracked producer: &super::Producer<T, super::Single, S>, tracked claim: &SpscRetained<S>,
     tracked credit: vstd::invariant::OpenInvariantCredit, view: ThreadView,
 )
@@ -164,7 +164,7 @@ proof fn writer_bounds_observation<T, S: SlotStorage<T>>(
         producer.spsc_attached_at(view),
         claim.registry() == producer.spsc_registry(),
     ensures 0 <= claim.record().ticket < producer.spsc_ticket(),
-    opens_invariants [crate::queues::core::assembly::activation::bounded_slot_namespace()]
+    opens_invariants [producer.spsc_slot_namespace()]
 {
     producer.bind_arc();
     producer.expose_spsc_attached(view);

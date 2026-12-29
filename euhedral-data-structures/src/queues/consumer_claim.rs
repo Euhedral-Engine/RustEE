@@ -204,7 +204,12 @@ impl InvariantPredicate<ClaimKey, State> for ClaimPredicate {
             &&& points.get_timestamp(views.value()[ts]) matches Some(t) && t >= ts
         }
         &&& tip.value().0 <= latest
-        &&& !locked ==> tip.value() == (latest, Ghost(reader_release_entry(reader)))
+        &&& !locked ==> {
+            let entry = tip.value().1@;
+            &&& tip.value().0 == latest
+            &&& (entry.0, entry.1) == reader_release_entry(reader)
+            &&& entry.2 matches Some(end) ==> (writer matches Some(parked) && parked.value().writer()@.end == end)
+        }
         &&& min_pub == match tip.value().1@.1 {
             Some((p, _, _)) => Some(p),
             None => None,
@@ -508,7 +513,7 @@ impl QueueClaim {
             &&& (self.reader_role() || self.writer_role())
             &&& self.key@.4.is_none()
             &&& ClaimPredicate::inv(self.key@, state)
-            &&& state.0.1.1.0.value().1@ == (None::<ParkingMark>, None::<(int, bool, bool)>)
+            &&& state.0.1.1.0.value().1@ == (None::<ParkingMark>, None::<(int, bool, bool)>, None::<int>)
             &&& !state.1.0.0@.1 && state.1.0.0@.3.is_none()
             &&& state.0.0.hist().is_singleton(state.1.0.0@.0, (false, state.1.0.0@.2))
         }
@@ -687,7 +692,7 @@ impl QueueClaim {
         };
         let ghost monotonic = initial_reader.is_some();
         let tracked (Tracked(log), Tracked(tip), _, Tracked(views), _, _) =
-            ReleaseHistory::initialize_with(monotonic, at, Ghost(init_entry));
+            ReleaseHistory::initialize_with(monotonic, at, Ghost((init_entry.0, init_entry.1, None::<int>)));
         let tracked (checkout, access_token) =
             GhostVarAuth::new(if reserve && initial_reader.is_some() { Some((at, view@)) } else { None });
         let ghost key = (
@@ -864,7 +869,7 @@ impl QueueClaim {
                     Some((reader@.published, reader@.front_parked, reader@.front_parked || reader@.republished)),
                 );
                 let tracked (Tracked(log), Tracked(tip), _, Tracked(views), _, _) =
-                    ReleaseHistory::initialize_with(false, stamp, Ghost(init_entry));
+                    ReleaseHistory::initialize_with(false, stamp, Ghost((init_entry.0, init_entry.1, None::<int>)));
                 authority.update(&mut claim, (stamp, false, written, id, None, Some(reader@.published)));
                 enrolled.update(&mut enrollment, (id, None));
                 let ghost key = (prior_key.0, prior_key.1, prior_key.2, prior_key.3, None, prior_key.5, log.id(), prior_key.7, false);
@@ -990,7 +995,7 @@ impl QueueClaim {
                     Some((reader@.published, reader@.front_parked, reader@.front_parked || reader@.republished)),
                 );
                 let tracked (Tracked(log), Tracked(tip), _, Tracked(views), _, _) =
-                    ReleaseHistory::initialize_with(false, stamp, Ghost(init_entry));
+                    ReleaseHistory::initialize_with(false, stamp, Ghost((init_entry.0, init_entry.1, None::<int>)));
                 authority.update(&mut claim, (stamp, false, written, id, parking_id, Some(reader@.published)));
                 enrolled.update(&mut enrollment, (id, parking_id));
                 let ghost key = (prior_key.0, prior_key.1, prior_key.2, prior_key.3, Some((stamp, reader@.seen)), prior_key.5, log.id(), prior_key.7, false);
@@ -1418,6 +1423,8 @@ impl QueueClaim {
             out.0 ==> (out.6@ matches Some(read) && {
                 &&& read.instance_id() == self.release_history()
                 &&& read.element().0 == out.2@.0.load_timestamp
+                &&& read.element().1@.2 matches Some(end) ==> (out.4@ matches Some(lease)
+                    && lease.progress().writer()@.end == end)
                 &&& read.element().1@.0 matches Some(mark) ==> (out.3@ matches Some(lease)
                     && lease.parking_receipt() matches Some(kept) && kept.mark() == Some(mark))
                 &&& read.element().1@.1 matches Some((ticket, held, ready)) ==> (out.3@ matches Some(lease) && {
@@ -1519,6 +1526,8 @@ impl QueueClaim {
                 &&& read.instance_id() == self.release_history()
                 &&& read.element().0 == out.2@.0.load_timestamp
                 &&& (out.3@.is_some() ==> read.element().1@.1.is_some())
+                &&& read.element().1@.2 matches Some(end) ==> (out.4@ matches Some(lease)
+                    && lease.progress().writer()@.end == end)
                 &&& read.element().1@.0 matches Some(mark) ==> (out.3@ matches Some(lease)
                     && lease.parking_receipt() matches Some(kept) && kept.mark() == Some(mark))
                 &&& read.element().1@.1 matches Some((ticket, held, ready)) ==> (out.3@ matches Some(lease) && {
@@ -1650,6 +1659,13 @@ impl QueueClaim {
                 } else {
                     assert(result == Err(true));
                     assert(before.get(update.load_timestamp) == Some((true, update.load_message_view)));
+                    // A free release covered by the incoming view can lose only to a later holder.
+                    assert forall |ts: nat| #[trigger] views.value().contains_key(ts)
+                        && view_before.contains(views.value()[ts]) implies ts < update.load_timestamp by {
+                        points_before.get_timestamp_monotonic(view_before, views.value()[ts]);
+                        assert(ts <= update.load_timestamp);
+                        assert(before.get(ts) == Some((false, views.value()[ts])));
+                    };
                     if exclusive.is_some() {
                         assert(update.load_timestamp >= latest);
                         assert(update.load_timestamp == latest);
@@ -1853,6 +1869,8 @@ impl QueueClaim {
             released.1@.store() == released.0@, released.1@.history() == self.release_history(),
             released.1@.monotonic() == self.monotonic_reader(),
             released.1@.accounts_from(token@.5),
+            writer matches Some(lease) ==> released.1@.writer_end() == Some(lease.progress().writer()@.end),
+            writer.is_none() ==> released.1@.writer_end().is_none(),
             released.1@.parked() == ReaderLease::returned_mark(reader),
             released.1@.spsc_progress() == match reader {
                 Some(lease) => {
@@ -1910,7 +1928,12 @@ impl QueueClaim {
                 released = store;
                 let ghost prior = token@.5;
                 let ghost reader_id = token@.3;
-                let ghost release_entry = reader_release_entry(returned_reader);
+                let ghost reader_entry = reader_release_entry(returned_reader);
+                let ghost end = match &returned_writer {
+                    Some(parked) => Some(parked.value().writer()@.end),
+                    None => None,
+                };
+                let ghost release_entry = (reader_entry.0, reader_entry.1, end);
                 let ghost next_pub = match release_entry.1 {
                     Some((p, _, _)) => Some(p),
                     None => None,

@@ -143,6 +143,7 @@ fn growing_spsc_checkout_release_and_recheckout_resumes_cleanly() {
         proof_with! { Tracked(&mut view), Tracked(None) }
         queue.try_producer()
     };
+    proof_decl! { let tracked prior; let ghost prior_tail; let tracked handoff; }
     if first.is_some() {
         let mut producer = first.unwrap();
         proof_decl! {
@@ -157,7 +158,7 @@ fn growing_spsc_checkout_release_and_recheckout_resumes_cleanly() {
         let mut batch: Vec<u64> = Vec::new();
         batch.push(200);
         batch.push(200);
-        proof_decl! { let tracked r_batch; }
+        proof_decl! { let tracked mut r_batch; }
         let taken = {
             proof_with! { Tracked(&mut view) => Tracked(r_batch) }
             producer.fill(&mut batch)
@@ -169,6 +170,8 @@ fn growing_spsc_checkout_release_and_recheckout_resumes_cleanly() {
             assert(r_batch.contains_key(1) && r_batch[1].ticket() == t0 + 2 && r_batch[1].item() == 200u64);
             assert(producer.spsc_ticket() == t0 + 3);
             assert(producer.droppable(view@));
+            prior_tail = producer.spsc_ticket();
+            prior = Some(r_batch.tracked_remove(1));
         }
         // Release the producer handle (as Drop does) and re-acquire it from the same queue.
         proof_decl! { let ghost _rel_store; let tracked _rel_receipt; }
@@ -176,6 +179,12 @@ fn growing_spsc_checkout_release_and_recheckout_resumes_cleanly() {
             proof_with! { Tracked(&mut view) => (Ghost(_rel_store), Tracked(_rel_receipt)) }
             producer.release_claim();
         }
+        proof! {
+            assert(_rel_receipt.writer_end() == Some(prior_tail));
+            handoff = Some(_rel_receipt);
+        }
+    } else {
+        proof! { prior = None; prior_tail = 0int; handoff = None; }
     }
 
     let second = {
@@ -187,6 +196,19 @@ fn growing_spsc_checkout_release_and_recheckout_resumes_cleanly() {
         proof_decl! {
             producer.attach_spsc_from_queue(&queue, view@);
             let ghost t_next = producer.spsc_ticket();
+            let ghost direct = match &handoff {
+                Some(release) => producer.acquired_writer_from(release),
+                None => false,
+            };
+            if let Some(release) = &handoff {
+                producer.writer_handoff(release);
+                assert(direct ==> t_next == prior_tail);
+            }
+            if let Some(last) = &prior {
+                last.before_writer(&producer, create_open_invariant_credit(), view@);
+                assert(last.item() == 200u64 && last.ticket() == prior_tail - 1);
+                assert(t_next >= prior_tail);
+            }
             let tracked r_next;
         }
         let res = {
@@ -203,6 +225,9 @@ fn growing_spsc_checkout_release_and_recheckout_resumes_cleanly() {
         };
         proof! {
             assert(res == Ok(()) && r_next.unwrap().ticket() == t_next && r_next.unwrap().item() == 300u64);
+            assert(prior.is_some() ==> r_next.unwrap().ticket() >= prior_tail);
+            assert(direct ==> r_next.unwrap().ticket() == prior_tail);
+            assert(direct ==> more_receipts[1].ticket() == prior_tail + 2);
             assert(taken2 == 2 && more@.len() == 0);
             assert(more_receipts.contains_key(0) && more_receipts[0].ticket() == t_next + 1 && more_receipts[0].item() == 400u64);
             assert(more_receipts.contains_key(1) && more_receipts[1].ticket() == t_next + 2 && more_receipts[1].item() == 500u64);
@@ -819,8 +844,9 @@ fn consumer_peek_release_recheckout_and_poll_across_all_four_variants<T: Compact
 
 /// Replacing the writer drops its local receipt map. The source slot still
 /// identifies the second of two equal occurrences after successive refusals.
+/// A direct successor's first offer follows them both.
 #[verus_verify(spinoff_prover)]
-fn an_equal_valued_front_survives_writer_replacement_and_repeated_refusal(value: u64) {
+fn an_equal_valued_front_survives_writer_replacement_and_repeated_refusal(value: u64, later: u64) {
     proof_decl! {
         single_requires_exclusive_ownership();
         let tracked mut writer_view;
@@ -841,9 +867,10 @@ fn an_equal_valued_front_survives_writer_replacement_and_repeated_refusal(value:
     proof_decl! {
         assert(offered == 2);
         let ghost published = writer_view@;
+        let tracked release;
     }
     {
-        proof_with! { Tracked(&mut writer_view) => (_, _) }
+        proof_with! { Tracked(&mut writer_view) => (_, Tracked(release)) }
         writer.release_claim();
     }
     proof_decl! { let ghost released = writer_view@; }
@@ -851,11 +878,36 @@ fn an_equal_valued_front_survives_writer_replacement_and_repeated_refusal(value:
         proof_with! { Tracked(&mut writer_view), Tracked(None) }
         queue.try_producer()
     };
-    if let Some(next) = replacement.as_ref() {
-        proof! {
+    proof_decl! { let ghost direct; let tracked appended; let ghost acquired = writer_view@; }
+    if replacement.is_some() {
+        let mut next = replacement.unwrap();
+        proof_decl! {
+            assert(release.writer_end() == Some(2int));
+            next.writer_handoff(&release);
+            direct = next.acquired_writer_from(&release);
+            assert(direct ==> next.spsc_ticket() == 2);
+            let tracked publication;
             next.attach_spsc_from_queue(&queue, writer_view@);
             assert(next.spsc_registry() == source.spsc_registry());
             assert(next.enqueued_ticket(1).is_none());
+            offers.tracked_borrow(1).before_writer(&next, create_open_invariant_credit(), writer_view@);
+            assert(next.spsc_ticket() >= 2);
+        }
+        let accepted = {
+            proof_with! { Tracked(&mut writer_view) => Tracked(publication) }
+            next.offer(later)
+        };
+        proof! {
+            assert(accepted == Ok(()));
+            assert(publication.unwrap().ticket() >= 2);
+            assert(direct ==> publication.unwrap().ticket() == 2);
+            appended = publication;
+        }
+    } else {
+        proof! {
+            direct = false;
+            appended = None;
+            ThreadView::contains_refl(acquired);
         }
     }
     let mut sink = crate::spsc_consumer_client::RefusingSink::<u64> {
@@ -864,6 +916,11 @@ fn an_equal_valued_front_survives_writer_replacement_and_repeated_refusal(value:
         refusals: 0,
     };
     proof_decl! {
+        if let Some(ticket) = &appended {
+            assert(writer_view@.contains(ticket.published_view()));
+        }
+        let ghost sent = writer_view@;
+        ThreadView::contains_trans(sent, acquired, released);
         ThreadView::join_contains(reader_view@, writer_view@);
         let tracked mut view = reader_view.join(writer_view);
         source.spsc_attached_later(reader_view@, view@);
@@ -904,6 +961,7 @@ fn an_equal_valued_front_survives_writer_replacement_and_repeated_refusal(value:
         assert(front.ticket() == 1 && front.item() == value);
         assert(trace.refused.unwrap().1.contains(front.published_view()));
         let ghost full = sink;
+        let ghost first_return = view@;
         let tracked next_claims;
         let ghost next_trace;
         let ghost inspected;
@@ -921,6 +979,7 @@ fn an_equal_valued_front_survives_writer_replacement_and_repeated_refusal(value:
         assert(source.spsc_front_ready() && source.spsc_ticket() == 1);
         assert(inspected.inspected.len() == 1);
         let tracked deq;
+        let ghost retry = view@;
     }
     let popped = {
         proof_with! { Tracked(&mut view), Tracked(None) => (Tracked(deq), _, _, _, _) }
@@ -935,5 +994,31 @@ fn an_equal_valued_front_survives_writer_replacement_and_repeated_refusal(value:
         assert(inspected.inspected[0].1 == value);
         assert(next_trace.refused.unwrap().0 == value);
         assert(next_trace.refused.unwrap().1.contains(front.published_view()));
+    }
+    proof_decl! {
+        let ghost before = view@;
+        ThreadView::contains_trans(before, retry, first_return);
+        ThreadView::contains_trans(before, first_return, entry);
+        ThreadView::contains_trans(before, entry, sent);
+        let tracked third;
+        let tracked stopped;
+    }
+    let item = {
+        proof_with! { Tracked(&mut view), Tracked(None) => (Tracked(third), Tracked(stopped), _, _, _) }
+        source.poll()
+    };
+    proof! {
+        if direct {
+            let tracked ticket = appended.tracked_unwrap();
+            ThreadView::contains_trans(before, sent, ticket.published_view());
+            if item.is_none() {
+                stopped.tracked_unwrap().excludes_visible(&ticket, before);
+                assert(false);
+            }
+            let tracked last = third.tracked_unwrap();
+            last.agrees_with(&ticket);
+            assert(item == Some(later));
+            assert(last.ticket() == 2 && source.spsc_ticket() == 3);
+        }
     }
 }

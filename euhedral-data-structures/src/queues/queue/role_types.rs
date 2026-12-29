@@ -1047,6 +1047,31 @@ impl<T, P: Role, S: SlotStorage<T>> Producer<T, P, S> {
         queue.producer_binding_fact(other);
     }
 
+    /// The checkout carries the observation that transferred this writer.
+    pub closed spec fn writer_at_checkout(&self) -> bool {
+        self.carried() matches Some(right) &&
+            right.resumed_writer(&self.arc().role_fields().producer_flag(), self.carried_writer())
+    }
+
+    /// The successful comparison read this exact release of the producer role.
+    pub closed spec fn acquired_writer_from(&self, release: &FlagReleased) -> bool {
+        &&& release.history() == self.arc().role_fields().producer_flag().release_history()
+        &&& self.carried() matches Some(right) && right.stamp() == release.store().timestamp + 1
+    }
+
+    /// A direct successor starts at the released tail, including when the prior writer was idle.
+    pub proof fn writer_handoff(tracked &self, tracked release: &FlagReleased)
+        requires self.writer_at_checkout(), release.writer_end().is_some(),
+        ensures self.acquired_writer_from(release) ==> self.spsc_ticket() == release.writer_end().unwrap(),
+    {
+        if self.acquired_writer_from(release) {
+            self.bind_custody();
+            self.custody.borrow().tracked_borrow().received_writer_release(
+                &self.arc().role_fields().producer_flag(), self.carried_writer(), release,
+            );
+        }
+    }
+
     /// True when this producer handle carries an active enrolled SPSC writer ready at `view`.
     pub closed spec fn spsc_attached_at(&self, view: ThreadView) -> bool {
         &&& self.arc().spsc_attached()
