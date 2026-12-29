@@ -1,13 +1,23 @@
 # Proofs for euhedral-data-structures
 
-The [file manifest](../verus-files.toml) separates code checked by
-[Verus](https://github.com/verus-lang/verus) from trusted files whose
-contents require review. In a checked client the verifier checks the
-calls and the conclusions the client draws from their contracts. The
-[trust checks](../../docs/verus/trust-checks.md) check the file labels,
-digests and selected native call paths. The native object-pool adapters,
-standard lock operations and destructor dispatch are examples of
-operational code at this boundary.
+## Verification scope
+
+[Verus](https://github.com/verus-lang/verus) checks the active release
+implementations listed as proven in the [file manifest](../verus-files.toml)
+against their specifications. It also checks how verified callers use
+those contracts. For example, the bounded queue proofs cover reading the
+published front and releasing its slot for reuse. The mailbox proofs
+cover ownership of the value installed or removed by a swap. Each
+operation's proof applies under its stated conditions, including the
+[multi-producer counter limits](queues/counter-limits.md).
+
+Some contracts rely on trusted Rust code. Raw pointer conversion must
+preserve the allocation and ownership described by its contract. Standard
+locks must supply the exclusivity their contracts promise. Cleanup depends
+on native destructor dispatch and panic handling. The
+[trust checks](../../docs/verus/trust-checks.md) audit the proof boundary,
+including file labels, trusted file digests and selected native call
+paths. The native behavior behind these contracts requires review.
 
 ## Atomics
 
@@ -61,16 +71,13 @@ operational code at this boundary.
 - [TakeAllStack](sync/take-all.md)
 - [Waiters](sync/waiters.md)
 
-## Retained runtime and Miri coverage
+## Runtime coverage
 
-The native checks exercise public interfaces, auto-trait compatibility,
-allocation bounds and representative compiled operations. The
-[Miri selections](../../scripts/ci/miri-shards.json) exercise specific
-raw pointer, destruction and unwind paths. These include repeated peeks
-across a chunk link, a nested wait unwinding, cleanup of a rejected pool
-return and exclusive access after a poisoned lock. The allocation checks
-under Miri cover the indexed heap and size-class pool. Tests excluded
-by `cfg(not(miri))` run only in ordinary builds.
+Ordinary tests exercise compiled public interfaces, thread-safety bounds
+and allocation behavior.
+[Selected runtime checks](../../scripts/ci/miri-shards.json) exercise
+trusted code that handles raw pointers, synchronization, destruction and
+unwinding.
 
 ## Running the checks
 
