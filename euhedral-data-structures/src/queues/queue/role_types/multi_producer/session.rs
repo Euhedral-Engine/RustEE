@@ -1760,6 +1760,38 @@ impl<T, S: SlotStorage<T>> MpLiveSession<T, S> {
         }
     }
 
+    /// Independent fills can alternate their reservations. Each accepted
+    /// item occupies a distinct position, including equal items.
+    pub proof fn disjoint_fills(
+        tracked &self, tracked credit: OpenInvariantCredit,
+        tracked left: &mut MpFillReceipt<T, S>, a: Seq<T>,
+        tracked right: &MpFillReceipt<T, S>, b: Seq<T>,
+    )
+        requires
+            forall |i: int| 0 <= i < a.len() ==>
+                #[trigger] self.published_fill_at(old(left), i, a[i]),
+            forall |j: int| 0 <= j < b.len() ==>
+                #[trigger] self.published_fill_at(right, j, b[j]),
+        ensures
+            *final(left) == *old(left),
+            forall |i: int, j: int| 0 <= i < a.len() && 0 <= j < b.len() ==>
+                #[trigger] old(left).slot_position(i) != #[trigger] right.slot_position(j),
+        opens_invariants [self.namespace()]
+    {
+        if exists |i: int, j: int| 0 <= i < a.len() && 0 <= j < b.len()
+            && #[trigger] left.slot_position(i) == #[trigger] right.slot_position(j)
+        {
+            let (i, j) = choose |i: int, j: int| 0 <= i < a.len() && 0 <= j < b.len()
+                && #[trigger] left.slot_position(i) == #[trigger] right.slot_position(j);
+            assert(self.published_fill_at(left, i, a[i]));
+            assert(self.published_fill_at(right, j, b[j]));
+            let tracked from_left = left.pos_toks.tracked_remove(i);
+            let tracked from_right = right.pos_toks.tracked_borrow(j);
+            distinct_pub_positions(self.shared.borrow(), credit, from_left, from_right);
+            assert(false);
+        }
+    }
+
     /// Authenticates that any two offer receipts naming the same logical slot position agree on the published item.
     pub proof fn published_item_unique(
         tracked &self,

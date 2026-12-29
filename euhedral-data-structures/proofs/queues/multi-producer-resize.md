@@ -311,6 +311,15 @@ ticket wraps, and chunk resizes.
     An ordered handoff places the offer first or last. Without a handoff
     the position follows from the successful reservations. The vector's
     byte size leaves enough counter credit for these two calls.
+  - A [second caller](../../tests/unit/mpmc_consumer_client.rs) gives
+    each producer a separate vector of 64-bit values. They start with
+    independent views. Each fill accepts its entire vector. Its positions
+    increase and are disjoint from those of the other fill. Their combined
+    length bounds every position, so the two fills cover the entire
+    prefix. A reserved consumer that acquires both publications drains
+    exactly that prefix. Each input appears at its own position, including
+    equal values. The two vectors need no fixed order relative to each
+    other.
   - [mp_live.rs](../../tests/unit/queues/core/mp_live.rs) checks generic
     `<T, S: SlotStorage<T>>` unbounded `offer`/`fill` growth with a peer
     observer, bounded refusal with suffix and capacity preservation, a paused
