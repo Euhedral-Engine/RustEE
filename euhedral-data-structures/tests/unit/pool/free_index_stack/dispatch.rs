@@ -65,7 +65,7 @@ pub(super) fn index_return(stack: &FreeIndexStack, idx: u32) -> Result<bool, u64
     let head = padded_get(&stack.head);
     proof_decl! {
         let tracked (link, actor, raw) = reserved.0.tracked_unwrap();
-        let tracked (launched, ready) = invocation.authorize_push(calls, actor, idx);
+        let tracked (launched, ready, _) = invocation.authorize_push(calls, actor, idx);
         let tracked input = (link, ready, raw);
         let tracked mut roster_access = access.take_roster();
         let tracked pushed;
