@@ -15,6 +15,7 @@ use vstd::cell::CellId;
 use vstd::prelude::*;
 use vstd::tokens::InstanceId;
 
+use super::super::banks::selectors;
 use super::super::encoding::Encoding;
 use super::super::gate::HeadIdentity;
 use super::super::tagged::{in_range, tag};
@@ -41,6 +42,7 @@ pub ghost struct HeadMark {
     pub word: u64,
     pub generation: Option<nat>,
     pub revision: nat,
+    pub publication: Option<selectors::Publication>,
     pub retirement: Option<(u32, nat)>,
     pub successor: Option<LinkPublication>,
     pub cohort_view: Option<ThreadView>,
@@ -163,7 +165,7 @@ pub(in crate::pool::banked_lifo) open spec fn valid(
 }
 
 pub(in crate::pool::banked_lifo) open spec fn initial(word: u64, at: nat, successor: Option<LinkPublication>) -> TagHistory {
-    let mark = HeadMark { word, generation: Some(0), revision: at, retirement: None, successor, cohort_view: None };
+    let mark = HeadMark { word, generation: Some(0), revision: at, publication: None, retirement: None, successor, cohort_view: None };
     TagHistory {
         marks: Map::empty().insert(at, mark),
         issued: Map::empty().insert(active_key(mark), at),
@@ -531,6 +533,7 @@ impl HeadInit {
         &&& self.chain.valid(self.directory, self.point.hist().thread_view(self.time))
         &&& top(self.chain.order) == self.word as u32
         &&& self.chain.top_publication() == self.ledger.value().marks[self.time].successor
+        &&& self.ledger.value().marks[self.time].publication.is_none()
         &&& valid(self.ledger.value(), self.point.hist(), self.time, ((Some(0), None), (None, None)))
     }
 
@@ -786,6 +789,10 @@ impl TaggedMutation {
         &&& new.0 == old.0 + 1
         &&& old.1.revision <= old.0
         &&& new.1.revision == new.0
+        &&& selectors::authentic(new.1, loc)
+        &&& new.1.publication.is_some()
+        &&& new.1.publication.unwrap() == (new.1.publication.unwrap().0, self.before, self.after,
+            self.event, self.entered, self.exited)
         &&& self.before.hist().is_max_timestamp(old.0)
         &&& self.after.hist().is_max_timestamp(new.0)
         &&& update_success(self.before, self.after, self.entered, self.exited, old.1.word, new.1.word,
