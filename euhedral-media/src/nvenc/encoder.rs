@@ -52,6 +52,9 @@ use super::session::{
 #[cfg(feature = "fake")]
 std::thread_local! {
     static FAIL_NEXT_ENCODE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static LOSE_DEVICE_ON_STAGING_QUERY_AFTER: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    static SIMULATED_DEVICE_LOSS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static LOSE_DEVICE_ON_UNMAP_AFTER: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
     static FAIL_UNMAP_AFTER: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
 }
 
@@ -121,7 +124,7 @@ struct InputUnmapGuard<'a> {
 }
 
 impl<'a> InputUnmapGuard<'a> {
-    /// Leaves the input mapped; the caller unmaps it later with [`unmap_input`].
+    /// Leaves the input mapped; the caller unmaps it later with [`MappedInput::unmap`].
     fn keep(mut self) -> *mut c_void {
         self.unmapped = true;
         self.mapped
@@ -152,9 +155,64 @@ struct MappedInput(*mut c_void);
 // and on the lane that mapped it.
 unsafe impl Send for MappedInput {}
 
+impl MappedInput {
+    fn unmap(
+        &self,
+        session: &NvencSessionInner,
+        elapsed_ns: &mut Option<u64>,
+    ) -> Result<(), MediaError> {
+        if session.is_poisoned() || simulated_device_lost() {
+            return Err(device_lost());
+        }
+        #[cfg(feature = "fake")]
+        {
+            if let Some(remaining) = LOSE_DEVICE_ON_UNMAP_AFTER.get() {
+                LOSE_DEVICE_ON_UNMAP_AFTER.set(remaining.checked_sub(1));
+                if remaining == 0 {
+                    SIMULATED_DEVICE_LOSS.set(true);
+                    return Err(device_lost());
+                }
+            }
+            if let Some(remaining) = FAIL_UNMAP_AFTER.get() {
+                FAIL_UNMAP_AFTER.set(remaining.checked_sub(1));
+                if remaining == 0 {
+                    return Err(MediaError::Driver {
+                        call: "nvEncUnmapInputResource",
+                        code: super::ffi::NV_ENC_ERR_INVALID_PTR,
+                        message: "injected input unmap failure".into(),
+                    });
+                }
+            }
+        }
+        let started = Instant::now();
+        #[allow(unsafe_code)]
+        // SAFETY: A live mapping of this session, with no outstanding encoder reads and the CUDA context current.
+        let status = unsafe { (session.nvenc.fns.unmap_input_resource)(session.encoder, self.0) };
+        *elapsed_ns = Some(duration_to_ns(started.elapsed()));
+        check_nvenc(
+            &session.nvenc,
+            &session.gpu,
+            session.encoder,
+            "nvEncUnmapInputResource",
+            status,
+        )
+    }
+}
+
+fn simulated_device_lost() -> bool {
+    #[cfg(feature = "fake")]
+    return SIMULATED_DEVICE_LOSS.get();
+    #[cfg(not(feature = "fake"))]
+    false
+}
+
+fn device_lost() -> MediaError {
+    MediaError::DeviceLost("NVENC GPU context is poisoned or declared dead".into())
+}
+
 /// A submitted input stays mapped until its bitstream is locked.
 struct PendingInput {
-    tag: u64,
+    tag: Option<u64>,
     pts: Timestamp,
     /// Registered surface slot the input reads, if any.
     surface_slot: Option<u32>,
@@ -231,6 +289,29 @@ impl NvencEncoder {
     #[doc(hidden)]
     pub fn fail_unmap_after_for_tests(calls: usize) {
         FAIL_UNMAP_AFTER.set(Some(calls));
+    }
+
+    /// Simulates a lost device during retirement after the given number of unmap calls.
+    #[cfg(feature = "fake")]
+    #[doc(hidden)]
+    pub fn lose_device_on_unmap_after_for_tests(calls: usize) {
+        LOSE_DEVICE_ON_UNMAP_AFTER.set(Some(calls));
+    }
+
+    /// Simulates device loss after querying a staging marker, following the given prior queries.
+    #[cfg(feature = "fake")]
+    #[doc(hidden)]
+    pub fn lose_device_on_staging_query_after_for_tests(queries: usize) {
+        LOSE_DEVICE_ON_STAGING_QUERY_AFTER.set(Some(queries));
+    }
+
+    /// Clears simulated loss so a test can release the real driver resources safely.
+    #[cfg(feature = "fake")]
+    #[doc(hidden)]
+    pub fn clear_simulated_device_loss_for_tests() {
+        SIMULATED_DEVICE_LOSS.set(false);
+        LOSE_DEVICE_ON_UNMAP_AFTER.set(None);
+        LOSE_DEVICE_ON_STAGING_QUERY_AFTER.set(None);
     }
 
     /// Injects a picture refusal after mapping on the calling thread.
@@ -357,11 +438,13 @@ impl NvencEncoder {
         self.registered_slots.len()
     }
 
-    /// Returns the number of submitted inputs whose lane retirement marker has not been drained
-    /// yet by [`poll_input_consumed`](Self::poll_input_consumed).
+    /// Returns the number of accepted inputs whose consumption has not yet been reported.
     #[inline]
     pub fn pending_input_count(&self) -> usize {
-        self.pending_inputs.len()
+        self.pending_inputs
+            .iter()
+            .filter(|entry| entry.tag.is_some())
+            .count()
     }
 
     /// Registers external CUDA pitched surfaces for zero-copy
@@ -607,6 +690,7 @@ impl NvencEncoder {
     /// Polls input consumption and returns any driver failure encountered during cleanup.
     ///
     /// Successfully released inputs are appended to `out` even when a later release fails.
+    /// Returns [`MediaError::DeviceLost`] after device loss, leaving unfinished inputs pending.
     pub fn try_poll_input_consumed(
         &mut self,
         out: &mut Vec<(u64, Instant)>,
@@ -622,31 +706,33 @@ impl NvencEncoder {
     ) -> Result<usize, MediaError> {
         self.drain_lock_timings();
         let result = self.retire_inputs(false);
-        let before = self.pending_inputs.len();
+        let before = out.len();
         self.pending_inputs.retain(|entry| {
             if entry.mapped.is_some() {
                 return true;
             }
-            out.push((entry.tag, now));
+            if let Some(tag) = entry.tag {
+                out.push((tag, now));
+            }
             false
         });
-        result.map(|()| before - self.pending_inputs.len())
+        result.map(|()| out.len() - before)
     }
 
     fn retire_inputs(&mut self, end_of_stream: bool) -> Result<(), MediaError> {
+        self.check_alive()?;
         let Some(session) = &self.session else {
             return Ok(());
         };
-        let poisoned = self.is_poisoned();
         let lanes = &self.lanes;
         let mut ready = self
             .pending_inputs
             .iter_mut()
             .filter(|entry| {
-                if entry.mapped.is_none() {
+                if session.is_poisoned() || simulated_device_lost() || entry.mapped.is_none() {
                     return false;
                 }
-                if poisoned || end_of_stream {
+                if end_of_stream {
                     return true;
                 }
                 let locked = entry.output_seen
@@ -659,18 +745,14 @@ impl NvencEncoder {
                 locked && entry.marker.is_none_or(|marker| lanes.reached(marker))
             })
             .peekable();
-        if ready.peek().is_none() {
-            self.reap_host_staging();
-            return Ok(());
+        let has_ready_input = ready.peek().is_some();
+        if session.is_poisoned() || simulated_device_lost() {
+            return Err(device_lost());
+        }
+        if !has_ready_input {
+            return self.reap_host_staging();
         }
         let staging_held = &mut self.host_staging_held;
-        if poisoned {
-            for entry in ready {
-                entry.retire(staging_held);
-            }
-            return Ok(());
-        }
-
         let threshold = self.config.slow_driver_call_threshold_ns;
         let stats = &mut self.driver_stats.unmap_input;
         let mut unmap_result = Ok(());
@@ -678,33 +760,11 @@ impl NvencEncoder {
             .submit(|_| {
                 for entry in ready {
                     let mapped = entry.mapped.as_ref().expect("ready input is still mapped");
-                    #[cfg(feature = "fake")]
-                    if let Some(remaining) = FAIL_UNMAP_AFTER.get() {
-                        FAIL_UNMAP_AFTER.set(remaining.checked_sub(1));
-                        if remaining == 0 {
-                            unmap_result = Err(MediaError::Driver {
-                                call: "nvEncUnmapInputResource",
-                                code: super::ffi::NV_ENC_ERR_INVALID_PTR,
-                                message: "injected input unmap failure".into(),
-                            });
-                            break;
-                        }
+                    let mut elapsed_ns = None;
+                    unmap_result = mapped.unmap(session, &mut elapsed_ns);
+                    if let Some(ns) = elapsed_ns {
+                        stats.record(ns, threshold);
                     }
-                    let started = Instant::now();
-                    #[allow(unsafe_code)]
-                    // SAFETY: The session and mapping are live, and lock or synchronous EOS
-                    // established that the driver finished reading the input.
-                    let status = unsafe {
-                        (session.nvenc.fns.unmap_input_resource)(session.encoder, mapped.0)
-                    };
-                    stats.record_duration(started.elapsed(), threshold);
-                    unmap_result = check_nvenc(
-                        &session.nvenc,
-                        &session.gpu,
-                        session.encoder,
-                        "nvEncUnmapInputResource",
-                        status,
-                    );
                     if unmap_result.is_err() {
                         break;
                     }
@@ -713,13 +773,14 @@ impl NvencEncoder {
                 Ok(())
             })
             .map_err(|err| gpu_error_to_media(&self.gpu, err))?;
-        self.reap_host_staging();
-        unmap_result
+        unmap_result?;
+        self.reap_host_staging()
     }
 
     #[inline]
     fn is_poisoned(&self) -> bool {
-        self.gpu.poisoned().is_some()
+        simulated_device_lost()
+            || self.gpu.poisoned().is_some()
             || self.gpu.device().failure_domain().is_dead()
             || self.lanes.is_dead()
     }
@@ -727,46 +788,57 @@ impl NvencEncoder {
     #[inline]
     fn check_alive(&self) -> Result<(), MediaError> {
         if self.is_poisoned() {
-            return Err(MediaError::DeviceLost(
-                "NVENC GPU context is poisoned or declared dead".into(),
-            ));
+            return Err(device_lost());
         }
         Ok(())
     }
 
-    fn reap_host_staging(&mut self) {
-        let poisoned = self.is_poisoned();
-        for (slot_marker, held) in self
-            .host_staging_markers
-            .iter_mut()
-            .zip(&self.host_staging_held)
-        {
-            if let Some(marker) = *slot_marker
-                && !*held
-                && (poisoned || self.lanes.reached(marker) || self.lanes.is_dead())
-            {
-                *slot_marker = None;
+    fn reap_host_staging(&mut self) -> Result<(), MediaError> {
+        self.check_alive()?;
+        for slot in 0..self.host_staging_markers.len() {
+            let Some(marker) = self.host_staging_markers[slot] else {
+                continue;
+            };
+            if self.host_staging_held[slot] {
+                continue;
+            }
+            self.check_alive()?;
+            let complete = self.lanes.reached(marker);
+            #[cfg(feature = "fake")]
+            if let Some(remaining) = LOSE_DEVICE_ON_STAGING_QUERY_AFTER.get() {
+                LOSE_DEVICE_ON_STAGING_QUERY_AFTER.set(remaining.checked_sub(1));
+                if remaining == 0 {
+                    SIMULATED_DEVICE_LOSS.set(true);
+                }
+            }
+            self.check_alive()?;
+            if complete {
+                self.host_staging_markers[slot] = None;
             }
         }
+        Ok(())
     }
 
-    fn has_unretired_lane_work(&mut self) -> bool {
-        self.reap_host_staging();
-        if let Some(marker) = self.last_lane_marker
-            && (self.lanes.reached(marker) || self.lanes.is_dead())
-        {
-            self.last_lane_marker = None;
+    fn has_unretired_lane_work(&mut self) -> Result<bool, MediaError> {
+        self.reap_host_staging()?;
+        if let Some(marker) = self.last_lane_marker {
+            self.check_alive()?;
+            let complete = self.lanes.reached(marker);
+            self.check_alive()?;
+            if complete {
+                self.last_lane_marker = None;
+            }
         }
-        !self.pending_inputs.is_empty()
+        Ok(!self.pending_inputs.is_empty()
             || self.host_staging_markers.iter().any(Option::is_some)
             || self.host_staging_held.iter().any(|held| *held)
-            || self.last_lane_marker.is_some()
+            || self.last_lane_marker.is_some())
     }
 
     /// Cold teardown/re-registration backstop: synchronizes `self.lane`'s CUDA stream when input
     /// copies or reads are still in flight on a healthy device.
     fn sync_lane_if_in_flight(&mut self) -> Result<(), MediaError> {
-        if self.is_poisoned() || !self.has_unretired_lane_work() {
+        if !self.has_unretired_lane_work()? {
             return Ok(());
         }
         let gpu = Arc::clone(&self.gpu);
@@ -829,7 +901,7 @@ impl NvencEncoder {
             self.last_lane_marker = Some(marker);
         }
         self.pending_inputs.push_back(PendingInput {
-            tag: meta.tag,
+            tag: Some(meta.tag),
             pts: meta.pts,
             surface_slot,
             marker,
@@ -841,6 +913,29 @@ impl NvencEncoder {
         });
     }
 
+    fn track_refused_mapping(
+        &mut self,
+        mapped: MappedInput,
+        surface_slot: Option<u32>,
+        staging: Option<usize>,
+        marker: Option<Marker>,
+    ) {
+        if let Some(slot) = staging {
+            self.host_staging_held[slot] = true;
+        }
+        self.pending_inputs.push_back(PendingInput {
+            tag: None,
+            pts: Timestamp(0),
+            surface_slot,
+            marker,
+            mapped: Some(mapped),
+            buffer_index: 0,
+            generation: 0,
+            staging,
+            output_seen: true,
+        });
+    }
+
     fn encode_mapped_picture(
         session: &NvencSessionInner,
         (registered, pitch): (*mut c_void, u32),
@@ -848,6 +943,7 @@ impl NvencEncoder {
         frame_idx: u32,
         meta: EncodeMeta,
         timings: &mut EncodeCallTimings,
+        refused_mapping: &mut Option<MappedInput>,
     ) -> Result<(EncodeStatus, MappedInput), MediaError> {
         let mut map = Box::new(NvencMapInputResource {
             version: NV_ENC_MAP_INPUT_RESOURCE_VER,
@@ -876,13 +972,9 @@ impl NvencEncoder {
         };
 
         #[cfg(feature = "fake")]
-        if FAIL_NEXT_ENCODE.replace(false) {
-            return Err(MediaError::Driver {
-                call: "nvEncEncodePicture",
-                code: super::ffi::NV_ENC_ERR_INVALID_PTR,
-                message: "injected picture refusal".into(),
-            });
-        }
+        let injected_refusal = FAIL_NEXT_ENCODE.replace(false);
+        #[cfg(not(feature = "fake"))]
+        let injected_refusal = false;
 
         let mut pic = Box::new(NvencPicParams {
             version: NV_ENC_PIC_PARAMS_VER,
@@ -907,7 +999,13 @@ impl NvencEncoder {
         #[allow(unsafe_code)]
         // SAFETY: `map.mapped_resource` is mapped and alive until `unmap_guard` runs,
         // `output_bitstream` is a live bitstream buffer of `session`, and context is current.
-        let status = unsafe { (session.nvenc.fns.encode_picture)(session.encoder, &mut *pic) };
+        let status = unsafe {
+            if injected_refusal {
+                super::ffi::NV_ENC_ERR_INVALID_PTR
+            } else {
+                (session.nvenc.fns.encode_picture)(session.encoder, &mut *pic)
+            }
+        };
         timings.encode_ns = Some(duration_to_ns(encode_started.elapsed()));
         let encode_outcome = if status == NV_ENC_SUCCESS {
             Ok(EncodeStatus::Queued)
@@ -924,7 +1022,34 @@ impl NvencEncoder {
             .expect_err("non-success status must return Err"))
         };
 
-        encode_outcome.map(|status| (status, MappedInput(unmap_guard.keep())))
+        let mapped = MappedInput(unmap_guard.keep());
+        let refusal = match encode_outcome {
+            Ok(status) => return Ok((status, mapped)),
+            Err(err) => err,
+        };
+        match mapped.unmap(session, &mut timings.unmap_ns) {
+            Ok(()) => Err(refusal),
+            Err(cleanup) => {
+                *refused_mapping = Some(mapped);
+                let message =
+                    format!("picture refused: {refusal}. Input cleanup failed: {cleanup}");
+                if matches!(refusal, MediaError::DeviceLost(_))
+                    || matches!(cleanup, MediaError::DeviceLost(_))
+                {
+                    Err(MediaError::DeviceLost(message))
+                } else {
+                    let code = match cleanup {
+                        MediaError::Driver { code, .. } => code,
+                        _ => super::ffi::NV_ENC_ERR_GENERIC,
+                    };
+                    Err(MediaError::Driver {
+                        call: "nvEncUnmapInputResource",
+                        code,
+                        message,
+                    })
+                }
+            }
+        }
     }
 }
 
@@ -1077,6 +1202,7 @@ impl VideoEncoder for NvencEncoder {
                 let mut call_timings = EncodeCallTimings::default();
 
                 let mut accepted = None;
+                let mut refused_mapping = None;
                 let submitted = self.lane.submit_marked_after(waits, |q| {
                     let raw = q.raw_stream().ok_or_else(|| {
                         GpuError::Invalid("CUDA lane did not provide a raw stream".into())
@@ -1089,6 +1215,7 @@ impl VideoEncoder for NvencEncoder {
                         frame_idx,
                         meta,
                         &mut call_timings,
+                        &mut refused_mapping,
                     ) {
                         Ok(done) => {
                             accepted = Some(done);
@@ -1101,6 +1228,9 @@ impl VideoEncoder for NvencEncoder {
                     }
                 });
                 self.record_encode_timings(call_timings);
+                if let Some(mapped) = refused_mapping {
+                    self.track_refused_mapping(mapped, Some(slot), None, None);
+                }
 
                 let marker = match submitted {
                     Ok(((), marker)) => Some(marker),
@@ -1177,7 +1307,9 @@ impl VideoEncoder for NvencEncoder {
                     ));
                 }
 
-                self.reap_host_staging();
+                if let Err(err) = self.reap_host_staging() {
+                    return Err((input, err));
+                }
                 let Some(staging_idx) = self
                     .host_staging_markers
                     .iter()
@@ -1195,6 +1327,7 @@ impl VideoEncoder for NvencEncoder {
                 let mut call_timings = EncodeCallTimings::default();
 
                 let mut accepted = None;
+                let mut refused_mapping = None;
                 let mut any_copy_enqueued = false;
                 let submitted = self.lane.submit_marked_after(&[], |q| {
                     let raw = q.raw_stream().ok_or_else(|| {
@@ -1225,13 +1358,17 @@ impl VideoEncoder for NvencEncoder {
                         frame_idx,
                         meta,
                         &mut call_timings,
+                        &mut refused_mapping,
                     ) {
                         Ok(done) => {
                             accepted = Some(done);
                             Ok(Ok(()))
                         }
                         Err(err) => {
-                            if any_copy_enqueued {
+                            if any_copy_enqueued && !matches!(err, MediaError::DeviceLost(_)) {
+                                if refused_mapping.is_some() {
+                                    nvenc_err = Some(err.clone());
+                                }
                                 return Ok(Err(err));
                             }
                             nvenc_err = Some(err);
@@ -1260,9 +1397,21 @@ impl VideoEncoder for NvencEncoder {
                     Ok((result, marker)) => {
                         self.host_staging_markers[staging_idx] = Some(marker);
                         self.last_lane_marker = Some(marker);
+                        if let Some(mapped) = refused_mapping {
+                            self.track_refused_mapping(
+                                mapped,
+                                None,
+                                Some(staging_idx),
+                                Some(marker),
+                            );
+                        }
                         Err((input, result.expect_err("NVENC refused the picture")))
                     }
                     Err(gpu_err) => {
+                        if let Some(mapped) = refused_mapping {
+                            // The unmarked staging copy remains held separately until reset.
+                            self.track_refused_mapping(mapped, None, None, None);
+                        }
                         let err =
                             nvenc_err.unwrap_or_else(|| gpu_error_to_media(&self.gpu, gpu_err));
                         if any_copy_enqueued {
@@ -1383,14 +1532,12 @@ impl NvencEncoder {
     /// Sends end of stream, which makes the encoder output every frame it holds.
     fn send_eos(&mut self) -> Result<(), MediaError> {
         self.drain_lock_timings();
-        self.reap_host_staging();
+        self.reap_host_staging()?;
         let Some(session) = self.session.clone() else {
             return Ok(());
         };
         if self.is_poisoned() {
-            return Err(MediaError::DeviceLost(
-                "NVENC GPU context is poisoned or declared dead".into(),
-            ));
+            return Err(device_lost());
         }
         let mut eos_encode_ns: Option<u64> = None;
         let mut eos_result = Ok(());

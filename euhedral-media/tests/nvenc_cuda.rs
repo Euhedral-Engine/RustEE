@@ -683,6 +683,262 @@ fn immediate_inputs_retire_only_after_their_own_bitstream_is_locked() {
 }
 
 #[test]
+fn refused_picture_keeps_its_mapping_after_a_failed_unmap() {
+    let Some(gpu) = open_gpu() else { return };
+    let lanes =
+        open_shared_lanes(&gpu, &[("nvenc-refused-map", StreamOptions::default())]).unwrap();
+    let Some(mut encoder) = open_test_nvenc(&gpu, &lanes.pool) else {
+        return;
+    };
+    encoder
+        .configure(&encode_config_test(VideoCodec::H264, 2))
+        .unwrap();
+    let meta = EncodeMeta {
+        tag: 31,
+        pts: Timestamp(123),
+        force_idr: true,
+    };
+    NvencEncoder::fail_next_encode_for_tests();
+    NvencEncoder::fail_unmap_after_for_tests(0);
+    let (input, refusal) = encoder.submit(immediate_host_input(), meta, 0).unwrap_err();
+    let message = refusal.to_string();
+    assert!(message.contains("nvEncEncodePicture"), "{message}");
+    assert!(message.contains("nvEncUnmapInputResource"), "{message}");
+    assert_eq!(encoder.pending_input_count(), 0);
+    assert_eq!(encoder.driver_stats().unmap_input.count, 0);
+
+    let lane = lanes.pool.lane(LaneId(0)).unwrap();
+    let issued = lane.issued();
+    wait_for("refused picture's staging copy completes", || {
+        lane.completed() == issued
+    });
+    let mut consumed = Vec::new();
+    assert_eq!(encoder.try_poll_input_consumed(&mut consumed).unwrap(), 0);
+    assert!(consumed.is_empty());
+    assert_eq!(encoder.pending_input_count(), 0);
+    assert_eq!(encoder.driver_stats().unmap_input.count, 1);
+
+    assert_eq!(
+        encoder.submit(input, meta, 0).unwrap(),
+        EncodeStatus::Queued
+    );
+    let mut bitstream = Vec::new();
+    encoder.locker().lock_bitstream(0, &mut bitstream).unwrap();
+    assert!(has_annex_b_start_code(&bitstream));
+    let issued = lane.issued();
+    wait_for("retried picture's staging marker completes", || {
+        lane.completed() == issued
+    });
+    assert_eq!(encoder.try_poll_input_consumed(&mut consumed).unwrap(), 1);
+    assert_eq!(consumed[0].0, 31);
+    assert_eq!(encoder.driver_stats().unmap_input.count, 2);
+}
+
+#[test]
+fn device_loss_reports_only_inputs_cleaned_before_the_failure() {
+    let Some(gpu) = open_gpu() else { return };
+    let lanes =
+        open_shared_lanes(&gpu, &[("nvenc-device-loss", StreamOptions::default())]).unwrap();
+    let Some(mut encoder) = open_test_nvenc(&gpu, &lanes.pool) else {
+        return;
+    };
+    encoder
+        .configure(&encode_config_test(VideoCodec::H264, 2))
+        .unwrap();
+    for buffer in 0..2 {
+        submit_immediate_input(&mut encoder, buffer, buffer as u64);
+    }
+    let locker = encoder.locker();
+    for buffer in 0..2 {
+        locker.lock_bitstream(buffer, &mut Vec::new()).unwrap();
+    }
+    let lane = lanes.pool.lane(LaneId(0)).unwrap();
+    let issued = lane.issued();
+    wait_for("input markers retire before simulated device loss", || {
+        lane.completed() == issued
+    });
+
+    NvencEncoder::lose_device_on_unmap_after_for_tests(1);
+    let mut consumed = Vec::new();
+    assert!(matches!(
+        encoder.try_poll_input_consumed(&mut consumed),
+        Err(MediaError::DeviceLost(_))
+    ));
+    assert_eq!(consumed.len(), 1);
+    assert_eq!(consumed[0].0, 0);
+    assert_eq!(encoder.pending_input_count(), 1);
+    assert_eq!(encoder.driver_stats().unmap_input.count, 1);
+    assert!(matches!(
+        encoder.try_poll_input_consumed(&mut consumed),
+        Err(MediaError::DeviceLost(_))
+    ));
+    assert_eq!(encoder.poll_input_consumed(&mut consumed), 0);
+    assert_eq!(consumed.len(), 1);
+    assert_eq!(encoder.pending_input_count(), 1);
+    assert_eq!(encoder.driver_stats().unmap_input.count, 1);
+
+    NvencEncoder::clear_simulated_device_loss_for_tests();
+    assert_eq!(encoder.try_poll_input_consumed(&mut consumed).unwrap(), 1);
+    assert_eq!(consumed[1].0, 1);
+}
+
+#[test]
+fn staging_marker_query_loss_stops_polling_and_host_submission() {
+    let Some(gpu) = open_gpu() else { return };
+    let lanes = open_shared_lanes(&gpu, &[("nvenc-query-loss", StreamOptions::default())]).unwrap();
+    let Some(mut encoder) = open_test_nvenc(&gpu, &lanes.pool) else {
+        return;
+    };
+    encoder
+        .configure(&encode_config_test(VideoCodec::H264, 2))
+        .unwrap();
+    submit_immediate_input(&mut encoder, 0, 31);
+    let meta = EncodeMeta {
+        tag: 32,
+        pts: Timestamp(200),
+        force_idr: false,
+    };
+    NvencEncoder::fail_next_encode_for_tests();
+    let (input, err) = encoder.submit(immediate_host_input(), meta, 1).unwrap_err();
+    assert!(matches!(
+        err,
+        MediaError::Driver {
+            call: "nvEncEncodePicture",
+            ..
+        }
+    ));
+    let maps = encoder.driver_stats().map_input.count;
+    let unmaps = encoder.driver_stats().unmap_input.count;
+    let mut consumed = Vec::new();
+
+    NvencEncoder::lose_device_on_staging_query_after_for_tests(0);
+    assert!(matches!(
+        encoder.try_poll_input_consumed(&mut consumed),
+        Err(MediaError::DeviceLost(_))
+    ));
+    assert!(consumed.is_empty());
+    assert_eq!(encoder.pending_input_count(), 1);
+    NvencEncoder::clear_simulated_device_loss_for_tests();
+
+    NvencEncoder::lose_device_on_staging_query_after_for_tests(0);
+    assert!(matches!(
+        encoder.submit(input, meta, 1),
+        Err((_, MediaError::DeviceLost(_)))
+    ));
+    assert_eq!(encoder.driver_stats().map_input.count, maps);
+    assert_eq!(encoder.driver_stats().unmap_input.count, unmaps);
+    NvencEncoder::clear_simulated_device_loss_for_tests();
+
+    encoder.locker().lock_bitstream(0, &mut Vec::new()).unwrap();
+    let lane = lanes.pool.lane(LaneId(0)).unwrap();
+    let issued = lane.issued();
+    wait_for("both staging markers become ready", || {
+        lane.completed() == issued
+    });
+    NvencEncoder::lose_device_on_staging_query_after_for_tests(1);
+    assert!(matches!(
+        encoder.try_poll_input_consumed(&mut consumed),
+        Err(MediaError::DeviceLost(_))
+    ));
+    assert_eq!(consumed.len(), 1);
+    assert_eq!(consumed[0].0, 31);
+    assert_eq!(encoder.pending_input_count(), 0);
+    assert_eq!(encoder.driver_stats().unmap_input.count, unmaps + 1);
+    NvencEncoder::clear_simulated_device_loss_for_tests();
+
+    assert_eq!(encoder.try_poll_input_consumed(&mut consumed).unwrap(), 0);
+    assert_eq!(consumed.len(), 1);
+}
+
+#[cfg(feature = "nvdec")]
+#[test]
+fn a_refused_registered_surface_stays_registered_until_failed_unmap_retries() {
+    let Some(gpu) = open_gpu() else { return };
+    let lanes =
+        open_shared_lanes(&gpu, &[("nvenc-refused-surface", StreamOptions::default())]).unwrap();
+    let pool = CudaSurfacePool::new(
+        Arc::clone(&gpu),
+        SurfacePoolSpec {
+            width: TEST_WIDTH,
+            height: TEST_HEIGHT,
+            pixel_format: PixelFormat::Nv12,
+            slots: 1,
+        },
+        CudaSurfaceMemoryMode::Pitched,
+    )
+    .unwrap();
+    let surface = pool.try_acquire().unwrap();
+    let Some(mut encoder) = open_test_nvenc(&gpu, &lanes.pool) else {
+        return;
+    };
+    encoder
+        .configure(&encode_config_test(VideoCodec::H264, 2))
+        .unwrap();
+    encoder.register_cuda_surface_pool(&pool).unwrap();
+    let lane = lanes.pool.lane(LaneId(0)).unwrap();
+    let marker = upload_solid_nv12_to_surface(&lanes.queues, lane, &surface, 150, 128, 128);
+    let meta = EncodeMeta {
+        tag: 50,
+        pts: Timestamp(123),
+        force_idr: true,
+    };
+
+    NvencEncoder::fail_next_encode_for_tests();
+    NvencEncoder::fail_unmap_after_for_tests(0);
+    let (returned, err) = encoder
+        .submit(
+            EncodeInput::RegisteredSurface {
+                slot: surface.slot,
+                wait_marker: Some(marker),
+            },
+            meta,
+            0,
+        )
+        .unwrap_err();
+    assert!(err.to_string().contains("nvEncEncodePicture"));
+    assert!(matches!(
+        err,
+        MediaError::Driver {
+            call: "nvEncUnmapInputResource",
+            ..
+        }
+    ));
+    assert!(matches!(
+        encoder.register_surfaces(&[]),
+        Err(MediaError::Busy)
+    ));
+    assert_eq!(encoder.registered_surface_count(), 1);
+
+    NvencEncoder::fail_unmap_after_for_tests(0);
+    let (returned, retry_err) = encoder.submit(returned, meta, 0).unwrap_err();
+    assert!(matches!(
+        retry_err,
+        MediaError::Driver {
+            call: "nvEncUnmapInputResource",
+            ..
+        }
+    ));
+    assert_eq!(encoder.driver_stats().map_input.count, 1);
+    let mut consumed = Vec::new();
+    assert_eq!(encoder.try_poll_input_consumed(&mut consumed).unwrap(), 0);
+    assert!(consumed.is_empty());
+
+    assert_eq!(
+        encoder.submit(returned, meta, 0).unwrap(),
+        EncodeStatus::Queued
+    );
+    encoder.locker().lock_bitstream(0, &mut Vec::new()).unwrap();
+    wait_for("retried registered surface is consumed", || {
+        encoder.try_poll_input_consumed(&mut consumed).unwrap() == 1
+    });
+    assert_eq!(consumed[0].0, 50);
+    encoder
+        .register_surfaces(&[])
+        .expect("unregister released surface");
+    assert_eq!(encoder.registered_surface_count(), 0);
+}
+
+#[test]
 fn host_copy_without_a_marker_requires_reset_before_reusing_staging() {
     let Some(gpu) = open_gpu() else { return };
     let lanes = open_shared_lanes(&gpu, &[("nvenc-copy-error", StreamOptions::default())])
