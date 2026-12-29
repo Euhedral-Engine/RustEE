@@ -347,10 +347,16 @@ fn graceful_completion_waits_for_accepted_chains_and_refuses_new_ones() {
 
     assert_eq!(refused(runner.run(2)), 2);
     assert_eq!(refused(runner.run_seeded(1, 3)), 3);
-    assert_eq!(refused(runner.run_on(1, 4)), 4);
+    assert!(matches!(
+        runner.run_on(1, 4),
+        Err(PartitionAdmissionError::AdmissionClosed(AdmissionClosed(4)))
+    ));
     assert_eq!(refused(runner.submit(5)), 5);
     assert_eq!(refused(runner.submit_seeded(1, 6)), 6);
-    assert_eq!(refused(runner.submit_on(1, 7)), 7);
+    assert!(matches!(
+        runner.submit_on(1, 7),
+        Err(PartitionAdmissionError::AdmissionClosed(AdmissionClosed(7)))
+    ));
     assert_eq!(
         runner.run(8).unwrap_err().to_string(),
         "pipeline admission is closed"
@@ -481,20 +487,33 @@ fn every_submission_mode_reaches_the_partitions() {
 }
 
 #[test]
-fn an_out_of_range_partition_panics_before_checking_out_a_chain() {
+fn an_out_of_range_partition_returns_the_input_without_admitting_a_chain() {
     let mut runner = PipelineRunner::with_partitions(
-        &PipelineFrame::<i32>::builder(),
+        &PipelineFrame::<Box<i32>>::builder(),
         drop,
         true,
         NonZeroUsize::new(3).unwrap(),
     );
-    let run = panic::catch_unwind(AssertUnwindSafe(|| runner.run_on(3, 0)));
-    let message = run.unwrap_err();
-    assert_eq!(
-        message.downcast_ref::<String>().unwrap(),
-        "partition 3 is out of range for 3 partitions"
-    );
-    assert!(panic::catch_unwind(AssertUnwindSafe(|| runner.submit_on(3, 0))).is_err());
+    let input = Box::new(19);
+    let ptr = std::ptr::from_ref(input.as_ref());
+    let Err(PartitionAdmissionError::InvalidPartition {
+        partition: 3,
+        partitions: 3,
+        input,
+    }) = runner.run_on(3, input)
+    else {
+        panic!("run must refuse a missing partition");
+    };
+    let Err(PartitionAdmissionError::InvalidPartition {
+        partition: usize::MAX,
+        partitions: 3,
+        input,
+    }) = runner.submit_on(usize::MAX, input)
+    else {
+        panic!("submission must refuse a missing partition");
+    };
+    assert_eq!(std::ptr::from_ref(input.as_ref()), ptr);
+    assert_eq!(*input, 19);
     runner.complete_gracefully();
     assert!(runner.is_complete());
 }

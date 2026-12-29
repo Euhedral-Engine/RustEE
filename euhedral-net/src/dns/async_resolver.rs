@@ -30,6 +30,7 @@ use super::{
 };
 use crate::error::{RefuseReason, Refused};
 use crate::station::{Drive, Station};
+use crate::timeouts::{Timeouts, Timer};
 
 const FAMILY_A_IDX: usize = 0;
 const FAMILY_AAAA_IDX: usize = 1;
@@ -272,6 +273,7 @@ struct SubQuery {
     server_idx: usize,
     attempt: u32,
     attempt_gen: u64,
+    timer: Option<Timer>,
     txid: u16,
     wire_query: Vec<u8>,
     attempt_deadline: Instant,
@@ -290,6 +292,7 @@ impl SubQuery {
             server_idx: 0,
             attempt: 0,
             attempt_gen: 0,
+            timer: None,
             txid: 0,
             wire_query: Vec::new(),
             attempt_deadline: now,
@@ -303,7 +306,10 @@ impl SubQuery {
     }
 
     /// Generation 0 is never armed, so a pending attempt timeout becomes stale.
-    fn cancel_timer(&mut self) {
+    fn cancel_timer(&mut self, station: &Station<DnsActor>) {
+        if let Some(timer) = self.timer.take() {
+            station.cancel(timer);
+        }
         self.attempt_gen = 0;
     }
 
@@ -328,6 +334,7 @@ struct InFlightQuery {
     actor: Weak<DnsActor>,
     then: Option<DnsContinuation>,
     subqueries: [Option<SubQuery>; 2],
+    timer_slots: usize,
     outcomes: [Option<SubQueryOutcome>; 2],
 }
 
@@ -352,7 +359,6 @@ impl InFlightQuery {
 impl Drop for InFlightQuery {
     fn drop(&mut self) {
         for sub in self.subqueries.iter_mut().flatten() {
-            sub.cancel_timer();
             sub.close_socket(None);
         }
         if let Some(then) = self.then.take()
@@ -369,6 +375,7 @@ struct DnsState {
     config_gen: u64,
     cache: DnsCache,
     active_queries: BTreeMap<u64, InFlightQuery>,
+    reserved_timer_slots: usize,
     txid_seed: u64,
     txid_counter: u64,
     attempt_gen_counter: u64,
@@ -535,6 +542,18 @@ impl DnsActor {
             return;
         }
 
+        let cfg = state.config.config();
+        let timer_slots = usize::from(pref.wants_v4()) + usize::from(pref.wants_v6());
+        let needed = state.reserved_timer_slots.checked_add(timer_slots);
+        let Some(total) = needed.filter(|&total| {
+            cfg.max_attempt_timers.is_none_or(|limit| total <= limit)
+                && self.station.reserve_timer_slots(total)
+        }) else {
+            let _ = self.station.emit(then(Err(DnsError::Io(io::Error::other(
+                "DNS timer capacity exhausted",
+            )))));
+            return;
+        };
         let subqueries = [
             pref.wants_v4().then(|| SubQuery::new(RecordType::A, now)),
             pref.wants_v6()
@@ -551,10 +570,12 @@ impl DnsActor {
             actor: Arc::downgrade(self),
             then: Some(then),
             subqueries,
+            timer_slots,
             outcomes: [None, None],
         };
         let query_id = req.query_id;
         state.active_queries.insert(query_id, query);
+        state.reserved_timer_slots = total;
 
         if pref.wants_v4() {
             self.start_udp_attempt(state, query_id, FAMILY_A_IDX);
@@ -585,7 +606,7 @@ impl DnsActor {
         let mut canceled_any_op = false;
         for family_idx in [FAMILY_A_IDX, FAMILY_AAAA_IDX] {
             if let Some(sub) = query.subqueries[family_idx].as_mut() {
-                sub.cancel_timer();
+                sub.cancel_timer(&self.station);
                 if let Some(op_id) = sub.active_op {
                     canceled_any_op = true;
                     if let Some(io) = io.as_deref() {
@@ -620,6 +641,7 @@ impl DnsActor {
         if sub.attempt_gen != attempt_gen {
             return;
         }
+        sub.timer = None;
         sub.timed_out_by_timer = true;
         if let Some(op_id) = sub.active_op
             && let Some(io) = io.as_deref()
@@ -730,17 +752,31 @@ impl DnsActor {
                 io.forget_socket(raw);
                 return;
             };
-            sub.cancel_timer();
+            sub.cancel_timer(&self.station);
             sub.close_socket(Some(&io));
             sub.txid = txid;
             sub.attempt_gen = attempt_gen;
             sub.attempt_deadline = attempt_deadline;
-            self.station
-                .arm(attempt_deadline, |_| DnsEvent::AttemptTimeout {
+            let Ok(timer) =
+                self.station
+                    .arm_reserved(attempt_deadline, |_| DnsEvent::AttemptTimeout {
+                        query_id,
+                        family_idx,
+                        attempt_gen,
+                    })
+            else {
+                io.forget_socket(raw);
+                self.finish_subquery(
+                    state,
                     query_id,
                     family_idx,
-                    attempt_gen,
-                });
+                    SubQueryOutcome::Error(DnsError::Io(io::Error::other(
+                        "DNS timer capacity exhausted",
+                    ))),
+                );
+                return;
+            };
+            sub.timer = Some(timer);
             sub.timed_out_by_timer = false;
             sub.wire_query = wire_query.clone();
             sub.socket = Some(sock);
@@ -1061,7 +1097,7 @@ impl DnsActor {
             let Some(sub) = query.subqueries[family_idx].as_mut() else {
                 return;
             };
-            sub.cancel_timer();
+            sub.cancel_timer(&self.station);
             sub.close_socket(io_arc.as_deref());
             (
                 cfg.servers[sub.server_idx],
@@ -1128,12 +1164,26 @@ impl DnsActor {
             };
             sub.attempt_gen = attempt_gen;
             sub.attempt_deadline = attempt_deadline;
-            self.station
-                .arm(attempt_deadline, |_| DnsEvent::AttemptTimeout {
+            let Ok(timer) =
+                self.station
+                    .arm_reserved(attempt_deadline, |_| DnsEvent::AttemptTimeout {
+                        query_id,
+                        family_idx,
+                        attempt_gen,
+                    })
+            else {
+                io.forget_socket(raw);
+                self.finish_subquery(
+                    state,
                     query_id,
                     family_idx,
-                    attempt_gen,
-                });
+                    SubQueryOutcome::Error(DnsError::Io(io::Error::other(
+                        "DNS timer capacity exhausted",
+                    ))),
+                );
+                return;
+            };
+            sub.timer = Some(timer);
             sub.timed_out_by_timer = false;
             sub.socket = Some(sock);
             sub.tcp_read_buf.clear();
@@ -1640,7 +1690,7 @@ impl DnsActor {
             let Some(sub) = query.subqueries[family_idx].as_mut() else {
                 return;
             };
-            sub.cancel_timer();
+            sub.cancel_timer(&self.station);
             sub.close_socket(io_arc.as_deref());
             sub.last_error = Some(err);
 
@@ -1688,7 +1738,7 @@ impl DnsActor {
         let io_arc = state.io.upgrade();
         if let Some(query) = state.active_queries.get_mut(&query_id) {
             if let Some(mut sub) = query.subqueries[family_idx].take() {
-                sub.cancel_timer();
+                sub.cancel_timer(&self.station);
                 sub.close_socket(io_arc.as_deref());
             }
             query.outcomes[family_idx] = Some(outcome);
@@ -1707,6 +1757,7 @@ impl DnsActor {
         let Some(mut query) = state.active_queries.remove(&query_id) else {
             return;
         };
+        state.reserved_timer_slots -= query.timer_slots;
 
         let result = if query.is_canceled() {
             Err(DnsError::Canceled)
@@ -1874,6 +1925,12 @@ impl AsyncDnsResolver {
     ) -> Result<Arc<DnsActor>, DnsConfigError> {
         let snapshot = DnsConfigSnapshot::new(config)?;
         let cfg = snapshot.config();
+        let mut timeouts = Timeouts::new();
+        if let Some(limit) = cfg.max_attempt_timers {
+            timeouts
+                .reserve_slots(limit)
+                .map_err(|_| DnsConfigError::TimerCapacity(limit))?;
+        }
         let cache = DnsCache::new(cfg.cache_capacity, cfg.min_ttl, cfg.max_ttl);
 
         let actor = Arc::new_cyclic(|me: &Weak<DnsActor>| {
@@ -1888,6 +1945,7 @@ impl AsyncDnsResolver {
                     config_gen: 1,
                     cache,
                     active_queries: BTreeMap::new(),
+                    reserved_timer_slots: 0,
                     txid_seed: mix(addr_seed ^ 0x517C_C1B7_2722_0A95),
                     txid_counter: 0,
                     attempt_gen_counter: 0,
@@ -1897,7 +1955,7 @@ impl AsyncDnsResolver {
                     completed: false,
                     stops: Vec::new(),
                 }),
-                station: Station::new(me.clone(), clock),
+                station: Station::with_timeouts(me.clone(), clock, timeouts),
             }
         });
         Ok(actor)

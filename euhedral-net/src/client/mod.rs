@@ -142,6 +142,8 @@ pub enum NetError {
     Canceled,
     /// Connection pool limits and pending waiter budget were exhausted.
     PoolExhausted,
+    /// Timer capacity could not be reserved before accepting the call.
+    TimerCapacity,
     /// Client was stopped before the call finished.
     ClientStopped,
 }
@@ -183,6 +185,7 @@ impl fmt::Display for NetError {
             Self::TimedOut(stage) => write!(f, "operation timed out during {stage:?}"),
             Self::Canceled => f.write_str("client call canceled"),
             Self::PoolExhausted => f.write_str("connection pool and waiter capacity exhausted"),
+            Self::TimerCapacity => f.write_str("client timer capacity exhausted"),
             Self::ClientStopped => f.write_str("HTTP client was stopped"),
         }
     }
@@ -234,6 +237,8 @@ pub enum ClientConfigError {
     /// A configured timeout (`connect_timeout`, `tls_handshake_timeout`, `read_timeout`, or
     /// `write_timeout`) was `Some(Duration::ZERO)`.
     ZeroTimeout(&'static str),
+    /// `read_timeout` exceeds the startup clock's instant range.
+    ReadTimeoutOutOfRange,
 }
 
 impl fmt::Display for ClientConfigError {
@@ -257,6 +262,7 @@ impl fmt::Display for ClientConfigError {
             Self::ZeroSourceQueueCapacity => {
                 f.write_str("ClientConfig.source_queue_capacity must be >= 1, got 0")
             }
+            Self::ReadTimeoutOutOfRange => f.write_str("read_timeout exceeds the clock range"),
             Self::ZeroTimeout(field) => {
                 write!(f, "ClientConfig.{field} must be non-zero when set, got 0s")
             }
@@ -292,6 +298,8 @@ pub struct ClientConfig<P: RetryPolicy = NoRetryPolicy> {
     pub redirect: RedirectConfig,
     /// Caller-supplied retry policy hook (default [`NoRetryPolicy`]).
     pub retry_policy: P,
+    /// Overall deadlines and delayed-retry slots reserved by admitted calls. `None` permits growth.
+    pub max_call_timers: Option<usize>,
     /// HTTP/1.1 response parser limits and trailer policy.
     pub h1: H1Limits,
     /// HTTP/2 client settings and flow-control bounds.
@@ -354,6 +362,7 @@ impl<P: RetryPolicy> ClientConfig<P> {
             pool: PoolConfig::default(),
             redirect: RedirectConfig::default(),
             retry_policy,
+            max_call_timers: None,
             h1: H1Limits::default(),
             #[cfg(feature = "http2")]
             h2: H2Config::default(),

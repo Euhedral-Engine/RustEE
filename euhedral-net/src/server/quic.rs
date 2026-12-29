@@ -50,7 +50,7 @@ use crate::proto::h3::frame::H3ErrorCode;
 use crate::proto::h3::{H3EndpointCore, H3EndpointEvent, H3Event, H3Role, H3Transmit};
 use crate::station::{ReadyQueue, WeakReadySink};
 use crate::stream_state::StateSlot;
-use crate::timeouts::Timeouts;
+use crate::timeouts::{Timeouts, Timer};
 use crate::tls::TlsServerConfig;
 
 use super::{HttpServerConfig, HttpServerCounters, StopBarrier, StopPolicy};
@@ -363,7 +363,7 @@ struct QuicState<H: HttpService> {
     pending_sends: BTreeMap<u64, PendingUdpSend>,
     next_send_id: u64,
     /// The deadline and generation of the armed endpoint timeout.
-    quic_timer: Option<(Instant, u64)>,
+    quic_timer: Option<(Instant, Timer)>,
     goaway_grace: Option<u64>,
     drain_limit: Option<u64>,
     streams: BTreeMap<(usize, u64), H3ActiveStream>,
@@ -497,6 +497,7 @@ impl<H: HttpService> QuicEndpointSource<H> {
             enable_ecn: true,
             enable_gro: true,
         };
+        let timeouts = Timeouts::with_capacity(3).map_err(io::Error::other)?;
         let (owned_sock, udp_caps) = io.udp_socket_bind(bind_addr, udp_opts)?;
         // Query bound ephemeral port safely without unsafe code.
         let std_udp: UdpSocket = owned_sock.into();
@@ -536,7 +537,7 @@ impl<H: HttpService> QuicEndpointSource<H> {
                     service: Some(service),
                     io: Arc::downgrade(io),
                     clock,
-                    timeouts: Timeouts::new(),
+                    timeouts,
                     counters,
                     control_rx: control_q.consumer(),
                     frame_control_rx: frame_control_q.consumer(),
@@ -899,16 +900,24 @@ impl<H: HttpService> QuicEndpointSource<H> {
 
     fn sync_endpoint_timer(&self, state: &mut QuicState<H>) {
         if state.closing_udp {
-            state.quic_timer = None;
+            Self::cancel_endpoint_timer(state);
             return;
         }
         match (state.core.next_timeout(), state.quic_timer) {
-            (None, _) => state.quic_timer = None,
+            (None, _) => Self::cancel_endpoint_timer(state),
             (Some(deadline), Some((armed, _))) if deadline >= armed => {}
             (Some(deadline), _) => {
-                let generation = state.timeouts.arm(deadline, QuicTimer::Endpoint).generation;
-                state.quic_timer = Some((deadline, generation));
+                Self::cancel_endpoint_timer(state);
+                let timer = state.timeouts.arm_reserved(deadline, QuicTimer::Endpoint);
+                debug_assert!(timer.is_ok(), "endpoint clock owns one reserved slot");
+                state.quic_timer = timer.ok().map(|timer| (deadline, timer));
             }
+        }
+    }
+
+    fn cancel_endpoint_timer(state: &mut QuicState<H>) {
+        if let Some((_, timer)) = state.quic_timer.take() {
+            state.timeouts.cancel(timer);
         }
     }
 
@@ -917,7 +926,9 @@ impl<H: HttpService> QuicEndpointSource<H> {
         while let Some(timer) = state.timeouts.pop_due(now) {
             match timer {
                 QuicTimer::Endpoint(generation)
-                    if state.quic_timer.is_some_and(|(_, live)| live == generation) =>
+                    if state
+                        .quic_timer
+                        .is_some_and(|(_, live)| live.generation == generation) =>
                 {
                     state.quic_timer = None;
                     let mut events = take(&mut state.events_scratch);
@@ -1919,8 +1930,13 @@ impl<H: HttpService> QuicEndpointSource<H> {
         if policy.goaway_rtt_grace.is_zero() {
             self.on_goaway_grace_expired(state);
         } else if state.core.active_connections() > 0 {
-            let at = now + policy.goaway_rtt_grace;
-            state.goaway_grace = Some(state.timeouts.arm(at, QuicTimer::GoAwayGrace).generation);
+            state.goaway_grace = now
+                .checked_add(policy.goaway_rtt_grace)
+                .and_then(|at| state.timeouts.arm_reserved(at, QuicTimer::GoAwayGrace).ok())
+                .map(|timer| timer.generation);
+            if state.goaway_grace.is_none() {
+                self.on_goaway_grace_expired(state);
+            }
         } else {
             state.goaway_phase2_sent = true;
             self.notify_intake_done();
@@ -1930,8 +1946,13 @@ impl<H: HttpService> QuicEndpointSource<H> {
             if limit.is_zero() {
                 self.on_escalate_now(state);
             } else if state.core.active_connections() > 0 {
-                let at = now + limit;
-                state.drain_limit = Some(state.timeouts.arm(at, QuicTimer::DrainLimit).generation);
+                state.drain_limit = now
+                    .checked_add(limit)
+                    .and_then(|at| state.timeouts.arm_reserved(at, QuicTimer::DrainLimit).ok())
+                    .map(|timer| timer.generation);
+                if state.drain_limit.is_none() {
+                    self.on_escalate_now(state);
+                }
             }
         }
     }
@@ -2013,7 +2034,7 @@ impl<H: HttpService> QuicEndpointSource<H> {
     fn begin_udp_close(&self, state: &mut QuicState<H>, cancel_sends: bool) {
         if !state.closing_udp {
             state.closing_udp = true;
-            state.quic_timer = None;
+            Self::cancel_endpoint_timer(state);
             if let Some(io) = state.io.upgrade()
                 && let Some(op_id) = state.recv_op
             {

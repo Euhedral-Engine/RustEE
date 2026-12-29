@@ -1,0 +1,145 @@
+// verus: proven
+use super::super::queue_utils::MAX_SIZE;
+use vstd::arithmetic::div_mod::lemma_small_div_converse;
+use vstd::arithmetic::power::pow;
+use vstd::arithmetic::power2::lemma_pow2_pos;
+use vstd::arithmetic::power2::lemma_pow2_strictly_increases;
+use vstd::arithmetic::power2::pow2;
+use vstd::bits::lemma_u64_low_bits_mask_is_mod;
+use vstd::bits::lemma_u64_pow2_no_overflow;
+use vstd::bits::lemma_u64_shl_is_mul;
+use vstd::bits::lemma_u64_shr_is_div;
+use vstd::bits::low_bits_mask;
+use vstd::prelude::*;
+use vstd::std_specs::bits::axiom_u64_leading_zeros;
+use vstd::std_specs::bits::u64_leading_zeros;
+
+verus! {
+
+pub open spec fn rounded_slots(requested: u64) -> nat {
+    if requested >= MAX_SIZE {
+        MAX_SIZE as nat
+    } else {
+        pow2((64 - u64_leading_zeros(((requested as int - 1) as u64))) as nat)
+    }
+}
+
+/// Exact rounding of a representable power of two.
+pub proof fn rounded_power_of_two(requested: u64, shift: nat)
+    requires shift <= 30, requested == pow2(shift),
+    ensures rounded_slots(requested) == requested,
+{
+    max_size_power();
+    lemma_pow2_pos(shift);
+    if shift < 30 {
+        lemma_pow2_strictly_increases(shift, 30);
+        let below = (requested as int - 1) as u64;
+        axiom_u64_leading_zeros(below);
+        let width = (64 - u64_leading_zeros(below)) as u32;
+        rounding_exponent(below, width);
+        if (width as nat) < shift {
+            lemma_pow2_strictly_increases(width as nat, shift);
+            assert(pow2(width as nat) <= below);
+        } else if (width as nat) > shift {
+            if shift < (width - 1) as nat {
+                lemma_pow2_strictly_increases(shift, (width - 1) as nat);
+            }
+            assert(pow2(shift) <= below);
+        }
+        assert(width == shift);
+    }
+}
+
+pub(in crate::queues) proof fn max_size_power()
+    ensures pow2(30) == MAX_SIZE, MAX_SIZE == 1073741824,
+{
+    assert(MAX_SIZE == 1073741824) by (compute);
+    reveal_with_fuel(pow, 31);
+}
+
+pub(in crate::queues) proof fn rounding_exponent(below: u64, width: u32)
+    requires
+        below < MAX_SIZE,
+        width == 64 - u64_leading_zeros(below),
+    ensures
+        width <= 30,
+        below < pow2(width as nat),
+        width > 0 ==> pow2((width - 1) as nat) <= below,
+{
+    axiom_u64_leading_zeros(below);
+    if below == 0 {
+        reveal(pow);
+    } else {
+        let top = (width - 1) as u64;
+        let high_bit = below >> top;
+        assert(high_bit & 1 != 0);
+        assert(high_bit != 0) by (bit_vector)
+            requires high_bit & 1 != 0;
+        lemma_u64_shr_is_div(below, top);
+        lemma_pow2_pos(top as nat);
+        assert(pow2(top as nat) <= below) by (nonlinear_arith)
+            requires 0 < pow2(top as nat), (below as nat) / pow2(top as nat) > 0,
+                below >= 0;
+        if width > 30 {
+            if top > 30 {
+                lemma_pow2_strictly_increases(30, top as nat);
+            }
+            max_size_power();
+            assert(false);
+        }
+        assert(below >> width as u64 == 0);
+        lemma_u64_shr_is_div(below, width as u64);
+        lemma_pow2_pos(width as nat);
+        lemma_small_div_converse(below as int, pow2(width as nat) as int);
+    }
+}
+
+pub(in crate::queues) proof fn rounding_value(below: u64, width: u32, rounded: u64)
+    requires
+        width <= 30,
+        below < pow2(width as nat),
+        width > 0 ==> pow2((width - 1) as nat) <= below,
+        rounded == 1u64 << width,
+    ensures
+        rounded == pow2(width as nat),
+        1 <= rounded <= MAX_SIZE,
+        below < rounded,
+        rounded == 1 || rounded / 2 <= below,
+{
+    max_size_power();
+    if width < 30 {
+        lemma_pow2_strictly_increases(width as nat, 30);
+    }
+    lemma_u64_shl_is_mul(1, width as u64);
+    if width == 0 {
+        reveal(pow);
+    } else {
+        vstd::arithmetic::power2::lemma_pow2_unfold(width as nat);
+    }
+}
+
+pub(in crate::queues) proof fn ring_slot(position: u64, mask: u64, shift: nat)
+    requires
+        shift <= 30,
+        mask as int == 2 * (pow2(shift) - 1),
+    ensures
+        (position & mask) >> 1 < pow2(shift),
+        ((position & mask) >> 1) as nat == (position as nat / 2) % pow2(shift),
+{
+    lemma_pow2_pos(shift);
+    let mask_slots = mask >> 1;
+    assert(mask_slots == mask / 2) by (bit_vector)
+        requires mask_slots == mask >> 1;
+    assert(mask_slots == low_bits_mask(shift));
+    assert((position & mask) >> 1 == (position >> 1) & mask_slots) by (bit_vector)
+        requires mask_slots == mask >> 1;
+    lemma_u64_pow2_no_overflow(shift);
+    lemma_u64_low_bits_mask_is_mod(position >> 1, shift);
+    assert(position >> 1 == position / 2) by (bit_vector);
+    let divisor = pow2(shift) as u64;
+    assert(((position & mask) >> 1) == (position >> 1) % divisor);
+    assert((position >> 1) as nat == (position as nat) / 2);
+    assert(((position >> 1) % divisor) as nat == ((position >> 1) as nat) % pow2(shift));
+}
+
+} // verus!

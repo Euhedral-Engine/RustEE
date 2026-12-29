@@ -472,3 +472,44 @@ fn sequential_odd_and_even_keys_distribute_across_all_buckets() {
         }
     }
 }
+
+#[test]
+fn iterator_follows_slot_order_after_a_wrapped_deletion() {
+    let mut map = U32SlotMap::with_max_entries(4).unwrap();
+    let wrapping = keys_for_bucket(&map, 7, 2, 0);
+    let home_zero = keys_for_bucket(&map, 0, 1, 0)[0];
+    let home_one = keys_for_bucket(&map, 1, 1, 0)[0];
+
+    for (key, value) in [
+        (wrapping[0], 10),
+        (home_zero, 20),
+        (wrapping[1], 30),
+        (home_one, 40),
+    ] {
+        assert_eq!(map.insert(key, value), Ok(None));
+    }
+    assert_eq!(
+        map.iter().collect::<Vec<_>>(),
+        [
+            (home_zero, 20),
+            (wrapping[1], 30),
+            (home_one, 40),
+            (wrapping[0], 10)
+        ]
+    );
+    assert_eq!(map.remove(wrapping[0]), Some(10));
+
+    let mut entries = (&map).into_iter();
+    assert_eq!(entries.size_hint(), (3, Some(3)));
+    assert_eq!(entries.next(), Some((home_zero, 20)));
+    assert_eq!(entries.size_hint(), (2, Some(2)));
+    assert_eq!(
+        entries.clone().collect::<Vec<_>>(),
+        [(home_one, 40), (wrapping[1], 30)]
+    );
+    assert_eq!(entries.next(), Some((home_one, 40)));
+    assert_eq!(entries.next(), Some((wrapping[1], 30)));
+    assert_eq!(entries.size_hint(), (0, Some(0)));
+    assert_eq!(entries.next(), None);
+    assert_eq!(entries.next(), None);
+}

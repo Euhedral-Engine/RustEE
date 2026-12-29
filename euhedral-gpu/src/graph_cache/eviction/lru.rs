@@ -62,19 +62,27 @@ impl<K> LruEviction<K> {
     pub fn is_empty(&self) -> bool {
         self.order.is_empty()
     }
-
-    fn ensure_slot(&mut self, slot: usize) {
-        if slot >= self.links.len() {
-            let new_len = slot + 1;
-            self.links.resize_with(new_len, ListLink::new);
-            self.present.resize(new_len, false);
-        }
-    }
 }
 
 impl<K> EvictionPolicy<K> for LruEviction<K> {
+    fn reserve_slots(&mut self, capacity: usize) -> Result<(), std::collections::TryReserveError> {
+        if capacity <= self.links.len() {
+            return Ok(());
+        }
+        self.links.try_reserve(capacity - self.links.len())?;
+        self.present.try_reserve(capacity - self.present.len())?;
+        self.links.resize_with(capacity, ListLink::new);
+        self.present.resize(capacity, false);
+        Ok(())
+    }
+
     fn on_insert(&mut self, slot: usize, _key: &K) {
-        self.ensure_slot(slot);
+        if slot >= isize::MAX as usize / size_of::<ListLink>() {
+            return;
+        }
+        if slot >= self.links.len() && self.reserve_slots(slot + 1).is_err() {
+            return;
+        }
         let linked = if self.links[slot].is_linked() {
             self.order.move_to_back(&mut self.links, slot, |l| l)
         } else {

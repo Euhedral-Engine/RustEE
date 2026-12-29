@@ -17,7 +17,7 @@ mod padded_slots;
 pub mod padding;
 pub mod thread_random;
 #[cfg(verus_keep_ghost)]
-mod verus;
+pub(crate) mod verus;
 
 pub use atomic_double::AtomicDouble;
 pub use closable_count::{ClosableCount, Leaving};

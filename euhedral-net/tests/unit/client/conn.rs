@@ -147,6 +147,7 @@ fn stale_idle_h1_dispatch_bounces_pre_wire_call_without_committing_bytes() {
         None,
         pool,
         Arc::clone(&stop_source),
+        crate::timeouts::Timeouts::new(),
     );
     let coord_rx = TestReceiver::new();
     Arc::clone(&coord).add_downstream(coord_rx.clone());
@@ -161,6 +162,7 @@ fn stale_idle_h1_dispatch_bounces_pre_wire_call_without_committing_bytes() {
         Arc::downgrade(&coord),
         Arc::clone(&stop_source),
         Arc::clone(&idle_stale),
+        Timeouts::with_capacity(1).unwrap(),
     );
     let conn_rx = TestReceiver::new();
     Arc::clone(&conn).add_downstream(conn_rx.clone());
@@ -228,6 +230,7 @@ fn h2_draining_dispatch_bounces_pre_wire_call_without_committing_bytes() {
         None,
         pool,
         Arc::clone(&stop_source),
+        crate::timeouts::Timeouts::new(),
     );
     let coord_rx = TestReceiver::new();
     Arc::clone(&coord).add_downstream(coord_rx.clone());
@@ -242,6 +245,7 @@ fn h2_draining_dispatch_bounces_pre_wire_call_without_committing_bytes() {
         Arc::downgrade(&coord),
         Arc::clone(&stop_source),
         idle_stale,
+        Timeouts::with_capacity(1).unwrap(),
     );
     let conn_rx = TestReceiver::new();
     Arc::clone(&conn).add_downstream(conn_rx.clone());
@@ -297,6 +301,7 @@ fn late_dispatch_after_exit_notified_bounces_before_finish() {
         None,
         pool,
         Arc::clone(&stop_source),
+        crate::timeouts::Timeouts::new(),
     );
     let coord_rx = TestReceiver::new();
     Arc::clone(&coord).add_downstream(coord_rx.clone());
@@ -311,6 +316,7 @@ fn late_dispatch_after_exit_notified_bounces_before_finish() {
         Arc::downgrade(&coord),
         Arc::clone(&stop_source),
         idle_stale,
+        Timeouts::with_capacity(1).unwrap(),
     );
     let conn_rx = TestReceiver::new();
     Arc::clone(&conn).add_downstream(conn_rx.clone());
@@ -374,6 +380,26 @@ fn late_dispatch_after_exit_notified_bounces_before_finish() {
 }
 
 #[cfg(feature = "http2")]
+pub(crate) fn finish_h2_handshake<P: RetryPolicy>(
+    source: &Arc<ClientConnSource<P>>,
+    call: CallState,
+) {
+    let mut state = source.state.enter();
+    state.connecting = Some(ConnectingCall {
+        call,
+        #[cfg(feature = "tls")]
+        sni_host: String::new(),
+        use_tls: false,
+        alpn_pref: AlpnPreference::Http2Only,
+    });
+    source.activate_connected_tcp(&mut state, true);
+    assert!(
+        state.abort_now,
+        "the unavailable socket must refuse the first send"
+    );
+}
+
+#[cfg(feature = "http2")]
 #[test]
 fn h2_open_stream_max_concurrent_bounces_without_retiring_and_closed_retires() {
     use crate::proto::h2::H2Event;
@@ -391,6 +417,7 @@ fn h2_open_stream_max_concurrent_bounces_without_retiring_and_closed_retires() {
         None,
         pool,
         Arc::clone(&stop_source),
+        crate::timeouts::Timeouts::new(),
     );
     let coord_rx = TestReceiver::new();
     Arc::clone(&coord).add_downstream(coord_rx.clone());
@@ -405,6 +432,7 @@ fn h2_open_stream_max_concurrent_bounces_without_retiring_and_closed_retires() {
         Arc::downgrade(&coord),
         Arc::clone(&stop_source),
         idle_stale,
+        Timeouts::with_capacity(1).unwrap(),
     );
     let conn_rx = TestReceiver::new();
     Arc::clone(&conn).add_downstream(conn_rx.clone());
@@ -510,6 +538,7 @@ fn coalesced_tls_close_notify_prevents_h1_pooling_and_closes_gracefully() {
         Weak::new(),
         Arc::clone(&stop_source),
         idle_stale,
+        Timeouts::with_capacity(1).unwrap(),
     );
     let conn_rx = TestReceiver::new();
     Arc::clone(&conn).add_downstream(conn_rx.clone());
@@ -719,6 +748,7 @@ fn h2_abort_conn_calls_derives_receive_stage_per_stream_from_head_delivered() {
             None,
             pool,
             Arc::clone(&stop_source),
+            crate::timeouts::Timeouts::new(),
         );
         let coord_rx = TestReceiver::new();
         Arc::clone(&coord).add_downstream(coord_rx.clone());
@@ -733,6 +763,7 @@ fn h2_abort_conn_calls_derives_receive_stage_per_stream_from_head_delivered() {
             Arc::downgrade(&coord),
             Arc::clone(&stop_source),
             idle_stale,
+            Timeouts::with_capacity(1).unwrap(),
         );
         let conn_rx = TestReceiver::new();
         Arc::clone(&conn).add_downstream(conn_rx.clone());
@@ -826,6 +857,52 @@ fn h2_abort_conn_calls_derives_receive_stage_per_stream_from_head_delivered() {
 }
 
 #[test]
+fn activation_refusal_fails_the_tcp_owned_call_once_and_aborts_the_transport() {
+    let stop_source = ClientStopSource::new();
+    let cfg = Arc::new(ClientConfig::<NoRetryPolicy>::default());
+    let conn = ClientConnSource::new(
+        5,
+        cfg,
+        Arc::new(ClientCounters::new()),
+        Weak::new(),
+        Clock::wall(),
+        Weak::new(),
+        stop_source,
+        Arc::new(AtomicBool::new(false)),
+        Timeouts::with_capacity(1).unwrap(),
+    );
+    let conn_rx = TestReceiver::new();
+    Arc::clone(&conn).add_downstream(conn_rx.clone());
+    let errors = MpscQueue::<(u64, NetError)>::with_pool(4, 1);
+    let mut err_rx = errors.consumer();
+    conn.state.enter().h1_call = Some(ActiveH1Call {
+        call: make_recording_call(9, false, errors.producer()),
+        request_body_done: true,
+        response_keep_alive: true,
+        is_read_to_close: false,
+        accounting: BodyAccounting::unbounded(),
+    });
+    conn.post(ConnEvent::ActivationRefused { call_id: 9 });
+    conn.post(ConnEvent::ActivationRefused { call_id: 9 });
+
+    let exec = DefaultExecutor::new();
+    for _ in 0..2 {
+        conn.request(8);
+        for frame in conn_rx.pop_all() {
+            exec.run(frame);
+        }
+    }
+    let Some((9, NetError::Connect(error))) = err_rx.poll() else {
+        panic!("the pending call must receive a connection error");
+    };
+    assert_eq!(error.to_string(), "connection pool refused activation");
+    assert!(err_rx.poll().is_none());
+    let state = conn.state.enter();
+    assert!(state.h1_call.is_none());
+    assert!(state.abort_now);
+}
+
+#[test]
 fn h1_abort_conn_calls_derives_receive_stage_from_head_delivered() {
     for (head_delivered, input_stage, expected_stage) in [
         (false, CallStage::ReceiveBody, CallStage::ReceiveHead),
@@ -849,6 +926,7 @@ fn h1_abort_conn_calls_derives_receive_stage_from_head_delivered() {
             None,
             pool,
             Arc::clone(&stop_source),
+            crate::timeouts::Timeouts::new(),
         );
         let coord_rx = TestReceiver::new();
         Arc::clone(&coord).add_downstream(coord_rx.clone());
@@ -863,6 +941,7 @@ fn h1_abort_conn_calls_derives_receive_stage_from_head_delivered() {
             Arc::downgrade(&coord),
             Arc::clone(&stop_source),
             idle_stale,
+            Timeouts::with_capacity(1).unwrap(),
         );
         let conn_rx = TestReceiver::new();
         Arc::clone(&conn).add_downstream(conn_rx.clone());

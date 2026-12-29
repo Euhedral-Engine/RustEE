@@ -1,15 +1,20 @@
+// verus: trusted
 mod chunk;
 mod core;
+mod partition_traversal;
 pub mod partitioned;
 pub mod plain_queue;
 pub mod queue;
 pub mod queue_utils;
+#[cfg(verus_keep_ghost)]
+mod verus;
 
 pub use chunk::{CompactPointer, PointerSlot, SlotStorage, TaggedSlot};
 pub use partitioned::{
-    PartitionedConsumer, PartitionedMpmcQueue, PartitionedMpscQueue, PartitionedPointerMpmcQueue,
-    PartitionedPointerMpscQueue, PartitionedPointerSpmcQueue, PartitionedPointerSpscQueue,
-    PartitionedProducer, PartitionedQueue, PartitionedSpmcQueue, PartitionedSpscQueue,
+    Dispatch, DispatchHistory, PartitionedConsumer, PartitionedMpmcQueue, PartitionedMpscQueue,
+    PartitionedPointerMpmcQueue, PartitionedPointerMpscQueue, PartitionedPointerSpmcQueue,
+    PartitionedPointerSpscQueue, PartitionedProducer, PartitionedQueue, PartitionedSpmcQueue,
+    PartitionedSpscQueue,
 };
 pub use plain_queue::PlainQueue;
 pub use queue::{

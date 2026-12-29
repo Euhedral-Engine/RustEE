@@ -6,7 +6,7 @@ use std::hash::Hash;
 
 use euhedral_data_structures::collections::{ListHead, ListLink, Slab};
 
-use crate::Gpu;
+use crate::{Gpu, GpuError};
 
 use super::eviction::{EvictionPolicy, LruEviction};
 use super::key_state::KeyStates;
@@ -103,6 +103,7 @@ impl<G: Gpu, K: Copy + Eq + Hash> CacheCore<G, K, LruEviction<K>> {
             LruEviction::with_capacity(capacity),
             KeyStates::empty(),
         )
+        .expect("graph cache capacity must fit")
     }
 
     /// Creates a core with [`LruEviction`] and bounded key-state tracking (`capacity` and
@@ -114,23 +115,39 @@ impl<G: Gpu, K: Copy + Eq + Hash> CacheCore<G, K, LruEviction<K>> {
             LruEviction::with_capacity(capacity),
             KeyStates::new(capacity, failed_age_out_uses),
         )
+        .expect("graph cache capacity must fit")
     }
 }
 
 impl<G: Gpu, K: Copy + Eq + Hash, E: EvictionPolicy<K>> CacheCore<G, K, E> {
     /// Creates a core with a caller-supplied eviction policy and key-state tracker (`capacity`
     /// clamped to at least 1).
-    pub fn with_policy(capacity: usize, policy: E, key_states: KeyStates<K>) -> Self {
+    pub fn with_policy(
+        capacity: usize,
+        mut policy: E,
+        key_states: KeyStates<K>,
+    ) -> Result<Self, GpuError> {
         let capacity = capacity.max(1);
-        Self {
-            entries: Slab::with_capacity(capacity),
+        let mut entries = Slab::new();
+        let mut by_key = HashMap::new();
+        entries
+            .reserve(capacity)
+            .map_err(|_| GpuError::Invalid(format!("cannot reserve {capacity} graph entries")))?;
+        by_key
+            .try_reserve(capacity)
+            .map_err(|_| GpuError::Invalid(format!("cannot reserve {capacity} graph keys")))?;
+        policy
+            .reserve_slots(capacity)
+            .map_err(|_| GpuError::Invalid(format!("cannot reserve {capacity} eviction slots")))?;
+        Ok(Self {
+            entries,
             idle: ListHead::new(),
-            by_key: HashMap::with_capacity(capacity),
+            by_key,
             recording: 0,
             capacity,
             policy,
             key_states,
-        }
+        })
     }
 
     /// Returns `true` if `key` has at least one instance (idle or checked out).
@@ -161,18 +178,11 @@ impl<G: Gpu, K: Copy + Eq + Hash, E: EvictionPolicy<K>> CacheCore<G, K, E> {
         true
     }
 
-    fn is_idle_slot(&self, slot: usize) -> bool {
-        self.entries
-            .get(slot)
-            .is_some_and(|e| e.graph.is_some() && e.idle_link.is_linked())
-    }
-
-    fn unlink_idle_slot(&mut self, slot: usize) -> G::Graph {
+    fn unlink_idle_slot(&mut self, slot: usize, key: K) -> Option<G::Graph> {
         let unlinked = self
             .idle
             .unlink(&mut self.entries, slot, |e| &mut e.idle_link);
         debug_assert!(unlinked, "idle slot must unlink from idle list");
-        let key = self.entries[slot].key;
         if let Some(bucket) = self.by_key.get_mut(&key) {
             let unlinked_key = bucket
                 .free
@@ -182,33 +192,36 @@ impl<G: Gpu, K: Copy + Eq + Hash, E: EvictionPolicy<K>> CacheCore<G, K, E> {
                 self.by_key.remove(&key);
             }
         }
-        let entry = self
-            .entries
-            .remove(slot)
-            .expect("idle slot must exist in slab");
-        entry.graph.expect("idle slot must hold a graph")
+        self.entries.remove(slot)?.graph
     }
 
-    fn remove_idle_slot(&mut self, slot: usize) -> G::Graph {
+    fn remove_idle_slot(&mut self, slot: usize) -> Option<G::Graph> {
+        let entry = self.entries.get(slot)?;
+        entry.graph.as_ref()?;
+        let key = entry.key;
         self.policy.on_remove(slot);
-        self.unlink_idle_slot(slot)
+        self.unlink_idle_slot(slot, key)
     }
 
     fn evict_one(&mut self) -> Option<G::Graph> {
         let slot = self.policy.evict_victim()?;
-        if !self.is_idle_slot(slot) {
+        let entry = self.entries.get(slot)?;
+        if entry.graph.is_none() || !entry.idle_link.is_linked() {
             return None;
         }
-        Some(self.unlink_idle_slot(slot))
+        self.unlink_idle_slot(slot, entry.key)
     }
 
-    fn insert_idle(&mut self, key: K, graph: G::Graph) {
-        let slot = self.entries.insert(Entry {
+    fn insert_idle(&mut self, key: K, graph: G::Graph) -> Result<(), G::Graph> {
+        let slot = match self.entries.insert(Entry {
             key,
             graph: Some(graph),
             key_link: ListLink::new(),
             idle_link: ListLink::new(),
-        });
+        }) {
+            Ok(slot) => slot,
+            Err(entry) => return Err(entry.graph.expect("new entry owns its graph")),
+        };
         let pushed_idle = self
             .idle
             .push_back(&mut self.entries, slot, |e| &mut e.idle_link);
@@ -221,6 +234,7 @@ impl<G: Gpu, K: Copy + Eq + Hash, E: EvictionPolicy<K>> CacheCore<G, K, E> {
                 .push_back(&mut self.entries, slot, |e| &mut e.key_link);
         debug_assert!(pushed_key, "new slot must link into key bucket");
         self.policy.on_insert(slot, &key);
+        Ok(())
     }
 
     /// Inserts a newly recorded graph for single-owner use, returning `Ok(evicted)` on success.
@@ -238,30 +252,24 @@ impl<G: Gpu, K: Copy + Eq + Hash, E: EvictionPolicy<K>> CacheCore<G, K, E> {
             None
         };
         debug_assert!(self.len() < self.capacity);
-        self.insert_idle(key, graph);
+        self.insert_idle(key, graph)?;
         Ok(evicted)
     }
 
     /// Checks out one idle instance of `key`, pinning its slot against eviction.
     pub fn checkout(&mut self, key: &K) -> Option<(usize, G::Graph)> {
-        let slot = {
-            let bucket = self.by_key.get_mut(key)?;
-            let slot = bucket
-                .free
-                .pop_front(&mut self.entries, |e| &mut e.key_link)?;
-            bucket.in_use += 1;
-            slot
-        };
+        let bucket = self.by_key.get_mut(key)?;
+        let slot = bucket
+            .free
+            .pop_front(&mut self.entries, |e| &mut e.key_link)?;
+        bucket.in_use += 1;
         let unlinked = self
             .idle
             .unlink(&mut self.entries, slot, |e| &mut e.idle_link);
         debug_assert!(unlinked, "checked-out slot must unlink from idle list");
         self.policy.on_hit(slot, key);
         self.policy.on_pin(slot);
-        let graph = self.entries[slot]
-            .graph
-            .take()
-            .expect("idle slot must hold a graph");
+        let graph = self.entries.get_mut(slot)?.graph.take()?;
         Some((slot, graph))
     }
 
@@ -337,8 +345,8 @@ impl<G: Gpu, K: Copy + Eq + Hash, E: EvictionPolicy<K>> CacheCore<G, K, E> {
         if self.recording == 0 || self.entries.len() >= self.capacity {
             return Err(graph);
         }
+        self.insert_idle(key, graph)?;
         self.recording -= 1;
-        self.insert_idle(key, graph);
         Ok(())
     }
 
@@ -360,17 +368,16 @@ impl<G: Gpu, K: Copy + Eq + Hash, E: EvictionPolicy<K>> CacheCore<G, K, E> {
     pub fn retain(&mut self, keep: impl Fn(&K) -> bool, out: &mut Vec<G::Graph>) -> usize {
         let mut cursor = self.idle.front();
         let mut removed = 0;
-        while let Some(slot) = cursor {
-            let (next, key) = {
-                let entry = &self.entries[slot];
-                (entry.idle_link.next(), entry.key)
-            };
-            if !keep(&key) {
-                let graph = self.remove_idle_slot(slot);
+        while let Some(slot) = cursor
+            && let Some(entry) = self.entries.get(slot)
+        {
+            cursor = entry.idle_link.next();
+            if !keep(&entry.key)
+                && let Some(graph) = self.remove_idle_slot(slot)
+            {
                 out.push(graph);
                 removed += 1;
             }
-            cursor = next;
         }
         removed
     }
@@ -385,8 +392,9 @@ impl<G: Gpu, K: Copy + Eq + Hash, E: EvictionPolicy<K>> CacheCore<G, K, E> {
 
     /// Removes every currently idle instance of `key`, pushing removed graphs onto `out`.
     pub fn drain_idle_key(&mut self, key: &K, out: &mut Vec<G::Graph>) {
-        while let Some(slot) = self.by_key.get(key).and_then(|bucket| bucket.free.front()) {
-            let graph = self.remove_idle_slot(slot);
+        while let Some(slot) = self.by_key.get(key).and_then(|bucket| bucket.free.front())
+            && let Some(graph) = self.remove_idle_slot(slot)
+        {
             out.push(graph);
         }
     }

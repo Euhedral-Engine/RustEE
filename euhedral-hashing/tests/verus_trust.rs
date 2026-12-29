@@ -30,13 +30,22 @@ use std::fs;
 use crates::crate_problems;
 use labels::{Label, label};
 use lists::{COMMITTED, FILE_LIST, render};
-use rules::{ghost_mounts, plain_problems, proven_problems};
+use rules::{callback_invocation_problems, ghost_mounts, plain_problems, proven_problems};
+use sha256::sha256;
 use tokens::{Token, tokens};
 use workspace::{Source, members, sources, workspace};
 
 /// The folder whose proven files may name any `vstd` path: the layer that wraps vstd's invariants and atomics for the
 /// rest of the workspace.
 const VSTD_EXEMPT: &str = "euhedral-weak-memory/src/";
+
+const PLAIN_QUEUE: &str = "euhedral-data-structures/src/queues/plain_queue.rs";
+const PLAIN_QUEUE_CALLBACKS: &str = "euhedral-data-structures/src/queues/plain_queue/callbacks.rs";
+// Verus checks each history transition. The pin covers closure ownership across the entire interface.
+const PLAIN_QUEUE_CALLBACKS_SHA256: &str =
+    "769ea081719250d3fd80e829699c2c721a08e91168e4bd2092f5e5897480b678";
+const CALLBACK_INVOCATIONS: &str =
+    "euhedral-data-structures/src/queues/plain_queue/callbacks/invocation.rs";
 
 /// What the check finds: the problems, and the file list each crate with labelled files should have.
 struct Checked {
@@ -63,9 +72,27 @@ fn check(root_manifest: &str, manifests: &[(String, String)], sources: &[Source]
                 tokens,
                 is_ghost_only(&source.path, &ghost),
                 !source.path.starts_with(VSTD_EXEMPT),
+                unit_test_mount(source),
             )),
             Label::Plain => lines.extend(plain_problems(tokens)),
             Label::Trusted => {}
+        }
+        if source.path == PLAIN_QUEUE_CALLBACKS
+            && sha256(source.text.as_bytes()) != PLAIN_QUEUE_CALLBACKS_SHA256
+        {
+            lines.push((
+                1,
+                "callback ownership: audited source differs from its pin".to_owned(),
+            ));
+        }
+        if source.path == CALLBACK_INVOCATIONS {
+            lines.extend(callback_invocation_problems(tokens));
+            if found != Label::Proven {
+                lines.push((
+                    1,
+                    "callback invocation: the invocation helpers must be proven".to_owned(),
+                ));
+            }
         }
         problems.extend(
             lines
@@ -87,6 +114,18 @@ fn check(root_manifest: &str, manifests: &[(String, String)], sources: &[Source]
             ));
         }
     }
+    for (parent, child) in [
+        (PLAIN_QUEUE, PLAIN_QUEUE_CALLBACKS),
+        (PLAIN_QUEUE_CALLBACKS, CALLBACK_INVOCATIONS),
+    ] {
+        if sources.iter().any(|source| source.path == parent)
+            && !sources.iter().any(|source| source.path == child)
+        {
+            problems.push(format!(
+                "{child}:1: callback ownership: missing callback boundary source"
+            ));
+        }
+    }
     let labelled_members: BTreeSet<String> = labelled.keys().cloned().collect();
     problems.extend(crate_problems(root_manifest, manifests, &labelled_members));
     let lists = labelled
@@ -94,6 +133,16 @@ fn check(root_manifest: &str, manifests: &[(String, String)], sources: &[Source]
         .map(|(member, files)| (member.clone(), render(member, files)))
         .collect();
     Checked { problems, lists }
+}
+
+/// The line of the conventional, test-only module at the end of a source file.
+fn unit_test_mount(source: &Source) -> Option<usize> {
+    let prefix = format!("{}/src/", source.member);
+    let relative = source.path.strip_prefix(&prefix)?;
+    let parent = "../".repeat(relative.matches('/').count() + 1);
+    let mount = format!("#[cfg(test)]\n#[path = \"{parent}tests/unit/{relative}\"]\nmod tests;");
+    let before = source.text.trim_end().strip_suffix(&mount)?;
+    before.ends_with('\n').then(|| before.lines().count() + 1)
 }
 
 /// The module paths (from the workspace root, without `.rs`) that only Verus compiles: those mounted under
@@ -221,6 +270,41 @@ fn names(problems: &[String], rule: &str) -> bool {
 }
 
 #[test]
+fn recorded_callback_helpers_execute_one_call_each() {
+    let single = "
+        fn invoke_stop(callback: &mut F, value: &T) {
+            let ghost before = *callback;
+            let stopped = callback(value);
+            proof { record(before, stopped); }
+            stopped
+        }
+        fn invoke_consumer(callback: &mut F, item: T) {
+            callback(item);
+            proof { record(item); }
+        }
+    ";
+    assert!(callback_invocation_problems(&tokens(single)).is_empty());
+
+    let double_stop = single.replace(
+        "let stopped = callback(value);",
+        "let stopped = callback(value); let _again = callback(value);",
+    );
+    let problems = callback_invocation_problems(&tokens(&double_stop));
+    assert_eq!(problems.len(), 1);
+    assert!(problems[0].1.contains("invoke_stop"));
+
+    let double_consume = single.replace("callback(item);", "callback(item); callback(item);");
+    let problems = callback_invocation_problems(&tokens(&double_consume));
+    assert_eq!(problems.len(), 1);
+    assert!(problems[0].1.contains("invoke_consumer"));
+
+    let extra = format!("{single} fn call_again(callback: &mut F, item: T) {{ callback(item); }}");
+    let problems = callback_invocation_problems(&tokens(&extra));
+    assert_eq!(problems.len(), 1);
+    assert!(problems[0].1.contains("unexpected executable helper"));
+}
+
+#[test]
 fn a_proven_file_takes_nothing_unchecked() {
     assert!(names(
         &proven_file("#[verifier::external_body]\nfn f() {}\n"),
@@ -262,12 +346,44 @@ fn a_proven_file_switches_only_to_code_verus_checks() {
 }
 
 #[test]
+fn proven_source_can_mount_its_unit_tests_only_under_test_cfg() {
+    let check_mount = |body: &str| {
+        problems_of(
+            "",
+            MANIFEST,
+            &[("src/collections/pool.rs", &format!("{PROVEN}{body}"))],
+        )
+    };
+    let tests = "#[cfg(test)]\n#[path = \"../../tests/unit/collections/pool.rs\"]\nmod tests;\n";
+    assert_eq!(check_mount(tests), Vec::<String>::new());
+
+    for invalid in [
+        tests.replace("cfg(test)", "cfg(not(test))"),
+        tests.replace("../../tests/unit/collections/pool.rs", "other.rs"),
+        tests.replace("mod tests;", "mod other;"),
+        tests.replace("mod tests;", "mod tests {}"),
+        tests.replace("#[cfg(test)]\n", ""),
+        format!("{tests}#[cfg(test)]\nfn exec_only_in_tests() {{}}"),
+    ] {
+        let problems = check_mount(&invalid);
+        assert!(
+            names(&problems, "build switch") || names(&problems, "other source"),
+            "{invalid}"
+        );
+    }
+}
+
+#[test]
 fn a_proven_file_outside_the_exempt_folder_names_only_listed_vstd_paths() {
     for body in [
         "use vstd::invariant::AtomicInvariant;\n",
         "use vstd::invariant::{InvariantPredicate, OpenInvariantCredit};\n",
         "use vstd::invariant::*;\n",
         "use vstd;\n",
+        "use vstd::resource::frac::*;\n",
+        "use vstd::seq_lib::lemma_seq_skip_contains;\n",
+        "use vstd::std_specs::cmp::ExPartialEq;\n",
+        "use vstd::std_specs::iter::ExDoubleEndedIterator;\n",
         "struct_with_invariants! { pub struct S {} }\n",
         "fn f() { atomic_with_ghost!(a => load(); ghost g => {}); }\n",
     ] {
@@ -276,6 +392,11 @@ fn a_proven_file_outside_the_exempt_folder_names_only_listed_vstd_paths() {
     let listed = "use vstd::prelude::*;\nuse vstd::invariant::InvariantPredicate;\n\
                   type K = vstd::tokens::InstanceId;\n";
     assert_eq!(proven_file(listed), Vec::<String>::new());
+    let listed_for_list = "use vstd::resource::frac::FracGhost;\n\
+                           use vstd::seq_lib::lemma_seq_take_contains;\n\
+                           use vstd::std_specs::cmp::PartialEqSpecImpl;\n\
+                           use vstd::std_specs::iter::DoubleEndedIteratorSpecImpl;\n";
+    assert_eq!(proven_file(listed_for_list), Vec::<String>::new());
     let exempt = Source {
         path: format!("{VSTD_EXEMPT}lib.rs"),
         member: "c".to_owned(),

@@ -11,7 +11,9 @@ use std::marker::PhantomData;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-mod sealed {
+pub(super) mod consumer_claims;
+
+pub(super) mod sealed {
     pub trait Sealed {}
 }
 
@@ -496,16 +498,5 @@ impl<T, S: SlotStorage<T>> Consumer<T, Multi, S> {
             }
         }
         total
-    }
-
-    /// Removes every published element, waiting for any active consumer to finish first.
-    ///
-    /// # Panics
-    ///
-    /// Panics if called from inside a callback of this queue's own consumer, which would wait forever.
-    pub fn clear(&self) {
-        let _lock = self.core.lock_consumers();
-        // SAFETY: as for `poll`.
-        while unsafe { self.core.sc_drain(&mut drop, &mut |_| false, u64::MAX) } > 0 {}
     }
 }

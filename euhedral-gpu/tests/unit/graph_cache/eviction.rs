@@ -57,9 +57,18 @@ struct MaxKeyPolicy {
     /// `(slot, key, pinned)`
     slots: Vec<(usize, u64, bool)>,
     evictions: usize,
+    refuse_reservation: bool,
 }
 
 impl EvictionPolicy<u64> for MaxKeyPolicy {
+    fn reserve_slots(&mut self, capacity: usize) -> Result<(), std::collections::TryReserveError> {
+        if self.refuse_reservation {
+            return self.slots.try_reserve(usize::MAX);
+        }
+        self.slots
+            .try_reserve(capacity.saturating_sub(self.slots.len()))
+    }
+
     fn on_insert(&mut self, slot: usize, key: &u64) {
         self.slots.push((slot, *key, false));
     }
@@ -227,6 +236,44 @@ fn lfu_eviction_preserves_frequency_across_pin_unpin_and_hits_while_pinned() {
 }
 
 #[test]
+fn lfu_eviction_preserves_tracked_slots_when_an_index_is_refused() {
+    let mut lfu = LfuEviction::<u64>::with_capacity(2);
+    lfu.on_insert(0, &10);
+    lfu.on_insert(1, &20);
+    lfu.on_pin(0);
+
+    for slot in [usize::MAX, isize::MAX as usize / size_of::<(u64, u64)>()] {
+        lfu.on_insert(slot, &30);
+        lfu.on_unpin(slot);
+        assert_eq!(lfu.len(), 1);
+    }
+
+    lfu.on_unpin(0);
+    assert_eq!(lfu.evict_victim(), Some(0));
+    assert_eq!(lfu.evict_victim(), Some(1));
+    assert_eq!(lfu.evict_victim(), None);
+}
+
+#[test]
+fn lru_eviction_preserves_tracked_slots_when_an_index_is_refused() {
+    let mut lru = LruEviction::<u64>::with_capacity(2);
+    lru.on_insert(0, &10);
+    lru.on_insert(1, &20);
+    lru.on_pin(0);
+
+    for slot in [usize::MAX, isize::MAX as usize / size_of::<ListLink>()] {
+        lru.on_insert(slot, &30);
+        lru.on_unpin(slot);
+        assert_eq!(lru.len(), 1);
+    }
+
+    lru.on_unpin(0);
+    assert_eq!(lru.evict_victim(), Some(1));
+    assert_eq!(lru.evict_victim(), Some(0));
+    assert_eq!(lru.evict_victim(), None);
+}
+
+#[test]
 fn lfu_eviction_remove_clears_pinned_and_unpinned_slots_and_resets_reused_slot() {
     let mut lfu = LfuEviction::<u64>::new();
     lfu.on_insert(0, &1);
@@ -277,7 +324,8 @@ fn custom_eviction_policy_controls_victim_selection_and_respects_pins() {
         3,
         MaxKeyPolicy::default(),
         KeyStates::empty(),
-    );
+    )
+    .unwrap();
     assert!(core.insert(10, record()).unwrap().is_none());
     assert!(core.insert(30, record()).unwrap().is_none());
     assert!(core.insert(20, record()).unwrap().is_none());
@@ -299,6 +347,32 @@ fn custom_eviction_policy_controls_victim_selection_and_respects_pins() {
 }
 
 #[test]
+fn supplied_lfu_capacity_is_reserved_during_construction() {
+    let impossible =
+        GraphCache::<FakeGpu, u64, _>::with_capacity_and_eviction(usize::MAX, LfuEviction::new());
+    assert!(matches!(impossible, Err(GpuError::Invalid(_))));
+    let cache =
+        GraphCache::<FakeGpu, u64, _>::with_capacity_and_eviction(3, LfuEviction::new()).unwrap();
+    assert_eq!(cache.capacity(), 3);
+}
+
+#[test]
+fn graph_cache_uses_the_supplied_policy_reservation_before_exposing_the_cache() {
+    let refused = MaxKeyPolicy {
+        refuse_reservation: true,
+        ..MaxKeyPolicy::default()
+    };
+    assert!(matches!(
+        GraphCache::<FakeGpu, u64, _>::with_capacity_and_eviction(3, refused),
+        Err(GpuError::Invalid(reason)) if reason.contains("eviction slots")
+    ));
+    let core =
+        CacheCore::<FakeGpu, u64, _>::with_policy(3, MaxKeyPolicy::default(), KeyStates::empty())
+            .unwrap();
+    assert!(core.policy().slots.capacity() >= 3);
+}
+
+#[test]
 fn graph_cache_with_lfu_and_custom_policy_controls_eviction() {
     let (gpu, mut stream, kernel) = owned_rig();
     let mut body = Steps {
@@ -308,7 +382,7 @@ fn graph_cache_with_lfu_and_custom_policy_controls_eviction() {
 
     // LFU keeps hot key 1 alive across a scan of cold keys that would evict it under LRU.
     let mut lfu_cache =
-        GraphCache::<FakeGpu, u64, _>::with_capacity_and_eviction(3, LfuEviction::with_capacity(3));
+        GraphCache::<FakeGpu, u64, _>::with_capacity_and_eviction(3, LfuEviction::new()).unwrap();
     assert_eq!(lfu_cache.capacity(), 3);
     assert_eq!(
         lfu_cache.run(&gpu, &mut stream, 1, &mut body).unwrap(),
@@ -350,7 +424,8 @@ fn graph_cache_with_lfu_and_custom_policy_controls_eviction() {
 
     // Custom MaxKeyPolicy plugged directly into GraphCache.
     let mut custom =
-        GraphCache::<FakeGpu, u64, _>::with_capacity_and_eviction(3, MaxKeyPolicy::default());
+        GraphCache::<FakeGpu, u64, _>::with_capacity_and_eviction(3, MaxKeyPolicy::default())
+            .unwrap();
     for key in [10, 50, 20] {
         assert_eq!(
             custom.run(&gpu, &mut stream, key, &mut body).unwrap(),
@@ -383,7 +458,8 @@ fn shared_graph_cache_with_lfu_and_custom_policy_controls_eviction() {
     let lfu_cache = SharedGraphCache::<FakeGpu, u64, _>::with_capacity_and_eviction(
         3,
         LfuEviction::with_capacity(3),
-    );
+    )
+    .unwrap();
     assert_eq!(lfu_cache.capacity(), 3);
     assert_eq!(
         lfu_cache
@@ -429,7 +505,8 @@ fn shared_graph_cache_with_lfu_and_custom_policy_controls_eviction() {
 
     // Custom MaxKeyPolicy plugged directly into SharedGraphCache.
     let custom =
-        SharedGraphCache::<FakeGpu, u64, _>::with_capacity_and_eviction(3, MaxKeyPolicy::default());
+        SharedGraphCache::<FakeGpu, u64, _>::with_capacity_and_eviction(3, MaxKeyPolicy::default())
+            .unwrap();
     for key in [10, 50, 20] {
         assert_eq!(
             custom.warm(&gpu, &lane, key, &mut body, &mut hold).unwrap(),
@@ -506,6 +583,10 @@ fn misbehaving_eviction_policy_fails_closed_without_corrupting_cache() {
     }
 
     impl EvictionPolicy<u64> for ScriptedPolicy {
+        fn reserve_slots(&mut self, _: usize) -> Result<(), std::collections::TryReserveError> {
+            Ok(())
+        }
+
         fn on_insert(&mut self, _slot: usize, _key: &u64) {}
         fn on_hit(&mut self, _slot: usize, _key: &u64) {}
         fn on_pin(&mut self, _slot: usize) {}
@@ -532,7 +613,8 @@ fn misbehaving_eviction_policy_fails_closed_without_corrupting_cache() {
         2,
         ScriptedPolicy::default(),
         KeyStates::empty(),
-    );
+    )
+    .unwrap();
     assert!(core.insert(1, record()).unwrap().is_none());
     assert!(core.insert(2, record()).unwrap().is_none());
     let (pinned_slot, pinned_graph) = core.checkout(&1).unwrap();
@@ -580,7 +662,8 @@ fn misbehaving_eviction_policy_fails_closed_without_corrupting_cache() {
         ScriptedPolicy {
             victims: VecDeque::from([Some(999), None]),
         },
-    );
+    )
+    .unwrap();
     assert_eq!(
         owned.run(&gpu, &mut stream, 1, &mut body).unwrap(),
         Ran::Recorded
@@ -621,7 +704,8 @@ fn misbehaving_eviction_policy_fails_closed_without_corrupting_cache() {
         ScriptedPolicy {
             victims: VecDeque::from([Some(999), None]),
         },
-    );
+    )
+    .unwrap();
     assert_eq!(
         shared.warm(&sgpu, &lane, 1, &mut sbody, &mut hold).unwrap(),
         Ran::Recorded
@@ -654,6 +738,13 @@ fn cache_core_mutation_methods_refuse_invalid_preconditions_untouched() {
     }
 
     impl EvictionPolicy<u64> for HitRecorder {
+        fn reserve_slots(
+            &mut self,
+            capacity: usize,
+        ) -> Result<(), std::collections::TryReserveError> {
+            self.inner.reserve_slots(capacity)
+        }
+
         fn on_insert(&mut self, slot: usize, key: &u64) {
             self.inner.on_insert(slot, key);
         }
@@ -690,7 +781,8 @@ fn cache_core_mutation_methods_refuse_invalid_preconditions_untouched() {
         2,
         HitRecorder::default(),
         KeyStates::empty(),
-    );
+    )
+    .unwrap();
 
     // No reservations active: fill_reservation refuses untouched and cancel_reservation returns false.
     assert!(core.fill_reservation(1, record()).is_err());

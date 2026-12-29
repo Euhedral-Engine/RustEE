@@ -304,26 +304,21 @@ impl<G: Gpu, K: Copy + Eq + Hash + Send> SharedGraphCache<G, K> {
         failed_age_out_uses: u64,
     ) -> Result<Self, GpuError> {
         let capacity = instances.max(1);
-        Self::with_capacity_age_out_and_eviction(
-            capacity,
-            failed_age_out_uses,
-            LruEviction::with_capacity(capacity),
-        )
+        Self::with_capacity_age_out_and_eviction(capacity, failed_age_out_uses, LruEviction::new())
     }
 }
 
 impl<G: Gpu, K: Copy + Eq + Hash + Send, E: EvictionPolicy<K> + Send> SharedGraphCache<G, K, E> {
     /// Creates a cache with capacity [`DEFAULT_GRAPHS`], [`DEFAULT_FAILED_AGE_OUT_USES`], and a
     /// caller-supplied eviction `policy`.
-    pub fn with_eviction(policy: E) -> Self {
+    pub fn with_eviction(policy: E) -> Result<Self, GpuError> {
         Self::with_capacity_and_eviction(DEFAULT_GRAPHS, policy)
     }
 
     /// Creates a cache of at most `instances` graph instances (clamped to at least 1) with
     /// [`DEFAULT_FAILED_AGE_OUT_USES`] and a caller-supplied eviction `policy`.
-    pub fn with_capacity_and_eviction(instances: usize, policy: E) -> Self {
+    pub fn with_capacity_and_eviction(instances: usize, policy: E) -> Result<Self, GpuError> {
         Self::with_capacity_age_out_and_eviction(instances, DEFAULT_FAILED_AGE_OUT_USES, policy)
-            .expect("default aging period is positive")
     }
 
     /// Creates a cache of at most `instances` graph instances (clamped to at least 1) whose
@@ -347,8 +342,12 @@ impl<G: Gpu, K: Copy + Eq + Hash + Send, E: EvictionPolicy<K> + Send> SharedGrap
                 core: CacheCore::with_policy(
                     capacity,
                     policy,
-                    KeyStates::new(capacity, failed_age_out_uses),
-                ),
+                    KeyStates::try_new(capacity, failed_age_out_uses).map_err(|_| {
+                        GpuError::Invalid(format!(
+                            "cannot reserve key states for {capacity} graphs"
+                        ))
+                    })?,
+                )?,
                 stats: GraphStats::default(),
             }),
             capacity,

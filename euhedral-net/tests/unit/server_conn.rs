@@ -77,7 +77,8 @@ impl<S: HttpService> Rig<S> {
             Clock::stepped(Arc::clone(&clock)),
             Arc::new(HttpServerCounters::new()),
             Arc::clone(&barrier),
-        );
+        )
+        .unwrap();
         let queue = MpscQueue::<FrameBox>::with_pool(32, 2);
         let frames = queue.consumer();
         source.clone().add_downstream(Arc::new(Capture {
@@ -119,7 +120,14 @@ fn an_idle_conn_runs_a_due_drain_limit_once_a_stop_has_started() {
     {
         let mut state = rig.source.state.enter();
         let at = state.clock.now() + Duration::from_secs(10);
-        state.drain_limit = Some(state.timeouts.arm(at, ConnTimer::DrainLimit).generation);
+        state.drain_limit = Some(
+            state
+                .timeouts
+                .arm(at, ConnTimer::DrainLimit)
+                .ok()
+                .unwrap()
+                .generation,
+        );
     }
     assert!(rig.barrier.begin_stop());
     rig.clock.advance_by(Duration::from_secs(10));
@@ -249,7 +257,14 @@ fn a_stream_of_control_posts_does_not_hold_a_due_drain_limit_back() {
         let mut state = rig.source.state.enter();
         assert!(rig.source.on_accept_socket(&mut state, accepted.into()));
         let at = state.clock.now() + Duration::from_secs(10);
-        state.drain_limit = Some(state.timeouts.arm(at, ConnTimer::DrainLimit).generation);
+        state.drain_limit = Some(
+            state
+                .timeouts
+                .arm(at, ConnTimer::DrainLimit)
+                .ok()
+                .unwrap()
+                .generation,
+        );
     }
     post_request(&rig.source);
     assert!(rig.barrier.begin_stop());
@@ -321,7 +336,14 @@ fn a_visit_takes_only_the_frame_control_events_queued_when_it_began() {
     {
         let mut state = rig.source.state.enter();
         let at = state.clock.now() + Duration::from_secs(10);
-        state.drain_limit = Some(state.timeouts.arm(at, ConnTimer::DrainLimit).generation);
+        state.drain_limit = Some(
+            state
+                .timeouts
+                .arm(at, ConnTimer::DrainLimit)
+                .ok()
+                .unwrap()
+                .generation,
+        );
     }
     let first = ControlEvent::FailFromFrame {
         token: tokens[0],

@@ -103,18 +103,29 @@ impl<K: Copy + Eq + Hash> KeyStates<K> {
     /// Creates a bounded tracker sized for `capacity` cached instances, aging out failed and
     /// unrecordable marks after `age_out_uses` cache uses (clamped to at least 1).
     pub fn new(capacity: usize, age_out_uses: u64) -> Self {
+        Self::try_new(capacity, age_out_uses).expect("graph key storage must fit")
+    }
+
+    pub(super) fn try_new(
+        capacity: usize,
+        age_out_uses: u64,
+    ) -> Result<Self, std::collections::TryReserveError> {
         let age_out_uses = age_out_uses.max(1);
         let limit = capacity.saturating_mul(4).max(8);
-        Self {
-            states: HashMap::with_capacity(limit),
-            seen_order: VecDeque::with_capacity(limit),
+        let mut states = HashMap::new();
+        let mut seen_order = VecDeque::new();
+        states.try_reserve(limit)?;
+        seen_order.try_reserve_exact(limit)?;
+        Ok(Self {
+            states,
+            seen_order,
             next_seen_seq: 0,
             seen_count: 0,
             failed_count: 0,
             seen_limit: limit,
             failed_limit: limit,
             age_out_uses,
-        }
+        })
     }
 
     fn is_expired(&self, at: u64, now: u64) -> bool {

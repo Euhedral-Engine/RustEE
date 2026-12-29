@@ -92,15 +92,15 @@ struct Item {
 }
 
 let mut slab = Slab::with_capacity(4);
-let first = slab.insert(Item { label: "first", link: ListLink::new() });
-let second = slab.insert(Item { label: "second", link: ListLink::new() });
+let first = slab.insert(Item { label: "first", link: ListLink::new() }).ok().expect("reserved slot");
+let second = slab.insert(Item { label: "second", link: ListLink::new() }).ok().expect("reserved slot");
 
 let mut order = ListHead::new();
 assert!(order.push_back(&mut slab, first, |item| &mut item.link));
 assert!(order.push_back(&mut slab, second, |item| &mut item.link));
 assert!(order.move_to_back(&mut slab, first, |item| &mut item.link));
 assert_eq!(order.pop_front(&mut slab, |item| &mut item.link), Some(second));
-assert_eq!(slab[first].label, "first");
+assert_eq!(slab.get(first).map(|item| item.label), Some("first"));
 
 let mut heap = IndexedHeap::with_capacity(4);
 assert_eq!(heap.push(first, Reverse(10u32)), Ok(()));
@@ -165,7 +165,7 @@ The padded atomics follow Java's access modes: `get`/`set` are sequentially cons
 
 ## Proofs
 
-The closable count is checked with Verus: [PROOFS.md](PROOFS.md) says what is proven, what is trusted and which tests cover the rest. Every user of this crate depends on `vstd` at the pinned version; a plain build needs no unstable feature.
+[PROOFS.md](PROOFS.md) lists the crate's Verus guarantees, trusted dependencies, and runtime tests. Every user of this crate depends on `vstd` at the pinned version; a plain build needs no unstable feature.
 
 ## Build and test
 

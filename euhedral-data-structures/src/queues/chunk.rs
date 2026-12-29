@@ -47,7 +47,7 @@ pub unsafe trait CompactPointer: Sized {
     unsafe fn from_raw(ptr: *mut u8) -> Self;
 }
 
-mod sealed {
+pub(super) mod sealed {
     pub trait Sealed {}
 }
 
