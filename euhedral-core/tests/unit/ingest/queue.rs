@@ -659,6 +659,47 @@ fn cancellation_releases_frames_when_a_claim_finds_the_request_already_served() 
     counts.assert_plainly_dropped(3);
 }
 
+thread_local! {
+    static BEFORE_OFFER: std::cell::RefCell<Option<ClaimHook>> =
+        const { std::cell::RefCell::new(None) };
+    static VISIBLE_PREFIX: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+pub(in crate::ingest) fn before_offer(hook: impl FnOnce() + 'static) {
+    BEFORE_OFFER.with(|slot| slot.replace(Some(Box::new(hook))));
+}
+
+pub(super) fn run_before_offer_hook() {
+    if let Some(hook) = BEFORE_OFFER.with(|slot| slot.take()) {
+        hook();
+    }
+}
+
+pub(in crate::ingest) fn with_unpublished_front(visible_prefix: u64, run: impl FnOnce()) {
+    struct Restore;
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            VISIBLE_PREFIX.with(|limit| limit.set(None));
+        }
+    }
+
+    VISIBLE_PREFIX.with(|limit| limit.set(Some(visible_prefix)));
+    let _restore = Restore;
+    run();
+}
+
+pub(super) fn discard_visible_prefix() -> Option<u64> {
+    VISIBLE_PREFIX.with(|limit| {
+        let visible = limit.get()?;
+        assert_ne!(
+            visible, 0,
+            "discard retried an unpublished front without a publication"
+        );
+        limit.set(Some(0));
+        Some(visible)
+    })
+}
+
 /// An owner whose kill is under way: once `killing` is set, the tail of every drain discards what is queued, as a
 /// runner's does between its kill switch and the close that completes the downstream.
 struct Killing(std::sync::atomic::AtomicBool);

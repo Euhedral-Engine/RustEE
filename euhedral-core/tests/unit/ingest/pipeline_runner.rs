@@ -452,7 +452,7 @@ fn cancellation_completes_and_propagates_a_queued_input_drop_panic() {
 }
 
 #[test]
-fn cancellation_returns_before_front_publication_and_discards_both_chains_once() {
+fn cancellation_returns_at_an_unpublished_front_and_discards_after_publication() {
     struct Input {
         id: usize,
         dropped: Arc<Mutex<Vec<usize>>>,
@@ -476,39 +476,25 @@ fn cancellation_returns_before_front_publication_and_discards_both_chains_once()
     );
     let control = runner.control();
     let queued = runner.submit(input(0)).ok().unwrap();
-    let pending = input(1);
-    let (reserved, reserved_rx) = std::sync::mpsc::channel();
-    let (release, release_rx) = std::sync::mpsc::channel();
-    let (cancelled, cancelled_rx) = std::sync::mpsc::channel();
-    let (runner, late) = thread::scope(|scope| {
-        let release = release;
-        let publisher = scope.spawn(move || {
-            crate::frames::testing::before_pointer_publication(move || {
-                if reserved.send(()).is_ok() {
-                    let _ = release_rx.recv();
-                }
-            });
-            let late = runner.submit(pending).ok().unwrap();
-            (runner, late)
-        });
-        reserved_rx
-            .recv_timeout(PATIENCE)
-            .expect("the publisher did not reserve its queue slot");
-        scope.spawn(move || {
-            control.complete();
-            let _ = cancelled.send(());
-        });
-        cancelled_rx
-            .recv_timeout(PATIENCE)
-            .expect("cancellation did not return before the reserved slot was published");
-        assert_eq!(*dropped.lock().unwrap(), [0]);
-        assert_eq!(queued.take().unwrap().status(), Status::Cancelled);
-        release.send(()).unwrap();
-        publisher.join().unwrap()
+    let reserved = runner.submit(input(1)).ok().unwrap();
+    let shared = runner.shared.clone();
+    let cancelled = queued.clone();
+    let untouched = reserved.clone();
+    let observed_drops = dropped.clone();
+    super::super::queue::tests::before_offer(move || {
+        // Model a reservation by keeping its slot counted while hiding it from the drain.
+        super::super::queue::tests::with_unpublished_front(1, || control.complete());
+        assert_eq!(shared.source.size(), 1);
+        assert_eq!(cancelled.take().unwrap().status(), Status::Cancelled);
+        assert!(!untouched.is_set());
+        assert_eq!(*observed_drops.lock().unwrap(), [0]);
     });
 
+    // This producer entered before cancellation and completes the publication handoff.
+    let late = runner.submit(input(2)).ok().unwrap();
+    assert_eq!(reserved.take().unwrap().status(), Status::Cancelled);
     assert_eq!(late.take().unwrap().status(), Status::Cancelled);
-    assert_eq!(*dropped.lock().unwrap(), [0, 1]);
+    assert_eq!(*dropped.lock().unwrap(), [0, 1, 2]);
     assert_eq!(runner.size(), 0);
     assert!(runner.is_complete());
 }
