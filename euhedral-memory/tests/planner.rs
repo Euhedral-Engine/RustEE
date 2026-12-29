@@ -1128,3 +1128,62 @@ fn scratch_refuses_a_size_that_cannot_round_up() {
     assert!(arena.alloc(u64::MAX).is_none());
     assert_eq!(arena.alloc(256).unwrap().offset(), 0);
 }
+
+#[test]
+fn a_refused_owner_spec_can_open_after_an_owner_returns_its_slot() {
+    let planner = Planner::with_owners([], 1);
+    let live = planner.open_owner(OwnerSpec::new("live", Priority(10), Scope::Plan(1)));
+    let requested = OwnerSpec::new("requested", Priority(20), Scope::Plan(2));
+    let refused = planner.try_open_owner(requested).unwrap_err();
+
+    assert_eq!(refused.name, "requested");
+    assert_eq!(refused.priority, Priority(20));
+    assert_eq!(refused.scope, Scope::Plan(2));
+    assert!(planner.end_owner(live).is_clean());
+
+    let reopened = planner.try_open_owner(refused).unwrap();
+    assert_ne!(reopened, live);
+    assert_eq!(planner.priority_of(reopened), Some(Priority(20)));
+}
+
+#[test]
+fn owner_requests_on_two_threads_can_take_fresh_and_returned_slots() {
+    use std::sync::mpsc::channel;
+    use std::time::Duration;
+
+    let planner = Planner::with_owners([], 2);
+    let original = planner.open_owner(OwnerSpec::new("original", Priority(1), Scope::Process));
+    let (fresh_claimed, fresh_ready) = channel();
+    let (slot_returned, return_ready) = channel();
+
+    let (fresh, reused) = std::thread::scope(|scope| {
+        let first = scope.spawn(|| {
+            let owner = planner
+                .try_open_owner(OwnerSpec::new("fresh", Priority(2), Scope::Process))
+                .unwrap();
+            fresh_claimed.send(()).unwrap();
+            owner
+        });
+        let planner = &planner;
+        let second = scope.spawn(move || {
+            return_ready
+                .recv_timeout(Duration::from_secs(10))
+                .expect("the original owner never returned its slot");
+            planner
+                .try_open_owner(OwnerSpec::new("reused", Priority(3), Scope::Process))
+                .unwrap()
+        });
+
+        fresh_ready
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the first requester never claimed the fresh slot");
+        assert!(planner.end_owner(original).is_clean());
+        slot_returned.send(()).unwrap();
+        (first.join().unwrap(), second.join().unwrap())
+    });
+
+    assert_ne!(fresh, reused);
+    assert_ne!(original, reused);
+    assert_eq!(planner.priority_of(fresh), Some(Priority(2)));
+    assert_eq!(planner.priority_of(reused), Some(Priority(3)));
+}

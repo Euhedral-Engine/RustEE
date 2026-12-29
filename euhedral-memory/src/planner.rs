@@ -489,7 +489,7 @@ impl Slot {
 pub struct Planner {
     locations: Box<[Loc]>,
     slots: Box<[Slot]>,
-    fresh: AtomicU32,
+    used_slot_bound: AtomicU32,
     free_slots: FreeIndexStack,
     /// Multi-producer end of the unbounded give-back order queue; its sole consumer lives in [`GiveBacks`].
     orders: Producer<(GiveBackHandler, GiveBack), Multi>,
@@ -542,7 +542,7 @@ impl Planner {
         );
         let owner_count = u32::try_from(owners)
             .unwrap_or_else(|_| panic!("Planner owner count {owners} does not fit in u32"));
-        let free_slots = FreeIndexStack::new_empty(owner_count)
+        let free_slots = FreeIndexStack::new_full(owner_count)
             .unwrap_or_else(|error| panic!("cannot construct Planner free owner slots: {error}"));
         let slots = (0..owners).map(|_| Slot::default()).collect();
         let (_, orders_producer, orders_consumer) =
@@ -550,7 +550,7 @@ impl Planner {
         Arc::new_cyclic(|weak| Planner {
             locations,
             slots,
-            fresh: AtomicU32::new(0),
+            used_slot_bound: AtomicU32::new(0),
             free_slots,
             orders: orders_producer,
             orders_pending: AtomicU64::new(0),
@@ -602,20 +602,22 @@ impl Planner {
     /// Opens an owner. Panics when every slot is held (raise `with_owners`): owners are bounded so the planner never
     /// allocates on a claim path.
     pub fn open_owner(&self, spec: OwnerSpec) -> OwnerId {
-        let index = match self.free_slots.pop() {
-            Some(i) => i,
-            None => {
-                let i = self.fresh.fetch_add(1, Ordering::AcqRel);
-                assert!(
-                    (i as usize) < self.slots.len(),
-                    "the planner's {} owner slots are all held",
-                    self.slots.len()
-                );
-                i
-            }
+        self.try_open_owner(spec).unwrap_or_else(|_| {
+            panic!(
+                "the planner's {} owner slots are all held",
+                self.slots.len()
+            )
+        })
+    }
+
+    /// Opens an owner or returns the unchanged spec when every slot is held.
+    pub fn try_open_owner(&self, spec: OwnerSpec) -> Result<OwnerId, OwnerSpec> {
+        let Some(index) = self.free_slots.pop() else {
+            return Err(spec);
         };
         let s = &self.slots[index as usize];
-        // The slot is not live and nobody pins it (it was fresh or recycled): write its fields, then publish.
+        // The free index belongs to this opener until it publishes LIVE.
+        self.used_slot_bound.fetch_max(index + 1, Ordering::AcqRel);
         let generation = s.generation.load(Ordering::Acquire);
         s.priority.store(spec.priority.0, Ordering::Release);
         let (kind, id) = spec.scope.pack();
@@ -635,10 +637,10 @@ impl Planner {
             .map_or(std::ptr::null_mut(), |h| Box::into_raw(Box::new(h)));
         s.handler.store(handler, Ordering::Release);
         s.state.store(LIVE, Ordering::Release);
-        OwnerId {
+        Ok(OwnerId {
             slot: index,
             generation,
-        }
+        })
     }
 
     fn priority(&self, owner: OwnerId) -> Priority {
@@ -648,8 +650,8 @@ impl Planner {
     /// Elastic bytes at `location` held by live owners of priority below `priority`, less what is already ordered.
     fn reclaimable(&self, location: LocationId, priority: Priority) -> u64 {
         let l = usize::from(location.0);
-        let n = self.fresh.load(Ordering::Acquire) as usize;
-        self.slots[..n.min(self.slots.len())]
+        let n = self.used_slot_bound.load(Ordering::Acquire) as usize;
+        self.slots[..n]
             .iter()
             .filter(|s| s.live() && s.priority.load(Ordering::Acquire) < priority.0)
             .map(|s| {
@@ -767,7 +769,7 @@ impl Planner {
             });
         }
         let l = usize::from(location.0);
-        let n = (self.fresh.load(Ordering::Acquire) as usize).min(self.slots.len());
+        let n = self.used_slot_bound.load(Ordering::Acquire) as usize;
         let mut holders: Vec<(u16, u64, u32)> = (0..n)
             .filter_map(|i| {
                 let s = &self.slots[i];
@@ -899,7 +901,7 @@ impl Planner {
             return report;
         }
         let packed = (u64::from(owner.slot) << 32) | u64::from(owner.generation);
-        let n = (self.fresh.load(Ordering::Acquire) as usize).min(self.slots.len());
+        let n = self.used_slot_bound.load(Ordering::Acquire) as usize;
         // Leaf owners are common; avoid allocating the adjacency list when no child exists.
         let has_child = (0..n).any(|i| {
             #[cfg(test)]
@@ -997,7 +999,7 @@ impl Planner {
     /// Ends every live owner of `scope` (and their descendants).
     pub fn end_scope(&self, scope: Scope) -> LeakReport {
         let mut report = LeakReport::default();
-        let n = (self.fresh.load(Ordering::Acquire) as usize).min(self.slots.len());
+        let n = self.used_slot_bound.load(Ordering::Acquire) as usize;
         let has_match = (0..n).any(|i| {
             #[cfg(test)]
             self.record_tree_visit();
@@ -1037,7 +1039,8 @@ impl Planner {
             drop(unsafe { Box::from_raw(h) });
         }
         s.generation.fetch_add(1, Ordering::AcqRel);
-        let _ = self.free_slots.push(index);
+        let returned = self.free_slots.push(index);
+        debug_assert!(returned, "an ended owner slot must return once");
     }
 
     pub fn snapshot(&self) -> Snapshot {
@@ -1055,7 +1058,7 @@ impl Planner {
             })
             .collect();
         let mut owners = Vec::new();
-        let n = (self.fresh.load(Ordering::Acquire) as usize).min(self.slots.len());
+        let n = self.used_slot_bound.load(Ordering::Acquire) as usize;
         for s in &self.slots[..n] {
             if !s.live() {
                 continue;
@@ -1074,7 +1077,7 @@ impl Planner {
     /// location above its baseline use, is reported.
     pub fn check_baseline(&self, baseline: &Snapshot) -> LeakReport {
         let mut report = LeakReport::default();
-        let n = (self.fresh.load(Ordering::Acquire) as usize).min(self.slots.len());
+        let n = self.used_slot_bound.load(Ordering::Acquire) as usize;
         for s in &self.slots[..n] {
             if s.live() || s.state.load(Ordering::Acquire) == 0 {
                 continue;
