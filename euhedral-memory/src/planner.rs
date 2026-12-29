@@ -439,9 +439,8 @@ impl Slot {
             return "";
         }
         let len = self.name_len.load(Ordering::Acquire);
-        // SAFETY: (ptr, len) always come from one `&'static str` (written before the slot is published, read after;
-        // a recycled slot's next name is another `&'static str`, so either is valid UTF-8 of 'static lifetime). The
-        // pair is written as a unit while the slot is not live and nobody pins it.
+        // SAFETY: The caller holds a pin, so this slot cannot be reused between these loads.
+        // Both fields come from the same published &'static str.
         unsafe { std::str::from_utf8_unchecked(std::slice::from_raw_parts(p, len)) }
     }
 
@@ -475,6 +474,17 @@ impl Slot {
     fn unpin_raw(&self) -> bool {
         let before = self.state.fetch_sub(ONE, Ordering::AcqRel);
         before == ONE
+    }
+}
+
+struct ReportPin<'a> {
+    planner: &'a Planner,
+    owner: OwnerId,
+}
+
+impl Drop for ReportPin<'_> {
+    fn drop(&mut self) {
+        self.planner.unpin(self.owner.slot);
     }
 }
 
@@ -670,10 +680,14 @@ impl Planner {
 
     /// Pins the live generation, or releases the temporary pin if the slot was reused.
     fn pin(&self, owner: OwnerId) -> bool {
+        self.pin_if(owner, |state| state & LIVE != 0)
+    }
+
+    fn pin_if(&self, owner: OwnerId, eligible: impl Fn(u64) -> bool) -> bool {
         let slot = self.slot(owner);
         let mut state = slot.state.load(Ordering::Acquire);
         loop {
-            if state & LIVE == 0 || !slot.is(owner) {
+            if !eligible(state) || !slot.is(owner) {
                 return false;
             }
             #[cfg(test)]
@@ -1071,6 +1085,25 @@ impl Planner {
         debug_assert!(returned, "an ended owner slot must return once");
     }
 
+    fn pin_report_slot(
+        &self,
+        index: usize,
+        eligible: impl Fn(u64) -> bool,
+    ) -> Option<ReportPin<'_>> {
+        let generation = self.slots[index].generation.load(Ordering::Acquire);
+        let owner = OwnerId {
+            slot: index as u32,
+            generation,
+        };
+        if !self.pin_if(owner, eligible) {
+            return None;
+        }
+        Some(ReportPin {
+            planner: self,
+            owner,
+        })
+    }
+
     pub fn snapshot(&self) -> Snapshot {
         let locations = self
             .locations
@@ -1087,13 +1120,16 @@ impl Planner {
             .collect();
         let mut owners = Vec::new();
         let n = self.used_slot_bound.load(Ordering::Acquire) as usize;
-        for s in &self.slots[..n] {
-            if !s.live() {
+        for i in 0..n {
+            let Some(pin) = self.pin_report_slot(i, |state| state & LIVE != 0) else {
                 continue;
-            }
+            };
+            let s = self.slot(pin.owner);
             for (l, held) in s.held.iter().enumerate().take(self.locations.len()) {
                 let b = held.load(Ordering::Acquire);
                 if b > 0 {
+                    #[cfg(test)]
+                    self.hooks.on_before_report_name(pin.owner);
                     owners.push((s.name(), s.scope(), LocationId(l as u16), b));
                 }
             }
@@ -1106,13 +1142,16 @@ impl Planner {
     pub fn check_baseline(&self, baseline: &Snapshot) -> LeakReport {
         let mut report = LeakReport::default();
         let n = self.used_slot_bound.load(Ordering::Acquire) as usize;
-        for s in &self.slots[..n] {
-            if s.live() || s.state.load(Ordering::Acquire) == 0 {
+        for i in 0..n {
+            let Some(pin) = self.pin_report_slot(i, |state| state & LIVE == 0 && state != 0) else {
                 continue;
-            }
+            };
+            let s = self.slot(pin.owner);
             for (l, held) in s.held.iter().enumerate().take(self.locations.len()) {
                 let b = held.load(Ordering::Acquire);
                 if b > 0 {
+                    #[cfg(test)]
+                    self.hooks.on_before_report_name(pin.owner);
                     report.leaks.push(Leak {
                         owner: s.name(),
                         scope: s.scope(),
