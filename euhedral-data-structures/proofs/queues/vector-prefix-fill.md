@@ -26,7 +26,8 @@ may claim positions between batches. An ordinary reservation takes the
 smaller of the requested count and the observed room. A
 [resize](multi-producer-resize.md) reserves one item.
 
-Both public contracts preserve capacity and return the exact suffix
+Both public contracts preserve the input vector's allocated capacity
+and return the exact suffix
 `final(items)@ == old(items)@.skip(moved as int)` under their respective
 protocol preconditions. Only a bounded queue can return a short count.
 A producer may observe no room while a consumer publishes space or

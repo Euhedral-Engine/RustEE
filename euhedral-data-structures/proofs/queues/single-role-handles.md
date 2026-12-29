@@ -235,14 +235,25 @@ bounded and growing queues (`queues/queue/role_types/single_producer.rs`,
 `queues/core/assembly/single_consumer.rs`). Verified clients in
 [spsc_producer.rs](../../tests/unit/queues/spsc_producer.rs) and crate-root
 [spsc_consumer_client.rs](../../tests/unit/spsc_consumer_client.rs) prove
-unconditional ordered FIFO `offer`/`fill`/`poll`/`peek`/`drain`/`drain_while`/
-`clear`/`drain_to`/`drain_to_inspect`/`QueuedBatch`/`size_long` contracts,
+FIFO order across `offer`, `fill`, `poll`, `peek`, `drain`, `drain_while` and
+`clear` under the publication and ownership conditions above,
 queue-to-queue `drain_to` item preservation through `Producer::borrow_enqueue`,
 custom `RefusingSink<T>` refusal rollback via the blanket `Sink<T>` impl, and
 `peek -> release -> try_consumer -> poll` handoff across all four bounded/growing
 and tagged/pointer variants.
 
-Multi-producer and multi-consumer composition is now verified across all four
+A [batch visit](../../src/queues/queue/batch.rs) takes its initial budget from
+the consumer's actual size sample. An idle witness gives the exact count on
+a bounded queue and within the documented [size range](sizing-and-indexing.md#idle-queue-size)
+on a growing queue. Concurrent size estimates can include reservations that
+have not published a value. Each successful `next` spends one unit. A missed
+front spends the rest. Zero budget leaves the consumer at the same position
+even when the next publication is visible. The
+[public client](../../tests/unit/mpmc_consumer_client.rs) samples two items,
+consumes one, publishes a third and leaves that third item for the next
+visit. It also samples an empty queue before a later publication.
+
+Multi-producer and multi-consumer composition covers all four
 queue roles (`SpscQueue`, `SpmcQueue`, `MpscQueue`, `MpmcQueue`, both `TaggedSlot<T>`
 and `PointerSlot<T>`, bounded and growing) in `queues/core.rs`, `queues/queue.rs`,
 `queues/queue/mpmc.rs`, `queues/queue/spsc.rs`, `queues/queue/batch.rs`,
