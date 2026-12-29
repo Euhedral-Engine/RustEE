@@ -9,6 +9,7 @@ pub(super) struct Hooks {
     before_pin_cas: OwnerHook,
     after_pin_cas: OwnerHook,
     before_owner_retire: OwnerHook,
+    before_report_name: OwnerHook,
     before_owner_slot_take: OnceLock<Arc<dyn Fn(&'static str) + Send + Sync>>,
     pub(super) after_order_offer: OnceLock<Arc<dyn Fn() + Send + Sync>>,
     pub(super) on_graph_slot_live: OnceLock<Arc<dyn Fn(usize) + Send + Sync>>,
@@ -31,6 +32,12 @@ impl Hooks {
 
     pub(super) fn on_before_owner_retire(&self, owner: OwnerId) {
         if let Some(hook) = self.before_owner_retire.get() {
+            hook(owner);
+        }
+    }
+
+    pub(super) fn on_before_report_name(&self, owner: OwnerId) {
+        if let Some(hook) = self.before_report_name.get() {
             hook(owner);
         }
     }
@@ -595,4 +602,86 @@ fn a_stale_claim_returns_the_last_temporary_pin_after_a_replacement_ends() {
             .try_open_owner(OwnerSpec::new("reused", Priority(3), Scope::Process))
             .is_ok()
     );
+}
+
+#[test]
+fn snapshot_keeps_an_owner_name_with_its_sampled_claim_during_reuse() {
+    use std::time::Duration;
+
+    let planner = Planner::with_owners(
+        [LocationSpec {
+            kind: LocationKind::HostPageable,
+            capacity: 1,
+            reserve: 0,
+        }],
+        1,
+    );
+    let location = LocationId(0);
+    let owner = planner.open_owner(OwnerSpec::new("prior", Priority(1), Scope::Plan(1)));
+    let claim = planner.claim(owner, location, 1, "snapshot").unwrap();
+    let (sampled, resume) = owner_gate(&planner.hooks.before_report_name, move |candidate| {
+        candidate == owner
+    });
+
+    let (snapshot, competing) = std::thread::scope(|scope| {
+        let report = scope.spawn(|| planner.snapshot());
+        sampled
+            .recv_timeout(Duration::from_secs(10))
+            .expect("snapshot never sampled the first owner's claim");
+        assert!(!planner.end_owner(owner).is_clean());
+        drop(claim);
+        let competing =
+            planner.try_open_owner(OwnerSpec::new("later", Priority(2), Scope::Plan(2)));
+        resume.send(()).unwrap();
+        (report.join().unwrap(), competing)
+    });
+
+    assert_eq!(snapshot.owners, [("prior", Scope::Plan(1), location, 1)]);
+    let refused =
+        competing.expect_err("the snapshot must pin the first owner until its row is collected");
+    assert!(planner.try_open_owner(refused).is_ok());
+}
+
+#[test]
+fn baseline_check_reports_the_retired_owner_while_its_final_claim_is_returned() {
+    use std::time::Duration;
+
+    let planner = Planner::with_owners(
+        [LocationSpec {
+            kind: LocationKind::HostPageable,
+            capacity: 1,
+            reserve: 0,
+        }],
+        1,
+    );
+    let location = LocationId(0);
+    let baseline = planner.snapshot();
+    let owner = planner.open_owner(OwnerSpec::new("prior", Priority(1), Scope::Plan(1)));
+    let claim = planner.claim(owner, location, 1, "baseline").unwrap();
+    assert!(!planner.end_owner(owner).is_clean());
+    let (sampled, resume) = owner_gate(&planner.hooks.before_report_name, move |candidate| {
+        candidate == owner
+    });
+
+    let (report, competing) = std::thread::scope(|scope| {
+        let report = scope.spawn(|| planner.check_baseline(&baseline));
+        sampled
+            .recv_timeout(Duration::from_secs(10))
+            .expect("baseline check never sampled the retired owner's claim");
+        drop(claim);
+        let competing =
+            planner.try_open_owner(OwnerSpec::new("later", Priority(2), Scope::Plan(2)));
+        resume.send(()).unwrap();
+        (report.join().unwrap(), competing)
+    });
+
+    assert_eq!(report.leaks.len(), 1);
+    let leak = &report.leaks[0];
+    assert_eq!(
+        (leak.owner, leak.scope, leak.location, leak.bytes),
+        ("prior", Scope::Plan(1), location, 1)
+    );
+    let refused = competing
+        .expect_err("baseline check must pin the retired owner until its row is collected");
+    assert!(planner.try_open_owner(refused).is_ok());
 }
