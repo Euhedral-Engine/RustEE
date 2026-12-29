@@ -330,7 +330,8 @@ fn a_peer_can_offer_or_fill_between_the_first_two_parts_of_a_fill<T>(
         }
         if left < length && extra.is_some() {
             let value = extra.take().unwrap();
-            if let Some(second) = follow.take() {
+            if follow.is_some() {
+                let second = follow.take().unwrap();
                 let mut pair = Vec::new();
                 pair.push(value);
                 pair.push(second);

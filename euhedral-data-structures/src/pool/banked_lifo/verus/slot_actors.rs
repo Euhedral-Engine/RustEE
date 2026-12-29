@@ -42,11 +42,11 @@ verus! {
 /// A public call keeps this identity from entry through its last
 /// stack step. A drain can stop in user code after the detach.
 pub ghost enum Operation {
-    IndexPush(u32),
-    IndexPop,
     Push(usize, nat),
     Pop(usize),
     Drain(usize),
+    IndexPush(u32),
+    IndexPop,
 }
 
 pub ghost struct Invocation {
