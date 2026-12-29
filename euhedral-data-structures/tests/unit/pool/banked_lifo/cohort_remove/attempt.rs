@@ -132,11 +132,12 @@ pub(in crate::pool::banked_lifo) fn retry_inline_removal(
         ActorPhase::holds_own_member(handle.key());
         let tracked uncount_credit = create_open_invariant_credit();
         let tracked direct = pool.uncount_released(sponsor, &handle, uncount_credit);
+        let tracked mut journal = crate::pool::banked_lifo::pin::growth::PopJournal::new(pool);
         let tracked removal;
     }
     let result = {
         proof_with! { Tracked(view), Tracked(ready), Tracked(mark), Tracked(observed), Tracked((ticket, handle)), Tracked(None),
-        Tracked(None), Tracked(commit), Ghost(None), Tracked(direct), Tracked(roster), Ghost(link_ns), Tracked(None) => Tracked(removal) }
+        Tracked(None), Tracked(commit), Ghost(None), Tracked(direct), Tracked(roster), Ghost(link_ns), Tracked(None), Tracked(&mut journal) => Tracked(removal) }
         pool.remove_pinned(head, expected, available, id, epoch)
     };
     proof_decl! { let tracked owner = removal.owner; }
@@ -237,11 +238,12 @@ pub(in crate::pool::banked_lifo) fn first_loop_removal(
 ) -> Option<u32> {
     proof_decl! {
         let ghost key = member.1.key();
+        let tracked mut journal = crate::pool::banked_lifo::pin::growth::PopJournal::new(pool);
         let tracked removal;
     }
     let result = {
         proof_with! { Tracked(view), Tracked(ready), Tracked(mark), Tracked(observed), Tracked(member), Tracked(raw),
-        Tracked(counter), Tracked(commit), Ghost(actor), Tracked(sponsor), Tracked(roster), Ghost(link_ns), Tracked(None) => Tracked(removal) }
+        Tracked(counter), Tracked(commit), Ghost(actor), Tracked(sponsor), Tracked(roster), Ghost(link_ns), Tracked(None), Tracked(&mut journal) => Tracked(removal) }
         pool.remove_pinned(head, expected, available, id, epoch)
     };
     proof_decl! {
@@ -370,11 +372,12 @@ pub(in crate::pool::banked_lifo) fn retry_counted_removal(
         initial.message.value().decode(pool.encoding, pool.free_records.start_id(), (available, id));
         pool.project_record_at(id);
         pool.record_startup_namespaces(*ready, id);
+        let tracked mut journal = crate::pool::banked_lifo::pin::growth::PopJournal::new(pool);
         let tracked confirmed;
     }
     let pinned = {
         proof_with! { Tracked(&mut *view), Tracked(ready), Tracked(cohort), Tracked(&initial), Tracked(None), Tracked(&direct),
-        Tracked(idle), Ghost(link_ns), Ghost(available) => Tracked(confirmed) }
+        Tracked(idle), Ghost(link_ns), Ghost(available), Tracked(&mut journal) => Tracked(confirmed) }
         pool.pin(head, expected, id)
     };
     if !pinned {
@@ -434,7 +437,7 @@ pub(in crate::pool::banked_lifo) fn retry_counted_removal(
     }
     let result = {
         proof_with! { Tracked(view), Tracked(ready), Tracked(mark), Tracked(&observed), Tracked((ticket, handle)), Tracked(Some(raw)),
-        Tracked(Some(pin.count)), Tracked(commit), Ghost(Some(sponsor.key())), Tracked(direct), Tracked(roster), Ghost(link_ns), Tracked(None) => Tracked(removal) }
+        Tracked(Some(pin.count)), Tracked(commit), Ghost(Some(sponsor.key())), Tracked(direct), Tracked(roster), Ghost(link_ns), Tracked(None), Tracked(&mut journal) => Tracked(removal) }
         pool.remove_pinned(head, expected, available, id, epoch)
     };
     proof_with! { |= Tracked(Some(removal)) }

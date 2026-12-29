@@ -50,10 +50,13 @@ impl BankedLifo {
         with Tracked(view): Tracked<&mut ViewSeen>, Tracked(ready): Tracked<&BankedReady>,
             Tracked(cohort): Tracked<&CohortReady>, Tracked(mark): Tracked<&MarkObservation>,
             Tracked(roster): Tracked<&RosterInvariant>, Tracked(input): Tracked<SlotCustody>, Ghost(link_ns): Ghost<int>,
-            Tracked(access): Tracked<&mut RosterAccess>, Tracked(prefix): Tracked<&Flights>
+            Tracked(access): Tracked<&mut RosterAccess>, Tracked(prefix): Tracked<&Flights>,
+            Ghost(attempts): Ghost<PushHistory<'a>>
             -> receipt: Tracked<PushAttempt<'a>>
         requires
             self.ordered_prefix(head, *prefix),
+            attempts.len() == retries(*prefix),
+            super::super::pin::growth::records(self, super::super::pin::growth::pending(attempts)),
             head.uses(self, link_ns), head.record_operations_ready(self, *ready), head.census_ready(self, *roster),
             old(access).valid(), old(access).id() == self.slot_actor_id(),
             self.storage_ready(*ready), self.quota_layout(self.capacity()),
@@ -115,7 +118,8 @@ impl BankedLifo {
         }
         if expected == self.empty() {
             proof_decl! {
-                let ghost active = super::super::cohort_admission::proof::verus::execution::start_push(*self, *head, history, entered);
+                let ghost active = super::super::cohort_admission::proof::verus::execution::start_push(
+                    *self, *head, history, entered, super::super::pin::growth::pending(attempts));
                 let tracked result;
             }
             let pushed = {
@@ -334,14 +338,18 @@ impl BankedLifo {
             let ghost entered = view@;
             let tracked validated;
         }
+        proof_decl! { let tracked mut recorded = super::super::pin::growth::PopJournal::new(self); }
         let pinned = {
             proof_with! { Tracked(&mut *view), Tracked(ready), Tracked(cohort), Tracked(initial), Tracked(None), Tracked(actor),
-            Tracked(raw), Ghost(link_ns), Ghost(available) => Tracked(validated) }
+            Tracked(raw), Ghost(link_ns), Ghost(available), Tracked(&mut recorded) => Tracked(validated) }
             self.pin(head, expected, id)
         };
         proof! {
             let checked = view@;
             let pair = (available, id);
+            if validated.raw.is_some() {
+                self.project_record_at(id);
+            }
             if validated.raw.is_some() && validated.raw.unwrap().units.is_some() {
                 carries_raw_single(validated.raw.unwrap().units.unwrap().token.multiset(), Some(actor.key()));
             }

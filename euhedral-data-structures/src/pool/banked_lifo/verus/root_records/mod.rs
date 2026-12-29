@@ -152,6 +152,7 @@ pub(in crate::pool::banked_lifo) type RootProposal = (RootPublication, RootBudge
 
 /// The structural reference of a counted epoch keeps its backing charge live.
 pub tracked struct RootBudget {
+    pub ghost published: euhedral_weak_memory::atomic_weak::AtomicPointsTo<u64>,
     pub tracked available: Option<ReferenceUnits>,
     pub tracked hold: Option<RootHold>,
     pub tracked escrow: EscrowRight,
@@ -167,6 +168,7 @@ impl RootBudget {
     ) -> bool {
         let key = publication.binding.key;
         let count = self.units(available);
+        &&& super::super::pin::growth::issued(self.published, publication, birth)
         &&& view.contains(publication.view)
         &&& self.escrow.instance_id() == key.refs.1 && self.escrow.key() == birth
         &&& publication.backed_by(registry)

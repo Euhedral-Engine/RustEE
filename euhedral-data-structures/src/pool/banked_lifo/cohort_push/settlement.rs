@@ -70,6 +70,7 @@ impl BankedLifo {
             self.epoch_at(proposal.0.value().epoch.index(), proposal.0.value().epoch),
         ensures
             final(view)@.contains(settled@.compared) && settled@.compared.contains(old(view)@),
+            settled@.counted(self),
             settled@.comparison.roots.is_some() == pushed,
             settled@.comparison.failed.is_some() == !pushed,
             settled@.comparison.before.loc() == head.fast.tagged.cohort_loc(),
@@ -179,10 +180,13 @@ impl BankedLifo {
             head.project_cohort(self, link_ns);
             head.project_record_operations(self, *ready);
             self.record_startup_namespaces(*ready, id);
+            self.project_record_at(id);
+            reveal(PushSettlement::counted);
         }
         let next = self.encoding.pack(available, id);
         proof_decl! {
             let ghost entered = view@;
+            let ghost published = proposal.1.published;
             let ghost original = loan;
             let ghost source = pin;
             let tracked compared;
@@ -196,7 +200,7 @@ impl BankedLifo {
         if pushed {
             proof_decl! {
                 let tracked settled = PushSettlement {
-                    comparison: compared.0, compared: compared_view, retry: None, raw: None, idle: None, actor: None,
+                    published, comparison: compared.0, compared: compared_view, retry: None, raw: None, idle: None, actor: None,
                     access: compared.5.access,
                     debt: compared.4, release: None, revision: None, retainer: None, handoff: None,
                 };
@@ -218,7 +222,7 @@ impl BankedLifo {
                     compared.3.unwrap().forward(source.unwrap().0, entered, view@, 1);
                 }
                 let tracked settled = PushSettlement {
-                    comparison: compared.0, compared: compared_view, retry: compared.2, raw: compared.3,
+                    published, comparison: compared.0, compared: compared_view, retry: compared.2, raw: compared.3,
                     idle: compared.5.idle, actor: Some(released.4), access: compared.5.access, debt: None, release: Some(released.0@),
                     revision: released.1, retainer: released.2@, handoff: released.3,
                 };

@@ -7,6 +7,7 @@ use super::super::cohort_detached::CursorStep;
 use super::super::dispatch::SlotCustody;
 use super::super::encoding::FIRST_EPOCH;
 use super::super::epoch::Epoch;
+use super::super::pin::growth::{self, TrialRow};
 use super::super::trusted::backings::{MemberId, MemberKey, MemberMode};
 use super::super::trusted::epoch_refs::EpochLifetime;
 use super::super::trusted::epoch_word::EpochAccess;
@@ -136,21 +137,99 @@ impl CohortEmptySample {
 /// An admission assigns a quantity. Only a successful root or cursor
 /// update selects the link to hand to the caller.
 pub(in crate::pool::banked_lifo) ghost enum PopUpdate {
-    Root(CohortCas, ThreadView, ThreadView),
+    Root(CohortCas, ThreadView, ThreadView, bool, Seq<TrialRow>),
     Cursor(usize, CursorStep, u64, u64),
 }
 
 impl PopUpdate {
+    /// The winning branch carries its own record of the admission
+    /// and every attempted pin, independent of the reported journal.
+    pub(in crate::pool::banked_lifo) open spec fn capture(self) -> (bool, Seq<TrialRow>) {
+        match self {
+            Self::Root(_, _, _, retained, rows) => (retained, rows),
+            Self::Cursor(..) => (true, Seq::empty()),
+        }
+    }
+
+    /// Immediate removal uses the member's existing reference. A retained
+    /// retry takes a fresh pin on the record it displaces, if any.
+    #[verifier::opaque]
+    pub(in crate::pool::banked_lifo) open spec fn winner(self, row: TrialRow, retained: bool) -> bool {
+        let comparison = self.comparison().unwrap().0;
+        let (prior, next) = comparison.roots.unwrap();
+        &&& self.comparison().is_some() && comparison.roots.is_some()
+        &&& self.capture().0 == retained
+        &&& self.capture().1.len() > 0 && self.capture().1.last() == row
+        &&& row.0.is_some()
+        &&& next.value().identity == Some(row.0.unwrap().0)
+        &&& next.value().publication == Some(row.0.unwrap().1)
+        &&& row.1.is_some() == (retained && prior.value().identity.is_some())
+        &&& row.1.is_some() ==> {
+            let snapshot = row.1.unwrap();
+            &&& snapshot.4 == Some(true)
+            &&& snapshot.5 == Some((prior.value().identity.unwrap(), prior.value().publication.unwrap()))
+            &&& prior.value().publication.is_some()
+            &&& prior.value().publication.unwrap().binding.key.index == snapshot.0
+        }
+    }
+
+    pub(in crate::pool::banked_lifo) proof fn identify(self, row: TrialRow)
+        requires self.winner(row, self.capture().0),
+        ensures ({
+            let cas = self.comparison().unwrap().0;
+            let prior = cas.roots.unwrap().0.value();
+            &&& cas.roots.is_some()
+            &&& row.1.is_some() == (self.capture().0 && prior.identity.is_some())
+            &&& row.1.is_some() ==> {
+                let pin = row.1.unwrap();
+                &&& pin.4 == Some(true)
+                &&& prior.publication.is_some()
+                &&& pin.5 == Some((prior.identity.unwrap(), prior.publication.unwrap()))
+            }
+        }),
+    {
+        reveal(PopUpdate::winner);
+    }
+
+    pub(super) proof fn confirm(
+        self, row: TrialRow, retained: bool, observed: CohortMessage,
+    )
+        requires
+            self.comparison().is_some(),
+            self.capture().0 == retained, self.capture().1.len() > 0,
+            self.capture().1.last() == row,
+            ({
+                let cas = self.comparison().unwrap().0;
+                let (prior, next) = cas.roots.unwrap();
+                &&& cas.roots.is_some()
+                &&& row.0.is_some()
+                &&& next.value().identity == Some(row.0.unwrap().0)
+                &&& next.value().publication == Some(row.0.unwrap().1)
+                &&& prior.value().identity == observed.identity
+                &&& prior.value().publication == observed.publication
+            }),
+            row.1.is_some() == (retained && observed.identity.is_some()),
+            row.1.is_some() ==> {
+                let pin = row.1.unwrap();
+                &&& pin.4 == Some(true) && observed.publication.is_some()
+                &&& pin.5 == Some((observed.identity.unwrap(), observed.publication.unwrap()))
+                &&& observed.publication.unwrap().binding.key.index == pin.0
+            },
+        ensures self.winner(row, retained),
+    {
+        reveal(PopUpdate::winner);
+    }
+
     pub(in crate::pool::banked_lifo) open spec fn comparison(self) -> Option<Success> {
         match self {
-            Self::Root(cas, entered, returned) => Some((cas, entered, returned)),
+            Self::Root(cas, entered, returned, _, _) => Some((cas, entered, returned)),
             Self::Cursor(..) => None,
         }
     }
 
     pub(in crate::pool::banked_lifo) open spec fn tips(self) -> (u32, u32) {
         match self {
-            Self::Root(cas, _, _) => {
+            Self::Root(cas, _, _, _, _) => {
                 let (prior, following) = cas.roots.unwrap();
                 (prior.value().tip.0, following.value().tip.0)
             },
@@ -164,7 +243,7 @@ impl PopUpdate {
     ) -> bool {
         &&& self.tips() == (slot, custody.0.write.value().successor)
         &&& match self {
-            Self::Root(cas, entered, finished) => {
+            Self::Root(cas, entered, finished, _, _) => {
                 let (prior, following) = cas.roots.unwrap();
                 &&& entered.contains(invoked) && returned.contains(finished)
                 &&& cas.roots.is_some()
@@ -191,6 +270,7 @@ impl PopUpdate {
 }
 
 pub(super) tracked struct AdmitOutcome<'a> {
+    pub ghost trial: TrialRow,
     pub ghost admission_cas: Option<Success>,
     pub ghost candidate: Option<Candidate>,
     pub tracked loss: Option<super::super::cohort_admission::AdmissionLoss>,
@@ -201,6 +281,7 @@ pub(super) tracked struct AdmitOutcome<'a> {
 }
 
 pub(super) tracked struct RetryOutcome<'a> {
+    pub ghost trial: TrialRow,
     pub ghost candidate: Option<Candidate>,
     pub tracked delay: Option<crate::pool::banked_lifo::cohort_admission::progress::Delay>,
     pub tracked removed: Option<SlotCustody>,
@@ -209,6 +290,8 @@ pub(super) tracked struct RetryOutcome<'a> {
 }
 
 pub(in crate::pool::banked_lifo) tracked struct CohortPop {
+    pub ghost journal: growth::PopJournal,
+    pub ghost trials: Seq<TrialRow>,
     pub ghost admissions: Admissions,
     pub ghost immediate: Option<Candidate>,
     pub ghost installed: Option<Candidate>,
@@ -221,6 +304,20 @@ pub(in crate::pool::banked_lifo) tracked struct CohortPop {
 impl CohortPop {
     pub(in crate::pool::banked_lifo) open spec fn progress(self, lifo: &BankedLifo, head: &LifoHead) -> bool {
         let won = self.update.is_some() && self.update.unwrap().comparison().is_some();
+        let retries = super::super::cohort_admission::progress::retries(self.attempts.0);
+        &&& self.journal.matches(lifo, self.trials)
+        &&& won ==> {
+            let update = self.update.unwrap();
+            &&& update.capture().1 == self.trials
+            &&& update.winner(self.trials.last(), update.capture().0)
+        }
+        &&& if self.update.is_none() {
+            self.trials.len() == 0
+        } else if self.update.unwrap().capture().0 {
+            self.trials.len() == retries + 2
+        } else {
+            retries == 0 && self.trials.len() == 1
+        }
         &&& head.has_admission(self.admissions, self.update.is_some())
         &&& self.immediate.is_some() ==> lifo.reserved_candidate(self.immediate.unwrap())
         &&& self.installed.is_some() == won

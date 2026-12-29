@@ -31,6 +31,7 @@ impl BankedLifo {
         &self, head: &LifoHead, slot: u32, input: SlotCustody, entered: ThreadView,
         retries: PushHistory, held: SlotCustody, finished: ThreadView,
     ) -> bool {
+        &&& super::super::pin::growth::records(self, super::super::pin::growth::pending(retries))
         &&& if retries.len() == 0 { input == held && entered == finished }
             else { retries[0].0 == entered && retries[0].1 == input }
         &&& forall|i: int| 0 <= i < retries.len() ==> {
@@ -54,6 +55,10 @@ impl BankedLifo {
             self.push_retries(head, slot, input, entered, retries.push((before, held, step)), step.retry.unwrap(), after),
     {
         let extended = retries.push((before, held, step));
+        step.check_row(self, head, slot, held, before, after, false);
+        super::super::pin::growth::append_pending(self, super::super::pin::growth::pending(retries), step.row());
+        assert(super::super::pin::growth::pending(extended)
+            =~= super::super::pin::growth::pending(retries).push(step.row()));
         assert forall|i: int| 0 <= i < extended.len() implies {
             let (start, prior, attempt) = #[trigger] extended[i];
             let (end, next) = if i + 1 < extended.len() {
@@ -140,7 +145,7 @@ impl BankedLifo {
             }
             let pushed = {
                 proof_with! { Tracked(&mut *view), Tracked(ready), Tracked(cohort), Tracked(mark),
-                Tracked(roster), Tracked(held), Ghost(link_ns), Tracked(&mut *access), Tracked(&prefix) => Tracked(attempt) }
+                Tracked(roster), Tracked(held), Ghost(link_ns), Tracked(&mut *access), Tracked(&prefix), Ghost(retries) => Tracked(attempt) }
                 self.try_push_cohort(head, node, slot)
             };
             if pushed {

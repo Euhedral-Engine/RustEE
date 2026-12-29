@@ -4,6 +4,8 @@
 use super::{BankedLifo, LifoHead};
 use crate::pool::banked_lifo::encoding::FIRST_EPOCH;
 #[cfg(verus_keep_ghost)]
+use crate::pool::banked_lifo::pin::growth;
+#[cfg(verus_keep_ghost)]
 use crate::pool::banked_lifo::tagged::cohort_encoding;
 #[cfg(verus_keep_ghost)]
 use crate::pool::banked_lifo::trusted::active_chain::EpochRegistration;
@@ -43,10 +45,11 @@ impl BankedLifo {
             Tracked(cohort): Tracked<&CohortReady>, Tracked(initial): Tracked<&CohortSample>,
             Tracked(floor): Tracked<Option<&CohortRoots::messages>>,
             Tracked(actor): Tracked<&SlotActor>,
-            Tracked(raw): Tracked<RawActorRight>, Ghost(link_ns): Ghost<int>, Ghost(available): Ghost<u32>
+            Tracked(raw): Tracked<RawActorRight>, Ghost(link_ns): Ghost<int>, Ghost(available): Ghost<u32>,
+            Tracked(journal): Tracked<&mut growth::PopJournal>
             -> outcome: Tracked<CohortPin<'a>>
         requires
-            head.uses(self, link_ns),
+            old(journal).pending.1.is_none(), head.uses(self, link_ns),
             floor.is_some() ==> floor.unwrap().instance_id() == head.fast.tagged.record_log_id(),
             self.encoding.valid(available, id), self.encoding.word(available, id) == expected,
             id != self.encoding.empty_id(),
@@ -67,6 +70,20 @@ impl BankedLifo {
             },
         ensures
             final(vs)@.contains(old(vs)@),
+            final(journal).rows == old(journal).rows,
+            final(journal).pending == (old(journal).pending.0,
+                growth::observation(id, outcome@.raw)),
+            growth::recorded(self, final(journal).pending.1),
+            pinned ==> {
+                let seen = final(journal).pending.1;
+                let sample = outcome@.sample.unwrap().message.value();
+                &&& seen.is_some() == (id != FIRST_EPOCH)
+                &&& seen.is_some() ==> {
+                    let pin = seen.unwrap();
+                    &&& pin.0 == id && pin.4 == Some(true)
+                    &&& pin.5 == Some((sample.identity.unwrap(), sample.publication.unwrap()))
+                }
+            },
             outcome@.raw.is_some() == (id != FIRST_EPOCH),
             outcome@.raw.is_some() ==> {
                 let loaded = outcome@.raw.unwrap();
@@ -171,6 +188,7 @@ impl BankedLifo {
         expected: u64,
         id: usize,
     ) -> bool {
+        proof_decl! { reveal(growth::observation); let ghost invoked = vs@; }
         if id == FIRST_EPOCH {
             proof_decl! { let tracked sample; let ghost entered = vs@; }
             let observed = {
@@ -199,6 +217,8 @@ impl BankedLifo {
         proof_decl! {
             let tracked (pin, idle, zero) = acquired;
             let ghost attempted = pin;
+            journal.pinned(id, pin);
+            let ghost observation = growth::snapshot(self, id, Some(attempted), invoked);
         }
         if !acquired_pin {
             return {

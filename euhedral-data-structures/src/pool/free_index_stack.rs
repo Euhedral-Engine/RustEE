@@ -253,6 +253,113 @@ impl FreeIndexStack {
         }
     }
 
+    /// Cohort proposal count and failed reference comparisons for the
+    /// indexed proposal, including any retry before a completed push.
+    pub closed spec fn pin_losses(&self, receipt: FreeIndexPush<'_>, index: nat) -> (nat, nat) {
+        progress::pin_losses(receipt.publication.unwrap().1, index)
+    }
+
+    /// The fallback proposal's count publication, its timestamp, the
+    /// matching proposal ordinal and the checked match against that row.
+    pub closed spec fn matched_birth(&self, receipt: FreeIndexPush<'_>)
+        -> Option<(AtomicPointsTo<u64>, nat, nat, bool)>
+    {
+        progress::matched_birth(self.lifo, receipt.publication.unwrap().1)
+    }
+
+    pub proof fn account_birth(
+        &self, idx: u32, invoked: ThreadView, returned: ThreadView, receipt: FreeIndexPush<'_>,
+    )
+        requires self.pushed(idx, true, invoked, returned, receipt),
+        ensures ({
+            let origin = self.matched_birth(receipt);
+            &&& origin.is_some() == self.selector_change(receipt).5
+            &&& origin.is_some() ==> {
+                let (point, at, i, matched) = origin.unwrap();
+                let h = point.hist();
+                &&& matched && i + 1 == self.pin_losses(receipt, 0).0
+                &&& h.is_max_timestamp(at) && h.value(at) > 0
+                &&& at == 0 || !h.contains_timestamp((at-1) as nat) || h.value((at-1) as nat) == 0
+            }
+        }),
+    {
+        let (input, pushed) = receipt.publication.unwrap();
+        progress::account_birth(self.lifo, padded_inner(self.head), pushed, idx, input, receipt.checked, returned);
+    }
+
+    /// An unmatched rise in that record's count. The flag separates a
+    /// fresh publication from a positive pin at the given timestamp.
+    pub closed spec fn outside_growth(&self, receipt: FreeIndexPush<'_>, index: nat, event: (bool, nat)) -> bool {
+        progress::outside_growth(receipt.publication.unwrap().1, index, event)
+    }
+
+    pub proof fn account_pin(
+        &self, namespace: int, idx: u32, invoked: ThreadView, returned: ThreadView,
+        receipt: FreeIndexPush<'_>, index: nat,
+    ) -> (outside: Option<(bool, nat)>)
+        requires self.wf(namespace), self.pushed(idx, true, invoked, returned, receipt),
+        ensures ({
+            let (attempts, failures) = self.pin_losses(receipt, index);
+            &&& attempts == if self.selector_change(receipt).5 { receipt.publication_delays().0 + 1 } else { 0nat }
+            &&& outside.is_some() == (exists|event: (bool, nat)| #[trigger] self.outside_growth(receipt, index, event))
+            &&& outside.is_some() ==> self.outside_growth(receipt, index, outside.unwrap())
+            &&& failures <= (self.slots() + 3) * attempts || outside.is_some()
+            &&& index >= attempts ==> failures == 0 && outside.is_none()
+        }),
+    {
+        let (input, pushed) = receipt.publication.unwrap();
+        receipt.identify_delays();
+        let event = progress::bound_pin(self.lifo, padded_inner(self.head), pushed, index, idx,
+            input, receipt.checked, returned);
+        if event.is_some() {
+            assert(self.outside_growth(receipt, index, event.unwrap()));
+        } else {
+            assert forall|e: (bool, nat)| !(#[trigger] self.outside_growth(receipt, index, e)) by {
+                assert(!progress::outside_growth(pushed, index, e));
+            }
+        }
+        let (attempts, failures) = self.pin_losses(receipt, index);
+        assert(attempts == if self.selector_change(receipt).5 { receipt.publication_delays().0 + 1 } else { 0nat });
+        assert(failures <= (self.slots() + 3) * attempts || event.is_some());
+        event
+    }
+
+    /// Admission, retry and terminal rows for this pop, and failed
+    /// reference comparisons on the indexed row.
+    pub closed spec fn pop_pin_losses(&self, checkout: FreeIndexPop, index: nat) -> (nat, nat) {
+        progress::removal_losses(checkout.popped, index)
+    }
+
+    pub closed spec fn outside_pop_growth(&self, checkout: FreeIndexPop, index: nat, e: (bool, nat)) -> bool {
+        progress::missing_removal(self.lifo, checkout.popped, index, e)
+    }
+
+    pub proof fn account_pop_pin(
+        &self, namespace: int, result: Option<u32>, invoked: ThreadView, returned: ThreadView,
+        checkout: FreeIndexPop, index: nat,
+    ) -> (outside: Option<(bool, nat)>)
+        requires self.wf(namespace), self.popped(result, invoked, returned, checkout),
+        ensures ({
+            let (n, losses) = self.pop_pin_losses(checkout, index);
+            &&& n == 0 <==> result.is_none() || self.reader_visits(checkout).2
+            &&& outside.is_some() == (exists|e: (bool, nat)| #[trigger] self.outside_pop_growth(checkout, index, e))
+            &&& outside.is_some() ==> self.outside_pop_growth(checkout, index, outside.unwrap())
+            &&& losses <= (self.slots() + 3) * n || outside.is_some()
+            &&& index >= n ==> losses == 0 && outside.is_none()
+        }),
+    {
+        let event = progress::bound_removal_pin(self.lifo, padded_inner(self.head), checkout.popped, index,
+            result, checkout.custody, invoked, checkout.removed_at);
+        if event.is_some() {
+            assert(self.outside_pop_growth(checkout, index, event.unwrap()));
+        } else {
+            assert forall|e: (bool, nat)| !(#[trigger] self.outside_pop_growth(checkout, index, e)) by {
+                assert(!progress::missing_removal(self.lifo, checkout.popped, index, e));
+            }
+        }
+        event
+    }
+
     /// The installed tagged edit, or the switch that made fallback
     /// permanent. A switch may predate this invocation. The final two
     /// values count changes and indicate omitted edits for that step.
@@ -300,6 +407,50 @@ impl FreeIndexStack {
     ) -> (nat, nat, bool) {
         progress::publish_then_checkout(self.lifo, padded_inner(self.head),
             pushed.publication.unwrap().1, published, checkout.popped)
+    }
+
+    /// Proposal rows and failed pin comparisons across a push and pop.
+    pub closed spec fn pin_totals(
+        &self, pushed: FreeIndexPush<'_>, published: ThreadView, checkout: FreeIndexPop,
+    ) -> (nat, nat) {
+        progress::pin_totals(padded_inner(self.head), pushed.publication.unwrap().1, published, checkout.popped)
+    }
+
+    /// An unmatched rise in the physical count history at a row's last
+    /// comparison. The tuple is (proposal index, is a birth, timestamp).
+    pub closed spec fn unmatched_growth(
+        &self, pushed: FreeIndexPush<'_>, published: ThreadView, checkout: FreeIndexPop, event: (nat, bool, nat),
+    ) -> bool {
+        progress::outside_pair(self.lifo, padded_inner(self.head), pushed.publication.unwrap().1,
+            published, checkout.popped, event)
+    }
+
+    pub proof fn account_pins(
+        &self, namespace: int, idx: u32, invoked: ThreadView, published: ThreadView, pushed: FreeIndexPush<'_>,
+        result: Option<u32>, entered: ThreadView, returned: ThreadView, checkout: FreeIndexPop,
+    ) -> (event: Option<(nat, bool, nat)>)
+        requires self.wf(namespace), self.pushed(idx, true, invoked, published, pushed),
+            self.popped(result, entered, returned, checkout),
+        ensures ({
+            let (n, failures) = self.pin_totals(pushed, published, checkout);
+            &&& n == self.pin_losses(pushed, 0).0 + self.pop_pin_losses(checkout, 0).0
+            &&& n <= self.publication_checkout_progress(pushed, published, checkout).0 + 4
+            &&& event.is_some() == (exists|e: (nat, bool, nat)| #[trigger] self.unmatched_growth(pushed, published, checkout, e))
+            &&& event.is_some() ==> event.unwrap().0 < n && self.unmatched_growth(pushed, published, checkout, event.unwrap())
+            &&& failures <= (self.slots() + 3) * n * n || event.is_some()
+        }),
+    {
+        let (input, receipt) = pushed.publication.unwrap();
+        let event = progress::account_pins(self.lifo, padded_inner(self.head), receipt, idx, input,
+            pushed.checked, published, checkout.popped, result, checkout.custody, entered, checkout.removed_at);
+        if event.is_some() {
+            assert(self.unmatched_growth(pushed, published, checkout, event.unwrap()));
+        } else {
+            assert forall|e: (nat, bool, nat)| !(#[trigger] self.unmatched_growth(pushed, published, checkout, e)) by {
+                assert(!progress::outside_pair(self.lifo, padded_inner(self.head), receipt, published, checkout.popped, e));
+            }
+        }
+        event
     }
 
     /// None identifies a selector timestamp. Some(false) and Some(true)

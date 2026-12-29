@@ -101,6 +101,7 @@ impl BankedLifo {
             &&& cas.before.loc() == head.fast.tagged.cohort_loc() && cas.after.loc() == cas.before.loc()
             &&& result.compared.contains(receipt.compared_from) && finished.contains(result.compared)
             &&& cas.roots.is_some() == pushed && cas.failed.is_some() == !pushed
+            &&& result.counted(self)
             &&& result.release.is_some() == !pushed
             &&& result.handoff == receipt.handoff && result.revision == receipt.revision
             &&& if pushed {
