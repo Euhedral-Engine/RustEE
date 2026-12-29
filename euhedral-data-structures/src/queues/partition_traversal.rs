@@ -8,6 +8,8 @@ use super::partitioned::{CallbackHistory, DispatchHistory};
 use vstd::arithmetic::div_mod::lemma_add_mod_noop_right;
 #[cfg(verus_keep_ghost)]
 use vstd::arithmetic::div_mod::lemma_small_mod;
+#[cfg(verus_keep_ghost)]
+use vstd::arithmetic::div_mod::lemma_sub_mod_noop;
 use vstd::prelude::*;
 
 verus! {
@@ -70,6 +72,35 @@ pub open spec fn callbacks_follow<C>(states: Seq<(C, C)>, initial: C) -> bool {
     callback_handoffs(states, initial, if states.len() == 0 { initial } else { states.last().1 })
 }
 
+pub open spec fn not_visited<P>(
+    visits: Seq<(usize, PartitionEvent<P>)>, partition: int,
+) -> bool {
+    forall |j: int| 0 <= j < visits.len() ==> (#[trigger] visits[j]).0 != partition
+}
+
+/// Two indices in one circuit differ by less than the modulus, even across wrap.
+proof fn next_partition_is_new<P>(
+    visits: Seq<(usize, PartitionEvent<P>)>, partitions: usize, start: usize, index: usize,
+    limit: u64, total: u64,
+)
+    requires
+        drain_visits(visits, partitions, start, limit, total),
+        visits.len() < partitions,
+        index as int == (start as int + visits.len()) % partitions as int,
+    ensures not_visited(visits, index as int),
+{
+    assert forall |j: int| 0 <= j < visits.len() implies (#[trigger] visits[j]).0 != index by {
+        lemma_sub_mod_noop(start as int + visits.len(), start as int + j, partitions as int);
+        lemma_small_mod((visits.len() - j) as nat, partitions as nat);
+        lemma_small_mod(0, partitions as nat);
+        if visits[j].0 == index {
+            assert(((start as int + visits.len()) % partitions as int
+                - (start as int + j) % partitions as int) % partitions as int == 0);
+            assert(false);
+        }
+    }
+}
+
 pub(crate) trait PartitionDrain {
     type Partition;
     type Item;
@@ -84,9 +115,12 @@ pub(crate) trait PartitionDrain {
     spec fn uses_predicate(callbacks: Self::Callbacks) -> bool;
     #[verifier::prophetic]
     spec fn ready(&self) -> bool;
+    #[verifier::prophetic]
+    spec fn recorded(&self, visits: Seq<(usize, PartitionEvent<Self::Partition>)>) -> bool;
 
     fn take_partition(
         &mut self, partition: usize, limit: u64,
+        Ghost(prior): Ghost<Seq<(usize, PartitionEvent<Self::Partition>)>>,
         Tracked(history): Tracked<&mut DispatchHistory<Self::Partition, Self::Item>>,
         Tracked(callbacks): Tracked<&mut CallbackHistory<Self::Callbacks>>,
     )
@@ -95,6 +129,8 @@ pub(crate) trait PartitionDrain {
             partition < old(self).partitions().len(),
             limit > 0,
             old(self).ready(),
+            old(self).recorded(prior),
+            not_visited(prior, partition as int),
             old(callbacks).current() == old(self).callbacks(),
             old(history).handles() == old(self).partitions(),
         ensures
@@ -108,6 +144,8 @@ pub(crate) trait PartitionDrain {
                 drain_count: count,
             }),
             final(self).ready(),
+            final(self).recorded(prior.push((partition, observation@))),
+            final(self).callbacks() == old(self).callbacks(),
             observation@ == (old(self).partitions()[partition as int], limit, count),
             final(callbacks).identity() == old(callbacks).identity(),
             final(callbacks).initial() == old(callbacks).initial(),
@@ -128,10 +166,13 @@ pub(crate) fn drain_partitions<D: PartitionDrain>(
     Tracked(callbacks): Tracked<&mut CallbackHistory<D::Callbacks>>,
 ) -> ((total, visits): TraversalResult<D::Partition>)
     requires partitions > 0, partitions == old(drain).partitions().len(), limit == 0 || old(drain).ready(), old(history).handles() == old(drain).partitions(),
+        old(drain).recorded(Seq::empty()),
         old(callbacks).initial() == old(drain).callbacks(), old(callbacks).handoffs().len() == 0,
     ensures
         drain_visits(visits@, partitions, start_partition % partitions, limit, total),
         visits_select(visits@, old(drain).partitions()),
+        final(drain).recorded(visits@),
+        final(drain).callbacks() == old(drain).callbacks(),
         final(drain).partitions() == old(drain).partitions(),
         final(drain).future_partitions() == old(drain).future_partitions(),
         final(drain).anchor() == old(drain).anchor(),
@@ -172,6 +213,8 @@ pub(crate) fn drain_partitions<D: PartitionDrain>(
             index as int == (start as int + visited as int) % partitions as int,
             visits.len() == visited <= partitions,
             drain_visits(visits, partitions, start, limit, total),
+            drain.recorded(visits),
+            drain.callbacks() == initial,
             drain.partitions() == configured,
             drain.future_partitions() == forecast,
             drain.anchor() == fixed,
@@ -200,8 +243,9 @@ pub(crate) fn drain_partitions<D: PartitionDrain>(
         decreases partitions - visited,
     {
         let remaining = limit - total;
+        proof { next_partition_is_new(visits, partitions, start, index, limit, total); }
         let (count, Ghost(observation)) = drain.take_partition(
-            index, remaining, Tracked(&mut *history), Tracked(&mut *callbacks),
+            index, remaining, Ghost(visits), Tracked(&mut *history), Tracked(&mut *callbacks),
         );
         proof {
             let prior_visits = visits;
@@ -231,10 +275,13 @@ pub(crate) fn drain_partitions_from_zero<D: PartitionDrain>(
     Tracked(callbacks): Tracked<&mut CallbackHistory<D::Callbacks>>,
 ) -> ((total, visits): TraversalResult<D::Partition>)
     requires partitions > 0, partitions == old(drain).partitions().len(), limit == 0 || old(drain).ready(), old(history).handles() == old(drain).partitions(),
+        old(drain).recorded(Seq::empty()),
         old(callbacks).initial() == old(drain).callbacks(), old(callbacks).handoffs().len() == 0,
     ensures
         drain_visits(visits@, partitions, 0, limit, total),
         visits_select(visits@, old(drain).partitions()),
+        final(drain).recorded(visits@),
+        final(drain).callbacks() == old(drain).callbacks(),
         final(drain).partitions() == old(drain).partitions(),
         final(drain).future_partitions() == old(drain).future_partitions(),
         final(drain).anchor() == old(drain).anchor(),
@@ -267,6 +314,8 @@ pub(crate) fn drain_partitions_from_zero<D: PartitionDrain>(
             partitions > 0,
             visits.len() == index <= partitions,
             drain_visits(visits, partitions, 0, limit, total),
+            drain.recorded(visits),
+            drain.callbacks() == initial,
             drain.partitions() == configured,
             drain.future_partitions() == forecast,
             drain.anchor() == fixed,
@@ -295,8 +344,12 @@ pub(crate) fn drain_partitions_from_zero<D: PartitionDrain>(
         decreases partitions - index,
     {
         let remaining = limit - total;
+        proof {
+            lemma_small_mod(index as nat, partitions as nat);
+            next_partition_is_new(visits, partitions, 0, index, limit, total);
+        }
         let (count, Ghost(observation)) = drain.take_partition(
-            index, remaining, Tracked(&mut *history), Tracked(&mut *callbacks),
+            index, remaining, Ghost(visits), Tracked(&mut *history), Tracked(&mut *callbacks),
         );
         proof {
             let prior_visits = visits;
