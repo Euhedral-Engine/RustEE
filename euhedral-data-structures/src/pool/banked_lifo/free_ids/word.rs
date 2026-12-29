@@ -3,6 +3,8 @@
 
 use core::sync::atomic::Ordering;
 
+#[cfg(verus_keep_ghost)]
+use crate::pool::banked_lifo::trusted::slot_actors::PaidActor;
 use euhedral_weak_memory::atomic_weak::*;
 use euhedral_weak_memory::invariant::ObjectiveInvariant;
 use vstd::cell::CellId;
@@ -19,6 +21,8 @@ use crate::pool::trusted::history::{advance, contiguous, last_is_unique, last_of
 
 #[cfg(verus_keep_ghost)]
 use super::super::trusted::IdStart;
+#[cfg(verus_keep_ghost)]
+use super::super::trusted::RawActorRight;
 #[cfg(verus_keep_ghost)]
 use super::super::trusted::backings::{BackingInvariant, BackingPred};
 #[cfg(verus_keep_ghost)]
@@ -41,8 +45,6 @@ use super::super::trusted::metadata::MetadataVacancy;
 #[cfg(verus_keep_ghost)]
 use super::super::trusted::{Inventory, create_open_invariant_credit};
 use super::super::trusted::{InventoryWord, MetadataKey, WordIds, ZeroStorage};
-#[cfg(verus_keep_ghost)]
-use super::super::trusted::{RawActorRight, SlotActor};
 #[cfg(verus_keep_ghost)]
 use super::proof::verus::progress::{ObservedWord, WordConflict};
 #[cfg(verus_keep_ghost)]
@@ -160,6 +162,7 @@ impl FreeWord {
             conflict.point == next.point, previous.at() < conflict.at <= next.at(), conflict.changed(),
             previous.count() < next.count(), conflict.limit == next.count(),
             conflict.charged(self.inventory_id(), next.count()),
+            conflict.observed == next.snapshot.unwrap(),
     {
         next.changed_since(previous, entered, self.history_start(), last_of(next.point, self.history_start()))
     }
@@ -368,7 +371,7 @@ impl FreeWord {
                     let sample = InventorySample { bits, before, after: point, event, entered, returned: vs@ };
                     let tracked (bitmap, latest, accounting, held) = inventory.observe(credit, bitmap, sample, previous, requester);
                     loaded = ObservedWord { sample: observed_word, point: before, view: event.intermediate_thread_view,
-                        snapshot: Some(latest) };
+                        snapshot: Some(latest.clone()) };
                     observed = latest;
                     charges = accounting;
                     retained = held;
@@ -385,20 +388,21 @@ impl FreeWord {
     #[verus_spec(out =>
         with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(ready): Tracked<&IdStart::ready>,
             Tracked(inventory): Tracked<&Inventory>, Tracked(charge): Tracked<Option<epoch_charges::slots>>,
-            Tracked(previous_read): Tracked<&ObservedWord>, Tracked(sponsor): Tracked<Option<SlotActor>>,
+            Tracked(previous_read): Tracked<&ObservedWord>, Tracked(sponsor): Tracked<Option<PaidActor>>,
             Tracked(backing): Tracked<Option<&BackingInvariant>>
             -> receipt: Tracked<(
                 Option<IdLease>, Ghost<(AtomicPointsTo<u64>, AtomicPointsTo<u64>, UpdateData)>,
                 Option<MetadataVacancy>, Option<bitmap_inventory::samples>, Option<epoch_charges::slots>,
-                Option<EpochAnchorNumber>, ObservedWord, Option<CandidateLoan>, Option<SlotActor>,
+                Option<EpochAnchorNumber>, ObservedWord, Option<CandidateLoan>, Option<PaidActor>,
             )>
         requires self.wf(), self.matches_inventory(inventory), inventory.accepts_charge(charge),
             sponsor.is_some() == charge.is_none(), backing.is_some() == sponsor.is_some(),
             sponsor.is_some() ==> {
-                &&& CandidateLoan::accepts(sponsor.unwrap()) && inventory.proposal_registry().is_some()
-                &&& inventory.proposal_registry().unwrap().0 == sponsor.unwrap().instance_id()
+                &&& CandidateLoan::accepts(sponsor.unwrap().0) && sponsor.unwrap().1.count() == 1
+                    &&& sponsor.unwrap().1.instance_id() == sponsor.unwrap().0.instance_id() && inventory.proposal_registry().is_some()
+                &&& inventory.proposal_registry().unwrap().0 == sponsor.unwrap().0.instance_id()
                 &&& backing.unwrap().constant().1 == inventory.proposal_registry().unwrap().1
-                &&& backing.unwrap().constant().2 == sponsor.unwrap().instance_id()
+                &&& backing.unwrap().constant().2 == sponsor.unwrap().0.instance_id()
                 &&& backing.unwrap().namespace() != self.namespace()
                 &&& backing.unwrap().namespace() != inventory.namespace()
             },
@@ -427,7 +431,7 @@ impl FreeWord {
                     &&& receipt@.0.is_some() && receipt@.4.is_none()
                     &&& receipt@.7.is_some() == sponsor.is_some() && receipt@.8.is_none()
                     &&& sponsor.is_some() ==> {
-                        &&& receipt@.7.unwrap().issued(sponsor.unwrap(), lease, receipt@.3.unwrap())
+                        &&& receipt@.7.unwrap().issued(sponsor.unwrap().0, lease, receipt@.3.unwrap())
                         &&& receipt@.7.unwrap().belongs_to(inventory.id(), inventory.proposal_registry())
                     }
                     &&& inventory.owns_number(lease, receipt@.5) && lease.census_matches()
@@ -521,7 +525,8 @@ impl FreeWord {
                             let tracked reserved;
                             open_atomic_invariant_in_proof!(backing_credit => backing.inner() => registered => {
                                 BackingPred::opened(backing.constant(), &registered);
-                                reserved = inventory.reserve(credit, bitmap, change, sponsor.tracked_unwrap(), &mut registered);
+                                let tracked (actor, grant, _) = sponsor.tracked_unwrap();
+                                reserved = inventory.reserve(credit, bitmap, change, actor, grant, &mut registered);
                             });
                             let tracked (bitmap, observed, occupation, census, proposal) = reserved;
                             (bitmap, observed, occupation, census, None, None, Some(proposal))
@@ -534,7 +539,7 @@ impl FreeWord {
                         assert(at > 0 && before.hist().contains_timestamp((at - 1) as nat) ==> at != first);
                         assert(change.acquired(acquired, caller, vs@));
                         loan = if sponsor_actor.is_some() {
-                            Some(CandidateLoan::reserve(sponsor_actor.unwrap(), acquired, observed.clone(), proposal.tracked_unwrap()))
+                            Some(CandidateLoan::reserve(sponsor_actor.unwrap().0, acquired, observed.clone(), proposal.tracked_unwrap()))
                         } else { None };
                         returned_sponsor = None;
                         revision = Some(observed);

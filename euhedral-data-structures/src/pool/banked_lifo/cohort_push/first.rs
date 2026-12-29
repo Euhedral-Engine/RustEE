@@ -161,7 +161,8 @@ impl BankedLifo {
 impl BankedLifo {
     #[inline(always)]
     #[verus_spec(pushed =>
-        with Tracked(view): Tracked<&mut ViewSeen>, Tracked(ready): Tracked<&BankedReady>,
+        with Tracked(grant): Tracked<&mut crate::pool::banked_lifo::trusted::slot_actors::RecordGrant>,
+            Tracked(view): Tracked<&mut ViewSeen>, Tracked(ready): Tracked<&BankedReady>,
             Tracked(authority): Tracked<&RosterInvariant>, Tracked(input): Tracked<SlotCustody>,
             Tracked(earlier): Tracked<&CohortRoots::messages>,
             Tracked(floor): Tracked<Option<&bitmap_inventory::samples>>, Ghost(link_ns): Ghost<int>,
@@ -169,6 +170,7 @@ impl BankedLifo {
             Ghost(active): Ghost<super::super::cohort_admission::proof::verus::execution::Call>
             -> receipt: Tracked<FirstPush>
         requires
+            old(grant).instance_id() == self.slot_actor_id(), old(grant).count() == 1,
             active.starting(*self, *head),
             head.uses(self, link_ns), head.record_operations_ready(self, *ready),
             self.epoch_storage_started(*ready), self.owns_debt_registry(), self.quota_layout(self.capacity()),
@@ -185,6 +187,8 @@ impl BankedLifo {
             floor.is_some() ==> self.encoding.physical_bound(1) > 0
                 && floor.unwrap().instance_id() == self.free_records.inventory_id(),
         ensures
+            final(grant).instance_id() == self.slot_actor_id(),
+            final(grant).count() == if receipt@.miss.is_some() { 1nat } else { 0nat },
             final(view)@.contains(old(view)@),
             if pushed {
                 &&& old(access).advanced(*final(access), head.fast.tagged.actor_registration().1, 1int)
@@ -237,7 +241,7 @@ impl BankedLifo {
             let tracked attempt;
         }
         let proposed = {
-            proof_with! { Tracked(&mut *view), Tracked(records), Tracked(Some(current_floor)), Tracked(actor) => Tracked(attempt) }
+            proof_with! { Tracked(&mut *grant), Tracked(&mut *view), Tracked(records), Tracked(Some(current_floor)), Tracked(actor) => Tracked(attempt) }
             self.try_allocate_record(1)
         };
         proof_decl! {

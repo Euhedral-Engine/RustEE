@@ -316,6 +316,7 @@ impl FreeIndexStack {
                 &&& counts.bounded()
                 &&& edits <= 5 * self.slots() + 1 + 4 * counts.entered
                 &&& attempts <= edits + initial + 2 * claims + 1
+                &&& attempts <= TransferCounts::attempt_bound(self.slots() as nat, counts.entered)
             }
             &&& attempts == if self.selector_change(receipt).5 { receipt.publication_delays().0 + 1 } else { 0nat }
             &&& outside.is_some() == (exists|event: (bool, nat)| #[trigger] self.outside_growth(receipt, index, event))
@@ -2287,7 +2288,7 @@ impl FreeIndexStack {
         proof_decl! {
             let tracked calls = self.lifo.slot_actor_catalog();
             let tracked invocation = calls.public_call(Operation::IndexPop);
-            let tracked launched = invocation.launch(calls);
+            let tracked (launched, counter) = invocation.launch(calls);
             access.project_valid();
             start.project_receipt();
             let ghost initial_access = *access;
@@ -2296,7 +2297,7 @@ impl FreeIndexStack {
         }
         let removed = {
             proof_with! { Tracked(&mut *view), Ghost(constructor_namespaces(namespace).links), Ghost(start.headed),
-            Tracked(&start.lifo), Tracked(&start.actor_census), Tracked(&mut roster_access) => Tracked(popped_receipt) }
+            Tracked(&start.lifo), Tracked(&start.actor_census), Tracked(&mut roster_access), Tracked(counter) => Tracked(popped_receipt) }
             self.lifo.pop(head)
         };
         proof_decl! {
@@ -2496,14 +2497,14 @@ impl FreeIndexStack {
         let head = padded_get(&self.head);
         proof_decl! {
             let tracked (link, actor, raw) = held_opt.tracked_unwrap();
-            let tracked (launched, reserved_actor) = invocation.authorize_push(calls, actor, idx);
+            let tracked (launched, reserved_actor, counter) = invocation.authorize_push(calls, actor, idx);
             let tracked held = (link, reserved_actor, raw);
             let ghost input = held;
             let tracked mut roster_access = access.take_roster();
             let tracked pushed;
         }
         proof_with! { Tracked(view), Ghost(constructor_namespaces(namespace).links), Ghost(start.headed),
-        Tracked(&start.lifo), Tracked(&start.actor_census), Tracked(held), Tracked(&mut roster_access) => Tracked(pushed) }
+        Tracked(&start.lifo), Tracked(&start.actor_census), Tracked(held), Tracked(&mut roster_access), Tracked(counter) => Tracked(pushed) }
         self.lifo.push(head, idx);
         proof_decl! {
             let ghost sample = head.progress(

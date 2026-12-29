@@ -23,7 +23,9 @@ use crate::pool::banked_lifo::tagged::{CohortHeld, CohortState, TaggedHead, coho
 use crate::pool::banked_lifo::trusted::debt_calls::DebtCommitted;
 use crate::pool::banked_lifo::trusted::root_records::{CohortMessage, exact_debt};
 use crate::pool::banked_lifo::trusted::slot_actor_roster::registered_roster;
-use crate::pool::banked_lifo::trusted::slot_actors::{HeadRoster, RosterAccess, TransferCounts};
+use crate::pool::banked_lifo::trusted::slot_actors::{
+    HeadRoster, RosterAccess, TransferCounts, slot_actors,
+};
 use crate::pool::banked_lifo::trusted::{CohortRoots, HeldActors, SlotActor};
 use crate::pool::banked_lifo::word::UNINITIALIZED;
 use crate::pool::trusted::history::{contiguous, last_of};
@@ -160,23 +162,27 @@ impl TaggedHead {
     /// endpoints come from the same head's persistent message ledger.
     pub(in crate::pool::banked_lifo) proof fn record_losses(
         tracked &self, tracked losses: &Map<nat, AdmissionLoss>, tracked credit: OpenInvariantCredit,
-    ) -> (read: (Map<nat, CohortMessage>, nat, TransferCounts))
+    ) -> (tracked pair: (Ghost<(Map<nat, CohortMessage>, nat, TransferCounts)>, slot_actors::observations))
         requires
             self.wf(),
             forall|i: nat| #[trigger] losses.dom().contains(i) ==>
                 losses[i].0.instance_id() == self.record_log_id()
                 && losses[i].1.instance_id() == self.record_log_id(),
         ensures
-            recorded_losses(*losses, read.0),
-            forall|i: nat| #[trigger] read.0.dom().contains(i) ==> i <= read.1,
-            read.2.bounded(), read.2.startup <= self.capacity() as nat,
-            edits_to(read.0, read.1) <= self.capacity() as nat + 1 + 2 * (read.2.published + read.2.withdrawn),
+            pair.1.instance_id() == self.actor_registration().0,
+            pair.1.element().0.len() == pair.0@.2.entered,
+            pair.1.element().3 * (self.capacity() as nat) == pair.0@.2.startup,
+            recorded_losses(*losses, pair.0@.0),
+            forall|i: nat| #[trigger] pair.0@.0.dom().contains(i) ==> i <= pair.0@.1,
+            pair.0@.2.bounded(), pair.0@.2.startup <= self.capacity() as nat,
+            edits_to(pair.0@.0, pair.0@.1) <= self.capacity() as nat + 1 + 2 * (pair.0@.2.published + pair.0@.2.withdrawn),
         opens_invariants [self.namespace()]
     {
         let tracked invariant = self.invariant.borrow();
         let ghost result;
         let ghost through;
         let ghost counts;
+        let tracked observed;
         open_atomic_invariant_in_proof!(credit => invariant.inner() => contents => {
             let tracked ((tagged, (point, held)), actors) = contents;
             self.check_loss_endpoints(point, &held, losses, losses.dom());
@@ -189,7 +195,8 @@ impl TaggedHead {
                 }
             }
             let tracked roster = actors.0.read(&actors.1);
-            counts = roster.0.at_retry(&roster.2);
+            observed = roster.0.at_retry(&roster.2);
+            counts = observed.totals(roster.0);
             through = last;
             assert forall|i: nat| #[trigger] result.dom().contains(i) implies
                 result[i].word == point.hist().value(i) by {
@@ -203,7 +210,7 @@ impl TaggedHead {
             count_root_changes(point, result, first, last, last);
             contents = ((tagged, (point, held)), actors);
         });
-        (result, through, counts)
+        (Ghost((result, through, counts)), observed)
     }
 
 

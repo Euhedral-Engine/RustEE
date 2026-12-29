@@ -62,16 +62,21 @@ impl BankedLifo {
 impl BankedLifo {
     #[inline]
     #[verus_spec(id =>
-        with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(ready): Tracked<&IdStart::ready>,
+        with Tracked(grant): Tracked<&mut crate::pool::banked_lifo::trusted::slot_actors::RecordGrant>,
+            Tracked(vs): Tracked<&mut ViewSeen>, Tracked(ready): Tracked<&IdStart::ready>,
             Tracked(floor): Tracked<Option<&bitmap_inventory::samples>>, Tracked(actor): Tracked<SlotActor>
             -> attempt: Tracked<(RecordAllocation, Option<CandidateLoan>, Option<SlotActor>)>
-        requires self.record_allocation_shape(), self.free_records.started(*ready),
+        requires
+            old(grant).instance_id() == self.slot_actor_id(), old(grant).count() == 1,
+            self.record_allocation_shape(), self.free_records.started(*ready),
             self.free_records.inventory_namespace() != self.backing_namespace(),
             available <= self.encoding.capacity(),
             actor.instance_id() == self.slot_actor_id(), CandidateLoan::accepts(actor),
             floor.is_some() ==> self.encoding.physical_bound(available) > 0
                 && floor.unwrap().instance_id() == self.free_records.inventory_id(),
         ensures
+            final(grant).instance_id() == self.slot_actor_id(),
+            final(grant).count() == if id.is_none() { 1nat } else { 0nat },
             final(vs)@.contains(old(vs)@),
             {
                 let bound = self.encoding.physical_bound(available) as usize;
@@ -101,10 +106,11 @@ impl BankedLifo {
         proof_decl! {
             self.free_records.ordinary_inventory();
             let tracked backing = self.allocator_backing();
+            let tracked fee = grant.split(1);
             let tracked scan;
         }
         let id = {
-            proof_with! { Tracked(&mut *vs), Tracked(ready), Tracked(floor), Tracked(None), Tracked(Some(actor)), Tracked(Some(backing)) => Tracked(scan) }
+            proof_with! { Tracked(&mut *vs), Tracked(ready), Tracked(floor), Tracked(None), Tracked(Some((actor, fee, self.slot_actor_catalog().clone()))), Tracked(Some(backing)) => Tracked(scan) }
             self.free_records.take_below(bound)
         };
         proof_decl! {
@@ -123,10 +129,12 @@ impl BankedLifo {
                 let tracked allocation = RecordAllocation {
                     claim: Some(RecordClaim { key, bit, vacancy, revision }), inspected: scan.1, sweep: None,
                 };
-                (allocation, scan.7, scan.8)
+                (allocation, scan.7, None)
             } else {
                 self.free_records.missed_domain(bound, ceil_words(bound as nat), scan.1);
-                (RecordAllocation { claim: None, inspected: scan.1, sweep: scan.4@ }, scan.7, scan.8)
+                let tracked (actor, returned, _) = scan.8.tracked_unwrap();
+                grant.join(returned);
+                (RecordAllocation { claim: None, inspected: scan.1, sweep: scan.4@ }, scan.7, Some(actor))
             };
         }
         proof_with! { |= Tracked(attempt) }

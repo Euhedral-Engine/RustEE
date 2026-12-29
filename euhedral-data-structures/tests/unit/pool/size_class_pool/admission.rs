@@ -154,7 +154,7 @@ pub(super) fn equal_payload_writes<const CLASSES: usize>(
     }
     let idx_a = a.unwrap();
     proof_decl! {
-        let tracked (_, first_checkout) = pool.authorize_checkout(
+        let tracked (_, first_checkout, _) = pool.authorize_checkout(
             idx_a, view@, first_push, first.checkout.tracked_unwrap(), first_class, first_call.key(),
         );
         let tracked written_a;
@@ -181,7 +181,7 @@ pub(super) fn equal_payload_writes<const CLASSES: usize>(
     let idx_b = b.unwrap();
     proof_decl! {
         let ghost after_b_acquire = view@;
-        let tracked (_, second_checkout) = pool.authorize_checkout(
+        let tracked (_, second_checkout, _) = pool.authorize_checkout(
             idx_b, view@, second_push, second.checkout.tracked_unwrap(), second_class, second_call.key(),
         );
         let tracked written_b;
@@ -279,7 +279,7 @@ pub(super) fn refusal_after_invalid_and_grant<const CLASSES: usize>(
     let idx_b = b.unwrap();
     proof_decl! {
         let tracked second_receipt = second.receipt.tracked_unwrap();
-        let tracked (_, second_checkout) = pool.authorize_checkout(
+        let tracked (_, second_checkout, _) = pool.authorize_checkout(
             idx_b, view@, second_push, second.checkout.tracked_unwrap(), valid_class, second_call.key(),
         );
         let tracked written_b;
@@ -301,7 +301,7 @@ pub(super) fn refusal_after_invalid_and_grant<const CLASSES: usize>(
     if let Ok(idx_c) = c {
         proof_decl! {
             let tracked third_receipt = third.receipt.tracked_unwrap();
-            let tracked (_, third_checkout) = pool.authorize_checkout(
+            let tracked (_, third_checkout, _) = pool.authorize_checkout(
                 idx_c, view@, third_push, third.checkout.tracked_unwrap(), valid_class, third_call.key(),
             );
             let tracked written_c;
@@ -377,7 +377,7 @@ pub(super) fn paused_checkout_publishes_above_the_intervening_push(
     proof_decl! {
         let ghost parked = view@;
         pool.carry_ready(cap, base, start, parked, startup);
-        let tracked (active, checkout) = pool.authorize_checkout(
+        let tracked (active, checkout, counter) = pool.authorize_checkout(
             idx, parked, opened, admission.checkout.tracked_unwrap(), 0, call.key(),
         );
         let ghost prior = active.key();
@@ -420,7 +420,7 @@ pub(super) fn paused_checkout_publishes_above_the_intervening_push(
     {
         proof_with! {
             Ghost(cap), Ghost(base), Tracked(&mut view), Tracked(&startup),
-            Tracked(&mut left), Tracked(checkout), Tracked(&resumed) => Tracked(posted)
+            Tracked(&mut left), Tracked(checkout), Tracked(&resumed), Tracked(counter) => Tracked(posted)
         }
         pool.publish(0, idx, first);
     }

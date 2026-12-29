@@ -9,6 +9,7 @@ use crate::pool::banked_lifo::trusted::id_model::{IdLease, IdRelease, Occupation
 use crate::pool::banked_lifo::trusted::inventory::{Inventory, bitmap_inventory};
 use crate::pool::banked_lifo::trusted::proposal_custody::SponsoredProposal;
 use crate::pool::banked_lifo::trusted::root_records::CohortCas;
+use crate::pool::banked_lifo::trusted::slot_actors::PaidActor;
 use core::sync::atomic::Ordering::{AcqRel, Acquire};
 use euhedral_weak_memory::atomic_weak::update_success;
 use euhedral_weak_memory::thread_view::ThreadView;
@@ -58,9 +59,9 @@ impl CandidateLoan {
         actor.value().can_sponsor_record()
     }
 
-    pub(in crate::pool::banked_lifo::free_ids) open spec fn sponsor_origin(actor: Option<SlotActor>) -> Option<(InstanceId, nat)> {
+    pub(in crate::pool::banked_lifo::free_ids) open spec fn sponsor_origin(actor: Option<PaidActor>) -> Option<(InstanceId, nat)> {
         if actor.is_some() {
-            let sponsor = actor.unwrap();
+            let sponsor = actor.unwrap().0;
             Some((sponsor.instance_id(), sponsor.key()))
         } else { None }
     }

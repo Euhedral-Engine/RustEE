@@ -227,6 +227,7 @@ euhedral-data-structures/src/pool/banked_lifo/verus/slot_actors.rs Operation obj
 euhedral-data-structures/src/pool/banked_lifo/verus/slot_actors.rs Invocation objective
 euhedral-data-structures/src/pool/banked_lifo/banks/proof/verus/turns.rs HeadChanges objective
 euhedral-data-structures/src/pool/banked_lifo/verus/slot_actors.rs TransferCounts objective
+euhedral-data-structures/src/pool/banked_lifo/verus/slot_actors.rs RecordCounter objective
 euhedral-data-structures/src/pool/banked_lifo/verus/slot_actors.rs OrderObservation objective
 euhedral-data-structures/src/pool/banked_lifo/verus/slot_actors.rs RawLane objective
 euhedral-data-structures/src/pool/banked_lifo/verus/slot_actor_roster.rs RosterAccess objective

@@ -19,7 +19,7 @@ use crate::pool::banked_lifo::trusted::proposal_custody::{
 use crate::pool::banked_lifo::trusted::refs_model::{RawRetainer, RecordDecrement};
 use crate::pool::banked_lifo::trusted::rejected_records::{RejectedHandoff, covers_handoff};
 use crate::pool::banked_lifo::trusted::root_records::CohortCas;
-use crate::pool::banked_lifo::trusted::slot_actors::{ParkedActors, SlotActorCatalog};
+use crate::pool::banked_lifo::trusted::slot_actors::{ParkedActors, RecordGrant, SlotActorCatalog};
 use euhedral_weak_memory::atomic_weak::group_view_history;
 use euhedral_weak_memory::thread_view::ThreadView;
 
@@ -204,7 +204,7 @@ impl Inventory {
 
     pub(in crate::pool::banked_lifo) proof fn reserve(
         tracked &self, tracked credit: OpenInvariantCredit, tracked word: bitmap_inventory::words,
-        change: InventoryChange, tracked actor: SlotActor, tracked backing: &mut BackingState,
+        change: InventoryChange, tracked actor: SlotActor, tracked grant: RecordGrant, tracked backing: &mut BackingState,
     ) -> (tracked result: (
         bitmap_inventory::words, bitmap_inventory::samples, bitmap_inventory::occupations, bitmap_inventory::census,
         SponsoredProposal,
@@ -212,6 +212,7 @@ impl Inventory {
         requires
             self.valid(), self.anchor_budget().is_none(), change.valid(), !change.available, change.registered(self.capacity(), self.locations()),
             self.proposal_registry().is_some(), self.proposal_registry().unwrap().0 == actor.instance_id(),
+            grant.instance_id() == actor.instance_id(), grant.count() == 1,
             BackingPred::well_formed(*old(backing), self.proposal_registry().unwrap().1),
             actor.instance_id() == old(backing).0.catalog(),
             change.record_sponsor == Some((actor.instance_id(), actor.key())), actor.value().can_sponsor_record(),
@@ -248,6 +249,15 @@ impl Inventory {
             assert(!before.occupied.contains(change.index()));
             let tracked (Tracked(word), Tracked(occupation), Tracked(census), Tracked(observed), Tracked(mut claims)) =
                 self.machine.reserve(change, word.value().3, word, &mut state.0);
+            assert(!before.births.dom().contains(before.revision + 1));
+            assert(state.0.value().births.len() == before.births.len() + 1);
+            if state.1.1.1.is_some() {
+                let tracked mut held = state.1.1.1.tracked_take();
+                held.join(grant);
+                state.1.1.1 = Some(held);
+            } else {
+                state.1.1.1 = Some(grant);
+            }
             self.machine.word_agrees(word.key(), word.value(), &word, &state.0);
             let tracked authority = claims.remove(observed.key());
             let origin = OccupationId { inventory: self.id(), index: occupation.key(), birth: occupation.value() };
@@ -309,8 +319,8 @@ impl Inventory {
                     assert(roles[retired.index].occupation == retired);
                 }
                 ProposalCustody::retire_installed(&mut book, retired, &observed);
-                if state.1.1.dom().contains(retired.index) {
-                    let tracked _retired = state.1.1.tracked_remove(retired.index);
+                if state.1.1.0.dom().contains(retired.index) {
+                    let tracked _retired = state.1.1.0.tracked_remove(retired.index);
                 }
                 state.1.0.1 = Some(book);
             }
@@ -469,8 +479,8 @@ impl Inventory {
                     assert(observed.positions().dom().contains((actor, 0nat)));
                     assert(false);
                 }
-                assert(state.1.1.dom().contains(occupation.index));
-                let tracked origin = state.1.1.tracked_borrow(occupation.index);
+                assert(state.1.1.0.dom().contains(occupation.index));
+                let tracked origin = state.1.1.0.tracked_borrow(occupation.index);
                 let key = origin.key();
                 backing.0.handoff_position(key, origin.value(), &backing.1.0, origin);
                 assert(!rejected.dom().contains(key));
@@ -518,11 +528,11 @@ impl Inventory {
             let tracked mut book = state.1.0.1.tracked_take();
             self.match_live_occupation(&state.0, live);
             let before = book;
-            let before_handoffs = state.1.1;
+            let before_handoffs = state.1.1.0;
             let snapshot = state.0.value();
             ProposalCustody::observe(&book, &proposal);
             actor = ProposalCustody::install(&mut book, backing, proposal, identity, head, cas, entered, returned, state.0.value());
-            preserve_coverage(before, book, before_handoffs, state.1.1, snapshot, proposal);
+            preserve_coverage(before, book, before_handoffs, state.1.1.0, snapshot, proposal);
             state.1.0.1 = Some(book);
         });
         actor
@@ -545,16 +555,16 @@ impl Inventory {
         open_atomic_invariant_in_proof!(credit => self.invariant.inner() => state => {
             let tracked mut book = state.1.0.1.tracked_take();
             let before = book;
-            let before_handoffs = state.1.1;
+            let before_handoffs = state.1.1.0;
             let snapshot = state.0.value();
             ProposalCustody::observe(&book, &proposal);
             let occupation = proposal.occupation();
             if state.0.value().occupations.get(occupation.index) == Some(occupation.birth) {
-                state.1.1.tracked_insert(occupation.index, handoff.clone());
-                assert(state.1.1.remove(occupation.index) =~= before_handoffs.remove(occupation.index));
+                state.1.1.0.tracked_insert(occupation.index, handoff.clone());
+                assert(state.1.1.0.remove(occupation.index) =~= before_handoffs.remove(occupation.index));
             }
             actor = ProposalCustody::transfer_rejected(&mut book, backing, proposal, handoff, decrement, retainer);
-            preserve_coverage(before, book, before_handoffs, state.1.1, snapshot, proposal);
+            preserve_coverage(before, book, before_handoffs, state.1.1.0, snapshot, proposal);
             state.1.0.1 = Some(book);
         });
         actor
@@ -576,7 +586,7 @@ impl Inventory {
         open_atomic_invariant_in_proof!(credit => self.invariant.inner() => state => {
             let tracked mut book = state.1.0.1.tracked_take();
             let before = book;
-            let before_handoffs = state.1.1;
+            let before_handoffs = state.1.1.0;
             let snapshot = state.0.value();
             ProposalCustody::observe(&book, &proposal);
             self.machine.earlier_sample(revision.key(), revision.value(), &state.0, revision);
@@ -585,7 +595,7 @@ impl Inventory {
             assert(!revision.value().occupied.contains(occupation.index));
             assert(state.0.value().occupations.get(occupation.index) != Some(occupation.birth));
             actor = ProposalCustody::retire(&mut book, backing, proposal, ids, id, returned, revision, entered, finished);
-            preserve_coverage(before, book, before_handoffs, state.1.1, snapshot, proposal);
+            preserve_coverage(before, book, before_handoffs, state.1.1.0, snapshot, proposal);
             state.1.0.1 = Some(book);
         });
         actor

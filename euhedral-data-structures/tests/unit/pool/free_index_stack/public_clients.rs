@@ -2,7 +2,9 @@
 #![cfg(verus_keep_ghost)]
 //! Checked public clients for FreeIndexStack starting strictly from public constructors.
 
-use crate::pool::free_index_stack::{FreeIndexPush, FreeIndexStack, InterveningCheckout, WordOp};
+use crate::pool::free_index_stack::{
+    FreeIndexPush, FreeIndexStack, InterveningCheckout, TransferCounts, WordOp,
+};
 use euhedral_weak_memory::thread_view::{ThreadView, ViewSeen};
 use vstd::prelude::*;
 
@@ -122,6 +124,14 @@ pub(super) fn private_empty_word_boundary_reuse()
             let (_, edits, held, claims) = accepted.publication_delays();
             assert(edits <= 351 + 4 * (counts.unfinished + counts.returned));
             assert(proposals <= 352 + 4 * (counts.unfinished + counts.returned) + held + 2 * claims);
+            let entries = counts.unfinished + counts.returned;
+            assert(proposals <= 352 + 4 * entries + 2 * entries * (353 + 4 * entries));
+            assert(proposals <= TransferCounts::attempt_bound(70, counts.entered));
+            assert(TransferCounts::attempt_bound(70, 5) == 4102) by (compute);
+            if counts.unfinished <= 2 && proposals > 4102 {
+                counts.retry_returns(70, 2, 3);
+                assert(counts.returned > 3);
+            }
             assert(stack.matched_birth(accepted).is_some());
             let (published, birth, row, matched) = stack.matched_birth(accepted).unwrap();
             assert(matched && row + 1 == proposals);
