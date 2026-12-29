@@ -546,26 +546,26 @@ fn the_committed_file_lists_match_the_labels() {
     let mut stale = Vec::new();
     for (member, _) in &manifests {
         let path = workspace().join(member).join(FILE_LIST);
-        let committed = COMMITTED
-            .iter()
-            .find(|(name, _)| name == member)
-            .map(|(_, text)| text.replace("\r\n", "\n"));
+        let listed = COMMITTED.iter().any(|(name, _)| name == member);
+        let committed = match fs::read_to_string(&path) {
+            Ok(text) => Some(text.replace("\r\n", "\n")),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => panic!("could not read {}: {error}", path.display()),
+        };
         let wanted = lists.get(member);
-        if committed.as_ref() == wanted {
-            continue;
+        if committed.as_ref() != wanted {
+            if !update {
+                stale.push(format!("{member}/{FILE_LIST}"));
+            } else if let Some(text) = wanted {
+                fs::write(&path, text).unwrap();
+            } else {
+                fs::remove_file(&path).unwrap();
+            }
         }
-        if update {
-            match wanted {
-                Some(text) => fs::write(&path, text).unwrap(),
-                None => fs::remove_file(&path).unwrap(),
-            }
-            if committed.is_none() {
-                stale.push(format!(
-                    "{member}/{FILE_LIST} (add it to `COMMITTED` in verus_trust/lists.rs)"
-                ));
-            }
-        } else {
-            stale.push(format!("{member}/{FILE_LIST}"));
+        if listed != wanted.is_some() {
+            stale.push(format!(
+                "{member}/{FILE_LIST} (update `COMMITTED` in verus_trust/lists.rs)"
+            ));
         }
     }
     assert!(
@@ -1414,38 +1414,103 @@ fn a_collection_prophecy_belongs_to_its_listed_spec() {
         )
         .problems
     };
-    for (path, name) in [
-        ("queues/partition_traversal.rs", "future_partitions"),
-        ("queues/partition_traversal.rs", "recorded"),
-        ("queues/partitioned/drains.rs", "recorded"),
-        ("queues/partitioned/drains.rs", "all_delivered"),
-        ("queues/partitioned/drains.rs", "batch_callbacks"),
-        ("queues/verus/partitioned.rs", "delivered"),
-        ("queues/verus/partitioned.rs", "tested"),
+    for (path, owner, name, signature) in [
+        (
+            "queues/partition_traversal.rs",
+            "pub(crate) trait PartitionDrain",
+            "recorded",
+            "spec fn recorded(&self, visits: Seq<(usize, PartitionEvent<Self::Partition>)>) -> bool;",
+        ),
+        (
+            "queues/partitioned/drains.rs",
+            "",
+            "all_delivered",
+            "pub open spec fn all_delivered<T, S: SlotStorage<T>, C: FnMut(T)>(
+                batches: Batches<T, S>, consume: C,
+            ) -> bool { true }",
+        ),
+        (
+            "queues/partitioned/drains.rs",
+            "",
+            "batch_callbacks",
+            "pub open spec fn batch_callbacks<T, S: SlotStorage<T>, C: FnMut(T), F: FnMut(&T) -> bool>(
+                batches: Batches<T, S>, consume: C, stop: Option<F>,
+            ) -> bool { true }",
+        ),
+        (
+            "queues/partitioned/drains.rs",
+            "impl<'a, T, S: SlotStorage<T>, C: FnMut(T), F: FnMut(&T) -> bool>
+                PartitionDrain for SingleDrainContext<'a, T, S, C, F>",
+            "recorded",
+            "closed spec fn recorded(&self, visits: Visits<Self::Partition>) -> bool { true }",
+        ),
+        (
+            "queues/partitioned/drains.rs",
+            "impl<'a, T, S: SlotStorage<T>, C: FnMut(T), F: FnMut(&T) -> bool>
+                PartitionDrain for MultiDrainContext<'a, T, S, C, F>",
+            "recorded",
+            "closed spec fn recorded(&self, visits: Visits<Self::Partition>) -> bool { true }",
+        ),
+        (
+            "queues/verus/partitioned.rs",
+            "impl<T, S: SlotStorage<T>> PartitionBatch<T, S>",
+            "delivered",
+            "pub open spec fn delivered<C: FnMut(T)>(&self, consume: C) -> bool { true }",
+        ),
+        (
+            "queues/verus/partitioned.rs",
+            "impl<T, S: SlotStorage<T>> PartitionBatch<T, S>",
+            "tested",
+            "pub open spec fn tested<F: FnMut(&T) -> bool>(&self, stop: Option<F>) -> bool { true }",
+        ),
         (
             "queues/queue/role_types/single_consumer.rs",
+            "impl<T, F, G: FnMut(&T) -> bool> SpscDrainTrace<T, F, G>",
             "checked_prefix",
+            "pub open spec fn checked_prefix(&self, stop: G, count: u64) -> bool { true }",
         ),
     ] {
-        let declaration = format!("#[verifier::prophetic] spec fn {name}() -> bool {{ true }}");
-        assert!(check_source(path, &declaration).is_empty());
+        let item = format!("#[verifier::prophetic] {signature}");
+        let wrap = |body: &str| {
+            if owner.is_empty() {
+                format!("verus! {{ {body} }}")
+            } else {
+                format!("verus! {{ {owner} {{ {body} }} }}")
+            }
+        };
+        let declaration = wrap(&item);
+        let valid = check_source(path, &declaration);
+        assert!(valid.is_empty(), "{declaration}: {valid:?}");
         for invalid in [
             declaration.replace(name, "unlisted"),
             declaration.replace("spec fn", "fn"),
             declaration.replace("spec fn", "proof fn"),
             declaration.replace("#[verifier", "#![verifier"),
+            declaration.replace("-> bool", "-> u64"),
+            format!("verus! {{ impl Other {{ {item} }} }}"),
+            wrap(&format!("fn enclosing() {{ {item} }}")),
+            wrap(&format!("{item} {item}")),
+            wrap(&format!("#[verifier::prophetic] spec fn {name}() -> bool {{ true }}")),
         ] {
             assert!(
                 names(&check_source(path, &invalid), "unchecked code"),
                 "{invalid}"
             );
         }
+        if !owner.is_empty() {
+            assert!(names(
+                &check_source(path, &format!("verus! {{ {item} }}")),
+                "unchecked code"
+            ));
+        }
         assert!(names(
             &check_source("queues/other.rs", &declaration),
             "unchecked code"
         ));
-        let assumption = declaration.replace("{ true }", "{ assume(false); true }");
-        assert!(names(&check_source(path, &assumption), "assumption"));
+        if signature.contains("{ true }") {
+            let assumption = declaration.replace("{ true }", "{ assume(false); true }");
+            assert!(names(&check_source(path, &assumption), "assumption"));
+        }
     }
 }
 

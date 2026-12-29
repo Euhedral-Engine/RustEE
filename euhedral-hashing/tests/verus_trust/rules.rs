@@ -5160,11 +5160,73 @@ fn allows_owned_write_transition(path: &str, tokens: &[Token], start: usize) -> 
         )
 }
 
+/// Match a drain specification at its direct owner inside this file's Verus block.
+/// A free function, nested item or different trait implementation cannot stand in
+/// for a checked callback declaration.
+fn drain_prophecy(path: &str, tokens: &[Token], start: usize) -> bool {
+    let inside = |scope: &[Token], header: &str| {
+        let prefix = super::tokens::tokens(header);
+        let open = unconditional_item_start(scope, &prefix)? + prefix.len() - 1;
+        let end = close_of(scope, open);
+        (end < scope.len()).then_some(open + 1..end)
+    };
+    let Some(block) = inside(tokens, "verus! {") else {
+        return false;
+    };
+    let at = |owner: &str, signature: &str| {
+        let mut offset = block.start;
+        let mut scope = &tokens[block.clone()];
+        if !owner.is_empty() {
+            let Some(body) = inside(scope, owner) else {
+                return false;
+            };
+            offset += body.start;
+            scope = &scope[body];
+        }
+        let declaration = super::tokens::tokens(&format!("#[verifier::prophetic] {signature}"));
+        unconditional_item_start(scope, &declaration).is_some_and(|index| offset + index == start)
+    };
+    match path {
+        "queues/queue/role_types/single_consumer.rs" => at(
+            "impl<T, F, G: FnMut(&T) -> bool> SpscDrainTrace<T, F, G> {",
+            "pub open spec fn checked_prefix(&self, stop: G, count: u64) -> bool {",
+        ),
+        "queues/verus/partitioned.rs" => {
+            let batch = "impl<T, S: SlotStorage<T>> PartitionBatch<T, S> {";
+            at(batch, "pub open spec fn delivered<C: FnMut(T)>(&self, consume: C) -> bool {")
+                || at(batch, "pub open spec fn tested<F: FnMut(&T) -> bool>(&self, stop: Option<F>) -> bool {")
+        }
+        "queues/partition_traversal.rs" => at(
+            "pub(crate) trait PartitionDrain {",
+            "spec fn recorded(&self, visits: Seq<(usize, PartitionEvent<Self::Partition>)>) -> bool;",
+        ),
+        "queues/partitioned/drains.rs" => {
+            at("", "pub open spec fn all_delivered<T, S: SlotStorage<T>, C: FnMut(T)>(
+                batches: Batches<T, S>, consume: C,
+            ) -> bool {")
+                || at("", "pub open spec fn batch_callbacks<T, S: SlotStorage<T>, C: FnMut(T), F: FnMut(&T) -> bool>(
+                    batches: Batches<T, S>, consume: C, stop: Option<F>,
+                ) -> bool {")
+                || ["SingleDrainContext", "MultiDrainContext"].iter().any(|owner| {
+                    at(
+                        &format!("impl<'a, T, S: SlotStorage<T>, C: FnMut(T), F: FnMut(&T) -> bool>
+                            PartitionDrain for {owner}<'a, T, S, C, F> {{"),
+                        "closed spec fn recorded(&self, visits: Visits<Self::Partition>) -> bool {",
+                    )
+                })
+        }
+        _ => false,
+    }
+}
+
 /// Collection iterator and callback specs describe values observed at a later step.
 fn allows_collection_prophecy(path: &str, tokens: &[Token], start: usize) -> bool {
     let Some(relative) = path.strip_prefix("euhedral-data-structures/src/") else {
         return false;
     };
+    if relative.starts_with("queues/") && drain_prophecy(relative, tokens, start) {
+        return true;
+    }
     let names: &[&str] = match relative {
         "collections/indexed_heap.rs" => &[
             "clones_preserve_key_order",
@@ -5177,18 +5239,9 @@ fn allows_collection_prophecy(path: &str, tokens: &[Token], start: usize) -> boo
         "collections/verus/indexed_heap.rs"
         | "collections/verus/slab.rs"
         | "collections/verus/u32_slot_map.rs" => &["remaining", "produces", "peek"],
-        "queues/partition_traversal.rs" => &["future_partitions", "ready", "recorded"],
-        "queues/partitioned/drains.rs" => &[
-            "future_partitions",
-            "ready",
-            "callbacks_ready",
-            "recorded",
-            "all_delivered",
-            "batch_callbacks",
-        ],
-        "queues/verus/partitioned.rs" => &["delivered", "tested"],
+        "queues/partition_traversal.rs" => &["future_partitions", "ready"],
+        "queues/partitioned/drains.rs" => &["future_partitions", "ready", "callbacks_ready"],
         "queues/plain_queue.rs" => &["delivered_prefix", "observed_drain"],
-        "queues/queue/role_types/single_consumer.rs" => &["checked_prefix"],
         "queues/vec_prefix.rs" => &["restored"],
         "queues/plain_queue/callbacks.rs" => &["ready"],
         "queues/plain_queue/callbacks/invocation.rs" => {

@@ -980,8 +980,8 @@ fn clippy_problems(root: &str, members: &[(String, Option<String>)]) -> Vec<Stri
     found
 }
 
-/// The clippy files of the workspace by owner (`""` is the root), embedded so that the Bazel build, which derives a
-/// test's data from such paths, ships them. Another file on disk must be named here.
+/// Bazel derives the test data paths from these includes. The scanner reads the
+/// active workspace at run time because another checkout may have built the test.
 const CLIPPY_FILES: [(&str, &str); 4] = [
     ("", include_str!("../../clippy.toml")),
     (
@@ -997,22 +997,21 @@ const CLIPPY_FILES: [(&str, &str); 4] = [
 
 #[test]
 fn the_frame_lifecycle_ban_is_in_every_clippy_file() {
+    let workspace = workspace();
     let manifest =
-        fs::read_to_string(workspace().join("Cargo.toml")).expect("the workspace manifest");
-    let embedded = |owner: &str| {
-        CLIPPY_FILES
-            .iter()
-            .find(|(name, _)| *name == owner)
-            .map(|(_, text)| (*text).to_owned())
-    };
+        fs::read_to_string(workspace.join("Cargo.toml")).expect("the workspace manifest");
     let mut unnamed = Vec::new();
     let members: Vec<(String, Option<String>)> = parse_members(&manifest)
         .expect("a plain member list")
         .into_iter()
         .map(|member| {
-            let own = embedded(&member);
-            let on_disk = workspace().join(&member).join("clippy.toml").is_file();
-            if own.is_some() != on_disk {
+            let path = workspace.join(&member).join("clippy.toml");
+            let own = match fs::read_to_string(&path) {
+                Ok(text) => Some(text),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+                Err(error) => panic!("could not read {}: {error}", path.display()),
+            };
+            if own.is_some() != CLIPPY_FILES.iter().any(|(name, _)| *name == member) {
                 unnamed.push(format!(
                     "{member}/clippy.toml: add or remove it in CLIPPY_FILES"
                 ));
@@ -1021,7 +1020,7 @@ fn the_frame_lifecycle_ban_is_in_every_clippy_file() {
         })
         .collect();
     assert!(unnamed.is_empty(), "{}", unnamed.join("\n"));
-    let root = embedded("").expect("the root clippy.toml");
+    let root = fs::read_to_string(workspace.join("clippy.toml")).expect("the root clippy.toml");
     let found = clippy_problems(&root, &members);
     assert!(found.is_empty(), "{}", found.join("\n"));
 }
