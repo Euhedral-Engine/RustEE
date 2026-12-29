@@ -21,7 +21,7 @@ use crate::pool::banked_lifo::tagged::cohort::verus::{
 };
 use crate::pool::banked_lifo::tagged::{CohortHeld, CohortState, TaggedHead, cohort_encoding};
 use crate::pool::banked_lifo::trusted::debt_calls::DebtCommitted;
-use crate::pool::banked_lifo::trusted::root_records::{CohortMessage, exact_debt};
+use crate::pool::banked_lifo::trusted::root_records::{CohortMessage, CohortSample, exact_debt};
 use crate::pool::banked_lifo::trusted::slot_actor_roster::registered_roster;
 use crate::pool::banked_lifo::trusted::slot_actors::{
     HeadRoster, RosterAccess, TransferCounts, slot_actors,
@@ -29,7 +29,9 @@ use crate::pool::banked_lifo::trusted::slot_actors::{
 use crate::pool::banked_lifo::trusted::{CohortRoots, HeldActors, SlotActor};
 use crate::pool::banked_lifo::word::UNINITIALIZED;
 use crate::pool::trusted::history::{contiguous, last_of};
-use euhedral_weak_memory::atomic_weak::{AtomicPointsTo, group_view_history};
+use euhedral_weak_memory::atomic_weak::{
+    AtomicPointsTo, group_view_history, load_timestamp_in_view,
+};
 use euhedral_weak_memory::thread_view::ThreadView;
 use vstd::invariant::OpenInvariantCredit;
 use vstd::open_atomic_invariant_in_proof;
@@ -71,6 +73,27 @@ proof fn count_root_changes(
                 assert(current =~= old.insert(at));
             }
         }
+    }
+}
+
+/// A later comparison on the same head cannot read an earlier record
+/// than the one stored by the initial sample. Other callers may install
+/// records between the two observations.
+impl CohortSample {
+    pub(in crate::pool::banked_lifo) proof fn before_validation(
+        &self, point: AtomicPointsTo<u64>, sampled: ThreadView,
+        entered: ThreadView, returned: ThreadView, stamp: nat,
+    )
+        requires
+            self.after.loc() == point.loc(),
+            self.after.get_timestamp(sampled).is_some(),
+            self.after.get_timestamp(sampled).unwrap() >= self.stored.key(),
+            entered.contains(sampled),
+            load_timestamp_in_view(point, entered, returned, stamp),
+        ensures self.stored.key() <= stamp,
+    {
+        self.after.get_timestamp_monotonic(entered, sampled);
+        self.after.get_timestamp_loc(point, entered);
     }
 }
 
