@@ -39,16 +39,26 @@ pub trait Gpu: Send + Sync + fmt::Debug + Sized + 'static {
     /// external GPU libraries via [`LaneStream::raw_stream`](crate::LaneStream::raw_stream)) in the
     /// same call; markers from other calls or foreign host-advanced `Timeline`s are refused by
     /// [`Stream::await_marker`] with `Err(GpuError::Invalid)`. Owned [`Stream`] submitters cannot
-    /// be reopened on an existing lane; use [`Stream::shared`] or
-    /// [`open_shared_lanes`](crate::open_shared_lanes) when multiple workers or overlapping
-    /// sessions share a lane. Returns `Err(GpuError::Invalid)` for empty names, mismatched option
-    /// counts, or lanes past 63.
+    /// be reopened on an existing lane. CUDA owned streams expose query-only handles. Use
+    /// [`open_shared_lanes`](crate::open_shared_lanes) for shared submission. Returns
+    /// `Err(GpuError::Invalid)` for empty names, mismatched option counts, or lanes past 63.
     fn open_lanes_at(
         self: &Arc<Self>,
         first: LaneId,
         names: &[&str],
         options: &[StreamOptions],
     ) -> Result<Vec<Self::Stream>, GpuError>;
+
+    /// Opens the specified lane range for shared submission without returning owned submitters.
+    fn open_shared_lanes_at(
+        self: &Arc<Self>,
+        first: LaneId,
+        names: &[&str],
+        options: &[StreamOptions],
+    ) -> Result<Vec<Arc<<Self::Stream as Stream>::Lane>>, GpuError> {
+        let streams = self.open_lanes_at(first, names, options)?;
+        Ok(streams.iter().map(Stream::shared).collect())
+    }
 
     /// Fixed device limits queried once when the device is opened. Makes no driver call.
     fn attributes(&self) -> DeviceAttributes;

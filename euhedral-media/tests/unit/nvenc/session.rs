@@ -1,7 +1,8 @@
 //! Codec-specific configuration and 4:2:2 refusal rules, run without a device.
 
 use super::{
-    check_reorder_caps, configure_codec_specific, validate_422_config, validate_reorder_depth,
+    check_reorder_caps, configure_codec_specific, validate_422_config, validate_host_staging_depth,
+    validate_reorder_depth,
 };
 use crate::encode::{
     EncodeConfig, EncodePreset, EncodeTuning, MultiPassMode, RateControl, SplitFrameMode,
@@ -224,25 +225,75 @@ fn reorder_depth_beyond_the_sdk_range_is_refused() {
 #[test]
 fn reorder_caps_refuse_what_the_device_cannot_do() {
     // B-frames over the device maximum, or on a codec with none.
-    assert!(check_reorder_caps(&reorder_config(2, 0), 4, true, 8).is_ok());
+    assert!(check_reorder_caps(&reorder_config(2, 0), 4, true).is_ok());
     assert!(matches!(
-        check_reorder_caps(&reorder_config(5, 0), 4, true, 8),
+        check_reorder_caps(&reorder_config(5, 0), 4, true),
         Err(MediaError::Unsupported(_))
     ));
     assert!(matches!(
-        check_reorder_caps(&reorder_config(1, 0), 0, true, 8),
+        check_reorder_caps(&reorder_config(1, 0), 0, true),
         Err(MediaError::Unsupported(_))
     ));
     // Lookahead on a device without it.
     assert!(matches!(
-        check_reorder_caps(&reorder_config(0, 8), 0, false, 16),
+        check_reorder_caps(&reorder_config(0, 8), 0, false),
         Err(MediaError::Unsupported(_))
     ));
     // Host staging too small for the inputs the encoder keeps; 0 means no host input.
     assert!(matches!(
-        check_reorder_caps(&reorder_config(2, 3), 4, true, 5),
+        validate_host_staging_depth(&reorder_config(2, 3), 5),
         Err(MediaError::InvalidConfig(_))
     ));
-    assert!(check_reorder_caps(&reorder_config(2, 3), 4, true, 6).is_ok());
-    assert!(check_reorder_caps(&reorder_config(2, 3), 4, true, 0).is_ok());
+    assert!(validate_host_staging_depth(&reorder_config(2, 3), 6).is_ok());
+    assert!(validate_host_staging_depth(&reorder_config(2, 3), 0).is_ok());
+}
+
+#[test]
+fn first_initialized_session_is_released_after_the_last_encoder() {
+    use std::cell::Cell;
+
+    struct Session<'a>(&'a Cell<bool>);
+
+    impl Drop for Session<'_> {
+        fn drop(&mut self) {
+            self.0.set(false);
+        }
+    }
+
+    let live = Cell::new(false);
+    let mut keepalive = super::KeepaliveState::new();
+    let open = || {
+        assert!(!live.replace(true));
+        Ok::<_, ()>(Session(&live))
+    };
+
+    assert!(keepalive.acquire(|| Err(())).is_err());
+    keepalive.acquire(open).unwrap();
+    keepalive
+        .acquire::<()>(|| panic!("a second sentinel would replace the first"))
+        .unwrap();
+    keepalive.release();
+    assert!(live.get());
+    keepalive.release();
+    assert!(!live.get());
+
+    keepalive.acquire(open).unwrap();
+    assert!(live.get());
+    keepalive.release();
+    assert!(!live.get());
+}
+
+#[test]
+fn immediate_output_delay_requires_room_for_the_frame_that_releases_the_first_lock() {
+    let config = EncodeConfig {
+        extra_output_delay: 2,
+        bitstream_buffers: 3,
+        ..reorder_config(0, 0)
+    };
+    assert!(matches!(
+        validate_host_staging_depth(&config, 2),
+        Err(MediaError::InvalidConfig(_))
+    ));
+    assert_eq!(validate_host_staging_depth(&config, 3), Ok(()));
+    assert_eq!(validate_host_staging_depth(&config, 0), Ok(()));
 }

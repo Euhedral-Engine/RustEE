@@ -243,6 +243,7 @@ impl Graph for CudaGraph {
         waits: &[Marker],
         hold: &mut GraphHold,
     ) -> Result<(), GpuError> {
+        lane.check_shared_submission()?;
         self.gpu.poison.check()?;
         for marker in waits {
             lane.validate_wait(*marker)?;
@@ -583,6 +584,11 @@ impl CudaGpu {
         self.poison.check()?;
         if dests.is_empty() {
             return Err(GpuError::Invalid("a recording needs a stream".into()));
+        }
+        for dest in &dests {
+            if let Dest::Lane(lane) = dest {
+                lane.check_shared_submission()?;
+            }
         }
         let _c = self.device().enter().map_err(from_cuda)?;
         let mut real: Vec<Real<'_>> = Vec::with_capacity(dests.len());

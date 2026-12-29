@@ -112,6 +112,20 @@ fn control_error(error: GpuError) -> ControlError {
     }
 }
 
+#[cfg(feature = "test-hooks")]
+std::thread_local! {
+    static FAIL_NEXT_SUBMIT_ENTRY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(feature = "test-hooks")]
+impl CudaQueue {
+    /// Injects a context entry failure in the next plain shared submission on this thread.
+    #[doc(hidden)]
+    pub fn fail_next_submit_entry_for_tests() {
+        FAIL_NEXT_SUBMIT_ENTRY.set(true);
+    }
+}
+
 impl Lane for CudaQueue {
     type Gpu = CudaGpu;
     type Enqueue<'a> = CudaLaneEnqueue<'a>;
@@ -125,7 +139,16 @@ impl Lane for CudaQueue {
         &self,
         f: impl FnOnce(&mut CudaLaneEnqueue<'_>) -> Result<R, GpuError>,
     ) -> Result<R, GpuError> {
+        self.check_shared_submission()?;
         self.gpu.poison.check()?;
+        #[cfg(feature = "test-hooks")]
+        if FAIL_NEXT_SUBMIT_ENTRY.replace(false) {
+            return Err(GpuError::Call {
+                call: "cuCtxPushCurrent",
+                code: 201,
+                name: "CUDA_ERROR_INVALID_CONTEXT".into(),
+            });
+        }
         let _c = self.gpu.device().enter().map_err(from_cuda)?;
         f(&mut CudaLaneEnqueue::new(self, None))
     }
@@ -135,6 +158,7 @@ impl Lane for CudaQueue {
         hold: &mut GraphHold,
         f: impl FnOnce(&mut CudaEnqueue<'_>) -> Result<R, GpuError>,
     ) -> Result<R, GpuError> {
+        self.check_shared_submission()?;
         self.gpu.poison.check()?;
         let _c = self.gpu.device().enter().map_err(from_cuda)?;
         f(&mut CudaEnqueue::on_lane(&self.gpu, self, None, hold))
@@ -145,6 +169,7 @@ impl Lane for CudaQueue {
         waits: &[Marker],
         f: impl FnOnce(&mut CudaLaneEnqueue<'_>) -> Result<R, GpuError>,
     ) -> Result<(R, Marker), GpuError> {
+        self.check_shared_submission()?;
         self.gpu.poison.check()?;
         for &marker in waits {
             self.validate_wait(marker)?;
@@ -168,6 +193,7 @@ impl Lane for CudaQueue {
     }
 
     fn mark(&self) -> Result<Marker, GpuError> {
+        self.check_shared_submission()?;
         let _c = self.gpu.device().enter().map_err(from_cuda)?;
         self.mark_now()
     }
@@ -175,6 +201,7 @@ impl Lane for CudaQueue {
 
 impl LaneControl for CudaQueue {
     fn await_marker(&self, marker: Marker) -> Result<(), ControlError> {
+        self.check_shared_submission().map_err(control_error)?;
         let _c = self
             .gpu
             .device()
@@ -185,6 +212,7 @@ impl LaneControl for CudaQueue {
     }
 
     fn notify_retired(&self, slot: &Arc<RetireSlot>) -> Result<(), ControlError> {
+        self.check_shared_submission().map_err(control_error)?;
         self.gpu.poison.check().map_err(control_error)?;
         let _c = self
             .gpu
@@ -195,6 +223,9 @@ impl LaneControl for CudaQueue {
     }
 
     fn confirm_retired(&self, status: i32) -> Option<ControlError> {
+        if let Err(err) = self.check_shared_submission() {
+            return Some(control_error(err));
+        }
         let poisoned = || {
             self.gpu
                 .poison

@@ -12,10 +12,9 @@ pub type Lanes<G> = (Arc<LanePool>, Vec<<G as Gpu>::Stream>);
 
 /// Shared submit and query handle for one ordered device queue (`Send + Sync`).
 ///
-/// Use a shared `Lane` (via [`open_shared_lanes`](crate::open_shared_lanes) or
-/// [`Stream::shared`](crate::Stream::shared)) whenever multiple workers, sessions, or overlapping
-/// runtimes submit to the same lane; an owned [`Stream`](crate::Stream) cannot be reopened once
-/// opened or dropped. Plain operations run concurrently while cross-lane wait batches, graph
+/// Use [`open_shared_lanes`](crate::open_shared_lanes) whenever multiple workers, sessions, or
+/// overlapping runtimes submit to the same lane. CUDA owned streams provide query handles through
+/// [`Stream::shared`](crate::Stream::shared). Plain operations run concurrently while cross-lane wait batches, graph
 /// replays, and lent raw-stream library calls serialize exclusively on the lane via
 /// [`SubmitGate`](crate::SubmitGate). Shared lanes keep no values; callers retain buffers in a
 /// [`GraphHold`].

@@ -18,7 +18,7 @@ pub const POISONED_STATUS: i32 = -1;
 /// `Send` and not `Sync`: every enqueuing method takes `&mut self`. An owned `Stream` cannot be
 /// reopened on an existing lane once opened or dropped; when multiple workers, sessions, or
 /// overlapping runtimes submit to the same lane, use a shared [`Lane`] via
-/// [`open_shared_lanes`](crate::open_shared_lanes) or [`Stream::shared`] instead. Dropping a
+/// [`open_shared_lanes`](crate::open_shared_lanes) instead. Dropping a
 /// submitter is a shutdown call that waits for the stream's work and armed callbacks to finish;
 /// drop it on a lifecycle stop path rather than inside a frame.
 pub trait Stream: Send + Sized + 'static {
@@ -37,8 +37,8 @@ pub trait Stream: Send + Sized + 'static {
     /// Shared read-only query side of this stream.
     fn queue(&self) -> Arc<dyn Timeline>;
 
-    /// Shared submit and query handle for multi-worker access. Keeps the underlying device queue
-    /// alive until the last handle drops.
+    /// Shared handle that keeps the underlying device queue alive until the last handle drops.
+    /// For CUDA owned streams this handle supports queries only.
     fn shared(&self) -> Arc<Self::Lane>;
 
     /// Runs `f` with the stream selected for every operation; the stream cannot be re-entered from
