@@ -131,6 +131,7 @@ impl BankedLifo {
                 },
                 AdmitStep::Removed(slot) => {
                     &&& outcome@.update.unwrap().winner(outcome@.trial, false)
+                    &&& outcome@.update.unwrap().capture() == (false, final(pins).rows)
                     &&& final(pins).matches(self, old(pins).rows.push(outcome@.trial))
                     &&& outcome@.candidate.is_some() && self.reserved_candidate(outcome@.candidate.unwrap())
                     &&& outcome@.update.unwrap().comparison().is_some()
@@ -356,7 +357,7 @@ impl BankedLifo {
                 }
                 proof_decl! {
                     let ghost update = PopUpdate::Root(removal.comparison.unwrap(),
-                        removal.compared.unwrap().0, removal.compared.unwrap().1);
+                        removal.compared.unwrap().0, removal.compared.unwrap().1, false, pins.rows);
                     update.confirm(trial, false, following.value());
                     let tracked custody = (removal.owner.tracked_unwrap(), moved, idle);
                     let tracked outcome = AdmitOutcome { trial, admission_cas, candidate, loss: None, empty: None, removed: Some(custody), update: Some(update), retained: None };
@@ -488,6 +489,7 @@ impl BankedLifo {
                 },
                 RetryStep::Removed(slot) => {
                     &&& outcome@.update.unwrap().winner(outcome@.trial, true)
+                    &&& outcome@.update.unwrap().capture() == (true, final(pins).rows)
                     &&& outcome@.candidate.is_some() && self.reserved_candidate(outcome@.candidate.unwrap())
                     &&& outcome@.update.unwrap().comparison().is_some()
                     &&& outcome@.removed.is_some()
@@ -752,8 +754,6 @@ impl BankedLifo {
         };
         if let Some(top) = removed {
             proof_decl! {
-                let ghost update = PopUpdate::Root(removal.comparison.unwrap(),
-                    removal.compared.unwrap().0, removal.compared.unwrap().1);
                 let ghost candidate = Some((removal.allocation.claim.unwrap().revision, None,
                     (actor.instance_id(), actor.key()), None));
                 let ghost removed_at = view@;
@@ -787,8 +787,10 @@ impl BankedLifo {
                 owner.point.get_timestamp_monotonic(view@, removed_at);
                 owner.preserve_attachment(self.attachment(), top as nat, head.actor_ordinal(), removed_at, view@);
                 let ghost trial = (removal.proposed, seen);
-                update.confirm(trial, true, read.message.value());
                 pins.append(self, (removal.proposed, actual));
+                let ghost update = PopUpdate::Root(removal.comparison.unwrap(),
+                    removal.compared.unwrap().0, removal.compared.unwrap().1, true, pins.rows);
+                update.confirm(trial, true, read.message.value());
                 let tracked outcome = RetryOutcome { trial, candidate, delay: None, removed: Some((owner, returning, returned_idle)), update: Some(update), retained: None };
             }
             return {

@@ -137,11 +137,20 @@ impl CohortEmptySample {
 /// An admission assigns a quantity. Only a successful root or cursor
 /// update selects the link to hand to the caller.
 pub(in crate::pool::banked_lifo) ghost enum PopUpdate {
-    Root(CohortCas, ThreadView, ThreadView),
+    Root(CohortCas, ThreadView, ThreadView, bool, Seq<TrialRow>),
     Cursor(usize, CursorStep, u64, u64),
 }
 
 impl PopUpdate {
+    /// The winning branch carries its own record of the admission
+    /// and every attempted pin, independent of the reported journal.
+    pub(in crate::pool::banked_lifo) open spec fn capture(self) -> (bool, Seq<TrialRow>) {
+        match self {
+            Self::Root(_, _, _, retained, rows) => (retained, rows),
+            Self::Cursor(..) => (true, Seq::empty()),
+        }
+    }
+
     /// Immediate removal uses the member's existing reference. A retained
     /// retry takes a fresh pin on the record it displaces, if any.
     #[verifier::opaque]
@@ -149,6 +158,8 @@ impl PopUpdate {
         let comparison = self.comparison().unwrap().0;
         let (prior, next) = comparison.roots.unwrap();
         &&& self.comparison().is_some() && comparison.roots.is_some()
+        &&& self.capture().0 == retained
+        &&& self.capture().1.len() > 0 && self.capture().1.last() == row
         &&& row.0.is_some()
         &&& next.value().identity == Some(row.0.unwrap().0)
         &&& next.value().publication == Some(row.0.unwrap().1)
@@ -162,11 +173,31 @@ impl PopUpdate {
         }
     }
 
+    pub(in crate::pool::banked_lifo) proof fn identify(self, row: TrialRow)
+        requires self.winner(row, self.capture().0),
+        ensures ({
+            let cas = self.comparison().unwrap().0;
+            let prior = cas.roots.unwrap().0.value();
+            &&& cas.roots.is_some()
+            &&& row.1.is_some() == (self.capture().0 && prior.identity.is_some())
+            &&& row.1.is_some() ==> {
+                let pin = row.1.unwrap();
+                &&& pin.4 == Some(true)
+                &&& prior.publication.is_some()
+                &&& pin.5 == Some((prior.identity.unwrap(), prior.publication.unwrap()))
+            }
+        }),
+    {
+        reveal(PopUpdate::winner);
+    }
+
     pub(super) proof fn confirm(
         self, row: TrialRow, retained: bool, observed: CohortMessage,
     )
         requires
             self.comparison().is_some(),
+            self.capture().0 == retained, self.capture().1.len() > 0,
+            self.capture().1.last() == row,
             ({
                 let cas = self.comparison().unwrap().0;
                 let (prior, next) = cas.roots.unwrap();
@@ -191,14 +222,14 @@ impl PopUpdate {
 
     pub(in crate::pool::banked_lifo) open spec fn comparison(self) -> Option<Success> {
         match self {
-            Self::Root(cas, entered, returned) => Some((cas, entered, returned)),
+            Self::Root(cas, entered, returned, _, _) => Some((cas, entered, returned)),
             Self::Cursor(..) => None,
         }
     }
 
     pub(in crate::pool::banked_lifo) open spec fn tips(self) -> (u32, u32) {
         match self {
-            Self::Root(cas, _, _) => {
+            Self::Root(cas, _, _, _, _) => {
                 let (prior, following) = cas.roots.unwrap();
                 (prior.value().tip.0, following.value().tip.0)
             },
@@ -212,7 +243,7 @@ impl PopUpdate {
     ) -> bool {
         &&& self.tips() == (slot, custody.0.write.value().successor)
         &&& match self {
-            Self::Root(cas, entered, finished) => {
+            Self::Root(cas, entered, finished, _, _) => {
                 let (prior, following) = cas.roots.unwrap();
                 &&& entered.contains(invoked) && returned.contains(finished)
                 &&& cas.roots.is_some()
@@ -275,11 +306,17 @@ impl CohortPop {
         let won = self.update.is_some() && self.update.unwrap().comparison().is_some();
         let retries = super::super::cohort_admission::progress::retries(self.attempts.0);
         &&& self.journal.matches(lifo, self.trials)
-        &&& won ==> self.update.unwrap().winner(self.trials.last(), self.trials.len() > 1)
+        &&& won ==> {
+            let update = self.update.unwrap();
+            &&& update.capture().1 == self.trials
+            &&& update.winner(self.trials.last(), update.capture().0)
+        }
         &&& if self.update.is_none() {
             self.trials.len() == 0
+        } else if self.update.unwrap().capture().0 {
+            self.trials.len() == retries + 2
         } else {
-            retries + 1 <= self.trials.len() <= retries + 2
+            retries == 0 && self.trials.len() == 1
         }
         &&& head.has_admission(self.admissions, self.update.is_some())
         &&& self.immediate.is_some() ==> lifo.reserved_candidate(self.immediate.unwrap())

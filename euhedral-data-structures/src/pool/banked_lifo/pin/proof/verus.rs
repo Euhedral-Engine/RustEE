@@ -6,7 +6,9 @@ use crate::pool::banked_lifo::banks::intervals;
 use crate::pool::banked_lifo::cohort_admission::proof::verus::system::bound_positions;
 use crate::pool::banked_lifo::cohort_push::{PushAttempt, PushHistory};
 use crate::pool::banked_lifo::references::ReferenceCount;
-use crate::pool::banked_lifo::trusted::refs_history::{PinHistory, PinUpdate, RawRecordPin};
+use crate::pool::banked_lifo::trusted::refs_history::{
+    PinHistory, PinUpdate, RawRecordPin, RefRegion,
+};
 use crate::pool::banked_lifo::trusted::refs_model::{RecordPublication, RootPublication};
 use crate::pool::banked_lifo::trusted::root_records::CohortPin;
 use core::sync::atomic::Ordering;
@@ -95,6 +97,7 @@ pub(in crate::pool::banked_lifo) open spec fn confirms(stack: &BankedLifo, snap:
     &&& stack.record_at(id)
     &&& terminal.before.loc() == count.loc()
     &&& origin.is_some() == (positive == Some(true))
+    &&& origin.is_some() ==> generation(count, terminal, origin.unwrap())
     &&& positive.is_none() ==> failures > 0 && history.losses.last() == terminal
     &&& positive == Some(false) ==> terminal.sampled(count.loc(), 0)
     &&& positive == Some(true) ==> pays(count, terminal.after.hist(), terminal.event.load_timestamp+1,
@@ -102,6 +105,25 @@ pub(in crate::pool::banked_lifo) open spec fn confirms(stack: &BankedLifo, snap:
     &&& history.valid(count.history_id(), count.loc())
     &&& history.counted(terminal.before.hist())
     &&& history.windows.len() == failures
+}
+
+/// The positive region cannot start after this pin or cross a zero.
+/// Its first message belongs to this generation of this physical count.
+#[verifier::opaque]
+pub(in crate::pool::banked_lifo) open spec fn generation(
+    count: &ReferenceCount, step: PinUpdate, source: Publication,
+) -> bool {
+    let ((instance, birth), publication) = source;
+    let history = step.before.hist();
+    let at = step.event.load_timestamp;
+    &&& instance == count.id() && publication.binding.key == count.key()
+    &&& publication.binding.key.refs == (count.loc(), instance)
+    &&& step.before.loc() == count.loc() && step.after.loc() == count.loc()
+    &&& (RefRegion { first: birth, last: at }).covers(history)
+    &&& history.value(at) > 0
+    &&& history.contains_timestamp(birth) && history.thread_view(birth) == publication.view
+    &&& step.after.hist().contains_timestamp(birth) && step.after.hist().thread_view(birth) == publication.view
+    &&& step.returned.contains(publication.view)
 }
 
 /// The row of an operation paused immediately after a failed pin CAS.
@@ -140,6 +162,7 @@ pub(in crate::pool::banked_lifo) open spec fn origin(pin: RawRecordPin) -> Optio
     }
 }
 
+#[verifier::opaque]
 pub(in crate::pool::banked_lifo) open spec fn observation(id: usize, pin: Option<RawRecordPin>) -> Option<Snapshot> {
     if pin.is_none() { None } else {
         let raw = pin.unwrap();
@@ -162,6 +185,7 @@ pub(in crate::pool::banked_lifo) proof fn snapshot(
             (id, pin.unwrap().history, pin.unwrap().terminal, pin.unwrap().failures, Some(pin.unwrap().units.is_some()), origin(pin.unwrap())),
 {
     reveal(confirms);
+    reveal(observation);
     if pin.is_some() {
         let raw = pin.unwrap();
         if raw.units.is_some() { incremented(raw, invoked); }
@@ -234,6 +258,7 @@ impl PopJournal {
     pub(in crate::pool::banked_lifo) proof fn append(tracked &mut self, stack: &BankedLifo, item: TrialRow)
         requires records(stack, old(self).rows), recorded(stack, item.1), item == old(self).pending,
         ensures final(self).matches(stack, old(self).rows.push(item)),
+            final(self).rows.len() > 0, final(self).rows.last() == item,
     {
         append_pending(stack, self.rows, item);
         self.rows = self.rows.push(item);
@@ -475,6 +500,7 @@ pub(in crate::pool::banked_lifo) proof fn incremented(
     ensures ({
         let h = pin.terminal.after.hist();
         let at = pin.terminal.event.load_timestamp + 1;
+        &&& generation(pin.count, pin.terminal, origin(pin).unwrap())
         &&& growth(h, at, false).contains(at)
         &&& pays(pin.count, h, at, false, seq![(None, increment(Some(pin)))], 0)
     }),
@@ -484,6 +510,11 @@ pub(in crate::pool::banked_lifo) proof fn incremented(
     assert(h.contains_timestamp(at));
     assert(h.contains_timestamp(at + 1));
     assert(h.get(at) == pin.terminal.before.hist().get(at));
+    reveal(generation);
+    let birth = pin.units.unwrap().birth;
+    let before = pin.terminal.before.hist();
+    assert(before.contains_timestamp(birth));
+    assert(before.get(birth) == h.get(birth));
 }
 
 pub(in crate::pool::banked_lifo) open spec fn missing(

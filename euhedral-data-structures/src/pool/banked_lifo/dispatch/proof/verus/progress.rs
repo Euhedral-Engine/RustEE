@@ -422,9 +422,34 @@ pub(in crate::pool::banked_lifo::dispatch) proof fn account_pop(
     ensures
         removal(head, popped).valid(stack), removal(head, popped).returned,
         removal(head, popped).covers_trials(stack),
+        removal(head, popped).installation.is_some() ==> {
+            let update = popped.fallback.unwrap().outcome.update.unwrap();
+            let trials = removal(head, popped).trials;
+            let retained = update.capture().0;
+            &&& update.capture().1 == trials && trials.len() > 0
+            &&& update.winner(trials.last(), retained)
+            &&& if retained {
+                trials.len() == crate::pool::banked_lifo::cohort_admission::progress::retries(
+                    removal(head, popped).attempts.0) + 2
+            } else { trials.len() == 1 }
+            &&& trials.last().1.is_some() ==> {
+                let snap = trials.last().1.unwrap();
+                &&& growth::confirms(&stack, snap)
+                &&& snap.5.is_some() && snap.4 == Some(true)
+                &&& growth::generation(stack.records@[snap.0 as int].ref_count(), snap.2, snap.5.unwrap())
+            }
+        },
         removal(head, popped).admission.3.is_some() == (popped.fallback.is_some() && result.is_some()),
         quiet_pop(popped) && result.is_none() ==> removal(head, popped).quiet(),
 {
+    if removal(head, popped).installation.is_some() {
+        reveal(growth::all_records);
+        reveal(growth::confirms);
+        let rows = removal(head, popped).trials;
+        assert(rows.len() > 0);
+        popped.fallback.unwrap().outcome.update.unwrap().identify(rows.last());
+        assert(growth::recorded(&stack, rows[rows.len()-1].1));
+    }
 }
 
 pub(in crate::pool::banked_lifo) closed spec fn drain(head: LifoHead, receipt: Detached) -> Call {

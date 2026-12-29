@@ -312,7 +312,13 @@ own observations before the caller reports the attempt. The last
 proposal of a successful root removal must match the identity and
 publication installed by its winning comparison. Immediate removal
 uses an existing reference. A retained retry that replaces a record
-must report its successful pin on that record.
+must report its successful pin on that record. The winning branch
+retains the whole sequence separately. An immediate win has one row.
+A retained win has an admission row, a row for each retry and a
+winning row. The successful pin uses the generation's publication
+message and the same physical count. That count stays positive from
+the generation's birth through the pin's load, so reuse of the index
+cannot transfer a pin across generations.
 
 [Across calls](../../src/pool/banked_lifo/pin/proof/verus/aggregate.rs),
 let `P` be the number of supplied proposal rows. A cohort push

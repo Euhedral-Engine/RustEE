@@ -188,7 +188,7 @@ impl BankedLifo {
         expected: u64,
         id: usize,
     ) -> bool {
-        proof_decl! { let ghost invoked = vs@; }
+        proof_decl! { reveal(growth::observation); let ghost invoked = vs@; }
         if id == FIRST_EPOCH {
             proof_decl! { let tracked sample; let ghost entered = vs@; }
             let observed = {
