@@ -59,19 +59,27 @@ thread_local! {
 }
 
 #[cfg(debug_assertions)]
-fn open_scope(hot: bool) -> usize {
-    SCOPES.with_borrow_mut(|scopes| {
-        let id = scopes.last().map_or(0, |&(id, _)| {
-            id.checked_add(1).expect("hot scope identity exhausted")
-        });
-        scopes.push((id, hot));
-        id
-    })
+fn open_scope(hot: bool) -> Option<usize> {
+    SCOPES
+        .try_with(|scopes| {
+            let mut scopes = scopes.borrow_mut();
+            let id = scopes.last().map_or(0, |&(id, _)| {
+                id.checked_add(1).expect("hot scope identity exhausted")
+            });
+            scopes.push((id, hot));
+            id
+        })
+        .ok()
 }
 
 #[cfg(debug_assertions)]
-fn close_scope(id: usize) {
-    SCOPES.with_borrow_mut(|scopes| {
+fn close_scope(id: Option<usize>) {
+    let Some(id) = id else {
+        return;
+    };
+    // A guard stored in another thread-local can outlive this thread's scope storage.
+    let _ = SCOPES.try_with(|scopes| {
+        let mut scopes = scopes.borrow_mut();
         if scopes.last().is_some_and(|&(last, _)| last == id) {
             scopes.pop();
             return;
@@ -158,7 +166,7 @@ pub struct HotScope;
 #[must_use = "the scope closes when the guard drops"]
 pub struct HotGuard {
     #[cfg(debug_assertions)]
-    id: usize,
+    id: Option<usize>,
     // The scope belongs to the current thread.
     _thread: PhantomData<*const ()>,
 }
@@ -167,7 +175,7 @@ pub struct HotGuard {
 #[must_use = "the scopes return when the guard drops"]
 pub struct ColdGuard {
     #[cfg(debug_assertions)]
-    id: usize,
+    id: Option<usize>,
     // The scope belongs to the current thread.
     _thread: PhantomData<*const ()>,
 }
@@ -198,7 +206,9 @@ impl HotScope {
     pub fn active() -> bool {
         #[cfg(debug_assertions)]
         {
-            SCOPES.with_borrow(|scopes| scopes.last().is_some_and(|&(_, hot)| hot))
+            SCOPES
+                .try_with(|scopes| scopes.borrow().last().is_some_and(|&(_, hot)| hot))
+                .unwrap_or(false)
         }
         #[cfg(not(debug_assertions))]
         {

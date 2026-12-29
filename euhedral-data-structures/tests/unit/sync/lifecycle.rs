@@ -203,3 +203,20 @@ fn nested_suspensions_restore_only_live_hot_scopes() {
     drop(outer);
     assert!(!HotScope::active());
 }
+
+#[cfg(debug_assertions)]
+#[test]
+fn a_guard_held_in_thread_local_storage_closes_on_thread_exit() {
+    use std::cell::RefCell;
+
+    thread_local! {
+        static GUARD: RefCell<Option<HotGuard>> = const { RefCell::new(None) };
+    }
+
+    std::thread::spawn(|| {
+        GUARD.with_borrow_mut(|guard| *guard = Some(HotScope::enter()));
+        assert!(HotScope::active());
+    })
+    .join()
+    .unwrap();
+}
