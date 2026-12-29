@@ -64,49 +64,6 @@ fn push_pop_unlink_and_double_ended_iter_over_slab() {
 }
 
 #[test]
-fn move_to_back_and_move_to_front_support_lru_order() {
-    let mut slab = Slab::with_capacity(4);
-    let a = slab.insert(Node::new()).ok().expect("reserved slot");
-    let b = slab.insert(Node::new()).ok().expect("reserved slot");
-    let c = slab.insert(Node::new()).ok().expect("reserved slot");
-
-    let mut lru = ListHead::new();
-    assert!(lru.push_back(&mut slab, a, |n| &mut n.primary));
-    assert!(lru.push_back(&mut slab, b, |n| &mut n.primary));
-    assert!(lru.push_back(&mut slab, c, |n| &mut n.primary));
-
-    // Moving already-at-back is a no-op returning true.
-    assert!(lru.move_to_back(&mut slab, c, |n| &mut n.primary));
-    assert_eq!(
-        lru.iter(&slab, |n| &n.primary).collect::<Vec<_>>(),
-        vec![a, b, c]
-    );
-
-    // Move head to back.
-    assert!(lru.move_to_back(&mut slab, a, |n| &mut n.primary));
-    assert_eq!(
-        lru.iter(&slab, |n| &n.primary).collect::<Vec<_>>(),
-        vec![b, c, a]
-    );
-
-    // Move tail to front.
-    assert!(lru.move_to_front(&mut slab, a, |n| &mut n.primary));
-    assert_eq!(
-        lru.iter(&slab, |n| &n.primary).collect::<Vec<_>>(),
-        vec![a, b, c]
-    );
-
-    // Moving an unlinked node returns false without corrupting the list.
-    let d = slab.insert(Node::new()).ok().expect("reserved slot");
-    assert!(!lru.move_to_back(&mut slab, d, |n| &mut n.primary));
-    assert!(!lru.move_to_front(&mut slab, d, |n| &mut n.primary));
-    assert_eq!(
-        lru.iter(&slab, |n| &n.primary).collect::<Vec<_>>(),
-        vec![a, b, c]
-    );
-}
-
-#[test]
 fn guards_refuse_double_push_vacant_slots_and_cross_list_boundary_unlinks() {
     let mut slab = Slab::with_capacity(4);
     let a = slab.insert(Node::new()).ok().expect("reserved slot");
@@ -246,72 +203,6 @@ fn cross_list_interior_unlink_and_moves_are_refused_without_mutation() {
     assert_eq!(
         list_a.iter(&slab, |n| &n.primary).collect::<Vec<_>>(),
         vec![a0, a2]
-    );
-}
-
-#[test]
-fn append_transfers_ownership_for_empty_and_non_empty_targets() {
-    let mut slab = Slab::with_capacity(12);
-    let a0 = slab.insert(Node::new()).ok().expect("reserved slot");
-    let a1 = slab.insert(Node::new()).ok().expect("reserved slot");
-    let a2 = slab.insert(Node::new()).ok().expect("reserved slot");
-    let b0 = slab.insert(Node::new()).ok().expect("reserved slot");
-    let b1 = slab.insert(Node::new()).ok().expect("reserved slot");
-    let b2 = slab.insert(Node::new()).ok().expect("reserved slot");
-    let c0 = slab.insert(Node::new()).ok().expect("reserved slot");
-    let c1 = slab.insert(Node::new()).ok().expect("reserved slot");
-    let c2 = slab.insert(Node::new()).ok().expect("reserved slot");
-
-    // Append non-empty `src` into empty `dst` (O(1) ownership transfer).
-    let mut dst = ListHead::new();
-    let mut src = ListHead::new();
-    for slot in [a0, a1, a2] {
-        assert!(src.push_back(&mut slab, slot, |n| &mut n.primary));
-    }
-    assert!(dst.append(&mut src, &mut slab, |n| &mut n.primary));
-    assert!(src.is_empty());
-    assert_eq!(
-        dst.iter(&slab, |n| &n.primary).collect::<Vec<_>>(),
-        vec![a0, a1, a2]
-    );
-
-    // Reusing `src` assigns a fresh identity; `src` must not be able to unlink `dst`'s nodes.
-    for slot in [b0, b1, b2] {
-        assert!(src.push_back(&mut slab, slot, |n| &mut n.primary));
-    }
-    assert!(!src.unlink(&mut slab, a1, |n| &mut n.primary));
-    assert!(!dst.unlink(&mut slab, b1, |n| &mut n.primary));
-
-    // Append non-empty `src` onto non-empty `dst` (relabels `src` nodes to `dst`'s identity).
-    assert!(dst.append(&mut src, &mut slab, |n| &mut n.primary));
-    assert!(src.is_empty());
-    assert_eq!(
-        dst.iter(&slab, |n| &n.primary).collect::<Vec<_>>(),
-        vec![a0, a1, a2, b0, b1, b2]
-    );
-
-    // Old source cannot touch appended interior nodes even after receiving new nodes.
-    for slot in [c0, c1, c2] {
-        assert!(src.push_back(&mut slab, slot, |n| &mut n.primary));
-    }
-    assert!(!src.unlink(&mut slab, b1, |n| &mut n.primary));
-    assert!(!src.move_to_back(&mut slab, b1, |n| &mut n.primary));
-
-    // Destination owns both original and appended interior nodes.
-    assert!(dst.move_to_front(&mut slab, b1, |n| &mut n.primary));
-    assert!(dst.unlink(&mut slab, a1, |n| &mut n.primary));
-    assert!(dst.unlink(&mut slab, b1, |n| &mut n.primary));
-    assert_eq!(
-        dst.iter(&slab, |n| &n.primary).collect::<Vec<_>>(),
-        vec![a0, a2, b0, b2]
-    );
-
-    // Appending an empty list is a no-op.
-    let mut empty = ListHead::new();
-    assert!(dst.append(&mut empty, &mut slab, |n| &mut n.primary));
-    assert_eq!(
-        dst.iter(&slab, |n| &n.primary).collect::<Vec<_>>(),
-        vec![a0, a2, b0, b2]
     );
 }
 

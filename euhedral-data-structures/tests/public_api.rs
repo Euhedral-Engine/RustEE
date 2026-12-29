@@ -36,6 +36,7 @@ use std::panic::{AssertUnwindSafe, RefUnwindSafe, UnwindSafe, catch_unwind};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::mpsc::sync_channel;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -297,6 +298,71 @@ fn newly_public_submodules_and_atomic_double_get_and_add_release() {
     let _owned = Owned::new(1u8);
     let _link = euhedral_data_structures::sync::take_all::Link::<u8>::new();
     let _ = std::any::type_name::<euhedral_data_structures::sync::take_all::Sealed>();
+}
+
+#[test]
+fn owned_access_follows_an_ordered_handoff() {
+    let cell = Owned::new(Vec::new());
+    let (ready, receive) = sync_channel(1);
+
+    thread::scope(|scope| {
+        let writer = &cell;
+        scope.spawn(move || {
+            // SAFETY: this is the first access, and the receiver cannot read until the send.
+            unsafe { writer.write(|value| value.extend([1, 2, 3])) };
+            ready.send(()).unwrap();
+        });
+        receive.recv().unwrap();
+        // SAFETY: receipt happens after the writer's access and there are no other writers.
+        unsafe { cell.read(|value| assert_eq!(value, &[1, 2, 3])) };
+    });
+}
+
+#[test]
+fn owned_copy_access_follows_handoffs_in_both_directions() {
+    let cell = Owned::new(0u64);
+    // SAFETY: this is the first access, before the child is spawned.
+    unsafe { cell.set(73) };
+
+    thread::scope(|scope| {
+        scope
+            .spawn(|| {
+                // SAFETY: the parent wrote before spawning and waits for this child to join.
+                unsafe {
+                    assert_eq!(cell.get(), 73);
+                    cell.set(42);
+                }
+            })
+            .join()
+            .expect("child owner completes the handoff");
+    });
+
+    // SAFETY: the child's write happens before the successful join.
+    assert_eq!(unsafe { cell.get() }, 42);
+}
+
+#[test]
+fn owned_drops_its_value_once_after_a_callback_unwinds() {
+    struct DropCount<'a>(&'a AtomicUsize);
+
+    impl Drop for DropCount<'_> {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    let drops = AtomicUsize::new(0);
+    let cell = Owned::new(DropCount(&drops));
+
+    let unwound = catch_unwind(AssertUnwindSafe(|| {
+        // SAFETY: this is the only access to the cell.
+        unsafe { cell.write(|_| panic!("the writer unwinds")) };
+    }));
+    assert!(unwound.is_err());
+    assert_eq!(drops.load(Ordering::Relaxed), 0);
+
+    drop(cell);
+    assert_eq!(drops.load(Ordering::Relaxed), 1);
 }
 
 #[test]

@@ -69,6 +69,7 @@ fn check(root_manifest: &str, manifests: &[(String, String)], sources: &[Source]
             .collect();
         match found {
             Label::Proven => lines.extend(proven_problems(
+                &source.path,
                 tokens,
                 is_ghost_only(&source.path, &ghost),
                 !source.path.starts_with(VSTD_EXEMPT),
@@ -320,6 +321,170 @@ fn a_proven_file_takes_nothing_unchecked() {
     ));
     let allowed = "#[verifier::type_invariant]\nspec fn inv(&self) -> bool { true }\n// assume(false) in a comment\n";
     assert_eq!(proven_file(allowed), Vec::<String>::new());
+}
+
+#[test]
+fn only_the_owned_write_transition_can_name_its_final_mutable_argument() {
+    let path = "euhedral-data-structures/src/sync/owned.rs";
+    let check_owned = |path: &str, body: &str| {
+        check(
+            "",
+            &[("euhedral-data-structures".to_owned(), MANIFEST.to_owned())],
+            &[Source {
+                path: path.to_owned(),
+                member: "euhedral-data-structures".to_owned(),
+                text: format!("{PROVEN}{body}"),
+            }],
+        )
+        .problems
+    };
+    let declaration = "#[verifier::prophetic] pub open spec fn write_transition<R, F: FnOnce(&mut T) -> R>(f: F, before: T, after: T, result: R) -> bool { true }";
+    let owned = format!("impl<T> Owned<T> {{ {declaration} }}");
+    assert!(check_owned(path, &owned).is_empty());
+    for changed in [
+        declaration.to_owned(),
+        owned.replace("Owned", "Other"),
+        owned.replace("write_transition", "other"),
+        owned.replace("open spec fn", "fn"),
+        owned.replace("open spec fn", "proof fn"),
+        owned.replace("FnOnce(&mut T)", "FnOnce(&T)"),
+        owned.replace("-> bool { true }", "-> bool;"),
+        owned.replace("#[verifier", "#![verifier"),
+        format!("impl<T> Owned<T> {{ fn enclosing() {{ {declaration} }} }}"),
+    ] {
+        assert!(
+            names(&check_owned(path, &changed), "unchecked code"),
+            "{changed}"
+        );
+    }
+    assert!(names(
+        &check_owned("euhedral-data-structures/src/sync/other.rs", &owned),
+        "unchecked code"
+    ));
+    let unchecked = owned.replace("pub open", "#[verifier::external_body] pub open");
+    assert!(names(&check_owned(path, &unchecked), "unchecked code"));
+    let assumption = owned.replace("{ true }", "{ assume(false); true }");
+    assert!(names(&check_owned(path, &assumption), "assumption"));
+}
+
+#[test]
+fn a_collection_prophecy_belongs_to_its_listed_spec() {
+    let check_source = |path: &str, body: &str| {
+        check(
+            "",
+            &[("euhedral-data-structures".to_owned(), MANIFEST.to_owned())],
+            &[Source {
+                path: format!("euhedral-data-structures/src/{path}"),
+                member: "euhedral-data-structures".to_owned(),
+                text: format!("{PROVEN}{body}"),
+            }],
+        )
+        .problems
+    };
+    let path = "queues/partition_traversal.rs";
+    let declaration = "#[verifier::prophetic] spec fn future_partitions() -> bool { true }";
+    assert!(check_source(path, declaration).is_empty());
+    for invalid in [
+        declaration.replace("future_partitions", "unlisted"),
+        declaration.replace("spec fn", "fn"),
+        declaration.replace("spec fn", "proof fn"),
+        declaration.replace("#[verifier", "#![verifier"),
+    ] {
+        assert!(
+            names(&check_source(path, &invalid), "unchecked code"),
+            "{invalid}"
+        );
+    }
+    assert!(names(
+        &check_source("queues/other.rs", declaration),
+        "unchecked code"
+    ));
+    let assumption = declaration.replace("{ true }", "{ assume(false); true }");
+    assert!(names(&check_source(path, &assumption), "assumption"));
+}
+
+#[test]
+fn a_wake_call_consumes_exactly_one_acquired_list() {
+    let check_wake = |body: &str| {
+        check(
+            "",
+            &[("euhedral-data-structures".to_owned(), MANIFEST.to_owned())],
+            &[Source {
+                path: "euhedral-data-structures/src/sync/waiters/registrations.rs".to_owned(),
+                member: "euhedral-data-structures".to_owned(),
+                text: format!("{PROVEN}{body}"),
+            }],
+        )
+        .problems
+    };
+    let acquisition = "let _wake = LockedList::acquire(self).wake_all();";
+    let method =
+        format!("pub fn wake_all(&self) {{ {acquisition} proof_with! {{ |= _wake }} () }}");
+    let waiters = format!("impl Waiters {{ {method} }}");
+    assert!(check_wake(&waiters).is_empty());
+    for changed in [
+        method.clone(),
+        waiters.replace("Waiters", "Other"),
+        waiters.replace("pub fn wake_all", "pub fn wake_other"),
+        waiters.replace(
+            acquisition,
+            &format!("let _first = LockedList::acquire(self).wake_all(); {acquisition}"),
+        ),
+        waiters.replace(
+            acquisition,
+            &format!("{acquisition} LockedList::acquire(self).wake_all();"),
+        ),
+        waiters.replace(".wake_all();", ".drain();"),
+        format!("impl Waiters {{ {method} {method} }}"),
+    ] {
+        assert!(
+            names(&check_wake(&changed), "waiter wake entry"),
+            "{changed}"
+        );
+    }
+}
+
+#[test]
+fn only_the_waiter_parking_methods_may_verify_without_a_loop_bound() {
+    let check_wait = |path: &str, body: &str| {
+        check(
+            "",
+            &[("euhedral-data-structures".to_owned(), MANIFEST.to_owned())],
+            &[Source {
+                path: path.to_owned(),
+                member: "euhedral-data-structures".to_owned(),
+                text: format!("{PROVEN}{body}"),
+            }],
+        )
+        .problems
+    };
+    let path = "euhedral-data-structures/src/sync/waiters/wait.rs";
+    let parking = "#[cfg_attr(verus_keep_ghost, verifier::loop_isolation(false), verifier::exec_allows_no_decreases_clause)] pub fn park_until() {}";
+    let waiters = format!("impl Waiters {{ {parking} }}");
+    assert!(check_wait(path, &waiters).is_empty());
+    assert!(check_wait(path, &waiters.replace("park_until", "park_until_deadline")).is_empty());
+
+    for other in [
+        parking.to_owned(),
+        format!("impl Other {{ {parking} }}"),
+        format!("impl Waiters {{ pub fn other() {{ {parking} }} }}"),
+        waiters.replace("park_until", "wake_all"),
+        waiters.replace("#[cfg_attr", "#![cfg_attr"),
+        waiters.replace("verus_keep_ghost, ", "other, "),
+        waiters.replace(
+            "cfg_attr(verus_keep_ghost, verifier::loop_isolation(false), verifier::exec_allows_no_decreases_clause)",
+            "verifier::exec_allows_no_decreases_clause",
+        ),
+    ] {
+        assert!(
+            names(&check_wait(path, &other), "unchecked code"),
+            "{other}"
+        );
+    }
+    assert!(names(
+        &check_wait("euhedral-data-structures/src/sync/other.rs", &waiters),
+        "unchecked code",
+    ));
 }
 
 #[test]

@@ -1,10 +1,10 @@
 //! The rules a file's label sets, read from its tokens (comments and strings dropped), with no name resolution:
 //!
-//! - proven: no attribute or name that makes Verus take code unchecked (only the `verifier::` attributes in
-//!   `ALLOWED_VERIFIER`), no `assume` or `admit`, no build switch but `#[cfg(verus_keep_ghost)]` (and the lint-only
-//!   `#[cfg_attr(not(doc), allow(..))]`), no `#[path]` or `include!`, code only Verus compiles is spec or proof and an
-//!   item under `#[cfg(verus_keep_ghost)]` is no inline module; outside the exempt folder, a `vstd` path is one on
-//!   `ALLOWED_VSTD`, written whole, and vstd's invariant macros are not used;
+//! - proven: the general attributes and build switches follow `ALLOWED_VERIFIER`, `#[cfg(verus_keep_ghost)]`,
+//!   and the lint-only `#[cfg_attr(not(doc), allow(..))]`. The trust guide lists the scoped exceptions for prophetic
+//!   specs, waiter loop bounds, and test mounts. No unchecked bodies, assumptions, or `include!` are allowed.
+//!   Code only Verus compiles is spec or proof, and a Verus-only module keeps its own label. Outside the exempt
+//!   folder, each `vstd` path is written whole and belongs to `ALLOWED_VSTD`.
 //! - plain: nothing of Verus at all (no `verus!`, `vstd`, `verifier::` or `#[verifier(..)]`, `verus_keep_ghost`, nor
 //!   Verus's attribute macros).
 //!
@@ -12,12 +12,11 @@
 
 use super::tokens::{Token, is_ident_start};
 
-/// The `verifier::` attributes a proven file may use: none of them switches checking off.
+/// The `verifier::` attributes allowed in every proven file.
 const ALLOWED_VERIFIER: &[&str] = &[
     "accept_recursive_types",
     "reject_recursive_types",
     "type_invariant",
-    "prophetic",
     "opaque",
     "rlimit",
     "spinoff_prover",
@@ -126,6 +125,7 @@ const FN_HEAD: &[&str] = &[
 /// folder or is mounted under `#[cfg(verus_keep_ghost)]`), so all of it is held to the Verus-only rule. `listed_vstd`:
 /// the file is outside the exempt folder, so it names only the `vstd` paths on `ALLOWED_VSTD`.
 pub(super) fn proven_problems(
+    path: &str,
     tokens: &[Token],
     ghost_only: bool,
     listed_vstd: bool,
@@ -135,6 +135,15 @@ pub(super) fn proven_problems(
     let before = |at: usize, back: usize| at.checked_sub(back).map_or("", text);
     let machine = machine_ranges(tokens);
     let mut problems = Vec::new();
+    if path == "euhedral-data-structures/src/sync/waiters/registrations.rs"
+        && !single_wake_entry(tokens)
+    {
+        problems.push((
+            1,
+            "waiter wake entry: wake_all must acquire and consume exactly one list lease"
+                .to_owned(),
+        ));
+    }
     let mut add = |at: usize, rule: &str, what: String| {
         problems.push((tokens[at].line, format!("{rule}: {what}")));
     };
@@ -146,7 +155,16 @@ pub(super) fn proven_problems(
             } else {
                 ""
             };
-            if !ALLOWED_VERIFIER.contains(&attribute) {
+            let waiter_loop = attribute == "exec_allows_no_decreases_clause"
+                && at
+                    .checked_sub(13)
+                    .is_some_and(|start| allows_waiter_loop(path, tokens, start));
+            let prophetic = attribute == "prophetic"
+                && at.checked_sub(2).is_some_and(|start| {
+                    allows_owned_write_transition(path, tokens, start)
+                        || allows_collection_prophecy(path, tokens, start)
+                });
+            if !ALLOWED_VERIFIER.contains(&attribute) && !waiter_loop && !prophetic {
                 add(
                     at,
                     "unchecked code",
@@ -188,7 +206,11 @@ pub(super) fn proven_problems(
                 .iter()
                 .enumerate()
                 .all(|(k, want)| text(at + 1 + k) == *want);
-            if !lint_only {
+            if !lint_only
+                && !at
+                    .checked_sub(2)
+                    .is_some_and(|start| allows_waiter_loop(path, tokens, start))
+            {
                 add(
                     at,
                     "build switch",
@@ -198,7 +220,12 @@ pub(super) fn proven_problems(
                 );
             }
         } else if name == "verus_keep_ghost" {
-            if before(at, 1) != "(" || before(at, 2) != "cfg" {
+            let keep_ghost = before(at, 1) == "(" && before(at, 2) == "cfg";
+            if !keep_ghost
+                && !at
+                    .checked_sub(4)
+                    .is_some_and(|start| allows_waiter_loop(path, tokens, start))
+            {
                 add(
                     at,
                     "build switch",
@@ -240,6 +267,211 @@ pub(super) fn proven_problems(
         problems.push((tokens[at].line, format!("Verus-only code: {what}")));
     }
     problems
+}
+
+/// A public wake has one checked acquisition and one consuming transition.
+fn single_wake_entry(tokens: &[Token]) -> bool {
+    let expected = super::tokens::tokens(
+        "pub fn wake_all(&self) { let _wake = LockedList::acquire(self).wake_all(); proof_with! { |= _wake } () }",
+    );
+    let mut entries = tokens.windows(3).enumerate().filter(|(_, window)| {
+        window
+            .iter()
+            .map(|token| token.text.as_str())
+            .eq(["pub", "fn", "wake_all"])
+    });
+    let Some((start, _)) = entries.next() else {
+        return false;
+    };
+    entries.next().is_none()
+        && implementation_item(tokens, start, &["impl", "Waiters", "{"])
+        && tokens[start..]
+            .iter()
+            .take(expected.len())
+            .map(|token| &token.text)
+            .eq(expected.iter().map(|token| &token.text))
+}
+
+/// The two parks can wait indefinitely. Every other verified executable loop needs a bound.
+fn allows_waiter_loop(path: &str, tokens: &[Token], start: usize) -> bool {
+    if path != "euhedral-data-structures/src/sync/waiters/wait.rs" {
+        return false;
+    }
+    let token = |at: usize| tokens.get(at).map_or("", |t| t.text.as_str());
+    let prefix = [
+        "#",
+        "[",
+        "cfg_attr",
+        "(",
+        "verus_keep_ghost",
+        ",",
+        "verifier",
+        "::",
+        "loop_isolation",
+        "(",
+        "false",
+        ")",
+        ",",
+        "verifier",
+        "::",
+        "exec_allows_no_decreases_clause",
+        ")",
+        "]",
+        "pub",
+        "fn",
+    ];
+    if !prefix
+        .iter()
+        .enumerate()
+        .all(|(offset, want)| token(start + offset) == *want)
+        || !matches!(
+            token(start + prefix.len()),
+            "park_until" | "park_until_deadline"
+        )
+    {
+        return false;
+    }
+    implementation_item(tokens, start, &["impl", "Waiters", "{"])
+}
+
+/// The callback contract names the final state of its mutable argument.
+fn allows_owned_write_transition(path: &str, tokens: &[Token], start: usize) -> bool {
+    const DECLARATION: &[&str] = &[
+        "#",
+        "[",
+        "verifier",
+        "::",
+        "prophetic",
+        "]",
+        "pub",
+        "open",
+        "spec",
+        "fn",
+        "write_transition",
+        "<",
+        "R",
+        ",",
+        "F",
+        ":",
+        "FnOnce",
+        "(",
+        "&",
+        "mut",
+        "T",
+        ")",
+        "-",
+        ">",
+        "R",
+        ">",
+        "(",
+        "f",
+        ":",
+        "F",
+        ",",
+        "before",
+        ":",
+        "T",
+        ",",
+        "after",
+        ":",
+        "T",
+        ",",
+        "result",
+        ":",
+        "R",
+        ")",
+        "-",
+        ">",
+        "bool",
+        "{",
+    ];
+    path == "euhedral-data-structures/src/sync/owned.rs"
+        && tokens[start..]
+            .iter()
+            .take(DECLARATION.len())
+            .map(|token| token.text.as_str())
+            .eq(DECLARATION.iter().copied())
+        && implementation_item(
+            tokens,
+            start,
+            &["impl", "<", "T", ">", "Owned", "<", "T", ">", "{"],
+        )
+}
+
+/// Collection iterator and callback specs describe values observed at a later step.
+fn allows_collection_prophecy(path: &str, tokens: &[Token], start: usize) -> bool {
+    let Some(relative) = path.strip_prefix("euhedral-data-structures/src/") else {
+        return false;
+    };
+    let names: &[&str] = match relative {
+        "collections/indexed_heap.rs" => &[
+            "clones_preserve_key_order",
+            "inner_remaining",
+            "remaining_pairs",
+        ],
+        "collections/intrusive_list.rs" => &["reliable"],
+        "collections/slab/iter_mut.rs" => &["slots_later", "keeps_slot_links", "future_values"],
+        "collections/verus/intrusive_list.rs" => &["selects", "reads"],
+        "collections/verus/indexed_heap.rs"
+        | "collections/verus/slab.rs"
+        | "collections/verus/u32_slot_map.rs" => &["remaining", "produces", "peek"],
+        "queues/partition_traversal.rs" => &["future_partitions", "ready"],
+        "queues/partitioned/drains.rs" => &["future_partitions", "ready", "callbacks_ready"],
+        "queues/plain_queue.rs" => &["delivered_prefix", "observed_drain"],
+        "queues/plain_queue/callbacks.rs" => &["ready"],
+        "queues/plain_queue/callbacks/invocation.rs" => {
+            &["consume_ready", "stop_ready", "stop_observation"]
+        }
+        _ => return false,
+    };
+    let names_at = |at: usize, want: &[&str]| {
+        tokens[at..]
+            .iter()
+            .take(want.len())
+            .map(|token| token.text.as_str())
+            .eq(want.iter().copied())
+    };
+    if !names_at(start, &["#", "[", "verifier", "::", "prophetic", "]"]) {
+        return false;
+    }
+    let start = start + 6;
+    let start = if names_at(start, &["#", "[", "verifier", "::", "opaque", "]"]) {
+        start + 6
+    } else {
+        start
+    };
+    let modifiers = ["pub", "(", ")", "super", "open", "closed"];
+    let modifiers_len = tokens[start..]
+        .iter()
+        .take_while(|token| modifiers.contains(&token.text.as_str()))
+        .count();
+    let head = start + modifiers_len;
+    names_at(head, &["spec", "fn"])
+        && tokens
+            .get(head + 2)
+            .is_some_and(|name| names.contains(&name.text.as_str()))
+}
+
+fn implementation_item(tokens: &[Token], start: usize, header: &[&str]) -> bool {
+    let Some(owner) = tokens[..start].windows(header.len()).rposition(|window| {
+        window
+            .iter()
+            .map(|token| token.text.as_str())
+            .eq(header.iter().copied())
+    }) else {
+        return false;
+    };
+    let body = owner + header.len();
+    close_of(tokens, body - 1) > start
+        && tokens[body..start]
+            .iter()
+            .map(|t| match t.text.as_str() {
+                "{" => 1,
+                "}" => -1,
+                _ => 0,
+            })
+            .sum::<i32>()
+            == 0
 }
 
 /// The path that starts at the `vstd` token at `at`: its names joined by `::`, up to and including the first token
