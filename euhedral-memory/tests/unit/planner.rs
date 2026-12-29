@@ -4,6 +4,7 @@ use super::*;
 
 #[derive(Default)]
 pub(super) struct Hooks {
+    before_owner_slot_take: OnceLock<Arc<dyn Fn(&'static str) + Send + Sync>>,
     pub(super) after_order_offer: OnceLock<Arc<dyn Fn() + Send + Sync>>,
     pub(super) on_graph_slot_live: OnceLock<Arc<dyn Fn(usize) + Send + Sync>>,
     tree_visits: AtomicU64,
@@ -11,6 +12,12 @@ pub(super) struct Hooks {
 }
 
 impl Hooks {
+    pub(super) fn on_before_owner_slot_take(&self, name: &'static str) {
+        if let Some(hook) = self.before_owner_slot_take.get() {
+            hook(name);
+        }
+    }
+
     pub(super) fn on_after_order_offer(&self) {
         if let Some(hook) = self.after_order_offer.get() {
             hook();
@@ -370,4 +377,67 @@ fn child_graph_discards_slot_recycled_mid_snapshot_without_ending_new_owner() {
         "unrelated owner reusing a recycled slot must not be ended by end_scope"
     );
     assert!(p2.end_owner(scope_bystander).is_clean());
+}
+
+#[test]
+fn overlapping_owner_requests_can_take_the_fresh_slot_and_the_returned_slot() {
+    use euhedral_data_structures::sync::LifecycleMutex;
+    use std::sync::mpsc::channel;
+    use std::time::Duration;
+
+    let planner = Planner::with_owners([], 2);
+    let original = planner.open_owner(OwnerSpec::new("original", Priority(1), Scope::Process));
+    let (arrived, waiting) = channel();
+    let (resume_first, first_ready) = channel();
+    let (resume_second, second_ready) = channel();
+    let first_ready = LifecycleMutex::new(first_ready);
+    let second_ready = LifecycleMutex::new(second_ready);
+    let deadline = Duration::from_secs(10);
+    let installed = planner
+        .hooks
+        .before_owner_slot_take
+        .set(Arc::new(move |name| {
+            arrived.send(name).unwrap();
+            let ready = match name {
+                "first" => &first_ready,
+                "second" => &second_ready,
+                _ => panic!("unexpected owner request: {name}"),
+            };
+            ready
+                .lock()
+                .recv_timeout(deadline)
+                .expect("owner request was never released");
+        }));
+    assert!(installed.is_ok());
+
+    let (first, second) = std::thread::scope(|scope| {
+        let first = scope
+            .spawn(|| planner.open_owner(OwnerSpec::new("first", Priority(2), Scope::Process)));
+        let second = scope
+            .spawn(|| planner.open_owner(OwnerSpec::new("second", Priority(3), Scope::Process)));
+        let mut requests = [
+            waiting
+                .recv_timeout(deadline)
+                .expect("first request never reached admission"),
+            waiting
+                .recv_timeout(deadline)
+                .expect("second request never reached admission"),
+        ];
+        requests.sort_unstable();
+        assert_eq!(requests, ["first", "second"]);
+        assert!(planner.end_owner(original).is_clean());
+        resume_first.send(()).unwrap();
+        let first = first.join().unwrap();
+        resume_second.send(()).unwrap();
+        (
+            first,
+            second
+                .join()
+                .expect("second outstanding request failed despite the returned slot"),
+        )
+    });
+
+    assert_eq!(planner.priority_of(first), Some(Priority(2)));
+    assert_eq!(planner.priority_of(second), Some(Priority(3)));
+    assert_eq!(planner.priority_of(original), None);
 }

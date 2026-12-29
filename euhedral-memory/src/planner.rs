@@ -612,6 +612,8 @@ impl Planner {
 
     /// Opens an owner or returns the unchanged spec when every slot is held.
     pub fn try_open_owner(&self, spec: OwnerSpec) -> Result<OwnerId, OwnerSpec> {
+        #[cfg(test)]
+        self.hooks.on_before_owner_slot_take(spec.name);
         let Some(index) = self.free_slots.pop() else {
             return Err(spec);
         };
