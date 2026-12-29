@@ -11,6 +11,8 @@
 
 #[path = "verus_trust/crates.rs"]
 mod crates;
+#[path = "verus_trust/drain_callbacks.rs"]
+mod drain_callbacks;
 #[path = "verus_trust/head_release.rs"]
 mod head_release;
 #[path = "verus_trust/labels.rs"]
