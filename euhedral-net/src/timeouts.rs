@@ -7,9 +7,12 @@
 
 use std::collections::TryReserveError;
 use std::fmt;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use euhedral_data_structures::collections::{IndexedHeap, Slab};
+
+static NEXT_QUEUE_ID: AtomicU64 = AtomicU64::new(0);
 
 /// What [`Timeouts::arm`] returns: the generation, which is never reused, and where the entry lives.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -17,6 +20,7 @@ pub struct Timer {
     /// Monotonic generation token distinguishing this timer from any later reuse of the same slot.
     pub generation: u64,
     slot: usize,
+    queue_id: u64,
 }
 
 impl Timer {
@@ -32,7 +36,8 @@ impl Timer {
 pub struct Timeouts<E> {
     due: IndexedHeap<(Instant, u64)>,
     events: Slab<E>,
-    next_generation: u64,
+    next_generation: Option<u64>,
+    queue_id: u64,
     limit: Option<usize>,
 }
 
@@ -84,7 +89,10 @@ impl<E> Timeouts<E> {
         Self {
             due: IndexedHeap::new(),
             events: Slab::new(),
-            next_generation: 0,
+            next_generation: Some(0),
+            queue_id: NEXT_QUEUE_ID
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+                .expect("Timeouts identity counter exhausted"),
             limit: None,
         }
     }
@@ -112,8 +120,11 @@ impl<E> Timeouts<E> {
             .map_err(TimeoutCapacityError::Allocation)
     }
 
-    /// Arms `event_of(generation)` for `at`, or returns the uncalled factory on capacity refusal.
+    /// Arms `event_of(generation)` for `at`, or returns the uncalled factory if capacity or generations are exhausted.
     pub fn arm<F: FnOnce(u64) -> E>(&mut self, at: Instant, event_of: F) -> Result<Timer, F> {
+        if self.next_generation.is_none() {
+            return Err(event_of);
+        }
         let Some(needed) = self.len().checked_add(1) else {
             return Err(event_of);
         };
@@ -132,22 +143,31 @@ impl<E> Timeouts<E> {
         if self.len() >= self.capacity() {
             return Err(event_of);
         }
-        let generation = self.next_generation;
-        self.next_generation = self.next_generation.wrapping_add(1);
+        let Some(generation) = self.next_generation else {
+            return Err(event_of);
+        };
+        self.next_generation = generation.checked_add(1);
         let Ok(slot) = self.events.insert(event_of(generation)) else {
             unreachable!("timer slot has already been reserved");
         };
         let pushed = self.due.push(slot, (at, generation));
         debug_assert!(pushed.is_ok(), "a slab slot is in the heap once");
-        Ok(Timer { generation, slot })
+        Ok(Timer {
+            generation,
+            slot,
+            queue_id: self.queue_id,
+        })
     }
 
     fn capacity(&self) -> usize {
         self.due.slot_capacity().min(self.events.capacity())
     }
 
-    /// Takes the event of `timer` out if it is still armed: false once it came out or was cancelled.
+    /// Takes the event of `timer` out if it is still armed: false for a foreign, fired, or cancelled timer.
     pub fn cancel(&mut self, timer: Timer) -> bool {
+        if timer.queue_id != self.queue_id {
+            return false;
+        }
         if self
             .due
             .get(timer.slot)
