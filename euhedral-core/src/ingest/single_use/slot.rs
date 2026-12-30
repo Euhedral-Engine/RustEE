@@ -24,6 +24,8 @@ const HELD: u8 = 1;
 const CLOSED: u8 = 2;
 
 type Access<T> = (Permission<T>, ViewSeen);
+type Transition = (AtomicHistory<u8>, nat);
+type Claim<T> = (Option<T>, Tracked<Option<Access<T>>>, Ghost<Option<Transition>>);
 type Key<T> = (CellId, Loc, nat, T);
 type State<T> = (AtomicPointsTo<u8>, (Option<ViewAt<Permission<T>>>, Ghost<nat>));
 struct Protocol;
@@ -33,12 +35,18 @@ spec fn contiguous(h: AtomicHistory<u8>, first: nat, last: nat) -> bool {
     &&& forall|t: nat| #[trigger] h.contains_timestamp(t) <==> first <= t <= last
 }
 
+spec fn sealed(h: AtomicHistory<u8>, last: nat) -> bool {
+    forall|t: nat| #[trigger] h.contains_timestamp(t) && h.value(t) == CLOSED
+        ==> h.value(last) == CLOSED
+}
+
 impl<T> InvariantPredicate<Key<T>, State<T>> for Protocol {
     closed spec fn inv(k: Key<T>, s: State<T>) -> bool {
         let h = s.0.hist();
         let t = s.1.1@;
         &&& s.0.loc() == k.0
         &&& contiguous(h, k.2, t)
+        &&& sealed(h, t)
         &&& s.1.0.is_some() == (h.value(t) == READY)
         &&& s.1.0 matches Some(at) ==> {
             let p = at.value();
@@ -54,13 +62,24 @@ impl<T> InvariantPredicate<Key<T>, State<T>> for Protocol {
 proof fn append(h: AtomicHistory<u8>, first: nat, last: nat, read: nat, v: u8, m: ThreadView)
     requires
         contiguous(h, first, last),
+        sealed(h, last),
+        h.value(read) == CLOSED ==> v == CLOSED,
         h.contains_timestamp(read),
         !h.contains_timestamp(read + 1),
     ensures
         read == last,
         contiguous(h.insert(read + 1, v, m), first, read + 1),
+        sealed(h.insert(read + 1, v, m), read + 1),
 {
     let next = h.insert(read + 1, v, m);
+    assert(last == read);
+    assert forall|t: nat| #[trigger] next.contains_timestamp(t) && next.value(t) == CLOSED
+        implies next.value(read + 1) == CLOSED by {
+        if t != read + 1 {
+            assert(h.contains_timestamp(t));
+            assert(next.value(t) == h.value(t));
+        }
+    }
     assert forall|t: nat| #[trigger] next.contains_timestamp(t) <==> first <= t <= read + 1 by {
         assert(next.contains_timestamp(t) == (h.contains_timestamp(t) || t == read + 1));
     }
@@ -113,7 +132,6 @@ impl<T> Slot<T> {
         &&& token.1@.contains(token.0.thread_view())
     }
 
-
     /// Ownership stays with the stop guard until it returns the same frame.
     #[inline(always)]
     pub(super) fn pull(
@@ -134,19 +152,17 @@ impl<T> Slot<T> {
         if demand == 0 {
             return 0;
         }
-        let (held, access) = self.take(false);
-        match held {
-            None => 0,
-            Some(frame) => {
-                let (frame, stopped) = test(frame);
-                if stopped {
-                    self.restore(frame, access);
-                    return 0;
-                }
-                deliver(frame);
-                1
-            },
+        let (held, access, _) = self.take(false);
+        if held.is_none() {
+            return 0;
         }
+        let (frame, stopped) = test(held.unwrap());
+        if stopped {
+            self.restore(frame, access);
+            return 0;
+        }
+        deliver(frame);
+        1
     }
 
     #[inline(always)]
@@ -166,16 +182,16 @@ impl<T> Slot<T> {
         if demand == 0 {
             return false;
         }
-        match receiver() {
-            None => false,
-            Some(target) => match self.take(false).0 {
-                None => false,
-                Some(frame) => {
-                    send(target, frame);
-                    true
-                },
-            },
+        let target = receiver();
+        if target.is_none() {
+            return false;
         }
+        let held = self.take(false).0;
+        if held.is_none() {
+            return false;
+        }
+        send(target.unwrap(), held.unwrap());
+        true
     }
 
     #[inline(always)]
@@ -188,19 +204,31 @@ impl<T> Slot<T> {
             notify.ensures((), ()),
             release.ensures((None,), ()) || release.ensures((Some(self.original()),), ()),
     {
-        let (untaken, _) = self.take(true);
+        let (untaken, _, Ghost(transition)) = self.take(true);
+        proof {
+            let (history, time) = transition.unwrap();
+            assert(history.get_value(time) == Some(CLOSED));
+        }
         notify();
         release(untaken);
     }
 
     #[inline(always)]
-    fn take(&self, close: bool) -> (result: (Option<T>, Tracked<Option<Access<T>>>))
+    fn take(&self, close: bool) -> (result: Claim<T>)
         ensures
             result.0.is_some() == result.1@.is_some(),
+            result.2@.is_some() == (close || result.0.is_some()),
+            result.2@ matches Some((h, t)) ==> {
+                &&& t > 0
+                &&& h.get_value(t) == Some(if close { CLOSED } else { HELD })
+                &&& sealed(h, t)
+                &&& result.0.is_some() == (h.get_value((t - 1) as nat) == Some(READY))
+            },
             result.0 matches Some(frame) ==> frame == self.original() && self.holds(result.1@.unwrap()),
     {
         proof { use_type_invariant(self); }
         let tracked mut view = ViewSeen::new();
+        let ghost mut transition = None;
         let tracked issued;
         let acquired;
         if close {
@@ -222,6 +250,7 @@ impl<T> Slot<T> {
                         assert(permission.is_some());
                         assert(view@.contains(permission.unwrap().value().thread_view()));
                     }
+                    transition = Some((points.hist(), t + 1));
                     issued = permission;
                     inner = (points, (None, Ghost(t + 1)));
                     assert(Protocol::inv(key, inner));
@@ -249,6 +278,7 @@ impl<T> Slot<T> {
                                 assert(permission.is_some());
                                 assert(view@.contains(permission.unwrap().value().thread_view()));
                             }
+                            transition = Some((points.hist(), t + 1));
                             issued = permission;
                             inner = (points, (None, Ghost(t + 1)));
                             assert(Protocol::inv(key, inner));
@@ -265,11 +295,11 @@ impl<T> Slot<T> {
             });
         }
         if !acquired {
-            return (None, Tracked(None));
+            return (None, Tracked(None), Ghost(transition));
         }
         let tracked p = issued.tracked_unwrap().into_inner(view);
         let (frame, _token) = exchange(&self.frame, None, Tracked((p, view)));
-        (frame, Tracked(Some(_token.get())))
+        (frame, Tracked(Some(_token.get())), Ghost(transition))
     }
 
     #[inline(always)]

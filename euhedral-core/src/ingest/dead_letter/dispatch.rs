@@ -36,10 +36,11 @@ pub(super) fn try_send<T, R, W>(
         return Err(frame);
     }
     let wrapper = wrap(frame, reason);
-    match offer(wrapper) {
-        Ok(()) => Ok(()),
-        Err(rejected) => Err(recover(rejected)),
+    let result = offer(wrapper);
+    if result.is_ok() {
+        return Ok(());
     }
+    Err(recover(result.unwrap_err()))
 }
 
 #[inline]
@@ -56,16 +57,16 @@ pub(super) fn execute<T, R>(
         *old(letter) matches Some((f, r)) ==> alive.ensures((&f,), delivered),
         *old(letter) matches Some((f, r)) ==> (delivered ==> handle.ensures((f, r), ())),
 {
-    match letter.take() {
-        Some((frame, reason)) => {
-            if alive(&frame) {
-                handle(frame, reason);
-                return true;
-            }
-            false
-        }
-        None => false,
+    let pending = letter.take();
+    if pending.is_none() {
+        return false;
     }
+    let (frame, reason) = pending.unwrap();
+    if !alive(&frame) {
+        return false;
+    }
+    handle(frame, reason);
+    true
 }
 
 #[inline]
@@ -90,14 +91,15 @@ pub(super) fn give_up<T, R, H>(
         !sent && destination.is_some() ==> alive.ensures((&frame,), false)
             || send.ensures((destination.unwrap(), frame, reason), Err(frame)),
 {
-    let undelivered = match destination {
-        Some(handle) if alive(&frame) => match send(handle, frame, reason) {
-            Ok(()) => return true,
-            Err(returned) => returned,
-        },
-        _ => frame,
-    };
-    dispose(undelivered);
+    if destination.is_none() || !alive(&frame) {
+        dispose(frame);
+        return false;
+    }
+    let result = send(destination.unwrap(), frame, reason);
+    if result.is_ok() {
+        return true;
+    }
+    dispose(result.unwrap_err());
     false
 }
 

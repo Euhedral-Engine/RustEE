@@ -44,23 +44,21 @@ pub(super) fn publish<T>(
         decreases IteratorSpec::remaining(&iter).len(),
     {
         let ghost before = IteratorSpec::remaining(&iter);
-        match iter.next() {
-            None => {
-                proof { assert(sent =~= frames@); }
-                finish();
-                return (Ok(()), Ghost(sent));
-            },
-            Some(frame) => {
-                proof { assert(frame == frames@[sent.len() as int]); }
-                let result = offer(0, frame);
-                if result.is_err() {
-                    return (result, Ghost(sent));
-                }
-                proof {
-                    assert(sent.push(frame) + before.drop_first() =~= frames@);
-                    sent = sent.push(frame);
-                }
-            }
+        let next = iter.next();
+        if next.is_none() {
+            proof { assert(sent =~= frames@); }
+            finish();
+            return (Ok(()), Ghost(sent));
+        }
+        let frame = next.unwrap();
+        proof { assert(frame == frames@[sent.len() as int]); }
+        let result = offer(0, frame);
+        if result.is_err() {
+            return (result, Ghost(sent));
+        }
+        proof {
+            assert(sent.push(frame) + before.drop_first() =~= frames@);
+            sent = sent.push(frame);
         }
     }
 }
