@@ -50,6 +50,7 @@ filegroup(
         "tests/layering.rs",
         "//euhedral-core:tests/unit/ingest/pipeline_runner/submission.rs",
         "//euhedral-core:tests/unit/ingest/queue/admission.rs",
+        "//euhedral-core:tests/unit/ingest/single_use/dispatch.rs",
         "//euhedral-core:verus-files.toml",
         "//euhedral-data-structures:verus-files.toml",
         "//euhedral-gpu:clippy.toml",

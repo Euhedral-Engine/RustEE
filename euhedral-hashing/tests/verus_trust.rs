@@ -144,6 +144,11 @@ struct ProofMount {
 
 const PROOF_MOUNTS: &[ProofMount] = &[
     ProofMount {
+        host: "euhedral-core/src/ingest/single_use/slot.rs",
+        client: "euhedral-core/tests/unit/ingest/single_use/dispatch.rs",
+        module: "#[cfg(verus_keep_ghost)]\n#[path = \"../../../tests/unit/ingest/single_use/dispatch.rs\"]\nmod clients;",
+    },
+    ProofMount {
         host: "euhedral-core/src/ingest/pipeline_runner/submission.rs",
         client: "euhedral-core/tests/unit/ingest/pipeline_runner/submission.rs",
         module: "#[cfg(verus_keep_ghost)]\n#[path = \"../../../tests/unit/ingest/pipeline_runner/submission.rs\"]\nmod clients;",
@@ -4403,20 +4408,27 @@ fn ingest_dispatch_preserves_the_checked_arguments_and_outcomes() {
             "mod slot;",
             "mod slot; unsafe impl Sync for SingleUseSource {}",
         ),
-        ("single_use", "self.slot.arrive(", "self.unchecked.arrive("),
         (
             "single_use",
-            "self.dispose(frame, true)",
+            "self.slot.complete(",
+            "self.unchecked.complete(",
+        ),
+        (
+            "single_use",
+            "self.dispose(frame, held)",
             "self.dispose(frame, false)",
         ),
         ("single_use", "!panicking()", "panicking()"),
+        ("single_use", "self.finish(false)", "self.finish(true)"),
+        ("single_use", "self.finish(true)", "self.finish(false)"),
+        ("single_use", "Slot::dispose(", "unchecked::dispose("),
         ("single_use", "forget(secondary)", "drop(secondary)"),
         (
             "single_use",
             "self.slot.is_closed().0",
             "self.downstream.is_complete()",
         ),
-        ("single_use", "self.slot.pull(", "self.unchecked.pull("),
+        ("single_use", ".pull(", ".unchecked_pull("),
         ("single_use", "use slot::Slot;", "use alternate::Slot;"),
         ("mod", "pub use array::", "pub use unchecked::"),
         ("single_use", "guard.armed = false", "guard.armed = true"),

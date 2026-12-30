@@ -45,12 +45,14 @@ impl SingleUseSource {
         stop: &mut impl FnMut(&FrameBox) -> bool,
         demand: u64,
     ) -> u64 {
-        self.slot.pull(
-            demand,
-            |frame| self.test_stop(frame, stop),
-            |frame| self.deliver(frame, consumer),
-            |frame| self.dispose(frame, true),
-        )
+        self.slot
+            .pull(
+                demand,
+                |frame| self.test_stop(frame, stop),
+                |frame| self.deliver(frame, consumer),
+                self.callbacks(),
+            )
+            .0
     }
 
     #[inline]
@@ -75,30 +77,41 @@ impl SingleUseSource {
         };
         consume(frame);
         guard.armed = false;
-        self.finish_held();
     }
 
-    fn finish_held(&self) {
-        self.complete();
-        self.slot.arrive(|| self.downstream.fire_completion());
+    fn callbacks(&self) -> (impl Fn(), impl Fn(FrameBox, bool), impl Fn()) {
+        (
+            || {
+                self.downstream.complete();
+            },
+            |frame, held| self.dispose(frame, held),
+            || self.downstream.fire_completion(),
+        )
+    }
+
+    fn finish(&self, held: bool) {
+        self.slot.complete(held, self.callbacks());
     }
 
     fn dispose(&self, frame: FrameBox, held: bool) {
-        let dropped = catch_unwind(AssertUnwindSafe(|| drop(frame)));
-        if held {
-            self.finish_held();
-        } else {
-            self.downstream.fire_completion();
-        }
-        if let Err(payload) = dropped {
-            if !panicking() {
-                resume_unwind(payload);
-            }
-            if let Err(secondary) = catch_unwind(AssertUnwindSafe(|| drop(payload))) {
-                // A secondary panic payload may itself panic when dropped.
-                forget(secondary);
-            }
-        }
+        Slot::dispose(
+            frame,
+            held,
+            |frame| catch_unwind(AssertUnwindSafe(|| drop(frame))),
+            || self.finish(true),
+            || self.downstream.fire_completion(),
+            |dropped| {
+                if let Err(payload) = dropped {
+                    if !panicking() {
+                        resume_unwind(payload);
+                    }
+                    if let Err(secondary) = catch_unwind(AssertUnwindSafe(|| drop(payload))) {
+                        // A secondary panic payload may itself panic when dropped.
+                        forget(secondary);
+                    }
+                }
+            },
+        );
     }
 
     /// Concrete request path used by internal dispatch.
@@ -108,6 +121,7 @@ impl SingleUseSource {
             demand,
             || self.downstream.fast_receiver(),
             |receiver, frame| self.deliver(frame, |frame| receiver.push(frame)),
+            self.callbacks(),
         );
     }
 }
@@ -136,7 +150,7 @@ impl Drop for CompleteOnUnwind<'_> {
     fn drop(&mut self) {
         if self.armed {
             let _ = catch_unwind(AssertUnwindSafe(|| {
-                self.source.finish_held();
+                self.source.finish(true);
             }));
         }
     }
@@ -170,14 +184,7 @@ impl LatticeSource for SingleUseSource {
 
     /// Completes the source, dropping the frame plainly if it was not taken.
     fn complete(&self) {
-        // The callback runs after the release even if the receiver panics.
-        self.slot.close(
-            || {
-                self.downstream.complete();
-            },
-            |frame| self.dispose(frame, false),
-            || self.downstream.fire_completion(),
-        );
+        self.finish(false);
     }
 
     #[inline]

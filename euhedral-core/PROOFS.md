@@ -23,7 +23,13 @@ prove the behavior of the native callbacks.
   does not signal closure. The registered callback waits for frame release and
   the first closer's receiver notification. Notifications delivered by concurrent
   or late attachments are independent.
-  Tests check both orders, reentrancy and unwinding through disposal.
+  [Dispatch clients](tests/unit/ingest/single_use/dispatch.rs) exercise zero
+  demand, a missing receiver, both stop decisions, repeated requests and
+  repeated close. Success depends on the observed claim state. Two exclusive
+  proof permissions rule out a second release (delivery or disposal) and a
+  second first-close notification. The disposal driver forwards the release
+  result after signaling completion or recording the holder's arrival.
+  Tests check both arrival orders, reentrancy and unwinding through disposal.
 - [Fixed batch](src/ingest/array/batch.rs). Given a positive maximum, the
   chunk size is the batch length clamped to one through that maximum. Offers
   to partition zero follow the input order. A refusal returns the failed

@@ -357,7 +357,7 @@ fn a_second_completion_reports_closed_before_the_first_notifies_the_receiver() {
             assert!(source.is_complete());
             assert!(source.downstream.complete());
         },
-        |frame| source.dispose(frame, false),
+        |frame, held| source.dispose(frame, held),
         || unreachable!(),
     );
 }

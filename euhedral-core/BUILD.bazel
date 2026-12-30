@@ -105,6 +105,7 @@ rust_library(
             "tests/unit/ingest/queue/admission.rs",
             "tests/unit/ingest/queue/race.rs",
             "tests/unit/ingest/single_use.rs",
+            "tests/unit/ingest/single_use/dispatch.rs",
             "tests/unit/metrics.rs",
             "tests/unit/metrics/flow.rs",
             "tests/unit/metrics/histogram.rs",
@@ -593,6 +594,12 @@ exports_files(["tests/unit/ingest/pipeline_runner/submission.rs"], visibility = 
 
 # Named by a `#[path]` in another package.
 exports_files(["tests/unit/ingest/queue/admission.rs"], visibility = [
+    "//:__pkg__",
+    "//euhedral-ingest-proofs:__pkg__",
+])
+
+# Named by a `#[path]` in another package.
+exports_files(["tests/unit/ingest/single_use/dispatch.rs"], visibility = [
     "//:__pkg__",
     "//euhedral-ingest-proofs:__pkg__",
 ])

@@ -14,21 +14,31 @@ use vstd::invariant::InvariantPredicate;
 use vstd::open_atomic_invariant;
 use vstd::prelude::*;
 use vstd::resource::Loc;
+use vstd::resource::ghost_var::GhostVar;
+use vstd::resource::ghost_var::GhostVarAuth;
+
+#[cfg(verus_keep_ghost)]
+#[path = "../../../tests/unit/ingest/single_use/dispatch.rs"]
+mod clients;
 
 verus! {
 
 broadcast use group_view_history;
 
-const READY: u8 = 0;
+pub(super) const READY: u8 = 0;
 const HELD: u8 = 1;
-const CLOSED: u8 = 2;
+pub(super) const CLOSED: u8 = 2;
 const WAITING: u8 = 3;  // CLOSED | HELD
 const ARRIVED: u8 = 7;  // WAITING with one party finished
 
+type Right = (GhostVarAuth<bool>, GhostVar<bool>);
+type Held<T> = (Access<T>, Right);
+type Outcome<N> = (N, Tracked<Option<Right>>, Ghost<Option<(u8, bool)>>, Ghost<Option<Transition>>);
+type Closing = (bool, Ghost<Transition>, Tracked<Option<Right>>, Tracked<Option<Right>>);
 type Transition = (AtomicHistory<u8>, nat);
-type Claim<T> = (Option<T>, Tracked<Option<Access<T>>>, Ghost<Option<Transition>>, u8);
-type Key<T> = (CellId, Loc, nat, T);
-type State<T> = (AtomicPointsTo<u8>, (Option<ViewAt<Permission<T>>>, Ghost<nat>));
+type Claim<T> = (Option<T>, Tracked<Option<Held<T>>>, Ghost<Option<Transition>>, u8, Tracked<Option<Right>>);
+type Key<T> = (CellId, Loc, nat, T, Loc, Loc);
+type State<T> = (AtomicPointsTo<u8>, (Option<(ViewAt<Permission<T>>, Right)>, (Ghost<nat>, Option<Right>)));
 struct Protocol;
 
 spec fn contiguous(h: AtomicHistory<u8>, first: nat, last: nat) -> bool {
@@ -43,16 +53,27 @@ spec fn sealed(h: AtomicHistory<u8>, last: nat) -> bool {
     }
 }
 
+spec fn issued(id: Loc, right: Right) -> bool {
+    &&& right.0.id() == id
+    &&& right.1.id() == id
+    &&& !right.0@
+    &&& !right.1@
+}
+
 impl<T> InvariantPredicate<Key<T>, State<T>> for Protocol {
     closed spec fn inv(k: Key<T>, s: State<T>) -> bool {
         let h = s.0.hist();
-        let t = s.1.1@;
+        let t = s.1.1.0@;
+        let notification = s.1.1.1;
         &&& s.0.loc() == k.0
         &&& contiguous(h, k.2, t)
         &&& sealed(h, t)
+        &&& notification.is_some() == (h.value(t) < CLOSED)
+        &&& notification matches Some(right) ==> issued(k.5, right)
         &&& s.1.0.is_some() == (h.value(t) == READY)
-        &&& s.1.0 matches Some(at) ==> {
+        &&& s.1.0 matches Some((at, right)) ==> {
             let p = at.value();
+            &&& issued(k.4, right)
             &&& h.thread_view(t).contains(at.thread_view())
             &&& p.id() == k.1
             &&& p.value() == Some(k.3)
@@ -118,8 +139,10 @@ impl<T> Slot<T> {
         let tracked (at, seen) = ViewAt::new_incl(permission, seen);
         let (state, Tracked(points), Tracked(initial), Ghost(first)) =
             PAtomicWeakU8::new_incl(READY, Tracked(seen));
-        let ghost key = (state.loc(), cell.id(), first, frame);
-        let tracked contents = (points, (Some(at), Ghost(first)));
+        let tracked right = GhostVarAuth::new(false);
+        let tracked notification = GhostVarAuth::new(false);
+        let ghost key = (state.loc(), cell.id(), first, frame, right.0.id(), notification.0.id());
+        let tracked contents = (points, (Some((at, right)), (Ghost(first), Some(notification))));
         proof {
             let h = points.hist();
             assert forall|t: nat| #[trigger] h.contains_timestamp(t) <==> t == first by {
@@ -131,7 +154,27 @@ impl<T> Slot<T> {
         Slot { frame: cell, state, invariant: Tracked(inv) }
     }
 
-    pub(super) closed spec fn holds(&self, token: Access<T>) -> bool {
+    pub(super) closed spec fn owns(&self, right: Right) -> bool {
+        issued(self.invariant@.constant().4, right)
+    }
+
+    pub(super) closed spec fn notifies(&self, right: Right) -> bool {
+        issued(self.invariant@.constant().5, right)
+    }
+
+    proof fn exclude_two_uses(&self, tracked first: Right, tracked second: &Right)
+        requires
+            (self.owns(first) && self.owns(*second)) || (self.notifies(first) && self.notifies(*second)),
+        ensures false,
+    {
+        let tracked (mut auth, mut right) = first;
+        auth.update(&mut right, true);
+        auth.agree(&second.1);
+    }
+
+    closed spec fn holds(&self, held: Held<T>) -> bool {
+        let (token, right) = held;
+        &&& self.owns(right)
         &&& token.0.id() == self.frame.id()
         &&& token.0.value().is_none()
         &&& token.0.fraction() == 1real
@@ -145,32 +188,54 @@ impl<T> Slot<T> {
         demand: u64,
         test: impl FnOnce(T) -> (T, bool),
         deliver: impl FnOnce(T),
-        dispose: impl FnOnce(T),
-    ) -> (count: u64)
+        callbacks: (impl FnOnce(), impl FnOnce(T, bool), impl Fn()),
+    ) -> (out: Outcome<u64>)
         requires
+            demand > 0 ==> callbacks.1.requires((self.original(), true)),
             demand > 0 ==> test.requires((self.original(),)),
             forall|f: T, stop: bool| #[trigger] test.ensures((self.original(),), (f, stop)) ==> f == self.original(),
-            demand > 0 ==> dispose.requires((self.original(),)),
             demand > 0 ==> deliver.requires((self.original(),)),
+            demand > 0 ==> callbacks.0.requires(()),
+            demand > 0 ==> callbacks.1.requires((self.original(), false)),
+            demand > 0 ==> callbacks.2.requires(()),
         ensures
-            count <= 1, count <= demand,
-            count == 1 ==> test.ensures((self.original(),), (self.original(), false)),
-            count == 1 ==> deliver.ensures((self.original(),), ()),
+            out.3@.is_some() == (out.0 == 1 || (out.2@ == Some((READY, true)) && out.1@.is_none())),
+            out.3@ matches Some((h, time)) ==> out.0 == 0 ==> h.get_value(time) == Some(READY),
+            out.0 <= 1, out.0 <= demand,
+            out.3@ matches Some((h, time)) ==> out.0 == 1 ==> Self::observed(true, h, time)
+                && !Self::reserved(h, time)
+                && (h.value((time - 1) as nat) < CLOSED ==> callbacks.0.ensures((), ())),
+            out.2@.is_none() == (demand == 0),
+            out.0 == 1 <==> out.2@ == Some((READY, false)),
+            out.2@ matches Some((prior, stopped)) ==> {
+                &&& prior == READY ==> test.ensures((self.original(),), (self.original(), stopped))
+                &&& prior != READY ==> out.1@.is_none()
+            },
+            out.0 == 1 ==> out.1@.is_some() && deliver.ensures((self.original(),), ()),
+            out.1@ matches Some(right) ==> self.owns(right)
+                && (out.0 == 0 ==> out.2@ == Some((READY, true)) && callbacks.1.ensures((self.original(), true), ())),
     {
         if demand == 0 {
-            return 0;
+            return (0, Tracked(None), Ghost(None), Ghost(None));
         }
-        let (held, access, _, _) = self.take(false);
+        let (held, access, _, _prior, _) = self.take(false);
         if held.is_none() {
-            return 0;
+            return (0, Tracked(None), Ghost(Some((_prior, false))), Ghost(None));
         }
         let (frame, stopped) = test(held.unwrap());
         if stopped {
-            self.restore(frame, access, dispose);
-            return 0;
+            let (released, restored) = self.restore(frame, access, callbacks.1);
+            return (0, released, Ghost(Some((_prior, true))), restored);
         }
         deliver(frame);
-        1
+        let (_, Ghost(closed), Tracked(other), _) = self.complete(true, callbacks);
+        let tracked right = access.get().tracked_unwrap().1;
+        proof {
+            if other.is_some() {
+                self.exclude_two_uses(other.tracked_unwrap(), &right);
+            }
+        }
+        (1, Tracked(Some(right)), Ghost(Some((_prior, false))), Ghost(Some(closed)))
     }
 
     #[inline(always)]
@@ -179,27 +244,105 @@ impl<T> Slot<T> {
         demand: u64,
         receiver: impl FnOnce() -> Option<R>,
         send: impl FnOnce(R, T),
-    ) -> (sent: bool)
+        callbacks: (impl FnOnce(), impl FnOnce(T, bool), impl Fn()),
+    ) -> (out: Outcome<bool>)
         requires
             demand > 0 ==> receiver.requires(()),
+            demand > 0 ==> callbacks.0.requires(()),
+            demand > 0 ==> callbacks.1.requires((self.original(), false)),
+            demand > 0 ==> callbacks.2.requires(()),
             forall|r: R| #[trigger] receiver.ensures((), Some(r)) ==> send.requires((r, self.original())),
         ensures
-            sent ==> demand > 0,
-            sent ==> exists|r: R| receiver.ensures((), Some(r)) && #[trigger] send.ensures((r, self.original()), ()),
+            out.3@.is_some() == out.0,
+            out.0 == out.1@.is_some(),
+            out.3@ matches Some((h, time)) ==> Self::observed(true, h, time)
+                && !Self::reserved(h, time)
+                && (h.value((time - 1) as nat) < CLOSED ==> callbacks.0.ensures((), ())),
+            out.2@.is_none() == (demand == 0),
+            out.0 == (out.2@ == Some((READY, true))),
+            out.2@ matches Some((prior, attached)) ==> {
+                &&& !attached ==> receiver.ensures((), None)
+                &&& attached ==> exists|r: R| #[trigger] receiver.ensures((), Some(r))
+            },
+            out.1@ matches Some(right) ==> self.owns(right),
+            out.0 ==> exists|r: R| receiver.ensures((), Some(r)) && #[trigger] send.ensures((r, self.original()), ()),
     {
         if demand == 0 {
-            return false;
+            return (false, Tracked(None), Ghost(None), Ghost(None));
         }
         let target = receiver();
         if target.is_none() {
-            return false;
+            return (false, Tracked(None), Ghost(Some((READY, false))), Ghost(None));
         }
-        let held = self.take(false).0;
+        proof { assert(receiver.ensures((), Some(target.unwrap()))); }
+        let (held, Tracked(access), _, _prior, _) = self.take(false);
         if held.is_none() {
-            return false;
+            return (false, Tracked(None), Ghost(Some((_prior, true))), Ghost(None));
         }
         send(target.unwrap(), held.unwrap());
-        true
+        let (_, Ghost(closed), Tracked(other), _) = self.complete(true, callbacks);
+        let tracked right = access.tracked_unwrap().1;
+        proof {
+            if other.is_some() {
+                self.exclude_two_uses(other.tracked_unwrap(), &right);
+            }
+        }
+        (true, Tracked(Some(right)), Ghost(Some((_prior, true))), Ghost(Some(closed)))
+    }
+
+    // The release attempt precedes notification even when it returns a panic payload.
+    #[inline(always)]
+    pub(super) fn dispose<D>(
+        frame: T, held: bool,
+        release: impl FnOnce(T) -> D,
+        finish: impl FnOnce(),
+        fire: impl FnOnce(),
+        resume: impl FnOnce(D),
+    ) -> (receipt: Ghost<D>)
+        requires
+            release.requires((frame,)),
+            held ==> finish.requires(()),
+            !held ==> fire.requires(()),
+            forall|d: D| #[trigger] release.ensures((frame,), d) ==> resume.requires((d,)),
+        ensures
+            release.ensures((frame,), receipt@),
+            held ==> finish.ensures((), ()),
+            !held ==> fire.ensures((), ()),
+            resume.ensures((receipt@,), ()),
+    {
+        let dropped = release(frame);
+        if held {
+            finish();
+        } else {
+            fire();
+        }
+        resume(dropped);
+        Ghost(dropped)
+    }
+
+    #[inline(always)]
+    pub(super) fn complete(
+        &self, held: bool, callbacks: (impl FnOnce(), impl FnOnce(T, bool), impl Fn()),
+    ) -> (result: Closing)
+        requires
+            callbacks.0.requires(()),
+            callbacks.1.requires((self.original(), false)),
+            callbacks.2.requires(()),
+        ensures
+            Self::closes(result.0, result.1@.0, result.1@.1),
+            result.0 == result.3@.is_some(),
+            result.3@ matches Some(right) ==> self.notifies(right),
+            result.0 ==> callbacks.0.ensures((), ()),
+            Self::reserved(result.1@.0, result.1@.1) == result.2@.is_some(),
+            result.2@ matches Some(right) ==> result.0 && self.owns(right)
+                && callbacks.1.ensures((self.original(), false), ()),
+    {
+        let (notify, dispose, fire) = callbacks;
+        let result = self.close(notify, dispose, || { fire(); });
+        if held {
+            self.arrive(fire);
+        }
+        result
     }
 
     pub(super) closed spec fn observed(closed: bool, history: AtomicHistory<u8>, time: nat) -> bool {
@@ -225,7 +368,7 @@ impl<T> Slot<T> {
                 assert(read.order == Ordering::Acquire);
                 assert(view@.contains(read.message_view));
                 assert(history.get(read.timestamp) == Some((value, read.message_view)));
-                assert(closed ==> history.value(inner.1.1@) >= CLOSED);
+                assert(closed ==> history.value(inner.1.1.0@) >= CLOSED);
                 transition = (history, read.timestamp);
             }
         });
@@ -234,7 +377,9 @@ impl<T> Slot<T> {
 
     pub(super) closed spec fn closes(first: bool, history: AtomicHistory<u8>, time: nat) -> bool {
         &&& time > 0
+        &&& history.contains_timestamp(time)
         &&& history.value(time) >= CLOSED
+        &&& history.contains_timestamp((time - 1) as nat)
         &&& first == (history.value((time - 1) as nat) < CLOSED)
         &&& first ==> forall|t: nat| t < time && #[trigger] history.contains_timestamp(t)
             ==> history.value(t) < CLOSED
@@ -248,38 +393,42 @@ impl<T> Slot<T> {
     pub(super) fn close(
         &self,
         notify: impl FnOnce(),
-        dispose: impl FnOnce(T),
+        dispose: impl FnOnce(T, bool),
         fire: impl FnOnce(),
-    ) -> (result: (bool, Ghost<Transition>))
+    ) -> (result: Closing)
         requires
             notify.requires(()),
-            dispose.requires((self.original(),)),
+            dispose.requires((self.original(), false)),
             fire.requires(()),
         ensures
             Self::closes(result.0, result.1@.0, result.1@.1),
+            result.0 == result.3@.is_some(),
+            result.3@ matches Some(right) ==> self.notifies(right),
             result.0 ==> notify.ensures((), ()),
-            Self::reserved(result.1@.0, result.1@.1) ==> dispose.ensures((self.original(),), ()),
+            Self::reserved(result.1@.0, result.1@.1) == result.2@.is_some(),
+            result.2@ matches Some(right) ==> result.0 && self.owns(right) && dispose.ensures((self.original(), false), ()),
     {
-        let (untaken, _, Ghost(transition), prior) = self.take(true);
+        let (untaken, Tracked(access), Ghost(transition), prior, notice) = self.take(true);
         proof {
             let (history, time) = transition.unwrap();
             assert(history.value(time) >= CLOSED);
         }
         if prior >= CLOSED {
-            return (false, Ghost(transition.unwrap()));
+            return (false, Ghost(transition.unwrap()), Tracked(None), notice);
         }
         notify();
         if prior == READY {
-            dispose(untaken.unwrap());
+            dispose(untaken.unwrap(), false);
+            return (true, Ghost(transition.unwrap()), Tracked(Some(access.tracked_unwrap().1)), notice);
         } else {
             self.arrive(fire);
         }
-        (true, Ghost(transition.unwrap()))
+        (true, Ghost(transition.unwrap()), Tracked(None), notice)
     }
 
     // The receiver notification and the holder's release can finish in either order.
     #[inline(always)]
-    pub(super) fn arrive(&self, fire: impl FnOnce()) -> (second: bool)
+    fn arrive(&self, fire: impl FnOnce()) -> (second: bool)
         requires fire.requires(()),
         ensures second ==> fire.ensures((), ()),
     {
@@ -287,7 +436,7 @@ impl<T> Slot<T> {
         let tracked mut view = ViewSeen::new();
         let ready;
         open_atomic_invariant!(self.invariant.borrow().inner() => inner => {
-            let tracked (mut points, (permission, last)) = inner;
+            let tracked (mut points, (permission, (last, notification))) = inner;
             let ghost key = self.invariant@.constant();
             let ghost before = points.hist();
             let (read, Ghost(update)) = self.state.compare_exchange(
@@ -300,7 +449,7 @@ impl<T> Slot<T> {
                     proof {
                         let t = update.load_timestamp;
                         append(before, key.2, last@, t, ARRIVED, update.store_message_view);
-                        inner = (points, (permission, Ghost(t + 1)));
+                        inner = (points, (permission, (Ghost(t + 1), notification)));
                         assert(Protocol::inv(key, inner));
                     }
                 }
@@ -309,7 +458,7 @@ impl<T> Slot<T> {
                     proof {
                         assert(before.get_value(update.load_timestamp) == Some(value));
                         assert(ready ==> before.value(last@) == ARRIVED);
-                        inner = (points, (permission, last));
+                        inner = (points, (permission, (last, notification)));
                     }
                 }
             }
@@ -323,11 +472,15 @@ impl<T> Slot<T> {
     #[inline(always)]
     fn take(&self, close: bool) -> (result: Claim<T>)
         ensures
+            result.4@.is_some() == (close && result.3 < CLOSED),
+            result.4@ matches Some(right) ==> self.notifies(right),
             result.0.is_some() == result.1@.is_some(),
             result.0.is_some() == (result.3 == READY),
             result.2@.is_some() == (close || result.0.is_some()),
             result.2@ matches Some((h, t)) ==> {
                 &&& t > 0
+                &&& h.contains_timestamp(t)
+                &&& h.contains_timestamp((t - 1) as nat)
                 &&& h.get_value(t) == Some(if close { result.3 | CLOSED } else { HELD })
                 &&& close ==> h.value(t) >= CLOSED
                 &&& close && result.3 < CLOSED ==> forall|i: nat| i < t && #[trigger] h.contains_timestamp(i)
@@ -342,10 +495,11 @@ impl<T> Slot<T> {
         let tracked mut view = ViewSeen::new();
         let ghost mut transition = None;
         let tracked issued;
+        let tracked notice;
         let prior;
         if close {
             open_atomic_invariant!(self.invariant.borrow().inner() => inner => {
-                let tracked (mut points, (permission, last)) = inner;
+                let tracked (mut points, (permission, (last, notification))) = inner;
                 let ghost key = self.invariant@.constant();
                 let ghost before = points.hist();
                 let (read, Ghost(update)) = self.state.fetch_or(
@@ -363,7 +517,7 @@ impl<T> Slot<T> {
                     assert(view@.contains(update.load_message_view));
                     if prior == READY {
                         assert(permission.is_some());
-                        assert(view@.contains(permission.unwrap().value().thread_view()));
+                        assert(view@.contains(permission.unwrap().0.value().thread_view()));
                     }
                     assert forall|i: nat| prior < CLOSED && i < t + 1
                         && #[trigger] points.hist().contains_timestamp(i) implies points.hist().value(i) < CLOSED by {
@@ -371,13 +525,15 @@ impl<T> Slot<T> {
                     }
                     transition = Some((points.hist(), t + 1));
                     issued = permission;
-                    inner = (points, (None, Ghost(t + 1)));
+                    notice = notification;
+                    inner = (points, (None, (Ghost(t + 1), None)));
                     assert(Protocol::inv(key, inner));
                 }
             });
         } else {
+            proof { notice = None; }
             open_atomic_invariant!(self.invariant.borrow().inner() => inner => {
-                let tracked (mut points, (permission, last)) = inner;
+                let tracked (mut points, (permission, (last, notification))) = inner;
                 let ghost key = self.invariant@.constant();
                 let ghost before = points.hist();
                 let (read, Ghost(update)) = self.state.compare_exchange(
@@ -395,11 +551,11 @@ impl<T> Slot<T> {
                             assert(view@.contains(update.load_message_view));
                             if prior == READY {
                                 assert(permission.is_some());
-                                assert(view@.contains(permission.unwrap().value().thread_view()));
+                                assert(view@.contains(permission.unwrap().0.value().thread_view()));
                             }
                             transition = Some((points.hist(), t + 1));
                             issued = permission;
-                            inner = (points, (None, Ghost(t + 1)));
+                            inner = (points, (None, (Ghost(t + 1), notification)));
                             assert(Protocol::inv(key, inner));
                         }
                     }
@@ -407,36 +563,45 @@ impl<T> Slot<T> {
                         prior = value;
                         proof {
                             issued = None;
-                            inner = (points, (permission, last));
+                            inner = (points, (permission, (last, notification)));
                         }
                     }
                 }
             });
         }
         if prior != READY {
-            return (None, Tracked(None), Ghost(transition), prior);
+            return (None, Tracked(None), Ghost(transition), prior, Tracked(notice));
         }
-        let tracked p = issued.tracked_unwrap().into_inner(view);
+        let tracked (at, right) = issued.tracked_unwrap();
+        let tracked p = at.into_inner(view);
         let (frame, _token) = exchange(&self.frame, None, Tracked((p, view)));
-        (frame, Tracked(Some(_token.get())), Ghost(transition), prior)
+        (frame, Tracked(Some((_token.get(), right))), Ghost(transition), prior, Tracked(notice))
     }
 
     #[inline(always)]
-    fn restore(&self, frame: T, Tracked(access): Tracked<Option<Access<T>>>, dispose: impl FnOnce(T))
+    fn restore(
+        &self, frame: T, Tracked(access): Tracked<Option<Held<T>>>, dispose: impl FnOnce(T, bool),
+    )
+        -> (out: (Tracked<Option<Right>>, Ghost<Option<Transition>>))
         requires
-            dispose.requires((self.original(),)),
+            dispose.requires((self.original(), true)),
             access.is_some(), self.holds(access.unwrap()),
             frame == self.original(),
+        ensures
+            out.0@.is_some() == out.1@.is_none(),
+            out.1@ matches Some((h, t)) ==> h.get_value(t) == Some(READY),
+            out.0@ matches Some(right) ==> self.owns(right) && dispose.ensures((frame, true), ()),
     {
         proof { use_type_invariant(self); }
-        let tracked (cell, view) = access.tracked_unwrap();
+        let tracked ((cell, view), right) = access.tracked_unwrap();
         let (_, Tracked(after)) = exchange(&self.frame, Some(frame), Tracked((cell, view)));
         let tracked (permission, seen) = after;
         let tracked (at, mut seen) = ViewAt::new_incl(permission, seen);
         let result;
         let tracked declined;
+        let ghost mut restored = None;
         open_atomic_invariant!(self.invariant.borrow().inner() => inner => {
-            let tracked (mut points, (held, last)) = inner;
+            let tracked (mut points, (held, (last, notification))) = inner;
             let ghost key = self.invariant@.constant();
             let ghost before = points.hist();
             let (observed, Ghost(update)) = self.state.compare_exchange(
@@ -450,19 +615,23 @@ impl<T> Slot<T> {
                     append(before, key.2, last@, t, READY, update.store_message_view);
                     assert(update.store_message_view.contains(permission.thread_view()));
                     declined = None;
-                    inner = (points, (Some(at), Ghost(t + 1)));
+                    restored = Some((points.hist(), t + 1));
+                    inner = (points, (Some((at, right)), (Ghost(t + 1), notification)));
                     assert(Protocol::inv(key, inner));
                 } else {
-                    declined = Some(at);
-                    inner = (points, (held, last));
+                    declined = Some((at, right));
+                    inner = (points, (held, (last, notification)));
                 }
             }
         });
         if result.is_err() {
-            let tracked permission = declined.tracked_unwrap().into_inner(seen);
+            let tracked (at, receipt) = declined.tracked_unwrap();
+            let tracked permission = at.into_inner(seen);
             let (frame, _) = exchange(&self.frame, None, Tracked((permission, seen)));
-            dispose(frame.unwrap());
+            dispose(frame.unwrap(), true);
+            return (Tracked(Some(receipt)), Ghost(None));
         }
+        (Tracked(None), Ghost(restored))
     }
 }
 

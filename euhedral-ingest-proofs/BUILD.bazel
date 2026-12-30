@@ -72,6 +72,7 @@ rust_library(
         "//euhedral-core:src/ingest/single_use/slot.rs",
         "//euhedral-core:tests/unit/ingest/pipeline_runner/submission.rs",
         "//euhedral-core:tests/unit/ingest/queue/admission.rs",
+        "//euhedral-core:tests/unit/ingest/single_use/dispatch.rs",
     ] + glob(["src/**/*.rs"]),
     version = "0.1.0",
     visibility = ["//visibility:public"],

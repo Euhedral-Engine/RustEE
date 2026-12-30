@@ -19,6 +19,7 @@ proven = [
     "src/ingest/single_use/slot.rs",
     "tests/unit/ingest/pipeline_runner/submission.rs",
     "tests/unit/ingest/queue/admission.rs",
+    "tests/unit/ingest/single_use/dispatch.rs",
 ]
 
 [trusted]
