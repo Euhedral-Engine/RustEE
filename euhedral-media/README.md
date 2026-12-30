@@ -79,6 +79,16 @@ The live tests (`tests/audio_decoders.rs`) skip with a message when a library is
 
 For one packet, `Picture(pts)` comes out before the `Corrupt(pts)` of each further picture that decoded whole, on every codec; a further picture that was itself damaged can come out first, and when the picture that comes out first is damaged the packet gives no `Picture`. A packet that holds several pictures gives the first picture to come out as the `Picture` and each further one as `Corrupt`, all under the packet's pts. The outputs of different packets can interleave in display order, and a packet whose only picture is damaged gives `Corrupt(pts)` with no `Picture`. `FakeVideoDecoder` takes one picture per packet and does not model a packet with several.
 
+## Android surface video decode
+
+On Android API 28 and later, `android::AndroidVideoDecoder` decodes H.264, HEVC, and AV1 to an acquired `NativeWindow`. The decoder is `Send` and driven by one owner. Select a known hardware component with `with_codec_name`, or let Android choose with `new` and check `codec_name` after configuration.
+
+Set an event doorbell, configure the stream, and call `advance` when notified. Configuration, flush, and native failures are asynchronous. Use `probe().room` for packet admission. The decoder reports its available presentation lease credits through `available_surface_slots`.
+
+Use NV12 for 8-bit or P010 for 10-bit logical output. Native-window storage is opaque and cannot be accessed using the picture's plane descriptors or pitches.
+
+Outputs preserve the caller's timestamp and optional packet tag. Set `identity_history` for the number of recent native submissions to retain. Inputs may produce no picture. An expired identity ends its pending wait without reporting corrupt data. If a picture later arrives for that identity, the decoder reports a failure without presenting it. Consume a presentation buffer with `present_at` using CLOCK_MONOTONIC nanoseconds, or drop it to discard. Flush and reconfiguration invalidate earlier presentation buffers. Keep the external window consumer alive until `shutdown` completes on a thread outside the lattice.
+
 ## Features
 
 - `default = []`: core types, bitstream utilities, completion clock, surface seam, codec traits, sessions, and lock runners with no GPU driver dependency.
