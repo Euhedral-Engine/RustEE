@@ -30,11 +30,11 @@ const METHODS: &[(&str, &str)] = &[
     ),
     (
         "kill",
-        "let (closed, cancelled, last) = self.admission.cancel( || self.kill_switch.store(true, Ordering::SeqCst), || panic::catch_unwind(AssertUnwindSafe(|| self.source.close_unfired())), &self.cancellation_ready, || panic::catch_unwind(AssertUnwindSafe(|| self.source.discard_queued(drop))), ); let finished = panic::catch_unwind(AssertUnwindSafe(|| { if last { self.end(); } })); if let Err(panic) = closed.and(cancelled).and(finished) { panic::resume_unwind(panic); }",
+        "let (closed, cancelled, last) = self.admission.cancel( || self.kill_switch.store(true, Ordering::SeqCst), || panic::catch_unwind(AssertUnwindSafe(|| self.source.close_unfired())), &self.cancellation_ready, || { panic::catch_unwind(AssertUnwindSafe(|| { self.source.discard_queued(::core::mem::drop) })) }, ); let finished = panic::catch_unwind(AssertUnwindSafe(|| { if last { self.end(); } })); if let Err(panic) = closed.and(cancelled).and(finished) { panic::resume_unwind(panic); }",
     ),
     (
         "cancel_queued",
-        "self.cancellation_ready.discard_if_ready(|| source.discard_queued(drop));",
+        "self.cancellation_ready.discard_if_ready(|| source.discard_queued(::core::mem::drop));",
     ),
     ("drain_finished", "self.cancel_queued(source);"),
     (
@@ -77,7 +77,7 @@ const METHODS: &[(&str, &str)] = &[
     ),
     (
         "start",
-        "submission::start( &self.shared.admission, data, handle, |input, handle| { let mut root = self.manager.get_or_create(input); root.report_to(report(&handle), self.completion.clone()); (root.into_box(), handle) }, |root| offer(&self.shared.source, root), drop, ) .map_err(AdmissionClosed)",
+        "submission::start( &self.shared.admission, data, handle, |input, handle| { let mut root = self.manager.get_or_create(input); root.report_to(report(&handle), self.completion.clone()); (root.into_box(), handle) }, |root| offer(&self.shared.source, root), ::core::mem::drop, ) .map_err(AdmissionClosed)",
     ),
     (
         "control",
@@ -281,5 +281,24 @@ fn pipeline_retry_and_balance_are_scoped_to_admission() {
     ] {
         assert!(check_retry(path, import).is_empty());
         assert!(names(&check_retry(RUNNER, import), "vstd name"));
+    }
+}
+
+#[test]
+fn pipeline_disposal_rejects_an_alias_that_forgets_the_frame() {
+    let (_, _, mut sources) = super::read_workspace();
+    assert!(problems(&sources).is_empty());
+    let runner = sources.iter_mut().find(|s| s.path == RUNNER).unwrap();
+    runner.text = format!(
+        "use std::mem::forget as drop;\n{}",
+        runner.text.replace("::core::mem::drop", "drop")
+    );
+    let issues = problems(&sources);
+    for method in ["start", "kill", "cancel_queued"] {
+        let target = format!("pipeline adapter: {method} ");
+        assert!(
+            issues.iter().any(|issue| issue.contains(&target)),
+            "{method}: {issues:?}"
+        );
     }
 }

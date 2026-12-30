@@ -2,6 +2,8 @@
 //! The cancellation publisher and the drain holder both try to discard queued chains.
 
 use core::sync::atomic::Ordering;
+#[cfg(verus_keep_ghost)]
+use euhedral_data_structures::sync::{ClaimCell, FailedRead, ReleasedMessage};
 use euhedral_weak_memory::atomic_weak::full_fence::{Event, LocalOrder};
 #[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::atomic_weak::full_fence::{
@@ -12,8 +14,6 @@ use euhedral_weak_memory::invariant::ObjectiveInvariant;
 #[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::thread_view::ThreadView;
 use euhedral_weak_memory::thread_view::ViewSeen;
-#[cfg(verus_keep_ghost)]
-use vstd::cell::CellId;
 use vstd::invariant::InvariantPredicate;
 use vstd::open_atomic_invariant;
 use vstd::prelude::*;
@@ -143,23 +143,23 @@ impl Cancellation {
     }
 
     /// If a failed claim read the old holder, that holder's fenced recheck sees publication.
-    pub(super) proof fn holder_observes_cancellation(
-        &self, write: Event, failure: Event, release: Event, fence: Event, load: Event,
-        claim: CellId, published: nat, failed: nat, unlocked: nat, read: nat, ready: bool,
+    pub(super) proof fn holder_observes_cancellation<T>(
+        &self, cell: &ClaimCell<T>, write: Event, failure: Event, release: Event,
+        fence: Event, load: Event, miss: FailedRead, released: ReleasedMessage,
+        published: nat, read: nat, ready: bool,
     )
         requires
             self.published(write, published), self.observed(load, read, ready),
-            failure.occurred(), release.occurred(), fence.occurred(),
-            failure.execution() == execution(), release.execution() == execution(), fence.execution() == execution(),
-            failure.kind() == (EventKind::FailedCas { location: claim, source: failed }),
-            release.kind() == (EventKind::Write { location: claim, timestamp: unlocked, seq_cst: false }),
-            fence.kind() == EventKind::Fence,
+            cell.witnesses_failure(miss, failure), cell.witnesses_release(released, release),
+            fence.occurred(), fence.execution() == execution(), fence.kind() == EventKind::Fence,
             sequenced_before(write, failure), sequenced_before(release, fence), sequenced_before(fence, load),
-            failed < unlocked,
+            miss.element() < released.element().stamp,
         ensures ready,
     {
-        recheck_after_publication(write, failure, release, fence, load, self.ready.loc(), claim,
-            published, failed, unlocked, read);
+        cell.failure_witness_identity(miss, failure);
+        cell.release_witness_identity(released, release);
+        recheck_after_publication(write, failure, release, fence, load, self.ready.loc(), cell.location(),
+            published, miss.element(), released.element().stamp, read);
     }
 
     #[inline]

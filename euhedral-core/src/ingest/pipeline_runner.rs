@@ -177,7 +177,11 @@ impl Shared {
             || self.kill_switch.store(true, Ordering::SeqCst),
             || panic::catch_unwind(AssertUnwindSafe(|| self.source.close_unfired())),
             &self.cancellation_ready,
-            || panic::catch_unwind(AssertUnwindSafe(|| self.source.discard_queued(drop))),
+            || {
+                panic::catch_unwind(AssertUnwindSafe(|| {
+                    self.source.discard_queued(::core::mem::drop)
+                }))
+            },
         );
         let finished = panic::catch_unwind(AssertUnwindSafe(|| {
             if last {
@@ -191,7 +195,7 @@ impl Shared {
 
     fn cancel_queued(&self, source: &QueueSource) {
         self.cancellation_ready
-            .discard_if_ready(|| source.discard_queued(drop));
+            .discard_if_ready(|| source.discard_queued(::core::mem::drop));
     }
 }
 
@@ -387,7 +391,7 @@ impl<I: Send + 'static, C: Chain<Input = I>> PipelineRunner<I, C> {
                 (root.into_box(), handle)
             },
             |root| offer(&self.shared.source, root),
-            drop,
+            ::core::mem::drop,
         )
         .map_err(AdmissionClosed)
     }

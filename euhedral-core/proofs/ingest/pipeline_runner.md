@@ -28,8 +28,9 @@ includes initialization, a publisher's own sequentially consistent recheck
 sees cancellation. Each drain recheck supplies a load event. If the
 publisher's claim fails on the old holder, that holder's recheck after
 release and a full fence observes cancellation. This last conclusion
-requires the matching claim, release and fence events and their thread
-order. The proof does not reconstruct that order through native callbacks.
+uses failed-claim and release receipts from the same claim cell. It
+requires the matching fence and the thread order of the events.
+The proof does not reconstruct that order through native callbacks.
 
 The caller supplies one free unit for each possible increment, including
 concurrent cancellation reservations. There must be fewer than 2^63 - 1
@@ -52,8 +53,10 @@ runner drops the returned root and still reports successful admission.
 The [composition client](../../tests/unit/ingest/pipeline_runner/submission.rs)
 uses a compact pointer root and a two-partition queue. For any of the three
 destinations it checks the selected partition and the exact frame in a
-successful publication receipt. A refusal returns the same frame, balances
-the queue entry and leaves the chain's completion right available. The
+successful publication receipt. Closing the queue before the offer supplies
+a close receipt that forces refusal and preserves the dispatch history.
+A refusal returns the same frame, balances the queue entry and leaves
+the chain's completion right available. The
 client uses that right and the slot grant to model the frame's cancellation
 callback and checks the identity of a successfully taken cancellation.
 The queue and submission contracts separately quantify over the general

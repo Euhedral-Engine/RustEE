@@ -6,7 +6,10 @@ use super::super::contracts::Writers;
 use super::super::outcome::Slot;
 use super::super::transfer::{self, Destination};
 use super::{checkout, settle};
-use euhedral_data_structures::atomics::ClosableCount;
+use euhedral_data_structures::atomics::{ClosableCount, PaddedAtomicLong};
+use euhedral_weak_memory::thread_view::group_thread_view_axioms;
+
+verus! { broadcast use group_thread_view_axioms; }
 use euhedral_data_structures::queues::{CompactPointer, PartitionedPointerMpscQueue};
 use vstd::prelude::*;
 
@@ -17,6 +20,7 @@ fn submitted_root_keeps_its_slot<T: CompactPointer, O>(
     frame: T,
     destination: Destination,
     cancelled: O,
+    close_before_offer: bool,
 ) {
     let (gate, _available) = Admission::new();
     proof_decl! { let tracked (space, _) = gate.split_capacity(_available.get(), (CLOSED - 1) as nat); }
@@ -40,6 +44,7 @@ fn submitted_root_keeps_its_slot<T: CompactPointer, O>(
     let (root, handle) = accepted.ok().unwrap();
     proof! { assert(root == frame && handle == slot && gate.active(_entry@)); }
     proof_decl! {
+        let tracked word;
         let tracked histories;
         let tracked births;
         let tracked start;
@@ -52,20 +57,47 @@ fn submitted_root_keeps_its_slot<T: CompactPointer, O>(
         proof_with! { Ghost(0), Ghost(1), Ghost(2), Ghost(false) => Tracked(start) }
         ClosableCount::new()
     };
+    let demand = {
+        proof_with! { Ghost(3), Ghost(true) => Tracked(word) }
+        PaddedAtomicLong::new(0)
+    };
+    proof_decl! {
+        let tracked (mut close_view, mut cursors) = word;
+        let tracked mut witness = None;
+    }
+    if close_before_offer {
+        proof_decl! { let tracked closed; }
+        {
+            proof_with! { Tracked(&mut close_view), Tracked(&mut cursors) => Tracked(closed) }
+            transfer::close_publication(&count, &demand, || true);
+        }
+        proof! { witness = Some(closed); }
+    }
     proof_decl! {
         let tracked (mut offers, _) = histories;
-        let tracked (mut writers, _, mut view) = queue.start_live_mp(0, births);
-        writers.bind_producers(queue.configured(), producer.producer_partitions(), view@);
+        let tracked (mut writers, _, initial) = queue.start_live_mp(0, births);
+        writers.bind_producers(queue.configured(), producer.producer_partitions(), initial@);
+        let tracked mut view = close_view.join(initial);
+        writers.ready_later(producer.producer_partitions(), initial@, view@);
+        let tracked prior = if close_before_offer { Some(witness.tracked_borrow()) } else { None };
+        let ghost before = offers.events();
         assert(Writers::<T>::initial_budget_floor() >= 2) by (compute);
         let ghost partition;
         let tracked publication;
         let tracked settled;
     }
     let sent = {
-        proof_with! { Tracked(&mut offers), Tracked(&mut writers), Tracked(&mut view), Ghost(4), Tracked(None)
+        proof_with! { Tracked(&mut offers), Tracked(&mut writers), Tracked(&mut view), Ghost(4), Tracked(prior)
         => (Ghost(partition), Tracked(publication), Tracked(settled)) }
         transfer::publish_counted(&count, root, &producer, destination, || {})
     };
+    proof! {
+        if close_before_offer {
+            assert(sent == Err(frame));
+            assert(publication.is_none() && offers.events() == before);
+            assert(settled.0 matches Err(left) && left.count() == 1);
+        }
+    }
     let queued = sent.is_ok();
     let reporter = settle(sent, handle, |_f| {});
     proof! { assert(reporter == slot); }
