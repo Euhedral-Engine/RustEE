@@ -450,7 +450,9 @@ use euhedral_data_structures::atomics::LeavingHandle;
 #[cfg(verus_keep_ghost)]
 use euhedral_data_structures::sync::{ClaimCursor, ReleaseOwner, ReleaseValue, ReleasedMessage};
 #[cfg(verus_keep_ghost)]
-use euhedral_weak_memory::atomic_weak::full_fence::{Event, EventKind, sequenced_before};
+use euhedral_weak_memory::atomic_weak::full_fence::{
+    Event, EventKind, execution, sequenced_before,
+};
 
 #[verus_spec(_ =>
     with Tracked(view): Tracked<&mut ViewSeen>, Tracked(handle): Tracked<&mut LeavingHandle>,
@@ -473,6 +475,8 @@ use euhedral_weak_memory::atomic_weak::full_fence::{Event, EventKind, sequenced_
         queue.cell().follows(Some((&outcome@.1, &outcome@.2)), outcome@.3@),
         outcome@.2@@ == *queue.payload_value(),
         queue.claim_timestamp() < outcome@.1.element().stamp,
+        outcome@.4@.occurred(), outcome@.5@.occurred(),
+        outcome@.4@.execution() == execution(), outcome@.5@.execution() == execution(),
         outcome@.5@.kind() == EventKind::Fence,
         sequenced_before(outcome@.4@, outcome@.5@),
         final(cursor).is_some() == old(cursor).is_some(),

@@ -26,7 +26,7 @@ const HOSTS: &[Adapter] = &[
             if held { self.finish_held(); } else { self.downstream.fire_completion(); }
             if let Err(payload) = dropped {
                 if !panicking() { resume_unwind(payload); }
-                let _ = catch_unwind(AssertUnwindSafe(|| drop(payload)));
+                if let Err(secondary) = catch_unwind(AssertUnwindSafe(|| drop(payload))) { forget(secondary); }
             }"),
         ("request_direct", "self.slot.request(demand, || self.downstream.fast_receiver(), |receiver, frame| self.deliver(frame, |frame| receiver.push(frame)),);"),
         ("pull", "self.pull_generic(&mut |frame| consumer(frame), &mut |frame| stop(frame), demand,)"),
@@ -34,7 +34,7 @@ const HOSTS: &[Adapter] = &[
         ("request", "self.request_direct(demand);"),
         ("complete", "self.slot.close(|| { self.downstream.complete(); }, |frame| self.dispose(frame, false), || self.downstream.fire_completion(),);"),
         ("add_downstream", "self.downstream.attach(self.clone(), downstream);"),
-        ("is_complete", "self.downstream.is_complete()"),
+        ("is_complete", "self.slot.is_closed().0"),
         ("on_complete", "self.downstream.on_complete(callback)"),
     ]),
     ("dead_letter", &["dispatch"], &[
@@ -128,6 +128,7 @@ pub(super) fn problems(sources: &[Source]) -> Vec<String> {
         let bindings: &[&str] = match *host {
             "single_use" => &[
                 "use slot::Slot;",
+                "use std::mem::forget;",
                 "use crate::frames::FrameBox;",
                 "use crate::generics::{DownstreamSlot, LatticeReceiver, LatticeSource};",
             ],

@@ -32,6 +32,8 @@ mod demand;
 mod dispatch;
 #[path = "../../euhedral-core/src/ingest/pipeline_runner/outcome.rs"]
 mod outcome;
+#[path = "../../euhedral-core/src/ingest/queue/signal.rs"]
+mod signal;
 #[path = "../../euhedral-core/src/ingest/single_use/slot.rs"]
 mod slot;
 #[path = "../../euhedral-core/src/ingest/pipeline_runner/submission.rs"]

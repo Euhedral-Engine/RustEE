@@ -10,6 +10,7 @@ use crate::generics::{DownstreamSlot, LatticeReceiver, LatticeSource};
 use euhedral_data_structures::sync::Callback;
 use slot::Slot;
 use std::any::Any;
+use std::mem::forget;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::{Arc, Weak};
 use std::thread::panicking;
@@ -18,8 +19,9 @@ use std::thread::panicking;
 /// the frame plainly.
 ///
 /// A stopped pull gives the frame back unless completion reserved it for disposal.
-/// Completion notifies the receiver immediately. The registered callback follows
-/// the frame's handoff or disposal, even if disposal panics.
+/// The registered callback waits for frame handoff or attempted disposal and
+/// the first closer's receiver notification. Notifications delivered by a
+/// concurrent or late attachment are independent.
 pub struct SingleUseSource {
     slot: Slot<FrameBox>,
     downstream: DownstreamSlot,
@@ -92,7 +94,10 @@ impl SingleUseSource {
             if !panicking() {
                 resume_unwind(payload);
             }
-            let _ = catch_unwind(AssertUnwindSafe(|| drop(payload)));
+            if let Err(secondary) = catch_unwind(AssertUnwindSafe(|| drop(payload))) {
+                // A secondary panic payload may itself panic when dropped.
+                forget(secondary);
+            }
         }
     }
 
@@ -177,7 +182,7 @@ impl LatticeSource for SingleUseSource {
 
     #[inline]
     fn is_complete(&self) -> bool {
-        self.downstream.is_complete()
+        self.slot.is_closed().0
     }
 
     fn on_complete(&self, callback: Callback) -> Result<(), Callback> {

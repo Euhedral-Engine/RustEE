@@ -438,10 +438,20 @@ The debug build can add code under `cfg(debug_assertions)`.
 `scripts/verus/check_verified.py` checks the output of the verify step itself: it fails unless Verus printed a
 `verification results` line with a nonzero count and no errors for vstd and each crate. The checker also rejects
 diagnostics about automatic quantifier trigger selection. A run that only compiles the crates exits 0 and verifies
-nothing, so the exit status alone proves nothing. On the Gitea runner's image this
-happened: the image's `rustup` is a `sh` script, and `sh` drops the environment variables with a hyphen in their name,
-which are how `cargo verus` tells `rust_verify` to verify a crate. The Gitea job puts the image's own rustup binary
-first on `PATH`.
+nothing, so the exit status alone proves nothing. The proof actions use the Rust toolchain binaries directly so shell
+wrappers cannot drop the environment variables that tell Verus which crates to check.
+
+Three required jobs verify weak memory with vstd, data structures and
+the ingest proof crate independently. Mounted ingest sources must appear
+in the core file list and supply checked bodies at their production paths.
+Each Bazel action includes the locked sources of its dependencies and
+builds their specifications. Each job checks the verification counts and
+audits its compressed VIR even on cache hits. The weak-memory job also
+runs the probes and Objective audit. Ingest edits leave both lower
+actions reusable. The actions use
+fresh target directories, offline vendored sources, the pinned Verus
+bundle and a digest of the Rust toolchain. Gitea pull requests can read
+the protected cache. Main builds publish results for later pull requests.
 
 `scripts/verus/objective_audit.py` checks that every vstd and workspace type that can hold a permission or a view is
 classified in `scripts/verus/objective-audit.txt`, and that no crate but `euhedral-weak-memory` writes an `Objective`

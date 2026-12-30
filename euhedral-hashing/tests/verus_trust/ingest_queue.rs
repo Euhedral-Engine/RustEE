@@ -7,6 +7,7 @@ use super::rules::{
 use super::tokens::tokens;
 use super::workspace::Source;
 
+const SLOT: &str = "euhedral-core/src/generics/downstream_slot.rs";
 const QUEUE: &str = "euhedral-core/src/ingest/queue.rs";
 
 type Dispatch = (&'static str, &'static [(&'static str, &'static str)]);
@@ -37,10 +38,6 @@ const DISPATCH: &[Dispatch] = &[
             ),
             ("add_demand", "demand::adjust::<true>(&self.demand, demand)"),
             (
-                "take_demand",
-                "demand::adjust::<false>(&self.demand, delivered)",
-            ),
-            (
                 "close",
                 "self.close_unfired(); self.downstream.fire_completion();",
             ),
@@ -61,7 +58,7 @@ const DISPATCH: &[Dispatch] = &[
             ("try_hold", "self.consumer.try_claim()"),
             (
                 "clear",
-                "self.clear_requested.store(true, Ordering::SeqCst); let panicked = self.apply_clear(); self.drain_requests(); if let Some(panic) = panicked { panic::resume_unwind(panic); }",
+                "let panicked = self.apply_clear(true); self.drain_requests(false); if let Some(panic) = panicked { panic::resume_unwind(panic); }",
             ),
         ],
     ),
@@ -144,22 +141,22 @@ const AUDITED: &[(&str, &str, &str)] = &[
     (
         "impl QueueSource {",
         "new",
-        "063d12ecb3e771aa5e2d80968e3d0c61c5f2358af629d7c15953ff3b7e283295",
+        "229e182bdc5f382f6718f53885e0075abe1992e55e0e9cdbff36f20a5f9df151",
     ),
     (
         "impl QueueSource {",
         "publish",
-        "c4eb3454a103ee9e5eaaba1081b5d1ba5790c8454928142bc99baeb8c044075d",
+        "cbfe54080060b19aed0c8f33ec2b53f2dcc81a968de4fd0f76467f5556b32e46",
     ),
     (
         "impl QueueSource {",
         "drain_finished",
-        "5577a083b390f0ed55bb2012f7bfe625f98dc60328f55e527887dbc38dc850a1",
+        "263c620e6b3058c6165942de4acd10a54376ab58cbaa6496f13411b1fe2e478f",
     ),
     (
         "impl QueueSource {",
         "discard_queued",
-        "c8e4e69955c8b11e7dedcd574760c5f824f33acafae7e4c074f01839fb7e73b4",
+        "dd7ebaa0c275482b0ccdf692ce954a457870fe1fef313219c8a1e1ecfc291a21",
     ),
     (
         "impl QueueSource {",
@@ -169,12 +166,12 @@ const AUDITED: &[(&str, &str, &str)] = &[
     (
         "impl QueueSource {",
         "apply_clear",
-        "a82508e1baa2ce2567a7aca21db31bcbbd9d988c947ab8e2fdd11826d83c2501",
+        "7173faec8639b2ed1d329db0cfdbf212d9355e0640388064778b857b4e4ffa3d",
     ),
     (
         "impl QueueSource {",
         "drain_requests",
-        "adf32b42d16f27bf3867f7931f771d1fecf87f068c3e2c1ee0fdb318fa3992c2",
+        "88c703941a866e377fbbabe409367cac0c57bcbbfabf59691c5c445c8bf4bb30",
     ),
     (
         "impl QueueSource {",
@@ -184,17 +181,56 @@ const AUDITED: &[(&str, &str, &str)] = &[
     (
         "impl QueueSource {",
         "request_direct",
-        "eca9a52e846ecfa5f65b30ba87b09127142c74483baffcf9aed0b3dc32f4dc40",
+        "005498dbf7c24bf4c366ada33db4b7eaf5c4fde44927a2d056eb364ec274295c",
     ),
     (
-        "impl Drop for RequestDrainGuard<'_> {",
+        "impl Drop for RequestDrainGuard<'_, '_> {",
         "drop",
-        "9473bf3930fd794c2095c86fa5c296eb40a941227af56fd24852bab31134be50",
+        "0ba683e3827f232d61718aa1d59b943d67165d3d34073fbac0eef4cb5470c129",
     ),
 ];
 
 pub(super) fn problems(sources: &[Source]) -> Vec<String> {
     let mut issues = Vec::new();
+    let Some(slot) = sources.iter().find(|source| source.path == SLOT) else {
+        return vec![format!("missing {SLOT}")];
+    };
+    let downstream = tokens(&slot.text);
+    let hook = tokens("use euhedral_data_structures::sync::{Callback, CompletionHook};");
+    if unconditional_item_start(&downstream, &hook).is_none() {
+        issues.push(format!("{SLOT}: missing completion hook"));
+    }
+    let implementation = unique_item_body(&downstream, "impl DownstreamSlot {").unwrap_or_default();
+    let completion = [
+        ("on_complete", "self.hook.register(callback)"),
+        (
+            "fire_completion",
+            "contain_completion_panic(|| {
+            self.hook.fire();
+        });",
+        ),
+        ("is_complete", "self.complete.load(Ordering::Acquire)"),
+        (
+            "complete",
+            "if self
+            .complete
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return false;
+        }
+        if self.live.swap(false, Ordering::SeqCst) {
+
+            if let Some(receiver) = unsafe { (*self.receiver.get()).as_ref() } {
+                contain_completion_panic(|| receiver.on_complete());
+            }
+        }
+        true",
+        ),
+    ];
+    for (_, problem) in required_effects(implementation, &completion, "queue completion") {
+        issues.push(format!("{SLOT}: {problem}"));
+    }
     if !sources.iter().any(|source| {
         source.path == "euhedral-core/src/ingest/mod.rs"
             && unconditional_private_module(&tokens(&source.text), "pub mod queue;")
@@ -205,7 +241,7 @@ pub(super) fn problems(sources: &[Source]) -> Vec<String> {
         return vec![format!("missing {QUEUE}")];
     };
     let body = tokens(&source.text);
-    for child in ["demand", "transfer"] {
+    for child in ["demand", "transfer", "signal"] {
         let path = format!("euhedral-core/src/ingest/queue/{child}.rs");
         if !unconditional_private_module(&body, &format!("mod {child};"))
             || !sources
@@ -216,6 +252,7 @@ pub(super) fn problems(sources: &[Source]) -> Vec<String> {
         }
     }
     for declaration in [
+        "use signal::DrainSignal;",
         "use transfer::{Destination, deliver, finish_if_empty, publish_counted};",
         "type FrameProducer = transfer::Writer<FrameBox>;",
         "type Consumer = transfer::Reader<FrameBox>;",
@@ -262,12 +299,47 @@ fn queue_adapters_keep_the_checked_arguments_and_cleanup() {
             "stop(frame)",
         ),
         ("pushed.add(1);", "pushed.add(2);"),
-        ("self.take_demand(delivered);", "self.take_demand(0);"),
-        ("transfer::release_drain(self.pushed, consumer);", ""),
+        ("demand::settle(&self.demand, &pushed);", ""),
+        (
+            "request_pending.exchange(false)",
+            "request_pending.exchange(true)",
+        ),
+        ("self.drain_requests(true)", "self.drain_requests(false)"),
+        (
+            "self.clear_requested.exchange(false)",
+            "self.clear_requested.exchange(true)",
+        ),
+        (
+            "published_after_close.exchange(true)",
+            "published_after_close.exchange(false)",
+        ),
+        ("demand::settle(&self.source.demand, self.pushed);", ""),
         ("transfer::remove_queued(consumer, deliver);", ""),
         ("self.source.finish();", "self.source.close();"),
     ] {
         sources[index].text = original.replacen(before, after, 1);
+        assert!(!problems(&sources).is_empty(), "{before}");
+    }
+}
+
+#[test]
+fn queue_completion_keeps_registration_and_receiver_notification_separate() {
+    let (_, _, mut sources) = super::read_workspace();
+    let initial = problems(&sources);
+    assert!(initial.is_empty(), "{initial:?}");
+    let index = sources.iter().position(|s| s.path == SLOT).unwrap();
+    let original = sources[index].text.clone();
+    for (before, after) in [
+        ("self.hook.register(callback)", "Ok(())"),
+        ("self.hook.fire();", ""),
+        ("self.complete.load(Ordering::Acquire)", "false"),
+        (
+            "compare_exchange(false, true,",
+            "compare_exchange(true, false,",
+        ),
+        ("self.live.swap(false, Ordering::SeqCst)", "true"),
+    ] {
+        sources[index].text = original.replace(before, after);
         assert!(!problems(&sources).is_empty(), "{before}");
     }
 }
