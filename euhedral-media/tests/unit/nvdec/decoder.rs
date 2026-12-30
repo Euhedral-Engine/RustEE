@@ -406,16 +406,20 @@ mod packet_damage {
             let mut packet = Some(ParsingPacket {
                 pts,
                 pictures: 0,
-                first_surface: None,
+                tag_surface: None,
             });
-            for &slot in whole.iter().chain(partial.iter()) {
+            for (slot, damaged) in whole
+                .iter()
+                .map(|&s| (s, false))
+                .chain(partial.map(|s| (s, true)))
+            {
                 decode_surface(
                     &mut self.states,
                     &mut self.output,
                     &mut packet,
                     slot,
                     false,
-                    Some(slot) == partial,
+                    damaged,
                 );
             }
         }
@@ -492,5 +496,71 @@ mod packet_damage {
         stream.display(3, 99);
         stream.output.release_all();
         assert_eq!(stream.output.ready, [(20, true)]);
+    }
+
+    #[test]
+    fn surviving_picture_keeps_the_packet_timestamp_after_surface_reuse() {
+        let mut stream = Stream::new();
+        stream.parse(10, &[0, 1], None);
+        stream.parse(20, &[0], None);
+        stream.display(1, 99);
+        assert_eq!(stream.output.ready, [(10, false)]);
+    }
+
+    #[test]
+    fn repeated_surface_reuse_keeps_damage_with_its_own_packet() {
+        let mut stream = Stream::new();
+        stream.parse(10, &[0, 1, 2], Some(3));
+        stream.display(3, 99);
+        stream.parse(10, &[0, 4], None);
+        stream.parse(20, &[1], None);
+        stream.display(4, 99);
+        stream.display(1, 20);
+        assert_eq!(stream.output.ready, [(10, false), (20, false)]);
+        stream.display(2, 99);
+        stream.display(0, 10);
+        assert_eq!(
+            stream.output.ready,
+            [
+                (10, false),
+                (20, false),
+                (10, false),
+                (10, true),
+                (10, true)
+            ]
+        );
+    }
+
+    #[test]
+    fn replacement_during_parse_keeps_the_partial_picture_behind_the_survivor() {
+        let mut stream = Stream::new();
+        stream.parse(10, &[0, 1], Some(0));
+        stream.display(0, 99);
+        stream.display(1, 99);
+        assert_eq!(stream.output.ready, [(10, false), (10, true)]);
+    }
+
+    #[test]
+    fn replacement_and_second_field_during_parse_keep_one_picture() {
+        let mut stream = Stream::new();
+        let mut packet = Some(ParsingPacket {
+            pts: 10,
+            pictures: 0,
+            tag_surface: None,
+        });
+        for (slot, second) in [(0, false), (1, false), (0, false), (0, true), (2, false)] {
+            decode_surface(
+                &mut stream.states,
+                &mut stream.output,
+                &mut packet,
+                slot,
+                second,
+                false,
+            );
+        }
+        stream.display(2, 99);
+        stream.display(0, 99);
+        stream.display(1, 99);
+        assert_eq!(stream.output.ready, [(10, false), (10, true), (10, true)]);
     }
 }

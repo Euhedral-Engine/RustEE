@@ -347,11 +347,8 @@ enum SurfaceState {
     OpenExtra(i64),
     // Partial picture whose packet still has a whole picture waiting for display.
     PartialExtra(i64, usize),
-    // Open with one of several pictures of the H.264 or HEVC packet with this pts, tagged with the
-    // surface of the packet's first picture. The first of them to be displayed is the packet's
-    // `Picture`; the others then become `OpenExtra`. A tag is live on one packet only: the
-    // surface it names is `Open` or `OpenMulti` while any picture carries it, because displaying
-    // or decoding over that surface turns the others into `OpenExtra` at once.
+    // Whole pictures share a live surface as a packet tag until the first display.
+    // If that surface is reused, another whole picture takes over the tag.
     OpenMulti(i64, usize),
 }
 
@@ -360,7 +357,7 @@ enum SurfaceState {
 struct ParsingPacket {
     pts: i64,
     pictures: u32,
-    first_surface: Option<c_int>,
+    tag_surface: Option<c_int>,
 }
 
 /// State accessed by parser callbacks during `cuvidParseVideoData`.
@@ -1770,7 +1767,7 @@ impl VideoDecoder for NvdecDecoder {
             .then_some(ParsingPacket {
                 pts: packet.pts.ticks(),
                 pictures: 0,
-                first_surface: None,
+                tag_surface: None,
             });
         if shows_in_parse || payload_len <= self.state.config.parse_slice_bytes {
             let flags = CUVID_PKT_TIMESTAMP | CUVID_PKT_ENDOFPICTURE;
@@ -2253,56 +2250,99 @@ fn decode_surface<T>(
         states.resize(slot + 1, SurfaceState::Closed);
     }
     let previous = states[slot];
-    let kept = second_field && previous != SurfaceState::Closed;
+    if second_field && !closing_partial && previous != SurfaceState::Closed {
+        return;
+    }
+
+    // Replacing the tag with another whole picture of this packet keeps the tag live.
+    if !closing_partial
+        && !second_field
+        && let Some(current) = packet.as_mut()
+        && current.tag_surface == Some(surface)
+        && matches!(previous, SurfaceState::Open | SurfaceState::OpenMulti(..))
+    {
+        current.pictures += 1;
+        states[slot] = SurfaceState::OpenMulti(current.pts, slot);
+        return;
+    }
+    if let SurfaceState::OpenMulti(pts, tag) = previous
+        && tag == slot
+    {
+        states[slot] = SurfaceState::Closed;
+        let replacement = replace_tag(states, display, pts, tag);
+        if let Some(current) = packet.as_mut()
+            && current.tag_surface == Some(surface)
+        {
+            current.tag_surface = replacement.map(|index| index as c_int);
+        }
+    }
     let next = if closing_partial {
         // A partial further picture of a packet is reported under the packet's pts.
         match *packet {
             Some(packet) if packet.pictures > 0 => {
-                match join_multi_picture(states, packet.pts, packet.first_surface, surface) {
+                match join_multi_picture(states, packet.pts, packet.tag_surface, surface) {
                     SurfaceState::OpenMulti(pts, first) => SurfaceState::PartialExtra(pts, first),
                     other => other,
                 }
             }
             _ => SurfaceState::OpenPartial,
         }
-    } else if kept {
-        previous
     } else {
         match packet.as_mut() {
             Some(packet) if !second_field => {
                 packet.pictures += 1;
                 let (pts, pictures) = (packet.pts, packet.pictures);
                 if pictures == 1 {
-                    packet.first_surface = Some(surface);
+                    packet.tag_surface = Some(surface);
                     SurfaceState::Open
                 } else {
-                    let first = packet.first_surface;
+                    let first = packet.tag_surface;
                     join_multi_picture(states, pts, first, surface)
                 }
             }
             _ => SurfaceState::Open,
         }
     };
-    if let SurfaceState::OpenMulti(pts, first) = previous
-        && first == slot
-        && next != previous
-    {
-        demote_multi_pictures(states, pts, first);
-        display.release(first);
-    }
     states[slot] = next;
 }
 
-/// The state of a further picture of the packet with `pts` whose first picture is in
-/// `first_surface`: it joins the first picture as `OpenMulti` while that is still waiting for
-/// display, otherwise a picture of the packet is already out and this one is `OpenExtra`.
+fn replace_tag<T>(
+    states: &mut [SurfaceState],
+    display: &mut DisplayOrder<T>,
+    pts: i64,
+    old: usize,
+) -> Option<usize> {
+    let next = states
+        .iter()
+        .position(|state| matches!(*state, SurfaceState::OpenMulti(_, tag) if tag == old));
+    let Some(next) = next else {
+        demote_multi_pictures(states, pts, old);
+        display.release(old);
+        return None;
+    };
+    for state in states {
+        if let SurfaceState::OpenMulti(_, tag) | SurfaceState::PartialExtra(_, tag) = state
+            && *tag == old
+        {
+            *tag = next;
+        }
+    }
+    for (tag, _) in &mut display.deferred {
+        if *tag == old {
+            *tag = next;
+        }
+    }
+    Some(next)
+}
+
+/// A further picture can compete for display only while its packet has a live tag.
 fn join_multi_picture(
     states: &mut [SurfaceState],
     pts: i64,
-    first_surface: Option<c_int>,
+    tag_surface: Option<c_int>,
     surface: c_int,
 ) -> SurfaceState {
-    let first = first_surface
+    let first = tag_surface
         .filter(|first| *first != surface)
         .and_then(|first| usize::try_from(first).ok());
     let Some((first, state)) = first.and_then(|first| Some((first, states.get_mut(first)?))) else {
@@ -2316,8 +2356,7 @@ fn join_multi_picture(
     SurfaceState::OpenMulti(pts, first)
 }
 
-/// Turns the pictures still waiting with the tag `first` into `OpenExtra` under `pts`: one of
-/// them was displayed, or the surface of the packet's first picture was decoded over.
+/// No further picture of the packet can be selected.
 fn demote_multi_pictures(states: &mut [SurfaceState], pts: i64, first: usize) {
     for state in states {
         if matches!(*state, SurfaceState::OpenMulti(_, tag) | SurfaceState::PartialExtra(_, tag) if tag == first)
