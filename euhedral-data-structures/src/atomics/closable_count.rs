@@ -1114,6 +1114,7 @@ impl<'a> Leaving<'a> {
             final(vs)@.contains(old(vs)@),
             receipt@.instance_id() == self.id(),
             receipt@.count() == old(handle)@.0,
+            receipt@.count() <= MAX_COUNT,
             receipt@.count() == old(handle)@.1.multiset().len(),
             final(handle)@.0 == 0,
             final(handle)@.1.multiset() == Multiset::<Entry>::empty(),
@@ -1137,6 +1138,7 @@ impl<'a> Leaving<'a> {
         }
         let (n, _tokens) =
             verus_exec_expr! { self.held.replace(0, Tracked(none), Tracked(&mut *handle)) };
+        proof! { self.count.instance.borrow().entries_bounded(_tokens@.multiset(), _tokens.borrow()); }
         proof_with! { Tracked(vs), Tracked(&mut None), _tokens => Tracked(receipt) }
         self.count.leave(n);
         proof_with! { |= Tracked(receipt) }
