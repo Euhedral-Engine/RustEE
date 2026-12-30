@@ -2031,3 +2031,49 @@ fn flushing_an_abandoned_failed_unlock_keeps_its_index_unavailable() {
     session.configure(&test_encode_config(1)).unwrap();
     assert_eq!(session.free_buffer_count(), 1);
 }
+
+#[test]
+fn a_late_unlock_failure_keeps_drain_refused_after_an_unconfirmed_flush() {
+    let now = Clock::stepped(StepClock::new()).now();
+    let mut session = EncodeSession::new(
+        UnavailableEncoder::new(),
+        Arc::new(MediaBufPool::new(2, 128).unwrap()),
+        CompletionClock::new(CompletionClockConfig::default()).unwrap(),
+        CompletionClock::new(CompletionClockConfig::default()).unwrap(),
+    );
+    session
+        .configure(&EncodeConfig {
+            b_frames: 1,
+            ..test_encode_config(2)
+        })
+        .unwrap();
+    submit_frame(&mut session, 1, 10, true, now).unwrap();
+    submit_frame(&mut session, 2, 20, false, now).unwrap();
+
+    let runner = RecordingRunner::new(true);
+    let outcomes = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&outcomes);
+    assert!(
+        session.pump_locks(session.next_lock_due().unwrap(), &runner, move |outcome| {
+            sink.lock().unwrap().push(outcome);
+        })
+    );
+    assert!(runner.run_pending());
+    let outcome = outcomes.lock().unwrap().remove(0);
+    assert_eq!(outcome.buffer_index, 0);
+    assert_eq!(
+        outcome.result.as_ref().unwrap_err(),
+        &unavailable_test_error()
+    );
+
+    session.encoder_mut().0.fail_next_flush();
+    assert!(session.flush().is_err());
+    session.on_lock_done(outcome);
+    assert!(matches!(session.drain(now), Err(MediaError::Corrupt(_))));
+    assert_eq!(session.retained_buffer_count(), 1);
+    assert!(session.next_lock_due().is_none());
+
+    session.flush().unwrap();
+    assert_eq!(session.retained_buffer_count(), 0);
+    assert!(session.drain(now).is_ok());
+}

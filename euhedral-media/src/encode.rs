@@ -970,7 +970,7 @@ impl<E: VideoEncoder> EncodeSession<E> {
             self.unavailable_error = outcome.result.as_ref().err().cloned();
             if epoch == self.epoch && self.reorders {
                 self.reordered_lock = None;
-                self.failed = Some(REORDERED_UNLOCK_FAILURE);
+                self.failed.get_or_insert(REORDERED_UNLOCK_FAILURE);
             }
             return outcome;
         }
