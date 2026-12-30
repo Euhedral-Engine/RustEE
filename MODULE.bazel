@@ -73,3 +73,19 @@ crate.from_cargo(
     ],
 )
 use_repo(crate, "crates")
+
+miri_toolchain_repository = use_repo_rule("//tools/miri/toolchain:repositories.bzl", "miri_toolchain_repository")
+miri_toolchain_repository(
+    name = "miri_nightly",
+    pin = "//:scripts/ci/miri-toolchain",
+)
+
+miri_vendor_repository = use_repo_rule("//tools/miri/toolchain:repositories.bzl", "miri_vendor_repository")
+miri_vendor_repository(
+    name = "miri_workspace_vendor",
+    lock = "//:Cargo.lock",
+)
+miri_vendor_repository(
+    name = "miri_sysroot_vendor",
+    lock = "@miri_nightly//:lib/rustlib/src/rust/library/Cargo.lock",
+)

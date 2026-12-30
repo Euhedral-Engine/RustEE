@@ -1,0 +1,16 @@
+load(":toolchain.bzl", "miri_sysroot")
+
+package(default_visibility = ["//visibility:public"])
+
+filegroup(name = "unconfigured")
+
+label_flag(
+    name = "distribution",
+    build_setting_default = ":unconfigured",
+)
+
+miri_sysroot(
+    name = "sysroot",
+    tags = ["manual", "miri"],
+    target_compatible_with = ["@platforms//cpu:x86_64", "@platforms//os:linux"],
+)
