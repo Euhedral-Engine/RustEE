@@ -124,6 +124,7 @@ impl QueueSource {
     ) -> Result<(), FrameBox> {
         let _hot = HotScope::enter();
         if !self.entries.enter() {
+            self.entries.leave(1);
             return Err(frame);
         }
         let entered = Leaving::new(&self.entries);
@@ -170,6 +171,10 @@ impl QueueSource {
 
     #[inline]
     pub(super) fn demand(&self) -> u64 {
+        // A request past its admission check can bank demand after the closing reset.
+        if self.downstream.is_complete() {
+            return 0;
+        }
         self.demand.load(Ordering::Acquire)
     }
 
@@ -481,6 +486,8 @@ impl QueueSource {
         if demand == 0 || self.downstream.is_complete() || self.downstream.receiver().is_none() {
             return;
         }
+        #[cfg(test)]
+        race::before_banking();
         self.add_demand(demand);
         self.request_pending.store(true, Ordering::SeqCst);
         self.drain_requests();
@@ -594,7 +601,9 @@ impl FrameSink for QueueSource {
 /// A partitioned queue that any thread publishes frames to, delivered to the lattice as it asks.
 ///
 /// Frames in one partition are delivered in order; partitions have no order between them. A pull
-/// stops before the first frame its caller's stop condition matches, leaving it queued.
+/// leaves a matching frame queued and stops that partition only. Other partitions can still
+/// supply frames up to the remaining demand. A handoff past its completion check may finish
+/// after completion. The next check stops delivery.
 pub struct QueueIngestSink {
     source: Arc<QueueSource>,
 }
@@ -653,7 +662,7 @@ impl QueueIngestSink {
         self.source.size()
     }
 
-    /// Demand asked for and not yet delivered.
+    /// Demand asked for and not yet delivered, or zero after completion.
     pub fn demand(&self) -> u64 {
         self.source.demand()
     }
