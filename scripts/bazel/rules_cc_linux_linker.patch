@@ -1,0 +1,19 @@
+--- a/cc/private/toolchain/unix_cc_configure.bzl
++++ b/cc/private/toolchain/unix_cc_configure.bzl
+@@ -493,6 +493,5 @@
+-    gold_or_lld_linker_path = (
+-        _find_linker_path(repository_ctx, cc, "lld", is_clang) or
+-        _find_linker_path(repository_ctx, cc, "gold", is_clang)
+-    )
++    gold_or_lld_linker_path = _find_linker_path(repository_ctx, cc, "lld", is_clang)
++    if not gold_or_lld_linker_path and repository_ctx.os.name != "linux":
++        gold_or_lld_linker_path = _find_linker_path(repository_ctx, cc, "gold", is_clang)
+     cc_path = repository_ctx.path(cc)
+     if not str(cc_path).startswith(str(repository_ctx.path(".")) + "/"):
+@@ -508,3 +507,6 @@
+     force_linker_flags = []
+     if gold_or_lld_linker_path:
+         force_linker_flags.append("-fuse-ld=" + gold_or_lld_linker_path)
++    elif repository_ctx.os.name == "linux" and repository_ctx.which("ld.bfd"):
++        # BFD does not guarantee --start-lib support.
++        force_linker_flags.append("-fuse-ld=bfd")
