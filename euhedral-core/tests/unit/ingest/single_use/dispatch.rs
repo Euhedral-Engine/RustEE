@@ -1,7 +1,7 @@
 // verus: proven
 //! Client calls use the same slot and callbacks as source dispatch.
 
-use super::{CLOSED, READY, Right, Slot};
+use super::{CLOSED, HELD, READY, Right, Slot, WAITING, fired, first};
 use vstd::prelude::*;
 
 verus! {
@@ -18,43 +18,53 @@ proof fn exclusive<T>(slot: &Slot<T>, tracked first: &Option<Right>, tracked sec
 }
 
 fn zero_demand_and_missing_receiver_preserve_the_frame<T>(frame: T) {
-    let slot = Slot::new(frame);
-    let (count, Tracked(taken), Ghost(attempt), _) = slot.pull(
+    let (slot, mut cursor) = Slot::new(frame, Ghost(true));
+    let (count, Tracked(taken), Ghost(attempt), _) = slot.pull(&mut cursor,
         0, |f: T| -> (out: (T, bool)) ensures out == (f, false), { (f, false) },
         |_: T| {}, (|| {}, |_: T, _: bool| {}, || {}),
     );
     assert(count == 0 && taken.is_none() && attempt.is_none());
-    let (sent, Tracked(pushed), Ghost(request), _) = slot.request(
+    let (sent, Tracked(pushed), Ghost(request), _) = slot.request(&mut cursor,
         0, || Some(true), |_: bool, _: T| {}, (|| {}, |_: T, _: bool| {}, || {}),
     );
     assert(!sent && pushed.is_none() && request.is_none());
-    let (sent, Tracked(pushed), Ghost(request), _) = slot.request(
+    let (sent, Tracked(pushed), Ghost(request), _) = slot.request(&mut cursor,
         1, || -> (target: Option<bool>) ensures target.is_none(), { None },
         |_: bool, _: T| {}, (|| {}, |_: T, _: bool| {}, || {}),
     );
     assert(!sent && pushed.is_none() && !request.unwrap().1);
+    let (n, _, _, _) = slot.pull(&mut cursor,
+        1, |f: T| -> (out: (T, bool)) ensures out == (f, false), { (f, false) },
+        |_: T| {}, (|| {}, |_: T, _: bool| {}, || {}),
+    );
+    assert(n == 1);
+    let closed = slot.is_closed(&cursor).0;
+    assert(closed);
 }
 
 fn pull_then_request_and_close_release_at_most_once<T>(frame: T, stop: bool) {
     let ghost original = frame;
-    let slot = Slot::new(frame);
-    let (count, Tracked(pulled), Ghost(attempt), Ghost(closure)) = slot.pull(
+    let (slot, mut cursor) = Slot::new(frame, Ghost(true));
+    let (count, Tracked(pulled), Ghost(attempt), Ghost(closure)) = slot.pull(&mut cursor,
         1, |f: T| -> (out: (T, bool)) ensures out == (f, stop), { (f, stop) },
         |received: T| requires received == original, {},
         (|| {}, |released: T, _: bool| requires released == original, {}, || {}),
     );
-    assert(count == 1 <==> attempt.unwrap().0 == READY && !stop);
+    assert(count == 1 <==> !stop);
+    let status = slot.is_closed(&cursor).0;
+    assert(status == !stop);
     assert(stop && attempt.unwrap().0 == READY && pulled.is_none()
         ==> closure.unwrap().0.get_value(closure.unwrap().1) == Some(READY));
     assert(count == 1 ==> closure.unwrap().0.value(closure.unwrap().1) >= CLOSED);
-    let (sent, Tracked(pushed), Ghost(request), Ghost(finished)) = slot.request(
+    let (sent, Tracked(pushed), Ghost(request), Ghost(finished)) = slot.request(&mut cursor,
         1, || -> (target: Option<bool>) ensures target == Some(true), { Some(true) },
         |target: bool, received: T| requires target && received == original, {},
         (|| {}, |released: T, _: bool| requires released == original, {}, || {}),
     );
     assert(sent == (request.unwrap().0 == READY));
+    assert(stop ==> sent);
     assert(sent ==> finished.unwrap().0.value(finished.unwrap().1) >= CLOSED);
-    let (_, _, Tracked(disposed), _) = slot.complete(false, (|| {}, |_: T, _: bool| {}, || {}));
+    let (_, _, Tracked(disposed), _) = slot.complete(&mut cursor, false, (|| {}, |_: T, _: bool| {}, || {}));
     proof {
         if pulled.is_some() {
             exclusive(&slot, &pulled, pushed);
@@ -71,14 +81,14 @@ fn a_successful_request_excludes_another_push<T>(frame: T, demand: u64)
     requires demand > 0,
 {
     let ghost original = frame;
-    let slot = Slot::new(frame);
-    let (sent, Tracked(first), Ghost(attempt), _) = slot.request(
+    let (slot, mut cursor) = Slot::new(frame, Ghost(true));
+    let (sent, Tracked(first), Ghost(attempt), _) = slot.request(&mut cursor,
         demand, || -> (target: Option<u64>) ensures target == Some(demand), { Some(demand) },
         |target: u64, received: T| requires target == demand && received == original, {},
         (|| {}, |_: T, _: bool| {}, || {}),
     );
-    assert(sent == (attempt.unwrap().0 == READY));
-    let (again, Tracked(second), _, _) = slot.request(
+    assert(sent);
+    let (again, Tracked(second), _, _) = slot.request(&mut cursor,
         demand, || Some(demand), |_: u64, _: T| {}, (|| {}, |_: T, _: bool| {}, || {}),
     );
     proof {
@@ -88,14 +98,14 @@ fn a_successful_request_excludes_another_push<T>(frame: T, demand: u64)
 }
 
 fn closing_a_ready_source_excludes_later_delivery<T>(frame: T) {
-    let slot = Slot::new(frame);
+    let (slot, mut cursor) = Slot::new(frame, Ghost(true));
     let (first, Ghost(closed), Tracked(released), Tracked(notification)) =
-        slot.complete(false, (|| {}, |_: T, _: bool| {}, || {}));
-    assert(first == (closed.0.value((closed.1 - 1) as nat) < CLOSED));
+        slot.complete(&mut cursor, false, (|| {}, |_: T, _: bool| {}, || {}));
+    assert(first && released.is_some());
     assert(released.is_some() == (closed.0.value((closed.1 - 1) as nat) == READY));
     let (again, _, Tracked(repeated), Tracked(next)) =
-        slot.complete(false, (|| {}, |_: T, _: bool| {}, || {}));
-    let (count, Tracked(pulled), _, _) = slot.pull(
+        slot.complete(&mut cursor, false, (|| {}, |_: T, _: bool| {}, || {}));
+    let (count, Tracked(pulled), _, _) = slot.pull(&mut cursor,
         1, |f: T| -> (out: (T, bool)) ensures out == (f, false), { (f, false) },
         |_: T| {}, (|| {}, |_: T, _: bool| {}, || {}),
     );
@@ -110,13 +120,38 @@ fn closing_a_ready_source_excludes_later_delivery<T>(frame: T) {
     }
 }
 
+fn held_release_and_notification_meet_in_either_order<T>(frame: T, release_first: bool) {
+    let (slot, mut cursor) = Slot::new(frame, Ghost(true));
+    let (held, _, _, _, _) = slot.take(Tracked(cursor.borrow_mut()), false);
+    assert(held == Some(frame));
+    let (_, _, _, _, Tracked(notice)) = slot.take(Tracked(cursor.borrow_mut()), true);
+    assert(notice.is_some());
+    assert((HELD | CLOSED) == WAITING) by (bit_vector);
+    let deliver = |f: T| requires f == frame, {};
+    if release_first {
+        deliver(held.unwrap());
+        slot.complete(&mut cursor, true, (|| {}, |_: T, _: bool| {}, || {}));
+        assert(first(cursor@) == Some(true) && !fired(cursor@));
+        let second = slot.notify_holder(Tracked(cursor.borrow_mut()), Tracked(notice.tracked_borrow()), || {}, || {});
+        assert(second);
+    } else {
+        let second = slot.notify_holder(Tracked(cursor.borrow_mut()), Tracked(notice.tracked_borrow()), || {}, || {});
+        assert(!second && first(cursor@) == Some(false) && !fired(cursor@));
+        deliver(held.unwrap());
+        slot.complete(&mut cursor, true, (|| {}, |_: T, _: bool| {}, || {}));
+    }
+    assert(fired(cursor@));
+    let (again, _, _, _) = slot.complete(&mut cursor, false, (|| {}, |_: T, _: bool| {}, || {}));
+    assert(!again && fired(cursor@));
+}
+
 fn disposal_forwards_the_result_of_releasing_the_original_frame<T>(frame: T, held: bool) {
     let ghost original = frame;
     let receipt = Slot::dispose(
         frame, held,
         |f: T| -> (out: T) requires f == original, ensures out == original, { f },
-        || requires held, {},
-        || requires !held, {},
+        |d: &T| requires held && *d == original, {},
+        |d: &T| requires !held && *d == original, {},
         |result: T| requires result == original, {},
     );
     assert(receipt@ == original);

@@ -25,10 +25,16 @@ prove the behavior of the native callbacks.
   or late attachments are independent.
   [Dispatch clients](tests/unit/ingest/single_use/dispatch.rs) exercise zero
   demand, a missing receiver, both stop decisions, repeated requests and
-  repeated close. Success depends on the observed claim state. Two exclusive
-  proof permissions rule out a second release (delivery or disposal) and a
-  second first-close notification. The disposal driver forwards the release
-  result after signaling completion or recording the holder's arrival.
+  repeated close. An exclusive cursor carries the last atomic state and the
+  caller's memory view through uncontended calls. Fresh requests with a
+  receiver and unstopped pulls succeed with positive demand, including after
+  refusal or restoration. Closing first reserves the frame for disposal.
+  Interleaving the holder and the first closer at the atomic transitions
+  checks both arrival orders. Only the second arrival spends the cursor's
+  permission to signal completion. The disposal callback borrows the result
+  of releasing the frame before that result passes to the unwind handler.
+  Shared calls retain separate exclusive rights to release and notify without
+  assuming the absence of interference.
   Tests check both arrival orders, reentrancy and unwinding through disposal.
 - [Fixed batch](src/ingest/array/batch.rs). Given a positive maximum, the
   chunk size is the batch length clamped to one through that maximum. Offers

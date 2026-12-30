@@ -4392,6 +4392,27 @@ fn ingest_dispatch_preserves_the_checked_arguments_and_outcomes() {
     let initial = ingest::problems(&sources);
     assert!(initial.is_empty(), "{initial:?}");
     for (module, before, after) in [
+        (
+            "single_use/slot",
+            "ready = value == ARRIVED;",
+            "ready = false;",
+        ),
+        (
+            "single_use/slot",
+            "if ready {\n            fire();",
+            "if !ready {\n            fire();",
+        ),
+        (
+            "single_use/slot",
+            "self.arrive(Tracked(witness.borrow_mut()), Ghost(true), fire);",
+            "",
+        ),
+        (
+            "single_use/slot",
+            "let dropped = release(frame);",
+            "fire(&frame); let dropped = release(frame);",
+        ),
+        ("single_use/slot", "notify();", ""),
         ("single_use/slot", "unsafe impl<T: Send>", "unsafe impl<T>"),
         (
             "single_use/slot",
@@ -4410,8 +4431,8 @@ fn ingest_dispatch_preserves_the_checked_arguments_and_outcomes() {
         ),
         (
             "single_use",
-            "self.slot.complete(",
-            "self.unchecked.complete(",
+            ".complete(&mut slot::concurrent()",
+            ".unchecked_complete(&mut slot::concurrent()",
         ),
         (
             "single_use",
@@ -4425,7 +4446,7 @@ fn ingest_dispatch_preserves_the_checked_arguments_and_outcomes() {
         ("single_use", "forget(secondary)", "drop(secondary)"),
         (
             "single_use",
-            "self.slot.is_closed().0",
+            "self.slot.is_closed(&slot::concurrent()).0",
             "self.downstream.is_complete()",
         ),
         ("single_use", ".pull(", ".unchecked_pull("),

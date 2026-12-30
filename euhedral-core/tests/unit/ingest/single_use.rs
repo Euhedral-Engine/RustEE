@@ -352,6 +352,7 @@ fn a_stopped_pull_disposes_the_frame_if_completion_claimed_it_during_stop() {
 fn a_second_completion_reports_closed_before_the_first_notifies_the_receiver() {
     let source = SingleUseSource::wrap(frame(7));
     source.slot.close(
+        &mut super::slot::concurrent(),
         || {
             source.complete();
             assert!(source.is_complete());

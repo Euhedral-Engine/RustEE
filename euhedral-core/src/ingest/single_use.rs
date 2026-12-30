@@ -31,7 +31,7 @@ pub struct SingleUseSource {
 impl SingleUseSource {
     pub fn wrap(frame: FrameBox) -> Arc<Self> {
         Arc::new_cyclic(|this: &Weak<Self>| Self {
-            slot: Slot::new(frame),
+            slot: Slot::shared(frame),
             downstream: DownstreamSlot::new(),
             this: this.clone(),
         })
@@ -47,6 +47,7 @@ impl SingleUseSource {
     ) -> u64 {
         self.slot
             .pull(
+                &mut slot::concurrent(),
                 demand,
                 |frame| self.test_stop(frame, stop),
                 |frame| self.deliver(frame, consumer),
@@ -90,7 +91,8 @@ impl SingleUseSource {
     }
 
     fn finish(&self, held: bool) {
-        self.slot.complete(held, self.callbacks());
+        self.slot
+            .complete(&mut slot::concurrent(), held, self.callbacks());
     }
 
     fn dispose(&self, frame: FrameBox, held: bool) {
@@ -98,8 +100,8 @@ impl SingleUseSource {
             frame,
             held,
             |frame| catch_unwind(AssertUnwindSafe(|| drop(frame))),
-            || self.finish(true),
-            || self.downstream.fire_completion(),
+            |_| self.finish(true),
+            |_| self.downstream.fire_completion(),
             |dropped| {
                 if let Err(payload) = dropped {
                     if !panicking() {
@@ -118,6 +120,7 @@ impl SingleUseSource {
     #[inline]
     pub(crate) fn request_direct(&self, demand: u64) {
         self.slot.request(
+            &mut slot::concurrent(),
             demand,
             || self.downstream.fast_receiver(),
             |receiver, frame| self.deliver(frame, |frame| receiver.push(frame)),
@@ -189,7 +192,7 @@ impl LatticeSource for SingleUseSource {
 
     #[inline]
     fn is_complete(&self) -> bool {
-        self.slot.is_closed().0
+        self.slot.is_closed(&slot::concurrent()).0
     }
 
     fn on_complete(&self, callback: Callback) -> Result<(), Callback> {
