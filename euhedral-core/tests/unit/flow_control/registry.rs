@@ -157,6 +157,86 @@ fn workers_receive_handles_added_before_and_after_they_register() {
 }
 
 #[test]
+fn a_handle_added_during_service_runs_before_the_returning_handle() {
+    use std::sync::{Mutex, mpsc};
+    use std::time::Duration;
+
+    const HANG_GUARD: Duration = Duration::from_secs(15);
+
+    struct GatedHandle {
+        requests: AtomicU64,
+        started: mpsc::Sender<()>,
+        added: Mutex<mpsc::Receiver<()>>,
+    }
+
+    impl UpstreamHandle for GatedHandle {
+        fn sequence(&self) -> u64 {
+            0
+        }
+
+        fn pull(
+            &self,
+            _claim: &mut Claim,
+            _consumer: &mut dyn FnMut(FrameBox),
+            _stop: &mut dyn FnMut(&FrameBox) -> bool,
+            _demand: u64,
+        ) -> Option<u64> {
+            Some(0)
+        }
+
+        fn request(&self, _claim: &mut Claim, demand: u64) {
+            if self.requests.fetch_add(demand, Ordering::Relaxed) == 0 {
+                self.started.send(()).unwrap();
+                self.added
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(HANG_GUARD)
+                    .expect("the producer did not finish adding a handle");
+            }
+        }
+
+        fn is_complete(&self) -> bool {
+            false
+        }
+    }
+
+    let registry = registry();
+    let (started_tx, started_rx) = mpsc::channel();
+    let (added_tx, added_rx) = mpsc::channel();
+    let early = Arc::new(GatedHandle {
+        requests: AtomicU64::new(0),
+        started: started_tx,
+        added: Mutex::new(added_rx),
+    });
+    let late = Handle::new(1);
+    registry.register();
+    registry.add_handle(early.clone());
+
+    thread::scope(|scope| {
+        let producer_registry = &registry;
+        let arriving = late.clone();
+        scope.spawn(move || {
+            started_rx
+                .recv_timeout(HANG_GUARD)
+                .expect("the worker did not service the first handle");
+            producer_registry.add_handle(arriving);
+            added_tx.send(()).unwrap();
+        });
+        request(&registry, 1);
+    });
+
+    request(&registry, 1);
+    assert_eq!(early.requests.load(Ordering::Relaxed), 1);
+    assert_eq!(late.requested.load(Ordering::Relaxed), 1);
+    request(&registry, 1);
+    assert_eq!(early.requests.load(Ordering::Relaxed), 2);
+
+    registry.remove_thread();
+    assert_eq!(Arc::strong_count(&early), 2);
+    assert_eq!(Arc::strong_count(&late), 2);
+}
+
+#[test]
 fn a_thread_that_never_registers_sees_no_handles() {
     let registry = registry();
     let handle = Handle::new(0);

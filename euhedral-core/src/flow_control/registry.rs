@@ -376,7 +376,10 @@ impl UpstreamRegistry {
     }
 
     fn new_thread_queue(self: &Arc<Self>, cpu: Option<usize>) -> ThreadQueue {
-        let (_, producer, consumer) = MpscQueue::new_with_handles(HANDLE_QUEUE_CHUNK);
+        // A chunk reserves a link slot. Allow one extra return for a shuffle crossing a boundary.
+        let pooled_chunks = self.shuffle_window.div_ceil(HANDLE_QUEUE_CHUNK - 1) + 1;
+        let (_, producer, consumer) =
+            MpscQueue::with_pool_and_handles(HANDLE_QUEUE_CHUNK, pooled_chunks);
         let queue = UpstreamQueue::new(
             cpu,
             consumer,

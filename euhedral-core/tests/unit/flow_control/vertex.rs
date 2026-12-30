@@ -2420,6 +2420,119 @@ mod counting {
 #[global_allocator]
 static COUNTING: counting::Counting = counting::Counting;
 
+#[test]
+fn servicing_live_upstreams_reuses_their_queue_storage() {
+    #[derive(Default)]
+    struct Handle {
+        requested: AtomicUsize,
+        contended: AtomicBool,
+    }
+
+    impl crate::flow_control::UpstreamHandle for Handle {
+        fn sequence(&self) -> u64 {
+            0
+        }
+
+        fn pull(
+            &self,
+            _claim: &mut Claim,
+            _consumer: &mut dyn FnMut(FrameBox),
+            _stop: &mut dyn FnMut(&FrameBox) -> bool,
+            _demand: u64,
+        ) -> Option<u64> {
+            Some(0)
+        }
+
+        fn request(&self, _claim: &mut Claim, demand: u64) {
+            self.requested.fetch_add(demand as usize, Ordering::Relaxed);
+        }
+
+        fn try_acquire(&self) -> Option<Claim> {
+            (!self.contended.load(Ordering::Relaxed)).then(|| Claim::new(0))
+        }
+
+        fn is_complete(&self) -> bool {
+            false
+        }
+    }
+
+    let before = counting::allocations();
+    drop(std::hint::black_box(Box::new(7u64)));
+    let control = counting::allocations() - before;
+    assert_eq!(control, 1);
+    eprintln!("allocation positive control: {control}");
+
+    let mut allocations = 0;
+    for (cpu_span, backlog) in [
+        (1, 3),
+        (4, 254),
+        (4, 255),
+        (4, 256),
+        (4, 257),
+        (1, 769),
+        (4, 769),
+        (255, 769),
+        (510, 1025),
+        (1024, 2049),
+    ] {
+        let registry = UpstreamRegistry::with_topology(cpu_span, CpuSet::new());
+        registry.register();
+        let handles: Vec<_> = (0..backlog)
+            .map(|_| {
+                let handle = Arc::new(Handle::default());
+                registry.add_handle(handle.clone());
+                handle
+            })
+            .collect();
+        registry
+            .with_thread_queue(|queue| {
+                for _ in 0..4_096 {
+                    queue.request(1);
+                }
+                let before = counting::allocations();
+                for _ in 0..16_384 {
+                    queue.request(1);
+                }
+                let request_allocations = counting::allocations() - before;
+                allocations += request_allocations;
+                eprintln!("{backlog} live handles, 16384 request turns: {request_allocations} allocations");
+
+                for _ in 0..4_096 {
+                    queue.pull(&mut |_| {}, &mut |_| false, 1);
+                    queue.request(1);
+                }
+                let before = counting::allocations();
+                for _ in 0..16_384 {
+                    queue.pull(&mut |_| {}, &mut |_| false, 1);
+                    queue.request(1);
+                }
+                let mixed_allocations = counting::allocations() - before;
+                allocations += mixed_allocations;
+                eprintln!("{backlog} live handles, 16384 pull/request pairs: {mixed_allocations} allocations");
+                for handle in &handles {
+                    handle.contended.store(true, Ordering::Relaxed);
+                }
+                for _ in 0..8 {
+                    queue.request(1);
+                }
+                let before = counting::allocations();
+                for _ in 0..32 {
+                    queue.request(1);
+                }
+                let contended_allocations = counting::allocations() - before;
+                allocations += contended_allocations;
+                eprintln!("{backlog} live handles, shuffle window {cpu_span}, 32 contended scans: {contended_allocations} allocations");
+            })
+            .unwrap();
+        assert!(
+            handles
+                .iter()
+                .all(|handle| handle.requested.load(Ordering::Relaxed) > 16)
+        );
+    }
+    assert_eq!(allocations, 0);
+}
+
 /// A pull allocates what it did without a policy, which is nothing: placing and routing a pulled frame add no allocation.
 #[test]
 fn placing_a_pulled_frame_allocates_nothing() {
