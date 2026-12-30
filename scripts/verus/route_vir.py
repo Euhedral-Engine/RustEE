@@ -1,5 +1,5 @@
 #!/usr/bin/python3 -I
-"""Route the two release roots' VIR logs when cargo-verus invokes Cargo check."""
+"""Route the release roots' VIR logs when cargo-verus invokes Cargo check."""
 
 import os
 import pathlib
@@ -11,12 +11,12 @@ PREFIX = " __VERUS_DRIVER_ARGS_FOR_"
 SEPARATOR = "__VERUS_DRIVER_ARGS_SEP__"
 
 
-def route(env, output):
+def route(env, output, roots):
     if not output.is_absolute() or SEPARATOR in str(output):
         raise ValueError(f"invalid VIR output directory {str(output)!r}")
 
     routed = {}
-    for package in ROOTS:
+    for package in roots:
         prefix = f"{PREFIX}{package}-"
         keys = [key for key in env if key.startswith(prefix)]
         if len(keys) != 1 or keys[0] == prefix:
@@ -38,7 +38,8 @@ def route(env, output):
 def main(args):
     cargo = os.environ["REAL_CARGO"]
     if args[:1] == ["check"]:
-        route(os.environ, pathlib.Path(os.environ["VIR_OUTPUT"]))
+        roots = (os.environ["VIR_PACKAGE"],) if "VIR_PACKAGE" in os.environ else ROOTS
+        route(os.environ, pathlib.Path(os.environ["VIR_OUTPUT"]), roots)
     os.environ["CARGO"] = cargo
     os.execv(cargo, [cargo, *args])
 

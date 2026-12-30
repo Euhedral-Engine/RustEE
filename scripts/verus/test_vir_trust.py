@@ -8,6 +8,7 @@ import pathlib
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import vir_trust  # noqa: E402
@@ -415,6 +416,112 @@ methods!(C, take);"""
         self.assertEqual(self.check(source, derived + method), [])
         self.assertTrue(self.check(source, derived))
         self.assertTrue(self.check(source, derived.replace("fmt", "unknown") + method))
+
+
+class RootAudit(unittest.TestCase):
+    def setUp(self):
+        self.directory = pathlib.Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.crates = set(vir_trust.ROOTS.values())
+        self.files = {name: [vir_trust.ProvenFile(f"{name}/src/m.rs", f"{name}::m", "fn f() {}")]
+                      for name in self.crates}
+        self.enterContext(patch.object(vir_trust, "verified_members", return_value=self.crates))
+        self.enterContext(patch.object(vir_trust, "read_proven", return_value=(self.files, {})))
+        self.crate = "euhedral_data_structures"
+        self.log = self.directory / self.crate / "crate.vir"
+        self.log.parent.mkdir()
+        self.log.write_text(root_function(self.crate, "Exec", BODY))
+        self.counts = self.directory / "verify.log"
+        self.counts.write_text("Checking euhedral-data-structures v0.1.0\nverification results:: 1 verified, 0 errors\n")
+
+    def audit(self, root="structures"):
+        return vir_trust.main([str(self.directory), root])
+
+    def test_only_the_selected_root_can_supply_the_cached_body(self):
+        self.assertEqual(self.audit(), 0)
+        self.assertNotEqual(self.audit("core"), 0)
+        self.assertNotEqual(self.audit("unknown"), 0)
+        foreign = root_function("euhedral_weak_memory", "Exec", BODY)
+        self.log.write_text(self.log.read_text() + foreign)
+        self.assertNotEqual(self.audit(), 0)
+        self.log.write_text(foreign)
+        self.assertNotEqual(self.audit(), 0)
+
+    def test_each_cached_proof_requires_its_count_and_body(self):
+        self.counts.write_text("Checking euhedral-data-structures v0.1.0\n")
+        self.assertNotEqual(self.audit(), 0)
+        self.counts.write_text("Checking euhedral-data-structures v0.1.0\nverification results:: 1 verified, 0 errors\n")
+        self.log.unlink()
+        self.assertNotEqual(self.audit(), 0)
+
+    def test_an_unassigned_root_blocks_every_audit(self):
+        self.crates.add("unassigned")
+        self.assertNotEqual(self.audit(), 0)
+
+
+class ProductionIngest(unittest.TestCase):
+    def setUp(self):
+        self.root = pathlib.Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.core = self.root / "euhedral-core"
+        self.proofs = self.root / "euhedral-ingest-proofs"
+        self.source = self.core / "src/ingest/slot.rs"
+        self.source.parent.mkdir(parents=True)
+        self.source.write_text("fn f() {}")
+        (self.core / "verus-files.toml").write_text('proven = ["src/ingest/slot.rs"]')
+        (self.proofs / "src").mkdir(parents=True)
+        (self.proofs / "Cargo.toml").write_text('[package]\nname = "euhedral-ingest-proofs"\n[package.metadata.verus]\nverify = true')
+        (self.proofs / "verus-files.toml").write_text("proven = []")
+        self.mounted = "euhedral-ingest-proofs/src/../../euhedral-core/src/ingest/slot.rs"
+        self.lib = self.proofs / "src/lib.rs"
+        self.lib.write_text('#[path = "../../euhedral-core/src/ingest/slot.rs"] mod slot;')
+        (self.root / "Cargo.toml").write_text('[workspace]\nmembers = ["euhedral-core", "euhedral-ingest-proofs"]')
+
+    def test_only_the_production_body_satisfies_the_mount(self):
+        files, sourced = vir_trust.read_proven(self.root)
+        crate = "euhedral_ingest_proofs"
+        module = crate + "::t%slot"
+        log = function(module + "::f", module, span="1:1: 1:10 (#0)").replace("c/src/m.rs", self.mounted)
+        self.assertEqual(vir_trust.check({crate: log}, files, {crate}, sourced), [])
+        for altered in ("", log.replace(self.mounted, "euhedral-ingest-proofs/src/slot.rs"),
+                        log.replace("::t%slot", "::t%other"), log.replace("1:8: 1:10", "1:7: 1:10")):
+            with self.subTest(log=altered):
+                self.assertTrue(vir_trust.check({crate: altered}, files, {crate}, sourced))
+
+    def test_a_local_copy_cannot_replace_a_declared_production_file(self):
+        self.lib.write_text("mod slot;")
+        (self.proofs / "src/slot.rs").write_text(self.source.read_text())
+        with self.assertRaisesRegex(ValueError, "no module in the proof build"):
+            vir_trust.read_proven(self.root)
+
+    def test_a_mounted_admission_client_must_supply_its_own_verified_body(self):
+        self.check_client("tests/unit/ingest/queue/admission.rs")
+
+    def test_a_mounted_submission_client_must_supply_its_own_verified_body(self):
+        self.check_client("tests/unit/ingest/pipeline_runner/submission.rs")
+
+    def check_client(self, client):
+        path = self.core / client
+        path.parent.mkdir(parents=True)
+        path.write_text("proof fn client() {}")
+        (self.core / "verus-files.toml").write_text(f'proven = ["src/ingest/slot.rs", "{client}"]')
+        self.source.write_text(f'fn f() {{}} #[path = "../../{client}"] mod admission;')
+        files, sourced = vir_trust.read_proven(self.root)
+        crate = "euhedral_ingest_proofs"
+        module = crate + "::t%slot"
+        log = function(module + "::f", module, span="1:1: 1:10 (#0)").replace("c/src/m.rs", self.mounted)
+        self.assertTrue(any(client in problem for problem in vir_trust.check({crate: log}, files, {crate}, sourced)))
+        owner = module + "::t%admission"
+        record = function(owner + "::client", owner, mode="Proof", span="1:1: 1:21 (#0)",
+                          body=block("1:19: 1:21 (#0)")).replace("c/src/m.rs", "euhedral-core/" + client)
+        self.assertEqual(vir_trust.check({crate: log + record}, files, {crate}, sourced), [])
+        path.rename(path.with_name("copy.rs"))
+        with self.assertRaises(ValueError):
+            vir_trust.read_proven(self.root)
+
+    def test_an_empty_or_escaping_mount_list_is_rejected(self):
+        for entries in ('[]', '["src/ingest/../ingest/slot.rs"]', '["tests/unit/ingest/queue/copy.rs"]'):
+            (self.core / "verus-files.toml").write_text("proven = " + entries)
+            with self.assertRaises(ValueError):
+                vir_trust.read_proven(self.root)
 
 
 class MountedProofClients(unittest.TestCase):
