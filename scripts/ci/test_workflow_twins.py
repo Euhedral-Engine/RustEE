@@ -1161,15 +1161,18 @@ class Gitea(unittest.TestCase):
             self.assertIn("--release", verify[0])
             self.assertIn("-p euhedral-data-structures", verify[0])
             # A run that only compiles exits 0: the step also fails unless the output shows each crate verified.
-            self.assertIn("set -o pipefail", verify[0])
+            self.assertIn("scripts/verus/measure_step.py release /usr/bin/bash -eo pipefail -s", verify[0])
             self.assertIn("scripts/verus/check_verified.py", verify[0])
             self.assertIn("scripts/verus/route_vir.py", verify[0])
             self.assertIn(
+                '/usr/bin/python3 -I scripts/verus/measure_step.py vir-trust '
                 '/usr/bin/python3 -I scripts/verus/vir_trust.py "$RUNNER_TEMP/verus-out/vir"',
                 [s.get("run") for s in steps(doc, "verus")],
             )
+            count_check = [line for line in verify[0].splitlines() if "scripts/verus/check_verified.py" in line]
+            self.assertEqual(len(count_check), 1)
             for crate in ("vstd", "euhedral-weak-memory", "euhedral-data-structures"):
-                self.assertIn(crate, verify[0].splitlines()[-1])
+                self.assertIn(crate, count_check[0])
             self.assertIn("verus", doc["jobs"]["ci-ok"]["needs"])
 
     def test_every_verus_run_checks_the_release_build(self):
@@ -1194,7 +1197,10 @@ class Gitea(unittest.TestCase):
             self.assertEqual(args, ["focus", "--locked", "--release", "--features", "verus", "--", "--no-cheating"])
             self.assertEqual(probes.verus_tables((suite / "Cargo.toml").read_text()), {"package": {"verify": True}})
         for doc in (GITEA, GITHUB):
-            self.assertIn("/usr/bin/python3 -I scripts/verus/probes.py", [s.get("run") for s in steps(doc, "verus")])
+            self.assertIn(
+                "/usr/bin/python3 -I scripts/verus/measure_step.py probes /usr/bin/python3 -I scripts/verus/probes.py",
+                [s.get("run") for s in steps(doc, "verus")],
+            )
 
     def test_the_windows_bazel_job_is_needed_by_ci_ok(self):
         self.assertNotIn("windows-workspace", GITEA["jobs"])
