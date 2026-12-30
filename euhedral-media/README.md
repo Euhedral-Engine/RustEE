@@ -85,7 +85,9 @@ On Android API 28 and later, `android::AndroidVideoDecoder` decodes H.264, HEVC,
 
 Set an event doorbell, configure the stream, and call `advance` when notified. Configuration, flush, and native failures are asynchronous. Use `probe().room` for packet admission. The decoder reports its available presentation lease credits through `available_surface_slots`.
 
-Outputs preserve the caller's timestamp and optional packet tag. Consume a presentation buffer with `present_at` using CLOCK_MONOTONIC nanoseconds, or drop it to discard. Flush and reconfiguration invalidate earlier presentation buffers. Keep the external window consumer alive until `shutdown` completes on a thread outside the lattice.
+Use NV12 for 8-bit or P010 for 10-bit logical output. Native-window storage is opaque and cannot be accessed using the picture's plane descriptors or pitches.
+
+Outputs preserve the caller's timestamp and optional packet tag. Set `identity_history` for the number of recent native submissions to retain. Inputs may produce no picture. An expired identity ends its pending wait without reporting corrupt data. If a picture later arrives for that identity, the decoder reports a failure without presenting it. Consume a presentation buffer with `present_at` using CLOCK_MONOTONIC nanoseconds, or drop it to discard. Flush and reconfiguration invalidate earlier presentation buffers. Keep the external window consumer alive until `shutdown` completes on a thread outside the lattice.
 
 ## Features
 

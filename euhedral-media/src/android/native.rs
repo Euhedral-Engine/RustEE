@@ -4,7 +4,9 @@ use std::ptr::{NonNull, null_mut};
 
 use super::Format;
 use super::ffi::*;
-use super::owner::{CallbackSink, Codec, CodecEvent, CodecFactory, configure_with_color_fallback};
+use super::owner::{
+    CallbackSink, Codec, CodecEvent, CodecFactory, OutputColor, configure_with_color_fallback,
+};
 use crate::surface::PresentationRelease;
 use crate::{ColorInfo, MediaError, VideoCodec};
 
@@ -95,11 +97,28 @@ impl NativeFormat {
         unsafe { AMediaFormat_setInt32(self.0.as_ptr(), key.as_ptr(), value) };
     }
 
-    fn get_positive(&self, key: &CStr) -> Option<u32> {
+    fn get_int(&self, key: &CStr) -> Option<i32> {
         let mut value = 0;
         // SAFETY: the format is owned and the field value may be written to value.
         let found = unsafe { AMediaFormat_getInt32(self.0.as_ptr(), key.as_ptr(), &mut value) };
-        (found && value > 0).then_some(value as u32)
+        found.then_some(value)
+    }
+
+    fn get_dimension(&self, key: &CStr) -> Option<u32> {
+        self.get_int(key)
+            .filter(|value| *value > 0)
+            .map(|value| value as u32)
+    }
+
+    fn output_color(&self) -> OutputColor {
+        match self.get_int(c"color-format") {
+            None | Some(0x7f00_0789) => OutputColor::Opaque,
+            Some(19 | 21 | 0x7f42_0888) => OutputColor::Yuv420,
+            Some(54) => OutputColor::P010,
+            // Vendor formats describe private storage behind the window.
+            Some(value) if value >= 0x7f00_0000 => OutputColor::Opaque,
+            Some(value) => OutputColor::Unsupported(value),
+        }
     }
 
     fn set_color(&self, color: ColorInfo) {
@@ -381,10 +400,14 @@ unsafe extern "C" fn format_changed(
     // SAFETY: the context remains live until codec deletion and this callback owns the format.
     let callback = unsafe { &*user.cast::<CallbackSink>() };
     if let (Some(width), Some(height)) = (
-        format.get_positive(c"width"),
-        format.get_positive(c"height"),
+        format.get_dimension(c"width"),
+        format.get_dimension(c"height"),
     ) {
-        callback.push(CodecEvent::Format { width, height });
+        callback.push(CodecEvent::Format {
+            width,
+            height,
+            color: format.output_color(),
+        });
     }
 }
 

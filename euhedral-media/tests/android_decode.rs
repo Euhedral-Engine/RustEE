@@ -292,3 +292,94 @@ fn android_surface_av1() {
         include_bytes!("fixtures/android/android.obu"),
     );
 }
+
+#[test]
+fn android_surface_h264_depth_one_multi_packet() {
+    let target = ImageTarget::new();
+    let config = AndroidDecoderConfig {
+        queue_depth: 1,
+        ..AndroidDecoderConfig::default()
+    };
+    let mut decoder = AndroidVideoDecoder::new(target.window(), config).expect("start codec owner");
+    let (wake, signal) = UnixDatagram::pair().expect("decoder notification socket");
+    signal
+        .set_nonblocking(true)
+        .expect("nonblocking decoder doorbell");
+    decoder
+        .set_event_doorbell(Some(Arc::new(move || {
+            let _ = signal.send(&[1]);
+        })))
+        .map_err(|_| "install decoder doorbell")
+        .unwrap();
+    decoder
+        .configure(&VideoFormat {
+            codec: VideoCodec::H264,
+            width: 320,
+            height: 240,
+            rate: Rational::new(1, 1),
+            color: ColorInfo::BT709,
+            pixel_format: PixelFormat::Nv12,
+            codec_config: Vec::new(),
+        })
+        .expect("queue configure");
+
+    let bytes = include_bytes!("fixtures/android/android.h264");
+    let mut out = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(12);
+    let pts = Timestamp::new(-1_234_567_891);
+    for tag in [21, 22] {
+        let mut packet = EncodedPacket {
+            pts,
+            dts: pts,
+            key: true,
+            data: MediaBuf::from_slice(bytes),
+        };
+        loop {
+            match decoder.feed_tagged(packet, tag, &mut out) {
+                Ok(()) => break,
+                Err((returned, euhedral_media::MediaError::Busy)) => {
+                    packet = returned;
+                    if !decoder.probe().room {
+                        wait(
+                            &wake,
+                            deadline,
+                            "room for a second packet before end of stream",
+                        );
+                    }
+                }
+                Err((_, error)) => panic!("submit packet {tag}: {error}"),
+            }
+        }
+    }
+    decoder
+        .end_of_stream(&mut out)
+        .expect("queue end of stream");
+
+    let mut tags = Vec::new();
+    let mut eos = false;
+    while !eos {
+        for event in out.drain(..) {
+            match event {
+                DecodeOutput::Picture(picture) => {
+                    assert_eq!(picture.pts, pts);
+                    tags.push(picture.tag().expect("packet tag"));
+                    drop(picture);
+                }
+                DecodeOutput::EndOfStream => eos = true,
+                event => panic!("unexpected decode result {event:?}"),
+            }
+        }
+        if !eos {
+            wait(&wake, deadline, "both tagged pictures and end of stream");
+            decoder.advance(&mut out).expect("decoder output");
+        }
+    }
+    tags.sort_unstable();
+    assert_eq!(tags, [21, 22]);
+    assert_eq!(decoder.waits().pending_decodes, 0);
+    eprintln!(
+        "H264 depth-one multi-packet selected {}",
+        decoder.codec_name().expect("component name")
+    );
+    decoder.shutdown();
+}

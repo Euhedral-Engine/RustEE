@@ -1,6 +1,6 @@
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashSet, VecDeque};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use euhedral_data_structures::queues::queue::{Consumer, MpscQueue, Multi, Producer, Single};
 
@@ -10,8 +10,9 @@ use crate::surface::{
     PresentationBuffer, PresentationRelease, PresentationReleaseSink, SurfaceGuard, SurfaceLayout,
     SurfaceMemory, VideoSurface,
 };
-use crate::{MediaError, Timestamp};
+use crate::{MediaError, PixelFormat, Timestamp};
 
+#[derive(Clone, Copy)]
 pub(super) enum CodecEvent {
     Input(u32),
     Output {
@@ -23,11 +24,29 @@ pub(super) enum CodecEvent {
     Format {
         width: u32,
         height: u32,
+        color: OutputColor,
     },
     Error {
         status: i32,
         action: i32,
     },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum OutputColor {
+    Opaque,
+    Yuv420,
+    P010,
+    Unsupported(i32),
+}
+
+impl OutputColor {
+    fn compatible(self, pixel_format: PixelFormat) -> bool {
+        matches!(
+            (self, pixel_format),
+            (Self::Opaque, _) | (Self::Yuv420, PixelFormat::Nv12) | (Self::P010, PixelFormat::P010)
+        )
+    }
 }
 
 pub(super) fn configure_with_color_fallback<T>(
@@ -63,14 +82,33 @@ pub(super) struct CallbackSink {
     signal: Arc<Signal>,
     events: Producer<CodecEvent, Multi>,
     overflow: AtomicBool,
+    error: AtomicU64,
 }
 
 impl CallbackSink {
     pub(super) fn push(&self, event: CodecEvent) {
-        if self.events.offer(event).is_err() {
+        if let CodecEvent::Error { status, action } = event {
+            let status = if status == 0 { -10_000 } else { status };
+            let encoded = (u64::from(status as u32) << 32) | u64::from(action as u32);
+            let _ = self
+                .error
+                .compare_exchange(0, encoded, Ordering::Release, Ordering::Relaxed);
+        } else if self.events.offer(event).is_err() {
             self.overflow.store(true, Ordering::Release);
         }
         self.signal.notify();
+    }
+
+    fn error(&self) -> Option<MediaError> {
+        let encoded = self.error.load(Ordering::Acquire);
+        if encoded == 0 {
+            return None;
+        }
+        Some(MediaError::Driver {
+            call: "AMediaCodecOnAsyncError",
+            code: (encoded >> 32) as i32,
+            message: format!("Android decoder async error, action {}", encoded as i32),
+        })
     }
 }
 
@@ -94,19 +132,24 @@ impl PresentationReleaseSink for Releases {
 }
 
 struct PacketIdentity {
+    token: i64,
+    submission: Option<u64>,
     pts: Timestamp,
     tag: Option<u64>,
+    delivered: bool,
 }
 
 struct Running<C: Codec> {
     codec: C,
     callback: Arc<CallbackSink>,
     events: Consumer<CodecEvent, Single>,
+    deferred_output: Option<CodecEvent>,
     releases: Arc<Releases>,
     release_requests: Consumer<(u32, PresentationRelease), Single>,
     input_slots: VecDeque<u32>,
     live_output: HashSet<u32>,
-    submitted: HashMap<i64, PacketIdentity>,
+    identities: Vec<Option<PacketIdentity>>,
+    identity_mask: usize,
     next_token: i64,
     eos_sent: bool,
     layout: SurfaceLayout,
@@ -116,6 +159,9 @@ impl<C: Codec> Drop for Running<C> {
     fn drop(&mut self) {
         self.releases.live.store(false, Ordering::Release);
         self.codec.unregister();
+        if let Some(CodecEvent::Output { index, .. }) = self.deferred_output.take() {
+            self.live_output.insert(index);
+        }
         for _ in 0..self.events.capacity() {
             let Some(event) = self.events.poll() else {
                 break;
@@ -140,6 +186,7 @@ pub(super) struct Owner<F: CodecFactory> {
     format: Option<Format>,
     epoch: u64,
     next_input: Option<Input>,
+    retired_inputs: u64,
     pending_output: VecDeque<Event>,
     scratch: Vec<u8>,
 }
@@ -162,6 +209,7 @@ impl<F: CodecFactory> Owner<F> {
             epoch: 0,
             running: None,
             next_input: None,
+            retired_inputs: 0,
             pending_output: VecDeque::with_capacity(config.queue_depth + 2),
             scratch: Vec::new(),
         }
@@ -182,7 +230,7 @@ impl<F: CodecFactory> Owner<F> {
         }
     }
 
-    fn step(&mut self) -> bool {
+    pub(super) fn step(&mut self) -> bool {
         let requested = self.shared.requested.load(Ordering::Acquire);
         if requested != self.epoch {
             return self.transition(requested);
@@ -191,8 +239,12 @@ impl<F: CodecFactory> Owner<F> {
             return true;
         }
         let Some(running) = self.running.as_mut() else {
-            return false;
+            return self.discard_failed_input();
         };
+        if let Some(error) = running.callback.error() {
+            self.fail(error);
+            return true;
+        }
         if running.callback.overflow.load(Ordering::Acquire)
             || running.releases.overflow.load(Ordering::Acquire)
         {
@@ -221,7 +273,16 @@ impl<F: CodecFactory> Owner<F> {
         if !self.pending_output.is_empty() {
             return false;
         }
-        if let Some(event) = running.events.poll() {
+        if running.deferred_output.is_some()
+            && running.live_output.len() == self.config.event_capacity
+        {
+            return false;
+        }
+        let event = running
+            .deferred_output
+            .take()
+            .or_else(|| running.events.poll());
+        if let Some(event) = event {
             if let Err(error) = self.handle(event) {
                 self.fail(error);
             }
@@ -255,9 +316,10 @@ impl<F: CodecFactory> Owner<F> {
         if self
             .next_input
             .as_ref()
-            .is_some_and(|input| input.epoch != requested)
+            .is_some_and(|input| input.epoch < requested)
         {
             self.next_input = None;
+            self.retire_input();
         }
 
         let Some(format) = &self.format else {
@@ -269,6 +331,7 @@ impl<F: CodecFactory> Owner<F> {
             signal: self.shared.signal.clone(),
             events,
             overflow: AtomicBool::new(false),
+            error: AtomicU64::new(0),
         });
         let codec = match self.factory.open(format, callback.clone()) {
             Ok(codec) => codec,
@@ -291,11 +354,13 @@ impl<F: CodecFactory> Owner<F> {
             codec,
             callback,
             events: event_reader,
+            deferred_output: None,
             releases,
             release_requests,
             input_slots: VecDeque::with_capacity(capacity),
             live_output: HashSet::with_capacity(capacity),
-            submitted: HashMap::with_capacity(self.config.queue_depth),
+            identities: (0..self.config.identity_history).map(|_| None).collect(),
+            identity_mask: self.config.identity_history - 1,
             next_token: 1,
             eos_sent: false,
             layout: format.layout,
@@ -310,8 +375,44 @@ impl<F: CodecFactory> Owner<F> {
         self.running = None;
         self.shared.output_slots.store(0, Ordering::Release);
         self.pending_output.clear();
+        for _ in 0..=self.input.capacity() {
+            if !self.discard_failed_input() {
+                break;
+            }
+        }
         self.pending_output
             .push_back(Event::Output(DecodeOutput::Failed(error)));
+    }
+
+    fn read_input(&mut self) {
+        if self.next_input.is_none() {
+            self.next_input = self.input.poll();
+        }
+    }
+
+    fn discard_failed_input(&mut self) -> bool {
+        if self.epoch == 0 {
+            return false;
+        }
+        self.read_input();
+        if self
+            .next_input
+            .as_ref()
+            .is_some_and(|input| input.epoch <= self.epoch)
+        {
+            self.next_input = None;
+            self.retire_input();
+            return true;
+        }
+        false
+    }
+
+    fn retire_input(&mut self) {
+        self.retired_inputs += 1;
+        self.shared
+            .retired_inputs
+            .store(self.retired_inputs, Ordering::Release);
+        self.shared.ring();
     }
 
     fn publish(&mut self) -> bool {
@@ -354,18 +455,28 @@ impl<F: CodecFactory> Owner<F> {
                     ));
                 }
                 if picture {
-                    let Some(identity) = running.submitted.remove(&token) else {
+                    let identity_index = token as usize & running.identity_mask;
+                    let Some(identity) = running.identities[identity_index]
+                        .as_mut()
+                        .filter(|identity| identity.token == token)
+                    else {
                         running.codec.release(index, PresentationRelease::Discard)?;
                         return Err(MediaError::DeviceLost(format!(
-                            "unknown Android codec output identity {token}"
+                            "Android codec output identity {token} is outside the retained history"
                         )));
                     };
-                    if running.live_output.len() == self.config.event_capacity {
+                    if identity.delivered {
                         running.codec.release(index, PresentationRelease::Discard)?;
-                        return Err(MediaError::DeviceLost(
-                            "Android codec output slots exhausted".into(),
-                        ));
+                        self.pending_output
+                            .push_back(Event::Output(DecodeOutput::Corrupt(identity.pts)));
+                        self.finish_eos(eos);
+                        return Ok(());
                     }
+                    if running.live_output.len() == self.config.event_capacity {
+                        running.deferred_output = Some(event);
+                        return Ok(());
+                    }
+                    identity.delivered = true;
                     running.live_output.insert(index);
                     self.shared.output_slots.fetch_sub(1, Ordering::AcqRel);
                     let surface = VideoSurface {
@@ -384,44 +495,55 @@ impl<F: CodecFactory> Owner<F> {
                         ready: None,
                         flush_generation: self.epoch,
                     };
-                    self.pending_output
-                        .push_back(Event::Output(DecodeOutput::Picture(picture)));
+                    let output = DecodeOutput::Picture(picture);
+                    let event = match identity.submission.take() {
+                        Some(submission) => Event::Finished {
+                            submission,
+                            output: Some(output),
+                        },
+                        None => Event::Output(output),
+                    };
+                    self.pending_output.push_back(event);
                 } else {
                     running.codec.release(index, PresentationRelease::Discard)?;
                 }
-                if eos {
-                    for (_, identity) in running.submitted.drain() {
-                        self.pending_output
-                            .push_back(Event::Output(DecodeOutput::Corrupt(identity.pts)));
-                    }
-                    self.pending_output
-                        .push_back(Event::Output(DecodeOutput::EndOfStream));
+                self.finish_eos(eos);
+            }
+            CodecEvent::Format {
+                width,
+                height,
+                color,
+            } => {
+                let pixel_format = running.layout.pixel_format;
+                if !color.compatible(pixel_format) {
+                    return Err(MediaError::Unsupported(format!(
+                        "Android output color {color:?} is incompatible with {pixel_format:?}"
+                    )));
                 }
+                running.layout = SurfaceLayout::tight(width, height, pixel_format)?;
             }
-            CodecEvent::Format { width, height } => {
-                running.layout = SurfaceLayout::tight(width, height, running.layout.pixel_format)?;
-            }
-            CodecEvent::Error { status, action } => {
-                return Err(MediaError::Driver {
-                    call: "AMediaCodecOnAsyncError",
-                    code: status,
-                    message: format!("Android decoder async error, action {action}"),
-                });
-            }
+            CodecEvent::Error { .. } => unreachable!("errors use the callback error signal"),
         }
         Ok(())
     }
 
-    fn submit_input(&mut self) -> Result<bool, MediaError> {
-        let running = self.running.as_mut().expect("running codec");
-        let eos_requested = self.shared.eos.load(Ordering::Acquire) == self.epoch;
-        if self.next_input.is_none() {
-            self.next_input = self.input.poll();
+    fn finish_eos(&mut self, eos: bool) {
+        if !eos {
+            return;
         }
+        self.pending_output
+            .push_back(Event::Output(DecodeOutput::EndOfStream));
+    }
+
+    fn submit_input(&mut self) -> Result<bool, MediaError> {
+        let eos_requested = self.shared.eos.load(Ordering::Acquire) == self.epoch;
+        self.read_input();
+        let running = self.running.as_mut().expect("running codec");
         if let Some(input) = self.next_input.as_ref() {
             if input.epoch != self.epoch {
                 if input.epoch < self.epoch {
                     self.next_input = None;
+                    self.retire_input();
                     return Ok(true);
                 }
                 return Ok(false);
@@ -430,37 +552,9 @@ impl<F: CodecFactory> Owner<F> {
                 return Ok(false);
             };
             let input = self.next_input.take().expect("current packet");
-            let format = self.format.as_ref().expect("configured decoder");
-            let mut bytes = input.packet.data.as_slice();
-            if format.framing.length_size().is_some() {
-                if format.framing.sample(bytes, &mut self.scratch).is_err() {
-                    self.pending_output
-                        .push_back(Event::Output(DecodeOutput::Corrupt(input.packet.pts)));
-                    return Ok(true);
-                }
-                bytes = &self.scratch;
-            }
-            let token = running.next_token;
-            let Some(next) = token.checked_add(1) else {
-                return Err(MediaError::DeviceLost(
-                    "Android decoder timestamp identities exhausted".into(),
-                ));
-            };
-            running.codec.queue(index, bytes, token, false)?;
-            running.input_slots.pop_front();
-            running.next_token = next;
-            if picture_packet(format.video.codec, bytes) {
-                running.submitted.insert(
-                    token,
-                    PacketIdentity {
-                        pts: input.packet.pts,
-                        tag: input.tag,
-                    },
-                );
-            } else {
-                self.pending_output.push_back(Event::Retired);
-            }
-            return Ok(true);
+            let queued = self.queue_input(index, input);
+            self.retire_input();
+            return queued.map(|()| true);
         }
 
         if !running.eos_sent
@@ -472,6 +566,55 @@ impl<F: CodecFactory> Owner<F> {
             return Ok(true);
         }
         Ok(false)
+    }
+
+    fn queue_input(&mut self, index: u32, input: Input) -> Result<(), MediaError> {
+        let running = self.running.as_mut().expect("running codec");
+        let format = self.format.as_ref().expect("configured decoder");
+        let mut bytes = input.packet.data.as_slice();
+        if format.framing.length_size().is_some() {
+            if format.framing.sample(bytes, &mut self.scratch).is_err() {
+                self.pending_output.push_back(Event::Finished {
+                    submission: input.submission,
+                    output: Some(DecodeOutput::Corrupt(input.packet.pts)),
+                });
+                return Ok(());
+            }
+            bytes = &self.scratch;
+        }
+        let token = running.next_token;
+        let Some(next) = token.checked_add(1) else {
+            return Err(MediaError::DeviceLost(
+                "Android decoder timestamp identities exhausted".into(),
+            ));
+        };
+        running.codec.queue(index, bytes, token, false)?;
+        running.input_slots.pop_front();
+        running.next_token = next;
+        let expected_picture = picture_packet(format.video.codec, bytes);
+        let identity = PacketIdentity {
+            token,
+            submission: expected_picture.then_some(input.submission),
+            pts: input.packet.pts,
+            tag: input.tag,
+            delivered: false,
+        };
+        let identity_index = token as usize & running.identity_mask;
+        if let Some(expired) = running.identities[identity_index].replace(identity)
+            && let Some(submission) = expired.submission
+        {
+            self.pending_output.push_back(Event::Finished {
+                submission,
+                output: None,
+            });
+        }
+        if !expected_picture {
+            self.pending_output.push_back(Event::Finished {
+                submission: input.submission,
+                output: None,
+            });
+        }
+        Ok(())
     }
 }
 

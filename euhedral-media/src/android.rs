@@ -1,5 +1,6 @@
 //! Asynchronous surface video decoding on Android API 28 and later.
 
+use std::collections::VecDeque;
 use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -12,7 +13,7 @@ use euhedral_data_structures::sync::ClaimCell;
 use crate::bitstream::BitstreamFraming;
 use crate::decode::{DecodeOutput, DecodeProbe, DecodeWaits, VideoDecoder};
 use crate::surface::{SurfaceLayout, WakeDoorbell};
-use crate::{EncodedPacket, MediaError, VideoCodec, VideoFormat};
+use crate::{EncodedPacket, MediaError, PixelFormat, VideoCodec, VideoFormat};
 
 use self::owner::{CodecFactory, Owner};
 use self::signal::Signal;
@@ -34,13 +35,17 @@ pub use native::NativeWindow;
 #[path = "../tests/unit/android.rs"]
 mod tests;
 
-/// Queue limits for an Android decoder. Lower depths constrain how many pictures may be pending.
+/// Queue limits for an Android decoder.
 #[derive(Clone, Copy, Debug)]
 pub struct AndroidDecoderConfig {
-    /// Maximum packets awaiting retirement.
+    /// Maximum packets waiting in the input queue.
     pub queue_depth: usize,
     /// Maximum queued native callback events and outstanding presentation leases.
     pub event_capacity: usize,
+    /// Number of most recent native submissions whose timestamps and tags are retained.
+    ///
+    /// Must be a power of two. A picture arriving after its identity expires fails the decoder.
+    pub identity_history: usize,
 }
 
 impl Default for AndroidDecoderConfig {
@@ -48,6 +53,7 @@ impl Default for AndroidDecoderConfig {
         Self {
             queue_depth: 32,
             event_capacity: 64,
+            identity_history: 1024,
         }
     }
 }
@@ -60,6 +66,7 @@ struct Format {
 
 struct Input {
     epoch: u64,
+    submission: u64,
     packet: EncodedPacket,
     tag: Option<u64>,
 }
@@ -70,7 +77,10 @@ struct Input {
 )]
 enum Event {
     Output(DecodeOutput),
-    Retired,
+    Finished {
+        submission: u64,
+        output: Option<DecodeOutput>,
+    },
     Configured(String),
 }
 
@@ -84,6 +94,7 @@ struct Shared {
     requested: AtomicU64,
     started: AtomicU64,
     output_slots: AtomicUsize,
+    retired_inputs: AtomicU64,
     eos: AtomicU64,
     closing: AtomicBool,
     wake_pending: AtomicBool,
@@ -93,7 +104,9 @@ struct Shared {
 
 impl Shared {
     fn ring(&self) {
-        self.wake_pending.store(true, Ordering::SeqCst);
+        if self.wake_pending.swap(true, Ordering::SeqCst) {
+            return;
+        }
         let Some(doorbell) = self.doorbell.try_claim() else {
             return;
         };
@@ -114,10 +127,10 @@ pub struct AndroidVideoDecoder {
     thread: Option<JoinHandle<()>>,
     input: Producer<Input, Single>,
     output: Consumer<Published, Single>,
-    depth: usize,
+    input_capacity: u64,
     epoch: u64,
-    pending: usize,
-    submitted_at: Option<Instant>,
+    pending: VecDeque<(u64, Instant)>,
+    next_submission: u64,
     ended: bool,
     eos_pending: bool,
     failure: Option<MediaError>,
@@ -128,7 +141,7 @@ impl fmt::Debug for AndroidVideoDecoder {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("AndroidVideoDecoder")
             .field("epoch", &self.epoch)
-            .field("pending", &self.pending)
+            .field("pending", &self.pending.len())
             .finish_non_exhaustive()
     }
 }
@@ -174,8 +187,24 @@ impl AndroidVideoDecoder {
         factory: impl CodecFactory + Send + 'static,
         config: AndroidDecoderConfig,
     ) -> Result<Self, MediaError> {
+        let (mut decoder, open_owner) = Self::prepare(factory, config)?;
+        decoder.thread = Some(
+            thread::Builder::new()
+                .name("android-video-decoder".into())
+                .spawn(move || open_owner().run())
+                .map_err(|error| MediaError::BackendUnavailable(error.to_string()))?,
+        );
+        Ok(decoder)
+    }
+
+    fn prepare<F: CodecFactory + Send>(
+        factory: F,
+        config: AndroidDecoderConfig,
+    ) -> Result<(Self, impl FnOnce() -> Owner<F> + Send), MediaError> {
         if !(1..=65_536).contains(&config.queue_depth)
             || !(1..=65_536).contains(&config.event_capacity)
+            || !config.identity_history.is_power_of_two()
+            || config.identity_history > 65_536
         {
             return Err(MediaError::InvalidConfig(format!(
                 "invalid Android decoder queue limits: {config:?}"
@@ -189,6 +218,7 @@ impl AndroidVideoDecoder {
             requested: AtomicU64::new(0),
             started: AtomicU64::new(0),
             output_slots: AtomicUsize::new(0),
+            retired_inputs: AtomicU64::new(0),
             eos: AtomicU64::new(0),
             closing: AtomicBool::new(false),
             wake_pending: AtomicBool::new(false),
@@ -197,26 +227,25 @@ impl AndroidVideoDecoder {
         });
         let (_, input, commands) = SpscQueue::bounded_with_handles(config.queue_depth);
         let (_, events, output) = SpscQueue::bounded_with_handles(config.queue_depth + 2);
+        let pending_capacity =
+            config.identity_history + input.capacity() as usize + output.capacity() as usize + 4;
         let owner_shared = shared.clone();
-        let thread = thread::Builder::new()
-            .name("android-video-decoder".into())
-            .spawn(move || Owner::new(factory, owner_shared, commands, events, config).run())
-            .map_err(|error| MediaError::BackendUnavailable(error.to_string()))?;
-
-        Ok(Self {
+        let open_owner = move || Owner::new(factory, owner_shared, commands, events, config);
+        let decoder = Self {
             shared,
-            thread: Some(thread),
+            thread: None,
             input,
             output,
-            depth: config.queue_depth,
+            input_capacity: config.queue_depth as u64,
             epoch: 0,
-            pending: 0,
-            submitted_at: None,
+            pending: VecDeque::with_capacity(pending_capacity),
+            next_submission: 0,
             ended: false,
             eos_pending: false,
             failure: None,
             codec_name: None,
-        })
+        };
+        Ok((decoder, open_owner))
     }
 
     /// Waits for native codec teardown. Call outside lattice frames.
@@ -234,8 +263,7 @@ impl AndroidVideoDecoder {
 
     fn transition(&mut self, epoch: u64) {
         self.epoch = epoch;
-        self.pending = 0;
-        self.submitted_at = None;
+        self.pending.clear();
         self.ended = false;
         self.eos_pending = false;
         self.failure = None;
@@ -244,10 +272,16 @@ impl AndroidVideoDecoder {
         self.shared.signal.notify();
     }
 
+    fn has_input_room(&self) -> bool {
+        let retired = self.shared.retired_inputs.load(Ordering::Acquire);
+        self.next_submission - retired < self.input_capacity
+    }
+
     fn submit(
         &mut self,
         packet: EncodedPacket,
         tag: Option<u64>,
+        submitted_at: Instant,
         out: &mut Vec<DecodeOutput>,
     ) -> Result<(), (EncodedPacket, MediaError)> {
         if let Err(error) = self.advance(out) {
@@ -262,24 +296,30 @@ impl AndroidVideoDecoder {
         if self.ended {
             return Err((packet, MediaError::EndOfStream));
         }
-        if self.pending == self.depth {
-            return Err((packet, MediaError::Busy));
-        }
         if packet.data.is_empty() {
             return Err((packet, MediaError::Corrupt("empty video packet".into())));
         }
+        if !self.has_input_room() {
+            return Err((packet, MediaError::Busy));
+        }
 
+        let submission = self.next_submission;
+        let Some(next) = submission.checked_add(1) else {
+            return Err((
+                packet,
+                MediaError::DeviceLost("Android decoder submissions exhausted".into()),
+            ));
+        };
         if let Err(input) = self.input.offer(Input {
             epoch: self.epoch,
+            submission,
             packet,
             tag,
         }) {
             return Err((input.packet, MediaError::Busy));
         }
-        if self.pending == 0 {
-            self.submitted_at = Some(Instant::now());
-        }
-        self.pending += 1;
+        self.next_submission = next;
+        self.pending.push_back((submission, submitted_at));
         self.shared.signal.notify();
         Ok(())
     }
@@ -309,6 +349,15 @@ impl VideoDecoder for AndroidVideoDecoder {
                 format.width, format.height
             )));
         }
+        if !matches!(
+            (format.pixel_format, format.color.bit_depth),
+            (PixelFormat::Nv12, 8) | (PixelFormat::P010, 10)
+        ) {
+            return Err(MediaError::Unsupported(format!(
+                "Android opaque output layout {:?} at {} bits",
+                format.pixel_format, format.color.bit_depth,
+            )));
+        }
         let layout = SurfaceLayout::tight(format.width, format.height, format.pixel_format)?;
         let framing = BitstreamFraming::new(format.codec, &format.codec_config)?;
         let Some(mut config) = self.shared.config.try_claim() else {
@@ -331,11 +380,7 @@ impl VideoDecoder for AndroidVideoDecoder {
     fn probe(&mut self) -> DecodeProbe {
         DecodeProbe {
             hardware_ready: self.shared.wake_pending.load(Ordering::Acquire),
-            room: self.epoch != 0
-                && !self.ended
-                && self.failure.is_none()
-                && self.pending < self.depth
-                && self.input.size_long() < self.input.capacity(),
+            room: self.epoch != 0 && !self.ended && self.failure.is_none() && self.has_input_room(),
         }
     }
 
@@ -344,7 +389,7 @@ impl VideoDecoder for AndroidVideoDecoder {
         packet: EncodedPacket,
         out: &mut Vec<DecodeOutput>,
     ) -> Result<(), (EncodedPacket, MediaError)> {
-        self.submit(packet, None, out)
+        self.submit(packet, None, Instant::now(), out)
     }
 
     fn feed_tagged(
@@ -353,7 +398,7 @@ impl VideoDecoder for AndroidVideoDecoder {
         tag: u64,
         out: &mut Vec<DecodeOutput>,
     ) -> Result<(), (EncodedPacket, MediaError)> {
-        self.submit(packet, Some(tag), out)
+        self.submit(packet, Some(tag), Instant::now(), out)
     }
 
     fn set_event_doorbell(
@@ -400,28 +445,33 @@ impl VideoDecoder for AndroidVideoDecoder {
                 continue;
             }
             match published.event {
-                Event::Retired => self.pending = self.pending.saturating_sub(1),
+                Event::Finished { submission, output } => {
+                    if let Ok(index) = self
+                        .pending
+                        .binary_search_by_key(&submission, |&(id, _)| id)
+                    {
+                        self.pending.remove(index);
+                    }
+                    if let Some(output) = output {
+                        out.push(output);
+                    }
+                }
                 Event::Configured(codec_name) => self.codec_name = Some(codec_name),
                 Event::Output(output) => {
                     match &output {
-                        DecodeOutput::Picture(_) | DecodeOutput::Corrupt(_) => {
-                            self.pending = self.pending.saturating_sub(1);
-                        }
                         DecodeOutput::EndOfStream => {
-                            self.pending = 0;
+                            self.pending.clear();
                             self.eos_pending = false;
                         }
                         DecodeOutput::Failed(error) => {
-                            self.pending = 0;
+                            self.pending.clear();
                             self.failure = Some(error.clone());
                         }
+                        _ => {}
                     }
                     out.push(output);
                 }
             }
-        }
-        if self.pending == 0 {
-            self.submitted_at = None;
         }
         if consumed {
             self.shared.signal.notify();
@@ -432,7 +482,7 @@ impl VideoDecoder for AndroidVideoDecoder {
     fn waits(&self) -> DecodeWaits {
         let transitioning = self.shared.started.load(Ordering::Acquire) != self.epoch;
         DecodeWaits {
-            decode_submitted_at: self.submitted_at,
+            decode_submitted_at: self.pending.front().map(|&(_, instant)| instant),
             waiting_for_surface_slot: self.epoch != 0
                 && !transitioning
                 && self.failure.is_none()
@@ -440,10 +490,8 @@ impl VideoDecoder for AndroidVideoDecoder {
             pending_decodes: if self.failure.is_some() {
                 0
             } else {
-                self.pending.max(usize::from(
-                    transitioning
-                        || self.eos_pending
-                        || self.input.size_long() == self.input.capacity(),
+                self.pending.len().max(usize::from(
+                    transitioning || self.eos_pending || !self.has_input_room(),
                 ))
             },
             ..DecodeWaits::default()

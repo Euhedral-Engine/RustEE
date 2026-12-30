@@ -7,10 +7,10 @@ use std::os::unix::net::UnixDatagram;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::Duration;
 
-use super::owner::{CallbackSink, Codec, CodecEvent};
+use super::owner::{CallbackSink, Codec, CodecEvent, OutputColor};
 use super::*;
 use crate::surface::{PresentationRelease, SurfaceMemory};
-use crate::{ColorInfo, DecodedPicture, MediaBuf, PixelFormat, Rational, Timestamp};
+use crate::{ColorInfo, DecodedPicture, MediaBuf, MediaBufPool, PixelFormat, Rational, Timestamp};
 
 enum Trace {
     Started(Arc<CallbackSink>),
@@ -19,7 +19,10 @@ enum Trace {
     Unregistered,
 }
 
-struct FakeFactory(Sender<Trace>);
+struct FakeFactory {
+    trace: Sender<Trace>,
+    fail_open: Option<Receiver<()>>,
+}
 
 impl CodecFactory for FakeFactory {
     type Codec = FakeCodec;
@@ -29,8 +32,15 @@ impl CodecFactory for FakeFactory {
         _format: &Format,
         callback: Arc<CallbackSink>,
     ) -> Result<FakeCodec, MediaError> {
-        self.0.send(Trace::Started(callback)).expect("start trace");
-        Ok(FakeCodec(self.0.clone()))
+        self.trace
+            .send(Trace::Started(callback))
+            .expect("start trace");
+        if let Some(gate) = self.fail_open.take() {
+            gate.recv_timeout(Duration::from_secs(5))
+                .expect("missing fake open failure command");
+            return Err(MediaError::DeviceLost("fake open failure".into()));
+        }
+        Ok(FakeCodec(self.trace.clone()))
     }
 }
 
@@ -68,19 +78,26 @@ struct Harness {
     decoder: AndroidVideoDecoder,
     trace: Receiver<Trace>,
     wake: UnixDatagram,
+    outputs: VecDeque<DecodeOutput>,
 }
 
 impl Harness {
     fn new() -> Self {
-        let (trace, read_trace) = mpsc::channel();
-        let mut decoder = AndroidVideoDecoder::with_factory(
-            FakeFactory(trace),
+        Self::with_config(
             AndroidDecoderConfig {
                 queue_depth: 4,
                 event_capacity: 8,
+                ..AndroidDecoderConfig::default()
             },
+            None,
         )
-        .expect("test decoder");
+    }
+
+    fn with_config(config: AndroidDecoderConfig, fail_open: Option<Receiver<()>>) -> Self {
+        let (trace, read_trace) = mpsc::channel();
+        let mut decoder =
+            AndroidVideoDecoder::with_factory(FakeFactory { trace, fail_open }, config)
+                .expect("test decoder");
         let (wake, signal) = UnixDatagram::pair().expect("wake pipe");
         signal.set_nonblocking(true).expect("nonblocking doorbell");
         decoder
@@ -89,21 +106,12 @@ impl Harness {
             })))
             .map_err(|_| "doorbell install refused")
             .unwrap();
-        decoder
-            .configure(&VideoFormat {
-                codec: VideoCodec::H264,
-                width: 64,
-                height: 64,
-                rate: Rational::new(30, 1),
-                color: ColorInfo::BT709,
-                pixel_format: PixelFormat::Nv12,
-                codec_config: Vec::new(),
-            })
-            .expect("configure");
+        decoder.configure(&test_format()).expect("configure");
         Self {
             decoder,
             trace: read_trace,
             wake,
+            outputs: VecDeque::new(),
         }
     }
 
@@ -121,16 +129,14 @@ impl Harness {
     }
 
     fn submit(&mut self, callback: &CallbackSink, index: u32, tag: u64) -> i64 {
+        self.submit_at(callback, index, tag, Instant::now())
+    }
+
+    fn submit_at(&mut self, callback: &CallbackSink, index: u32, tag: u64, at: Instant) -> i64 {
         callback.push(CodecEvent::Input(index));
-        let packet = EncodedPacket {
-            pts: Timestamp(-77_123),
-            dts: Timestamp(-90_217),
-            key: true,
-            data: MediaBuf::from_vec(vec![0, 0, 1, 0x65]),
-        };
         let mut out = Vec::new();
         self.decoder
-            .feed_tagged(packet, tag, &mut out)
+            .submit(test_packet(), Some(tag), at, &mut out)
             .expect("feed packet");
         assert!(out.is_empty());
         let Trace::Submitted(token) = self.trace("native packet submission") else {
@@ -143,10 +149,13 @@ impl Harness {
         let mut out = Vec::new();
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
+            if let Some(event) = self.outputs.pop_front() {
+                return event;
+            }
             let result = self.decoder.advance(&mut out);
-            if let Some(first) = out.pop() {
-                assert!(out.is_empty(), "expected a single new event");
-                return first;
+            self.outputs.extend(out.drain(..));
+            if let Some(event) = self.outputs.pop_front() {
+                return event;
             }
             result.expect("error must publish a failed output");
             let remaining = deadline.saturating_duration_since(Instant::now());
@@ -175,6 +184,27 @@ impl Harness {
     }
 }
 
+fn test_format() -> VideoFormat {
+    VideoFormat {
+        codec: VideoCodec::H264,
+        width: 64,
+        height: 64,
+        rate: Rational::new(30, 1),
+        color: ColorInfo::BT709,
+        pixel_format: PixelFormat::Nv12,
+        codec_config: Vec::new(),
+    }
+}
+
+fn test_packet() -> EncodedPacket {
+    EncodedPacket {
+        pts: Timestamp(-77_123),
+        dts: Timestamp(-90_217),
+        key: true,
+        data: MediaBuf::from_vec(vec![0, 0, 1, 0x65]),
+    }
+}
+
 fn output(callback: &CallbackSink, index: u32, token: i64) {
     callback.push(CodecEvent::Output {
         index,
@@ -194,6 +224,7 @@ fn repeated_pts_keep_distinct_tags_when_callbacks_reorder() {
     callback.push(CodecEvent::Format {
         width: 48,
         height: 40,
+        color: OutputColor::Yuv420,
     });
 
     output(&callback, 4, b);
@@ -220,7 +251,13 @@ fn repeated_pts_keep_distinct_tags_when_callbacks_reorder() {
 
 #[test]
 fn flush_discards_old_buffers_and_ignores_callbacks_and_leases_from_the_old_codec() {
-    let mut harness = Harness::new();
+    let mut harness = Harness::with_config(
+        AndroidDecoderConfig {
+            identity_history: 1,
+            ..AndroidDecoderConfig::default()
+        },
+        None,
+    );
     let old_callback = harness.started();
     let old_token = harness.submit(&old_callback, 0, 31);
     output(&old_callback, 4, old_token);
@@ -303,4 +340,446 @@ fn rejected_explicit_color_configuration_retries_without_color_keys() {
     .expect("fallback without explicit colors");
     assert_eq!(format, 7);
     assert_eq!(attempts, [true, false]);
+}
+
+#[test]
+fn depth_one_accepts_the_next_packet_before_the_first_picture() {
+    let (mut decoder, mut owner, trace) = stepped_decoder(
+        AndroidDecoderConfig {
+            queue_depth: 1,
+            ..AndroidDecoderConfig::default()
+        },
+        &test_format(),
+    );
+    let callback = opened_callback(&trace);
+    let mut out = Vec::new();
+    decoder
+        .feed_tagged(test_packet(), 1, &mut out)
+        .expect("accept first packet");
+    assert!(
+        !owner.step(),
+        "the owner stages input while no codec slot is available"
+    );
+    assert!(!decoder.probe().room);
+    let (second, error) = decoder
+        .feed_tagged(test_packet(), 2, &mut out)
+        .expect_err("the staged packet still occupies input capacity");
+    assert_eq!(error, MediaError::Busy);
+    callback.push(CodecEvent::Input(0));
+    assert!(owner.step(), "receive input index");
+    assert!(owner.step(), "native codec accepts the first packet");
+    assert!(matches!(trace.try_recv().unwrap(), Trace::Submitted(1)));
+    assert!(decoder.probe().room);
+    decoder
+        .feed_tagged(second, 2, &mut out)
+        .expect("accept the next packet before any picture");
+    assert!(out.is_empty());
+    drop(owner);
+}
+
+#[test]
+fn extra_pictures_are_discarded_without_retiring_another_packet() {
+    let mut harness = Harness::new();
+    let callback = harness.started();
+    let first = harness.submit(&callback, 0, 1);
+    let second = harness.submit(&callback, 1, 2);
+    output(&callback, 3, first);
+    let picture = harness.picture();
+    assert_eq!(picture.tag(), Some(1));
+    assert_eq!(harness.decoder.waits().pending_decodes, 1);
+
+    output(&callback, 4, first);
+    assert!(matches!(harness.output(), DecodeOutput::Corrupt(pts) if pts == picture.pts));
+    harness.release(4, PresentationRelease::Discard);
+    assert_eq!(harness.decoder.waits().pending_decodes, 1);
+
+    output(&callback, 5, second);
+    assert_eq!(harness.picture().tag(), Some(2));
+    assert_eq!(harness.decoder.waits().pending_decodes, 0);
+    drop(picture);
+    harness.decoder.shutdown();
+}
+
+#[test]
+fn waiting_time_tracks_the_oldest_unretired_submission_in_either_output_order() {
+    for oldest_first in [true, false] {
+        let mut harness = Harness::new();
+        let callback = harness.started();
+        let early = Instant::now();
+        let late = early + Duration::from_millis(1);
+        let a = harness.submit_at(&callback, 0, 1, early);
+        let b = harness.submit_at(&callback, 1, 2, late);
+        assert_eq!(harness.decoder.waits().decode_submitted_at, Some(early));
+
+        let (first, remaining, remaining_at) = if oldest_first {
+            (a, b, late)
+        } else {
+            (b, a, early)
+        };
+        output(&callback, 3, first);
+        drop(harness.picture());
+        assert_eq!(
+            harness.decoder.waits().decode_submitted_at,
+            Some(remaining_at)
+        );
+        output(&callback, 4, remaining);
+        drop(harness.picture());
+        assert_eq!(harness.decoder.waits().decode_submitted_at, None);
+        harness.decoder.shutdown();
+    }
+}
+
+#[test]
+fn failed_open_returns_accepted_buffers_to_their_pool() {
+    let (fail, gate) = mpsc::channel();
+    let mut harness = Harness::with_config(AndroidDecoderConfig::default(), Some(gate));
+    let _callback = harness.started();
+    let pool = MediaBufPool::new(1, 64).expect("pooled packet");
+    let mut data = pool.acquire();
+    data.as_mut_vec().extend_from_slice(&[0, 0, 1, 0x65]);
+    let allocation = data.as_slice().as_ptr();
+    harness
+        .decoder
+        .feed(
+            EncodedPacket {
+                data,
+                ..test_packet()
+            },
+            &mut Vec::new(),
+        )
+        .expect("accept before failed configuration");
+    fail.send(()).expect("trigger fake open failure");
+
+    assert!(matches!(
+        harness.output(),
+        DecodeOutput::Failed(MediaError::DeviceLost(_))
+    ));
+    assert_eq!(harness.decoder.waits().pending_decodes, 0);
+    let returned = pool.acquire();
+    assert_eq!(returned.as_slice().as_ptr(), allocation);
+    harness.decoder.shutdown();
+}
+
+#[test]
+fn incompatible_opaque_output_formats_fail_without_changing_a_valid_configuration() {
+    let mut harness = Harness::new();
+    let callback = harness.started();
+    let rejected = VideoFormat {
+        pixel_format: PixelFormat::Bgra8,
+        ..test_format()
+    };
+    assert!(matches!(
+        harness.decoder.configure(&rejected),
+        Err(MediaError::Unsupported(_))
+    ));
+    let token = harness.submit(&callback, 0, 4);
+    callback.push(CodecEvent::Format {
+        width: 48,
+        height: 40,
+        color: OutputColor::Opaque,
+    });
+    output(&callback, 3, token);
+    let picture = harness.picture();
+    assert_eq!(
+        (picture.surface.layout.width, picture.surface.layout.height),
+        (48, 40)
+    );
+    drop(picture);
+    harness.release(3, PresentationRelease::Discard);
+
+    for (iteration, color) in [OutputColor::P010, OutputColor::Unsupported(15)]
+        .into_iter()
+        .enumerate()
+    {
+        let callback = if iteration == 0 {
+            callback.clone()
+        } else {
+            harness.decoder.flush();
+            harness.started()
+        };
+        callback.push(CodecEvent::Format {
+            width: 48,
+            height: 40,
+            color,
+        });
+        assert!(matches!(
+            harness.output(),
+            DecodeOutput::Failed(MediaError::Unsupported(_))
+        ));
+        assert!(matches!(
+            harness.trace("incompatible codec unregister"),
+            Trace::Unregistered
+        ));
+    }
+    harness.decoder.shutdown();
+}
+
+fn stepped_decoder(
+    config: AndroidDecoderConfig,
+    format: &VideoFormat,
+) -> (AndroidVideoDecoder, Owner<FakeFactory>, Receiver<Trace>) {
+    let (trace, observer) = mpsc::channel();
+    let (mut decoder, open_owner) = AndroidVideoDecoder::prepare(
+        FakeFactory {
+            trace,
+            fail_open: None,
+        },
+        config,
+    )
+    .expect("prepare fake decoder");
+    decoder.configure(format).expect("configure fake decoder");
+    let mut owner = open_owner();
+    assert!(owner.step(), "activate the initial configuration");
+    assert!(owner.step(), "publish the initial configuration");
+    (decoder, owner, observer)
+}
+
+fn opened_callback(trace: &Receiver<Trace>) -> Arc<CallbackSink> {
+    let Trace::Started(callback) = trace.try_recv().expect("codec opened") else {
+        panic!("expected codec open");
+    };
+    callback
+}
+
+#[test]
+fn stale_input_room_wakes_after_the_new_configuration_was_already_observed() {
+    let (mut decoder, mut owner, trace) = stepped_decoder(
+        AndroidDecoderConfig {
+            queue_depth: 1,
+            ..AndroidDecoderConfig::default()
+        },
+        &test_format(),
+    );
+    opened_callback(&trace);
+    let mut out = Vec::new();
+
+    decoder
+        .feed(test_packet(), &mut out)
+        .expect("fill queue with an old packet");
+    decoder.flush();
+    assert!(owner.step(), "replace the codec");
+    assert!(owner.step(), "publish the new configuration");
+    decoder
+        .advance(&mut out)
+        .expect("observe new configuration");
+    assert!(!decoder.probe().room);
+    assert!(!decoder.probe().hardware_ready);
+    assert!(owner.step(), "remove the stale packet");
+    assert!(decoder.probe().room);
+    assert!(decoder.probe().hardware_ready);
+    decoder
+        .feed(test_packet(), &mut out)
+        .expect("submit into recovered room");
+    drop(owner);
+}
+
+fn step_output(
+    decoder: &mut AndroidVideoDecoder,
+    owner: &mut Owner<FakeFactory>,
+    trace: &Receiver<Trace>,
+    callback: &CallbackSink,
+    tag: u64,
+    output_index: u32,
+    out: &mut Vec<DecodeOutput>,
+) {
+    decoder
+        .feed_tagged(test_packet(), tag, out)
+        .expect("stage packet");
+    callback.push(CodecEvent::Input(0));
+    assert!(owner.step(), "take input callback");
+    assert!(owner.step(), "queue compressed input");
+    let Trace::Submitted(token) = trace.try_recv().expect("packet submitted") else {
+        panic!("expected native submission");
+    };
+    output(callback, output_index, token);
+    assert!(owner.step(), "consume output callback");
+}
+
+#[test]
+fn full_presentation_leases_defer_output_until_release_and_flush_discards_deferred_output() {
+    let (mut decoder, mut owner, trace) = stepped_decoder(
+        AndroidDecoderConfig {
+            event_capacity: 1,
+            ..AndroidDecoderConfig::default()
+        },
+        &test_format(),
+    );
+    let callback = opened_callback(&trace);
+    let mut out = Vec::new();
+
+    step_output(&mut decoder, &mut owner, &trace, &callback, 1, 4, &mut out);
+    assert!(owner.step(), "publish the first picture");
+    decoder.advance(&mut out).expect("read the first picture");
+    let Some(DecodeOutput::Picture(first)) = out.pop() else {
+        panic!("first picture")
+    };
+    assert_eq!(first.tag(), Some(1));
+    assert_eq!(decoder.available_surface_slots(), 0);
+
+    step_output(&mut decoder, &mut owner, &trace, &callback, 2, 5, &mut out);
+    decoder
+        .advance(&mut out)
+        .expect("deferred lease is not an error");
+    assert!(out.is_empty());
+    drop(first);
+    assert!(owner.step(), "release held index 4");
+    assert!(matches!(
+        trace.try_recv().unwrap(),
+        Trace::Released(4, PresentationRelease::Discard)
+    ));
+    assert!(owner.step(), "take the deferred index 5");
+    assert!(owner.step(), "publish the deferred picture");
+    decoder
+        .advance(&mut out)
+        .expect("read the deferred picture");
+    let Some(DecodeOutput::Picture(second)) = out.pop() else {
+        panic!("second picture")
+    };
+    assert_eq!(second.tag(), Some(2));
+
+    step_output(&mut decoder, &mut owner, &trace, &callback, 3, 6, &mut out);
+    decoder.flush();
+    assert!(owner.step(), "flush held and deferred pictures");
+    assert!(matches!(trace.try_recv().unwrap(), Trace::Unregistered));
+    let mut discarded = [0, 0];
+    for slot in &mut discarded {
+        let Trace::Released(index, PresentationRelease::Discard) = trace.try_recv().unwrap() else {
+            panic!("retire old output");
+        };
+        *slot = index;
+    }
+    discarded.sort_unstable();
+    assert_eq!(discarded, [5, 6]);
+    opened_callback(&trace);
+    drop(second);
+    assert!(trace.try_recv().is_err());
+    drop(owner);
+}
+
+#[test]
+fn a_first_or_extra_picture_outside_history_is_released_and_reported_as_failure() {
+    for delivered in [false, true] {
+        let mut harness = Harness::with_config(
+            AndroidDecoderConfig {
+                identity_history: 1,
+                ..AndroidDecoderConfig::default()
+            },
+            None,
+        );
+        let callback = harness.started();
+        let old = harness.submit(&callback, 0, 31);
+        if delivered {
+            output(&callback, 4, old);
+            assert_eq!(harness.picture().tag(), Some(31));
+            harness.release(4, PresentationRelease::Discard);
+        }
+
+        let fresh = harness.submit(&callback, 0, 32);
+        assert_ne!(old, fresh);
+        output(&callback, 4, old);
+        assert!(matches!(
+            harness.output(),
+            DecodeOutput::Failed(MediaError::DeviceLost(message))
+                if message.contains("outside the retained history")
+        ));
+        harness.release(4, PresentationRelease::Discard);
+        assert_eq!(harness.decoder.waits().pending_decodes, 0);
+        harness.decoder.shutdown();
+    }
+}
+
+#[test]
+fn silent_av1_packets_age_out_without_corruption_or_admission_stalls() {
+    let history = 2;
+    let format = VideoFormat {
+        codec: VideoCodec::Av1,
+        ..test_format()
+    };
+    let (mut decoder, mut owner, trace) = stepped_decoder(
+        AndroidDecoderConfig {
+            queue_depth: 1,
+            identity_history: history,
+            ..AndroidDecoderConfig::default()
+        },
+        &format,
+    );
+    let callback = opened_callback(&trace);
+    let base = Instant::now();
+    let mut out = Vec::new();
+
+    for offset in 0..32 {
+        let data = MediaBuf::from_slice(&[0x12, 0x00]);
+        let at = base + Duration::from_millis(offset);
+        decoder
+            .submit(
+                EncodedPacket {
+                    data,
+                    ..test_packet()
+                },
+                Some(offset),
+                at,
+                &mut out,
+            )
+            .expect("accept a metadata packet");
+        callback.push(CodecEvent::Input(0));
+        assert!(owner.step(), "accept native input slot");
+        assert!(owner.step(), "codec consumes metadata");
+        assert!(matches!(trace.try_recv().unwrap(), Trace::Submitted(_)));
+        if offset >= history as u64 {
+            assert!(owner.step(), "publish silent history expiration");
+        }
+        decoder.advance(&mut out).expect("retire aged metadata");
+        assert!(out.is_empty(), "silence does not establish corruption");
+        assert_eq!(
+            decoder.waits().pending_decodes,
+            (offset as usize + 1).min(history)
+        );
+        assert_eq!(
+            decoder.waits().decode_submitted_at,
+            Some(base + Duration::from_millis((offset + 1).saturating_sub(history as u64)))
+        );
+    }
+
+    decoder.end_of_stream(&mut out).expect("queue EOS");
+    callback.push(CodecEvent::Input(0));
+    assert!(owner.step(), "receive EOS input slot");
+    assert!(owner.step(), "submit EOS");
+    assert!(matches!(trace.try_recv().unwrap(), Trace::Submitted(0)));
+    callback.push(CodecEvent::Output {
+        index: 4,
+        token: 0,
+        picture: false,
+        eos: true,
+    });
+    assert!(owner.step(), "receive EOS");
+    assert!(owner.step(), "publish EOS");
+    decoder.advance(&mut out).expect("drain");
+    assert!(matches!(out.as_slice(), [DecodeOutput::EndOfStream]));
+    assert_eq!(decoder.waits().pending_decodes, 0);
+    assert_eq!(decoder.waits().decode_submitted_at, None);
+    drop(owner);
+}
+
+#[test]
+fn picture_identity_survives_sustained_delivery_across_history_revolutions() {
+    let mut harness = Harness::with_config(
+        AndroidDecoderConfig {
+            queue_depth: 1,
+            identity_history: 2,
+            ..AndroidDecoderConfig::default()
+        },
+        None,
+    );
+    let callback = harness.started();
+    for tag in 1..33 {
+        let token = harness.submit(&callback, 0, tag);
+        output(&callback, 4, token);
+        let picture = harness.picture();
+        assert_eq!(picture.pts, test_packet().pts);
+        assert_eq!(picture.tag(), Some(tag));
+        assert_eq!(harness.decoder.waits().pending_decodes, 0);
+        drop(picture);
+        harness.release(4, PresentationRelease::Discard);
+    }
+    harness.decoder.shutdown();
 }
