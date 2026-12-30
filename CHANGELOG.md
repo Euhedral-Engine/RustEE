@@ -149,6 +149,7 @@ Compact index of RustEE changes, newest first. Scan [Breaking Changes](#breaking
 
 | Date | Crates | Label | Upgrade Impact | Summary | Details |
 |---|---|---|---|---|---|
+| 2026-12-29 | core | `fix` | Behavior | Continue executor recovery if dropping a caught panic payload panics | [Details](docs/changelog/2026-12.md#document-executor-recovery-after-finalizer-panics-euhedral-core-2026-12-29) |
 | 2026-12-29 | core | `docs` | None | Clarify source attachment from any thread | [Details](docs/changelog/2026-12.md#clarify-lattice-source-attachment-euhedral-core-2026-12-29) |
 | 2026-12-29 | data-structures | `docs` | None | Explain zero size when the sampled tail lags the head | [Details](docs/changelog/2026-12.md#clarify-the-queue-size-sample-euhedral-data-structures-2026-12-29) |
 | 2026-12-29 | media | `behavior` | Behavior | Copy encoded bitstreams directly into caller-owned storage | [Details](docs/changelog/2026-12.md#copy-encoded-bitstreams-directly-into-caller-owned-storage-euhedral-media-2026-12-29) |
