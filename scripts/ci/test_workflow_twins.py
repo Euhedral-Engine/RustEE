@@ -1243,10 +1243,11 @@ class Gitea(unittest.TestCase):
                     with open(os.path.join(scripts, "probes.py"), "w") as f:
                         f.write(
                             "import os, pathlib, sys\n"
-                            "assert sys.argv[1] == '--jobs' and 1 <= int(sys.argv[2]) <= 7\n"
-                            "assert os.environ['CARGO_BUILD_JOBS'] == sys.argv[2]\n"
                             f"with open({gate!r}, 'w') as channel:\n"
                             "    channel.write('started')\n"
+                            "jobs = str(max(1, min(7, len(os.sched_getaffinity(0)) - 1)))\n"
+                            "assert sys.argv[1:] == ['--jobs', jobs], sys.argv[1:]\n"
+                            "assert os.environ['CARGO_BUILD_JOBS'] == jobs\n"
                             f"pathlib.Path({done!r}).touch()\n"
                             "print('probes completed')\n"
                             f"sys.exit({probe_status})\n"
