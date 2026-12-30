@@ -1786,23 +1786,32 @@ fn close_gracefully_waits_for_cached_ordered_frames_before_closing() {
         return;
     }
 
-    struct PanickingPayload;
+    #[derive(Debug, PartialEq, Eq)]
+    enum Event {
+        Execute(u64),
+        FinalizerEntered,
+        PayloadDropped,
+    }
+
+    struct PanickingPayload(Arc<Mutex<Vec<Event>>>);
 
     impl Drop for PanickingPayload {
         fn drop(&mut self) {
+            self.0.lock().unwrap().push(Event::PayloadDropped);
             panic!("ordered finalizer payload panicked during drop");
         }
     }
 
     struct OrderedStepFrame {
         step: u64,
-        order: Arc<Mutex<Vec<u64>>>,
+        order: Arc<Mutex<Vec<Event>>>,
         entered: Option<mpsc::Sender<()>>,
         release: Option<mpsc::Receiver<()>>,
         done: Option<mpsc::Sender<()>>,
     }
     impl Frame for OrderedStepFrame {
         fn execute(&mut self, _header: &mut FrameHeader) -> Result<(), FrameError> {
+            self.order.lock().unwrap().push(Event::Execute(self.step));
             if let Some(entered) = &self.entered {
                 let _ = entered.send(());
             }
@@ -1816,9 +1825,9 @@ fn close_gracefully_waits_for_cached_ordered_frames_before_closing() {
         }
 
         fn do_finally(frame: crate::frames::TypedFrame<Self>) {
-            frame.order.lock().unwrap().push(frame.step);
             if frame.step == 2 {
-                std::panic::panic_any(PanickingPayload);
+                frame.order.lock().unwrap().push(Event::FinalizerEntered);
+                std::panic::panic_any(PanickingPayload(Arc::clone(&frame.order)));
             }
         }
     }
@@ -1904,7 +1913,16 @@ fn close_gracefully_waits_for_cached_ordered_frames_before_closing() {
         "graceful close after cached ordered frames",
     );
     cleanup.lattice.take();
-    assert_eq!(*order.lock().unwrap(), [1, 2, 3]);
+    assert_eq!(
+        *order.lock().unwrap(),
+        [
+            Event::Execute(1),
+            Event::Execute(2),
+            Event::FinalizerEntered,
+            Event::PayloadDropped,
+            Event::Execute(3),
+        ],
+    );
     assert!(closing.is_finished());
     assert!(lattice.is_drained());
     sink.complete_gracefully();
