@@ -35,7 +35,8 @@ pub trait AbstractExecutor: Sized + Send + Sync + 'static {
     /// - a frame whose execution fails, or panics, finishes with
     ///   [`do_finally_with_error`](FrameBox::do_finally_with_error).
     ///
-    /// A finalizer that panics is logged; the frame it held is gone.
+    /// An unwinding panic in either finalizer is caught and logged. The hook consumes the frame,
+    /// and any remaining cleanup in the hook is skipped.
     ///
     /// On a lattice worker with metrics, `execute` is timed into the worker's
     /// `.execution.serviceTime` summary ([`time_execute`]); the finalizer is not. An executor that
@@ -208,7 +209,8 @@ fn finalize(finalizer: impl FnOnce()) {
 #[cold]
 #[inline(never)]
 fn log_finalizer_panic(panic: Box<dyn Any + Send>) {
-    log::error!("Frame finalizer panicked: {}", panic_failure(panic));
+    let failure = panic_failure(panic);
+    log::error!("Frame finalizer panicked: {failure}");
 }
 
 /// Runs `step`, a source's completion work that calls user code (a receiver's `on_complete` or a completion
@@ -222,7 +224,8 @@ pub fn contain_completion_panic(step: impl FnOnce()) {
 #[cold]
 #[inline(never)]
 fn log_completion_panic(panic: Box<dyn Any + Send>) {
-    log::error!("Source completion panicked: {}", panic_failure(panic));
+    let failure = panic_failure(panic);
+    log::error!("Source completion panicked: {failure}");
 }
 
 #[cold]
@@ -232,7 +235,13 @@ fn panic_failure(panic: Box<dyn Any + Send>) -> Failure {
         Ok(message) => *message,
         Err(panic) => match panic.downcast::<&'static str>() {
             Ok(message) => (*message).to_owned(),
-            Err(_) => "frame panicked".to_owned(),
+            Err(payload) => {
+                if let Err(secondary) = catch_unwind(AssertUnwindSafe(|| drop(payload))) {
+                    // A secondary panic payload may also panic during drop.
+                    std::mem::forget(secondary);
+                }
+                "frame panicked".to_owned()
+            }
         },
     };
     message.into()
