@@ -1,10 +1,21 @@
-//! A frame offered while the sink ends is run or handed back untouched. Each test forces one interleaving on one
-//! thread: the offer's closure runs what a worker does between the offer's entry and its push.
+//! Forced interleavings of queue operations on a single thread.
 
 use super::*;
 
+thread_local! {
+    static CLOSE_BEFORE_BANKING: std::cell::Cell<Option<Arc<QueueSource>>> =
+        const { std::cell::Cell::new(None) };
+}
+
+pub(super) fn before_banking() {
+    if let Some(source) = CLOSE_BEFORE_BANKING.take() {
+        source.close();
+    }
+}
+
 mod tests {
     use super::*;
+    use crate::flow_control::testing::frame;
     use crate::flow_control::testing::{
         Fates, LifecycleCounts, LifecycleFrame, TestReceiver, Tracked,
     };
@@ -16,6 +27,78 @@ mod tests {
         let receiver = TestReceiver::new();
         sink.delegate().add_downstream(receiver.clone());
         (sink, receiver)
+    }
+
+    #[test]
+    fn close_forgets_demand_even_when_a_request_banks_it_after_the_reset() {
+        let (sink, receiver) = attached();
+        CLOSE_BEFORE_BANKING.set(Some(sink.source.clone()));
+        sink.delegate().request(3);
+        assert!(receiver.is_completed());
+        assert_eq!(sink.demand(), 0);
+    }
+
+    #[test]
+    fn close_preserves_only_queued_entries_across_repeated_refusals() {
+        let (sink, _) = attached();
+        assert!(sink.offer(frame(1)).is_ok());
+        sink.complete();
+        assert_eq!(sink.offer(frame(2)).unwrap_err().header().id_hash(), 2);
+        assert_eq!(
+            sink.offer_to(0, frame(3)).unwrap_err().header().id_hash(),
+            3
+        );
+        assert_eq!(sink.source.entries.count(), 1);
+        sink.clear();
+        assert_eq!(sink.source.entries.count(), 0);
+        assert!(sink.offer_seeded(0, frame(4)).is_err());
+        assert!(sink.source.entries.is_closed());
+        assert_eq!(sink.source.entries.count(), 0);
+    }
+
+    #[test]
+    fn a_stop_leaves_the_matching_partition_and_serves_the_next() {
+        let sink = QueueIngestSink::with_partitions(NonZeroUsize::new(2).unwrap());
+        let source = sink.delegate();
+        source.clone().add_downstream(TestReceiver::new());
+        assert!(sink.offer_to(0, frame(1)).is_ok());
+        assert!(sink.offer_to(1, frame(2)).is_ok());
+        let mut ids = Vec::new();
+        assert_eq!(
+            source.pull(
+                &mut |f| ids.push(f.header().id_hash()),
+                &mut |f| f.header().id_hash() == 1,
+                2
+            ),
+            1
+        );
+        assert_eq!(ids, [2]);
+        assert_eq!(
+            source.pull(&mut |f| ids.push(f.header().id_hash()), &mut |_| false, 2),
+            1
+        );
+        assert_eq!(ids, [2, 1]);
+    }
+
+    #[test]
+    fn close_allows_the_checked_handoff_and_stops_the_next() {
+        let (sink, _) = attached();
+        assert!(sink.offer(frame(1)).is_ok());
+        assert!(sink.offer(frame(2)).is_ok());
+        let mut ids = Vec::new();
+        assert_eq!(
+            sink.delegate().pull(
+                &mut |f| ids.push(f.header().id_hash()),
+                &mut |_| {
+                    sink.complete();
+                    false
+                },
+                2
+            ),
+            1
+        );
+        assert_eq!(ids, [1]);
+        assert_eq!(sink.size(), 1);
     }
 
     #[test]

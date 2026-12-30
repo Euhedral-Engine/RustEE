@@ -36,7 +36,9 @@ filegroup(
 rust_library(
     name = "euhedral_hashing",
     compile_data = [
+        "//euhedral-core:verus-files.toml",
         "//euhedral-data-structures:verus-files.toml",
+        "//euhedral-ingest-proofs:verus-files.toml",
         "//euhedral-weak-memory:verus-files.toml",
     ] + glob(
         [
@@ -97,7 +99,9 @@ rust_doc_test(
 rust_test(
     name = "hasher_api_test",
     compile_data = [
+        "//euhedral-core:verus-files.toml",
         "//euhedral-data-structures:verus-files.toml",
+        "//euhedral-ingest-proofs:verus-files.toml",
         "//euhedral-weak-memory:verus-files.toml",
     ] + glob(
         [
@@ -129,7 +133,9 @@ rust_test(
 rust_test(
     name = "hasher_api_vector_test",
     compile_data = [
+        "//euhedral-core:verus-files.toml",
         "//euhedral-data-structures:verus-files.toml",
+        "//euhedral-ingest-proofs:verus-files.toml",
         "//euhedral-weak-memory:verus-files.toml",
     ] + glob(
         [
@@ -161,7 +167,9 @@ rust_test(
 rust_test(
     name = "layering_test",
     compile_data = [
+        "//euhedral-core:verus-files.toml",
         "//euhedral-data-structures:verus-files.toml",
+        "//euhedral-ingest-proofs:verus-files.toml",
         "//euhedral-weak-memory:verus-files.toml",
     ] + glob(
         [
@@ -195,7 +203,9 @@ rust_test(
 rust_test(
     name = "primitives_public_api_test",
     compile_data = [
+        "//euhedral-core:verus-files.toml",
         "//euhedral-data-structures:verus-files.toml",
+        "//euhedral-ingest-proofs:verus-files.toml",
         "//euhedral-weak-memory:verus-files.toml",
     ] + glob(
         [
@@ -227,7 +237,9 @@ rust_test(
 rust_test(
     name = "toolchain_pin_test",
     compile_data = [
+        "//euhedral-core:verus-files.toml",
         "//euhedral-data-structures:verus-files.toml",
+        "//euhedral-ingest-proofs:verus-files.toml",
         "//euhedral-weak-memory:verus-files.toml",
     ] + glob(
         [
@@ -265,7 +277,9 @@ rust_test(
 rust_test(
     name = "verus_trust_test",
     compile_data = [
+        "//euhedral-core:verus-files.toml",
         "//euhedral-data-structures:verus-files.toml",
+        "//euhedral-ingest-proofs:verus-files.toml",
         "//euhedral-weak-memory:verus-files.toml",
     ] + glob(
         [
