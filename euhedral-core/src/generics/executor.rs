@@ -4,6 +4,7 @@ use crate::frames::{Failure, FrameBox, FrameError};
 use crate::impls::DefaultExecutor;
 use crate::metrics::time_execute;
 use std::any::{Any, TypeId};
+use std::mem::forget;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 
@@ -238,7 +239,7 @@ fn panic_failure(panic: Box<dyn Any + Send>) -> Failure {
             Err(payload) => {
                 if let Err(secondary) = catch_unwind(AssertUnwindSafe(|| drop(payload))) {
                     // A secondary panic payload may also panic during drop.
-                    std::mem::forget(secondary);
+                    forget(secondary);
                 }
                 "frame panicked".to_owned()
             }
