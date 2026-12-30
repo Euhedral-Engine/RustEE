@@ -46,4 +46,4 @@ REAL_CARGO="$(command -v cargo)" CARGO="$PWD/scripts/verus/route_vir.py" VIR_OUT
 /usr/bin/python3 -I scripts/verus/check_verified.py verify.log "${expected[@]}"
 log="${package//-/_}/crate.vir"
 test -s "vir/$log"
-tar --mtime=@0 --owner=0 --group=0 -C vir -cf - "$log" | zstd -q -1 >"$archive"
+tar --mtime=@0 --owner=0 --group=0 -cf - verify.log -C vir "$log" | zstd -q -1 >"$archive"

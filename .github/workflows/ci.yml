@@ -399,6 +399,9 @@ jobs:
   # each crate's VIR from that build. Separate probes exercise the weak-memory rules.
   verus:
     needs: changes
+    strategy:
+      matrix:
+        root: [weak, structures, core]
     if: needs.changes.outputs.proofs == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 60
@@ -435,7 +438,9 @@ jobs:
           echo "$dir/verus-x86-linux" >> "$GITHUB_PATH"
 
       - name: Verify release proofs with Bazel
-        run: /usr/bin/python3 -I scripts/verus/measure_step.py release /usr/bin/bash scripts/verus/release.sh
+        env:
+          PROOF_ROOT: ${{ matrix.root }}
+        run: /usr/bin/python3 -I scripts/verus/measure_step.py release /usr/bin/bash scripts/verus/release.sh "$PROOF_ROOT"
 
       - name: Stop the proof server
         if: always()
@@ -448,12 +453,13 @@ jobs:
       # The audit checks every proven source definition against its VIR. Probes in their own workspace check the
       # weak-memory rules while the audit reads the release logs.
       - name: Check release VIR and run the must-fail probes
-        if: needs.changes.outputs.any == 'true'
-        run: /usr/bin/python3 -I scripts/verus/measure_step.py post-verify /usr/bin/python3 -I scripts/verus/post_checks.py "$RUNNER_TEMP/verus-out/vir"
+        env:
+          PROOF_ROOT: ${{ matrix.root }}
+        run: /usr/bin/python3 -I scripts/verus/measure_step.py post-verify /usr/bin/python3 -I scripts/verus/post_checks.py "$RUNNER_TEMP/verus-out/vir" "$PROOF_ROOT"
 
       # Every type that can hold a permission or a view is classified, so a new one cannot become objective unseen.
       - name: Audit the Objective classification
-        if: needs.changes.outputs.any == 'true'
+        if: matrix.root == 'weak'
         run: /usr/bin/python3 -I scripts/verus/measure_step.py objective /usr/bin/python3 -I scripts/verus/objective_audit.py
 
       - name: Cancel the run (github)

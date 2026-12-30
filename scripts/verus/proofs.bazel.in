@@ -17,14 +17,14 @@ genrule(
 
 genrule(
     name = "structures",
-    srcs = COMMON + ["structures.tar", ":weak"],
+    srcs = COMMON + ["structures.tar"],
     outs = ["structures.vir.zst"],
     cmd = "bash verify.sh structures $@",
 )
 
 genrule(
     name = "core",
-    srcs = COMMON + ["structures.tar", "core.tar", ":structures"],
+    srcs = COMMON + ["structures.tar", "core.tar"],
     outs = ["core.vir.zst"],
     cmd = "bash verify.sh core $@",
 )

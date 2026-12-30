@@ -441,12 +441,14 @@ diagnostics about automatic quantifier trigger selection. A run that only compil
 nothing, so the exit status alone proves nothing. The proof actions use the Rust toolchain binaries directly so shell
 wrappers cannot drop the environment variables that tell Verus which crates to check.
 
-Bazel verifies vstd and weak memory first, then data structures, then
-the ingest proof crate. Its mounted production sources must appear in
-the core file list and supply checked bodies at their production paths. Each dependent action builds the imported specifications from the
-same locked sources and focuses verification on its own crate. All three
-produce compressed VIR for the source audit, which runs on cache hits too.
-A change under ingest leaves the lower action reusable. The actions use
+Three required jobs verify weak memory with vstd, data structures and
+the ingest proof crate independently. Mounted ingest sources must appear
+in the core file list and supply checked bodies at their production paths.
+Each Bazel action includes the locked sources of its dependencies and
+builds their specifications. Each job checks the verification counts and
+audits its compressed VIR even on cache hits. The weak-memory job also
+runs the probes and Objective audit. Ingest edits leave both lower
+actions reusable. The actions use
 fresh target directories, offline vendored sources, the pinned Verus
 bundle and a digest of the Rust toolchain. Gitea pull requests can read
 the protected cache. Main builds publish results for later pull requests.

@@ -1,6 +1,11 @@
 #!/usr/bin/bash
 # Stage one Bazel package without the generated Cargo BUILD package boundaries.
 set -euo pipefail
+layer=$1
+case $layer in
+    weak|structures|core) ;;
+    *) echo "Unknown proof layer: $layer" >&2; exit 1 ;;
+esac
 work=$RUNNER_TEMP/verus-out
 mkdir "$work"
 cp .bazelversion "$work"
@@ -34,8 +39,6 @@ sysroot=$(rustc --print sysroot)
 ) >"$work/toolchain.sha256"
 cd "$work"
 bazel build --local_resources=memory=22937 --action_env=RUSTUP_HOME --action_env=RUSTUP_TOOLCHAIN \
-    --action_env=PATH="$sysroot/bin:/usr/bin:/bin" //:weak //:structures //:core
+    --action_env=PATH="$sysroot/bin:/usr/bin:/bin" "//:$layer"
 mkdir vir
-for layer in weak structures core; do
-    zstd -dc "bazel-bin/$layer.vir.zst" | tar -C vir -xf -
-done
+zstd -dc "bazel-bin/$layer.vir.zst" | tar -C vir -xf -

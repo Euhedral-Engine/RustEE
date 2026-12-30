@@ -922,7 +922,7 @@ class Gitea(unittest.TestCase):
             "device-bazel": {"needs", "if", "runs-on", "defaults", "env", "steps"},
             "miri-build": {"needs", "if", "runs-on", "env", "steps"},
             "miri": {"name", "needs", "if", "strategy", "runs-on", "env", "steps"},
-            "verus": {"needs", "if", "runs-on", "defaults", "env", "steps"},
+            "verus": {"needs", "if", "strategy", "runs-on", "defaults", "env", "steps"},
             "windows-bazel": {"needs", "if", "runs-on", "defaults", "steps"},
             "ci-ok": {"needs", "if", "runs-on", "env", "steps"},
         }
@@ -1161,16 +1161,20 @@ class Gitea(unittest.TestCase):
         for doc in (GITEA, GITHUB):
             self.assertEqual(doc["jobs"]["verus"]["if"], "needs.changes.outputs.proofs == 'true'")
             self.assertIn("steps.affected.outputs.euhedral_core", doc["jobs"]["changes"]["outputs"]["proofs"])
+            self.assertEqual(doc["jobs"]["verus"]["strategy"], {"matrix": {"root": ["weak", "structures", "core"]}})
             commands = [step.get("run") for step in steps(doc, "verus")]
-            self.assertIn("/usr/bin/python3 -I scripts/verus/measure_step.py release /usr/bin/bash scripts/verus/release.sh",
+            self.assertIn('/usr/bin/python3 -I scripts/verus/measure_step.py release /usr/bin/bash scripts/verus/release.sh "$PROOF_ROOT"',
                           commands)
             self.assertIn(
                 '/usr/bin/python3 -I scripts/verus/measure_step.py post-verify '
-                '/usr/bin/python3 -I scripts/verus/post_checks.py "$RUNNER_TEMP/verus-out/vir"', commands)
+                '/usr/bin/python3 -I scripts/verus/post_checks.py "$RUNNER_TEMP/verus-out/vir" "$PROOF_ROOT"', commands)
             self.assertIn("verus", doc["jobs"]["ci-ok"]["needs"])
-            for check in ("post_checks.py", "objective_audit.py"):
+            for check in ("release.sh", "post_checks.py"):
                 step, = [step for step in steps(doc, "verus") if check in step.get("run", "")]
-                self.assertEqual(step.get("if"), "needs.changes.outputs.any == 'true'")
+                self.assertNotIn("if", step)
+                self.assertEqual(step["env"], {"PROOF_ROOT": "${{ matrix.root }}"})
+            objective, = [s for s in steps(doc, "verus") if "objective_audit.py" in s.get("run", "")]
+            self.assertEqual(objective["if"], "matrix.root == 'weak'")
         self.assertEqual(steps(GITEA, "verus")[0]["run"], "cp -a /checkout/. .")
         self.assertFalse(any("uses" in step for step in steps(GITEA, "verus")))
 
@@ -1238,6 +1242,20 @@ class Gitea(unittest.TestCase):
                         for crate in expected_crates:
                             self.assertIn(f"{crate} (1, 0)", result.stdout)
 
+    def test_verus_dependent_jobs_propagate_their_audit_without_repeating_probes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            for name in ("measure_step.py", "post_checks.py"):
+                shutil.copy(os.path.join(ROOT, "scripts", "verus", name), directory)
+            with open(os.path.join(directory, "vir_trust.py"), "w") as audit:
+                audit.write("import sys\nassert sys.argv[1] == 'vir'\n"
+                            "sys.exit({'structures': 42, 'core': 73}[sys.argv[2]])\n")
+            for root, status in (("structures", 42), ("core", 73)):
+                result = subprocess.run(["/usr/bin/python3", "-I", "post_checks.py", "vir", root],
+                                        cwd=directory, capture_output=True, text=True)
+                self.assertEqual(result.returncode, status, result.stderr)
+                self.assertIn("verus-metrics step=vir-trust", result.stderr)
+                self.assertNotIn("verus-metrics step=probes", result.stdout + result.stderr)
+
     def test_verus_post_checks_overlap_and_report_in_order(self):
         for doc in (GITEA, GITHUB):
             command, = [s["run"] for s in steps(doc, "verus") if "scripts/verus/post_checks.py" in s.get("run", "")]
@@ -1253,7 +1271,7 @@ class Gitea(unittest.TestCase):
                     with open(os.path.join(scripts, "vir_trust.py"), "w") as f:
                         f.write(
                             "import sys\n"
-                            f"assert sys.argv[1:] == [{os.path.join(directory, 'verus-out', 'vir')!r}]\n"
+                            f"assert sys.argv[1:] == [{os.path.join(directory, 'verus-out', 'vir')!r}, 'weak']\n"
                             f"with open({gate!r}) as channel:\n"
                             "    assert channel.read() == 'started'\n"
                             "print('audit completed')\n"
@@ -1274,7 +1292,7 @@ class Gitea(unittest.TestCase):
                     with subprocess.Popen(
                         ["/usr/bin/bash", "-eo", "pipefail", "-c", command],
                         cwd=directory,
-                        env=os.environ | {"RUNNER_TEMP": directory},
+                        env=os.environ | {"RUNNER_TEMP": directory, "PROOF_ROOT": "weak"},
                         stdout=subprocess.PIPE,
                         stderr=subprocess.PIPE,
                         text=True,

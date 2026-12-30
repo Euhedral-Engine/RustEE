@@ -8,6 +8,7 @@ import pathlib
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import vir_trust  # noqa: E402
@@ -417,6 +418,46 @@ methods!(C, take);"""
         self.assertTrue(self.check(source, derived.replace("fmt", "unknown") + method))
 
 
+class RootAudit(unittest.TestCase):
+    def setUp(self):
+        self.directory = pathlib.Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.crates = set(vir_trust.ROOTS.values())
+        self.files = {name: [vir_trust.ProvenFile(f"{name}/src/m.rs", f"{name}::m", "fn f() {}")]
+                      for name in self.crates}
+        self.enterContext(patch.object(vir_trust, "verified_members", return_value=self.crates))
+        self.enterContext(patch.object(vir_trust, "read_proven", return_value=(self.files, {})))
+        self.crate = "euhedral_data_structures"
+        self.log = self.directory / self.crate / "crate.vir"
+        self.log.parent.mkdir()
+        self.log.write_text(root_function(self.crate, "Exec", BODY))
+        self.counts = self.directory / "verify.log"
+        self.counts.write_text("Checking euhedral-data-structures v0.1.0\nverification results:: 1 verified, 0 errors\n")
+
+    def audit(self, root="structures"):
+        return vir_trust.main([str(self.directory), root])
+
+    def test_only_the_selected_root_can_supply_the_cached_body(self):
+        self.assertEqual(self.audit(), 0)
+        self.assertNotEqual(self.audit("core"), 0)
+        self.assertNotEqual(self.audit("unknown"), 0)
+        foreign = root_function("euhedral_weak_memory", "Exec", BODY)
+        self.log.write_text(self.log.read_text() + foreign)
+        self.assertNotEqual(self.audit(), 0)
+        self.log.write_text(foreign)
+        self.assertNotEqual(self.audit(), 0)
+
+    def test_each_cached_proof_requires_its_count_and_body(self):
+        self.counts.write_text("Checking euhedral-data-structures v0.1.0\n")
+        self.assertNotEqual(self.audit(), 0)
+        self.counts.write_text("Checking euhedral-data-structures v0.1.0\nverification results:: 1 verified, 0 errors\n")
+        self.log.unlink()
+        self.assertNotEqual(self.audit(), 0)
+
+    def test_an_unassigned_root_blocks_every_audit(self):
+        self.crates.add("unassigned")
+        self.assertNotEqual(self.audit(), 0)
+
+
 class ProductionIngest(unittest.TestCase):
     def setUp(self):
         self.root = pathlib.Path(self.enterContext(tempfile.TemporaryDirectory()))
@@ -452,7 +493,12 @@ class ProductionIngest(unittest.TestCase):
             vir_trust.read_proven(self.root)
 
     def test_a_mounted_admission_client_must_supply_its_own_verified_body(self):
-        client = "tests/unit/ingest/queue/admission.rs"
+        self.check_client("tests/unit/ingest/queue/admission.rs")
+
+    def test_a_mounted_submission_client_must_supply_its_own_verified_body(self):
+        self.check_client("tests/unit/ingest/pipeline_runner/submission.rs")
+
+    def check_client(self, client):
         path = self.core / client
         path.parent.mkdir(parents=True)
         path.write_text("proof fn client() {}")
@@ -463,6 +509,10 @@ class ProductionIngest(unittest.TestCase):
         module = crate + "::t%slot"
         log = function(module + "::f", module, span="1:1: 1:10 (#0)").replace("c/src/m.rs", self.mounted)
         self.assertTrue(any(client in problem for problem in vir_trust.check({crate: log}, files, {crate}, sourced)))
+        owner = module + "::t%admission"
+        record = function(owner + "::client", owner, mode="Proof", span="1:1: 1:21 (#0)",
+                          body=block("1:19: 1:21 (#0)")).replace("c/src/m.rs", "euhedral-core/" + client)
+        self.assertEqual(vir_trust.check({crate: log + record}, files, {crate}, sourced), [])
         path.rename(path.with_name("copy.rs"))
         with self.assertRaises(ValueError):
             vir_trust.read_proven(self.root)

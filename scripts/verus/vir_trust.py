@@ -19,7 +19,7 @@ need a recognized invocation and expansion. A crate with proven files or a works
 `[package.metadata.verus] verify = true` must supply its own log with an Exec or Proof body from a proven file.
 The log records representation, while check_verified.py checks aggregate solver results.
 
-Usage: vir_trust.py <log dir>   (the directory that holds one directory per crate, named as the crate)
+Usage: vir_trust.py <log dir> [weak|structures|core]. A single root also requires its verification log.
 """
 
 from collections import Counter, defaultdict
@@ -34,15 +34,17 @@ import tomllib
 # Scripts also run under python -I, which omits their directory from sys.path.
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 from macro_bindings import crate_externs, source_macro_calls  # noqa: E402
+import check_verified  # noqa: E402
 from source_functions import source_functions
 from source_modules import IDENTIFIER, modules_of  # noqa: E402
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
+ROOTS = {"weak": "euhedral_weak_memory", "structures": "euhedral_data_structures", "core": "euhedral_ingest_proofs"}
 FILE_LIST = "verus-files.toml"
 PROOF_CLIENTS = "tests/unit/"
 INGEST_PROOFS = "euhedral-ingest-proofs"
 CORE = "euhedral-core"
-ADMISSION = "tests/unit/ingest/queue/admission.rs"
+INGEST_CLIENTS = PROOF_CLIENTS + "ingest/"
 PATTERNS = (
     "external_body",
     "fn_specification",
@@ -523,9 +525,9 @@ def ingest_mounts(root):
         path = pathlib.PurePosixPath(relative)
         source = core / path
         ingest = relative.startswith("src/ingest/")
-        if ((not ingest and relative != ADMISSION) or path.as_posix() != relative or ".." in path.parts
-                or path.suffix != ".rs" or source.resolve() != source or not source.is_file()):
-            raise ValueError(f"{CORE}/{relative}: expected a regular ingest source or admission proof client")
+        if (not relative.startswith(("src/ingest/", INGEST_CLIENTS)) or path.as_posix() != relative
+                or ".." in path.parts or path.suffix != ".rs" or source.resolve() != source or not source.is_file()):
+            raise ValueError(f"{CORE}/{relative}: expected a regular ingest source or ingest proof client")
         sources[f"../{CORE}/{relative}"] = source.read_text()
         if ingest and "verus" not in path.parts:
             production = True
@@ -575,9 +577,10 @@ def read_proven(root):
         for relative in proven:
             if relative not in modules:
                 raise ValueError(f"{member}/{relative}: proven, but no module in the proof build declares this file")
+            client = relative.startswith((PROOF_CLIENTS, f"../{CORE}/{INGEST_CLIENTS}"))
             found.setdefault(crate, []).append(ProvenFile(
                 posixpath.normpath(f"{member}/{relative}"), modules[relative], texts[relative], rules[relative], externs,
-                requires_body=relative.startswith(PROOF_CLIENTS) or (relative in mounts and "/verus/" not in relative),
+                requires_body=client or (relative in mounts and "/verus/" not in relative),
             ))
     return found, sourced
 
@@ -912,6 +915,17 @@ def check(logs, proven, crates=(), sourced=None):
         except ValueError as error:
             problems.append(f"{crate}: {error}")
             continue
+        # Independent jobs cannot compare their logs. A combined log must not serve two roots.
+        if crate in ROOTS.values():
+            foreign = set(ROOTS.values()) - {crate}
+            for item in items:
+                function = spanned(item, "Function")
+                if function is None or field(function, ":mode") not in ("Exec", "Proof"):
+                    continue
+                path = fun_path(field(function, ":name"))
+                if path and path.partition("::")[0] in foreign and executable_body(field(function, ":body")):
+                    problems.append(f"{crate}: foreign verified body in VIR: {path}")
+                    break
         crate_files = proven.get(crate, [])
         functions, files, records, generated = function_paths(items, crate)
         proven_paths = {file.path for file in crate_files}
@@ -929,7 +943,7 @@ def check(logs, proven, crates=(), sourced=None):
 
 
 def main(argv):
-    if len(argv) != 1:
+    if len(argv) not in (1, 2):
         raise SystemExit(__doc__)
     directory = pathlib.Path(argv[0])
     try:
@@ -939,6 +953,21 @@ def main(argv):
         return 1
     crates = verified_members(ROOT)
     logged = {path.name for path in directory.iterdir() if path.is_dir()} if directory.is_dir() else set()
+    if len(argv) == 2:
+        layer = argv[1]
+        required = set(ROOTS.values())
+        if layer not in ROOTS or crates != required or set(proven) != required:
+            print(f"FAIL {layer}: expected {sorted(required)}, verified {sorted(crates)}, proven {sorted(proven)}")
+            return 1
+        crate = ROOTS[layer]
+        if logged != {crate}:
+            print(f"FAIL {layer}: expected only {crate} VIR, got {sorted(logged)}")
+            return 1
+        counts = (["vstd"] if layer == "weak" else []) + [crate.replace("_", "-")]
+        if check_verified.main(["check_verified", directory / "verify.log", *counts]):
+            return 1
+        crates = {crate}
+        proven = {crate: proven[crate]}
     logs = {}
     paths = {}
     for crate in sorted(set(proven) | logged | crates):
