@@ -32,6 +32,7 @@ Compact index of RustEE changes, newest first. Scan [Breaking Changes](#breaking
 
 | Date | Crates | Summary | Migration / Details |
 |---|---|---|---|
+| 2026-12-29 | io | Configure broadcast and address reuse on UDP bind | Add both fields to exhaustive `UdpSocketOptions` literals or use struct update syntax. [Details](docs/changelog/2026-12.md#configure-broadcast-and-address-reuse-on-udp-bind-euhedral-io-2026-12-29) |
 | 2026-12-29 | gpu, graph | CUDA owned stream handles are query-only | Use the owner for submission or create shared lanes with `open_shared_lanes`. [Details](docs/changelog/2026-12.md#cuda-owned-stream-handles-are-query-only-euhedral-gpu-euhedral-graph-2026-12-29) |
 | 2026-12-29 | memory | Widen planner owner generations to 64 bits | Use `u64` for `OwnerId::generation`. Store the slot and generation separately if previously packed into a `u64`. [Details](docs/changelog/2026-12.md#widen-planner-owner-generations-euhedral-memory-2026-12-29) |
 | 2026-12-21 | data-structures | Require stable compact pointer borrows and conversions | Preserve pointer storage and ownership during shared access. Ensure conversions return normally on valid inputs. [Details](docs/changelog/2026-12.md#require-stable-compactpointer-borrows-and-conversions-euhedral-data-structures-2026-12-21) |
@@ -147,6 +148,9 @@ Compact index of RustEE changes, newest first. Scan [Breaking Changes](#breaking
 
 | Date | Crates | Label | Upgrade Impact | Summary | Details |
 |---|---|---|---|---|---|
+| 2026-12-29 | io | `breaking` | Breaking | Configure broadcast and address reuse on UDP bind | [Details](docs/changelog/2026-12.md#configure-broadcast-and-address-reuse-on-udp-bind-euhedral-io-2026-12-29) |
+| 2026-12-29 | hardware-utils | `fix` | Behavior | Stop retrying denied Android hardware metrics | [Details](docs/changelog/2026-12.md#stop-retrying-denied-android-hardware-metrics-euhedral-hardware-utils-2026-12-29) |
+| 2026-12-29 | gpu | `api` | Additive | Observe fake stream quiesce calls before resource release | [Details](docs/changelog/2026-12.md#observe-fake-stream-quiesce-calls-euhedral-gpu-2026-12-29) |
 | 2026-12-29 | gpu, graph | `breaking` | Breaking | CUDA owned stream handles support queries, and shared lanes handle multi-worker submission | [Details](docs/changelog/2026-12.md#cuda-owned-stream-handles-are-query-only-euhedral-gpu-euhedral-graph-2026-12-29) |
 | 2026-12-29 | media | `fix` | Behavior | NVENC keeps accepted inputs mapped through bitstream lock or synchronous end of stream | [Details](docs/changelog/2026-12.md#nvenc-retains-input-mappings-until-cleanup-is-safe-euhedral-media-2026-12-29) |
 | 2026-12-29 | media | `fix` | Behavior | NVENC holds one additional initialized session until the last encoder or locker finishes | [Details](docs/changelog/2026-12.md#preserve-an-initialized-nvenc-session-while-encoders-overlap-euhedral-media-2026-12-29) |
