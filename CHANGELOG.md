@@ -149,6 +149,7 @@ Compact index of RustEE changes, newest first. Scan [Breaking Changes](#breaking
 
 | Date | Crates | Label | Upgrade Impact | Summary | Details |
 |---|---|---|---|---|---|
+| 2026-12-29 | media | `api` | Additive | Android native-window video decoding | [Details](docs/changelog/2026-12.md#android-native-window-video-decoding-euhedral-media-2026-12-29) |
 | 2026-12-29 | gpu | `breaking` | Breaking | Queue opaque library operations and inspect their execution in the fake log | [Details](docs/changelog/2026-12.md#step-opaque-library-calls-on-the-fake-gpu-euhedral-gpu-2026-12-29) |
 | 2026-12-29 | media | `api` | Additive | Timed video presentation buffers | [Details](docs/changelog/2026-12.md#timed-video-presentation-buffers-euhedral-media-2026-12-29) |
 | 2026-12-29 | core | `perf` | None | Reuse upstream queue chunks during worker rotation | [Details](docs/changelog/2026-12.md#reuse-upstream-queue-chunks-during-worker-rotation-euhedral-core-2026-12-29) |
