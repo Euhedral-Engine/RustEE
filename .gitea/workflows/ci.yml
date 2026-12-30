@@ -582,8 +582,9 @@ jobs:
           mkdir "$work"
           /usr/bin/python3 -I scripts/verus/measure_step.py release /usr/bin/bash -eo pipefail -s -- "$work" <<'BASH'
             work="$1"
+            # Optimize host macros to shorten Verus initialization.
             REAL_CARGO="$(command -v cargo)" CARGO="$PWD/scripts/verus/route_vir.py" \
-              VIR_OUTPUT="$work/vir" CARGO_TARGET_DIR="$work/target" \
+              VIR_OUTPUT="$work/vir" CARGO_TARGET_DIR="$work/target" CARGO_PROFILE_RELEASE_BUILD_OVERRIDE_OPT_LEVEL=1 \
               cargo-verus verus verify --locked --release -p euhedral-weak-memory -p euhedral-data-structures --features verus -- --log vir </dev/null 2>&1 | tee "$work/verify.log"
             /usr/bin/python3 -I scripts/verus/check_verified.py "$work/verify.log" vstd euhedral-weak-memory euhedral-data-structures
           BASH

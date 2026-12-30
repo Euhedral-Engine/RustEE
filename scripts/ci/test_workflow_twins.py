@@ -1196,7 +1196,13 @@ class Gitea(unittest.TestCase):
                     os.mkdir(bin_dir)
                     commands = {
                         "cargo": "exit 0",
-                        "cargo-verus": f"cat >/dev/null\nprintf %s {shlex.quote(output)}\nexit {verifier_status}",
+                        "cargo-verus": (
+                            'if [ "${CARGO_PROFILE_RELEASE_BUILD_OVERRIDE_OPT_LEVEL:-}" != 1 ]; then\n'
+                            "  echo missing-release-build-override >&2\n"
+                            "  exit 74\n"
+                            "fi\n"
+                            f"cat >/dev/null\nprintf %s {shlex.quote(output)}\nexit {verifier_status}"
+                        ),
                     }
                     if fail_tee:
                         commands["tee"] = "cat >/dev/null\nexit 73"
