@@ -35,8 +35,8 @@ def command_arguments(command):
     return words[3:separator], words[separator + 1:]
 
 
-def shard_arguments(shard_file, shard, seed_range, extra):
-    if not shard:
+def shard_arguments(commands, seed_range, extra):
+    if commands == "[]":
         if len(extra) != 1:
             raise ValueError("Historical shards require one JSON argument with commands, seed range, and validation mode")
         payload = json.loads(extra[0])
@@ -49,15 +49,14 @@ def shard_arguments(shard_file, shard, seed_range, extra):
 
     if extra:
         raise ValueError("Named shards take no test arguments")
-    shards = json.loads(shard_file.read_text())
-    return next(entry["commands"] for entry in shards if entry["name"] == shard), seed_range, True
+    return json.loads(commands), seed_range, True
 
 
 def main(argv):
     workspace, cargo, rustc, miri, sysroot, vendor = map(Path, argv[:6])
-    shard, seed_range, *extra = argv[6:]
+    commands, seed_range, *extra = argv[6:]
     rules_directory = Path(__file__).parent
-    commands, seed_range, validate_names = shard_arguments(rules_directory / "miri-shards.json", shard, seed_range, extra)
+    commands, seed_range, validate_names = shard_arguments(commands, seed_range, extra)
     if not commands or not re.fullmatch(r"[0-9]+\.\.[0-9]+", seed_range):
         raise ValueError("Miri requires shard commands and a seed range")
     start, end = map(int, seed_range.split(".."))

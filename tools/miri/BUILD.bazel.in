@@ -1,10 +1,11 @@
 load(":defs.bzl", "rust_miri_test")
 load(":shard_targets.bzl", "SHARD_TARGETS")
+load(":inputs.bzl", "COMMANDS")
 
 [
     rust_miri_test(
         name = name,
-        shard = shard,
+        commands = COMMANDS[shard],
         seed_range = seed_range,
         tags = ["manual", "miri"],
         timeout = "eternal",

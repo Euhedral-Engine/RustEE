@@ -36,10 +36,9 @@ class RuntimeCommands(unittest.TestCase):
                     self.assertEqual(selection[:2], ["-p", shard["crate"]])
 
     def test_named_shards_always_validate_test_names(self):
-        commands, seed_range, validate_names = runner.shard_arguments(
-            CI_DIRECTORY / "miri-shards.json", "hardware-utils: CPU sets", "0..1", [],
-        )
-        self.assertTrue(commands)
+        payload = ["cargo miri test -p euhedral-hardware-utils --lib -- util::cpu_set"]
+        commands, seed_range, validate_names = runner.shard_arguments(json.dumps(payload), "0..1", [])
+        self.assertEqual(commands, payload)
         self.assertEqual(seed_range, "0..1")
         self.assertTrue(validate_names)
 
@@ -56,7 +55,7 @@ class RuntimeCommands(unittest.TestCase):
         for validate_names in (True, False):
             payload = json.dumps([commands, "0..1", validate_names])
             self.assertEqual(
-                runner.shard_arguments(None, "", "", [payload]),
+                runner.shard_arguments("[]", "", [payload]),
                 ([commands], "0..1", validate_names),
             )
 
@@ -64,11 +63,11 @@ class RuntimeCommands(unittest.TestCase):
         commands = "cargo miri test -p x --lib -- old::tests"
         for payload in ([commands, "0..1"], [commands, "0..1", "false"]):
             with self.assertRaises(ValueError):
-                runner.shard_arguments(None, "", "", [json.dumps(payload)])
+                runner.shard_arguments("[]", "", [json.dumps(payload)])
 
     def test_deleted_historical_shards_reject_a_stale_filter_before_execution(self):
         command = "cargo miri test -p x --lib -- old::tests"
-        inputs = ["/workspace", "/bin/cargo", "/bin/rustc", "/bin/miri", "/sysroot", "/vendor/.root", "", ""]
+        inputs = ["/workspace", "/bin/cargo", "/bin/rustc", "/bin/miri", "/sysroot", "/vendor/.root", "[]", ""]
         with (
             patch.dict(os.environ, TEST_TMPDIR="/scratch"),
             patch.object(Path, "mkdir"),
