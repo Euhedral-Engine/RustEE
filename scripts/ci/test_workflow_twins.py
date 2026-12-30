@@ -19,6 +19,7 @@ import copy
 import glob
 import json
 import os
+import pathlib
 import re
 import shlex
 import shutil
@@ -1177,6 +1178,49 @@ class Gitea(unittest.TestCase):
             self.assertEqual(objective["if"], "matrix.root == 'weak'")
         self.assertEqual(steps(GITEA, "verus")[0]["run"], "cp -a /checkout/. .")
         self.assertFalse(any("uses" in step for step in steps(GITEA, "verus")))
+
+    def test_only_release_inputs_and_mounted_proof_clients_invalidate_structure_proofs(self):
+        pack = os.path.join(ROOT, "scripts/verus/pack_inputs.sh")
+        with tempfile.TemporaryDirectory() as directory:
+            tree = pathlib.Path(directory)
+            output = tree / "archives"
+            for folder in ("vendor", ".cargo", "verus"):
+                (output / folder).mkdir(parents=True)
+            files = (
+                "Cargo.toml", "Cargo.lock", "mise.toml", "scripts/ci/verus-version",
+                "scripts/verus/route_vir.py", "scripts/verus/check_verified.py",
+                "euhedral-gpu/examples/demo.rs", "euhedral-memory/examples/demo.rs",
+                "euhedral-weak-memory/src/lib.rs", "euhedral-data-structures/tests/unit/queues/core/pending.rs",
+                "euhedral-hashing/tests/verus_trust/ingest.rs", "euhedral-hashing/src/lib.rs",
+                "euhedral-hashing/build.rs", "euhedral-hashing/BUILD.bazel", "euhedral-hashing/verus-files.toml",
+                "euhedral-core/src/ingest/queue.rs", "euhedral-ingest-proofs/src/lib.rs",
+                "euhedral-hardware-utils/src/lib.rs", "euhedral-hashing/Cargo.toml",
+            )
+            for name in files:
+                path = tree / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(name)
+
+            def inputs():
+                subprocess.run(["/usr/bin/bash", pack, output], cwd=tree, check=True)
+                return {path.stem: path.read_bytes() for path in output.glob("*.tar")}
+
+            before = inputs()
+            self.assertEqual(set(before), {"workspace", "weak", "structures", "core", "vendor", "verus"})
+            for name, changed in (
+                ("euhedral-hashing/tests/verus_trust/ingest.rs", set()),
+                ("euhedral-hashing/BUILD.bazel", set()),
+                ("euhedral-hashing/verus-files.toml", set()),
+                ("euhedral-core/src/ingest/queue.rs", {"core"}),
+                ("euhedral-hashing/src/lib.rs", {"structures"}),
+                ("euhedral-data-structures/tests/unit/queues/core/pending.rs", {"structures"}),
+                ("euhedral-hashing/build.rs", {"structures"}),
+            ):
+                with self.subTest(name=name):
+                    (tree / name).write_text("changed")
+                    after = inputs()
+                    (tree / name).write_text(name)
+                    self.assertEqual({key for key in before if before[key] != after[key]}, changed)
 
     def test_measured_release_requires_a_successful_verifier_and_proof_counts(self):
         scripts = os.path.join(ROOT, "scripts", "verus")
