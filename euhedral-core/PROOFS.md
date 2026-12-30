@@ -36,11 +36,12 @@ prove the behavior of the native callbacks.
   wrapping. Execution empties the letter and hands the original frame and
   reason to the handler on a positive liveness check. Giving up a frame passes
   it to disposal unless a live send succeeds.
+- [Pipeline runner](proofs/ingest/pipeline_runner.md)
 
 ## Boundaries
 
 The [file list](verus-files.toml) identifies the proven operations and pins
-the [erased permission alias](src/ingest/single_use/access.rs). The verification
+the [erased permission alias](src/ingest/access.rs). The verification
 target pins its module declarations separately. The proofs use Verus and
 its standard library, the [data structures](../euhedral-data-structures/PROOFS.md)
 and [weak memory](../euhedral-weak-memory/PROOFS.md) contracts.

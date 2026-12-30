@@ -937,3 +937,43 @@ fn a_graceful_completion_fires_the_callback_when_the_last_chain_has_ended() {
     assert_eq!(seen.load(Ordering::SeqCst), 1 + 1);
     assert_eq!(status(outcome), Status::Success);
 }
+
+#[test]
+fn cancellation_settles_after_the_last_runner_and_control_leave_during_a_pull() {
+    let mut runner = PipelineRunner::new(&PipelineFrame::<i32>::builder(), drop, true);
+    let source = runner.delegate();
+    let receiver = TestReceiver::new();
+    source.clone().add_downstream(receiver.clone());
+    receiver.upstream.lock().unwrap().take();
+    let weak = Arc::downgrade(&source);
+    let (first, queued) = (runner.submit(1).unwrap(), runner.submit(2).unwrap());
+    let seen = Arc::new(AtomicUsize::new(0));
+    assert!(
+        source
+            .on_complete(seeing_outcomes(vec![first.clone(), queued.clone()], &seen))
+            .is_ok()
+    );
+    let mut owners = Some((runner.control(), runner));
+    let pulled = source.pull(
+        &mut |frame| {
+            let (control, runner) = owners.take().unwrap();
+            control.complete();
+            drop(control);
+            drop(runner);
+            drop(frame);
+            assert!(pending(&queued));
+            assert_eq!(seen.load(Ordering::SeqCst), 0);
+        },
+        &mut |_| false,
+        1,
+    );
+    assert_eq!(pulled, 1);
+    assert_eq!(
+        (queued.is_set(), seen.load(Ordering::SeqCst)),
+        (true, 0b11 + 1)
+    );
+    assert_eq!(queued.take().unwrap().status(), Status::Cancelled);
+    assert_eq!(first.take().unwrap().status(), Status::Cancelled);
+    drop(source);
+    assert!(weak.upgrade().is_none());
+}

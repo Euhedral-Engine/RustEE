@@ -148,7 +148,10 @@ pub(super) fn problems(sources: &[Source]) -> Vec<String> {
             }
         }
         if *host == "single_use" {
-            if unconditional_item_start(&body, &tokens("mod access;")).is_none() {
+            if unconditional_item_start(&body, &tokens("use super::cell;")).is_none()
+                || !unconditional_private_module(&parent, "mod access;")
+                || !unconditional_private_module(&parent, "mod cell;")
+            {
                 issues.push(format!("{path}: missing access permission"));
             }
             for (guard, cleanup) in [
