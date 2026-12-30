@@ -119,6 +119,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                 request.grant.0.right().mark.id(), item, final(seen)@,
             ),
             final(seen)@.contains(old(seen)@),
+        no_unwind
     )]
     pub(in crate::queues) unsafe fn mp_publish(
         &self,
@@ -161,6 +162,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                     winner: batch.0, grant: (grant.0, grant.1), receipt: grant.2, offset: 0,
                 }, item, old(seen)@, final(seen)@)
             }),
+        no_unwind
     )]
     pub(in crate::queues) unsafe fn mp_publish_offer(
         &self,

@@ -43,7 +43,7 @@ verus! {
 broadcast use group_thread_view_axioms;
 
 /// What a producer got from [`Core::mp_reserve`].
-pub(in crate::queues::core) enum Reservation<T, S: SlotStorage<T>> {
+pub(in crate::queues) enum Reservation<T, S: SlotStorage<T>> {
     /// `count` counter units starting at `tail`, all in `chunk`.
     Reserved {
         chunk: *mut Chunk<T, S>,
@@ -629,7 +629,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
         opens_invariants any
     )]
     #[cfg_attr(verus_keep_ghost, verifier::exec_allows_no_decreases_clause)]
-    pub(in crate::queues::core) unsafe fn mp_reserve<const SINGLE: bool>(
+    pub(in crate::queues) unsafe fn mp_reserve<const SINGLE: bool>(
         &self,
         wanted: i64,
     ) -> Reservation<T, S> {

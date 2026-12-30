@@ -24,6 +24,10 @@ verus! {
 /// Logical positions start at zero. This marker belongs to the proof state alone.
 pub spec const PER_RESERVATION: int = -1;
 
+/// Below the ordinary per-reservation marker the exclusive floor token
+/// records a cumulative tail ceiling, decreasing by two for each admission.
+pub spec const METER_START: int = -2;
+
 pub open spec fn sum_real(s: Seq<real>) -> real
     decreases s.len(),
 {
@@ -188,7 +192,8 @@ tokenized_state_machine! { cycle_budget {
     #[invariant]
     pub fn within_cycle(&self) -> bool {
         &&& 0 < self.window < self.period
-        &&& PER_RESERVATION <= self.floor <= self.tail_pos
+        &&& self.floor <= self.tail_pos
+        &&& self.floor <= METER_START ==> self.tail_pos + self.budget <= METER_START - self.floor
         &&& 0 <= self.floor ==>
             (self.tail_pos + self.window) - self.floor + (self.budget as int) < self.period
         &&& forall |i: int| 0 <= i < self.active_seq.len() ==> {
@@ -310,6 +315,29 @@ tokenized_state_machine! { cycle_budget {
             have observers >= set { (id2, f2, w2) };
             add observers += set { (id1, f1, w1) };
             assert(id1 != id2);
+        }
+    }
+
+    transition! {
+        start_meter() {
+            require(pre.floor == 0);
+            remove budget -= ((pre.period - 1 - pre.window) as nat);
+            update floor = METER_START;
+        }
+    }
+
+    transition! {
+        issue_pair() {
+            require(pre.floor <= METER_START);
+            update floor = pre.floor - 2;
+            add budget += (2);
+        }
+    }
+
+    property! {
+        metered_tail() {
+            require(pre.floor <= METER_START);
+            assert(pre.tail_pos <= METER_START - pre.floor);
         }
     }
 
@@ -645,6 +673,12 @@ tokenized_state_machine! { cycle_budget {
         }
         assert(post.observers =~= pre.observers);
     }
+
+    #[inductive(start_meter)]
+    fn start_meter_inductive(pre: Self, post: Self) {}
+
+    #[inductive(issue_pair)]
+    fn issue_pair_inductive(pre: Self, post: Self) {}
 
     #[inductive(retire_ceiling)]
     fn retire_ceiling_inductive(pre: Self, post: Self) {}

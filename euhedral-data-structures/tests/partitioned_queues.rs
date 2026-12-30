@@ -4,6 +4,8 @@
     reason = "test fixtures: the test thread locks its drop records"
 )]
 
+use euhedral_data_structures::atomics::{ClosableCount, Leaving};
+use euhedral_data_structures::queues::partitioned::OfferDestination;
 use euhedral_data_structures::queues::{
     PartitionedMpmcQueue, PartitionedMpscQueue, PartitionedSpmcQueue, PartitionedSpscQueue,
 };
@@ -202,4 +204,56 @@ fn a_stateful_stop_sees_each_front_once_across_targeted_and_scanned_drains() {
     check!(PartitionedMpscQueue);
     check!(PartitionedSpmcQueue);
     check!(PartitionedMpmcQueue);
+}
+
+#[test]
+fn counted_offers_leave_each_entry_for_its_consumer() {
+    let count = ClosableCount::new();
+    let (queue, producer, mut consumer) = PartitionedMpscQueue::with_partitions_and_handles(2, 4);
+    for (item, destination) in [
+        OfferDestination::Partition(0),
+        OfferDestination::Seed(u64::MAX),
+        OfferDestination::Random,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let guard = Leaving::new(&count);
+        assert!(count.enter());
+        guard.add(1);
+        assert_eq!(producer.offer_counted(destination, item, guard), Ok(()));
+        assert_eq!(count.count(), 1);
+        assert!(!count.close_if_empty());
+        let removed = match destination {
+            OfferDestination::Partition(i) => consumer.poll_partition(i),
+            OfferDestination::Seed(_) => consumer.poll_partition(1),
+            OfferDestination::Random => consumer.poll(),
+        };
+        assert_eq!(removed, Some(item));
+        count.leave(1);
+        assert!(queue.is_empty());
+    }
+    assert!(count.close_if_empty());
+}
+
+#[test]
+fn counted_offers_return_the_item_and_balance_refused_entries() {
+    let count = ClosableCount::new();
+    let (queue, producer, _consumer) = PartitionedMpscQueue::with_partitions_and_handles(2, 4);
+    for (partition, held) in [(0, 0), (0, 2), (2, 1)] {
+        let guard = Leaving::new(&count);
+        for _ in 0..held {
+            assert!(count.enter());
+            guard.add(1);
+        }
+        let item = Box::new(held);
+        let original = std::ptr::from_ref(&*item);
+        let returned = producer
+            .offer_counted(OfferDestination::Partition(partition), item, guard)
+            .unwrap_err();
+        assert_eq!(std::ptr::from_ref(&*returned), original);
+        assert_eq!(count.count(), 0);
+        assert!(queue.is_empty());
+    }
+    assert!(count.close_if_empty());
 }
