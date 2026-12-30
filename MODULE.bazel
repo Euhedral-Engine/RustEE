@@ -93,11 +93,12 @@ miri_vendor_repository(
 miri_rules_repository = use_repo_rule("//:tools/miri/toolchain/repositories.bzl", "miri_rules_repository")
 miri_rules_repository(
     name = "miri",
+    lock = "//:Cargo.lock",
+    shards = "//:scripts/ci/miri-shards.json",
     files = {
         "BUILD.bazel": "//:tools/miri/BUILD.bazel.in",
         "defs.bzl": "//:tools/miri/defs.bzl",
         "launcher.sh": "//:tools/miri/launcher.sh",
-        "miri-shards.json": "//:scripts/ci/miri-shards.json",
         "miri_build.py": "//:scripts/ci/miri_build.py",
         "runner.py": "//:tools/miri/runner.py",
         "shard_targets.bzl": "//:tools/miri/shard_targets.bzl",
