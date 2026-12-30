@@ -47,7 +47,7 @@ before the consumer frees a slot. On an unbounded queue, a normal return
 consumes every item and returns the original length. The proofs do not
 require an individual producer to win a retry race.
 
-The [source check](../../../euhedral-hashing/tests/verus_trust/prefix_fill.rs)
+The [source check](../../../tests/verus_trust/prefix_fill.rs)
 pins the vector loop's one callback per moved index and item. It also
 checks the multi-producer entry, fill loop and reservation dispatch,
 including the strong tail comparison.

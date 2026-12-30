@@ -1,5 +1,5 @@
 # The Verus labels of this crate's files, written from the first line of each file by
-# euhedral-hashing/tests/verus_trust.rs; set VERUS_FILES_UPDATE=1 when running it to rewrite this file.
+# the workspace trust check. Set VERUS_FILES_UPDATE=1 when running it to rewrite this file.
 # A proven file is checked by Verus; a trusted file is reviewed by hand, pinned here by its SHA-256.
 proven = [
     "src/atomics/atomic_double.rs",

@@ -1,9 +1,9 @@
-# The workspace's lock rules (see the root `clippy.toml` and `euhedral-core/tests/lock_scanner.rs`: a `LIFECYCLE(<id>)`
+# The workspace's lock rules (see the root `clippy.toml` and `tests/lock_scanner.rs`: a `LIFECYCLE(<id>)`
 # or `JAVA-BACKOFF` reason on every library allow) and the no-thread, no-wait rules of this crate: nothing here blocks or spins, and the threads belong to the lattice.
 # A listed call is allowed only in a test fixture (peer threads, arrival races) or where a call has no non-blocking
 # form, under an `#[allow(clippy::disallowed_methods)]` that says why.
 disallowed-methods = [
-    # Frame lifecycle: only the lattice's workers run or finalize a frame (`euhedral-core/tests/lock_scanner.rs` checks every crate but core carries these).
+    # Frame lifecycle: only the lattice's workers run or finalize a frame (`tests/lock_scanner.rs` checks every crate but core carries these).
     { path = "euhedral_core::frames::Frame::execute", reason = "only the lattice's workers run or finalize a frame: drive it with a lattice or DefaultExecutor" },
     { path = "euhedral_core::frames::Frame::do_finally", reason = "only the lattice's workers run or finalize a frame: drive it with a lattice or DefaultExecutor" },
     { path = "euhedral_core::frames::Frame::do_finally_with_error", reason = "only the lattice's workers run or finalize a frame: drive it with a lattice or DefaultExecutor" },
@@ -42,13 +42,13 @@ disallowed-methods = [
     { path = "std::sync::Condvar::wait_timeout", reason = "nothing waits" },
     { path = "std::sync::Condvar::wait_timeout_while", reason = "nothing waits" },
     { path = "std::sync::Barrier::wait", reason = "nothing waits" },
-    { path = "std::fs::read", reason = "blocking I/O: use euhedral-io's AsyncIo" },
-    { path = "std::fs::read_to_string", reason = "blocking I/O: use euhedral-io's AsyncIo" },
-    { path = "std::fs::write", reason = "blocking I/O: use euhedral-io's AsyncIo" },
-    { path = "std::fs::copy", reason = "blocking I/O: use euhedral-io's AsyncIo" },
-    { path = "std::net::TcpStream::connect", reason = "blocking I/O: use euhedral-io's AsyncIo" },
-    { path = "std::net::TcpStream::connect_timeout", reason = "blocking I/O: use euhedral-io's AsyncIo" },
-    { path = "std::net::TcpListener::accept", reason = "blocking I/O: use euhedral-io's AsyncIo::accept" },
+    { path = "std::fs::read", reason = "use nonblocking I/O on lattice workers" },
+    { path = "std::fs::read_to_string", reason = "use nonblocking I/O on lattice workers" },
+    { path = "std::fs::write", reason = "use nonblocking I/O on lattice workers" },
+    { path = "std::fs::copy", reason = "use nonblocking I/O on lattice workers" },
+    { path = "std::net::TcpStream::connect", reason = "use nonblocking I/O on lattice workers" },
+    { path = "std::net::TcpStream::connect_timeout", reason = "use nonblocking I/O on lattice workers" },
+    { path = "std::net::TcpListener::accept", reason = "use nonblocking I/O on lattice workers" },
     { path = "std::process::Command::output", reason = "waits for a child process" },
     { path = "std::process::Child::wait", reason = "waits for a child process" },
 ]
@@ -60,7 +60,7 @@ disallowed-types = [
     { path = "std::sync::mpsc::Receiver", reason = "no channels" },
     { path = "std::sync::Condvar", reason = "nothing waits" },
     { path = "std::sync::Barrier", reason = "nothing waits" },
-    { path = "std::net::TcpStream", reason = "sockets go through euhedral-io's AsyncIo (raw fds)" },
+    { path = "std::net::TcpStream", reason = "use nonblocking sockets on lattice workers" },
     # Lock crates the workspace does not use today; listed so adding one meets the lint (`allow-invalid`: the crate may be absent).
     { path = "parking_lot::Mutex", reason = "no locks on the hot path", allow-invalid = true },
     { path = "parking_lot::RwLock", reason = "no locks on the hot path", allow-invalid = true },

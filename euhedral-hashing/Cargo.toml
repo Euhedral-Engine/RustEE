@@ -5,18 +5,3 @@ edition = "2024"
 description = "xxHash64-based hashing for Euhedral routing keys and vectors"
 readme = "README.md"
 license = "Apache-2.0"
-# Workspace-level tests check the workspace's pin files, crate layering and Verus file labels, so they are not shipped with the crate.
-exclude = ["tests/toolchain_pin.rs", "tests/layering.rs", "tests/verus_trust.rs", "tests/verus_trust/"]
-
-[dependencies]
-
-# Bazel-only settings, which Cargo ignores (docs/bazel/architecture.md): these workspace-level tests live here, in a
-# crate with no dependencies, because the virtual workspace root has no [package] target.
-[package.metadata.bazel.test.toolchain_pin]
-data = ["//:MODULE.bazel", "//:mise.toml", "//:rust-toolchain.toml"]
-
-[package.metadata.bazel.test.layering]
-workspace_sources = true
-
-[package.metadata.bazel.test.verus_trust]
-workspace_sources = true

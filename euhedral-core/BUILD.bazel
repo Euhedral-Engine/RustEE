@@ -10,7 +10,7 @@ rust_lint_config(
     },
     rustc_check_cfg = {
         "docsrs": [],
-        "feature": [],
+        "feature": ["verus"],
         "loom": [],
         "test": [],
         "verus_keep_ghost": [],
@@ -40,12 +40,7 @@ filegroup(
 # The production world: the crate's defaults, as a consumer gets it.
 rust_library(
     name = "euhedral_core",
-    compile_data = [
-        "//:clippy.toml",
-        "//euhedral-gpu:clippy.toml",
-        "//euhedral-graph:clippy.toml",
-        "//euhedral-io:clippy.toml",
-    ] + glob(
+    compile_data = glob(
         [
             "README.md",
             "src/**",
@@ -134,7 +129,7 @@ rust_library(
     ],
     edition = "2024",
     lint_config = ":lints",
-    srcs = ["//euhedral-hashing:tests/verus_trust/tokens.rs"] + glob(["src/**/*.rs"]),
+    srcs = glob(["src/**/*.rs"]),
     version = "0.1.0",
     visibility = ["//visibility:public"],
 )
@@ -177,12 +172,7 @@ rust_doc_test(
 
 rust_test(
     name = "fast_receiver_test",
-    compile_data = [
-        "//:clippy.toml",
-        "//euhedral-gpu:clippy.toml",
-        "//euhedral-graph:clippy.toml",
-        "//euhedral-io:clippy.toml",
-    ] + glob(
+    compile_data = glob(
         [
             "README.md",
             "tests/**",
@@ -206,7 +196,7 @@ rust_test(
     rustc_env = {
         "CARGO_TARGET_TMPDIR": "unused-under-bazel",
     },
-    srcs = ["//euhedral-hashing:tests/verus_trust/tokens.rs"] + glob(
+    srcs = glob(
         [
             "tests/fast_receiver.rs",
             "tests/*/**/*.rs",
@@ -218,12 +208,7 @@ rust_test(
 
 rust_test(
     name = "give_up_test",
-    compile_data = [
-        "//:clippy.toml",
-        "//euhedral-gpu:clippy.toml",
-        "//euhedral-graph:clippy.toml",
-        "//euhedral-io:clippy.toml",
-    ] + glob(
+    compile_data = glob(
         [
             "README.md",
             "tests/**",
@@ -247,7 +232,7 @@ rust_test(
     rustc_env = {
         "CARGO_TARGET_TMPDIR": "unused-under-bazel",
     },
-    srcs = ["//euhedral-hashing:tests/verus_trust/tokens.rs"] + glob(
+    srcs = glob(
         [
             "tests/give_up.rs",
             "tests/*/**/*.rs",
@@ -258,59 +243,8 @@ rust_test(
 )
 
 rust_test(
-    name = "lock_scanner_test",
-    compile_data = [
-        "//:clippy.toml",
-        "//euhedral-gpu:clippy.toml",
-        "//euhedral-graph:clippy.toml",
-        "//euhedral-io:clippy.toml",
-    ] + glob(
-        [
-            "README.md",
-            "tests/**",
-        ],
-        exclude = ["tests/**/*.rs"],
-        allow_empty = True,
-    ),
-    crate_name = "lock_scanner",
-    crate_root = "tests/lock_scanner.rs",
-    data = [
-        "//:docs/euhedral-core/lock-free-hot-path-audit.md",
-        "//:workspace_sources",
-    ],
-    deps = [
-        "//euhedral-data-structures:euhedral_data_structures",
-        "//euhedral-hardware-utils:euhedral_hardware_utils",
-        "//euhedral-hashing:euhedral_hashing",
-        "//euhedral-weak-memory:euhedral_weak_memory",
-        ":euhedral_core",
-        "@crates//:log",
-        "@crates//:vstd",
-    ],
-    edition = "2024",
-    lint_config = ":lints",
-    rustc_env = {
-        "CARGO_MANIFEST_DIR": "euhedral-core",
-        "CARGO_TARGET_TMPDIR": "unused-under-bazel",
-    },
-    srcs = ["//euhedral-hashing:tests/verus_trust/tokens.rs"] + glob(
-        [
-            "tests/lock_scanner.rs",
-            "tests/*/**/*.rs",
-        ],
-        allow_empty = True,
-    ),
-    version = "0.1.0",
-)
-
-rust_test(
     name = "on_complete_test",
-    compile_data = [
-        "//:clippy.toml",
-        "//euhedral-gpu:clippy.toml",
-        "//euhedral-graph:clippy.toml",
-        "//euhedral-io:clippy.toml",
-    ] + glob(
+    compile_data = glob(
         [
             "README.md",
             "tests/**",
@@ -334,7 +268,7 @@ rust_test(
     rustc_env = {
         "CARGO_TARGET_TMPDIR": "unused-under-bazel",
     },
-    srcs = ["//euhedral-hashing:tests/verus_trust/tokens.rs"] + glob(
+    srcs = glob(
         [
             "tests/on_complete.rs",
             "tests/*/**/*.rs",
@@ -346,12 +280,7 @@ rust_test(
 
 rust_test(
     name = "pipeline_alloc_test",
-    compile_data = [
-        "//:clippy.toml",
-        "//euhedral-gpu:clippy.toml",
-        "//euhedral-graph:clippy.toml",
-        "//euhedral-io:clippy.toml",
-    ] + glob(
+    compile_data = glob(
         [
             "README.md",
             "tests/**",
@@ -375,7 +304,7 @@ rust_test(
     rustc_env = {
         "CARGO_TARGET_TMPDIR": "unused-under-bazel",
     },
-    srcs = ["//euhedral-hashing:tests/verus_trust/tokens.rs"] + glob(
+    srcs = glob(
         [
             "tests/pipeline_alloc.rs",
             "tests/*/**/*.rs",
@@ -387,12 +316,7 @@ rust_test(
 
 rust_test(
     name = "placement_alloc_test",
-    compile_data = [
-        "//:clippy.toml",
-        "//euhedral-gpu:clippy.toml",
-        "//euhedral-graph:clippy.toml",
-        "//euhedral-io:clippy.toml",
-    ] + glob(
+    compile_data = glob(
         [
             "README.md",
             "tests/**",
@@ -416,7 +340,7 @@ rust_test(
     rustc_env = {
         "CARGO_TARGET_TMPDIR": "unused-under-bazel",
     },
-    srcs = ["//euhedral-hashing:tests/verus_trust/tokens.rs"] + glob(
+    srcs = glob(
         [
             "tests/placement_alloc.rs",
             "tests/*/**/*.rs",
@@ -428,12 +352,7 @@ rust_test(
 
 rust_test(
     name = "public_api_test",
-    compile_data = [
-        "//:clippy.toml",
-        "//euhedral-gpu:clippy.toml",
-        "//euhedral-graph:clippy.toml",
-        "//euhedral-io:clippy.toml",
-    ] + glob(
+    compile_data = glob(
         [
             "README.md",
             "tests/**",
@@ -457,7 +376,7 @@ rust_test(
     rustc_env = {
         "CARGO_TARGET_TMPDIR": "unused-under-bazel",
     },
-    srcs = ["//euhedral-hashing:tests/verus_trust/tokens.rs"] + glob(
+    srcs = glob(
         [
             "tests/public_api.rs",
             "tests/*/**/*.rs",
@@ -469,12 +388,7 @@ rust_test(
 
 rust_test(
     name = "shard_tick_alloc_test",
-    compile_data = [
-        "//:clippy.toml",
-        "//euhedral-gpu:clippy.toml",
-        "//euhedral-graph:clippy.toml",
-        "//euhedral-io:clippy.toml",
-    ] + glob(
+    compile_data = glob(
         [
             "README.md",
             "tests/**",
@@ -498,7 +412,7 @@ rust_test(
     rustc_env = {
         "CARGO_TARGET_TMPDIR": "unused-under-bazel",
     },
-    srcs = ["//euhedral-hashing:tests/verus_trust/tokens.rs"] + glob(
+    srcs = glob(
         [
             "tests/shard_tick_alloc.rs",
             "tests/*/**/*.rs",
@@ -507,105 +421,3 @@ rust_test(
     ),
     version = "0.1.0",
 )
-
-# Named by a `#[path]` in another package.
-exports_files(["src/ingest/access.rs"], visibility = [
-    "//:__pkg__",
-    "//euhedral-ingest-proofs:__pkg__",
-])
-
-# Named by a `#[path]` in another package.
-exports_files(["src/ingest/array/batch.rs"], visibility = [
-    "//:__pkg__",
-    "//euhedral-ingest-proofs:__pkg__",
-])
-
-# Named by a `#[path]` in another package.
-exports_files(["src/ingest/cell.rs"], visibility = [
-    "//:__pkg__",
-    "//euhedral-ingest-proofs:__pkg__",
-])
-
-# Named by a `#[path]` in another package.
-exports_files(["src/ingest/dead_letter/dispatch.rs"], visibility = [
-    "//:__pkg__",
-    "//euhedral-ingest-proofs:__pkg__",
-])
-
-# Named by a `#[path]` in another package.
-exports_files(["src/ingest/pipeline_runner/admission.rs"], visibility = [
-    "//:__pkg__",
-    "//euhedral-ingest-proofs:__pkg__",
-])
-
-# Named by a `#[path]` in another package.
-exports_files(["src/ingest/pipeline_runner/cancellation.rs"], visibility = [
-    "//:__pkg__",
-    "//euhedral-ingest-proofs:__pkg__",
-])
-
-# Named by a `#[path]` in another package.
-exports_files(["src/ingest/pipeline_runner/outcome.rs"], visibility = [
-    "//:__pkg__",
-    "//euhedral-ingest-proofs:__pkg__",
-])
-
-# Named by a `#[path]` in another package.
-exports_files(["src/ingest/pipeline_runner/submission.rs"], visibility = [
-    "//:__pkg__",
-    "//euhedral-ingest-proofs:__pkg__",
-])
-
-# Named by a `#[path]` in another package.
-exports_files(["src/ingest/queue/demand.rs"], visibility = [
-    "//:__pkg__",
-    "//euhedral-ingest-proofs:__pkg__",
-])
-
-# Named by a `#[path]` in another package.
-exports_files(["src/ingest/queue/signal.rs"], visibility = [
-    "//:__pkg__",
-    "//euhedral-ingest-proofs:__pkg__",
-])
-
-# Named by a `#[path]` in another package.
-exports_files(["src/ingest/queue/transfer.rs"], visibility = [
-    "//:__pkg__",
-    "//euhedral-ingest-proofs:__pkg__",
-])
-
-# Named by a `#[path]` in another package.
-exports_files(["src/ingest/queue/verus/mod.rs"], visibility = [
-    "//:__pkg__",
-    "//euhedral-ingest-proofs:__pkg__",
-])
-
-# Named by a `#[path]` in another package.
-exports_files(["src/ingest/single_use/slot.rs"], visibility = [
-    "//:__pkg__",
-    "//euhedral-ingest-proofs:__pkg__",
-])
-
-# Named by a `#[path]` in another package.
-exports_files(["tests/unit/ingest/pipeline_runner/submission.rs"], visibility = [
-    "//:__pkg__",
-    "//euhedral-ingest-proofs:__pkg__",
-])
-
-# Named by a `#[path]` in another package.
-exports_files(["tests/unit/ingest/queue/admission.rs"], visibility = [
-    "//:__pkg__",
-    "//euhedral-ingest-proofs:__pkg__",
-])
-
-# Named by a `#[path]` in another package.
-exports_files(["tests/unit/ingest/single_use/dispatch.rs"], visibility = [
-    "//:__pkg__",
-    "//euhedral-ingest-proofs:__pkg__",
-])
-
-# Named by a `#[path]` in another package.
-exports_files(["verus-files.toml"], visibility = [
-    "//:__pkg__",
-    "//euhedral-hashing:__pkg__",
-])

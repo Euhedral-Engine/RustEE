@@ -25,7 +25,6 @@ filegroup(
             "examples/**",
             "src/**",
             "tests/**",
-            "verus-files.toml",
         ],
         allow_empty = True,
     ),
@@ -35,12 +34,7 @@ filegroup(
 # The production world: the crate's defaults, as a consumer gets it.
 rust_library(
     name = "euhedral_hashing",
-    compile_data = [
-        "//euhedral-core:verus-files.toml",
-        "//euhedral-data-structures:verus-files.toml",
-        "//euhedral-ingest-proofs:verus-files.toml",
-        "//euhedral-weak-memory:verus-files.toml",
-    ] + glob(
+    compile_data = glob(
         [
             "README.md",
             "src/**",
@@ -55,7 +49,7 @@ rust_library(
     crate_root = "src/lib.rs",
     edition = "2024",
     lint_config = ":lints",
-    srcs = ["//:tests/layering.rs"] + glob(["src/**/*.rs"]),
+    srcs = glob(["src/**/*.rs"]),
     version = "0.1.0",
     visibility = ["//visibility:public"],
 )
@@ -98,16 +92,10 @@ rust_doc_test(
 
 rust_test(
     name = "hasher_api_test",
-    compile_data = [
-        "//euhedral-core:verus-files.toml",
-        "//euhedral-data-structures:verus-files.toml",
-        "//euhedral-ingest-proofs:verus-files.toml",
-        "//euhedral-weak-memory:verus-files.toml",
-    ] + glob(
+    compile_data = glob(
         [
             "README.md",
             "tests/**",
-            "verus-files.toml",
         ],
         exclude = ["tests/**/*.rs"],
         allow_empty = True,
@@ -120,7 +108,7 @@ rust_test(
     rustc_env = {
         "CARGO_TARGET_TMPDIR": "unused-under-bazel",
     },
-    srcs = ["//:tests/layering.rs"] + glob(
+    srcs = glob(
         [
             "tests/hasher_api.rs",
             "tests/*/**/*.rs",
@@ -132,16 +120,10 @@ rust_test(
 
 rust_test(
     name = "hasher_api_vector_test",
-    compile_data = [
-        "//euhedral-core:verus-files.toml",
-        "//euhedral-data-structures:verus-files.toml",
-        "//euhedral-ingest-proofs:verus-files.toml",
-        "//euhedral-weak-memory:verus-files.toml",
-    ] + glob(
+    compile_data = glob(
         [
             "README.md",
             "tests/**",
-            "verus-files.toml",
         ],
         exclude = ["tests/**/*.rs"],
         allow_empty = True,
@@ -154,7 +136,7 @@ rust_test(
     rustc_env = {
         "CARGO_TARGET_TMPDIR": "unused-under-bazel",
     },
-    srcs = ["//:tests/layering.rs"] + glob(
+    srcs = glob(
         [
             "tests/hasher_api_vector.rs",
             "tests/*/**/*.rs",
@@ -165,53 +147,11 @@ rust_test(
 )
 
 rust_test(
-    name = "layering_test",
-    compile_data = [
-        "//euhedral-core:verus-files.toml",
-        "//euhedral-data-structures:verus-files.toml",
-        "//euhedral-ingest-proofs:verus-files.toml",
-        "//euhedral-weak-memory:verus-files.toml",
-    ] + glob(
-        [
-            "README.md",
-            "tests/**",
-            "verus-files.toml",
-        ],
-        exclude = ["tests/**/*.rs"],
-        allow_empty = True,
-    ),
-    crate_name = "layering",
-    crate_root = "tests/layering.rs",
-    data = ["//:workspace_sources"],
-    deps = [":euhedral_hashing"],
-    edition = "2024",
-    lint_config = ":lints",
-    rustc_env = {
-        "CARGO_MANIFEST_DIR": "euhedral-hashing",
-        "CARGO_TARGET_TMPDIR": "unused-under-bazel",
-    },
-    srcs = ["//:tests/layering.rs"] + glob(
-        [
-            "tests/layering.rs",
-            "tests/*/**/*.rs",
-        ],
-        allow_empty = True,
-    ),
-    version = "0.1.0",
-)
-
-rust_test(
     name = "primitives_public_api_test",
-    compile_data = [
-        "//euhedral-core:verus-files.toml",
-        "//euhedral-data-structures:verus-files.toml",
-        "//euhedral-ingest-proofs:verus-files.toml",
-        "//euhedral-weak-memory:verus-files.toml",
-    ] + glob(
+    compile_data = glob(
         [
             "README.md",
             "tests/**",
-            "verus-files.toml",
         ],
         exclude = ["tests/**/*.rs"],
         allow_empty = True,
@@ -224,7 +164,7 @@ rust_test(
     rustc_env = {
         "CARGO_TARGET_TMPDIR": "unused-under-bazel",
     },
-    srcs = ["//:tests/layering.rs"] + glob(
+    srcs = glob(
         [
             "tests/primitives_public_api.rs",
             "tests/*/**/*.rs",
@@ -233,85 +173,3 @@ rust_test(
     ),
     version = "0.1.0",
 )
-
-rust_test(
-    name = "toolchain_pin_test",
-    compile_data = [
-        "//euhedral-core:verus-files.toml",
-        "//euhedral-data-structures:verus-files.toml",
-        "//euhedral-ingest-proofs:verus-files.toml",
-        "//euhedral-weak-memory:verus-files.toml",
-    ] + glob(
-        [
-            "README.md",
-            "tests/**",
-            "verus-files.toml",
-        ],
-        exclude = ["tests/**/*.rs"],
-        allow_empty = True,
-    ),
-    crate_name = "toolchain_pin",
-    crate_root = "tests/toolchain_pin.rs",
-    data = [
-        "//:MODULE.bazel",
-        "//:mise.toml",
-        "//:rust-toolchain.toml",
-    ],
-    deps = [":euhedral_hashing"],
-    edition = "2024",
-    lint_config = ":lints",
-    rustc_env = {
-        "CARGO_MANIFEST_DIR": "euhedral-hashing",
-        "CARGO_TARGET_TMPDIR": "unused-under-bazel",
-    },
-    srcs = ["//:tests/layering.rs"] + glob(
-        [
-            "tests/toolchain_pin.rs",
-            "tests/*/**/*.rs",
-        ],
-        allow_empty = True,
-    ),
-    version = "0.1.0",
-)
-
-rust_test(
-    name = "verus_trust_test",
-    compile_data = [
-        "//euhedral-core:verus-files.toml",
-        "//euhedral-data-structures:verus-files.toml",
-        "//euhedral-ingest-proofs:verus-files.toml",
-        "//euhedral-weak-memory:verus-files.toml",
-    ] + glob(
-        [
-            "README.md",
-            "tests/**",
-            "verus-files.toml",
-        ],
-        exclude = ["tests/**/*.rs"],
-        allow_empty = True,
-    ),
-    crate_name = "verus_trust",
-    crate_root = "tests/verus_trust.rs",
-    data = ["//:workspace_sources"],
-    deps = [":euhedral_hashing"],
-    edition = "2024",
-    lint_config = ":lints",
-    rustc_env = {
-        "CARGO_MANIFEST_DIR": "euhedral-hashing",
-        "CARGO_TARGET_TMPDIR": "unused-under-bazel",
-    },
-    srcs = ["//:tests/layering.rs"] + glob(
-        [
-            "tests/verus_trust.rs",
-            "tests/*/**/*.rs",
-        ],
-        allow_empty = True,
-    ),
-    version = "0.1.0",
-)
-
-# Named by a `#[path]` in another package.
-exports_files(["tests/verus_trust/tokens.rs"], visibility = [
-    "//:__pkg__",
-    "//euhedral-core:__pkg__",
-])

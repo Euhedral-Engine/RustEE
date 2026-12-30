@@ -100,7 +100,7 @@ only after obtaining exclusive access through Arc::get_mut.
 
 ## Boundaries
 
-[Source checks](../../../euhedral-hashing/tests/verus_trust/pipeline.rs)
+[Source checks](../../../tests/verus_trust/pipeline.rs)
 guard the native bindings, routing, callback order, panic handling,
 control delegation and slot reuse. The verified operations rely on the
 frame manager and chain to attach the supplied slot, report exactly once

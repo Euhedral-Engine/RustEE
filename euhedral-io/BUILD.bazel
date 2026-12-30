@@ -1580,9 +1580,3 @@ rust_test(
     ],
     version = "0.1.0",
 )
-
-# Named by a `#[path]` in another package.
-exports_files(["clippy.toml"], visibility = [
-    "//:__pkg__",
-    "//euhedral-core:__pkg__",
-])
