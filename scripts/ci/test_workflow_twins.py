@@ -961,8 +961,11 @@ class Gitea(unittest.TestCase):
             self.assertEqual(s.get("if"), MERGE_SKIP_IF, s.get("name"))
         # A skip publishes every output as a run affecting nothing does: the `merge` step's value, else `affected`'s.
         for name, value in GITEA["jobs"]["changes"]["outputs"].items():
-            affected = "euhedral_core" if name == "proofs" else name
-            self.assertEqual(value, f"${{{{ steps.merge.outputs.{name} || steps.affected.outputs.{affected} }}}}")
+            if name == "proofs":
+                self.assertEqual(value, "${{ steps.merge.outputs.proofs || (steps.affected.outputs.euhedral_ingest_proofs "
+                                        "== 'true' && 'true' || steps.affected.outputs.euhedral_core) }}")
+            else:
+                self.assertEqual(value, f"${{{{ steps.merge.outputs.{name} || steps.affected.outputs.{name} }}}}")
         self.assertNotIn("steps.merge", json.dumps(GITHUB["jobs"]["changes"]))
         self.assertNotIn(MERGE_STEP, json.dumps(GITHUB["jobs"]["changes"]))
 
@@ -1174,7 +1177,7 @@ class Gitea(unittest.TestCase):
     def test_measured_release_requires_a_successful_verifier_and_proof_counts(self):
         scripts = os.path.join(ROOT, "scripts", "verus")
         for layer, package in (("weak", "euhedral-weak-memory"), ("structures", "euhedral-data-structures"),
-                               ("core", "euhedral-core")):
+                               ("core", "euhedral-ingest-proofs")):
             expected_crates = ["vstd", package] if layer == "weak" else [package]
             proof_counts = "".join(
                 f"Checking {crate} v0.1.0\nverification results:: 1 verified, 0 errors\n" for crate in expected_crates

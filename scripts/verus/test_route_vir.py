@@ -56,15 +56,15 @@ class RouteVir(unittest.TestCase):
             self.assertIn(f"{key}={self.env[key]}{SEPARATOR}--log-dir{SEPARATOR}{self.output / crate}\n", result.stdout)
 
     def test_core_focus_routes_only_the_selected_package(self):
-        key = " __VERUS_DRIVER_ARGS_FOR_euhedral-core-3"
-        self.env["VIR_PACKAGE"] = "euhedral-core"
+        key = " __VERUS_DRIVER_ARGS_FOR_euhedral-ingest-proofs-3"
+        self.env["VIR_PACKAGE"] = "euhedral-ingest-proofs"
         self.env[key] = DATA_FLAGS
         self.env[WEAK_MEMORY] = "unverified dependency"
         self.env.pop(DATA_STRUCTURES)
         self.echo_cargo()
-        result = self.invoke("check", "-p", "euhedral-core")
+        result = self.invoke("check", "-p", "euhedral-ingest-proofs")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn(f"{key}={DATA_FLAGS}{SEPARATOR}--log-dir{SEPARATOR}{self.output / 'euhedral_core'}\n", result.stdout)
+        self.assertIn(f"{key}={DATA_FLAGS}{SEPARATOR}--log-dir{SEPARATOR}{self.output / 'euhedral_ingest_proofs'}\n", result.stdout)
 
     def test_missing_or_ambiguous_routes_stop_before_cargo(self):
         self.env.pop(DATA_STRUCTURES)

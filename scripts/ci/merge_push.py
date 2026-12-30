@@ -168,7 +168,8 @@ def warm_proofs(git=run_git):
     """Only protected jobs can publish proof actions for later pull requests."""
     changed = git("diff", "--name-only", "HEAD^", "HEAD", "--", "Cargo.*", "*/Cargo.toml", "mise.toml",
                   ".bazelversion", "scripts/ci/verus-version", "scripts/verus", "euhedral-weak-memory",
-                  "euhedral-data-structures", "euhedral-hashing", "euhedral-hardware-utils", "euhedral-core")
+                  "euhedral-data-structures", "euhedral-hashing", "euhedral-hardware-utils", "euhedral-core",
+                  "euhedral-ingest-proofs")
     return "true" if changed else "false"
 
 

@@ -440,7 +440,8 @@ nothing, so the exit status alone proves nothing. The proof actions use the Rust
 wrappers cannot drop the environment variables that tell Verus which crates to check.
 
 Bazel verifies vstd and weak memory first, then data structures, then
-core. Each dependent action builds the imported specifications from the
+the ingest proof crate. Its mounted production sources must appear in
+the core file list and supply checked bodies at their production paths. Each dependent action builds the imported specifications from the
 same locked sources and focuses verification on its own crate. All three
 produce compressed VIR for the source audit, which runs on cache hits too.
 A change under ingest leaves the lower action reusable. The actions use

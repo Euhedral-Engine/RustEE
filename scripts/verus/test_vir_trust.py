@@ -417,6 +417,47 @@ methods!(C, take);"""
         self.assertTrue(self.check(source, derived.replace("fmt", "unknown") + method))
 
 
+class ProductionIngest(unittest.TestCase):
+    def setUp(self):
+        self.root = pathlib.Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.core = self.root / "euhedral-core"
+        self.proofs = self.root / "euhedral-ingest-proofs"
+        self.source = self.core / "src/ingest/slot.rs"
+        self.source.parent.mkdir(parents=True)
+        self.source.write_text("fn f() {}")
+        (self.core / "verus-files.toml").write_text('proven = ["src/ingest/slot.rs"]')
+        (self.proofs / "src").mkdir(parents=True)
+        (self.proofs / "Cargo.toml").write_text('[package]\nname = "euhedral-ingest-proofs"\n[package.metadata.verus]\nverify = true')
+        (self.proofs / "verus-files.toml").write_text("proven = []")
+        self.mounted = "euhedral-ingest-proofs/src/../../euhedral-core/src/ingest/slot.rs"
+        self.lib = self.proofs / "src/lib.rs"
+        self.lib.write_text('#[path = "../../euhedral-core/src/ingest/slot.rs"] mod slot;')
+        (self.root / "Cargo.toml").write_text('[workspace]\nmembers = ["euhedral-core", "euhedral-ingest-proofs"]')
+
+    def test_only_the_production_body_satisfies_the_mount(self):
+        files, sourced = vir_trust.read_proven(self.root)
+        crate = "euhedral_ingest_proofs"
+        module = crate + "::t%slot"
+        log = function(module + "::f", module, span="1:1: 1:10 (#0)").replace("c/src/m.rs", self.mounted)
+        self.assertEqual(vir_trust.check({crate: log}, files, {crate}, sourced), [])
+        for altered in ("", log.replace(self.mounted, "euhedral-ingest-proofs/src/slot.rs"),
+                        log.replace("::t%slot", "::t%other"), log.replace("1:8: 1:10", "1:7: 1:10")):
+            with self.subTest(log=altered):
+                self.assertTrue(vir_trust.check({crate: altered}, files, {crate}, sourced))
+
+    def test_a_local_copy_cannot_replace_a_declared_production_file(self):
+        self.lib.write_text("mod slot;")
+        (self.proofs / "src/slot.rs").write_text(self.source.read_text())
+        with self.assertRaisesRegex(ValueError, "no module in the proof build"):
+            vir_trust.read_proven(self.root)
+
+    def test_an_empty_or_escaping_mount_list_is_rejected(self):
+        for entries in ('[]', '["src/ingest/../ingest/slot.rs"]'):
+            (self.core / "verus-files.toml").write_text("proven = " + entries)
+            with self.assertRaises(ValueError):
+                vir_trust.read_proven(self.root)
+
+
 class MountedProofClients(unittest.TestCase):
     CLIENT = "tests/unit/queues/core/actual_arc_role_control.rs"
     MOUNT = '#[cfg(verus_keep_ghost)] #[path = "../../' + CLIENT + '"] mod actual_arc_role_control;'

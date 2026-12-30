@@ -57,7 +57,7 @@ jobs:
       euhedral_data_structures: ${{ steps.affected.outputs.euhedral_data_structures }}
       euhedral_hashing: ${{ steps.affected.outputs.euhedral_hashing }}
       euhedral_hardware_utils: ${{ steps.affected.outputs.euhedral_hardware_utils }}
-      proofs: ${{ steps.affected.outputs.euhedral_core }}
+      proofs: ${{ (steps.affected.outputs.euhedral_ingest_proofs == 'true' && 'true' || steps.affected.outputs.euhedral_core) }}
       euhedral_core: ${{ steps.affected.outputs.euhedral_core }}
       euhedral_graph: ${{ steps.affected.outputs.euhedral_graph }}
       euhedral_io: ${{ steps.affected.outputs.euhedral_io }}

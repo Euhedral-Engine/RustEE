@@ -40,6 +40,8 @@ from source_modules import IDENTIFIER, modules_of  # noqa: E402
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 FILE_LIST = "verus-files.toml"
 PROOF_CLIENTS = "tests/unit/"
+INGEST_PROOFS = "euhedral-ingest-proofs"
+CORE = "euhedral-core"
 PATTERNS = (
     "external_body",
     "fn_specification",
@@ -508,11 +510,36 @@ class ProvenFile:
         return None
 
 
+def ingest_mounts(root):
+    """Read proven production inputs under their paths relative to the proof crate."""
+    core = root.resolve() / CORE
+    listed = core / FILE_LIST
+    if not listed.is_file():
+        raise ValueError(f"{CORE}: missing production proof file list")
+    sources = {}
+    for relative in tomllib.loads(listed.read_text()).get("proven", []):
+        path = pathlib.PurePosixPath(relative)
+        source = core / path
+        if (not relative.startswith("src/ingest/") or path.as_posix() != relative or ".." in path.parts
+                or path.suffix != ".rs" or source.resolve() != source or not source.is_file()):
+            raise ValueError(f"{CORE}/{relative}: expected a regular production source beneath src/ingest")
+        sources[f"../{CORE}/{relative}"] = source.read_text()
+    if not sources:
+        raise ValueError(f"{CORE}: no proven production ingest sources")
+    return sources
+
+
 def read_proven(root):
     """crate -> [ProvenFile] from each member's file list, and crate -> the modules of all its `src/` files."""
     workspace = tomllib.loads((root / "Cargo.toml").read_text())["workspace"]
     found, sourced = {}, {}
-    for member in workspace.get("members", []):
+    members = workspace.get("members", [])
+    mounted = INGEST_PROOFS in members
+    if mounted and (CORE not in members or not (root / INGEST_PROOFS / FILE_LIST).is_file()):
+        raise ValueError(f"{INGEST_PROOFS}: missing production member or proof file list")
+    for member in members:
+        if mounted and member == CORE:
+            continue
         listed = root / member / FILE_LIST
         if not listed.is_file():
             continue
@@ -521,6 +548,11 @@ def read_proven(root):
             path.relative_to(root / member).as_posix(): path.read_text() for path in (root / member / "src").rglob("*.rs")
         }
         proven = tomllib.loads(listed.read_text()).get("proven", [])
+        mounts = {}
+        if member == INGEST_PROOFS:
+            mounts = ingest_mounts(root)
+            texts.update(mounts)
+            proven.extend(mounts)
         member_dir = (root / member).resolve()
         for relative in proven:
             if not relative.startswith(PROOF_CLIENTS):
@@ -539,8 +571,8 @@ def read_proven(root):
             if relative not in modules:
                 raise ValueError(f"{member}/{relative}: proven, but no module in the proof build declares this file")
             found.setdefault(crate, []).append(ProvenFile(
-                f"{member}/{relative}", modules[relative], texts[relative], rules[relative], externs,
-                requires_body=relative.startswith(PROOF_CLIENTS),
+                posixpath.normpath(f"{member}/{relative}"), modules[relative], texts[relative], rules[relative], externs,
+                requires_body=relative.startswith(PROOF_CLIENTS) or relative in mounts,
             ))
     return found, sourced
 

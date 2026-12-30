@@ -14,7 +14,7 @@ pack workspace Cargo.toml Cargo.lock mise.toml scripts/ci/verus-version scripts/
     euhedral-*/Cargo.toml euhedral-{memory,gpu}/examples
 pack weak euhedral-weak-memory
 pack structures euhedral-data-structures euhedral-hashing
-pack core euhedral-core euhedral-hardware-utils
+pack core euhedral-core euhedral-ingest-proofs euhedral-hardware-utils
 cp -r "$RUNNER_TEMP/verus/verus-x86-linux" "$work/verus"
 # The runner's shell proxies depend on job variables and can drop Verus driver flags.
 cp "${CI_RUSTUP:-$(command -v rustup)}" "$work/verus/rustup"
