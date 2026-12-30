@@ -107,17 +107,15 @@ mod tests {
         let (sink, receiver) = attached();
         let source = sink.delegate();
         sink.complete_gracefully();
-        let published = sink
-            .source
-            .publish(Tracked::new(7, &fates), |producer, frame| {
-                // The worker finds the queue empty with the offer entered but not queued.
-                source.request(1);
-                assert!(
-                    !sink.is_complete(),
-                    "an entered offer holds the source open"
-                );
-                producer.offer(frame)
-            });
+        let worker = source.clone();
+        super::super::tests::before_offer(move || {
+            worker.request(1);
+            assert!(
+                !worker.is_complete(),
+                "an entered offer holds the source open"
+            );
+        });
+        let published = sink.offer(Tracked::new(7, &fates));
         assert!(published.is_ok());
         source.request(1);
         assert_eq!(receiver.received(), vec![7], "delivered once");
@@ -145,12 +143,9 @@ mod tests {
     fn a_forced_complete_inside_an_offer_drops_the_frame_with_the_queue_and_never_runs_it() {
         let counts = Arc::new(LifecycleCounts::default());
         let (sink, receiver) = attached();
-        let published = sink
-            .source
-            .publish(LifecycleFrame::new(7, &counts), |producer, frame| {
-                IngestSink::complete(&sink);
-                producer.offer(frame)
-            });
+        let completing = sink.delegate();
+        super::super::tests::before_offer(move || completing.complete());
+        let published = sink.offer(LifecycleFrame::new(7, &counts));
         assert!(
             published.is_ok(),
             "an offer racing a forced complete may be accepted"
@@ -205,14 +200,14 @@ mod tests {
         let (sink, _receiver) = attached();
         let source = sink.delegate();
         let panicked = panic::catch_unwind(AssertUnwindSafe(|| {
-            let _ = sink
-                .source
-                .publish(Tracked::new(1, &fates), |_, _| panic!("the queue failed"));
+            super::super::tests::before_offer(|| panic!("the queue failed"));
+            let _ = sink.offer(Tracked::new(1, &fates));
         }));
         assert!(panicked.is_err());
+        // Ask the producer for a missing partition to exercise refusal after admission.
         let refused = sink
             .source
-            .publish(Tracked::new(2, &fates), |_, frame| Err(frame));
+            .publish(Tracked::new(2, &fates), Destination::Partition(1));
         assert!(refused.is_err());
         sink.complete_gracefully();
         source.request(1);
