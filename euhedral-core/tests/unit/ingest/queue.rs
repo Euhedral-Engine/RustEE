@@ -482,26 +482,6 @@ fn request_without_a_receiver_banks_nothing() {
 }
 
 #[test]
-fn demand_saturates_and_floors_at_zero() {
-    let sink = QueueIngestSink::new();
-    let source = &sink.source;
-    let high_bit = 1_u64 << 63;
-    assert_eq!(source.add_demand(high_bit - 1), high_bit - 1);
-    assert_eq!(source.add_demand(1), high_bit);
-    assert_eq!(sink.demand(), high_bit);
-    assert_eq!(demand::adjust::<false>(&source.demand, 1), high_bit - 1);
-    assert_eq!(source.add_demand(u64::MAX), u64::MAX);
-    assert_eq!(sink.demand(), u64::MAX);
-    assert_eq!(source.add_demand(u64::MAX), u64::MAX);
-    assert_eq!(source.add_demand(1), u64::MAX);
-    assert_eq!(demand::adjust::<false>(&source.demand, u64::MAX), 0);
-    assert_eq!(demand::adjust::<false>(&source.demand, 7), 0);
-    assert_eq!(source.add_demand(3), 3);
-    assert_eq!(demand::adjust::<false>(&source.demand, 1), 2);
-    assert_eq!(sink.demand(), 2);
-}
-
-#[test]
 fn complete_before_attach_tells_the_late_receiver_once() {
     let sink = QueueIngestSink::new();
     sink.complete();

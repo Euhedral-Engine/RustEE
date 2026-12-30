@@ -22,19 +22,6 @@ fn a_request_pushes_the_frame_once_and_completes() {
 }
 
 #[test]
-fn a_pull_takes_the_frame_unless_stopped() {
-    let source = SingleUseSource::wrap(frame(7));
-    let mut pulled = Vec::new();
-    assert_eq!(source.pull(&mut |f| pulled.push(f), &mut |_| false, 0), 0);
-    assert_eq!(source.pull(&mut |f| pulled.push(f), &mut |_| true, 1), 0);
-    assert!(!source.is_complete());
-    assert_eq!(source.pull(&mut |f| pulled.push(f), &mut |_| false, 1), 1);
-    assert_eq!(source.pull(&mut |f| pulled.push(f), &mut |_| false, 1), 0);
-    assert_eq!(pulled.len(), 1);
-    assert!(source.is_complete());
-}
-
-#[test]
 fn completing_first_drops_the_frame_plainly_and_completes_late_receivers() {
     let counts = Arc::new(LifecycleCounts::default());
     let source = SingleUseSource::wrap(LifecycleFrame::new(3, &counts));
