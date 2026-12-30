@@ -16,16 +16,23 @@ type Adapter = (
 const HOSTS: &[Adapter] = &[
     ("single_use", &["slot"], &[
         ("wrap", "Arc::new_cyclic(|this: &Weak<Self>| Self { slot: Slot::new(frame), downstream: DownstreamSlot::new(), this: this.clone(), })"),
-        ("pull_generic", "self.slot.pull(demand, |frame| self.test_stop(frame, stop), |frame| self.deliver(frame, consumer),)"),
+        ("pull_generic", "self.slot.pull(demand, |frame| self.test_stop(frame, stop), |frame| self.deliver(frame, consumer), |frame| self.dispose(frame, true),)"),
         ("test_stop", r#"let mut guard = StopGuard { source: self, frame: Some(frame), };
             let stopped = stop(guard.frame.as_ref().expect("held until disarmed"));
             (guard.frame.take().expect("held until disarmed"), stopped)"#),
-        ("deliver", "let mut guard = CompleteOnUnwind { source: self, armed: true, }; consume(frame); guard.armed = false; self.complete();"),
+        ("deliver", "let mut guard = CompleteOnUnwind { source: self, armed: true, }; consume(frame); guard.armed = false; self.finish_held();"),
+        ("finish_held", "self.complete(); self.slot.arrive(|| self.downstream.fire_completion());"),
+        ("dispose", "let dropped = catch_unwind(AssertUnwindSafe(|| drop(frame)));
+            if held { self.finish_held(); } else { self.downstream.fire_completion(); }
+            if let Err(payload) = dropped {
+                if !panicking() { resume_unwind(payload); }
+                let _ = catch_unwind(AssertUnwindSafe(|| drop(payload)));
+            }"),
         ("request_direct", "self.slot.request(demand, || self.downstream.fast_receiver(), |receiver, frame| self.deliver(frame, |frame| receiver.push(frame)),);"),
         ("pull", "self.pull_generic(&mut |frame| consumer(frame), &mut |frame| stop(frame), demand,)"),
         ("fast_source_erased", "self.this.upgrade().map(|source| Box::new(source) as Box<dyn Any>)"),
         ("request", "self.request_direct(demand);"),
-        ("complete", "self.slot.close(|| { self.downstream.complete(); }, |untaken| { drop(untaken); self.downstream.fire_completion(); },);"),
+        ("complete", "self.slot.close(|| { self.downstream.complete(); }, |frame| self.dispose(frame, false), || self.downstream.fire_completion(),);"),
         ("add_downstream", "self.downstream.attach(self.clone(), downstream);"),
         ("is_complete", "self.downstream.is_complete()"),
         ("on_complete", "self.downstream.on_complete(callback)"),
@@ -148,8 +155,7 @@ pub(super) fn problems(sources: &[Source]) -> Vec<String> {
                     "StopGuard",
                     "fn drop(&mut self) {
                     if let Some(frame) = self.frame.take() {
-                        let _ = catch_unwind(AssertUnwindSafe(|| drop(frame)));
-                        let _ = catch_unwind(AssertUnwindSafe(|| { self.source.complete(); }));
+                        let _ = catch_unwind(AssertUnwindSafe(|| self.source.dispose(frame, true)));
                     }
                 } }",
                 ),
@@ -157,7 +163,7 @@ pub(super) fn problems(sources: &[Source]) -> Vec<String> {
                     "CompleteOnUnwind",
                     "fn drop(&mut self) {
                     if self.armed {
-                        let _ = catch_unwind(AssertUnwindSafe(|| { self.source.complete(); }));
+                        let _ = catch_unwind(AssertUnwindSafe(|| { self.source.finish_held(); }));
                     }
                 } }",
                 ),

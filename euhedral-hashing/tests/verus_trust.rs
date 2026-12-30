@@ -4385,6 +4385,13 @@ fn ingest_dispatch_preserves_the_checked_arguments_and_outcomes() {
             "mod slot;",
             "mod slot; unsafe impl Sync for SingleUseSource {}",
         ),
+        ("single_use", "self.slot.arrive(", "self.unchecked.arrive("),
+        (
+            "single_use",
+            "self.dispose(frame, true)",
+            "self.dispose(frame, false)",
+        ),
+        ("single_use", "!panicking()", "panicking()"),
         ("single_use", "self.slot.pull(", "self.unchecked.pull("),
         ("single_use", "use slot::Slot;", "use alternate::Slot;"),
         ("mod", "pub use array::", "pub use unchecked::"),
