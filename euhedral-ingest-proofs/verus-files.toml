@@ -1,8 +1,0 @@
-# The Verus labels of this crate's files, written from the first line of each file by
-# the workspace trust check. Set VERUS_FILES_UPDATE=1 when running it to rewrite this file.
-# A proven file is checked by Verus; a trusted file is reviewed by hand, pinned here by its SHA-256.
-proven = [
-]
-
-[trusted]
-"src/lib.rs" = "519316d9b567f7dd3df67d628ef3167547ad73602240684d1caa0727305a07ff"

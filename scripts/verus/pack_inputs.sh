@@ -11,6 +11,6 @@ pack weak euhedral-weak-memory
 # Data structures mounts proof clients under tests.
 pack structures --exclude=euhedral-hashing/tests --exclude=euhedral-hashing/BUILD.bazel \
     --exclude=euhedral-hashing/verus-files.toml euhedral-data-structures euhedral-hashing
-pack core euhedral-core euhedral-ingest-proofs euhedral-hardware-utils
+pack core euhedral-core euhedral-hardware-utils
 pack verus -C "$work" verus
 pack vendor -C "$work" vendor .cargo

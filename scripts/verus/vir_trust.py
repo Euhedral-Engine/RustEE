@@ -39,10 +39,9 @@ from source_functions import source_functions
 from source_modules import IDENTIFIER, modules_of  # noqa: E402
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
-ROOTS = {"weak": "euhedral_weak_memory", "structures": "euhedral_data_structures", "core": "euhedral_ingest_proofs"}
+ROOTS = {"weak": "euhedral_weak_memory", "structures": "euhedral_data_structures", "core": "euhedral_core"}
 FILE_LIST = "verus-files.toml"
 PROOF_CLIENTS = "tests/unit/"
-INGEST_PROOFS = "euhedral-ingest-proofs"
 CORE = "euhedral-core"
 INGEST_CLIENTS = PROOF_CLIENTS + "ingest/"
 PATTERNS = (
@@ -513,63 +512,41 @@ class ProvenFile:
         return None
 
 
-def ingest_mounts(root):
-    """Read proven production inputs under their paths relative to the proof crate."""
-    core = root.resolve() / CORE
-    listed = core / FILE_LIST
-    if not listed.is_file():
-        raise ValueError(f"{CORE}: missing production proof file list")
-    sources = {}
-    production = False
-    for relative in tomllib.loads(listed.read_text()).get("proven", []):
-        path = pathlib.PurePosixPath(relative)
-        source = core / path
-        ingest = relative.startswith("src/ingest/")
-        if (not relative.startswith(("src/ingest/", INGEST_CLIENTS)) or path.as_posix() != relative
-                or ".." in path.parts or path.suffix != ".rs" or source.resolve() != source or not source.is_file()):
-            raise ValueError(f"{CORE}/{relative}: expected a regular ingest source or ingest proof client")
-        sources[f"../{CORE}/{relative}"] = source.read_text()
-        if ingest and "verus" not in path.parts:
-            production = True
-    if not production:
-        raise ValueError(f"{CORE}: no proven production ingest sources")
-    return sources
-
-
 def read_proven(root):
     """crate -> [ProvenFile] from each member's file list, and crate -> the modules of all its `src/` files."""
     workspace = tomllib.loads((root / "Cargo.toml").read_text())["workspace"]
     found, sourced = {}, {}
     members = workspace.get("members", [])
-    mounted = INGEST_PROOFS in members
-    if mounted and (CORE not in members or not (root / INGEST_PROOFS / FILE_LIST).is_file()):
-        raise ValueError(f"{INGEST_PROOFS}: missing production member or proof file list")
     for member in members:
-        if mounted and member == CORE:
-            continue
         listed = root / member / FILE_LIST
         if not listed.is_file():
+            if member == CORE:
+                raise ValueError(f"{CORE}: missing production proof file list")
             continue
         crate = tomllib.loads((root / member / "Cargo.toml").read_text())["package"]["name"].replace("-", "_")
         texts = {
             path.relative_to(root / member).as_posix(): path.read_text() for path in (root / member / "src").rglob("*.rs")
         }
         proven = tomllib.loads(listed.read_text()).get("proven", [])
-        mounts = {}
-        if member == INGEST_PROOFS:
-            mounts = ingest_mounts(root)
-            texts.update(mounts)
-            proven.extend(mounts)
         member_dir = (root / member).resolve()
+        production = set()
         for relative in proven:
-            if not relative.startswith(PROOF_CLIENTS):
+            if member == CORE:
+                if not relative.startswith(("src/ingest/", INGEST_CLIENTS)):
+                    raise ValueError(f"{member}/{relative}: expected an ingest source or proof client")
+                if relative.startswith("src/ingest/") and "/verus/" not in relative:
+                    production.add(relative)
+            elif not relative.startswith(PROOF_CLIENTS):
                 continue
             path = pathlib.PurePosixPath(relative)
             source = member_dir / path
             if (path.as_posix() != relative or ".." in path.parts or path.suffix != ".rs"
                     or source.resolve() != source or not source.is_file()):
-                raise ValueError(f"{member}/{relative}: expected a regular proof client beneath {PROOF_CLIENTS}")
+                kind = "ingest input" if member == CORE else f"proof client beneath {PROOF_CLIENTS}"
+                raise ValueError(f"{member}/{relative}: expected a regular {kind}")
             texts[relative] = source.read_text()
+        if member == CORE and not production:
+            raise ValueError(f"{CORE}: no proven production ingest sources")
         rules = {}
         modules = modules_of(crate, texts, inherited_rules=rules)
         sourced[crate] = set(modules.values())
@@ -577,10 +554,13 @@ def read_proven(root):
         for relative in proven:
             if relative not in modules:
                 raise ValueError(f"{member}/{relative}: proven, but no module in the proof build declares this file")
-            client = relative.startswith((PROOF_CLIENTS, f"../{CORE}/{INGEST_CLIENTS}"))
+            if relative in production:
+                expected = f"{crate}::verus::{pathlib.PurePosixPath(relative).stem}"
+                if modules[relative] != expected:
+                    raise ValueError(f"{member}/{relative}: expected production module {expected}")
             found.setdefault(crate, []).append(ProvenFile(
                 posixpath.normpath(f"{member}/{relative}"), modules[relative], texts[relative], rules[relative], externs,
-                requires_body=client or (relative in mounts and "/verus/" not in relative),
+                requires_body=relative.startswith(PROOF_CLIENTS) or relative in production,
             ))
     return found, sourced
 

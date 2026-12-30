@@ -4380,6 +4380,23 @@ fn core_external_dependencies_are_pinned() {
 }
 
 #[test]
+fn native_builds_load_the_production_ingest_module() {
+    let (_, _, mut sources) = read_workspace();
+    let root = sources
+        .iter_mut()
+        .find(|source| source.path == "euhedral-core/src/lib.rs")
+        .unwrap();
+    root.text = root
+        .text
+        .replace("pub mod ingest;", "#[path = \"other.rs\"] pub mod ingest;");
+    assert!(
+        ingest::problems(&sources)
+            .iter()
+            .any(|issue| issue.contains("public core ingest module"))
+    );
+}
+
+#[test]
 fn ingest_dispatch_preserves_the_checked_arguments_and_outcomes() {
     let (_, _, mut sources) = read_workspace();
     let initial = ingest::problems(&sources);

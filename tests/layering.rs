@@ -14,7 +14,6 @@ const LAYERS: &[(&str, u8)] = &[
     ("euhedral-data-structures", 1),
     ("euhedral-hardware-utils", 2),
     ("euhedral-core", 3),
-    ("euhedral-ingest-proofs", 3),
     ("euhedral-graph", 4),
     ("euhedral-memory", 5),
     ("euhedral-io", 6),
@@ -200,10 +199,6 @@ fn crates_depend_only_on_lower_layers() {
                 // A crate may name itself to turn on its own features for its tests.
                 continue;
             }
-            assert_ne!(
-                dep, "euhedral-ingest-proofs",
-                "{member} depends on a verification target"
-            );
             let theirs = layer(&dep).unwrap_or_else(|| panic!("add {dep} to LAYERS"));
             assert!(
                 theirs < own,
@@ -223,6 +218,7 @@ fn workspace_checks_stay_out_of_member_builds() {
             "//:tests/",
             ":clippy.toml\"",
             ":verus-files.toml\"",
+            ":__pkg__",
         ] {
             assert!(
                 !build.contains(input),

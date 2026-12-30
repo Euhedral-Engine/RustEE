@@ -441,7 +441,8 @@ nothing, so the exit status alone proves nothing. The proof actions use the Rust
 wrappers cannot drop the environment variables that tell Verus which crates to check.
 
 Three required jobs verify weak memory with vstd, data structures and
-the ingest proof crate independently. Mounted ingest sources must appear
+core independently. The [core proof module](../../euhedral-core/src/verus/mod.rs)
+loads the production ingest operations by path. These sources must appear
 in the core file list and supply checked bodies at their production paths.
 Each Bazel action includes the locked sources of its dependencies and
 builds their specifications. Each job checks the verification counts and

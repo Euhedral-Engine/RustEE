@@ -12,7 +12,6 @@ pub(super) const COMMITTED: &[&str] = &[
     "euhedral-core",
     "euhedral-data-structures",
     "euhedral-hashing",
-    "euhedral-ingest-proofs",
     "euhedral-weak-memory",
 ];
 
