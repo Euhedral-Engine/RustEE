@@ -1,3 +1,4 @@
+// verus: trusted
 //! Frames, frame pools and pipelines executed by the Euhedral control plane.
 //!
 //! - [`frames`]: the [`Frame`](frames::Frame) trait every unit of work implements, and the stock
@@ -21,6 +22,7 @@
 //! A frame is owned by whoever holds its `Box`: queues, executors and pools move it rather than
 //! share it, so a frame needs no locking and is never touched by two threads at once.
 
+#![cfg_attr(verus_keep_ghost, feature(proc_macro_hygiene))]
 #![cfg_attr(
     test,
     allow(
@@ -30,14 +32,28 @@
     )
 )]
 
+#[allow(
+    unused_imports,
+    reason = "cargo verus requires the prelude at the crate root"
+)]
+use vstd::prelude::*;
+
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 pub mod config;
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 pub mod control_plane;
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 pub mod flow_control;
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 pub mod frames;
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 pub mod generics;
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 pub mod impls;
 pub mod ingest;
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 pub mod metrics;
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 pub mod utils;
 
 /// Compiles and runs the examples in the crate README as doctests.
