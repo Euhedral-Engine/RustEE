@@ -578,27 +578,29 @@ jobs:
       # Call cargo-verus directly because Cargo sets CARGO when launching a subcommand.
       - name: Verify euhedral-weak-memory and euhedral-data-structures
         run: |
-          set -o pipefail
           work="$RUNNER_TEMP/verus-out"
           mkdir "$work"
-          REAL_CARGO="$(command -v cargo)" CARGO="$PWD/scripts/verus/route_vir.py" \
-            VIR_OUTPUT="$work/vir" CARGO_TARGET_DIR="$work/target" \
-            cargo-verus verus verify --locked --release -p euhedral-weak-memory -p euhedral-data-structures --features verus -- --log vir 2>&1 | tee "$work/verify.log"
-          /usr/bin/python3 -I scripts/verus/check_verified.py "$work/verify.log" vstd euhedral-weak-memory euhedral-data-structures
+          /usr/bin/python3 -I scripts/verus/measure_step.py release /usr/bin/bash -eo pipefail -s -- "$work" <<'BASH'
+            work="$1"
+            REAL_CARGO="$(command -v cargo)" CARGO="$PWD/scripts/verus/route_vir.py" \
+              VIR_OUTPUT="$work/vir" CARGO_TARGET_DIR="$work/target" \
+              cargo-verus verus verify --locked --release -p euhedral-weak-memory -p euhedral-data-structures --features verus -- --log vir </dev/null 2>&1 | tee "$work/verify.log"
+            /usr/bin/python3 -I scripts/verus/check_verified.py "$work/verify.log" vstd euhedral-weak-memory euhedral-data-structures
+          BASH
 
       # Verus verified every function of every proven file (each crate's verus-files.toml): none has an unchecked body,
       # an assume or an external specification, and none was left unverified; a missing or empty log fails.
       - name: Check Verus verified every proven file
-        run: /usr/bin/python3 -I scripts/verus/vir_trust.py "$RUNNER_TEMP/verus-out/vir"
+        run: /usr/bin/python3 -I scripts/verus/measure_step.py vir-trust /usr/bin/python3 -I scripts/verus/vir_trust.py "$RUNNER_TEMP/verus-out/vir"
 
       # Each probe case must come out as its first line says: the must-fail cases are rejected for their reason. They check
       # that the weak-memory layer's hand-written rules grant no more than the hardware does.
       - name: Run the must-fail probes
-        run: /usr/bin/python3 -I scripts/verus/probes.py
+        run: /usr/bin/python3 -I scripts/verus/measure_step.py probes /usr/bin/python3 -I scripts/verus/probes.py
 
       # Every type that can hold a permission or a view is classified, so a new one cannot become objective unseen.
       - name: Audit the Objective classification
-        run: /usr/bin/python3 -I scripts/verus/objective_audit.py
+        run: /usr/bin/python3 -I scripts/verus/measure_step.py objective /usr/bin/python3 -I scripts/verus/objective_audit.py
 
   # forge's conformance check of the build contracts (build/CONTRACTS.md), from forge's main, never from this checkout: the
   # code under test does not supply its own checker. The bazel label's jobs get no token, so this job, which has one,
