@@ -294,6 +294,11 @@ rust_test(
     edition = "2024",
     lint_config = ":lints",
     version = "0.1.0",
+    visibility = [
+        "//scripts/ci:__pkg__",
+        "//tools/miri:__pkg__",
+        "//tools/miri/toolchain:__pkg__",
+    ],
 )
 
 # The doctests, the README's included.
@@ -303,6 +308,11 @@ rust_doc_test(
     crate_features = [
         "async-io",
         "default",
+    ],
+    visibility = [
+        "//scripts/ci:__pkg__",
+        "//tools/miri:__pkg__",
+        "//tools/miri/toolchain:__pkg__",
     ],
 )
 
@@ -355,6 +365,11 @@ rust_test(
         allow_empty = True,
     ),
     version = "0.1.0",
+    visibility = [
+        "//scripts/ci:__pkg__",
+        "//tools/miri:__pkg__",
+        "//tools/miri/toolchain:__pkg__",
+    ],
 )
 
 rust_test(
@@ -406,6 +421,11 @@ rust_test(
         allow_empty = True,
     ),
     version = "0.1.0",
+    visibility = [
+        "//scripts/ci:__pkg__",
+        "//tools/miri:__pkg__",
+        "//tools/miri/toolchain:__pkg__",
+    ],
 )
 
 rust_test(
@@ -457,6 +477,11 @@ rust_test(
         allow_empty = True,
     ),
     version = "0.1.0",
+    visibility = [
+        "//scripts/ci:__pkg__",
+        "//tools/miri:__pkg__",
+        "//tools/miri/toolchain:__pkg__",
+    ],
 )
 
 rust_test(
@@ -508,6 +533,11 @@ rust_test(
         allow_empty = True,
     ),
     version = "0.1.0",
+    visibility = [
+        "//scripts/ci:__pkg__",
+        "//tools/miri:__pkg__",
+        "//tools/miri/toolchain:__pkg__",
+    ],
 )
 
 rust_test(
@@ -559,6 +589,11 @@ rust_test(
         allow_empty = True,
     ),
     version = "0.1.0",
+    visibility = [
+        "//scripts/ci:__pkg__",
+        "//tools/miri:__pkg__",
+        "//tools/miri/toolchain:__pkg__",
+    ],
 )
 
 rust_test(
@@ -610,6 +645,11 @@ rust_test(
         allow_empty = True,
     ),
     version = "0.1.0",
+    visibility = [
+        "//scripts/ci:__pkg__",
+        "//tools/miri:__pkg__",
+        "//tools/miri/toolchain:__pkg__",
+    ],
 )
 
 rust_test(
@@ -661,6 +701,11 @@ rust_test(
         allow_empty = True,
     ),
     version = "0.1.0",
+    visibility = [
+        "//scripts/ci:__pkg__",
+        "//tools/miri:__pkg__",
+        "//tools/miri/toolchain:__pkg__",
+    ],
 )
 
 rust_test(
@@ -712,6 +757,11 @@ rust_test(
         allow_empty = True,
     ),
     version = "0.1.0",
+    visibility = [
+        "//scripts/ci:__pkg__",
+        "//tools/miri:__pkg__",
+        "//tools/miri/toolchain:__pkg__",
+    ],
 )
 
 rust_test(
@@ -763,6 +813,11 @@ rust_test(
         allow_empty = True,
     ),
     version = "0.1.0",
+    visibility = [
+        "//scripts/ci:__pkg__",
+        "//tools/miri:__pkg__",
+        "//tools/miri/toolchain:__pkg__",
+    ],
 )
 
 rust_test(
@@ -814,6 +869,11 @@ rust_test(
         allow_empty = True,
     ),
     version = "0.1.0",
+    visibility = [
+        "//scripts/ci:__pkg__",
+        "//tools/miri:__pkg__",
+        "//tools/miri/toolchain:__pkg__",
+    ],
 )
 
 rust_test(
@@ -865,6 +925,11 @@ rust_test(
         allow_empty = True,
     ),
     version = "0.1.0",
+    visibility = [
+        "//scripts/ci:__pkg__",
+        "//tools/miri:__pkg__",
+        "//tools/miri/toolchain:__pkg__",
+    ],
 )
 
 rust_test(
@@ -916,6 +981,11 @@ rust_test(
         allow_empty = True,
     ),
     version = "0.1.0",
+    visibility = [
+        "//scripts/ci:__pkg__",
+        "//tools/miri:__pkg__",
+        "//tools/miri/toolchain:__pkg__",
+    ],
 )
 
 # The library's unit tests (#[cfg(test)]).
@@ -933,6 +1003,11 @@ rust_test(
         "gpu",
     ],
     version = "0.1.0",
+    visibility = [
+        "//scripts/ci:__pkg__",
+        "//tools/miri:__pkg__",
+        "//tools/miri/toolchain:__pkg__",
+    ],
 )
 
 # The doctests, the README's included.
@@ -946,6 +1021,11 @@ rust_doc_test(
     tags = [
         "external",
         "gpu",
+    ],
+    visibility = [
+        "//scripts/ci:__pkg__",
+        "//tools/miri:__pkg__",
+        "//tools/miri/toolchain:__pkg__",
     ],
 )
 
@@ -1002,6 +1082,11 @@ rust_test(
         "gpu",
     ],
     version = "0.1.0",
+    visibility = [
+        "//scripts/ci:__pkg__",
+        "//tools/miri:__pkg__",
+        "//tools/miri/toolchain:__pkg__",
+    ],
 )
 
 rust_test(
@@ -1057,6 +1142,11 @@ rust_test(
         "gpu",
     ],
     version = "0.1.0",
+    visibility = [
+        "//scripts/ci:__pkg__",
+        "//tools/miri:__pkg__",
+        "//tools/miri/toolchain:__pkg__",
+    ],
 )
 
 rust_test(
@@ -1112,6 +1202,11 @@ rust_test(
         "gpu",
     ],
     version = "0.1.0",
+    visibility = [
+        "//scripts/ci:__pkg__",
+        "//tools/miri:__pkg__",
+        "//tools/miri/toolchain:__pkg__",
+    ],
 )
 
 rust_test(
@@ -1167,6 +1262,11 @@ rust_test(
         "gpu",
     ],
     version = "0.1.0",
+    visibility = [
+        "//scripts/ci:__pkg__",
+        "//tools/miri:__pkg__",
+        "//tools/miri/toolchain:__pkg__",
+    ],
 )
 
 rust_test(
@@ -1222,6 +1322,11 @@ rust_test(
         "gpu",
     ],
     version = "0.1.0",
+    visibility = [
+        "//scripts/ci:__pkg__",
+        "//tools/miri:__pkg__",
+        "//tools/miri/toolchain:__pkg__",
+    ],
 )
 
 rust_test(
@@ -1277,6 +1382,11 @@ rust_test(
         "gpu",
     ],
     version = "0.1.0",
+    visibility = [
+        "//scripts/ci:__pkg__",
+        "//tools/miri:__pkg__",
+        "//tools/miri/toolchain:__pkg__",
+    ],
 )
 
 rust_test(
@@ -1332,6 +1442,11 @@ rust_test(
         "gpu",
     ],
     version = "0.1.0",
+    visibility = [
+        "//scripts/ci:__pkg__",
+        "//tools/miri:__pkg__",
+        "//tools/miri/toolchain:__pkg__",
+    ],
 )
 
 rust_test(
@@ -1387,6 +1502,11 @@ rust_test(
         "gpu",
     ],
     version = "0.1.0",
+    visibility = [
+        "//scripts/ci:__pkg__",
+        "//tools/miri:__pkg__",
+        "//tools/miri/toolchain:__pkg__",
+    ],
 )
 
 rust_test(
@@ -1442,6 +1562,11 @@ rust_test(
         "gpu",
     ],
     version = "0.1.0",
+    visibility = [
+        "//scripts/ci:__pkg__",
+        "//tools/miri:__pkg__",
+        "//tools/miri/toolchain:__pkg__",
+    ],
 )
 
 rust_test(
@@ -1497,6 +1622,11 @@ rust_test(
         "gpu",
     ],
     version = "0.1.0",
+    visibility = [
+        "//scripts/ci:__pkg__",
+        "//tools/miri:__pkg__",
+        "//tools/miri/toolchain:__pkg__",
+    ],
 )
 
 rust_test(
@@ -1552,6 +1682,11 @@ rust_test(
         "gpu",
     ],
     version = "0.1.0",
+    visibility = [
+        "//scripts/ci:__pkg__",
+        "//tools/miri:__pkg__",
+        "//tools/miri/toolchain:__pkg__",
+    ],
 )
 
 rust_test(
@@ -1607,4 +1742,9 @@ rust_test(
         "gpu",
     ],
     version = "0.1.0",
+    visibility = [
+        "//scripts/ci:__pkg__",
+        "//tools/miri:__pkg__",
+        "//tools/miri/toolchain:__pkg__",
+    ],
 )
