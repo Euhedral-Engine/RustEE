@@ -47,6 +47,7 @@ filegroup(
         "//euhedral-weak-memory:sources",
         "clippy.toml",
         "tests/layering.rs",
+        "//euhedral-core:verus-files.toml",
         "//euhedral-data-structures:verus-files.toml",
         "//euhedral-gpu:clippy.toml",
         "//euhedral-graph:clippy.toml",

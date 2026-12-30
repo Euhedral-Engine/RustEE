@@ -4332,3 +4332,28 @@ fn sync_unsafe_impl_counts_and_drop_delegations_are_pinned() {
         );
     }
 }
+
+#[test]
+fn core_external_dependencies_are_pinned() {
+    let check = |member: &str, dependencies: &str, patch: &str| {
+        let manifest = format!("[package]\nname = \"{member}\"\n[dependencies]\n{dependencies}\n");
+        crate_problems(
+            patch,
+            &[(member.to_owned(), manifest)],
+            &BTreeSet::from([member.to_owned()]),
+        )
+    };
+    let core = "euhedral-core";
+    let log = r#"log = "=0.4.34""#;
+    let hardware =
+        r#"euhedral-hardware-utils = { path = "../euhedral-hardware-utils", version = "=0.1.0" }"#;
+    for dependency in [log, hardware] {
+        assert!(check(core, dependency, "").is_empty());
+        assert!(!check("other", dependency, "").is_empty());
+        assert!(!check(core, &dependency.replace("\"=", "\""), "").is_empty());
+    }
+    assert!(!check(core, r#"log = { path = "../euhedral-weak-memory" }"#, "").is_empty());
+    assert!(!check(core, &hardware.replace("../", "../fake/"), "").is_empty());
+    assert!(!check(core, &log.replace("34", "35"), "").is_empty());
+    assert!(!check(core, log, "[patch.crates-io]\nlog = { path = \"other\" }\n").is_empty());
+}

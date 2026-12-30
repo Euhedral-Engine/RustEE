@@ -1,10 +1,6 @@
 //! A source of one frame.
-//!
-//! Java's `SingleUseSource` decides who takes the frame with `COMPLETE.compareAndSet(false, true)`;
-//! the frame is read only by the winner, so it sits in a plain cell.
 
-// The compare-and-set winner is the frame cell's only user.
-#![allow(unsafe_code, reason = "the compare-and-set winner owns the frame")]
+#![allow(unsafe_code, reason = "the successful claimant owns the frame")]
 
 use crate::frames::FrameBox;
 use crate::generics::{DownstreamSlot, LatticeReceiver, LatticeSource};
@@ -12,62 +8,55 @@ use euhedral_data_structures::sync::Callback;
 use std::any::Any;
 use std::cell::UnsafeCell;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::atomic::{AtomicBool, Ordering, fence};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Weak};
+
+const READY: u8 = 0;
+const HELD: u8 = 1;
+const CLOSED: u8 = 2;
 
 /// A source of one frame. It completes once the frame is taken; completed before that, it drops
 /// the frame plainly.
 ///
-/// `taken` is Java's `COMPLETE`: `pull`, `request` and `complete` each try to flip it, and the one
-/// that does owns the frame. A `pull` whose stop condition matches the frame gives it back and
-/// leaves the source untaken.
+/// A stopped pull gives the frame back unless completion reserved it for disposal.
 pub struct SingleUseSource {
-    taken: AtomicBool,
-    /// Read and written only by the holder of `taken`, or through `&mut self`.
+    state: AtomicU8,
     frame: UnsafeCell<Option<FrameBox>>,
     downstream: DownstreamSlot,
     this: Weak<SingleUseSource>,
 }
 
-// SAFETY: the frame is reached only by the thread that flipped `taken` from false to true (it
-// stays true until that thread hands the frame back or finishes with it), or through `&mut self`.
-// The frame is `Send`, and the cell never shares a reference to it between threads.
+// SAFETY: only a transition out of READY transfers cell access. A holder that cannot
+// restore READY still owns the cell, since closing HELD never transfers access.
 unsafe impl Sync for SingleUseSource {}
 
 impl SingleUseSource {
     pub fn wrap(frame: FrameBox) -> Arc<Self> {
         Arc::new_cyclic(|this: &Weak<Self>| Self {
-            taken: AtomicBool::new(false),
+            state: AtomicU8::new(READY),
             frame: UnsafeCell::new(Some(frame)),
             downstream: DownstreamSlot::new(),
             this: this.clone(),
         })
     }
 
-    /// Flips `taken`; the caller that does so owns the frame.
+    /// Claims the frame until delivery or return.
     #[inline]
     fn try_take(&self) -> bool {
-        self.taken
-            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        self.state
+            .compare_exchange(READY, HELD, Ordering::SeqCst, Ordering::SeqCst)
             .is_ok()
     }
 
-    /// The frame, for the holder of `taken`.
+    /// The frame, for the exclusive owner.
     #[inline]
     #[allow(
         clippy::mut_from_ref,
-        reason = "the `taken` flag, not the borrow, makes the access exclusive"
+        reason = "the claim, not the borrow, makes the access exclusive"
     )]
     fn frame_mut(&self) -> &mut Option<FrameBox> {
-        // SAFETY: the caller holds `taken`, so no other thread reads or writes the cell.
+        // SAFETY: the caller owns the frame, so no other thread reads or writes the cell.
         unsafe { &mut *self.frame.get() }
-    }
-
-    /// Drops the frame plainly if nobody has taken it.
-    fn drop_untaken(&self) {
-        if self.try_take() {
-            drop(self.frame_mut().take());
-        }
     }
 
     /// Monomorphized pull path used by concrete internal dispatch.
@@ -95,12 +84,13 @@ impl SingleUseSource {
         drop(stop_guard);
         if stopped {
             *self.frame_mut() = Some(frame);
-            self.taken.store(false, Ordering::SeqCst);
-            // A `complete` that found the frame held has left it to us: it set the slot's
-            // completion first, and the fence orders our store before this read.
-            fence(Ordering::SeqCst);
-            if self.downstream.is_complete() {
-                self.drop_untaken();
+            if self
+                .state
+                .compare_exchange(HELD, READY, Ordering::SeqCst, Ordering::SeqCst)
+                .is_err()
+            {
+                // Completion observed HELD and left disposal to this pull.
+                drop(self.frame_mut().take());
             }
             return 0;
         }
@@ -200,8 +190,11 @@ impl LatticeSource for SingleUseSource {
     /// Completes the source, dropping the frame plainly if it was not taken.
     fn complete(&self) {
         // The callback runs after the release even if the receiver panics.
+        let dispose = self.state.swap(CLOSED, Ordering::SeqCst) == READY;
         self.downstream.complete();
-        self.drop_untaken();
+        if dispose {
+            drop(self.frame_mut().take());
+        }
         self.downstream.fire_completion();
     }
 

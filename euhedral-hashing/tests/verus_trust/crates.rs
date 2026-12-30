@@ -1,5 +1,5 @@
-//! The crate rule: a crate with labelled files builds only on crates with labelled files and on Verus's own crates,
-//! each of those at an exact version, and the workspace patches none of them.
+//! Labelled crates depend on labelled workspace crates and pinned Verus crates.
+//! Core also uses two pinned dependencies outside the proof. Root patches cannot replace them.
 
 use std::collections::BTreeSet;
 
@@ -12,6 +12,18 @@ pub(super) const VERUS_CRATES: &[&str] = &[
     "verus_builtin_macros",
     "verus_state_machines_macros",
 ];
+
+/// Ingest shares the production crate with hardware discovery and logging.
+fn core_dependency(name: &str, spec: &str) -> bool {
+    matches!(
+        (name, spec),
+        ("log", r#""=0.4.34""#)
+            | (
+                "euhedral-hardware-utils",
+                r#"{ path = "../euhedral-hardware-utils", version = "=0.1.0" }"#
+            )
+    )
+}
 
 /// The problems of the manifests: `manifests` is (member, text) for every member; `labelled` the members with a
 /// labelled file.
@@ -29,6 +41,17 @@ pub(super) fn crate_problems(
         guarded.extend(package_name(text));
         for (name, spec) in dependencies(text) {
             let place = format!("{member}/Cargo.toml: `{name}`");
+            if member == "euhedral-core"
+                && matches!(name.as_str(), "log" | "euhedral-hardware-utils")
+            {
+                if !core_dependency(&name, &spec) {
+                    problems.push(format!(
+                        "crate dependency: {place} must retain its reviewed source and version"
+                    ));
+                }
+                guarded.insert(name);
+                continue;
+            }
             if let Some(path) = value_of(&spec, "path") {
                 let target = normalize(&format!("{member}/{path}"));
                 if !labelled.contains(&target) {
