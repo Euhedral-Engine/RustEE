@@ -660,7 +660,7 @@ class Miri(unittest.TestCase):
         self.assertEqual(self.names(path), [])
 
     def test_miri_rule_and_launcher_changes_run_all_shards(self):
-        for path in ("tools/miri/BUILD.bazel", "tools/miri/toolchain/pin.bzl",
+        for path in ("tools/miri/BUILD.bazel.in", "tools/miri/toolchain/pin.bzl",
                      "scripts/ci/miri_build.py", "scripts/ci/run_miri_shard.py"):
             with self.subTest(path=path):
                 self.assertEqual(self.names(path), ["a", "b", "c"])
@@ -669,8 +669,8 @@ class Miri(unittest.TestCase):
         shard = {**self.SHARDS[0], "name": "Core: pins / lifecycle", "seeds": 12}
         rows = A.miri_matrix([(shard, "changed")])["include"]
         self.assertEqual([miri_test_arguments(row, [shard]) for row in rows], [
-            ["//tools/miri:core_pins_lifecycle_seeds_0_6"],
-            ["//tools/miri:core_pins_lifecycle_seeds_6_12"],
+            ["@miri//:core_pins_lifecycle_seeds_0_6"],
+            ["@miri//:core_pins_lifecycle_seeds_6_12"],
         ])
 
     def test_removed_and_changed_shards_pass_the_base_inputs_as_one_argument(self):
@@ -687,7 +687,7 @@ class Miri(unittest.TestCase):
         ):
             with self.subTest(row=base_row, validate_names=validate_names):
                 target, arg = miri_test_arguments(base_row, current)
-                self.assertEqual(target, "//tools/miri:historical")
+                self.assertEqual(target, "@miri//:historical")
                 self.assertEqual(
                     json.loads(arg.removeprefix("--test_arg=")),
                     [row["commands"], row["seed_range"], validate_names],
