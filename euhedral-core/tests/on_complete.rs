@@ -321,3 +321,182 @@ fn the_stub_refuses_and_hands_the_callback_back_unrun() {
     callback();
     assert_eq!(fired.load(Ordering::SeqCst), 1, "it is the same callback");
 }
+
+struct Completing<F>(F);
+
+impl<F: Fn() + Send + Sync + 'static> LatticeTerminal for Completing<F> {
+    fn add_upstream(&self, _: Arc<dyn LatticeSource>) {}
+}
+
+impl<F: Fn() + Send + Sync + 'static> LatticeReceiver for Completing<F> {
+    fn push(&self, _: FrameBox) {}
+    fn on_complete(&self) {
+        (self.0)();
+    }
+    fn on_error(&self, _: Failure) {}
+}
+
+#[test]
+fn single_use_source_reentrant_completion_fires_after_disposal() {
+    let released = Arc::new(AtomicUsize::new(0));
+    let source = SingleUseSource::wrap(tracked(1, &released));
+    let seen = Arc::new(AtomicUsize::new(9));
+    assert!(source.on_complete(seeing(&released, &seen)).is_ok());
+    let weak = Arc::downgrade(&source);
+    let notified = Arc::new(AtomicUsize::new(0));
+    let runs = notified.clone();
+    source.clone().add_downstream(Arc::new(Completing(move || {
+        runs.fetch_add(1, Ordering::SeqCst);
+        weak.upgrade().unwrap().complete();
+    })));
+    source.complete();
+    assert_eq!(notified.load(Ordering::SeqCst), 1);
+    assert_eq!(seen.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn single_use_source_waits_for_the_held_frame_after_notifying_the_receiver() {
+    for stopped in [true, false] {
+        let released = Arc::new(AtomicUsize::new(0));
+        let source = SingleUseSource::wrap(tracked(1, &released));
+        let receiver = Arc::new(Told::default());
+        source.clone().add_downstream(receiver.clone());
+        let seen = Arc::new(AtomicUsize::new(9));
+        assert!(source.on_complete(seeing(&released, &seen)).is_ok());
+        let count = source.pull(
+            &mut |frame| {
+                assert_eq!(seen.load(Ordering::SeqCst), 9);
+                drop(frame);
+            },
+            &mut |_| {
+                source.complete();
+                source.complete();
+                assert_eq!(receiver.0.load(Ordering::SeqCst), 1);
+                assert_eq!(seen.load(Ordering::SeqCst), 9);
+                stopped
+            },
+            1,
+        );
+        assert_eq!(count, u64::from(!stopped));
+        assert_eq!(seen.load(Ordering::SeqCst), 1);
+    }
+}
+
+#[test]
+fn single_use_source_fires_after_a_holder_releases_during_receiver_notification() {
+    use std::sync::mpsc::sync_channel;
+    use std::thread;
+    use std::time::Duration;
+
+    let released = Arc::new(AtomicUsize::new(0));
+    let source = SingleUseSource::wrap(tracked(1, &released));
+    let seen = Arc::new(AtomicUsize::new(9));
+    assert!(source.on_complete(seeing(&released, &seen)).is_ok());
+    let (notify, notification) = sync_channel(0);
+    source.clone().add_downstream(Arc::new(Completing(move || {
+        let _ = notify.send(());
+        let _ = notify.send(());
+    })));
+    thread::scope(|scope| {
+        let wait = Duration::from_secs(30);
+        let closer = source.clone();
+        // Dropping the receiver also releases a blocked sender on test failure.
+        let gate = notification;
+        let mut closer = Some(closer);
+        let mut stop = |_: &FrameBox| {
+            let source = closer.take().unwrap();
+            scope.spawn(move || source.complete());
+            gate.recv_timeout(wait).expect("receiver was not notified");
+            true
+        };
+        assert_eq!(source.pull(&mut |_| unreachable!(), &mut stop, 1), 0);
+        assert_eq!(released.load(Ordering::SeqCst), 1);
+        assert_eq!(seen.load(Ordering::SeqCst), 9);
+        gate.recv_timeout(wait)
+            .expect("receiver did not finish notification");
+    });
+    assert_eq!(seen.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn single_use_source_fires_once_after_a_panicking_disposal_and_preserves_the_original_panic() {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    struct PanickingDrop(Arc<AtomicUsize>);
+    impl Frame for PanickingDrop {}
+    impl Drop for PanickingDrop {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            panic!("drop failed");
+        }
+    }
+
+    struct CloseOnDrop(Arc<SingleUseSource>);
+    impl Drop for CloseOnDrop {
+        fn drop(&mut self) {
+            self.0.complete();
+        }
+    }
+
+    let released = Arc::new(AtomicUsize::new(0));
+    let source = SingleUseSource::wrap(FrameBox::new(
+        FrameHeader::new(1),
+        PanickingDrop(released.clone()),
+    ));
+    let seen = Arc::new(AtomicUsize::new(9));
+    assert!(source.on_complete(seeing(&released, &seen)).is_ok());
+    let original = catch_unwind(AssertUnwindSafe(|| {
+        let _guard = CloseOnDrop(source);
+        panic!("original panic");
+    }))
+    .unwrap_err();
+    assert_eq!(original.downcast_ref::<&str>(), Some(&"original panic"));
+    assert_eq!(seen.load(Ordering::SeqCst), 1);
+
+    for (held, panic_in_stop) in [(false, false), (true, false), (true, true)] {
+        let released = Arc::new(AtomicUsize::new(0));
+        let source = SingleUseSource::wrap(FrameBox::new(
+            FrameHeader::new(1),
+            PanickingDrop(released.clone()),
+        ));
+        let seen = Arc::new(AtomicUsize::new(9));
+        let runs = Arc::new(AtomicUsize::new(0));
+        let record = seeing(&released, &seen);
+        let count = counting(&runs);
+        assert!(
+            source
+                .on_complete(Box::new(move || {
+                    record();
+                    count();
+                }))
+                .is_ok()
+        );
+        let panic = catch_unwind(AssertUnwindSafe(|| {
+            if held {
+                source.pull(
+                    &mut |_| unreachable!(),
+                    &mut |_| {
+                        source.complete();
+                        if panic_in_stop {
+                            panic!("stop failed");
+                        }
+                        true
+                    },
+                    1,
+                );
+            } else {
+                source.complete();
+            }
+        }))
+        .unwrap_err();
+        let expected = if panic_in_stop {
+            "stop failed"
+        } else {
+            "drop failed"
+        };
+        assert_eq!(panic.downcast_ref::<&str>(), Some(&expected));
+        assert_eq!(seen.load(Ordering::SeqCst), 1);
+        source.complete();
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
+    }
+}
