@@ -2,9 +2,8 @@
 # euhedral-hashing/tests/verus_trust.rs; set VERUS_FILES_UPDATE=1 when running it to rewrite this file.
 # A proven file is checked by Verus; a trusted file is reviewed by hand, pinned here by its SHA-256.
 proven = [
-    "src/ingest/mod.rs",
+    "src/ingest/single_use/slot.rs",
 ]
 
 [trusted]
-"src/ingest/verus/mod.rs" = "5ec58c9e101a306dd36c6d912b11da4c3e2f00efc6f91a71dd32005719ea088a"
-"src/lib.rs" = "4f53b474d9b87685c4a2fae03725ed33494c6308e97d313cafbc2c750e40883a"
+"src/ingest/single_use/access.rs" = "edb3bf40b7857a71248ba533827f8bc6e3c59f2516e57612458e1cdeeae98dc1"

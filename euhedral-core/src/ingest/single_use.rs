@@ -2,61 +2,34 @@
 
 #![allow(unsafe_code, reason = "the successful claimant owns the frame")]
 
+mod access;
+mod slot;
+
 use crate::frames::FrameBox;
 use crate::generics::{DownstreamSlot, LatticeReceiver, LatticeSource};
 use euhedral_data_structures::sync::Callback;
+use slot::Slot;
 use std::any::Any;
-use std::cell::UnsafeCell;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Weak};
-
-const READY: u8 = 0;
-const HELD: u8 = 1;
-const CLOSED: u8 = 2;
 
 /// A source of one frame. It completes once the frame is taken; completed before that, it drops
 /// the frame plainly.
 ///
 /// A stopped pull gives the frame back unless completion reserved it for disposal.
 pub struct SingleUseSource {
-    state: AtomicU8,
-    frame: UnsafeCell<Option<FrameBox>>,
+    slot: Slot<FrameBox>,
     downstream: DownstreamSlot,
     this: Weak<SingleUseSource>,
 }
 
-// SAFETY: only a transition out of READY transfers cell access. A holder that cannot
-// restore READY still owns the cell, since closing HELD never transfers access.
-unsafe impl Sync for SingleUseSource {}
-
 impl SingleUseSource {
     pub fn wrap(frame: FrameBox) -> Arc<Self> {
         Arc::new_cyclic(|this: &Weak<Self>| Self {
-            state: AtomicU8::new(READY),
-            frame: UnsafeCell::new(Some(frame)),
+            slot: Slot::new(frame),
             downstream: DownstreamSlot::new(),
             this: this.clone(),
         })
-    }
-
-    /// Claims the frame until delivery or return.
-    #[inline]
-    fn try_take(&self) -> bool {
-        self.state
-            .compare_exchange(READY, HELD, Ordering::SeqCst, Ordering::SeqCst)
-            .is_ok()
-    }
-
-    /// The frame, for the exclusive owner.
-    #[inline]
-    #[allow(
-        clippy::mut_from_ref,
-        reason = "the claim, not the borrow, makes the access exclusive"
-    )]
-    fn frame_mut(&self) -> &mut Option<FrameBox> {
-        // SAFETY: the caller owns the frame, so no other thread reads or writes the cell.
-        unsafe { &mut *self.frame.get() }
     }
 
     /// Monomorphized pull path used by concrete internal dispatch.
@@ -67,10 +40,10 @@ impl SingleUseSource {
         stop: &mut impl FnMut(&FrameBox) -> bool,
         demand: u64,
     ) -> u64 {
-        if demand == 0 || !self.try_take() {
+        if demand == 0 {
             return 0;
         }
-        let Some(frame) = self.frame_mut().take() else {
+        let (Some(frame), access) = self.slot.take(false) else {
             return 0;
         };
         // A panicking stop condition drops the frame plainly and completes the source, so the frame
@@ -83,15 +56,7 @@ impl SingleUseSource {
         let frame = stop_guard.frame.take().expect("held until disarmed");
         drop(stop_guard);
         if stopped {
-            *self.frame_mut() = Some(frame);
-            if self
-                .state
-                .compare_exchange(HELD, READY, Ordering::SeqCst, Ordering::SeqCst)
-                .is_err()
-            {
-                // Completion observed HELD and left disposal to this pull.
-                drop(self.frame_mut().take());
-            }
+            self.slot.restore(frame, access);
             return 0;
         }
         // The frame is taken: the source completes whether or not `consumer` unwinds.
@@ -114,9 +79,7 @@ impl SingleUseSource {
         let Some(receiver) = self.downstream.fast_receiver() else {
             return;
         };
-        if self.try_take()
-            && let Some(frame) = self.frame_mut().take()
-        {
+        if let (Some(frame), _) = self.slot.take(false) {
             let mut complete_guard = CompleteOnUnwind {
                 source: self,
                 armed: true,
@@ -190,11 +153,9 @@ impl LatticeSource for SingleUseSource {
     /// Completes the source, dropping the frame plainly if it was not taken.
     fn complete(&self) {
         // The callback runs after the release even if the receiver panics.
-        let dispose = self.state.swap(CLOSED, Ordering::SeqCst) == READY;
+        let (untaken, _) = self.slot.take(true);
         self.downstream.complete();
-        if dispose {
-            drop(self.frame_mut().take());
-        }
+        drop(untaken);
         self.downstream.fire_completion();
     }
 

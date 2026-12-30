@@ -14,6 +14,7 @@ const LAYERS: &[(&str, u8)] = &[
     ("euhedral-data-structures", 1),
     ("euhedral-hardware-utils", 2),
     ("euhedral-core", 3),
+    ("euhedral-ingest-proofs", 3),
     ("euhedral-graph", 4),
     ("euhedral-memory", 5),
     ("euhedral-io", 6),
