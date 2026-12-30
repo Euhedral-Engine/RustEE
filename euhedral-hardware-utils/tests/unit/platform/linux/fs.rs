@@ -84,13 +84,20 @@ fn permission_denied_after_seen_is_a_transient_failure() {
     );
 }
 
+fn latching_source(path: &str) -> OptionalSource {
+    let source = OptionalSource::new(path.into());
+    #[cfg(target_os = "linux")]
+    let source = OptionalSource {
+        skip_on_denial: true,
+        ..source
+    };
+    source
+}
+
 #[test]
 fn optional_sources_stop_reading_after_their_own_permission_denial() {
     let expected = ["proc/schedstat", "proc/diskstats", "sys/class/thermal"];
-    let mut sources = expected.map(|path| OptionalSource {
-        skip_on_denial: true,
-        ..OptionalSource::new(path.into())
-    });
+    let mut sources = expected.map(latching_source);
     let mut attempts = [0; 3];
 
     for sample in 0..5 {
@@ -112,10 +119,7 @@ fn optional_sources_stop_reading_after_their_own_permission_denial() {
 
 #[test]
 fn optional_sources_resume_reading_after_transient_errors() {
-    let mut source = OptionalSource {
-        skip_on_denial: true,
-        ..OptionalSource::new("proc/schedstat".into())
-    };
+    let mut source = latching_source("proc/schedstat");
     let mut read = |result| {
         source
             .read(|_| result)
