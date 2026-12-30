@@ -1,6 +1,6 @@
 use super::*;
+use crate::frames::testing::run;
 use crate::frames::{FrameBox, PlacementMark};
-use crate::impls::DefaultExecutor;
 use crate::impls::{FrameFactory, FrameManager};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -24,6 +24,7 @@ enum Plan {
     AdvanceAs(u64, RoutingPolicy, Option<CpuInfo>),
     Park,
     Finish,
+    Fail,
 }
 
 /// A sink that takes frames into a queue, or refuses them.
@@ -81,12 +82,16 @@ impl Stepper for TestStepper {
 
     fn execute_step(&mut self) -> Result<(), FrameError> {
         note(&self.log, "execute");
+        if matches!(self.plan, Plan::Fail) {
+            return Err(FrameError::failed("broken"));
+        }
         Ok(())
     }
 
     fn next_step(&mut self, _header: &FrameHeader) -> NextStep<Self> {
         note(&self.log, "next");
         match &self.plan {
+            Plan::Fail => panic!("failed step advanced"),
             Plan::Finish => NextStep::Finish("finished"),
             Plan::Park => NextStep::Park(Arc::clone(&self.sink)),
             Plan::Advance(hash) => NextStep::Advance {
@@ -198,7 +203,7 @@ const TOKEN: u32 = 0xC0FFEE;
 fn advance_reoffers_the_same_frame_with_the_new_header_and_no_pool_traffic() {
     let fixture = Fixture::new(false);
     let frame = fixture.frame(Plan::Advance(0xABCD), None);
-    crate::frames::testing::run(frame.into_box());
+    run(frame.into_box());
 
     let offered = fixture.sink.poll().expect("the frame is re-offered");
     let offered = offered.downcast::<StepFrame<TestStepper>>().ok().unwrap();
@@ -223,7 +228,7 @@ fn advance_writes_the_policy_and_origin_it_is_given() {
     );
     assert_eq!(frame.header().routing_policy(), RoutingPolicy::Anywhere);
     assert_eq!(frame.header().origin(), None);
-    crate::frames::testing::run(frame.into_box());
+    run(frame.into_box());
 
     let offered = fixture.sink.poll().expect("the frame is re-offered");
     assert_eq!(offered.header().routing_hash(), 0xABCD);
@@ -255,7 +260,7 @@ fn an_advance_without_placement_keeps_the_marks_of_a_placement_policy() {
     frame
         .header_mut()
         .place(mark, chosen, RoutingPolicy::CacheLocal);
-    crate::frames::testing::run(frame.into_box());
+    run(frame.into_box());
 
     let mut offered = fixture.sink.poll().expect("the frame is re-offered");
     assert_eq!(offered.header().routing_policy(), RoutingPolicy::CacheLocal);
@@ -289,7 +294,7 @@ fn a_recycled_frame_is_refilled_through_its_stepper() {
 
     let first = manager.get_or_create(1);
     assert_eq!(first.stepper().token, 1);
-    DefaultExecutor::finish_typed(first);
+    run(first.into_box());
     let refilled = manager.get_or_create(2);
 
     assert_eq!(refilled.stepper().token, 2);
@@ -304,9 +309,9 @@ fn a_recycled_frame_is_refilled_through_its_stepper() {
 fn finish_recycles_before_after_recycle_runs() {
     let fixture = Fixture::new(false);
     let frame = fixture.frame(Plan::Finish, None);
-    DefaultExecutor::finish_typed(frame);
+    run(frame.into_box());
 
-    assert_eq!(events(&fixture.log), ["next", "reset"]);
+    assert_eq!(events(&fixture.log), ["execute", "next", "reset"]);
     assert_eq!(events(&fixture.terminals), ["finished", "after_recycle"]);
 }
 
@@ -314,7 +319,7 @@ fn finish_recycles_before_after_recycle_runs() {
 fn park_hands_the_frame_to_its_parker_without_ending_it() {
     let fixture = Fixture::new(true);
     let frame = fixture.frame(Plan::Park, None);
-    crate::frames::testing::run(frame.into_box());
+    run(frame.into_box());
 
     let parked = fixture.sink.poll().expect("the parker holds the frame");
     let parked = parked.downcast::<StepFrame<TestStepper>>().ok().unwrap();
@@ -328,7 +333,7 @@ fn park_hands_the_frame_to_its_parker_without_ending_it() {
 fn a_refused_advance_finishes_in_core_with_the_frame_back_in_its_pool() {
     let fixture = Fixture::new(true);
     let frame = fixture.frame(Plan::Advance(9), None);
-    DefaultExecutor::finish_typed(frame);
+    run(frame.into_box());
 
     assert_eq!(fixture.terminals(), ["refused_alive"]);
     assert!(fixture.sink.poll().is_none());
@@ -341,7 +346,7 @@ fn a_refused_advance_of_a_frame_killed_meanwhile_finishes_as_dead() {
     let kill_switch = Arc::new(AtomicBool::new(false));
     *fixture.sink.kill_on_refuse.lock().unwrap() = Some(Arc::clone(&kill_switch));
     let frame = fixture.frame(Plan::Advance(9), Some(kill_switch));
-    DefaultExecutor::finish_typed(frame);
+    run(frame.into_box());
 
     assert_eq!(fixture.terminals(), ["dead"]);
 }
@@ -352,7 +357,7 @@ fn a_dead_frame_is_cleaned_up_and_does_no_forward_work() {
     let kill_switch = Arc::new(AtomicBool::new(true));
     let frame = fixture.frame(Plan::Advance(9), Some(kill_switch));
     assert!(!frame.is_alive());
-    DefaultExecutor::finish_typed(frame);
+    run(frame.into_box());
 
     assert_eq!(events(&fixture.log), ["reset"]);
     assert_eq!(fixture.terminals(), ["dead"]);
@@ -363,8 +368,8 @@ fn a_dead_frame_is_cleaned_up_and_does_no_forward_work() {
 #[test]
 fn a_failed_step_ends_with_the_steppers_failure_terminal() {
     let fixture = Fixture::new(false);
-    let frame = fixture.frame(Plan::Advance(9), None);
-    DefaultExecutor::fail_typed(frame, FrameError::failed("broken"));
+    let frame = fixture.frame(Plan::Fail, None);
+    run(frame.into_box());
 
     assert_eq!(fixture.terminals(), ["failed"]);
     assert!(fixture.sink.poll().is_none());

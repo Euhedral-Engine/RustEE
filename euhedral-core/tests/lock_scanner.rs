@@ -37,10 +37,12 @@ const EXECUTOR_LIFECYCLE: &str = "EXECUTOR-LIFECYCLE";
 #[path = "../../euhedral-hashing/tests/verus_trust/tokens.rs"]
 mod tokens;
 
-/// Only the executor and its implementation may opt out of the Clippy lifecycle ban.
+/// Executors and the internal frame dispatch they drive.
 const EXECUTOR_LIFECYCLE_FILES: &[&str] = &[
-    "euhedral-core/src/frames/executor.rs",
+    "euhedral-core/src/generics/executor.rs",
     "euhedral-core/src/impls/default_executor.rs",
+    "euhedral-core/src/frames/mod.rs",
+    "euhedral-core/src/frames/step.rs",
 ];
 
 /// Types that make a lock, a wait, or a channel.
@@ -798,8 +800,6 @@ fn executor_lifecycle_allow_is_scoped_to_methods_and_allowlisted_files() {
         );
     }
     for rejected in [
-        "euhedral-core/src/frames/mod.rs",
-        "euhedral-core/src/frames/step.rs",
         "euhedral-core/tests/unit/frames.rs",
         "euhedral-core/src/frames/callback.rs",
         "euhedral-core/src/frames/once.rs",
@@ -825,7 +825,7 @@ fn executor_lifecycle_allow_is_scoped_to_methods_and_allowlisted_files() {
             );
         }
     }
-    let allowed = "euhedral-core/src/frames/executor.rs";
+    let allowed = "euhedral-core/src/generics/executor.rs";
     assert!(
         problems(
             allowed,
@@ -1290,15 +1290,57 @@ fn the_clippy_check_finds_a_dropped_path_in_any_crate() {
 
 const TEST_EXECUTOR: &str = "euhedral-core/tests/unit/impls/default_executor.rs";
 
-/// Non-frame operations sharing a lifecycle name. A pool takes a value, whereas
-/// frame.recycle() takes no argument. A task pool runs a closure.
+/// Frame dispatch inside an executor, or forwarding of an already dispatched frame.
+fn owns_dispatch(path: &str, signature: &[&str]) -> bool {
+    if signature.contains(&"impl")
+        && (signature
+            .windows(2)
+            .any(|pair| pair == ["AbstractExecutor", "for"])
+            || path == TEST_EXECUTOR && signature.ends_with(&["impl", "DefaultExecutor"]))
+    {
+        return true;
+    }
+    let Some(name) = signature
+        .windows(2)
+        .find(|pair| pair[0] == "fn")
+        .map(|pair| pair[1])
+    else {
+        return false;
+    };
+    match path {
+        "euhedral-core/src/generics/executor.rs" => matches!(
+            name,
+            "run"
+                | "run_batch"
+                | "finalize_dead"
+                | "finish_error"
+                | "finish_error_unchecked"
+                | "finish_panic"
+        ),
+        "euhedral-core/src/frames/mod.rs" => {
+            LIFECYCLE_METHODS.contains(&name)
+                || matches!(
+                    name,
+                    "execute_erased"
+                        | "do_finally_erased"
+                        | "do_finally_with_error_erased"
+                        | "recycle_erased"
+                        | "execute_all"
+                )
+        }
+        "euhedral-core/src/frames/step.rs" => name == "finish",
+        _ => false,
+    }
+}
+
+/// Pool returns take a value, task pools run a closure and executor calls take a frame.
 fn other_operation(path: &str, before: &[&str], method: &str, after: &[&str]) -> bool {
     match (before, method, after) {
         ([.., "."], "recycle", ["(", arg, ..]) => {
             *arg != ")" || path.starts_with("euhedral-data-structures/tests/")
         }
-        ([.., "."], "execute", ["(", "|" | "move", ..]) => true,
-        ([.., "DefaultExecutor", "::", "new", "(", ")", "."], "execute", _)
+        ([.., "."], "execute", ["(", "|" | "move", ..])
+        | ([.., "DefaultExecutor", "::", "new", "(", ")", "."], "execute", _)
         | ([.., "AbstractExecutor", "::"], "execute", _) => true,
         ([.., "dispatch", "::"], "execute", _) => path == "euhedral-core/src/ingest/dead_letter.rs",
         ([.., "self", "."], "execute", ["(", "gpu" | "task", ..]) => matches!(
@@ -1315,35 +1357,29 @@ fn other_operation(path: &str, before: &[&str], method: &str, after: &[&str]) ->
 }
 
 fn lifecycle_calls(path: &str, text: &str) -> Vec<String> {
-    if EXECUTOR_LIFECYCLE_FILES.contains(&path)
-        || !LIFECYCLE_METHODS.iter().any(|method| text.contains(method))
-    {
+    if !LIFECYCLE_METHODS.iter().any(|method| text.contains(method)) {
         return Vec::new();
     }
     let tokens = tokens::tokens(text);
     let words: Vec<_> = tokens.iter().map(|token| token.text.as_str()).collect();
     let mut violations = Vec::new();
-    let mut depth = 0usize;
-    let mut test_executor = false;
+    let mut start = 0;
+    let mut scopes = Vec::new();
     for (i, &word) in words.iter().enumerate() {
         let mut before = &words[..i];
         match word {
             "{" => {
-                if depth == 0 {
-                    test_executor =
-                        path == TEST_EXECUTOR && before.ends_with(&["impl", "DefaultExecutor"]);
-                }
-                depth += 1;
+                scopes.push(owns_dispatch(path, &words[start..i]));
+                start = i + 1;
             }
             "}" => {
-                depth = depth.saturating_sub(1);
-                if depth == 0 {
-                    test_executor = false;
-                }
+                scopes.pop();
+                start = i + 1;
             }
+            ";" => start = i + 1,
             _ => {}
         }
-        if test_executor || !LIFECYCLE_METHODS.contains(&word) {
+        if !LIFECYCLE_METHODS.contains(&word) || scopes.contains(&true) {
             continue;
         }
         if let Some(prefix) = before.strip_suffix(&["r", "#"]) {
@@ -1395,6 +1431,8 @@ fn the_lifecycle_scan_rejects_nested_calls_and_method_aliases() {
     for path in [
         "euhedral-core/src/frames/mod.rs",
         "euhedral-core/src/frames/step.rs",
+        "euhedral-core/src/generics/executor.rs",
+        "euhedral-core/src/impls/default_executor.rs",
         TEST_EXECUTOR,
         "euhedral-graph/tests/work_pool.rs",
     ] {
@@ -1405,12 +1443,17 @@ fn the_lifecycle_scan_rejects_nested_calls_and_method_aliases() {
             "Self::recycle(frame);",
             "frame.r#recycle();",
             "FrameBox::execute(&mut f);",
+            "type dispatch = FrameBox; let alias = dispatch::execute;",
+            "job.execute(&mut header);",
             "let _ = items.map(TypedFrame::<F>::do_finally);",
         ] {
             let source = format!("#[cfg(test)] fn check() {{ {call} }}");
             assert_eq!(lifecycle_calls(path, &source).len(), 1, "{path}: {call}");
         }
     }
+    let executor =
+        "impl AbstractExecutor for Worker { fn execute(&self, f: &mut FrameBox) { f.execute(); } }";
+    assert!(lifecycle_calls("x.rs", executor).is_empty());
     let source = "impl DefaultExecutor { fn finish(f: FrameBox) { f.do_finally(); } } fn test() { f.do_finally(); }";
     assert_eq!(lifecycle_calls(TEST_EXECUTOR, source).len(), 1);
     assert!(

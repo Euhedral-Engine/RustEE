@@ -361,9 +361,7 @@ fn frame_box_recycle_reuses_same_allocation_across_rounds() {
     );
     let original_addr = &*typed as *const Pooled as usize;
 
-    let mut boxed = typed.into_box();
-    DefaultExecutor::new().execute(&mut boxed).unwrap();
-    DefaultExecutor::finish_box(boxed);
+    DefaultExecutor::new().run(typed.into_box());
 
     let mut recycled = pool.lock().unwrap().pop().expect("frame returned to pool");
     assert_eq!(&*recycled as *const Pooled as usize, original_addr);

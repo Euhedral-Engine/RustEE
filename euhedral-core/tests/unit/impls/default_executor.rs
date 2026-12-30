@@ -288,7 +288,7 @@ fn a_custom_executor_supplies_execute_and_clone() {
 
         fn execute(&self, frame: &mut FrameBox) -> Result<(), FrameError> {
             self.executed.fetch_add(1, Ordering::Relaxed);
-            DefaultExecutor::new().execute(frame)
+            frame.execute()
         }
 
         fn hook_on_clone(&self, cpu: Option<usize>) -> Self {

@@ -5,8 +5,8 @@
 #
 # - `LIFECYCLE(<id>)`: start, stop, or rebalance work that still uses a standard blocking primitive;
 # - `JAVA-BACKOFF`: a back-off the upstream design has too (idle parks, the spin-wait of the hot receiver);
-# - `EXECUTOR-LIFECYCLE`: frame lifecycle dispatch in `AbstractExecutor`, its implementations, including
-#   their test builds (allowed only in the files listed in `lock_scanner.rs`);
+# - `EXECUTOR-LIFECYCLE`: frame lifecycle dispatch in `AbstractExecutor`, its implementations, and internal
+#   `Frame`/`Stepper` trait implementations (allowed only in the files listed in `lock_scanner.rs`);
 # - a test fixture.
 #
 # `Once`, `OnceLock` and `LazyLock` are lifecycle state (the audit's C34 and H11): they are set at build or attach time
@@ -17,7 +17,7 @@
 #
 # Frame lifecycle: no code in the workspace calls `execute`, `do_finally`, `do_finally_with_error` or `recycle` on `Frame`,
 # `FrameBox` or `TypedFrame`, calls `Stepper` step methods, or returns a frame to a frame pool by hand outside
-# `AbstractExecutor` and its implementations. The lifecycle scan includes tests. Every crate's
+# `AbstractExecutor`, its implementations, and internal `Frame`/`Stepper` trait implementations in `euhedral-core`. Every crate's
 # `clippy.toml` (including the root inherited by `euhedral-core`) lists all twenty-two paths. A crate that needs its frames run
 # uses `DefaultExecutor` or a lattice, and a frame type with its own pool keeps a private helper for it. The root entries are
 # `allow-invalid` because the lower crates (hashing, data-structures, hardware-utils) do not depend on `euhedral-core`.
@@ -42,7 +42,7 @@ disallowed-types = [
     { path = "lock_api::ReentrantMutex", reason = "no locks on the hot path", allow-invalid = true },
 ]
 disallowed-methods = [
-    # Frame lifecycle: only AbstractExecutor and its implementations drive frame lifecycles (`euhedral-core/tests/lock_scanner.rs` checks every crate carries these).
+    # Frame lifecycle: only AbstractExecutor and internal Frame/Stepper impls drive frame lifecycles (`euhedral-core/tests/lock_scanner.rs` checks every crate carries these).
     { path = "euhedral_core::frames::Frame::execute", reason = "only the lattice's workers run or finalize a frame: drive it with a lattice or DefaultExecutor", allow-invalid = true },
     { path = "euhedral_core::frames::Frame::do_finally", reason = "only the lattice's workers run or finalize a frame: drive it with a lattice or DefaultExecutor", allow-invalid = true },
     { path = "euhedral_core::frames::Frame::do_finally_with_error", reason = "only the lattice's workers run or finalize a frame: drive it with a lattice or DefaultExecutor", allow-invalid = true },

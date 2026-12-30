@@ -36,7 +36,7 @@ When a lattice configures `set_placement_policy`, [`Placement`](../../../../euhe
 
 ## Executor Lifecycle & Finalizer Matrix
 
-[`AbstractExecutor::run`](../../../../euhedral-core/src/frames/executor.rs) (implemented by [`DefaultExecutor`](../../../../euhedral-core/src/impls/default_executor.rs)) enforces the exact-once finalizer contract on the worker thread that received the frame:
+[`AbstractExecutor::run`](../../../../euhedral-core/src/generics/executor.rs) (implemented by [`DefaultExecutor`](../../../../euhedral-core/src/impls/default_executor.rs)) enforces the exact-once finalizer contract on the worker thread that received the frame:
 
 | Condition Before / During Execution | `execute` Called? | Finalizer Invoked | Notes |
 |---|---|---|---|

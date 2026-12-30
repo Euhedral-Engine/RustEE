@@ -4,9 +4,7 @@
 pub mod cloneable;
 pub mod downstream_slot;
 pub mod drain_count;
-pub mod executor {
-    pub use crate::frames::executor::{AbstractExecutor, contain_completion_panic};
-}
+pub mod executor;
 pub mod key_slot;
 pub mod lattice;
 pub mod source_cell;

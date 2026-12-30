@@ -1,5 +1,6 @@
 use super::*;
 use crate::flow_control::RoutingPolicy;
+use crate::frames::testing::run;
 use crate::frames::{FrameError, FrameHeader};
 use crate::impls::DefaultExecutor;
 use euhedral_hardware_utils::topology::CpuInfo;
@@ -274,7 +275,7 @@ fn a_raw_checkout_keeps_the_last_run_and_a_refill_resets_it() {
     let last_hash = frame.header().routing_hash();
     frame.kill();
     let first = address(&frame);
-    DefaultExecutor::finish_typed(frame);
+    run(frame.into_box());
 
     let raw = manager.get().unwrap();
     assert_eq!(address(&raw), first);
@@ -284,7 +285,7 @@ fn a_raw_checkout_keeps_the_last_run_and_a_refill_resets_it() {
     assert_eq!(raw.header().routing_hash(), last_hash);
     assert!(!raw.is_alive());
     assert!(manager.get().is_none());
-    DefaultExecutor::finish_typed(raw);
+    run(raw.into_box());
 
     let refilled = manager.get_or_create(2);
     assert_eq!(address(&refilled), first);
@@ -365,7 +366,7 @@ fn frames_returned_after_the_pool_is_gone_are_dropped() {
     drop(manager);
 
     assert!(!recycler.recycle(Pooled::new(2, 2)));
-    DefaultExecutor::finish_typed(frame);
+    run(frame.into_box());
     assert_eq!(drops.load(Ordering::Relaxed), 1);
 }
 
@@ -376,7 +377,7 @@ fn dropping_the_pool_drops_the_frames_it_holds() {
     for i in 0..5 {
         let mut frame = Pooled::managed(i, i, &manager);
         frame._drops = Some(DropCounter(drops.clone()));
-        DefaultExecutor::finish_typed(frame);
+        run(frame.into_box());
     }
     manager.get();
     assert_eq!(manager.buffered(), 4);

@@ -1,9 +1,10 @@
-use super::{FrameError, FrameHeader, TypedFrame};
+use super::{Frame, FrameError, FrameHeader, TypedFrame};
 use crate::flow_control::RoutingPolicy;
 use crate::generics::FrameSink;
 use crate::impls::Recycler;
 use euhedral_hardware_utils::topology::CpuInfo;
 use std::fmt;
+use std::panic::{self, AssertUnwindSafe};
 use std::sync::Arc;
 
 /// What a stepped frame does after its current step.
@@ -93,6 +94,96 @@ impl<S: Stepper> StepFrame<S> {
     /// lifecycle call: only a worker dispatching the frame does.
     pub fn stepper_mut(&mut self) -> &mut S {
         &mut self.stepper
+    }
+
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "EXECUTOR-LIFECYCLE: StepFrame advances and abandons its Stepper"
+    )]
+    fn advance(
+        mut frame: TypedFrame<Self>,
+        routing_hash: u64,
+        placement: Option<(RoutingPolicy, Option<CpuInfo>)>,
+    ) {
+        let header = frame.header_mut();
+        header.set_routing_hash(routing_hash);
+        if let Some((policy, origin)) = placement {
+            header.set_routing_policy(policy);
+            header.set_origin(origin);
+        }
+        let sink = frame.stepper.sink();
+        let Err(rejected) = sink.offer(frame.into_box()) else {
+            return;
+        };
+        let mut frame = rejected.downcast::<Self>().unwrap_or_else(|_| {
+            panic!("a FrameSink handed back a different frame than it was offered")
+        });
+        let alive = frame.is_alive();
+        let terminal = frame.stepper.abandoned(alive);
+        Self::finish(frame, terminal);
+    }
+
+    /// Returns the frame to its pool, then reports `terminal`, also when returning it panics.
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "EXECUTOR-LIFECYCLE: StepFrame finishes and recycles its Stepper"
+    )]
+    fn finish(mut frame: TypedFrame<Self>, terminal: S::Terminal) {
+        let after = frame.stepper.take_terminal(terminal);
+        let recycled = panic::catch_unwind(AssertUnwindSafe(|| Self::recycle(frame)));
+        S::after_recycle(after);
+        if let Err(payload) = recycled {
+            panic::resume_unwind(payload);
+        }
+    }
+}
+
+impl<S: Stepper> Frame for StepFrame<S> {
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "EXECUTOR-LIFECYCLE: StepFrame::execute delegates to Stepper::execute_step"
+    )]
+    fn execute(&mut self, _header: &mut FrameHeader) -> Result<(), FrameError> {
+        self.stepper.execute_step()
+    }
+
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "EXECUTOR-LIFECYCLE: StepFrame::do_finally drives Stepper transitions"
+    )]
+    fn do_finally(mut frame: TypedFrame<Self>) {
+        if !frame.is_alive() {
+            let terminal = frame.stepper.abandoned(false);
+            return Self::finish(frame, terminal);
+        }
+        let (header, body) = frame.parts_mut();
+        match body.stepper.next_step(header) {
+            NextStep::Advance {
+                routing_hash,
+                placement,
+            } => Self::advance(frame, routing_hash, placement),
+            NextStep::Park(parker) => S::park(frame, parker),
+            NextStep::Finish(terminal) => Self::finish(frame, terminal),
+        }
+    }
+
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "EXECUTOR-LIFECYCLE: StepFrame::do_finally_with_error delegates to Stepper::failed"
+    )]
+    fn do_finally_with_error(mut frame: TypedFrame<Self>, error: FrameError) {
+        let terminal = frame.stepper.failed(error);
+        Self::finish(frame, terminal);
+    }
+
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "EXECUTOR-LIFECYCLE: StepFrame::recycle delegates to Stepper::reset"
+    )]
+    fn recycle(mut frame: TypedFrame<Self>) {
+        let (header, body) = frame.parts_mut();
+        body.stepper.reset(header);
+        Recycler::recycle_owned(frame, |step| step.recycler.as_ref());
     }
 }
 

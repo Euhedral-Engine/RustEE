@@ -668,9 +668,7 @@ fn a_kill_that_wins_against_scheduling_reports_cancelled() {
         .compose_fanned_out(sink, |_| {}, kill_switch);
     let mut root = manager.get_or_create(1);
     let outcome = outcome_of(&mut root);
-    DefaultExecutor::execute_typed(&mut root).unwrap();
-
-    DefaultExecutor::finish_typed(root);
+    run(root.into_box());
     assert_eq!(status(&outcome), Some(Status::Cancelled));
     assert_eq!(manager.recycle_queue_size(), 1);
 }
