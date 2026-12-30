@@ -463,8 +463,38 @@ impl ReadyCompletion {
     }
 }
 
+// A single readable descriptor can complete many waiters.
+const MAX_RETAINED_COMPLETIONS: usize = 256;
+
 thread_local! {
     static COMPLETION_SCRATCH: Cell<Vec<ReadyCompletion>> = const { Cell::new(Vec::new()) };
+}
+
+struct CompletionBatch {
+    reusable: Vec<ReadyCompletion>,
+    overflow: Vec<ReadyCompletion>,
+}
+
+impl CompletionBatch {
+    fn new() -> Self {
+        Self {
+            reusable: COMPLETION_SCRATCH.try_with(Cell::take).unwrap_or_default(),
+            overflow: Vec::new(),
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.reusable.len() + self.overflow.len()
+    }
+
+    fn push(&mut self, item: ReadyCompletion) {
+        // An oversized batch must not grow or displace the reusable allocation.
+        if self.reusable.len() < MAX_RETAINED_COMPLETIONS {
+            self.reusable.push(item);
+        } else {
+            self.overflow.push(item);
+        }
+    }
 }
 
 enum Attempt {
@@ -1135,7 +1165,7 @@ impl EpollTransport {
     fn drain_cancelled(
         &self,
         state: &mut EpollState,
-        completions: &mut Vec<ReadyCompletion>,
+        completions: &mut CompletionBatch,
         limit: u64,
     ) {
         let mut to_cancel = Vec::new();
@@ -1166,7 +1196,7 @@ impl EpollTransport {
         &self,
         state: &mut EpollState,
         now: Instant,
-        completions: &mut Vec<ReadyCompletion>,
+        completions: &mut CompletionBatch,
         limit: u64,
     ) {
         let mut expired = Vec::new();
@@ -1695,10 +1725,7 @@ impl Transport for EpollTransport {
             return 0;
         };
         let state = &mut **guard;
-        let mut completions = COMPLETION_SCRATCH.try_with(Cell::take).unwrap_or_default();
-        let retained_capacity = completions
-            .capacity()
-            .max(state.epoll.events.len().next_power_of_two().max(4));
+        let mut completions = CompletionBatch::new();
 
         // 1. Drain already-completed operations (immediate syscalls or uncontended cancels).
         while (completions.len() as u64) < limit {
@@ -1874,21 +1901,22 @@ impl Transport for EpollTransport {
         }
 
         let reaped = completions.len();
-        let mut batch = completions.drain(..);
+        let mut batch = completions
+            .reusable
+            .drain(..)
+            .chain(completions.overflow.drain(..));
         let last = batch.next_back();
         for item in batch {
             item.deliver(sink);
         }
-        if completions.capacity() <= retained_capacity {
-            let _ = COMPLETION_SCRATCH.try_with(|scratch| {
-                let spare = scratch.take();
-                scratch.set(if spare.capacity() > completions.capacity() {
-                    spare
-                } else {
-                    completions
-                });
+        let _ = COMPLETION_SCRATCH.try_with(|scratch| {
+            let spare = scratch.take();
+            scratch.set(if spare.capacity() > completions.reusable.capacity() {
+                spare
+            } else {
+                completions.reusable
             });
-        }
+        });
         if let Some(item) = last {
             item.deliver(sink);
         }

@@ -1526,12 +1526,38 @@ fn productive_epoll_polls_reuse_completion_storage() {
         ..AsyncIoOptions::default()
     })
     .unwrap();
-    let wide = EpollTransport::new(&AsyncIoOptions::default()).unwrap();
     let (narrow_ours, mut narrow_theirs) = UnixStream::pair().unwrap();
-    let (wide_ours, mut wide_theirs) = UnixStream::pair().unwrap();
     let mut sink = NoopSink::new();
     let mut batch = [0u8; 16];
     sink.emitted.reserve_exact(batch.len());
+    receive_epoll_batch(&narrow, &narrow_ours, &mut narrow_theirs, &mut sink, &batch);
+    let narrow_only_allocations: usize = (0..16)
+        .map(|_| receive_epoll_batch(&narrow, &narrow_ours, &mut narrow_theirs, &mut sink, &batch))
+        .sum();
+    assert_eq!(
+        narrow_only_allocations, 0,
+        "one descriptor can complete a whole batch"
+    );
+
+    let oversized = [73; MAX_RETAINED_COMPLETIONS + 1];
+    sink.emitted.reserve_exact(oversized.len());
+    for _ in 0..2 {
+        receive_epoll_batch(
+            &narrow,
+            &narrow_ours,
+            &mut narrow_theirs,
+            &mut sink,
+            &oversized,
+        );
+        assert_eq!(
+            receive_epoll_batch(&narrow, &narrow_ours, &mut narrow_theirs, &mut sink, &batch),
+            0,
+            "an oversized batch must leave the warmed allocation available"
+        );
+    }
+
+    let wide = EpollTransport::new(&AsyncIoOptions::default()).unwrap();
+    let (wide_ours, mut wide_theirs) = UnixStream::pair().unwrap();
     let mut measured_allocations = [0; 2];
 
     for round in 0..=16u8 {
