@@ -46,6 +46,15 @@ An authenticated publication at position `p` requires a tail of at
 least `2 * (p + 1)`, so every such position is below `n`. A consumer
 can use this bound without waiting for the producer to return.
 
+Reservation units do not suffice to publish. The
+[cycle protocol](../../src/queues/sp_access/verus/multi_producer/cycle_budget.rs)
+tracks a second set of units for slot releases. Ordinary budget operations
+supply both. A counted partition surrenders both initial balances.
+Only a deposit in its [escrow](../../src/queues/verus/partitioned/credits.rs)
+supplies release units. Each release consumes two units and registers
+one distinct position. The number of released positions never exceeds
+the number of deposits.
+
 The meter counts grants across the lifetime of the queue. It places
 no limit on their total and cannot establish the distance from any
 saved observation. The same per-observation limits apply.

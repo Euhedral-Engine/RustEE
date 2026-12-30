@@ -709,7 +709,9 @@ fn check_retry(path: &str, body: &str) -> Vec<String> {
 #[test]
 fn only_mp_reserve_may_omit_its_decreases_clause() {
     let path = rules::MP_RESERVE;
-    let reserve = "impl<T, S: SlotStorage<T>> Core<T, S> { #[cfg_attr(verus_keep_ghost, verifier::exec_allows_no_decreases_clause)] pub(in crate::queues::core) unsafe fn mp_reserve<const SINGLE: bool>(&self, wanted: i64) { #[cfg_attr(verus_keep_ghost, verus_spec(invariant true))] loop {} } }";
+    let reserve = "impl<T, S: SlotStorage<T>> Core<T, S> { #[cfg_attr(verus_keep_ghost, verifier::exec_allows_no_decreases_clause)] pub(in crate::queues) unsafe fn mp_reserve<const SINGLE: bool>(&self, wanted: i64) { #[cfg_attr(verus_keep_ghost, verus_spec(invariant true))] loop {} } }";
+    let widened = reserve.replace("pub(in crate::queues)", "pub(crate)");
+    assert!(names(&check_retry(path, &widened), "unchecked code"));
     let reserve_issues = check_retry(path, reserve);
     assert!(
         !names(&reserve_issues, "unchecked code") && !names(&reserve_issues, "build switch"),

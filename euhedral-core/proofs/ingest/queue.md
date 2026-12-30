@@ -54,44 +54,63 @@ the consumer. A successful claim returns an active guard for that cell.
 Taking a pending signal uses one sequentially consistent exchange. Each
 exchange acquires the preceding message and records both values.
 
+The [signal history](../../src/ingest/queue/verus/history.rs) retains
+snapshots from publishers and holders. An invariant ties each snapshot to
+the current history of that flag. This lets two callers compare timestamps
+without assuming their receipts refer to the same write.
+
+- A request publisher banks credit before posting. If the exchange takes
+  that post, the holder's demand load reads the bank update or a later
+  modification. A later debit can reduce demand. A store from a different
+  publisher can also replace the post.
+- Cancellation uses only exchanges. Each exchange forwards the preceding
+  view. A discard taking a signal at or beyond a late publisher's exchange
+  carries that publication into its first partition visit, even through
+  intervening exchanges. Removal of that particular item
+  requires a separate argument.
+
 After releasing a claim the holder fences, runs the supplied release
-callback and checks the signal again. The callback includes the request
-owner's lifecycle work where applicable. A positive recheck retries the
-claim. The [handoff lemmas](../../src/ingest/queue/verus/handoff.rs) give
-two conditional results about these events.
+callback and checks the signal again. A positive recheck retries the
+claim. A failed retry reads its source in the claim history. At that
+observation the cell is held or a later release has superseded this one.
+The [handoff proof](../../src/ingest/queue/verus/handoff.rs) connects the
+publisher and holder events in the request client. If a failed claim read
+precedes the holder's release in modification order, the recheck cannot
+predate the publication. A later reset may have taken the signal.
 
-- If a publisher's failed claim read precedes the holder's release in
-  modification order, that holder's recheck cannot predate the publication.
-  A later reset may already have taken the signal.
-- If the release is the final free state in a common claim history and
-  that history covers the retry, a positive recheck wins the claim.
-
-These results require the stated ordering or common history. The queue
-adapter does not yet construct such a history across every owner call.
-A cancellation publisher signals before notifying its owner. The owner's
-weak upgrade, claim attempt and any later retry are separate operations.
-The proof does not join that entire path through the dynamic owner.
+The clients check these orderings when the relevant timestamps match or
+are ordered as stated. They do not identify the final holder across every
+owner call. A cancellation publisher signals before notifying its owner.
+The owner's weak upgrade, claim attempt and any later retry are separate
+operations. The proof does not join that entire path through the dynamic
+owner.
 
 ## Entry transfer
 
-The [partition escrow](../../src/ingest/queue/verus/credits.rs) owns
-the exclusive [reservation meter](../../../euhedral-data-structures/proofs/queues/counter-limits.md)
-of a live pointer queue and one linear count entry for each funded
-position from the reader cursor to the number of grants. The count must
-have fewer than `2^63 - 1` live entries before each increment. The
-queue's per-observation distance limits still apply.
+The [partition escrow](../../../euhedral-data-structures/src/queues/verus/partitioned/credits.rs)
+holds one linear count entry for each payment a consumer has yet to
+redeem. Starting it requires the whole initial budget and exclusive
+[reservation meter](../../../euhedral-data-structures/proofs/queues/counter-limits.md).
+The count must have fewer than `2^63 - 1` live entries before each
+increment. The queue's per-observation distance limits still apply.
 
-Funding deposits one entry and returns the budget for one reservation.
-The grants can race, so entry ownership follows the number of funded
-positions. Frame identity comes from the authenticated publication.
-A removal at the next position proves that a grant already exists.
-Redemption moves its entry out and advances the exclusive cursor.
-Replaying that removal or presenting one from another partition
-cannot satisfy the redemption contract. No offer return is needed.
+A successful counted offer spends two reservation units on the selected
+partition. Other partitions keep their budgets. The guard stays armed
+through selection and reservation. Once the producer owns the slot,
+it deposits its entry and receives permission for one release.
+The release cannot unwind. Refusal hands back the input and leaves
+the entry. Startup may also deposit an entry before reserving.
 
-A checked client starts with a fresh partition, funds an offer, polls
-the same pointer and redeems the entry. That entry prevents empty
-closure until the client releases it.
+Payment order can differ from FIFO order. Each slot release consumes
+one payment. The published set includes every redeemed position, so
+taking the next published item proves that at least one unredeemed
+entry remains. Frame identity comes from the queue's authenticated
+receipt. A second use of that receipt or one from another partition
+cannot advance the cursor. No producer return is needed.
+
+The [clients](../../tests/unit/ingest/queue/admission.rs) cover
+renewal between successful offers and redemption after polling a funded
+pointer. A held entry rules out an empty close until it is released.
 
 ## Native boundaries
 
@@ -111,9 +130,7 @@ claim retries, pending requests, clearing and notification of a publisher
 racing cancellation. The proofs do not guarantee progress or rule out a
 lost wakeup across these loops.
 
-Publication and removal have separate receipts. A consumer can take an
-item before its producer returns. The proof of release requires the entry
-guard for that drain. It does not derive that guard from publication for
-all interleavings. It also does not establish queue construction, initial
-batch acceptance or a global equality between the count and all outstanding
-items. The [core proof boundaries](../../PROOFS.md) apply throughout.
+A single authenticated removal can redeem its entry. The drain callback
+proof still takes an entry guard as input. Connecting each batch callback
+to its removal receipt, initial batch acceptance and global equality
+between the count and all outstanding items remain open. The [core proof boundaries](../../PROOFS.md) apply throughout.

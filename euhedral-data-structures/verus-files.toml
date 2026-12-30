@@ -503,6 +503,7 @@ proven = [
     "src/queues/verus/mod.rs",
     "src/queues/verus/ownership.rs",
     "src/queues/verus/partitioned.rs",
+    "src/queues/verus/partitioned/credits.rs",
     "src/queues/verus/producer_writer.rs",
     "src/queues/verus/publication_registry.rs",
     "src/queues/verus/queue_utils.rs",

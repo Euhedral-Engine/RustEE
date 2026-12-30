@@ -261,6 +261,11 @@ pub(super) fn problems(sources: &[Source]) -> Vec<String> {
             issues.push(format!("{QUEUE}: missing {declaration}"));
         }
     }
+    let fields = unique_item_body(&body, "pub(crate) struct QueueSource {").unwrap_or_default();
+    let chain = tokens("published_after_close: DrainSignal<true>,");
+    if super::rules::unique_item_start(fields, &chain).is_none() {
+        issues.push(format!("{QUEUE}: missing chained publication signal"));
+    }
     for (head, methods) in DISPATCH {
         let implementation = unique_item_body(&body, head).unwrap_or_default();
         for (_, problem) in required_effects(implementation, methods, head) {
@@ -287,6 +292,10 @@ fn queue_adapters_keep_the_checked_arguments_and_cleanup() {
     let index = sources.iter().position(|s| s.path == QUEUE).unwrap();
     let original = sources[index].text.clone();
     for (before, after) in [
+        (
+            "published_after_close: DrainSignal<true>,",
+            "published_after_close: DrainSignal,",
+        ),
         ("mod transfer;", "#[cfg(test)] mod transfer;"),
         ("transfer::Writer<FrameBox>", "OtherWriter"),
         ("Destination::Seed(seed)", "Destination::Random"),
@@ -341,5 +350,30 @@ fn queue_completion_keeps_registration_and_receiver_notification_separate() {
     ] {
         sources[index].text = original.replace(before, after);
         assert!(!problems(&sources).is_empty(), "{before}");
+    }
+}
+
+#[test]
+fn signal_history_resources_are_confined_to_signal_proofs() {
+    let signal = "euhedral-core/src/ingest/queue/signal.rs";
+    let history = "euhedral-core/src/ingest/queue/verus/history.rs";
+    let transfer = "euhedral-core/src/ingest/queue/transfer.rs";
+    for (name, permitted) in [
+        ("algebra::Resource", &[signal][..]),
+        ("algebra::ResourceAlgebra", &[signal, history][..]),
+        ("exclusive::ExclusiveRA", &[signal, history][..]),
+        ("algebra::Resource::assume_new", &[][..]),
+        ("exclusive::*", &[][..]),
+    ] {
+        let import = tokens(&format!("use vstd::resource::{name};"));
+        for path in [signal, history, transfer] {
+            let problems =
+                super::rules::proven_problems(path, &import, path == history, true, None);
+            assert_eq!(
+                problems.is_empty(),
+                permitted.contains(&path),
+                "{path}: {name}"
+            );
+        }
     }
 }

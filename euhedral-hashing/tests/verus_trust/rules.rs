@@ -396,7 +396,20 @@ pub(super) fn proven_problems(
                     "vstd::resource::algebra::Resource"
                         | "vstd::resource::algebra::ResourceAlgebra"
                 );
+            let signal_history = matches!(
+                path,
+                "euhedral-core/src/ingest/queue/signal.rs"
+                    | "euhedral-core/src/ingest/queue/verus/history.rs"
+            ) && matches!(
+                name.as_str(),
+                "vstd::resource::algebra::ResourceAlgebra"
+                    | "vstd::resource::exclusive::ExclusiveRA"
+            );
+            let signal_record = path == "euhedral-core/src/ingest/queue/signal.rs"
+                && name == "vstd::resource::algebra::Resource";
             if !ALLOWED_VSTD.contains(&name.as_str())
+                && !signal_history
+                && !signal_record
                 && !chain_balance
                 && !queue_raw_owner
                 && !bounded_head_permission
@@ -1651,7 +1664,7 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
                     unsafe {
                         self.mp_publish(chunk, position, item);
                     }
-                    verus_exec_expr! { Tracked((BatchState { plan, shared, instance, grants, events }, seen)) }",
+                    verus_exec_expr! { Tracked((BatchState { plan, shared, instance, grants, permits, events }, seen)) }",
                 ),
                 (
                     "mp_publish_batch",
@@ -4456,9 +4469,8 @@ fn mp_reserve_retry_attribute(path: &str, tokens: &[Token], start: usize) -> boo
     if !head.iter().map(|token| token.text.as_str()).eq(prefix) {
         return false;
     }
-    let decl = super::tokens::tokens(
-        "pub(in crate::queues::core) unsafe fn mp_reserve<const SINGLE: bool>(",
-    );
+    let decl =
+        super::tokens::tokens("pub(in crate::queues) unsafe fn mp_reserve<const SINGLE: bool>(");
     let matches_decl = tokens
         .get(start + prefix.len()..start + prefix.len() + decl.len())
         .is_some_and(|tail| {

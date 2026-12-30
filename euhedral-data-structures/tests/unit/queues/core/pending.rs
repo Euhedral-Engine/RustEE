@@ -190,7 +190,7 @@ fn an_unpublished_first_ticket_stops_reads_until_its_owner_publishes() {
     }
     // SAFETY: This producer still owns the entire single-slot reservation.
     let posted = unsafe {
-        proof_with! { Tracked(shared), Tracked(batch), Tracked(&mut writer) => Tracked(event) }
+        proof_with! { Tracked(shared), Tracked(batch), Tracked(first_budget.permits.split(2)), Tracked(&mut writer) => Tracked(event) }
         core.mp_publish_offer(chunk, ticket, 11u64)
     };
     proof_decl! {
@@ -526,7 +526,7 @@ fn a_delayed_successor_preserves_the_head_across_a_link(drain_first: bool) {
     }
     // SAFETY: This producer still owns the entire single-slot reservation.
     let posted = unsafe {
-        proof_with! { Tracked(shared), Tracked(batch), Tracked(&mut writer) => Tracked(event) }
+        proof_with! { Tracked(shared), Tracked(batch), Tracked(first_budget.permits.split(2)), Tracked(&mut writer) => Tracked(event) }
         core.mp_publish_offer(chunk, ticket, 11u64)
     };
     proof_decl! {
@@ -817,6 +817,7 @@ fn a_peer_can_offer_or_fill_between_the_first_two_parts_of_a_fill<T>(
                 let tracked granted = batch.tracked_unwrap();
                 let ghost position = granted.0.interval().2;
                 assert(units == 2 && count == 1);
+                let tracked payment = budget.permits.split(2);
                 session.consumer_head_ready_monotonic(&head, before, view@);
                 session.account_fill_part(
                     create_open_invariant_credit(), &head, &budget, end.tracked_borrow(),
@@ -829,7 +830,7 @@ fn a_peer_can_offer_or_fill_between_the_first_two_parts_of_a_fill<T>(
             // SAFETY: The winning interval fits the unconsumed input suffix.
             unsafe {
                 proof_with! {
-                    Tracked(shared), Tracked(granted), Tracked(&mut view) => Tracked(publications)
+                    Tracked(shared), Tracked(granted), Tracked(payment), Tracked(&mut view) => Tracked(publications)
                 }
                 core.mp_publish_batch(chunk, tail, &mut drain, count);
             }

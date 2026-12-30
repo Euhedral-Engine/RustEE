@@ -7,6 +7,8 @@ use crate::queues::chunk::{Chunk, SlotStorage};
 use crate::queues::core::Core;
 use crate::queues::sp_access::verus::TailReservation;
 use crate::queues::sp_access::verus::multi_producer::custody::SlotGrant;
+#[cfg(verus_keep_ghost)]
+use crate::queues::sp_access::verus::multi_producer::cycle_budget::CyclePermits;
 use crate::queues::sp_access::verus::multi_producer::live::{
     GenFixed, LiveBatch, LiveGrant, LiveShared,
 };
@@ -43,6 +45,7 @@ pub(in crate::queues) tracked struct Pending<S: FrontWord, C: Allocation<S>> {
     pub ghost winner: TailReservation,
     pub tracked grant: (SlotGrant<C::Lease>, S::Vacancy),
     pub tracked receipt: C::GenReceipt,
+    pub tracked payment: CyclePermits,
     pub ghost offset: int,
 }
 
@@ -93,6 +96,7 @@ pub(in crate::queues) tracked struct BatchState<'a, T, S: SlotStorage<T>> {
     pub tracked instance: TicketInstance,
     pub tracked grants: Map<int, LiveGrant<T, S>>,
     pub tracked events: Receipts<T, S>,
+    pub tracked permits: CyclePermits,
 }
 
 pub(in crate::queues) type BatchProgress<'a, T, S> = (BatchState<'a, T, S>, ViewSeen);
@@ -120,6 +124,8 @@ impl<T, S: SlotStorage<T>> Prefix<T, S> {
         &&& state.plan == self && *state.shared == self.shared
         &&& core.live_publication_ready(state.shared)
         &&& state.instance == self.meta.instance
+        &&& state.permits.instance_id() == self.shared.constant().cycle.id()
+        &&& state.permits.count() == 2 * (self.count - done)
         &&& self.generation == self.batch.1@ && self.meta == self.batch.2@
         &&& chunk == self.meta.pointer
         &&& represents(tail, self.start_pos)

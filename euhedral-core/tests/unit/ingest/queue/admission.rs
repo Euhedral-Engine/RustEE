@@ -2,9 +2,10 @@
 //! A counted frame rules out empty close until the holder releases it.
 use super::*;
 use euhedral_data_structures::atomics::{CountCursor, CountMachine};
+use euhedral_weak_memory::atomic_weak::group_view_history;
 use euhedral_weak_memory::thread_view::ViewSeen;
 use vstd::prelude::*;
-verus! { broadcast use group_thread_view_axioms; }
+verus! { broadcast use {group_thread_view_axioms, group_view_history}; }
 
 type Start = (CountMachine::state_at, ViewSeen, Option<CountCursor>);
 
@@ -81,9 +82,28 @@ fn completed_queue_refuses_the_same_frame_and_hides_late_credit<T: CompactPointe
     };
     proof_decl! {
         let tracked (mut offers, _) = histories;
-        let tracked (mut writers, _, producer_view) = queue.start_live_mp(0, births);
+        let tracked (mut writers, mut heads, producer_view) = queue.start_live_mp(0, births);
         writers.bind_producers(queue.configured(), producer.producer_partitions(), producer_view@);
-        assert(Writers::<T>::initial_budget_floor() >= 2) by (compute);
+        let tracked mut funds = Map::tracked_empty();
+        let tracked session = writers.sessions.tracked_borrow(0int);
+        let tracked mut budget = writers.budgets.tracked_remove(0int);
+        let tracked (_, _, mut meter, mut grant) = OfferCredits::start(
+            session, count.id(), session.namespace() + 1, heads.heads.tracked_remove(0int),
+            &mut budget, producer_view@, create_open_invariant_credit(),
+        );
+        meter.refill(session, 0, &mut grant, count.id(), create_open_invariant_credit());
+        writers.budgets.tracked_insert(0int, budget);
+        funds.tracked_insert(0int, grant);
+        let tracked session = writers.sessions.tracked_borrow(1int);
+        let tracked mut budget = writers.budgets.tracked_remove(1int);
+        let tracked (_, _, mut meter, mut grant) = OfferCredits::start(
+            session, count.id(), session.namespace() + 1, heads.heads.tracked_remove(1int),
+            &mut budget, producer_view@, create_open_invariant_credit(),
+        );
+        meter.refill(session, 0, &mut grant, count.id(), create_open_invariant_credit());
+        writers.budgets.tracked_insert(1int, budget);
+        funds.tracked_insert(1int, grant);
+        assert(writers.ready_for(producer.producer_partitions(), producer_view@));
         let tracked (mut view, mut cursors) = word;
         let tracked closed;
     }
@@ -111,7 +131,7 @@ fn completed_queue_refuses_the_same_frame_and_hides_late_credit<T: CompactPointe
         let tracked settled;
     }
     let refused = {
-        proof_with! { Tracked(&mut offers), Tracked(&mut writers), Tracked(&mut late), Ghost(4), Tracked(Some(&closed)) => (_, Tracked(publication), Tracked(settled)) }
+        proof_with! { Tracked(&mut offers), Tracked(&mut writers), Tracked(&mut funds), Tracked(&mut late), Ghost(4), Tracked(Some(&closed)) => (_, Tracked(publication), Tracked(settled)) }
         publish_counted(&count, frame, &producer, Destination::Random, || {})
     };
     proof! {
@@ -121,8 +141,8 @@ fn completed_queue_refuses_the_same_frame_and_hides_late_credit<T: CompactPointe
     }
 }
 
-use super::super::contracts::credits::Credits;
 use euhedral_data_structures::queues::Single;
+use euhedral_data_structures::queues::partitioned::OfferCredits;
 use euhedral_weak_memory::thread_view::ThreadView;
 
 #[verus_verify(spinoff_prover)]
@@ -156,14 +176,15 @@ fn a_published_pointer_releases_one_entry_at_its_fifo_position<T: CompactPointer
         let tracked (mut mp, mut heads, mut view) = queue.start_live_mp(0, births);
         mp.bind_producers(queue.configured(), producer.producer_partitions(), view@);
         let tracked session = mp.sessions.tracked_borrow(0);
-        let tracked mut meter = session.start_meter(
-            create_open_invariant_credit(), heads.heads.tracked_remove(0),
-            mp.budgets.tracked_remove(0), view@,
+        let tracked mut ordinary = mp.budgets.tracked_remove(0);
+        let tracked (credits, mut next, mut meter, mut funding) = OfferCredits::start(
+            session, count.id(), session.namespace() + 1, heads.heads.tracked_remove(0),
+            &mut ordinary, view@, create_open_invariant_credit(),
         );
-        let tracked mut unit = admission.0.tracked_unwrap();
-        let tracked mut entries = Map::tracked_empty();
-        entries.tracked_insert(0int, unit.remove(unit.multiset().choose()));
-        let tracked grant = session.fund_offer(create_open_invariant_credit(), &mut meter, 0);
+        meter.refill(session, 0, &mut funding, count.id(), create_open_invariant_credit());
+        let tracked grant = funding.prepay(
+            session, admission.0.tracked_unwrap(), create_open_invariant_credit(), create_open_invariant_credit(),
+        );
         mp.budgets.tracked_insert(0, grant);
         assert(mp.ready_for(producer.producer_partitions(), view@));
         let tracked sent;
@@ -176,11 +197,8 @@ fn a_published_pointer_releases_one_entry_at_its_fifo_position<T: CompactPointer
         assert(accepted == Ok(()));
         let tracked offer = sent.tracked_unwrap();
         let tracked session = mp.sessions.tracked_borrow(0);
-        session.funded_publication(create_open_invariant_credit(), &meter, 1, &offer, frame);
+        meter.publication_bound(session, 1, &offer, frame, create_open_invariant_credit());
         assert(offer.slot_position() == 0);
-        let tracked (credits, mut next) = Credits::share(
-            session, count.id(), session.namespace() + 1, meter, 1, entries,
-        );
         let ghost initial = reader;
         let ghost first = reader.live_consumers()[0];
         first.mp_attached_later(reader.acquired_views()[0]@, reader.checkout_view());
@@ -297,7 +315,7 @@ use euhedral_data_structures::sync::ClaimCell;
 fn a_drain_claim_rechecks_the_same_signal_after_release<A: FnOnce()>(
     prepare: impl Copy + FnOnce() -> A,
 ) {
-    let signal = DrainSignal::new();
+    let signal = DrainSignal::<false>::new();
     let mut slot = {
         proof_with! { Ghost(1) }
         ClaimCell::new(0u64)
@@ -306,7 +324,11 @@ fn a_drain_claim_rechecks_the_same_signal_after_release<A: FnOnce()>(
         let tracked (_, cursor) = slot.take_initial(0u64);
         slot.share_access(create_open_invariant_credit(), cursor);
     }
-    let (claim, start) = signal.start(&slot, true, prepare);
+    proof_decl! { let tracked mut view = ViewSeen::new(); }
+    let (claim, start, _) = {
+        proof_with! { Tracked(&mut view) }
+        signal.start(&slot, true, prepare)
+    };
     proof! {
         assert(start@.0.is_some());
         assert(start@.0.unwrap().kind() matches EventKind::Write { timestamp, .. }
@@ -316,16 +338,270 @@ fn a_drain_claim_rechecks_the_same_signal_after_release<A: FnOnce()>(
         return;
     }
     let guard = claim.unwrap();
-    let (taken, change, _) = signal.exchange(false);
+    proof_decl! { let tracked word; }
+    let demand = {
+        proof_with! { Ghost(2), Ghost(false) => Tracked(word) }
+        PaddedAtomicLong::new(0)
+    };
+    proof_decl! {
+        let tracked (mut publisher, mut cursors) = word;
+        let ghost bank;
+    }
+    {
+        proof_with! { Tracked(&mut publisher), Tracked(&mut cursors) => Ghost(bank) }
+        demand::adjust::<true>(&demand, 1);
+    }
+    proof_decl! { let ghost credited = publisher@; }
+    let (competing, posted, record) = {
+        proof_with! { Tracked(&mut publisher) }
+        signal.start(&slot, true, prepare)
+    };
+    let (taken, change, reset) = {
+        proof_with! { Tracked(&mut view) }
+        signal.exchange(false)
+    };
     proof! {
         let step = change@.1;
         assert(change@.2.get_value(step.load_timestamp) == Some(taken));
         assert(change@.2.get_value(step.load_timestamp + 1) == Some(false));
     }
-    let (retry, evidence) = signal.retry(&slot, guard, || {}, prepare);
+    if taken {
+        proof_decl! { let ghost before_load = view@; let ghost load; }
+        {
+            proof_with! { Tracked(&mut view), Tracked(&mut cursors) => Ghost(load) }
+            demand.get();
+        }
+        proof! {
+            if let EventKind::Write { timestamp, .. } = posted@.0.unwrap().kind() {
+                if change@.1.load_timestamp == timestamp {
+                    signal.acquires(create_open_invariant_credit(), record.borrow().tracked_borrow(),
+                        reset.borrow(), timestamp, posted@.2, change@.2, change@.1.load_timestamp);
+                    assert(before_load.contains(credited));
+                    assert(bank.3.0.get_timestamp(credited).unwrap() >= bank.3.2.load_timestamp + 1);
+                    bank.3.0.get_timestamp_loc(load.0, credited);
+                    assert(load.1.timestamp >= bank.3.2.load_timestamp + 1);
+                }
+            }
+        }
+    }
+    let (retry, evidence) = {
+        proof_with! { Tracked(&mut view) }
+        signal.retry(&slot, guard, || {}, prepare)
+    };
     proof! {
+        if competing.is_none() && posted@.1.1.is_some() {
+            if let EventKind::Write { timestamp: sent, .. } = posted@.0.unwrap().kind() {
+                if let EventKind::FailedCas { source, .. } = posted@.1.1.unwrap().kind() {
+                    if let EventKind::Write { timestamp: released, .. } = evidence@.0.kind() {
+                        if source < released {
+                            super::super::contracts::handoff::recheck_after_busy(&signal, &slot,
+                                posted@.0.unwrap(), posted@.1, evidence@.0, evidence@.1,
+                                evidence@.2, retry, sent, source, released);
+                            assert(sent <= evidence@.2.0.1);
+                        }
+                    }
+                }
+            }
+        }
         assert(sequenced_before(evidence@.0, evidence@.1));
         assert(sequenced_before(evidence@.1, evidence@.2.0.0));
         assert(retry.is_some() ==> retry.unwrap().cell() == &slot && evidence@.2.0.2);
+    }
+}
+
+#[verus_verify(spinoff_prover)]
+fn a_second_counted_offer_uses_only_its_renewed_reservation<T: CompactPointer>(
+    first: T,
+    second: T,
+) {
+    proof_decl! {
+        Single::requires_exclusive_ownership();
+        Multi::permits_shared_ownership();
+        let tracked histories;
+        let tracked births;
+        let tracked start: Start;
+    }
+    let (queue, producer, _reader) = {
+        proof_with! { Ghost(false) => (Tracked(histories), Tracked(births), _) }
+        PartitionedPointerMpscQueue::<T>::with_partitions_and_handles(1, 4)
+    };
+    let mut count = {
+        proof_with! { Ghost(0), Ghost(1), Ghost(2), Ghost(true) => Tracked(start) }
+        ClosableCount::new()
+    };
+    proof_decl! {
+        let tracked (_, mut count_view, mut cursor) = start;
+        let tracked a: Admission;
+        let tracked b: Admission;
+    }
+    let one = {
+        proof_with! { Tracked(&mut count_view), Tracked(&mut cursor), Tracked(None) => Tracked(a) }
+        enter_frame(&count, first)
+    };
+    let two = {
+        proof_with! { Tracked(&mut count_view), Tracked(&mut cursor), Tracked(None) => Tracked(b) }
+        enter_frame(&count, second)
+    };
+    proof_decl! {
+        assert(one == Ok(first) && two == Ok(second));
+        count.share(create_open_invariant_credit(), cursor.tracked_take(), count_view@);
+        let tracked (mut history, _) = histories;
+        let tracked (mut mp, mut heads, mut view) = queue.start_live_mp(0, births);
+        mp.bind_producers(queue.configured(), producer.producer_partitions(), view@);
+        let tracked session = mp.sessions.tracked_borrow(0);
+        let tracked mut ordinary = mp.budgets.tracked_remove(0);
+        let tracked (_, _, mut meter, mut budget) = OfferCredits::start(
+            session, count.id(), session.namespace() + 1, heads.heads.tracked_remove(0),
+            &mut ordinary, view@, create_open_invariant_credit(),
+        );
+        mp.budgets.tracked_insert(0, ordinary);
+        meter.refill(session, 0, &mut budget, count.id(), create_open_invariant_credit());
+        let tracked mut funds = Map::tracked_empty();
+        funds.tracked_insert(0int, budget);
+        assert(mp.ready_for(producer.producer_partitions(), view@));
+        let tracked mut handle;
+        let tracked sent_a;
+        let ghost part_a;
+    }
+    let guard = {
+        proof_with! { Ghost(4) => Tracked(handle) }
+        Leaving::new(&count)
+    };
+    proof_with! { Tracked(a.0.tracked_unwrap()), Tracked(&mut handle) }
+    guard.add(1);
+    let accepted_a = {
+        proof_with! {
+            Tracked(&mut history), Tracked(&mut mp), Tracked(&mut funds), Tracked(&mut view),
+            Tracked(handle) => (Ghost(part_a), Tracked(sent_a), _)
+        }
+        producer.offer_counted(Destination::Partition(0), one.ok().unwrap(), guard)
+    };
+    proof_decl! {
+        assert(part_a == 0);
+        assert(accepted_a.is_ok());
+        assert(funds[0].remaining() == 0);
+        let tracked session = mp.sessions.tracked_borrow(0);
+        let tracked mut receipt_a = sent_a.tracked_unwrap();
+        meter.publication_bound(session, 1, &receipt_a, first, create_open_invariant_credit());
+        assert(receipt_a.slot_position() == 0);
+        let tracked mut renewed = funds.tracked_remove(0);
+        meter.refill(session, 1, &mut renewed, count.id(), create_open_invariant_credit());
+        funds.tracked_insert(0int, renewed);
+        let tracked mut handle;
+        let tracked sent_b;
+        let ghost part_b;
+    }
+    let guard = {
+        proof_with! { Ghost(4) => Tracked(handle) }
+        Leaving::new(&count)
+    };
+    proof_with! { Tracked(b.0.tracked_unwrap()), Tracked(&mut handle) }
+    guard.add(1);
+    let accepted_b = {
+        proof_with! {
+            Tracked(&mut history), Tracked(&mut mp), Tracked(&mut funds), Tracked(&mut view),
+            Tracked(handle) => (Ghost(part_b), Tracked(sent_b), _)
+        }
+        producer.offer_counted(Destination::Seed(0), two.ok().unwrap(), guard)
+    };
+    proof_decl! {
+        assert(part_b == 0);
+        assert(accepted_b.is_ok());
+        assert(funds[0].remaining() == 0);
+        let tracked session = mp.sessions.tracked_borrow(0);
+        let tracked receipt_b = sent_b.tracked_unwrap();
+        meter.publication_bound(session, 2, &receipt_b, second, create_open_invariant_credit());
+        session.distinct_offer_positions(create_open_invariant_credit(), &mut receipt_a, first, &receipt_b, second);
+        assert(receipt_b.slot_position() == 1);
+    }
+}
+
+#[verus_verify]
+fn discard_acquires_an_earlier_publication_through_intervening_signals<T: CompactPointer>(
+    frame: T,
+) {
+    let signal = DrainSignal::<true>::new();
+    proof_decl! {
+        let tracked histories;
+        let tracked births;
+        let tracked start;
+    }
+    let (queue, producer, mut reader) = {
+        proof_with! { Ghost(false) => (Tracked(histories), Tracked(births), _) }
+        PartitionedPointerMpscQueue::<T>::with_partitions_and_handles(2, 4)
+    };
+    let count = {
+        proof_with! { Ghost(0), Ghost(1), Ghost(2), Ghost(false) => Tracked(start) }
+        ClosableCount::new()
+    };
+    proof_decl! {
+        let tracked (mut offers, mut scans) = histories;
+        let tracked (mut writers, mut heads, mut publisher) = queue.start_live_mp(0, births);
+        writers.bind_producers(queue.configured(), producer.producer_partitions(), publisher@);
+        let tracked mut funds = Map::tracked_empty();
+        let tracked session = writers.sessions.tracked_borrow(0int);
+        let tracked mut budget = writers.budgets.tracked_remove(0int);
+        let tracked (_, _, mut meter, mut grant) = OfferCredits::start(
+            session, count.id(), session.namespace() + 1, heads.heads.tracked_remove(0int),
+            &mut budget, publisher@, create_open_invariant_credit(),
+        );
+        meter.refill(session, 0, &mut grant, count.id(), create_open_invariant_credit());
+        writers.budgets.tracked_insert(0int, budget);
+        funds.tracked_insert(0int, grant);
+        let tracked session = writers.sessions.tracked_borrow(1int);
+        let tracked mut budget = writers.budgets.tracked_remove(1int);
+        let tracked (_, _, mut meter, mut grant) = OfferCredits::start(
+            session, count.id(), session.namespace() + 1, heads.heads.tracked_remove(1int),
+            &mut budget, publisher@, create_open_invariant_credit(),
+        );
+        meter.refill(session, 0, &mut grant, count.id(), create_open_invariant_credit());
+        writers.budgets.tracked_insert(1int, budget);
+        funds.tracked_insert(1int, grant);
+        assert(writers.ready_for(producer.producer_partitions(), publisher@));
+        let tracked publication;
+    }
+    let offered = {
+        proof_with! { Tracked(&mut offers), Tracked(&mut writers), Tracked(&mut funds), Tracked(&mut publisher), Ghost(4), Tracked(None) => (_, Tracked(publication), _) }
+        publish_counted(&count, frame, &producer, Destination::Random, || {})
+    };
+    if offered.is_err() {
+        return;
+    }
+    let late = {
+        proof_with! { Tracked(&mut publisher), Tracked(None) => _ }
+        notify_after_close(&count, || {})
+    };
+    if !late {
+        return;
+    }
+    let (_, write, posted) = {
+        proof_with! { Tracked(&mut publisher) }
+        signal.exchange(true)
+    };
+    proof_decl! { let tracked mut holder = ViewSeen::new(); }
+    let (_, read, reset) = {
+        proof_with! { Tracked(&mut holder) }
+        signal.exchange(false)
+    };
+    proof_decl! {
+        let ghost before_scan = holder@;
+        let ghost visits;
+        let tracked batches;
+    }
+    {
+        proof_with! { Tracked(&mut holder), Tracked(&mut scans), Tracked(None) => (Ghost(visits), Tracked(batches)) }
+        remove_queued(&mut reader, |_| {});
+    }
+    proof! {
+        let t = write@.1.load_timestamp + 1;
+        if t <= read@.1.load_timestamp {
+            signal.acquires(create_open_invariant_credit(), posted.borrow(), reset.borrow(),
+                t, write@.1.store_message_view, read@.2, read@.1.load_timestamp);
+            let published = publication.unwrap().completed_at();
+            assert(before_scan.contains(published));
+            assert(holder@.contains(published));
+            assert(visits.len() > 0);
+            assert(batches[0].before.contains(published));
+        }
     }
 }

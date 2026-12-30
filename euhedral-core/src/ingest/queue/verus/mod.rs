@@ -1,7 +1,7 @@
 // verus: proven
 pub(super) mod accounting;
-pub(super) mod credits;
 pub(super) mod handoff;
+pub(super) mod history;
 use euhedral_data_structures::atomics::CountMachine;
 use euhedral_data_structures::queues::{
     CompactPointer, Consumer, DispatchHistory, MpOfferReceipt, MpPublications, Multi,
@@ -14,6 +14,8 @@ pub(super) type Admission = (
     Result<CountMachine::entries_multiset, CountMachine::left>,
     CountMachine::joined,
 );
+
+pub(super) type Settlement = (Result<(), CountMachine::left>, CountMachine::joined);
 
 pub(super) type Closing = (
     CountMachine::state_at,

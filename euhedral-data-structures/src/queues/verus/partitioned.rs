@@ -1,6 +1,8 @@
 // verus: proven
 //! Evidence of the individual queue operations behind a partition scan.
 
+pub mod credits;
+
 use crate::queues::consumer_claim::McIdle;
 use crate::queues::{
     Consumer, MpDequeue, MpHeadObservation, MpOfferReceipt, MpPublications, MpRead, Multi, Role,
