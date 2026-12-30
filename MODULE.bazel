@@ -74,13 +74,13 @@ crate.from_cargo(
 )
 use_repo(crate, "crates")
 
-miri_toolchain_repository = use_repo_rule("//tools/miri/toolchain:repositories.bzl", "miri_toolchain_repository")
+miri_toolchain_repository = use_repo_rule("//:tools/miri/toolchain/repositories.bzl", "miri_toolchain_repository")
 miri_toolchain_repository(
     name = "miri_nightly",
-    pin = "//scripts/ci:miri-toolchain",
+    pin = "//:scripts/ci/miri-toolchain",
 )
 
-miri_vendor_repository = use_repo_rule("//tools/miri/toolchain:repositories.bzl", "miri_vendor_repository")
+miri_vendor_repository = use_repo_rule("//:tools/miri/toolchain/repositories.bzl", "miri_vendor_repository")
 miri_vendor_repository(
     name = "miri_workspace_vendor",
     lock = "//:Cargo.lock",
@@ -88,4 +88,20 @@ miri_vendor_repository(
 miri_vendor_repository(
     name = "miri_sysroot_vendor",
     lock = "@miri_nightly//:lib/rustlib/src/rust/library/Cargo.lock",
+)
+
+miri_rules_repository = use_repo_rule("//:tools/miri/toolchain/repositories.bzl", "miri_rules_repository")
+miri_rules_repository(
+    name = "miri",
+    files = {
+        "BUILD.bazel": "//:tools/miri/BUILD.bazel.in",
+        "defs.bzl": "//:tools/miri/defs.bzl",
+        "launcher.sh": "//:tools/miri/launcher.sh",
+        "miri-shards.json": "//:scripts/ci/miri-shards.json",
+        "miri_build.py": "//:scripts/ci/miri_build.py",
+        "runner.py": "//:tools/miri/runner.py",
+        "shard_targets.bzl": "//:tools/miri/shard_targets.bzl",
+        "toolchain/BUILD.bazel": "//:tools/miri/toolchain/BUILD.bazel.in",
+        "toolchain/toolchain.bzl": "//:tools/miri/toolchain/toolchain.bzl",
+    },
 )

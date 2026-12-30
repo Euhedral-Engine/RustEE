@@ -548,7 +548,7 @@ class Gitea(unittest.TestCase):
         self.assertEqual(job["if"], "github.ref == 'refs/heads/main'")
         self.assertEqual(job["runs-on"], "arbiter-docker-bazel")
         self.assertEqual([run for run in runs(workflow, "sysroot") if run.startswith("bazel ")], [
-            "bazel build --config=ci --local_resources=cpu=4 --local_resources=memory=2867 //tools/miri/toolchain:sysroot",
+            "bazel build --config=ci --local_resources=cpu=4 --local_resources=memory=2867 @miri//toolchain:sysroot",
             "bazel shutdown",
         ])
 

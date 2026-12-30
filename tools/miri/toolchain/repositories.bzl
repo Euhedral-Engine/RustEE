@@ -72,3 +72,14 @@ miri_vendor_repository = repository_rule(
     implementation = _vendor_impl,
     attrs = {"lock": attr.label(mandatory = True, allow_single_file = True)},
 )
+
+
+def _miri_rules_impl(ctx):
+    for filename, source in ctx.attr.files.items():
+        ctx.symlink(source, filename)
+
+
+miri_rules_repository = repository_rule(
+    implementation = _miri_rules_impl,
+    attrs = {"files": attr.string_keyed_label_dict(mandatory = True)},
+)

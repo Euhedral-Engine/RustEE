@@ -99,7 +99,7 @@ jobs:
       - name: Build the Miri sysroot and test inputs
         if: steps.cache.outputs.cache-hit != 'true'
         run: |
-          targets=$(bazel query 'labels(tests, //tools/miri:all_shards)' --output=label)
+          targets=$(bazel query 'labels(tests, @miri//:all_shards)' --output=label)
           test -n "$targets"
           mapfile -t labels <<< "$targets"
-          bazel build --config=ci --disk_cache="$HOME/.cache/bazel/miri" //tools/miri/toolchain:sysroot "${labels[@]}"
+          bazel build --config=ci --disk_cache="$HOME/.cache/bazel/miri" @miri//toolchain:sysroot "${labels[@]}"

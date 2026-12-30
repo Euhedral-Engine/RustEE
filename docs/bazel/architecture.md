@@ -293,7 +293,7 @@ Rejected:
 | rustdoc | none | `RUSTDOCFLAGS="-D warnings" cargo doc --no-deps` | `bazel-gen` does not emit `rust_doc` targets |
 | Android target check (`euhedral-net`) | none | `cargo check --target aarch64-linux-android -p euhedral-net --no-default-features --features http2` | no Android platform triple or http2-only world in Bazel |
 | loom | none | `RUSTFLAGS=--cfg loom cargo test --release --lib` | `bazel-gen` intentionally skips `cfg(loom)` |
-| Miri | Explicit `//tools/miri` test targets | Dedicated pinned nightly and cached sysroot | One target per shard and seed range |
+| Miri | Explicit `@miri//` test targets | Dedicated pinned nightly and cached sysroot | One target per shard and seed range |
 | Windows | `bazel build` (`--config=clippy`) and `bazel test //... --config=ci` on `windows_x86_64` | none | native MSVC Clippy, tests, and `euhedral-io` ring probe |
 
 - **GPU (C7):** the generator tags `gpu` and `external` every test whose resolved features include
@@ -647,8 +647,8 @@ condition becomes "the cuda world builds under Bazel and its `gpu` tests pass un
 ## Miri shards
 
 Run a named shard explicitly on Linux x86-64. List its exact Bazel label with
-`bazel query 'labels(tests, //tools/miri:all_shards)'`. For example, the CPU sets canary runs with
-`bazel test //tools/miri:hardware_utils_cpu_sets_seeds_0_1 --config=ci --test_tag_filters=miri`.
+`bazel query 'labels(tests, @miri//:all_shards)'`. For example, the CPU sets canary runs with
+`bazel test @miri//:hardware_utils_cpu_sets_seeds_0_1 --config=ci --test_tag_filters=miri`.
 The shard tests carry the `manual` and `miri` tags so ordinary wildcard test runs omit them.
 
 `scripts/ci/miri-shards.json` defines the test selections and seed counts. CI uses the default
