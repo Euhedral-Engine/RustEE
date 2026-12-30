@@ -14,6 +14,8 @@ def _workspace_inputs(ctx):
         options = words[:words.index("--")]
         package = options[options.index("-p") + 1]
         tests = closure.setdefault(package, {})
+        if "--lib" in options:
+            tests["--lib"] = True
         if "--test" in options:
             tests[options[options.index("--test") + 1]] = True
         if "--lib" not in options and "--test" not in options:
@@ -60,6 +62,8 @@ def _test_input(relative, tests):
     directory, _, rest = relative[len("tests/"):].partition("/")
     if not rest:
         return directory.endswith(".rs") and directory[:-3] in tests
+    if directory == "common":
+        return bool(tests)
     # Libraries can load modules from tests/unit and other support directories.
     return True
 
