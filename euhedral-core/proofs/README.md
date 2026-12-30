@@ -1,5 +1,13 @@
 # Proof index for euhedral-core
 
+## Ingest
+
+- [Queue](ingest/queue.md) tracks frame ownership across admission, transfer and disposal.
+- [Single-use source](ingest/single-use.md) delivers the original frame at most once.
+- [Fixed batch](ingest/fixed-batch.md) offers frames in input order and stops on refusal.
+- [Dead letters](ingest/dead-letters.md) returns the original frame if a send is refused.
+- [Pipeline runner](ingest/pipeline_runner.md) accounts for admitted chains through completion and cancellation.
+
 ## Verification scope
 
 The [core proof module](../src/verus/mod.rs) loads production ingest
@@ -13,14 +21,6 @@ bodies and module declarations with the reviewed dispatch. They check calls,
 arguments and result handling. The [trust checks](../../docs/verus/trust-checks.md)
 audit the boundary between the verified and native builds. Native callbacks
 require review.
-
-## Ingest
-
-- [Queue](ingest/queue.md)
-- [Single-use source](ingest/single-use.md)
-- [Fixed batch](ingest/fixed-batch.md)
-- [Dead letters](ingest/dead-letters.md)
-- [Pipeline runner](ingest/pipeline_runner.md)
 
 ## Runtime coverage
 
