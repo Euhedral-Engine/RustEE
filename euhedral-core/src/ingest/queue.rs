@@ -62,7 +62,7 @@ pub(crate) struct QueueSource {
     /// A `clear` waiting for whoever holds the queue.
     clear_requested: DrainSignal,
     /// A publication while closed may have missed the consumer claim.
-    published_after_close: DrainSignal,
+    published_after_close: DrainSignal<true>,
     finish: AtomicBool,
     /// Offers entered and frames still queued; its sign says whether publication has closed.
     entries: ClosableCount,

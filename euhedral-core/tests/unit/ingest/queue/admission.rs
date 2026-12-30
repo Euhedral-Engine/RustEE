@@ -2,9 +2,10 @@
 //! A counted frame rules out empty close until the holder releases it.
 use super::*;
 use euhedral_data_structures::atomics::{CountCursor, CountMachine};
+use euhedral_weak_memory::atomic_weak::group_view_history;
 use euhedral_weak_memory::thread_view::ViewSeen;
 use vstd::prelude::*;
-verus! { broadcast use group_thread_view_axioms; }
+verus! { broadcast use {group_thread_view_axioms, group_view_history}; }
 
 type Start = (CountMachine::state_at, ViewSeen, Option<CountCursor>);
 
@@ -194,7 +195,7 @@ use euhedral_data_structures::sync::ClaimCell;
 fn a_drain_claim_rechecks_the_same_signal_after_release<A: FnOnce()>(
     prepare: impl Copy + FnOnce() -> A,
 ) {
-    let signal = DrainSignal::new();
+    let signal = DrainSignal::<false>::new();
     let mut slot = {
         proof_with! { Ghost(1) }
         ClaimCell::new(0u64)
@@ -203,7 +204,11 @@ fn a_drain_claim_rechecks_the_same_signal_after_release<A: FnOnce()>(
         let tracked (_, cursor) = slot.take_initial(0u64);
         slot.share_access(create_open_invariant_credit(), cursor);
     }
-    let (claim, start) = signal.start(&slot, true, prepare);
+    proof_decl! { let tracked mut view = ViewSeen::new(); }
+    let (claim, start, _) = {
+        proof_with! { Tracked(&mut view) }
+        signal.start(&slot, true, prepare)
+    };
     proof! {
         assert(start@.0.is_some());
         assert(start@.0.unwrap().kind() matches EventKind::Write { timestamp, .. }
@@ -213,16 +218,144 @@ fn a_drain_claim_rechecks_the_same_signal_after_release<A: FnOnce()>(
         return;
     }
     let guard = claim.unwrap();
-    let (taken, change, _) = signal.exchange(false);
+    proof_decl! { let tracked word; }
+    let demand = {
+        proof_with! { Ghost(2), Ghost(false) => Tracked(word) }
+        PaddedAtomicLong::new(0)
+    };
+    proof_decl! {
+        let tracked (mut publisher, mut cursors) = word;
+        let ghost bank;
+    }
+    {
+        proof_with! { Tracked(&mut publisher), Tracked(&mut cursors) => Ghost(bank) }
+        demand::adjust::<true>(&demand, 1);
+    }
+    proof_decl! { let ghost credited = publisher@; }
+    let (competing, posted, record) = {
+        proof_with! { Tracked(&mut publisher) }
+        signal.start(&slot, true, prepare)
+    };
+    let (taken, change, reset) = {
+        proof_with! { Tracked(&mut view) }
+        signal.exchange(false)
+    };
     proof! {
         let step = change@.1;
         assert(change@.2.get_value(step.load_timestamp) == Some(taken));
         assert(change@.2.get_value(step.load_timestamp + 1) == Some(false));
     }
-    let (retry, evidence) = signal.retry(&slot, guard, || {}, prepare);
+    if taken {
+        proof_decl! { let ghost before_load = view@; let ghost load; }
+        {
+            proof_with! { Tracked(&mut view), Tracked(&mut cursors) => Ghost(load) }
+            demand.get();
+        }
+        proof! {
+            if let EventKind::Write { timestamp, .. } = posted@.0.unwrap().kind() {
+                if change@.1.load_timestamp == timestamp {
+                    signal.acquires(create_open_invariant_credit(), record.borrow().tracked_borrow(),
+                        reset.borrow(), timestamp, posted@.2, change@.2, change@.1.load_timestamp);
+                    assert(before_load.contains(credited));
+                    assert(bank.3.0.get_timestamp(credited).unwrap() >= bank.3.2.load_timestamp + 1);
+                    bank.3.0.get_timestamp_loc(load.0, credited);
+                    assert(load.1.timestamp >= bank.3.2.load_timestamp + 1);
+                }
+            }
+        }
+    }
+    let (retry, evidence) = {
+        proof_with! { Tracked(&mut view) }
+        signal.retry(&slot, guard, || {}, prepare)
+    };
     proof! {
+        if competing.is_none() && posted@.1.1.is_some() {
+            if let EventKind::Write { timestamp: sent, .. } = posted@.0.unwrap().kind() {
+                if let EventKind::FailedCas { source, .. } = posted@.1.1.unwrap().kind() {
+                    if let EventKind::Write { timestamp: released, .. } = evidence@.0.kind() {
+                        if source < released {
+                            super::super::contracts::handoff::recheck_after_busy(&signal, &slot,
+                                posted@.0.unwrap(), posted@.1, evidence@.0, evidence@.1,
+                                evidence@.2, retry, sent, source, released);
+                            assert(sent <= evidence@.2.0.1);
+                        }
+                    }
+                }
+            }
+        }
         assert(sequenced_before(evidence@.0, evidence@.1));
         assert(sequenced_before(evidence@.1, evidence@.2.0.0));
         assert(retry.is_some() ==> retry.unwrap().cell() == &slot && evidence@.2.0.2);
+    }
+}
+
+#[verus_verify]
+fn discard_acquires_an_earlier_publication_through_intervening_signals<T: CompactPointer>(
+    frame: T,
+) {
+    let signal = DrainSignal::<true>::new();
+    proof_decl! {
+        let tracked histories;
+        let tracked births;
+        let tracked start;
+    }
+    let (queue, producer, mut reader) = {
+        proof_with! { Ghost(false) => (Tracked(histories), Tracked(births), _) }
+        PartitionedPointerMpscQueue::<T>::with_partitions_and_handles(2, 4)
+    };
+    let count = {
+        proof_with! { Ghost(0), Ghost(1), Ghost(2), Ghost(false) => Tracked(start) }
+        ClosableCount::new()
+    };
+    proof_decl! {
+        let tracked (mut offers, mut scans) = histories;
+        let tracked (mut writers, _, mut publisher) = queue.start_live_mp(0, births);
+        writers.bind_producers(queue.configured(), producer.producer_partitions(), publisher@);
+        assert(Writers::<T>::initial_budget_floor() >= 2) by (compute);
+        let tracked publication;
+    }
+    let offered = {
+        proof_with! { Tracked(&mut offers), Tracked(&mut writers), Tracked(&mut publisher), Ghost(4), Tracked(None) => (_, Tracked(publication), _) }
+        publish_counted(&count, frame, &producer, Destination::Random, || {})
+    };
+    if offered.is_err() {
+        return;
+    }
+    let late = {
+        proof_with! { Tracked(&mut publisher), Tracked(None) => _ }
+        notify_after_close(&count, || {})
+    };
+    if !late {
+        return;
+    }
+    let (_, write, posted) = {
+        proof_with! { Tracked(&mut publisher) }
+        signal.exchange(true)
+    };
+    proof_decl! { let tracked mut holder = ViewSeen::new(); }
+    let (_, read, reset) = {
+        proof_with! { Tracked(&mut holder) }
+        signal.exchange(false)
+    };
+    proof_decl! {
+        let ghost before_scan = holder@;
+        let ghost visits;
+        let tracked batches;
+    }
+    {
+        proof_with! { Tracked(&mut holder), Tracked(&mut scans), Tracked(None) => (Ghost(visits), Tracked(batches)) }
+        remove_queued(&mut reader, |_| {});
+    }
+    proof! {
+        let t = write@.1.load_timestamp + 1;
+        if t <= read@.1.load_timestamp {
+            signal.acquires(create_open_invariant_credit(), posted.borrow(), reset.borrow(),
+                t, write@.1.store_message_view, read@.2, read@.1.load_timestamp);
+            let published = publication.unwrap().completed_at();
+            assert(before_scan.contains(published));
+            assert(holder@.contains(published));
+            assert(visits.len() > 0);
+            assert(batches[0].before.contains(published));
+        }
     }
 }
