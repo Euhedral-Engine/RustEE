@@ -14,11 +14,11 @@ use euhedral_graph::Clock;
 use euhedral_graph::testing::StepClock;
 use euhedral_media::fake::{FakeVideoEncoder, FakeVideoEncoderConfig};
 use euhedral_media::{
-    BitstreamLockRunner, ColorInfo, CompletionClock, CompletionClockConfig, EncodeConfig,
-    EncodeInput, EncodeMeta, EncodePreset, EncodeSession, EncodeStatus, EncodeTuning,
-    IntraRefreshConfig, KeyFrameLockRunner, LockOutcome, LockRequest, MediaBuf, MediaBufPool,
-    MediaError, MultiPassMode, PixelFormat, RateControl, Rational, SplitFrameMode, Timestamp,
-    VideoCodec, VideoEncoder,
+    BitstreamLockRunner, BitstreamLocker, ColorInfo, CompletionClock, CompletionClockConfig,
+    EncodeConfig, EncodeInput, EncodeMeta, EncodePreset, EncodeSession, EncodeStatus, EncodeTuning,
+    IntraRefreshConfig, KeyFrameLockRunner, LockOutcome, LockRequest, LockedFrame, MediaBuf,
+    MediaBufPool, MediaError, MultiPassMode, PixelFormat, RateControl, Rational, SplitFrameMode,
+    Timestamp, VideoCodec, VideoEncoder,
 };
 
 fn test_encode_config(buffers: usize) -> EncodeConfig {
@@ -1549,4 +1549,59 @@ fn borrowed_bitstream_releases_frame_when_destination_is_too_small() {
         locker.with_locked_bitstream(0, &mut |_| panic!("the frame failed to lock")),
         Err(error),
     );
+}
+
+#[test]
+fn borrowed_bitstream_is_optional_for_legacy_lockers() {
+    struct LegacyLocker;
+
+    impl BitstreamLocker for LegacyLocker {
+        fn lock_bitstream(
+            &self,
+            _buffer_index: usize,
+            _out: &mut Vec<u8>,
+        ) -> Result<LockedFrame, MediaError> {
+            panic!("the default must not lock the buffer")
+        }
+    }
+
+    let locker: &dyn BitstreamLocker = &LegacyLocker;
+    assert!(matches!(
+        locker.with_locked_bitstream(0, &mut |_| panic!("the default must not call the receiver")),
+        Err(MediaError::Unsupported(_)),
+    ));
+}
+
+#[test]
+fn failed_bitstream_lock_keeps_frame_available_for_retry() {
+    let mut encoder = FakeVideoEncoder::new(FakeVideoEncoderConfig::default());
+    encoder.configure(&test_encode_config(1)).unwrap();
+    let meta = EncodeMeta {
+        tag: 7,
+        pts: Timestamp(19),
+        force_idr: true,
+    };
+    let locker = encoder.locker();
+    let error = MediaError::DeviceLost("injected bitstream lock failure".into());
+    let mut output = vec![0xff];
+
+    encoder.set_next_lock_error(error.clone());
+    encoder.submit(host_input(7), meta, 0).unwrap();
+    assert_eq!(locker.lock_bitstream(0, &mut output), Err(error.clone()));
+    assert_eq!(output, [0xff]);
+    let frame = locker
+        .with_locked_bitstream(0, &mut |bytes| {
+            assert_eq!(&bytes[21..], &[7; 8]);
+        })
+        .unwrap();
+    assert_eq!(frame.pts, meta.pts);
+
+    encoder.set_next_lock_error(error.clone());
+    encoder.submit(host_input(8), meta, 0).unwrap();
+    assert_eq!(
+        locker.with_locked_bitstream(0, &mut |_| panic!("a failed lock delivers no bytes")),
+        Err(error),
+    );
+    assert_eq!(locker.lock_bitstream(0, &mut output).unwrap().pts, meta.pts);
+    assert_eq!(&output[21..], &[8; 8]);
 }

@@ -3,7 +3,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use euhedral_data_structures::sync::Mailbox;
+use euhedral_data_structures::sync::{ClaimCell, Mailbox};
 
 use crate::encode::{
     EncodeConfig, EncodeInput, EncodeMeta, EncodeStatus, RateControl, VideoEncoder,
@@ -49,34 +49,47 @@ struct HeldFrame {
     slot: FakeSlot,
 }
 
+#[derive(Debug)]
+struct FakeBitstreamBuffer {
+    pending: Mailbox<FakeSlot>,
+    reader: ClaimCell<()>,
+}
+
 /// Lock-free [`BitstreamLocker`] paired with [`FakeVideoEncoder`].
 ///
 /// Thread safety: `Send + Sync`; each bitstream buffer slot uses a lock-free [`Mailbox`].
 #[derive(Debug)]
 pub struct FakeBitstreamLocker {
-    slots: Box<[Mailbox<FakeSlot>]>,
+    slots: Box<[FakeBitstreamBuffer]>,
 }
 
 impl FakeBitstreamLocker {
     fn new(buffer_count: usize) -> Arc<Self> {
         let slots = (0..buffer_count)
-            .map(|_| Mailbox::new())
+            .map(|_| FakeBitstreamBuffer {
+                pending: Mailbox::new(),
+                reader: ClaimCell::new(()),
+            })
             .collect::<Vec<_>>()
             .into_boxed_slice();
         Arc::new(Self { slots })
     }
 
     fn store(&self, buffer_index: usize, slot: FakeSlot) {
-        self.slots[buffer_index].replace(slot);
+        self.slots[buffer_index].pending.replace(slot);
     }
 
     fn is_occupied(&self, buffer_index: usize) -> bool {
-        !self.slots[buffer_index].is_empty_seq_cst()
+        let buffer = &self.slots[buffer_index];
+        let Some(_reader) = buffer.reader.try_claim() else {
+            return true;
+        };
+        !buffer.pending.is_empty_seq_cst()
     }
 
     fn clear_all(&self) {
         for slot in &self.slots {
-            let _ = slot.take();
+            let _ = slot.pending.take();
         }
     }
 }
@@ -98,18 +111,22 @@ impl BitstreamLocker for FakeBitstreamLocker {
         buffer_index: usize,
         receive: &mut dyn FnMut(&[u8]),
     ) -> Result<LockedFrame, MediaError> {
-        let Some(mailbox) = self.slots.get(buffer_index) else {
+        let Some(buffer) = self.slots.get(buffer_index) else {
             return Err(MediaError::InvalidConfig(format!(
                 "bitstream buffer index {buffer_index} out of range (count {})",
                 self.slots.len()
             )));
         };
-        let Some(slot) = mailbox.take() else {
+        let Some(_reader) = buffer.reader.try_claim() else {
+            return Err(MediaError::Busy);
+        };
+        let Some(mut slot) = buffer.pending.take() else {
             return Err(MediaError::InvalidConfig(format!(
                 "bitstream buffer {buffer_index} has no pending frame"
             )));
         };
-        if let Some(err) = slot.error {
+        if let Some(err) = slot.error.take() {
+            buffer.pending.replace(slot);
             return Err(err);
         }
         receive(&slot.payload);

@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use euhedral_data_structures::queues::{Multi, Producer};
-use euhedral_data_structures::sync::{HotScope, LifecycleMutex};
+use euhedral_data_structures::sync::{ClaimCell, ClaimGuard, HotScope, LifecycleMutex};
 use euhedral_gpu::cuda::{CudaGpu, CudaQueue, is_fault};
 use euhedral_gpu::{Gpu, Lane, LaneStream};
 use euhedral_graph::LanePool;
@@ -303,6 +303,11 @@ struct RetiredResources {
     mappings: Vec<*mut c_void>,
 }
 
+pub(crate) struct BitstreamBuffer {
+    pub(crate) handle: *mut c_void,
+    pub(crate) use_claim: ClaimCell<()>,
+}
+
 /// Opened NVENC session state shared via `Arc` between [`NvencEncoder`](super::NvencEncoder) and
 /// [`NvencBitstreamLocker`].
 pub(crate) struct NvencSessionInner {
@@ -314,7 +319,7 @@ pub(crate) struct NvencSessionInner {
     // Stable heap address passed to `nvEncSetIOCudaStreams`.
     pub(crate) lane_stream: Box<CuStream>,
     pub(crate) encoder: *mut c_void,
-    pub(crate) bitstreams: Vec<*mut c_void>,
+    pub(crate) bitstreams: Vec<BitstreamBuffer>,
     pub(crate) immediate_inputs: Vec<BitstreamInput>,
     pub(crate) host_staging: Vec<HostStagingSlot>,
     pinned_host: Option<ManuallyDrop<PinnedHost>>,
@@ -625,7 +630,10 @@ impl NvencSessionInner {
                 "nvEncCreateBitstreamBuffer",
                 status,
             )?;
-            session.bitstreams.push(create.bitstream_buffer);
+            session.bitstreams.push(BitstreamBuffer {
+                handle: create.bitstream_buffer,
+                use_claim: ClaimCell::new(()),
+            });
         }
 
         if backend_cfg.host_staging_slots > 0 {
@@ -852,7 +860,7 @@ impl Drop for NvencSessionInner {
                     }
                 }
 
-                for &bitstream in &self.bitstreams {
+                for bitstream in self.bitstreams.iter().map(|buffer| buffer.handle) {
                     if !bitstream.is_null() {
                         #[allow(unsafe_code)]
                         // SAFETY: `bitstream` came from `nvEncCreateBitstreamBuffer` on `self.encoder`.
@@ -903,13 +911,16 @@ struct BitstreamUnlockGuard<'a> {
     session: &'a NvencSessionInner,
     bitstream: *mut c_void,
     lock_ns: u64,
-    unlocked: bool,
+    use_claim: Option<ClaimGuard<'a, ()>>,
 }
 
 impl<'a> BitstreamUnlockGuard<'a> {
-    fn unlock(mut self) -> Result<(), MediaError> {
-        self.unlocked = true;
+    fn unlock(&mut self) -> Result<(), MediaError> {
+        let Some(claim) = self.use_claim.take() else {
+            return Ok(());
+        };
         if self.session.is_poisoned() {
+            std::mem::forget(claim);
             let _ = self.session.lock_timings.offer(BitstreamCallSample {
                 lock_ns: self.lock_ns,
                 unlock_ns: None,
@@ -929,6 +940,10 @@ impl<'a> BitstreamUnlockGuard<'a> {
             lock_ns: self.lock_ns,
             unlock_ns: Some(unlock_ns),
         });
+        if status != NV_ENC_SUCCESS {
+            // An error does not establish that the driver released the buffer.
+            std::mem::forget(claim);
+        }
         check_nvenc(
             &self.session.nvenc,
             &self.session.gpu,
@@ -941,27 +956,7 @@ impl<'a> BitstreamUnlockGuard<'a> {
 
 impl Drop for BitstreamUnlockGuard<'_> {
     fn drop(&mut self) {
-        if self.unlocked {
-            return;
-        }
-        if self.session.is_poisoned() {
-            let _ = self.session.lock_timings.offer(BitstreamCallSample {
-                lock_ns: self.lock_ns,
-                unlock_ns: None,
-            });
-            return;
-        }
-        let started = Instant::now();
-        #[allow(unsafe_code)]
-        // SAFETY: `self.bitstream` was locked on `self.session.encoder` and context is current.
-        unsafe {
-            (self.session.nvenc.fns.unlock_bitstream)(self.session.encoder, self.bitstream);
-        }
-        let unlock_ns = duration_to_ns(started.elapsed());
-        let _ = self.session.lock_timings.offer(BitstreamCallSample {
-            lock_ns: self.lock_ns,
-            unlock_ns: Some(unlock_ns),
-        });
+        let _ = self.unlock();
     }
 }
 
@@ -971,6 +966,9 @@ impl Drop for BitstreamUnlockGuard<'_> {
 /// Holds an `Arc` to the opened NVENC session so reconfiguring or dropping
 /// [`NvencEncoder`](super::NvencEncoder) while a bitstream lock is in flight on a worker thread
 /// never destroys the underlying session or bitstream buffers underneath the worker.
+///
+/// Locking or submitting to an active buffer returns [`MediaError::Busy`].
+/// A driver unlock failure keeps that buffer unavailable until the session is replaced.
 ///
 /// Thread safety: `Send + Sync + 'static`.
 #[derive(Clone, Debug)]
@@ -1017,12 +1015,17 @@ impl BitstreamLocker for NvencBitstreamLocker {
                 "NVENC GPU context is poisoned or declared dead".into(),
             ));
         }
-        let Some(&bitstream) = session.bitstreams.get(buffer_index) else {
+        let Some(buffer) = session.bitstreams.get(buffer_index) else {
             return Err(MediaError::InvalidConfig(format!(
                 "NVENC bitstream buffer index {buffer_index} out of range for {} buffers",
                 session.bitstreams.len()
             )));
         };
+
+        let Some(use_claim) = buffer.use_claim.try_claim() else {
+            return Err(MediaError::Busy);
+        };
+        let bitstream = buffer.handle;
 
         let _ctx = session
             .gpu
@@ -1062,11 +1065,11 @@ impl BitstreamLocker for NvencBitstreamLocker {
             input.locked.store(generation, Ordering::Release);
         }
 
-        let guard = BitstreamUnlockGuard {
+        let mut guard = BitstreamUnlockGuard {
             session,
             bitstream,
             lock_ns,
-            unlocked: false,
+            use_claim: Some(use_claim),
         };
 
         let size = lock.bitstream_size_in_bytes as usize;

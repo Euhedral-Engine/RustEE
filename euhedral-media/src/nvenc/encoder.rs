@@ -989,7 +989,7 @@ impl NvencEncoder {
             frame_idx,
             input_time_stamp: meta.pts.0 as u64,
             input_buffer: map.mapped_resource,
-            output_bitstream: session.bitstreams[buffer_index],
+            output_bitstream: session.bitstreams[buffer_index].handle,
             buffer_fmt: session.nvenc_buffer_fmt,
             picture_struct: NV_ENC_PIC_STRUCT_FRAME,
             ..NvencPicParams::default()
@@ -1147,7 +1147,7 @@ impl VideoEncoder for NvencEncoder {
         if self.eos_pending_cleanup {
             return Err((input, MediaError::EndOfStream));
         }
-        if buffer_index >= session.bitstreams.len() {
+        let Some(buffer) = session.bitstreams.get(buffer_index) else {
             return Err((
                 input,
                 MediaError::InvalidConfig(format!(
@@ -1155,7 +1155,10 @@ impl VideoEncoder for NvencEncoder {
                     session.bitstreams.len()
                 )),
             ));
-        }
+        };
+        let Some(_use_claim) = buffer.use_claim.try_claim() else {
+            return Err((input, MediaError::Busy));
+        };
 
         if let Some(input_state) = session.immediate_inputs.get(buffer_index)
             && input_state.locked.load(Ordering::Acquire)
