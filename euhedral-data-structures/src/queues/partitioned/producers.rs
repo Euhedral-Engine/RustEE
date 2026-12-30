@@ -37,6 +37,24 @@ pub enum OfferDestination {
 verus! {
 
 impl OfferDestination {
+    pub open spec fn recorded<T, S: SlotStorage<T>>(
+        self, before: &DispatchHistory<Producer<T, Multi, S>, T>,
+        after: &DispatchHistory<Producer<T, Multi, S>, T>,
+        handles: Seq<Producer<T, Multi, S>>, partition: usize, item: T,
+    ) -> bool {
+        let offer = Dispatch::Offer {
+            offer_handle: handles[partition as int], offer_item: item, offer_result: Ok(()),
+        };
+        &&& self.may_choose(partition as int, handles.len())
+        &&& if self is Random {
+            after.events()[before.events().len() as int] matches Dispatch::Seed { seed }
+                && partition as int == seed as int * handles.len() / 0x1_0000_0000_0000_0000
+                && after.events() == before.events().push(Dispatch::Seed { seed }).push(offer)
+        } else {
+            after.events() == before.events().push(offer)
+        }
+    }
+
     pub open spec fn funded<T, S: SlotStorage<T>>(
         self, partitions: nat, mp: &PartitionedMpAccess<T, S>, funds: &Map<int, OfferBudget>,
         count: InstanceId,
@@ -466,6 +484,9 @@ impl<T, S: SlotStorage<T>> PartitionedProducer<T, Multi, S> {
                 final(history).events() == old(history).events() && *final(mp) == *old(mp)
                 && out.1@.is_none() && (out.2@ matches Err(left) && left.instance_id() == guard.id() && left.count() == handle@.0),
             result.is_ok() ==> out.2@ == Ok(()),
+            result.is_ok() ==> destination.recorded(
+                old(history), final(history), self.producer_partitions(), out.0@, item,
+            ),
             result.is_ok() ==> (out.1@ matches Some(r)
                 && final(mp).sessions[out.0@ as int].published_offer(&r, item)
                 && r.started_at() == old(view)@ && r.completed_at() == final(view)@

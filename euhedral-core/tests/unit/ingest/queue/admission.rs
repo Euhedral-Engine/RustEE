@@ -142,7 +142,7 @@ fn completed_queue_refuses_the_same_frame_and_hides_late_credit<T: CompactPointe
 }
 
 use euhedral_data_structures::queues::Single;
-use euhedral_data_structures::queues::partitioned::OfferCredits;
+use euhedral_data_structures::queues::partitioned::{Dispatch, OfferCredits};
 use euhedral_weak_memory::thread_view::ThreadView;
 
 #[verus_verify(spinoff_prover)]
@@ -559,13 +559,24 @@ fn discard_acquires_an_earlier_publication_through_intervening_signals<T: Compac
         funds.tracked_insert(1int, grant);
         assert(writers.ready_for(producer.producer_partitions(), publisher@));
         let tracked publication;
+        let ghost prior = offers.events();
+        let ghost selected;
     }
     let offered = {
-        proof_with! { Tracked(&mut offers), Tracked(&mut writers), Tracked(&mut funds), Tracked(&mut publisher), Ghost(4), Tracked(None) => (_, Tracked(publication), _) }
+        proof_with! { Tracked(&mut offers), Tracked(&mut writers), Tracked(&mut funds), Tracked(&mut publisher), Ghost(4), Tracked(None) => (Ghost(selected), Tracked(publication), _) }
         publish_counted(&count, frame, &producer, Destination::Random, || {})
     };
     if offered.is_err() {
         return;
+    }
+    proof! {
+        assert(offers.events().len() == prior.len() + 2);
+        assert(offers.events()[prior.len() as int] matches Dispatch::Seed { seed }
+            && selected as int == seed as int * 2 / 0x1_0000_0000_0000_0000);
+        assert(offers.events().last() == Dispatch::Offer {
+            offer_handle: producer.producer_partitions()[selected as int], offer_item: frame,
+            offer_result: Ok(()),
+        });
     }
     let late = {
         proof_with! { Tracked(&mut publisher), Tracked(None) => _ }

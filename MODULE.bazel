@@ -33,7 +33,7 @@ single_version_override(
 )
 
 # The toolchain is rust-toolchain.toml's version (and mise.toml's). rules_rust takes only a literal, so the version is written
-# twice: euhedral-hashing/tests/toolchain_pin.rs fails when either differs from the toolchain file. host_tools is the cargo that
+# twice: tests/toolchain_pin.rs fails when either differs from the toolchain file. host_tools is the cargo that
 # crate_universe splices with; rules_rust declares its own at its own version, which moves when rules_rust is bumped, so this
 # one has another name and from_cargo is pointed at it.
 rust = use_extension("@rules_rust//rust:extensions.bzl", "rust")

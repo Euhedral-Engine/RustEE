@@ -5,6 +5,8 @@
 mod reads;
 
 use super::{Consumer, Multi, Queue, Role, SlotStorage};
+#[cfg(verus_keep_ghost)]
+use crate::queues::core::assembly::drain_guard::Payment;
 use crate::queues::core::consumer_lock;
 use crate::queues::core::trusted_drop::set_unique_core_max_consume_batch;
 #[cfg(verus_keep_ghost)]
@@ -1879,10 +1881,10 @@ impl<T, S: SlotStorage<T>> McDrainBatch<T, S> for Consumer<T, Multi, S> {
         // SAFETY: `lock` keeps this caller the sole active consumer until released.
         let drained = unsafe {
             proof_with! {
-                Tracked(&mut active), Tracked(&mut reader), Tracked(&mut op_view), Tracked(prefix)
+                Tracked(&mut active), Tracked(&mut reader), Tracked(&mut op_view), Tracked(prefix), Tracked(&mut Payment { value: None })
                 => (Tracked(batch_claims), Ghost(drain_trace), Tracked(_batch_empty), Tracked(batch_mp_rcpts), Tracked(batch_mp_head))
             }
-            consumer.core.sc_drain(consume, stop, batch)
+            consumer.core.sc_drain(&(), consume, stop, batch)
         };
         *total += drained;
         let done = drained >= batch;

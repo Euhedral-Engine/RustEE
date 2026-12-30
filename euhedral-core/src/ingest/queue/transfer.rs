@@ -112,6 +112,9 @@ pub(super) use euhedral_data_structures::queues::partitioned::OfferDestination a
         result.is_err() ==> (publication.2@.0 matches Err(left)
             && left.instance_id() == count.id() && left.count() == 1),
         result.is_ok() ==> publication.2@.0 == Ok(()),
+        result.is_ok() ==> destination.recorded(
+            old(history), final(history), producer.producer_partitions(), publication.0@, frame,
+        ),
         *final(mp) == *old(mp),
         result.is_err() ==> *final(funds) == *old(funds),
         result.is_ok() ==> {

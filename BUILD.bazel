@@ -8,7 +8,6 @@ exports_files([
     "Cargo.toml",
     "MODULE.bazel",
     "clippy.toml",
-    "docs/euhedral-core/lock-free-hot-path-audit.md",
     "mise.toml",
     "rust-toolchain.toml",
 ])
@@ -40,27 +39,11 @@ filegroup(
         "//euhedral-graph:sources",
         "//euhedral-hardware-utils:sources",
         "//euhedral-hashing:sources",
-        "//euhedral-ingest-proofs:sources",
         "//euhedral-io:sources",
         "//euhedral-media:sources",
         "//euhedral-memory:sources",
         "//euhedral-net:sources",
         "//euhedral-weak-memory:sources",
-        "clippy.toml",
-        "tests/layering.rs",
-        "//euhedral-core:tests/unit/ingest/pipeline_runner/submission.rs",
-        "//euhedral-core:tests/unit/ingest/queue/admission.rs",
-        "//euhedral-core:verus-files.toml",
-        "//euhedral-data-structures:verus-files.toml",
-        "//euhedral-gpu:clippy.toml",
-        "//euhedral-graph:clippy.toml",
-        "//euhedral-hashing:tests/verus_trust/tokens.rs",
-        "//euhedral-ingest-proofs:verus-files.toml",
-        "//euhedral-io:clippy.toml",
-        "//euhedral-weak-memory:verus-files.toml",
     ],
     visibility = ["//visibility:public"],
 )
-
-# Named by a `#[path]` in another package.
-exports_files(["tests/layering.rs"], visibility = ["//euhedral-hashing:__pkg__"])

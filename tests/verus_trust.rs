@@ -569,7 +569,7 @@ fn the_committed_file_lists_match_the_labels() {
     let mut stale = Vec::new();
     for (member, _) in &manifests {
         let path = workspace().join(member).join(FILE_LIST);
-        let listed = COMMITTED.iter().any(|(name, _)| name == member);
+        let listed = COMMITTED.contains(&member.as_str());
         let committed = match fs::read_to_string(&path) {
             Ok(text) => Some(text.replace("\r\n", "\n")),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
@@ -1448,8 +1448,8 @@ fn a_collection_prophecy_belongs_to_its_listed_spec() {
         ),
         (
             "queues/partitioned/drains.rs",
-            "impl<'a, T, S: SlotStorage<T>, C: FnMut(T), F: FnMut(&T) -> bool>
-                PartitionDrain for SingleDrainContext<'a, T, S, C, F>",
+            "impl<'a, T, S: SlotStorage<T>, C: FnMut(T), F: FnMut(&T) -> bool, D: DrainGuard>
+                PartitionDrain for SingleDrainContext<'a, T, S, C, F, D>",
             "future_partitions",
             "closed spec fn future_partitions(&self) -> Seq<Self::Partition> { Seq::empty() }",
         ),
@@ -1468,8 +1468,8 @@ fn a_collection_prophecy_belongs_to_its_listed_spec() {
         ),
         (
             "queues/partitioned/drains.rs",
-            "impl<'a, T, S: SlotStorage<T>, C: FnMut(T), F: FnMut(&T) -> bool>
-                PartitionDrain for SingleDrainContext<'a, T, S, C, F>",
+            "impl<'a, T, S: SlotStorage<T>, C: FnMut(T), F: FnMut(&T) -> bool, D: DrainGuard>
+                PartitionDrain for SingleDrainContext<'a, T, S, C, F, D>",
             "ready",
             "closed spec fn ready(&self) -> bool { true }",
         ),
@@ -1512,8 +1512,8 @@ fn a_collection_prophecy_belongs_to_its_listed_spec() {
         ),
         (
             "queues/partitioned/drains.rs",
-            "impl<'a, T, S: SlotStorage<T>, C: FnMut(T), F: FnMut(&T) -> bool>
-                PartitionDrain for SingleDrainContext<'a, T, S, C, F>",
+            "impl<'a, T, S: SlotStorage<T>, C: FnMut(T), F: FnMut(&T) -> bool, D: DrainGuard>
+                PartitionDrain for SingleDrainContext<'a, T, S, C, F, D>",
             "recorded",
             "closed spec fn recorded(&self, visits: Visits<Self::Partition>) -> bool { true }",
         ),
@@ -4379,6 +4379,23 @@ fn core_external_dependencies_are_pinned() {
     assert!(!check(core, &hardware.replace("../", "../fake/"), "").is_empty());
     assert!(!check(core, &log.replace("34", "35"), "").is_empty());
     assert!(!check(core, log, "[patch.crates-io]\nlog = { path = \"other\" }\n").is_empty());
+}
+
+#[test]
+fn native_builds_load_the_production_ingest_module() {
+    let (_, _, mut sources) = read_workspace();
+    let root = sources
+        .iter_mut()
+        .find(|source| source.path == "euhedral-core/src/lib.rs")
+        .unwrap();
+    root.text = root
+        .text
+        .replace("pub mod ingest;", "#[path = \"other.rs\"] pub mod ingest;");
+    assert!(
+        ingest::problems(&sources)
+            .iter()
+            .any(|issue| issue.contains("public core ingest module"))
+    );
 }
 
 #[test]

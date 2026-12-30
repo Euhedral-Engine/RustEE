@@ -13,15 +13,48 @@ use super::trusted::{
     CallbackHistory, CallbackReceipt, DispatchHistory, drain_multi, drain_single,
 };
 use super::{Consumer, Multi, Role, Single, SlotStorage, TaggedSlot};
+use crate::atomics::Leaving;
+#[cfg(verus_keep_ghost)]
+use crate::atomics::LeavingHandle;
 use crate::queues::consumer_claim::{Checkout, McIdle};
+use crate::queues::core::assembly::drain_guard::DrainGuard;
+#[cfg(verus_keep_ghost)]
+use crate::queues::core::assembly::drain_guard::Payment;
+use crate::queues::erased_queue_types::Payments;
+#[cfg(verus_keep_ghost)]
+use crate::queues::partitioned::DrainCredits;
 use crate::queues::{MpPublications, PartitionBatch};
 #[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::thread_view::group_thread_view_axioms;
 use euhedral_weak_memory::thread_view::{ThreadView, ViewSeen};
+#[cfg(verus_keep_ghost)]
+use vstd::modes::tracked_swap;
 use vstd::prelude::*;
 use vstd::resource::frac::FracGhost;
+#[cfg(verus_keep_ghost)]
+use vstd::tokens::InstanceId;
 
 verus! {
+
+spec fn funded<T, S: SlotStorage<T>>(
+    readers: Seq<Consumer<T, Single, S>>, credits: Map<int, DrainCredits>, count: InstanceId,
+) -> bool {
+    forall |k: int| 0 <= k < readers.len() ==> {
+        &&& #[trigger] credits.contains_key(k)
+        &&& credits[k].matches_reader(&readers[k], count)
+    }
+}
+
+spec fn holds<T, S: SlotStorage<T>, D: DrainGuard>(
+    guard: &D, readers: Seq<Consumer<T, Single, S>>, payments: Payments,
+) -> bool {
+    &&& guard.valid()
+    &&& guard.target().is_some() == payments.value.is_some()
+    &&& payments.value matches Some((handle, credits)) ==> {
+        &&& handle.id() == guard.target().unwrap().1
+        &&& funded(readers, credits, guard.target().unwrap().0)
+    }
+}
 
 broadcast use group_thread_view_axioms;
 
@@ -292,7 +325,9 @@ impl<T, R: Role, S: SlotStorage<T>> PartitionedConsumer<T, R, S> {
 
 #[verifier::reject_recursive_types(T)]
 #[verifier::reject_recursive_types(S)]
-struct SingleDrainContext<'a, T, S: SlotStorage<T>, C, F> {
+struct SingleDrainContext<'a, T, S: SlotStorage<T>, C, F, D: DrainGuard> {
+    guard: D,
+    _payments: Tracked<Payments>,
     consumers: &'a mut Vec<Consumer<T, Single, S>>,
     view: Tracked<ViewSeen>,
     #[allow(dead_code, reason = "only used in proofs")]
@@ -320,13 +355,20 @@ struct MultiDrainContext<'a, T, S: SlotStorage<T>, C, F> {
     stop: Option<F>,
 }
 
-impl<'a, T, S: SlotStorage<T>, C: FnMut(T), F: FnMut(&T) -> bool> PartitionDrain
-    for SingleDrainContext<'a, T, S, C, F>
+impl<'a, T, S: SlotStorage<T>, C: FnMut(T), F: FnMut(&T) -> bool, D: DrainGuard> PartitionDrain
+    for SingleDrainContext<'a, T, S, C, F, D>
 {
     type Partition = Consumer<T, Single, S>;
     type Callbacks = (C, Option<F>);
     type Item = T;
-    type Anchor = (ThreadView, Seq<Self::Partition>, Prefixes<T>);
+    type Anchor = (ThreadView, Seq<Self::Partition>, Prefixes<T>, D);
+
+    closed spec fn held(&self) -> Option<int> {
+        match self._payments@.value {
+            Some((handle, _)) => Some(handle@.0 as int),
+            None => None,
+        }
+    }
 
     closed spec fn partitions(&self) -> Seq<Self::Partition> {
         self.initial@
@@ -338,7 +380,7 @@ impl<'a, T, S: SlotStorage<T>, C: FnMut(T), F: FnMut(&T) -> bool> PartitionDrain
     }
 
     closed spec fn anchor(&self) -> Self::Anchor {
-        (self.orig_view@, self._prior@, borrowed_prefixes(self._prefixes@))
+        (self.orig_view@, self._prior@, borrowed_prefixes(self._prefixes@), self.guard)
     }
 
     #[verifier::prophetic]
@@ -357,6 +399,7 @@ impl<'a, T, S: SlotStorage<T>, C: FnMut(T), F: FnMut(&T) -> bool> PartitionDrain
 
     #[verifier::prophetic]
     closed spec fn ready(&self) -> bool {
+        &&& holds(&self.guard, self.consumers@, self._payments@)
         &&& callbacks_ready::<T, C, F>(self.consume, self.stop)
         &&& self.consumers@.len() == self.initial@.len()
         &&& self.view@@.contains(self.orig_view@)
@@ -392,9 +435,26 @@ impl<'a, T, S: SlotStorage<T>, C: FnMut(T), F: FnMut(&T) -> bool> PartitionDrain
         let tracked known = if prefix_at(borrowed_prefixes(self._prefixes@), partition as int).is_some() {
             Some(self._prefixes.borrow().tracked_borrow().tracked_borrow(partition as int))
         } else { None };
+        let tracked mut rest;
+        let tracked mut payment;
+        proof {
+            if self._payments@.value.is_some() {
+                let tracked (handle, mut credits) = self._payments.borrow_mut().value.tracked_take();
+                assert(credits.contains_key(partition as int));
+                let tracked credit = credits.tracked_remove(partition as int);
+                assert(credit.matches_reader(&prior_consumers[partition as int], self.guard.target().unwrap().0));
+                credit.explain(&prior_consumers[partition as int], self.guard.target().unwrap().0);
+                payment = Payment { value: Some((handle, credit)) };
+                rest = credits;
+            } else {
+                rest = Map::tracked_empty();
+                payment = Payment { value: None };
+            }
+        }
         let (count, event, Tracked(batch)) = drain_single(
             &mut self.consumers[partition],
             Ghost(canonical),
+            &self.guard, Tracked(&mut payment),
             &mut self.consume,
             &mut self.stop,
             limit,
@@ -404,6 +464,22 @@ impl<'a, T, S: SlotStorage<T>, C: FnMut(T), F: FnMut(&T) -> bool> PartitionDrain
             Tracked(callbacks),
         );
         proof {
+            if payment.value.is_some() {
+                let tracked (handle, credit) = payment.value.tracked_unwrap();
+                let count_id = self.guard.target().unwrap().0;
+                credit.explain(&self.consumers@[partition as int], count_id);
+                rest.tracked_insert(partition as int, credit);
+                assert forall |k: int| 0 <= k < self.consumers@.len() implies {
+                    &&& #[trigger] rest.contains_key(k)
+                    &&& rest[k].matches_reader(&self.consumers@[k], count_id)
+                } by {
+                    if k != partition as int {
+                        assert(old(self)._payments@.value.unwrap().1.contains_key(k));
+                        assert(self.consumers@[k] == prior_consumers[k]);
+                    }
+                }
+                self._payments.borrow_mut().value = Some((handle, rest));
+            }
             let after_view = self.view@@;
             ThreadView::contains_trans(after_view, before_view, self.orig_view@);
             assert forall|i: int| 0 <= i < self.consumers@.len() implies {
@@ -441,6 +517,8 @@ impl<'a, T, S: SlotStorage<T>, C: FnMut(T), F: FnMut(&T) -> bool> PartitionDrain
     type Callbacks = (C, Option<F>);
     type Item = T;
     type Anchor = (SharedOrigin<T>, Option<&'a Map<int, &'a Checkout>>);
+
+    closed spec fn held(&self) -> Option<int> { None }
 
     closed spec fn partitions(&self) -> Seq<Self::Partition> {
         self.consumers@
@@ -624,6 +702,18 @@ pub open spec fn current<T>(value: T) -> T {
 }
 
 impl<T, S: SlotStorage<T>> PartitionedConsumer<T, Single, S> {
+    pub closed spec fn funded_drain(&self, credits: &Map<int, DrainCredits>, count: InstanceId) -> bool {
+        funded(self.live_consumers(), *credits, count)
+    }
+
+    pub proof fn bind_drain(&self, credits: &Map<int, DrainCredits>, count: InstanceId)
+        requires forall |i: int| 0 <= i < self.live_consumers().len() ==> {
+            &&& #[trigger] credits.contains_key(i)
+            &&& credits[i].matches_reader(&self.live_consumers()[i], count)
+        },
+        ensures self.funded_drain(credits, count),
+    {}
+
     pub open spec fn submitted_prefixes(prefixes: Option<&Map<int, MpPublications<T>>>) -> Prefixes<T> {
         borrowed_prefixes(prefixes)
     }
@@ -697,6 +787,8 @@ impl<T, S: SlotStorage<T>> PartitionedConsumer<T, Single, S> {
             }
         }
         let mut drain = SingleDrainContext {
+            guard: (),
+            _payments: Tracked(Payments { value: None }),
             consumers: &mut self.consumers,
             view: Tracked(init_view),
             initial: Ghost(initial),
@@ -776,6 +868,55 @@ impl<T, S: SlotStorage<T>> PartitionedConsumer<T, Single, S> {
             callbacks_follow(result.1@.handoffs(), (consume, stop)),
             predicate_mode(result.1@.handoffs(), stop.is_some()),
     {
+        self.drain_with_guard_from_zero((), Tracked(&mut Payments { value: None }),
+            consume, stop, limit, Tracked(view), Tracked(prefixes), Tracked(history))
+    }
+
+    #[inline]
+    #[allow(clippy::too_many_arguments, reason = "erased payment and visit witnesses accompany the callback arguments")]
+    fn drain_with_guard_from_zero<C, F, D: DrainGuard>(
+        &mut self,
+        guard: D,
+        Tracked(payments): Tracked<&mut Payments>,
+        consume: C,
+        stop: Option<F>,
+        limit: u64,
+        Tracked(view): Tracked<&mut ViewSeen>,
+        Tracked(prefixes): Tracked<Option<&Map<int, MpPublications<T>>>>,
+        Tracked(history): Tracked<&mut DispatchHistory<Consumer<T, Single, S>, T>>,
+    ) -> (result: DrainOutcome<T, S, Consumer<T, Single, S>, C, F>)
+        where C: FnMut(T), F: FnMut(&T) -> bool,
+        requires
+            holds(&guard, old(self).live_consumers(), *old(payments)),
+            old(self).checked_out(),
+            old(self).consumer_partitions().len() > 0,
+            old(history).matches(old(self).dispatch_identity(), old(self).consumer_partitions()),
+            limit == 0 || callbacks_ready::<T, C, F>(consume, stop),
+        ensures
+            holds(&guard, final(self).live_consumers(), *final(payments)),
+            old(payments).value.is_some() ==> final(payments).value.unwrap().0@.0 == old(payments).value.unwrap().0@.0 + result.0,
+            old(self).drained_scan(final(self), result.1@.visits(), result.2@, old(view)@, final(view)@, borrowed_prefixes(prefixes)),
+            batch_callbacks(result.2@, consume, stop),
+            final(self).checked_out(),
+            final(self).consumer_partitions() == old(self).consumer_partitions(),
+            final(self).dispatch_identity() == old(self).dispatch_identity(),
+            final(self).checkout_view().contains(old(self).checkout_view()),
+            final(history).matches(old(history).identity(), old(history).handles()),
+            final(history).events() == old(history).events() + drain_effects(result.1@.visits()),
+            drain_visits(
+                result.1@.visits(),
+                old(self).consumer_partitions().len() as usize,
+                0,
+                limit,
+                result.0,
+            ),
+            visits_select(result.1@.visits(), old(self).consumer_partitions()),
+            result.1@.visits().len() == old(self).consumer_partitions().len() || result.0 == limit,
+            result.1@.handoffs().len() == result.1@.visits().len(),
+            result.1@.initial() == (consume, stop),
+            callbacks_follow(result.1@.handoffs(), (consume, stop)),
+            predicate_mode(result.1@.handoffs(), stop.is_some()),
+    {
         hide(PartitionBatch::observed);
         hide(PartitionBatch::delivered);
         hide(PartitionBatch::tested);
@@ -803,7 +944,10 @@ impl<T, S: SlotStorage<T>> PartitionedConsumer<T, Single, S> {
                 }
             }
         }
+        let tracked initial_payments = if payments.value.is_some() { Some(payments.value.tracked_take()) } else { None };
         let mut drain = SingleDrainContext {
+            guard,
+            _payments: Tracked(Payments { value: initial_payments }),
             consumers: &mut self.consumers,
             view: Tracked(init_view),
             initial: Ghost(initial),
@@ -819,7 +963,8 @@ impl<T, S: SlotStorage<T>> PartitionedConsumer<T, Single, S> {
             &mut drain, partitions, limit, Tracked(history), Tracked(&mut callbacks),
         );
         let tracked receipt = callbacks.finish(visits);
-        let SingleDrainContext { consumers: _consumers, view: returned_view, _batches: batches, .. } = drain;
+        let SingleDrainContext { consumers: _consumers, view: returned_view, _batches: batches, _payments: mut _returned, .. } = drain;
+        proof { tracked_swap(payments, _returned.borrow_mut()); }
         finish_borrow(_consumers);
         self._views.1 = returned_view;
         proof {
@@ -1031,6 +1176,72 @@ impl<T, S: SlotStorage<T>> PartitionedConsumer<T, Multi, S> {
 }
 
 } // verus!
+
+#[verus_verify]
+impl<T, S: SlotStorage<T>> PartitionedConsumer<T, Single, S> {
+    /// Drains like [`Self::drain_while`] and adds one held entry before each callback.
+    /// Supply the guard for the count used to publish every item in these partitions.
+    #[verus_spec(count =>
+        with Tracked(view): Tracked<&mut ViewSeen>,
+            Tracked(history): Tracked<&mut DispatchHistory<Consumer<T, Single, S>, T>>,
+            Tracked(prefixes): Tracked<Option<&Map<int, MpPublications<T>>>>,
+            Tracked(handle): Tracked<LeavingHandle>,
+            Tracked(credits): Tracked<&mut Map<int, DrainCredits>>
+        -> out: (Tracked<PartitionReceipt<Consumer<T, Single, S>, (C, Option<F>)>>, Tracked<Batches<T, S>>, Tracked<LeavingHandle>)
+        requires
+            old(self).checked_out(), old(self).consumer_partitions().len() > 0,
+            old(history).matches(old(self).dispatch_identity(), old(self).consumer_partitions()),
+            limit == 0 || callbacks_ready::<T, C, F>(consume, Some(stop)),
+            guard.wf(), handle.id() == guard.handle_id(),
+            old(self).funded_drain(old(credits), guard.id()),
+        ensures
+            final(self).checked_out(),
+            out.2@.id() == handle.id(), out.2@@.0 == handle@.0 + count,
+            final(self).funded_drain(final(credits), guard.id()),
+            old(self).drained_scan(final(self), out.0@.visits(), out.1@, old(view)@, final(view)@, Self::submitted_prefixes(prefixes)),
+            batch_callbacks(out.1@, consume, Some(stop)),
+            final(self).consumer_partitions() == old(self).consumer_partitions(),
+            final(self).dispatch_identity() == old(self).dispatch_identity(),
+            final(history).matches(old(history).identity(), old(history).handles()),
+            final(history).events() == old(history).events() + drain_effects(out.0@.visits()),
+            drain_visits(out.0@.visits(), old(self).consumer_partitions().len() as usize, 0, limit, count),
+            visits_select(out.0@.visits(), old(self).consumer_partitions()),
+            out.0@.visits().len() == old(self).consumer_partitions().len() || count == limit,
+            out.0@.handoffs().len() == out.0@.visits().len(),
+            out.0@.initial() == (consume, Some(stop)),
+            callbacks_follow(out.0@.handoffs(), (consume, Some(stop))),
+            predicate_mode(out.0@.handoffs(), true),
+        opens_invariants any
+    )]
+    #[inline]
+    pub fn drain_counted<C, F>(
+        &mut self,
+        guard: &Leaving<'_>,
+        consume: C,
+        stop: F,
+        limit: u64,
+    ) -> u64
+    where
+        C: FnMut(T),
+        F: FnMut(&T) -> bool,
+    {
+        proof_decl! {
+            let tracked mut readers = Map::tracked_empty();
+            tracked_swap(credits, &mut readers);
+            let tracked mut payments = Payments { value: Some((handle, readers)) };
+        }
+        let (count, _trace, _batches) = verus_exec_expr! {
+            self.drain_with_guard_from_zero(guard, Tracked(&mut payments), consume, Some(stop), limit,
+                Tracked(view), Tracked(prefixes), Tracked(history))
+        };
+        proof_decl! {
+            let tracked (updated, readers) = payments.value.tracked_unwrap();
+            *credits = readers;
+        }
+        proof_with! { |= (_trace, _batches, Tracked(updated)) }
+        count
+    }
+}
 
 macro_rules! partition_drains {
     ($role:ty, $recv:ty, $initial:ident, $after:ident, $access:ident, $prefix:ty

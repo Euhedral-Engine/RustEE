@@ -55,6 +55,15 @@ supplies release units. Each release consumes two units and registers
 one distinct position. The number of released positions never exceeds
 the number of deposits.
 
+The sole reader holds a separate redemption cursor per partition. A
+[counted drain](../../src/queues/core/assembly/drain_guard.rs) checks the
+slot receipt against this cursor and the advanced consumer head. It
+moves one entry into the guard before calling the consumer. A rejected
+front leaves both cursors unchanged. The callback check also
+pins their order
+because a normal return alone cannot distinguish an early guard update
+from a late one.
+
 The meter counts grants across the lifetime of the queue. It places
 no limit on their total and cannot establish the distance from any
 saved observation. The same per-observation limits apply.

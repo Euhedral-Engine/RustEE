@@ -79,7 +79,7 @@ Structural safety enforcement points in code and tooling:
 | Single-owner stream exclusivity and non-reentrancy | `&mut self` on `Stream` methods (`compile_fail` doctest in `api/stream.rs`). |
 | Lent raw driver stream cannot escape closure or thread | `RawStream<'a, R>` carries `PhantomData<(&'a (), *const ())>` (`!Send + !Sync`, `compile_fail` doctests in `api/stream.rs`). |
 | Zero `unsafe` in coordination primitives | `#![forbid(unsafe_code)]` on `lanes/submit_gate.rs` and `retire/mod.rs`; `#![cfg_attr(not(all(loom, test)), forbid(unsafe_code))]` on `event_pool/mod.rs`. |
-| Zero hot-path locks and no disallowed waits/spawns | `clippy.toml` and `euhedral-core/tests/lock_scanner.rs` (`LIFECYCLE` allow reasons only; `HotScope::enter()` on CUDA callbacks). |
+| Zero hot-path locks and no disallowed waits/spawns | `clippy.toml` and `tests/lock_scanner.rs` (`LIFECYCLE` allow reasons only; `HotScope::enter()` on CUDA callbacks). |
 | Frame lifecycle methods called only by `euhedral-core` | `clippy.toml` and `lock_scanner.rs` ban `execute`, `do_finally`, `do_finally_with_error`, and `recycle` outside `euhedral-core`. |
 | Strict downward-only crate layering | `tests/layering.rs` checks every workspace manifest. |
 | Shared-lane exclusive reentrancy caught in GPU-less runs | Thread-local `FakeExclusiveGuard` in `fake/lane.rs` panics deterministically on re-entry. |

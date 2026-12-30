@@ -93,7 +93,7 @@ or exceeds the window, an unbounded producer may attempt to grow. The
 [native reservation loop](../../src/queues/core/assembly/mp_reserve.rs) shared by `offer`
 and `fill` checks the sampled tail with a strong AcqRel compare-and-exchange
 that sets its low bit. It does not recheck the head. Space may already
-exist or open before the successor is linked. The [source audit](../../../euhedral-hashing/tests/verus_trust/prefix_fill.rs)
+exist or open before the successor is linked. The [source audit](../../../tests/verus_trust/prefix_fill.rs)
 checks this decision. A consumer can drain the original chunk between
 the full observation and the freeze.
 The checked access returns the exact read and write event on success.
