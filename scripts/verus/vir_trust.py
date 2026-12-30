@@ -42,6 +42,7 @@ FILE_LIST = "verus-files.toml"
 PROOF_CLIENTS = "tests/unit/"
 INGEST_PROOFS = "euhedral-ingest-proofs"
 CORE = "euhedral-core"
+ADMISSION = "tests/unit/ingest/queue/admission.rs"
 PATTERNS = (
     "external_body",
     "fn_specification",
@@ -517,14 +518,18 @@ def ingest_mounts(root):
     if not listed.is_file():
         raise ValueError(f"{CORE}: missing production proof file list")
     sources = {}
+    production = False
     for relative in tomllib.loads(listed.read_text()).get("proven", []):
         path = pathlib.PurePosixPath(relative)
         source = core / path
-        if (not relative.startswith("src/ingest/") or path.as_posix() != relative or ".." in path.parts
+        ingest = relative.startswith("src/ingest/")
+        if ((not ingest and relative != ADMISSION) or path.as_posix() != relative or ".." in path.parts
                 or path.suffix != ".rs" or source.resolve() != source or not source.is_file()):
-            raise ValueError(f"{CORE}/{relative}: expected a regular production source beneath src/ingest")
+            raise ValueError(f"{CORE}/{relative}: expected a regular ingest source or admission proof client")
         sources[f"../{CORE}/{relative}"] = source.read_text()
-    if not sources:
+        if ingest and "verus" not in path.parts:
+            production = True
+    if not production:
         raise ValueError(f"{CORE}: no proven production ingest sources")
     return sources
 
@@ -572,7 +577,7 @@ def read_proven(root):
                 raise ValueError(f"{member}/{relative}: proven, but no module in the proof build declares this file")
             found.setdefault(crate, []).append(ProvenFile(
                 posixpath.normpath(f"{member}/{relative}"), modules[relative], texts[relative], rules[relative], externs,
-                requires_body=relative.startswith(PROOF_CLIENTS) or relative in mounts,
+                requires_body=relative.startswith(PROOF_CLIENTS) or (relative in mounts and "/verus/" not in relative),
             ))
     return found, sourced
 

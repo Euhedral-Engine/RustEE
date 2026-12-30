@@ -451,8 +451,24 @@ class ProductionIngest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "no module in the proof build"):
             vir_trust.read_proven(self.root)
 
+    def test_a_mounted_admission_client_must_supply_its_own_verified_body(self):
+        client = "tests/unit/ingest/queue/admission.rs"
+        path = self.core / client
+        path.parent.mkdir(parents=True)
+        path.write_text("proof fn client() {}")
+        (self.core / "verus-files.toml").write_text(f'proven = ["src/ingest/slot.rs", "{client}"]')
+        self.source.write_text(f'fn f() {{}} #[path = "../../{client}"] mod admission;')
+        files, sourced = vir_trust.read_proven(self.root)
+        crate = "euhedral_ingest_proofs"
+        module = crate + "::t%slot"
+        log = function(module + "::f", module, span="1:1: 1:10 (#0)").replace("c/src/m.rs", self.mounted)
+        self.assertTrue(any(client in problem for problem in vir_trust.check({crate: log}, files, {crate}, sourced)))
+        path.rename(path.with_name("copy.rs"))
+        with self.assertRaises(ValueError):
+            vir_trust.read_proven(self.root)
+
     def test_an_empty_or_escaping_mount_list_is_rejected(self):
-        for entries in ('[]', '["src/ingest/../ingest/slot.rs"]'):
+        for entries in ('[]', '["src/ingest/../ingest/slot.rs"]', '["tests/unit/ingest/queue/copy.rs"]'):
             (self.core / "verus-files.toml").write_text("proven = " + entries)
             with self.assertRaises(ValueError):
                 vir_trust.read_proven(self.root)
