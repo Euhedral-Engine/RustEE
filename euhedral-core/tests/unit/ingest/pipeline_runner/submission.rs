@@ -174,6 +174,7 @@ fn cancellation_attempts_discard_after_a_close_error() {
         assert(gate.capacity(returned, 1));
         assert(ready.published(published.0, published.1));
         assert(ready.observed(observed.0, observed.1, true));
+        assert(sequenced_before(published.0, observed.0));
     }
 }
 
@@ -210,5 +211,126 @@ fn competing_readers_take_the_published_outcome_at_most_once<T>(value: T) {
         assert(a.is_none() || b.is_none());
         assert(a.is_some() ==> a == Some(value));
         assert(b.is_some() ==> b == Some(value));
+    }
+}
+
+use super::super::signal::DrainSignal;
+use euhedral_data_structures::sync::{
+    ClaimCell, ClaimGuard, ReleaseOwner, failure_precedes_free_tip,
+};
+use euhedral_weak_memory::atomic_weak::full_fence::{
+    EventKind, LocalOrder, retry_after_fence, sequenced_before, sequenced_before_transitive,
+};
+use euhedral_weak_memory::thread_view::ViewSeen;
+use vstd::invariant::create_open_invariant_credit;
+
+verus! {
+
+/// A pull holds the queue while the publisher cancels. Check both paths to discard.
+fn cancellation_during_a_pull<T, A: FnOnce()>(
+    cell: &ClaimCell<T>, pull: ClaimGuard<'_, T>, late: &DrainSignal<true>,
+    prepare: impl Copy + FnOnce() -> A,
+)
+    requires
+        cell.wf(), cell.shared_access(), pull.active(), pull.cell() == cell,
+        cell.valid(*pull.payload_value()),
+        forall|v: T| #[trigger] cell.valid_release(v, Some(ReleaseOwner::standalone())),
+        prepare.requires(()),
+        forall|a: A| #[trigger] prepare.ensures((), a) ==> a.requires(()),
+{
+    let (ready, Tracked(mut publisher)) = Cancellation::new();
+    let mut cancel = LocalOrder::begin();
+    let (Ghost(write), (enabled, Ghost(check), Tracked(writer))) =
+        ready.publish_and_check(&mut cancel, Tracked(&mut publisher));
+    assert(enabled);
+    let (first, Ghost(attempt), Tracked(contender), Tracked(miss)) =
+        cell.try_claim_event(&mut cancel, Tracked(&mut publisher));
+    proof {
+        writer.agrees(contender);
+        sequenced_before_transitive(write.0, check.0, attempt);
+    }
+    if first.is_some() {
+        let claim = first.unwrap();
+        discard_claim(cell, claim, late, prepare, Tracked(publisher));
+    }
+    let mut holder = LocalOrder::begin();
+    let (Ghost(unlock), Ghost(fence), Tracked(owner), Tracked(mut view), Tracked(released)) =
+        pull.release_seq_cst_event(&mut holder);
+    let (discard, Ghost(read), Tracked(reader)) = ready.recheck(&mut holder, Tracked(&mut view));
+    proof {
+        owner.agrees(reader);
+        cell.release_witness_identity(released, unlock);
+        if first.is_none() {
+            let failed = miss.unwrap();
+            if failed.element() < released.element().stamp {
+                ready.holder_observes_cancellation(cell, write.0, attempt, unlock, fence, read.0,
+                    failed, released, write.1, read.1, discard);
+                assert(discard);
+            } else {
+                let (history, tip) = cell.read_failed_source(create_open_invariant_credit(),
+                    miss.tracked_borrow(), attempt);
+                if !tip.1 { failure_precedes_free_tip(history, tip.0, failed.element()); }
+                assert(tip.1 || released.element().stamp < tip.0);
+            }
+        }
+    }
+    if !discard { return; }
+    let (next, Ghost(retry), Tracked(claimant), Tracked(failure)) =
+        cell.try_claim_event(&mut holder, Tracked(&mut view));
+    proof {
+        reader.agrees(claimant);
+        sequenced_before_transitive(fence, read.0, retry);
+        if next.is_none() {
+            let failed = failure.unwrap();
+            cell.failure_witness_identity(failed, retry);
+            retry_after_fence(unlock, fence, retry, cell.location(), released.element().stamp, failed.element());
+            let (history, tip) = cell.read_failed_source(create_open_invariant_credit(),
+                failure.tracked_borrow(), retry);
+            if !tip.1 { failure_precedes_free_tip(history, tip.0, failed.element()); }
+            assert(tip.1 || released.element().stamp < tip.0);
+        }
+    }
+    if next.is_some() {
+        let claim = next.unwrap();
+        discard_claim(cell, claim, late, prepare, Tracked(view));
+    }
+}
+
+}
+
+#[verus_spec(
+    requires
+        cell.wf(), cell.shared_access(), claim.active(), claim.cell() == cell,
+        cell.valid(*claim.payload_value()),
+        cell.valid_release(*claim.payload_value(), Some(ReleaseOwner::standalone())),
+        prepare.requires(()),
+        forall|a: A| #[trigger] prepare.ensures((), a) ==> a.requires(()),
+)]
+fn discard_claim<T, A: FnOnce()>(
+    cell: &ClaimCell<T>,
+    claim: ClaimGuard<'_, T>,
+    late: &DrainSignal<true>,
+    prepare: impl FnOnce() -> A,
+    seen: Tracked<ViewSeen>,
+) {
+    proof_decl! { let tracked mut view = seen.get(); }
+    let (_, reset, _) = {
+        proof_with! { Tracked(&mut view) }
+        late.exchange(false)
+    };
+    let (again, evidence) = {
+        proof_with! { Tracked(&mut view) }
+        late.retry(cell, claim, || {}, prepare)
+    };
+    proof! {
+        let poll = evidence@.2;
+        assert(poll.0.1 >= reset@.1.load_timestamp + 1);
+        assert(again.is_some() ==> again.unwrap().active() && again.unwrap().cell() == cell);
+        if poll.0.2 && again.is_none() {
+            let cut = poll.2.unwrap().1;
+            if let EventKind::Write { timestamp, .. } = evidence@.0.kind() {
+                assert(cut.1 || timestamp < cut.0);
+            }
+        }
     }
 }
