@@ -50,7 +50,7 @@ def shard_arguments(workspace, shard, seed_range, extra):
     if extra:
         raise ValueError("Named shards take no test arguments")
     shards = json.loads((workspace / "scripts/ci/miri-shards.json").read_text())
-    return next(entry["commands"] for entry in shards if entry["name"] == shard), seed_range
+    return next(entry["commands"] for entry in shards if entry["name"] == shard), seed_range, True
 
 
 def main(argv):

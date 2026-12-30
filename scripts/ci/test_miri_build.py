@@ -35,6 +35,15 @@ class RuntimeCommands(unittest.TestCase):
                     selection, _ = runner.command_arguments(command)
                     self.assertEqual(selection[:2], ["-p", shard["crate"]])
 
+    def test_named_shards_always_validate_test_names(self):
+        workspace = CI_DIRECTORY.parents[1]
+        commands, seed_range, validate_names = runner.shard_arguments(
+            workspace, "hardware-utils: CPU sets", "0..1", [],
+        )
+        self.assertTrue(commands)
+        self.assertEqual(seed_range, "0..1")
+        self.assertTrue(validate_names)
+
     def test_a_historical_command_cannot_add_cargo_config(self):
         with self.assertRaisesRegex(ValueError, "Invalid Cargo selection"):
             runner.command_arguments("cargo miri test -p x --config net.offline=false --")
