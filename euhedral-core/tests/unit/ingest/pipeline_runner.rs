@@ -297,10 +297,14 @@ fn graceful_completion_waits_for_accepted_chains_and_refuses_new_ones() {
     runner.complete_gracefully();
     assert!(!runner.is_complete());
 
-    assert_eq!(
-        runner.run(2).unwrap_err().to_string(),
-        "pipeline admission is closed"
-    );
+    assert!(matches!(
+        runner.run_on(1, 2),
+        Err(PartitionAdmissionError::AdmissionClosed(AdmissionClosed(2)))
+    ));
+    assert!(matches!(
+        runner.submit_on(1, 3),
+        Err(PartitionAdmissionError::AdmissionClosed(AdmissionClosed(3)))
+    ));
 
     drive(&runner, &source);
     assert_eq!(status(accepted), Status::Success);

@@ -9,7 +9,7 @@ fn attached(ids: std::ops::Range<u64>) -> (ArrayIngestSink, Arc<TestReceiver>) {
 }
 
 #[test]
-fn the_receiver_attaches_to_a_partially_drained_batch() {
+fn a_partial_request_leaves_the_batch_open_with_the_remaining_frames() {
     let (sink, receiver) = attached(0..5);
     let source = sink.delegate();
     assert!(receiver.upstream.lock().unwrap().is_some());
