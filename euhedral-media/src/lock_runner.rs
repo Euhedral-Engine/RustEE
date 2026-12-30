@@ -32,16 +32,58 @@ pub struct LockedFrame {
     pub idr: bool,
 }
 
-/// Backend-provided handle that locks one encoder bitstream buffer and copies compressed bytes
-/// into `out`, returning what the encoder reports for the locked frame.
+/// How a backend leaves a bitstream buffer after a failed lock.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FailedLockDisposition {
+    /// The backend uses the ordinary failed completion behavior.
+    Released,
+    /// The same frame is still reserved and may be locked again.
+    Retry,
+    /// The index cannot be reused until the encoder session is replaced.
+    Unavailable,
+}
+
+/// Backend-provided handle that reads one encoder bitstream buffer.
 ///
 /// Thread safety: `Send + Sync + 'static`.
 pub trait BitstreamLocker: Send + Sync + 'static {
+    /// Copies compressed bytes into `out` and returns the locked frame metadata.
     fn lock_bitstream(
         &self,
         buffer_index: usize,
         out: &mut Vec<u8>,
     ) -> Result<LockedFrame, MediaError>;
+
+    /// Reports buffer ownership after a failed lock, before the index is reused.
+    fn failed_lock_disposition(
+        &self,
+        _buffer_index: usize,
+        _error: &MediaError,
+    ) -> FailedLockDisposition {
+        FailedLockDisposition::Released
+    }
+
+    /// Reports a terminal buffer error when no completion was delivered.
+    fn unavailable_error(&self, _buffer_index: usize) -> Option<MediaError> {
+        None
+    }
+
+    /// Calls `receive` once with the exact encoded bytes while they are valid.
+    ///
+    /// Lock errors are reported before calling `receive`. An unlock error can be reported
+    /// after `receive` has run. Bytes cannot be borrowed beyond the callback.
+    /// A successful lock consumes the frame even if `receive` skips the copy or panics.
+    /// Reuse the buffer for a new submission only after the lock operation has finished.
+    /// Backends without borrowed access return [`MediaError::Unsupported`] without locking.
+    fn with_locked_bitstream(
+        &self,
+        _buffer_index: usize,
+        _receive: &mut dyn FnMut(&[u8]),
+    ) -> Result<LockedFrame, MediaError> {
+        Err(MediaError::Unsupported(
+            "borrowed bitstream access is unavailable".into(),
+        ))
+    }
 }
 
 /// Result delivered to a [`LockRequest`]'s completion callback once a bitstream lock finishes.
@@ -94,6 +136,7 @@ impl fmt::Debug for LockRequest {
 ///
 /// Refusal contract: [`try_submit`](Self::try_submit) returns `Err(req)` untouched whenever the
 /// runner is busy or shutting down, with zero side effects on `req`.
+/// A runner keeps an accepted request's callback until it has finished accessing the buffer.
 ///
 /// Thread safety: `Send + Sync + 'static`.
 pub trait BitstreamLockRunner: Send + Sync + 'static {
@@ -179,7 +222,7 @@ impl BitstreamLockFrame {
 
 impl Frame for BitstreamLockFrame {
     fn execute(&mut self, _header: &mut FrameHeader) -> Result<(), FrameError> {
-        let Some(req) = self.pending.take() else {
+        let Some(req) = self.pending.as_ref() else {
             return Ok(());
         };
         let mut buf = req.buf_pool.acquire();
@@ -212,6 +255,10 @@ impl Frame for BitstreamLockFrame {
             result,
             lock_wait: locked.wait,
         };
+        let req = self
+            .pending
+            .take()
+            .expect("the lock request is still pending");
         self.completed = Some(CompletedLock {
             on_done: req.on_done,
             outcome,
