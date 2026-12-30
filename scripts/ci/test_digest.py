@@ -6,7 +6,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from action_graph import ActionGraph, SourceInputs
-from digest import compute, metadata
+from digest import compute, gpu_identity, main, metadata, test_settings
 
 
 class DigestTests(unittest.TestCase):
@@ -103,7 +103,6 @@ class DigestTests(unittest.TestCase):
         bazel.query.side_effect = [
             ["//:leaf", "//:device"],
             [],
-            ["//:device"],
         ]
         image = "test@sha256:" + "a" * 64
         rows = {
@@ -116,6 +115,66 @@ class DigestTests(unittest.TestCase):
         ), patch("sys.stderr"):
             self.assertEqual({}, compute(self.workspace, bazel, rows, image))
         bazel.graph.assert_not_called()
+
+    def test_only_selected_behavioral_rc_settings_change_identity(self):
+        rc = self.workspace / ".bazelrc"
+        rc.write_text("build --test_tag_filters=-gpu,-exclusive\nbuild:ci --test_arg=--exact\n")
+        options = test_settings(self.workspace, ["--config=ci"])
+        with rc.open("a") as stream:
+            stream.write("# comment\nbuild:ci --local_resources=cpu=4\n"
+                         "build:windows --test_env=WINDOWS_ONLY=1\n")
+        self.assertEqual(options, test_settings(self.workspace, ["--config=ci"]))
+        with rc.open("a") as stream:
+            stream.write("build:ci --test_arg=filter\n")
+        self.assertNotEqual(options, test_settings(self.workspace, ["--config=ci"]))
+
+    def test_ineligible_explicit_test_fails_before_platform_or_hardware_fallback(self):
+        (self.workspace / ".bazelrc").write_text(
+            "build --test_tag_filters=-gpu,-exclusive\nbuild:gpu --test_tag_filters=gpu\n"
+        )
+        bazel = Mock()
+        bazel.query.side_effect = lambda expression: (
+            ["//:gpu"] if ")gpu(" in expression else ["//:gpu", "//:ordinary"]
+            if expression.startswith("kind(") else []
+        )
+        image = "test@sha256:" + "a" * 64
+        for step, target, flags in (
+            ("release-core", "//:gpu", ["--config=release"]),
+            ("device", "//:ordinary", ["--config=gpu"]),
+            ("windows-cuda", "//:ordinary",
+             ["--platforms=@euhedral_build//platforms:windows_x86_64", "--test_tag_filters=gpu"]),
+            ("linux-audio", "//:missing", ["--config=audio"]),
+        ):
+            with self.subTest(step=step), self.assertRaisesRegex(ValueError, "non-manual test"):
+                compute(self.workspace, bazel, {
+                    step: {"step": step, "kind": "test", "targets": [target], "flags": flags},
+                }, image)
+        bazel.graph.assert_not_called()
+
+    def test_invalid_target_exits_the_digest_step_with_failure(self):
+        with patch("sys.argv", ["digest.py"]), patch("digest.inventory", return_value={}), patch(
+            "digest.compute", side_effect=ValueError("release-core: missing test")
+        ), patch("digest.emit") as emit, patch("sys.stderr") as stderr, self.assertRaises(SystemExit) as error:
+            main()
+        self.assertEqual(1, error.exception.code)
+        self.assertIn("release-core: missing test", stderr.write.call_args.args[0])
+        emit.assert_called_once_with("catalog", [])
+
+    def test_gpu_identity_is_bound_to_visible_device_order(self):
+        first = "GPU-12345678-1234-1234-1234-123456789abc"
+        second = "GPU-12345678-1234-1234-1234-abcdefabcdef"
+        with patch.dict("os.environ", {"CUDA_VISIBLE_DEVICES": f"{second},{first}"}), patch(
+            "digest.subprocess.run",
+            return_value=Mock(stdout=f"{first}, A, 600.1\n{second}, B, 600.1\n"),
+        ):
+            self.assertEqual([("B", "600.1"), ("A", "600.1")], gpu_identity())
+        for row in (f"{first}, N/A, 600.1", f"{first}, A, N/A", "", f"{first}, A,"):
+            with self.subTest(row=row), patch.dict("os.environ", {"CUDA_VISIBLE_DEVICES": first}), patch(
+                "digest.subprocess.run", return_value=Mock(stdout=row)
+            ), self.assertRaises(ValueError):
+                gpu_identity()
+        with patch.dict("os.environ", {"CUDA_VISIBLE_DEVICES": "0"}), self.assertRaises(ValueError):
+            gpu_identity()
 
     def test_sizing_changes_do_not_change_execution_identity(self):
         (self.workspace / ".bazelrc").touch()
