@@ -14,6 +14,9 @@ use super::layout::DispatchIssuer;
 use super::{Consumer, Multi, Producer, Queue, Role, Single, SlotStorage};
 use crate::queues::MpOfferReceipt;
 use crate::queues::consumer_claim::{Checkout, McIdle};
+#[cfg(verus_keep_ghost)]
+use crate::queues::core::assembly::drain_guard;
+use crate::queues::core::assembly::drain_guard::{DrainGuard, Payment};
 use crate::queues::erased_queue_types::{IdleSize, SizeObservation};
 use crate::queues::queue::consumer_claims::Known;
 use crate::queues::{MpPublications, PartitionBatch, PartitionPeek, PartitionPoll, SingleClear};
@@ -287,9 +290,11 @@ trait PartitionOps {
         clippy::too_many_arguments,
         reason = "erased proof parameters accompany the consumer drain arguments"
     )]
-    fn drain_single_op<T, S: SlotStorage<T>, C: FnMut(T), F: FnMut(&T) -> bool>(
+    fn drain_single_op<T, S: SlotStorage<T>, C: FnMut(T), F: FnMut(&T) -> bool, D: DrainGuard>(
         consumer: &mut Consumer<T, Single, S>,
         canonical: Ghost<Consumer<T, Single, S>>,
+        guard: &D,
+        Tracked(payment): Tracked<&mut Payment>,
         consume: &mut C,
         stop: &mut Option<F>,
         limit: u64,
@@ -299,12 +304,15 @@ trait PartitionOps {
         Tracked(callbacks): Tracked<&mut CallbackHistory<(C, Option<F>)>>,
     ) -> ((count, observation, batch): ObservedDrain<T, Consumer<T, Single, S>, S>)
         requires
+            drain_guard::ready(guard, *old(payment), &*old(consumer).arc(), old(consumer).mp_consumed()),
             old(consumer).spsc_attached_at(old(view)@) || old(consumer).mp_attached_at(old(view)@),
             old(consumer).same_handle_as(&canonical@),
             limit == 0 || callbacks_ready::<T, C, F>(*old(consume), *old(stop)),
             old(callbacks).current() == (*old(consume), *old(stop)),
             old(history).handles().contains(canonical@),
         ensures
+            drain_guard::ready(guard, *final(payment), &*final(consumer).arc(), final(consumer).mp_consumed()),
+            drain_guard::added(*old(payment), *final(payment), count as int),
             batch@.before == old(view)@,
             batch@.after == final(view)@,
             batch@.delivered(*old(consume)),
@@ -659,9 +667,11 @@ trait PartitionOps {
 
 #[inline]
 #[allow(clippy::too_many_arguments, reason = "erased proof parameters vanish in native code")]
-pub(super) fn drain_single<T, S: SlotStorage<T>, C: FnMut(T), F: FnMut(&T) -> bool>(
+pub(super) fn drain_single<T, S: SlotStorage<T>, C: FnMut(T), F: FnMut(&T) -> bool, D: DrainGuard>(
     consumer: &mut Consumer<T, Single, S>,
     canonical: Ghost<Consumer<T, Single, S>>,
+    guard: &D,
+    Tracked(payment): Tracked<&mut Payment>,
     consume: &mut C,
     stop: &mut Option<F>,
     limit: u64,
@@ -671,12 +681,15 @@ pub(super) fn drain_single<T, S: SlotStorage<T>, C: FnMut(T), F: FnMut(&T) -> bo
     Tracked(callbacks): Tracked<&mut CallbackHistory<(C, Option<F>)>>,
 ) -> ((count, observation, batch): ObservedDrain<T, Consumer<T, Single, S>, S>)
     requires
+        drain_guard::ready(guard, *old(payment), &*old(consumer).arc(), old(consumer).mp_consumed()),
         old(consumer).spsc_attached_at(old(view)@) || old(consumer).mp_attached_at(old(view)@),
         old(consumer).same_handle_as(&canonical@),
         limit == 0 || callbacks_ready::<T, C, F>(*old(consume), *old(stop)),
         old(callbacks).current() == (*old(consume), *old(stop)),
         old(history).handles().contains(canonical@),
     ensures
+        drain_guard::ready(guard, *final(payment), &*final(consumer).arc(), final(consumer).mp_consumed()),
+        drain_guard::added(*old(payment), *final(payment), count as int),
         batch@.before == old(view)@,
         batch@.after == final(view)@,
         batch@.delivered(*old(consume)),
@@ -708,7 +721,7 @@ pub(super) fn drain_single<T, S: SlotStorage<T>, C: FnMut(T), F: FnMut(&T) -> bo
         limit == 0 || callbacks_ready::<T, C, F>(*final(consume), *final(stop)),
 {
     PartitionBridge::drain_single_op(
-        consumer, canonical, consume, stop, limit, Tracked(view), Tracked(prefix), Tracked(history), Tracked(callbacks),
+        consumer, canonical, guard, Tracked(payment), consume, stop, limit, Tracked(view), Tracked(prefix), Tracked(history), Tracked(callbacks),
     )
 }
 
@@ -1085,9 +1098,11 @@ broadcast proof fn consumer_same_handle_trans<T, S: SlotStorage<T>>(
 #[verus_verify]
 impl PartitionOps for PartitionBridge {
     #[inline(always)]
-    fn drain_single_op<T, S: SlotStorage<T>, C: FnMut(T), F: FnMut(&T) -> bool>(
+    fn drain_single_op<T, S: SlotStorage<T>, C: FnMut(T), F: FnMut(&T) -> bool, D: DrainGuard>(
         consumer: &mut Consumer<T, Single, S>,
         _canonical: Ghost<Consumer<T, Single, S>>,
+        guard: &D,
+        _payment: Tracked<&mut Payment>,
         consume: &mut C,
         stop: &mut Option<F>,
         limit: u64,
@@ -1115,9 +1130,9 @@ impl PartitionOps for PartitionBridge {
                 proof_decl! { let ghost _trace; }
                 let delivered = {
                     proof_with! {
-                        Tracked(&mut *view), _prefix => (Tracked(_spsc_deqs), Ghost(_trace), Tracked(_empty), Tracked(_mp_deqs), Tracked(_mp_head), Tracked(miss), Tracked(rejected))
+                        Tracked(&mut *view), _prefix, _payment => (Tracked(_spsc_deqs), Ghost(_trace), Tracked(_empty), Tracked(_mp_deqs), Tracked(_mp_head), Tracked(miss), Tracked(rejected))
                     }
-                    consumer.drain_while_mut(consume, predicate, limit)
+                    consumer.drain_while_mut(guard, consume, predicate, limit)
                 };
                 proof! {
                     items = _trace.deliveries.map_values(|step: (C, T, C)| step.1);
@@ -1141,9 +1156,9 @@ impl PartitionOps for PartitionBridge {
                     verus_exec_expr! { |_x: &T| -> (res: bool) ensures !res { false } };
                 let delivered = {
                     proof_with! {
-                        Tracked(&mut *view), _prefix => (Tracked(_spsc_deqs), Ghost(_trace), Tracked(_empty), Tracked(_mp_deqs), Tracked(_mp_head), Tracked(miss), Tracked(rejected))
+                        Tracked(&mut *view), _prefix, _payment => (Tracked(_spsc_deqs), Ghost(_trace), Tracked(_empty), Tracked(_mp_deqs), Tracked(_mp_head), Tracked(miss), Tracked(rejected))
                     }
-                    consumer.drain_while_mut(consume, &mut never_stop, limit)
+                    consumer.drain_while_mut(guard, consume, &mut never_stop, limit)
                 };
                 proof! {
                     items = _trace.deliveries.map_values(|step: (C, T, C)| step.1);

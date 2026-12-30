@@ -335,7 +335,7 @@ fn discard_claim<T, A: FnOnce()>(
 ) {
     proof_decl! { let tracked mut view = seen.get(); }
     let (_, reset, _) = {
-        proof_with! { Tracked(&mut view) }
+        proof_with! { Tracked(&mut view), Tracked(None) }
         late.exchange(false)
     };
     let (again, evidence) = {

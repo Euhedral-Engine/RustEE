@@ -257,17 +257,15 @@ impl QueueSource {
     ) {
         let removed = Leaving::new(&self.entries);
         let deliver = |frame| {
-            removed.add(1);
             if let Err(panic) = panic::catch_unwind(AssertUnwindSafe(|| consume(frame))) {
                 panicked.get_or_insert(panic);
             }
         };
+        let limit = u64::MAX;
         #[cfg(test)]
-        if let Some(visible) = tests::discard_visible_prefix() {
-            consumer.drain_while(deliver, |_| false, visible);
-            return;
-        }
-        transfer::remove_queued(consumer, deliver);
+        let limit = tests::discard_visible_prefix().unwrap_or(limit);
+        transfer::remove_counted(consumer, &removed, deliver, limit);
+        removed.leave_now();
     }
 
     /// Drops every queued frame plainly. A drain that holds the queue drops them when it lets go,
@@ -335,28 +333,22 @@ impl QueueSource {
                     let delivered = match receiver.kind() {
                         FastReceiverKind::Interceptor(interceptor) => deliver(
                             queue,
-                            |frame| {
-                                pushed.add(1);
-                                interceptor.push_direct(frame);
-                            },
+                            &pushed,
+                            |frame| interceptor.push_direct(frame),
                             |_| self.downstream.is_complete(),
                             demand,
                         ),
                         FastReceiverKind::DefaultExec(executor) => deliver(
                             queue,
-                            |frame| {
-                                pushed.add(1);
-                                executor.run(frame);
-                            },
+                            &pushed,
+                            |frame| executor.run(frame),
                             |_| self.downstream.is_complete(),
                             demand,
                         ),
                         FastReceiverKind::Custom(custom) => deliver(
                             queue,
-                            |frame| {
-                                pushed.add(1);
-                                custom.push(frame);
-                            },
+                            &pushed,
+                            |frame| custom.push(frame),
                             |_| self.downstream.is_complete(),
                             demand,
                         ),
@@ -416,10 +408,8 @@ impl QueueSource {
         let queue = guard.queue.as_mut().expect("held until disarmed");
         let pulled = deliver(
             queue,
-            |frame| {
-                removed.add(1);
-                consumer(frame);
-            },
+            &removed,
+            consumer,
             |frame| transfer::stop_before_handoff(frame, self.downstream.is_complete(), &mut *stop),
             demand,
         );

@@ -57,6 +57,89 @@ mod tests {
     }
 
     #[test]
+    fn each_handoff_holds_its_entry_until_the_drain_settles() {
+        let sink = QueueIngestSink::with_partitions(NonZeroUsize::new(2).unwrap());
+        for (partition, id) in [(0, 1), (0, 2), (1, 3)] {
+            assert!(sink.offer_to(partition, frame(id)).is_ok());
+        }
+        let mut queue = sink.source.try_hold().unwrap();
+        let removed = Leaving::new(&sink.source.entries);
+        let mut seen = Vec::new();
+        let delivered = deliver(
+            &mut queue,
+            &removed,
+            |frame| seen.push((frame.header().id_hash(), removed.held())),
+            |frame| frame.header().id_hash() == 2,
+            3,
+        );
+        assert_eq!(delivered, 2);
+        assert_eq!(seen, [(1, 1), (3, 2)]);
+        assert_eq!(sink.source.entries.count(), 3);
+        transfer::release_drain(&removed, queue);
+        assert_eq!(removed.held(), 0);
+        assert_eq!(sink.source.entries.count(), 1);
+        sink.clear();
+        assert_eq!(sink.source.entries.count(), 0);
+    }
+
+    #[test]
+    fn unwinding_a_partial_delivery_releases_only_the_frames_already_taken() {
+        let (sink, _) = attached();
+        for id in 1..=3 {
+            assert!(sink.offer_to(0, frame(id)).is_ok());
+        }
+        let mut ids = Vec::new();
+        let outcome = panic::catch_unwind(AssertUnwindSafe(|| {
+            sink.delegate().pull(
+                &mut |frame| {
+                    ids.push(frame.header().id_hash());
+                    if ids.len() == 2 {
+                        panic!("consumer stopped during its second handoff");
+                    }
+                },
+                &mut |_| false,
+                3,
+            );
+        }));
+        assert!(outcome.is_err());
+        assert_eq!(ids, [1, 2]);
+        assert_eq!(sink.source.entries.count(), 1);
+        assert_eq!(
+            sink.delegate().pull(
+                &mut |frame| ids.push(frame.header().id_hash()),
+                &mut |_| false,
+                3
+            ),
+            1
+        );
+        assert_eq!(ids, [1, 2, 3]);
+        assert_eq!(sink.source.entries.count(), 0);
+    }
+
+    #[test]
+    fn discard_settles_the_whole_batch_before_resuming_the_first_panic() {
+        let sink = QueueIngestSink::with_partitions(NonZeroUsize::new(2).unwrap());
+        for (partition, id) in [(0, 1), (0, 2), (1, 3)] {
+            assert!(sink.offer_to(partition, frame(id)).is_ok());
+        }
+        let mut ids = Vec::new();
+        let outcome = panic::catch_unwind(AssertUnwindSafe(|| {
+            sink.source.discard_queued(|frame| {
+                let id = frame.header().id_hash();
+                ids.push(id);
+                if id != 2 {
+                    panic::panic_any(id);
+                }
+            });
+        }));
+        assert_eq!(outcome.unwrap_err().downcast_ref::<u64>(), Some(&1));
+        assert_eq!(ids, [1, 2, 3]);
+        assert_eq!(sink.source.entries.count(), 0);
+        assert_eq!(sink.size(), 0);
+        assert!(sink.source.try_hold().is_some());
+    }
+
+    #[test]
     fn a_stop_leaves_the_matching_partition_and_serves_the_next() {
         let sink = QueueIngestSink::with_partitions(NonZeroUsize::new(2).unwrap());
         let source = sink.delegate();

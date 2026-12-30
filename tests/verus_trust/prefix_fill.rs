@@ -72,6 +72,12 @@ fn queue_fill_uses_the_reserved_prefix_and_publishes_each_item() {
     for (name, original, replacement, method) in [
         (
             "partitioned/producers.rs",
+            "};\n                    unsigned_multiply_high(seed, self.producers.len() as u64) as usize",
+            "};\n                    0usize",
+            "offer_counted",
+        ),
+        (
+            "partitioned/producers.rs",
             "held != 1",
             "held == 0",
             "offer_counted",

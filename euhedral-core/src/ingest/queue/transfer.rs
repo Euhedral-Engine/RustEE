@@ -112,6 +112,9 @@ pub(super) use euhedral_data_structures::queues::partitioned::OfferDestination a
         result.is_err() ==> (publication.2@.0 matches Err(left)
             && left.instance_id() == count.id() && left.count() == 1),
         result.is_ok() ==> publication.2@.0 == Ok(()),
+        result.is_ok() ==> destination.recorded(
+            old(history), final(history), producer.producer_partitions(), publication.0@, frame,
+        ),
         *final(mp) == *old(mp),
         result.is_err() ==> *final(funds) == *old(funds),
         result.is_ok() ==> {
@@ -184,11 +187,17 @@ pub(super) fn publish_counted<T: CompactPointer>(
     result
 }
 
+#[cfg(verus_keep_ghost)]
+use euhedral_data_structures::queues::partitioned::DrainCredits;
+
 #[verus_spec(delivered =>
     with Tracked(view): Tracked<&mut ViewSeen>, Tracked(history): Tracked<&mut Drains<T>>,
-        Tracked(prefixes): Tracked<Option<&Prefixes<T>>>
-        -> out: (Ghost<Visits<T>>, Tracked<Batches<T>>)
+        Tracked(prefixes): Tracked<Option<&Prefixes<T>>>,
+        Tracked(handle): Tracked<LeavingHandle>, Tracked(credits): Tracked<&mut Map<int, DrainCredits>>
+        -> out: (Ghost<Visits<T>>, Tracked<Batches<T>>, Tracked<LeavingHandle>)
     requires
+        removed.wf(), handle.id() == removed.handle_id(),
+        old(queue).payload_value().funded_drain(old(credits), removed.id()),
         old(queue).active(),
         old(queue).payload_value().checked_out(),
         old(queue).payload_value().consumer_partitions().len() > 0,
@@ -196,6 +205,9 @@ pub(super) fn publish_counted<T: CompactPointer>(
         demand > 0 ==> forall |f: T| #[trigger] call_requires(consume, (f,)),
         demand > 0 ==> forall |f: &T| #[trigger] call_requires(stop, (f,)),
     ensures
+        out.2@.id() == handle.id(),
+        out.2@@.0 == handle@.0 + delivered,
+        final(queue).payload_value().funded_drain(final(credits), removed.id()),
         final(queue).active(),
         final(queue).cell() == old(queue).cell(),
         final(queue).claim_timestamp() == old(queue).claim_timestamp(),
@@ -214,6 +226,7 @@ pub(super) fn publish_counted<T: CompactPointer>(
 #[inline]
 pub(super) fn deliver<T: CompactPointer>(
     queue: &mut ClaimGuard<'_, Reader<T>>,
+    removed: &Leaving<'_>,
     consume: impl FnMut(T),
     stop: impl FnMut(&T) -> bool,
     demand: u64,
@@ -221,10 +234,14 @@ pub(super) fn deliver<T: CompactPointer>(
     proof_decl! {
         let tracked receipt;
         let tracked batches;
+        let tracked updated;
     }
     let delivered = {
-        proof_with! { Tracked(view), Tracked(history), Tracked(prefixes) => (Tracked(receipt), Tracked(batches)) }
-        queue.drain_while(consume, stop, demand)
+        proof_with! {
+            Tracked(view), Tracked(history), Tracked(prefixes), Tracked(handle), Tracked(credits)
+                => (Tracked(receipt), Tracked(batches), Tracked(updated))
+        }
+        queue.drain_counted(removed, consume, stop, demand)
     };
     proof_decl! { let ghost visits = receipt.visits(); }
     proof! {
@@ -233,7 +250,64 @@ pub(super) fn deliver<T: CompactPointer>(
             vstd::arithmetic::div_mod::lemma_small_mod(i as nat, n as nat);
         }
     }
-    proof_with! { |= (Ghost(visits), Tracked(batches)) }
+    proof_with! { |= (Ghost(visits), Tracked(batches), Tracked(updated)) }
+    delivered
+}
+
+#[verus_spec(delivered =>
+    with Tracked(view): Tracked<&mut ViewSeen>, Tracked(history): Tracked<&mut Drains<T>>,
+        Tracked(prefixes): Tracked<Option<&Prefixes<T>>>,
+        Tracked(handle): Tracked<LeavingHandle>, Tracked(credits): Tracked<&mut Map<int, DrainCredits>>
+        -> out: (Ghost<Visits<T>>, Tracked<Batches<T>>, Tracked<LeavingHandle>)
+    requires
+        removed.wf(), handle.id() == removed.handle_id(),
+        old(queue).funded_drain(old(credits), removed.id()),
+        old(queue).checked_out(),
+        old(queue).consumer_partitions().len() > 0,
+        old(history).matches(old(queue).dispatch_identity(), old(queue).consumer_partitions()),
+        forall |f: T| #[trigger] call_requires(consume, (f,)),
+    ensures
+        out.2@.id() == handle.id(),
+        out.2@@.0 == handle@.0 + delivered,
+        final(queue).funded_drain(final(credits), removed.id()),
+        final(queue).checked_out(),
+        final(queue).consumer_partitions() == old(queue).consumer_partitions(),
+        final(queue).dispatch_identity() == old(queue).dispatch_identity(),
+        final(history).matches(old(history).identity(), old(history).handles()),
+        old(queue).drained_scan(final(queue), out.0@, out.1@, old(view)@, final(view)@,
+            Reader::<T>::submitted_prefixes(prefixes)),
+        scan(old(queue).consumer_partitions(), out.0@, out.1@, limit, delivered),
+        forall |k: int| #[trigger] out.1@.contains_key(k) ==>
+            out.1@[k].delivered(consume) && out.1@[k].stopped.is_none(),
+)]
+#[inline]
+pub(super) fn remove_counted<T: CompactPointer>(
+    queue: &mut Reader<T>,
+    removed: &Leaving<'_>,
+    consume: impl FnMut(T),
+    limit: u64,
+) -> u64 {
+    proof_decl! {
+        let tracked receipt;
+        let tracked batches;
+        let tracked updated;
+    }
+    let never = verus_exec_expr! { |_: &T| -> (stop: bool) ensures !stop { false } };
+    let delivered = {
+        proof_with! {
+            Tracked(view), Tracked(history), Tracked(prefixes), Tracked(handle), Tracked(credits)
+                => (Tracked(receipt), Tracked(batches), Tracked(updated))
+        }
+        queue.drain_counted(removed, consume, never, limit)
+    };
+    proof_decl! { let ghost visits = receipt.visits(); }
+    proof! {
+        let n = old(queue).consumer_partitions().len() as usize;
+        assert forall |i: int| 0 <= i < visits.len() implies (#[trigger] visits[i]).0 as int == i by {
+            vstd::arithmetic::div_mod::lemma_small_mod(i as nat, n as nat);
+        }
+    }
+    proof_with! { |= (Ghost(visits), Tracked(batches), Tracked(updated)) }
     delivered
 }
 

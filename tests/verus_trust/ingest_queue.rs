@@ -161,7 +161,7 @@ const AUDITED: &[(&str, &str, &str)] = &[
     (
         "impl QueueSource {",
         "drain_catching",
-        "0b33a9b1ee171a4bb6b841c0a894ebbf298479a7c03ffd780ac54e3a295fbe6a",
+        "830391b6e3b1db346900570e0d6207e688c1af6e929fce0d072de6051fb847ac",
     ),
     (
         "impl QueueSource {",
@@ -171,12 +171,12 @@ const AUDITED: &[(&str, &str, &str)] = &[
     (
         "impl QueueSource {",
         "drain_requests",
-        "88c703941a866e377fbbabe409367cac0c57bcbbfabf59691c5c445c8bf4bb30",
+        "61cdc728bb48b24c8ce238b0706d7eb4263bed93ad19486b38e78feb98a0b651",
     ),
     (
         "impl QueueSource {",
         "pull_generic",
-        "2b080e5875304a8dd3e8b42e88b4b6d2c3ddd9d5d9c469bf926f29b3ff0c371c",
+        "1da49340592cf03155cb073d7364ea1148bccde9b026ff4ab43a2f03a6ef016a",
     ),
     (
         "impl QueueSource {",
@@ -307,7 +307,8 @@ fn queue_adapters_keep_the_checked_arguments_and_cleanup() {
             "transfer::stop_before_handoff(frame, self.downstream.is_complete(), &mut *stop)",
             "stop(frame)",
         ),
-        ("pushed.add(1);", "pushed.add(2);"),
+        ("queue,\n                            &pushed,", "queue,"),
+        ("&removed,\n            consumer,", "consumer,"),
         ("demand::settle(&self.demand, &pushed);", ""),
         (
             "request_pending.exchange(false)",
@@ -323,7 +324,11 @@ fn queue_adapters_keep_the_checked_arguments_and_cleanup() {
             "published_after_close.exchange(false)",
         ),
         ("demand::settle(&self.source.demand, self.pushed);", ""),
-        ("transfer::remove_queued(consumer, deliver);", ""),
+        (
+            "transfer::remove_counted(consumer, &removed, deliver, limit);",
+            "",
+        ),
+        ("removed.leave_now();", ""),
         ("self.source.finish();", "self.source.close();"),
     ] {
         sources[index].text = original.replacen(before, after, 1);

@@ -31,6 +31,9 @@ use crate::queues::chunk::spsc_consumer::proof::spsc_front_ticket;
 use crate::queues::consumer_reader::{PhysicalReader, ReaderLease};
 #[cfg(verus_keep_ghost)]
 use crate::queues::core::Core;
+use crate::queues::core::assembly::drain_guard::DrainGuard;
+#[cfg(verus_keep_ghost)]
+use crate::queues::core::assembly::drain_guard::{self, Payment};
 #[cfg(verus_keep_ghost)]
 use crate::queues::core::assembly::mp_protocol::{MpActiveFront, mp_consumer_active};
 #[cfg(verus_keep_ghost)]
@@ -1359,7 +1362,7 @@ impl<T, S: SlotStorage<T>> Consumer<T, Single, S> {
         }
         let count = {
             proof_with! {
-                Tracked(view), Tracked(prefix) => (
+                Tracked(view), Tracked(prefix), Tracked(&mut Payment { value: None }) => (
                     Tracked(out_receipts),
                     Ghost(drain_trace),
                     Tracked(out_empty),
@@ -1369,7 +1372,7 @@ impl<T, S: SlotStorage<T>> Consumer<T, Single, S> {
                     Tracked(stopped),
                 )
             }
-            self.drain_while_mut(&mut consume, &mut stop, limit)
+            self.drain_while_mut(&(), &mut consume, &mut stop, limit)
         };
         proof_with! {
             |= (Tracked(out_receipts), Ghost(drain_trace), Tracked(out_empty), Tracked(out_mp_deqs), Tracked(out_mp_head), Tracked(miss), Tracked(stopped))
@@ -1381,7 +1384,8 @@ impl<T, S: SlotStorage<T>> Consumer<T, Single, S> {
     #[inline(always)]
     #[verus_verify(spinoff_prover)]
     #[verus_spec(count =>
-        with Tracked(view): Tracked<&mut ViewSeen>, Tracked(prefix): Tracked<Option<&MpPublications<T>>>
+        with Tracked(view): Tracked<&mut ViewSeen>, Tracked(prefix): Tracked<Option<&MpPublications<T>>>,
+            Tracked(payment): Tracked<&mut Payment>
             -> out: (
                 Tracked<Map<int, SpscDequeue<T, S>>>,
                 Ghost<SpscDrainTrace<T, F, G>>,
@@ -1392,10 +1396,13 @@ impl<T, S: SlotStorage<T>> Consumer<T, Single, S> {
                 Tracked<Option<MpRead<T, S>>>,
             )
         requires
+            drain_guard::ready(guard, *old(payment), &*old(self).arc(), old(self).mp_consumed()),
             old(self).spsc_attached_at(old(view)@) || old(self).mp_attached_at(old(view)@),
             limit == 0 || (forall |x: T| #[trigger] call_requires(*old(consume), (x,))),
             limit == 0 || (forall |x: &T| #[trigger] call_requires(*old(stop), (x,))),
         ensures
+            drain_guard::ready(guard, *final(payment), &*final(self).arc(), final(self).mp_consumed()),
+            drain_guard::added(*old(payment), *final(payment), count as int),
             out.6@.is_some() == (old(self).mp_attached_at(old(view)@) && out.1@.checked.len() > count as int),
             out.6@ matches Some(read) ==> {
                 &&& read.issued_for(old(self), old(view)@, final(view)@)
@@ -1502,8 +1509,9 @@ impl<T, S: SlotStorage<T>> Consumer<T, Single, S> {
             },
         opens_invariants any
     )]
-    pub(in crate::queues) fn drain_while_mut<F: FnMut(T), G: FnMut(&T) -> bool>(
+    pub(in crate::queues) fn drain_while_mut<F: FnMut(T), G: FnMut(&T) -> bool, D: DrainGuard>(
         &mut self,
+        guard: &D,
         consume: &mut F,
         stop: &mut G,
         limit: u64,
@@ -1576,7 +1584,7 @@ impl<T, S: SlotStorage<T>> Consumer<T, Single, S> {
         // SAFETY: as for `poll`.
         let count = unsafe {
             proof_with! {
-                Tracked(&mut active), Tracked(&mut reader_opt), Tracked(&mut *view), Tracked(entries)
+                Tracked(&mut active), Tracked(&mut reader_opt), Tracked(&mut *view), Tracked(entries), Tracked(&mut *payment)
                 => (
                     Tracked(raw_claims),
                     Ghost(drain_trace),
@@ -1585,7 +1593,7 @@ impl<T, S: SlotStorage<T>> Consumer<T, Single, S> {
                     Tracked(raw_mp_head),
                 )
             }
-            self.core.sc_drain(consume, stop, limit)
+            self.core.sc_drain(guard, consume, stop, limit)
         };
         proof_decl! {
             let tracked stopped = if !is_spsc && drain_trace.checked.len() > count as int {
