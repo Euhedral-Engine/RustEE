@@ -34,7 +34,6 @@ miri_toolchain_repository = repository_rule(
 )
 
 def _vendor_impl(ctx):
-    downloads = []
     for package in ctx.read(ctx.attr.lock).split("[[package]]")[1:]:
         fields = {}
         for line in package.splitlines():
@@ -50,20 +49,17 @@ def _vendor_impl(ctx):
         version = fields["version"]
         digest = fields["checksum"]
         directory = name + "-" + version
-        downloads.append(ctx.download_and_extract(
+        ctx.download_and_extract(
             url = "https://static.crates.io/crates/{}/{}.crate".format(name, directory),
             output = "vendor/" + directory,
             sha256 = digest,
             strip_prefix = directory,
             type = "tar.gz",
-            block = False,
-        ))
+        )
         ctx.file("vendor/" + directory + "/.cargo-checksum.json", json.encode({
             "files": {},
             "package": digest,
         }))
-    for download in downloads:
-        download.wait()
 
     ctx.file("vendor/.root", "")
     ctx.file("BUILD.bazel", """
