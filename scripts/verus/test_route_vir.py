@@ -33,7 +33,7 @@ class RouteVir(unittest.TestCase):
     def invoke(self, *args):
         return subprocess.run([sys.executable, "-I", SCRIPT, *args], env=self.env, capture_output=True, text=True)
 
-    def test_each_root_gets_its_own_log_directory(self):
+    def echo_cargo(self):
         self.env["REAL_CARGO"] = str(self.output.parent / "cargo")
         cargo = pathlib.Path(self.env["REAL_CARGO"])
         cargo.write_text(
@@ -44,12 +44,27 @@ class RouteVir(unittest.TestCase):
             "    print(key + '=' + value)\n"
         )
         cargo.chmod(0o755)
+        return cargo
+
+    def test_each_root_gets_its_own_log_directory(self):
+        cargo = self.echo_cargo()
         result = self.invoke("check", "--release")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("['check', '--release']", result.stdout)
         self.assertIn(f"CARGO={cargo}\n", result.stdout)
         for key, crate in [(WEAK_MEMORY, "euhedral_weak_memory"), (DATA_STRUCTURES, "euhedral_data_structures")]:
             self.assertIn(f"{key}={self.env[key]}{SEPARATOR}--log-dir{SEPARATOR}{self.output / crate}\n", result.stdout)
+
+    def test_core_focus_routes_only_the_selected_package(self):
+        key = " __VERUS_DRIVER_ARGS_FOR_euhedral-core-3"
+        self.env["VIR_PACKAGE"] = "euhedral-core"
+        self.env[key] = DATA_FLAGS
+        self.env[WEAK_MEMORY] = "unverified dependency"
+        self.env.pop(DATA_STRUCTURES)
+        self.echo_cargo()
+        result = self.invoke("check", "-p", "euhedral-core")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(f"{key}={DATA_FLAGS}{SEPARATOR}--log-dir{SEPARATOR}{self.output / 'euhedral_core'}\n", result.stdout)
 
     def test_missing_or_ambiguous_routes_stop_before_cargo(self):
         self.env.pop(DATA_STRUCTURES)

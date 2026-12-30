@@ -1,6 +1,6 @@
 # Builds and tests the crates a change affects, on Linux and Windows: Bazel drives Clippy with warnings as errors,
 # unit/integration/doc tests (`bazel` and `bazel-windows`), and release stress and replay tests (`bazel-release`); Cargo
-# runs only checks Bazel does not cover (rustfmt, Android target compile check, rustdoc, loom models, and Miri shards), and Verus checks the proofs of euhedral-data-structures (`verus`).
+# runs only checks Bazel does not cover (rustfmt, Android target compile check, rustdoc, loom models, and Miri shards), and Verus checks the proofs of weak memory, data structures and core (`verus`).
 # The toolchain is the one pinned in mise.toml; Miri's is the dated nightly in scripts/ci/miri-toolchain (bump the date
 # there, and the caches rebuild once).
 #
@@ -57,6 +57,7 @@ jobs:
       euhedral_data_structures: ${{ steps.affected.outputs.euhedral_data_structures }}
       euhedral_hashing: ${{ steps.affected.outputs.euhedral_hashing }}
       euhedral_hardware_utils: ${{ steps.affected.outputs.euhedral_hardware_utils }}
+      proofs: ${{ steps.affected.outputs.euhedral_core }}
       euhedral_core: ${{ steps.affected.outputs.euhedral_core }}
       euhedral_graph: ${{ steps.affected.outputs.euhedral_graph }}
       euhedral_io: ${{ steps.affected.outputs.euhedral_io }}
@@ -394,11 +395,11 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: gh run cancel "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY"
 
-  # Verify both crates in one release build. Check the verification counts and audit
+  # Check the release proof counts for each action and audit
   # each crate's VIR from that build. Separate probes exercise the weak-memory rules.
   verus:
     needs: changes
-    if: needs.changes.outputs.any == 'true' && needs.changes.outputs.euhedral_data_structures == 'true'
+    if: needs.changes.outputs.proofs == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 60
     defaults:
@@ -433,32 +434,26 @@ jobs:
           chmod +x "$dir/verus-x86-linux/verus" "$dir/verus-x86-linux/cargo-verus" "$dir/verus-x86-linux/rust_verify" "$dir/verus-x86-linux/z3"
           echo "$dir/verus-x86-linux" >> "$GITHUB_PATH"
 
-      # A proof Verus cannot check fails the step, and so the run. It checks vstd first, then the crates, as the release
-      # build compiles them: the release build is the one the proof covers (code under cfg(debug_assertions), in the
-      # crates or in a macro they call, is not checked).
-      # A run that only compiles the crates exits 0 and verifies nothing, so the step also fails unless the output shows
-      # Verus verified vstd and each crate, with no errors and a nonzero count.
-      # Call cargo-verus directly because Cargo sets CARGO when launching a subcommand.
-      - name: Verify euhedral-weak-memory and euhedral-data-structures
+      - name: Verify release proofs with Bazel
+        run: /usr/bin/python3 -I scripts/verus/measure_step.py release /usr/bin/bash scripts/verus/release.sh
+
+      - name: Stop the proof server
+        if: always()
         run: |
-          work="$RUNNER_TEMP/verus-out"
-          mkdir "$work"
-          /usr/bin/python3 -I scripts/verus/measure_step.py release /usr/bin/bash -eo pipefail -s -- "$work" <<'BASH'
-            work="$1"
-            # Optimize host macros to shorten Verus initialization.
-            REAL_CARGO="$(command -v cargo)" CARGO="$PWD/scripts/verus/route_vir.py" \
-              VIR_OUTPUT="$work/vir" CARGO_TARGET_DIR="$work/target" CARGO_PROFILE_RELEASE_BUILD_OVERRIDE_OPT_LEVEL=1 \
-              cargo-verus verus verify --locked --release -p euhedral-weak-memory -p euhedral-data-structures --features verus -- --log vir </dev/null 2>&1 | tee "$work/verify.log"
-            /usr/bin/python3 -I scripts/verus/check_verified.py "$work/verify.log" vstd euhedral-weak-memory euhedral-data-structures
-          BASH
+          if [ -f "$RUNNER_TEMP/verus-out/MODULE.bazel" ]; then
+            cd "$RUNNER_TEMP/verus-out"
+            bazel shutdown
+          fi
 
       # The audit checks every proven source definition against its VIR. Probes in their own workspace check the
       # weak-memory rules while the audit reads the release logs.
       - name: Check release VIR and run the must-fail probes
+        if: needs.changes.outputs.any == 'true'
         run: /usr/bin/python3 -I scripts/verus/measure_step.py post-verify /usr/bin/python3 -I scripts/verus/post_checks.py "$RUNNER_TEMP/verus-out/vir"
 
       # Every type that can hold a permission or a view is classified, so a new one cannot become objective unseen.
       - name: Audit the Objective classification
+        if: needs.changes.outputs.any == 'true'
         run: /usr/bin/python3 -I scripts/verus/measure_step.py objective /usr/bin/python3 -I scripts/verus/objective_audit.py
 
       - name: Cancel the run (github)

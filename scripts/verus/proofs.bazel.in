@@ -1,0 +1,30 @@
+# Each action rebuilds the imports it needs from the same locked sources.
+COMMON = [
+    "workspace.tar",
+    "weak.tar",
+    "vendor.tar",
+    "verus.tar",
+    "toolchain.sha256",
+    "verify.sh",
+]
+
+genrule(
+    name = "weak",
+    srcs = COMMON,
+    outs = ["weak.vir.zst"],
+    cmd = "bash verify.sh weak $@",
+)
+
+genrule(
+    name = "structures",
+    srcs = COMMON + ["structures.tar", ":weak"],
+    outs = ["structures.vir.zst"],
+    cmd = "bash verify.sh structures $@",
+)
+
+genrule(
+    name = "core",
+    srcs = COMMON + ["structures.tar", "core.tar", ":structures"],
+    outs = ["core.vir.zst"],
+    cmd = "bash verify.sh core $@",
+)

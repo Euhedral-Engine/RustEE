@@ -2,7 +2,7 @@
 # together). The steps shared with it are identical; a step whose name ends in `(gitea)` exists only here, and one that
 # ends in `(github)` only there. Bazel runs builds, Clippy (Linux and Windows), unit/integration/doc tests (`bazel`),
 # release stress and replay tests (`bazel-release`), and GPU device tests (`device-bazel`). Cargo stays only for checks
-# Bazel does not cover: rustfmt, rustdoc, the Android target check, loom models, and Miri shards; the `verus` job checks the proofs of euhedral-weak-memory and euhedral-data-structures. What this file has
+# Bazel does not cover: rustfmt, rustdoc, the Android target check, loom models, and Miri shards; the `verus` job checks the proofs of weak memory, data structures and core. What this file has
 # and the GitHub one lacks: the `workflows` job (actionlint + shellcheck), the `device-bazel` job (the machine's card
 # on `arbiter-gpu-bazel`), the `check-repo` job (forge's conformance check, fetched from forge's main), `windows-bazel`
 # (this file's name for GitHub's `bazel-windows`), and a run on a push to main. What the GitHub one has and this lacks:
@@ -10,7 +10,7 @@
 #
 # A push to main that is the merge commit of a merged pull request is not run again: `changes` checks first
 # (scripts/ci/merge_push.py: the forge names it, it adds nothing to its parents, the pull request head passed `ci-ok`),
-# skips its own steps and publishes what a change affecting nothing does, so every job skips and `ci-ok` passes. A
+# skips its own steps and publishes what a change affecting nothing does, so only the protected proof cache warms on proof changes. A
 # direct push to main, and any doubt, runs everything.
 #
 # `changes` runs scripts/ci/affected.py and publishes the affected crates; every other job is gated on its outputs, so a
@@ -70,6 +70,7 @@ jobs:
       euhedral_data_structures: ${{ steps.merge.outputs.euhedral_data_structures || steps.affected.outputs.euhedral_data_structures }}
       euhedral_hashing: ${{ steps.merge.outputs.euhedral_hashing || steps.affected.outputs.euhedral_hashing }}
       euhedral_hardware_utils: ${{ steps.merge.outputs.euhedral_hardware_utils || steps.affected.outputs.euhedral_hardware_utils }}
+      proofs: ${{ steps.merge.outputs.proofs || steps.affected.outputs.euhedral_core }}
       euhedral_core: ${{ steps.merge.outputs.euhedral_core || steps.affected.outputs.euhedral_core }}
       euhedral_graph: ${{ steps.merge.outputs.euhedral_graph || steps.affected.outputs.euhedral_graph }}
       euhedral_io: ${{ steps.merge.outputs.euhedral_io || steps.affected.outputs.euhedral_io }}
@@ -107,7 +108,7 @@ jobs:
       # Decides, before anything is installed, whether this push only merges a pull request that passed CI (the forge names
       # it, the merge commit has the previous main and the pull request head as its parents and adds nothing to their
       # merge, and the head's `ci.yml` run and its `ci-ok` job succeeded). Only then are the steps below skipped (and, as `any` is then `false`, every
-      # later job); any error or doubt runs the pipeline. A direct push to main is not a merge and runs it.
+      # later job except proof cache warming); any error or doubt runs the pipeline. A direct push to main is not a merge and runs it.
       - name: Skip the push that merges a pull request (gitea)
         id: merge
         # Not on a pull request: this runs a script of the checkout, and no step of the checkout's code runs before `affected`.
@@ -515,12 +516,12 @@ jobs:
           CARGO_NET_OFFLINE: "true"
         run: bash -ex -c "$COMMANDS"
 
-  # Verify both crates in one release build. Check the verification counts and audit
+  # Check the release proof counts for each action and audit
   # each crate's VIR from that build. Separate probes exercise the weak-memory rules.
   verus:
     needs: changes
-    if: needs.changes.outputs.any == 'true' && needs.changes.outputs.euhedral_data_structures == 'true'
-    runs-on: arbiter-docker
+    if: needs.changes.outputs.proofs == 'true'
+    runs-on: arbiter-docker-bazel
     defaults:
       run:
         shell: bash
@@ -528,9 +529,8 @@ jobs:
       ARBITER_ARGS: "--threads 8 --mem 32G"
       ARBITER_EST: "600"
     steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
+      - name: Copy the runner's checkout (gitea)
+        run: cp -a /checkout/. .
 
       # mise installs the toolchain; the later steps get its environment (rustup's directories, its toolchain) and its
       # directories on PATH through the files the runner reads between steps.
@@ -570,32 +570,26 @@ jobs:
           chmod +x "$dir/verus-x86-linux/verus" "$dir/verus-x86-linux/cargo-verus" "$dir/verus-x86-linux/rust_verify" "$dir/verus-x86-linux/z3"
           echo "$dir/verus-x86-linux" >> "$GITHUB_PATH"
 
-      # A proof Verus cannot check fails the step, and so the run. It checks vstd first, then the crates, as the release
-      # build compiles them: the release build is the one the proof covers (code under cfg(debug_assertions), in the
-      # crates or in a macro they call, is not checked).
-      # A run that only compiles the crates exits 0 and verifies nothing, so the step also fails unless the output shows
-      # Verus verified vstd and each crate, with no errors and a nonzero count.
-      # Call cargo-verus directly because Cargo sets CARGO when launching a subcommand.
-      - name: Verify euhedral-weak-memory and euhedral-data-structures
+      - name: Verify release proofs with Bazel
+        run: /usr/bin/python3 -I scripts/verus/measure_step.py release /usr/bin/bash scripts/verus/release.sh
+
+      - name: Stop the proof server
+        if: always()
         run: |
-          work="$RUNNER_TEMP/verus-out"
-          mkdir "$work"
-          /usr/bin/python3 -I scripts/verus/measure_step.py release /usr/bin/bash -eo pipefail -s -- "$work" <<'BASH'
-            work="$1"
-            # Optimize host macros to shorten Verus initialization.
-            REAL_CARGO="$(command -v cargo)" CARGO="$PWD/scripts/verus/route_vir.py" \
-              VIR_OUTPUT="$work/vir" CARGO_TARGET_DIR="$work/target" CARGO_PROFILE_RELEASE_BUILD_OVERRIDE_OPT_LEVEL=1 \
-              cargo-verus verus verify --locked --release -p euhedral-weak-memory -p euhedral-data-structures --features verus -- --log vir </dev/null 2>&1 | tee "$work/verify.log"
-            /usr/bin/python3 -I scripts/verus/check_verified.py "$work/verify.log" vstd euhedral-weak-memory euhedral-data-structures
-          BASH
+          if [ -f "$RUNNER_TEMP/verus-out/MODULE.bazel" ]; then
+            cd "$RUNNER_TEMP/verus-out"
+            bazel shutdown
+          fi
 
       # The audit checks every proven source definition against its VIR. Probes in their own workspace check the
       # weak-memory rules while the audit reads the release logs.
       - name: Check release VIR and run the must-fail probes
+        if: needs.changes.outputs.any == 'true'
         run: /usr/bin/python3 -I scripts/verus/measure_step.py post-verify /usr/bin/python3 -I scripts/verus/post_checks.py "$RUNNER_TEMP/verus-out/vir"
 
       # Every type that can hold a permission or a view is classified, so a new one cannot become objective unseen.
       - name: Audit the Objective classification
+        if: needs.changes.outputs.any == 'true'
         run: /usr/bin/python3 -I scripts/verus/measure_step.py objective /usr/bin/python3 -I scripts/verus/objective_audit.py
 
   # forge's conformance check of the build contracts (build/CONTRACTS.md), from forge's main, never from this checkout: the
