@@ -18,10 +18,12 @@ use vstd::tokens::InstanceId;
 
 verus! {
 
-pub(in crate::queues) trait DrainGuard {
+pub(in crate::queues) trait DrainTarget {
     spec fn target(&self) -> Option<(InstanceId, Loc)>;
     spec fn valid(&self) -> bool;
+}
 
+pub(in crate::queues) trait DrainGuard: DrainTarget {
     fn record(&self, Tracked(state): Tracked<&mut Payment>,
         Tracked(entry): Tracked<Entry>)
         requires
@@ -37,10 +39,17 @@ pub(in crate::queues) trait DrainGuard {
         no_unwind;
 }
 
-impl DrainGuard for () {
+impl DrainTarget for () {
     open spec fn target(&self) -> Option<(InstanceId, Loc)> { None }
     open spec fn valid(&self) -> bool { true }
+}
 
+impl<'a, 'b> DrainTarget for &'a Leaving<'b> {
+    open spec fn target(&self) -> Option<(InstanceId, Loc)> { Some((self.id(), self.handle_id())) }
+    open spec fn valid(&self) -> bool { self.wf() }
+}
+
+impl DrainGuard for () {
     #[inline(always)]
     fn record(&self, Tracked(_state): Tracked<&mut Payment>,
         Tracked(_entry): Tracked<Entry>) {}
@@ -50,11 +59,6 @@ impl DrainGuard for () {
 
 #[verus_verify]
 impl<'a, 'b> DrainGuard for &'a Leaving<'b> {
-    verus! {
-        open spec fn target(&self) -> Option<(InstanceId, Loc)> { Some((self.id(), self.handle_id())) }
-        open spec fn valid(&self) -> bool { self.wf() }
-    }
-
     #[inline(always)]
     fn record(&self, _state: Tracked<&mut Payment>, _entry: Tracked<Entry>) {
         proof_decl! {

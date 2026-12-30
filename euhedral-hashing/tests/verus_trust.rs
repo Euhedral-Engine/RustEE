@@ -1448,8 +1448,8 @@ fn a_collection_prophecy_belongs_to_its_listed_spec() {
         ),
         (
             "queues/partitioned/drains.rs",
-            "impl<'a, T, S: SlotStorage<T>, C: FnMut(T), F: FnMut(&T) -> bool>
-                PartitionDrain for SingleDrainContext<'a, T, S, C, F>",
+            "impl<'a, T, S: SlotStorage<T>, C: FnMut(T), F: FnMut(&T) -> bool, D: DrainGuard>
+                PartitionDrain for SingleDrainContext<'a, T, S, C, F, D>",
             "future_partitions",
             "closed spec fn future_partitions(&self) -> Seq<Self::Partition> { Seq::empty() }",
         ),
@@ -1468,8 +1468,8 @@ fn a_collection_prophecy_belongs_to_its_listed_spec() {
         ),
         (
             "queues/partitioned/drains.rs",
-            "impl<'a, T, S: SlotStorage<T>, C: FnMut(T), F: FnMut(&T) -> bool>
-                PartitionDrain for SingleDrainContext<'a, T, S, C, F>",
+            "impl<'a, T, S: SlotStorage<T>, C: FnMut(T), F: FnMut(&T) -> bool, D: DrainGuard>
+                PartitionDrain for SingleDrainContext<'a, T, S, C, F, D>",
             "ready",
             "closed spec fn ready(&self) -> bool { true }",
         ),
@@ -1512,8 +1512,8 @@ fn a_collection_prophecy_belongs_to_its_listed_spec() {
         ),
         (
             "queues/partitioned/drains.rs",
-            "impl<'a, T, S: SlotStorage<T>, C: FnMut(T), F: FnMut(&T) -> bool>
-                PartitionDrain for SingleDrainContext<'a, T, S, C, F>",
+            "impl<'a, T, S: SlotStorage<T>, C: FnMut(T), F: FnMut(&T) -> bool, D: DrainGuard>
+                PartitionDrain for SingleDrainContext<'a, T, S, C, F, D>",
             "recorded",
             "closed spec fn recorded(&self, visits: Visits<Self::Partition>) -> bool { true }",
         ),
