@@ -2425,6 +2425,7 @@ fn servicing_live_upstreams_reuses_their_queue_storage() {
     #[derive(Default)]
     struct Handle {
         requested: AtomicUsize,
+        pulled: AtomicUsize,
         contended: AtomicBool,
     }
 
@@ -2438,8 +2439,9 @@ fn servicing_live_upstreams_reuses_their_queue_storage() {
             _claim: &mut Claim,
             _consumer: &mut dyn FnMut(FrameBox),
             _stop: &mut dyn FnMut(&FrameBox) -> bool,
-            _demand: u64,
+            demand: u64,
         ) -> Option<u64> {
+            self.pulled.fetch_add(demand as usize, Ordering::Relaxed);
             Some(0)
         }
 
@@ -2501,6 +2503,8 @@ fn servicing_live_upstreams_reuses_their_queue_storage() {
                     queue.pull(&mut |_| {}, &mut |_| false, 1);
                     queue.request(1);
                 }
+                let pulls = || handles.iter().map(|handle| handle.pulled.load(Ordering::Relaxed)).sum::<usize>();
+                let pulls_before = pulls();
                 let before = counting::allocations();
                 for _ in 0..16_384 {
                     queue.pull(&mut |_| {}, &mut |_| false, 1);
@@ -2508,6 +2512,7 @@ fn servicing_live_upstreams_reuses_their_queue_storage() {
                 }
                 let mixed_allocations = counting::allocations() - before;
                 allocations += mixed_allocations;
+                assert_eq!(pulls() - pulls_before, 16_384);
                 eprintln!("{backlog} live handles, 16384 pull/request pairs: {mixed_allocations} allocations");
                 for handle in &handles {
                     handle.contended.store(true, Ordering::Relaxed);
@@ -2515,12 +2520,14 @@ fn servicing_live_upstreams_reuses_their_queue_storage() {
                 for _ in 0..8 {
                     queue.request(1);
                 }
+                queue.set_acquire_diagnostics_enabled(true);
                 let before = counting::allocations();
                 for _ in 0..32 {
                     queue.request(1);
                 }
                 let contended_allocations = counting::allocations() - before;
                 allocations += contended_allocations;
+                assert_eq!(queue.failed_acquisition_count(), 32 * backlog as u64);
                 eprintln!("{backlog} live handles, shuffle window {cpu_span}, 32 contended scans: {contended_allocations} allocations");
             })
             .unwrap();
@@ -2531,6 +2538,66 @@ fn servicing_live_upstreams_reuses_their_queue_storage() {
         );
     }
     assert_eq!(allocations, 0);
+}
+
+#[test]
+fn mixed_upstream_rotation_reuses_chunks_across_a_full_shuffle() {
+    struct Empty(Arc<AtomicUsize>);
+    impl crate::flow_control::UpstreamHandle for Empty {
+        fn sequence(&self) -> u64 {
+            0
+        }
+        fn pull(
+            &self,
+            _: &mut Claim,
+            _: &mut dyn FnMut(FrameBox),
+            _: &mut dyn FnMut(&FrameBox) -> bool,
+            demand: u64,
+        ) -> Option<u64> {
+            self.0.fetch_add(demand as usize, Ordering::Relaxed);
+            Some(0)
+        }
+        fn request(&self, _: &mut Claim, _: u64) {}
+        fn is_complete(&self) -> bool {
+            false
+        }
+    }
+
+    let registry = UpstreamRegistry::with_topology(255, CpuSet::new());
+    registry.register();
+    let pulls = Arc::new(AtomicUsize::new(0));
+    for _ in 0..511 {
+        registry.add_handle(Arc::new(Empty(pulls.clone())));
+    }
+    registry
+        .with_thread_queue(|queue| {
+            queue.set_pull_bucket_treatment(
+                std::num::NonZeroU64::MIN,
+                crate::flow_control::PullBucketDivisionMode::Floor,
+            );
+            // Align the next pull at a partially used queue chunk.
+            for _ in 0..254 {
+                queue.request(1);
+            }
+            let mut cycle = || {
+                queue.pull(&mut |_| {}, &mut |_| false, 257);
+                // Service the pending handle, then rotate across two chunk boundaries.
+                for _ in 0..510 {
+                    queue.request(1);
+                }
+            };
+            for _ in 0..128 {
+                cycle();
+            }
+            let pulls_before = pulls.load(Ordering::Relaxed);
+            let before = counting::allocations();
+            for _ in 0..256 {
+                cycle();
+            }
+            assert_eq!(counting::allocations() - before, 0);
+            assert_eq!(pulls.load(Ordering::Relaxed) - pulls_before, 256 * 257);
+        })
+        .unwrap();
 }
 
 /// A pull allocates what it did without a policy, which is nothing: placing and routing a pulled frame add no allocation.
