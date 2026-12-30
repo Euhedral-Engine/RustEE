@@ -1786,6 +1786,14 @@ fn close_gracefully_waits_for_cached_ordered_frames_before_closing() {
         return;
     }
 
+    struct PanickingPayload;
+
+    impl Drop for PanickingPayload {
+        fn drop(&mut self) {
+            panic!("ordered finalizer payload panicked during drop");
+        }
+    }
+
     struct OrderedStepFrame {
         step: u64,
         order: Arc<Mutex<Vec<u64>>>,
@@ -1801,11 +1809,17 @@ fn close_gracefully_waits_for_cached_ordered_frames_before_closing() {
             if let Some(release) = &self.release {
                 let _ = release.recv_timeout(HANG_GUARD);
             }
-            self.order.lock().unwrap().push(self.step);
             if let Some(done) = &self.done {
                 let _ = done.send(());
             }
             Ok(())
+        }
+
+        fn do_finally(frame: crate::frames::TypedFrame<Self>) {
+            frame.order.lock().unwrap().push(frame.step);
+            if frame.step == 2 {
+                std::panic::panic_any(PanickingPayload);
+            }
         }
     }
 
@@ -1865,8 +1879,8 @@ fn close_gracefully_waits_for_cached_ordered_frames_before_closing() {
         "close_gracefully finished while ordered frames were still cached and running"
     );
 
-    // Release frame 1; frame 2 finishes the poll-mode batch (in_progress drops to 0), while frame 3
-    // remains cached and must keep close_gracefully waiting until frame 3 enters and finishes.
+    // Release frame 1. Frame 2 panics in its finalizer, and frame 3 must still enter and finish
+    // before close_gracefully completes.
     first_release_tx.send(()).unwrap();
     third_entered_rx
         .recv_timeout(HANG_GUARD)

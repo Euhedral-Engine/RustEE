@@ -17,6 +17,21 @@ Do not re-implement what the runtime does for every frame or source visit:
 | Completes timers, device work and file and socket I/O on the workers. | Never spawn timer or I/O completion threads. |
 | Returns pooled frames to their [`FrameManager`](../../euhedral-core/src/impls/frame_manager.rs) in the default finalizers. | Omit custom free-lists; use `FrameFactory`. |
 
+### Finalizer Panics
+
+When an executor calls `do_finally` or `do_finally_with_error`, it catches and logs an unwinding panic
+from the hook in both single-frame and batch execution. The hook consumes the frame and is called
+once. A panic skips the rest of that hook, including any pending credit return, accounting or
+recycling. If a finalizer calls code that can panic, catch that unwind before performing the
+remaining cleanup.
+
+The worker continues and the next frame with the same ordered routing hash can run. The panic
+alone does not prevent lattice close. Application cleanup skipped by the panic can still leave
+application-owned work outstanding. A direct call to a finalizer, such as by the owner of a refused
+frame, has no executor unwind boundary. A panic that reaches the worker loop stops that worker.
+These catches apply to unwinding panics, including a second unwind while the executor drops a
+custom panic payload. A process abort is fatal.
+
 ### What the Caller Must Still Uphold
 
 1. **Synchronize state shared across frames.** State shared by unordered frames, different routing hashes or outside threads needs atomics or queues.
