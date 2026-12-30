@@ -58,7 +58,8 @@ directory = "$vendor"
 CONFIG
 cd "$scratch"
 built_sysroot=$("$CARGO" miri setup --print-sysroot --target x86_64-unknown-linux-gnu)
-mv "$built_sysroot" "$output"
+mkdir -p "$output"
+cp -a "$built_sysroot/." "$output/"
 """,
         mnemonic = "MiriSysroot",
         progress_message = "Building pinned Miri sysroot %{label}",

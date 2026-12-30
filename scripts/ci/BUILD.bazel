@@ -1,0 +1,8 @@
+exports_files(
+    [
+        "miri-shards.json",
+        "miri-toolchain",
+        "miri_build.py",
+    ],
+    visibility = ["//tools/miri:__pkg__"],
+)

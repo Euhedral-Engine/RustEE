@@ -4,6 +4,7 @@
 import io
 import json
 import os
+from pathlib import Path
 import sys
 import tempfile
 import unittest
@@ -11,6 +12,10 @@ from contextlib import redirect_stdout
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import miri_build as M  # noqa: E402
+
+MIRI_DIRECTORY = Path(M.HERE).parents[1] / "tools/miri"
+sys.path.insert(0, str(MIRI_DIRECTORY))
+import runner  # noqa: E402
 
 
 class BuildCommands(unittest.TestCase):
@@ -56,6 +61,31 @@ class BuildCommands(unittest.TestCase):
         self.assertTrue(built)
         self.assertTrue(all(b.startswith("cargo miri test --no-run -p ") and " -- " not in b for b in built), built)
 
+    def test_all_shard_seed_ranges_have_bazel_targets(self):
+        with open(os.path.join(M.HERE, "miri-shards.json")) as f:
+            shards = json.load(f)
+        targets = MIRI_DIRECTORY / "shard_targets.bzl"
+        self.assertEqual(targets.read_text(), M.shard_targets(shards))
+
+
+class RuntimeCommands(unittest.TestCase):
+    def test_every_shard_command_can_run_offline(self):
+        with open(os.path.join(M.HERE, "miri-shards.json")) as f:
+            shards = json.load(f)
+        for shard in shards:
+            for command in shard["commands"]:
+                with self.subTest(command=command):
+                    selection, _ = runner.command_arguments(command)
+                    self.assertEqual(selection[:2], ["-p", shard["crate"]])
+
+    def test_a_historical_command_cannot_add_cargo_config(self):
+        with self.assertRaisesRegex(ValueError, "Invalid Cargo selection"):
+            runner.command_arguments("cargo miri test -p x --config net.offline=false --")
+
+    def test_a_historical_command_cannot_add_test_options(self):
+        with self.assertRaisesRegex(ValueError, "Invalid test filter"):
+            runner.command_arguments("cargo miri test -p x --lib -- --list")
+
 
 class StaleNames(unittest.TestCase):
     TESTS = {"a::tests::one", "a::tests::two_threads", "b::tests::three"}
@@ -63,6 +93,10 @@ class StaleNames(unittest.TestCase):
     def test_names_that_exist_pass(self):
         self.assertEqual(M.name_problems("cargo miri test -p x --lib -- a::tests --skip a::tests::two", self.TESTS), [])
         self.assertEqual(M.name_problems("cargo miri test -p x --lib -- --exact a::tests::one b::tests::three", self.TESTS), [])
+
+    def test_the_positive_and_skip_filters_leave_a_test_to_run(self):
+        command = "cargo miri test -p x --lib -- two --skip two_threads"
+        self.assertIn("test selection is empty", M.name_problems(command, self.TESTS)[0])
 
     def test_a_renamed_exact_name_is_a_problem(self):
         problems = M.name_problems("cargo miri test -p x --lib -- --exact a::tests::one a::tests::two", self.TESTS)

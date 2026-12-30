@@ -1,0 +1,25 @@
+load(":defs.bzl", "rust_miri_test")
+load(":shard_targets.bzl", "SHARD_TARGETS")
+
+[
+    rust_miri_test(
+        name = name,
+        shard = shard,
+        seed_range = seed_range,
+        tags = ["manual", "miri"],
+        timeout = "eternal",
+    )
+    for name, shard, seed_range in SHARD_TARGETS
+]
+
+rust_miri_test(
+    name = "historical",
+    tags = ["manual", "miri"],
+    timeout = "eternal",
+)
+
+test_suite(
+    name = "all_shards",
+    tags = ["manual", "miri"],
+    tests = [":" + name for name, _, _ in SHARD_TARGETS],
+)
