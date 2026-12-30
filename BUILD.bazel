@@ -48,6 +48,7 @@ filegroup(
         "//euhedral-weak-memory:sources",
         "clippy.toml",
         "tests/layering.rs",
+        "//euhedral-core:tests/unit/ingest/pipeline_runner/submission.rs",
         "//euhedral-core:tests/unit/ingest/queue/admission.rs",
         "//euhedral-core:verus-files.toml",
         "//euhedral-data-structures:verus-files.toml",

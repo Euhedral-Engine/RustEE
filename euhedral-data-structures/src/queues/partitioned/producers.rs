@@ -7,6 +7,9 @@ use super::mp_access::PartitionedMpAccess;
 #[cfg(verus_keep_ghost)]
 use super::trusted::{Dispatch, DispatchHistory};
 use super::{Multi, Producer, Role, Single, SlotStorage, TaggedSlot};
+use crate::atomics::Leaving;
+#[cfg(verus_keep_ghost)]
+use crate::atomics::{CountMachine, LeavingHandle};
 #[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::thread_view::ThreadView;
 use euhedral_weak_memory::thread_view::ViewSeen;
@@ -14,6 +17,18 @@ use vstd::prelude::*;
 #[cfg(verus_keep_ghost)]
 use vstd::resource::Loc;
 use vstd::resource::frac::FracGhost;
+
+/// Selects the partition for a counted offer.
+#[derive(Clone, Copy)]
+#[verus_verify]
+pub enum OfferDestination {
+    /// Draw a seed on the calling thread.
+    Random,
+    /// Use the same partition as a seeded offer.
+    Seed(u64),
+    /// Address a partition by its zero-based index.
+    Partition(usize),
+}
 
 verus! {
 
@@ -383,6 +398,114 @@ impl<T, S: SlotStorage<T>> PartitionedProducer<T, Single, S> {
 
 #[verus_verify]
 impl<T, S: SlotStorage<T>> PartitionedProducer<T, Multi, S> {
+    /// Transfers one held entry to the queue when the item is published.
+    /// An invalid index or a guard holding other than one entry returns the
+    /// untouched item and leaves the held entries.
+    /// The guard also leaves the entry on unwind before reservation.
+    #[inline]
+    #[verus_spec(result =>
+        with Tracked(history): Tracked<&mut DispatchHistory<Producer<T, Multi, S>, T>>,
+            Tracked(mp): Tracked<&mut PartitionedMpAccess<T, S>>,
+            Tracked(view): Tracked<&mut ViewSeen>, Tracked(handle): Tracked<LeavingHandle>
+            -> out: (Ghost<usize>, Tracked<Option<MpOfferReceipt<T, S>>>,
+                Tracked<Result<CountMachine::entries_multiset, CountMachine::left>>)
+        requires
+            self.checked_out(), self.producer_partitions().len() > 0,
+            old(history).matches(self.dispatch_identity(), self.producer_partitions()),
+            old(mp).ready_for(self.producer_partitions(), old(view)@),
+            guard.wf(), handle.id() == guard.handle_id(), handle@.0 == 1,
+            destination is Random ==> old(mp).has_budget_all(self.producer_partitions().len() as int, 2),
+            destination matches OfferDestination::Partition(i) ==> i < self.producer_partitions().len()
+                ==> old(mp).has_budget(i as int, 2),
+            destination matches OfferDestination::Seed(s) ==> old(mp).has_budget(
+                s as int * self.producer_partitions().len() / 0x1_0000_0000_0000_0000, 2),
+        ensures
+            final(history).matches(old(history).identity(), old(history).handles()),
+            final(mp).ready_for(self.producer_partitions(), final(view)@),
+            final(mp).sessions == old(mp).sessions,
+            final(view)@.contains(old(view)@),
+            result.is_ok() == (out.0@ < self.producer_partitions().len()),
+            destination matches OfferDestination::Partition(i) ==> out.0@ == i,
+            destination matches OfferDestination::Seed(s) ==> out.0@ as int ==
+                s as int * self.producer_partitions().len() / 0x1_0000_0000_0000_0000,
+            result.is_err() ==> destination is Partition && result == Err(item) &&
+                final(history).events() == old(history).events() && *final(mp) == *old(mp)
+                && out.1@.is_none() && (out.2@ matches Err(left) && left.instance_id() == guard.id() && left.count() == 1),
+            result.is_ok() ==> (out.2@ matches Ok(entry) && entry.instance_id() == guard.id() && entry.multiset().len() == 1),
+            result.is_ok() ==> (out.1@ matches Some(r)
+                && final(mp).sessions[out.0@ as int].published_offer(&r, item)
+                && r.started_at() == old(view)@ && r.completed_at() == final(view)@
+                && r.item() == Some(item) && r.slot_position() >= 0),
+    )]
+    pub fn offer_counted(
+        &self,
+        destination: OfferDestination,
+        item: T,
+        guard: Leaving<'_>,
+    ) -> Result<(), T> {
+        proof_decl! {
+            Multi::permits_shared_ownership();
+            self.producer_view();
+            let tracked mut handle = handle;
+            let ghost before = view@;
+            let tracked receipt;
+            let tracked settlement;
+        }
+        let held = {
+            proof_with! { Tracked(&handle) }
+            guard.held()
+        };
+        let partition = match destination {
+            OfferDestination::Partition(i) => i,
+            OfferDestination::Seed(seed) => {
+                unsigned_multiply_high(seed, self.producers.len() as u64) as usize
+            }
+            OfferDestination::Random => {
+                let seed = {
+                    proof_with! { Tracked(&mut *history) => _ }
+                    super::partition_seed::<Producer<T, Multi, S>, T>()
+                };
+                unsigned_multiply_high(seed, self.producers.len() as u64) as usize
+            }
+        };
+        let result = if held != 1 || partition >= self.producers.len() {
+            proof_decl! { let tracked left; }
+            proof_with! { Tracked(&mut *view), Tracked(&mut handle) => Tracked(left) }
+            guard.leave_now();
+            proof! {
+                mp.ready_later(self.producer_partitions(), before, view@);
+                receipt = None;
+                settlement = Err(left);
+            }
+            Err(item)
+        } else {
+            proof_decl! {
+                let ghost prior = *mp;
+                let ghost part = partition as int;
+                let tracked mut budget = mp.budgets.tracked_remove(part);
+                let tracked sent;
+                let tracked entry;
+            }
+            let result = {
+                proof_with! {
+                    Tracked(mp.sessions.tracked_borrow(part)), Tracked(mp.observers.tracked_borrow(part)),
+                    Tracked(&mut budget), Tracked(&mut *view), Tracked(handle) => (Tracked(sent), Tracked(entry))
+                }
+                self.producers[partition].offer_guarded(item, guard)
+            };
+            proof! {
+                history.append_offer(self.producers@[part], item, result);
+                mp.budgets.tracked_insert(part, budget);
+                mp.preserve_after_partition_offer(&prior, self.producer_partitions(), part, before, view@);
+                receipt = Some(sent);
+                settlement = Ok(entry);
+            }
+            result
+        };
+        proof_with! { |= (Ghost(partition), Tracked(receipt), Tracked(settlement)) }
+        result
+    }
+
     #[inline]
     #[verus_spec(out =>
         with Tracked(history): Tracked<&mut DispatchHistory<Producer<T, Multi, S>, T>>,

@@ -149,6 +149,7 @@ Compact index of RustEE changes, newest first. Scan [Breaking Changes](#breaking
 
 | Date | Crates | Label | Upgrade Impact | Summary | Details |
 |---|---|---|---|---|---|
+| 2026-12-30 | core | `fix` | Behavior | Finish pipeline cancellation after the last handle leaves | [Details](docs/changelog/2026-12.md#finish-pipeline-cancellation-after-the-last-handle-leaves-euhedral-core-2026-12-30) |
 | 2026-12-30 | core | `fix` | Behavior | Reserve the single-use frame before completion notification | [Details](docs/changelog/2026-12.md#reserve-the-single-use-frame-before-completion-notification-euhedral-core-2026-12-30) |
 | 2026-12-30 | core | `fix` | Behavior | Keep completed queue sinks closed with zero demand | [Details](docs/changelog/2026-12.md#keep-completed-queue-sinks-closed-with-zero-demand-euhedral-core-2026-12-30) |
 | 2026-12-30 | media | `fix` | Behavior | Report the packet picture before damaged extra pictures | [Details](docs/changelog/2026-12.md#report-the-packet-picture-before-damaged-extra-pictures-euhedral-media-2026-12-30) |

@@ -11,8 +11,8 @@ use crate::queues::core::assembly::mp_reserve::{published_item, published_on_tai
 use crate::queues::queue::sink::TransferBound;
 use crate::queues::queue_utils::MAX_SIZE;
 use crate::queues::sp_access::verus::multi_producer::cycle_budget::{
-    CycleBudgetTok, PER_RESERVATION, budget_count, budget_id, budget_join, budget_split, obs_floor,
-    obs_id, obs_weight, retired_weight,
+    CycleBudgetTok, METER_START, PER_RESERVATION, budget_count, budget_id, budget_join,
+    budget_split, obs_floor, obs_id, obs_weight, retired_weight,
 };
 use crate::queues::sp_access::verus::multi_producer::live::{
     CycleFloorTok, CycleObserver, FullSample, HeadRead, LiveGrant, LiveShared, ObserverShare,
@@ -20,12 +20,12 @@ use crate::queues::sp_access::verus::multi_producer::live::{
     clone_publication, distinct_pub_positions, enter_peer_observer as live_enter_peer_observer,
     enter_peer_observer_at_head as live_enter_peer_observer_at_head, fifo_order_positions,
     head_bound_after_observer as live_head_bound_after_observer,
-    head_bound_order as live_head_bound_order, head_read_budget_upper_bound,
-    leave_observer as live_leave_observer, pending_after_front, prepare_reservation,
-    publication_budget_bound, publications_span_chunks,
+    head_bound_order as live_head_bound_order, head_read_budget_upper_bound, issue_pair,
+    leave_observer as live_leave_observer, metered_publication, pending_after_front,
+    prepare_reservation, publication_budget_bound, publications_span_chunks,
     reclaim_observer_share as live_reclaim_observer_share, retire_cycle_ceiling,
     slide_cycle_floor_pair as live_slide_cycle_floor_pair,
-    slide_cycle_floor_sole as live_slide_cycle_floor_sole, tail_read_behind_capacity,
+    slide_cycle_floor_sole as live_slide_cycle_floor_sole, start_meter, tail_read_behind_capacity,
     tail_read_budget_upper_bound,
 };
 use crate::queues::sp_access::verus::multi_producer::observations::{
@@ -42,6 +42,7 @@ use std::marker::PhantomData;
 use vstd::cell::CellId;
 use vstd::invariant::OpenInvariantCredit;
 use vstd::prelude::*;
+use vstd::resource::ghost_var::GhostVar;
 use vstd::shared::Shared;
 use vstd::tokens::ElementToken;
 use vstd::tokens::UniqueElementToken;
@@ -403,6 +404,68 @@ impl<T, S: SlotStorage<T>> MpLiveSession<T, S> {
         &&& head.floor.id() == self.shared@.constant().cycle_floor_id
         &&& 0 <= head.floor@
         &&& view.contains(self.shared@.constant().base)
+    }
+
+    /// The exclusive authority has funded exactly this many reservations.
+    pub closed spec fn metered(&self, meter: &GhostVar<int>, issued: nat) -> bool {
+        &&& meter.id() == self.shared@.constant().cycle_floor_id
+        &&& meter@ == METER_START - 2 * issued
+    }
+
+    /// Turn the initial budget into an empty meter. Any outstanding grant prevents this.
+    pub proof fn start_meter(
+        tracked &self, tracked credit: OpenInvariantCredit,
+        tracked head: MpConsumerHead<T, S>, tracked budget: MpCycleBudget, view: ThreadView,
+    ) -> (tracked meter: GhostVar<int>)
+        requires
+            self.consumer_head_ready(&head, view), head.cycle_floor() == 0,
+            self.owns_budget(&budget),
+            budget.remaining() == (MP_TICKET_PERIOD - 1 - self.window()) as nat,
+        ensures self.metered(&meter, 0),
+        opens_invariants [self.namespace()]
+    {
+        let tracked mut floor = head.floor;
+        start_meter(self.shared.borrow(), credit, &mut floor, budget.inner);
+        floor
+    }
+
+    /// Charge one reservation to the meter without changing observation limits.
+    pub proof fn fund_offer(
+        tracked &self, tracked credit: OpenInvariantCredit,
+        tracked meter: &mut GhostVar<int>, issued: nat,
+    ) -> (tracked grant: MpCycleBudget)
+        requires self.metered(old(meter), issued),
+        ensures
+            self.metered(final(meter), issued + 1),
+            self.owns_budget(&grant), grant.remaining() == 2,
+        opens_invariants [self.namespace()]
+    {
+        let tracked inner = issue_pair(self.shared.borrow(), credit, meter);
+        MpCycleBudget { inner }
+    }
+
+    /// A completed offer lies within the same funded prefix as a dequeue.
+    pub proof fn funded_publication(
+        tracked &self, tracked credit: OpenInvariantCredit,
+        tracked meter: &GhostVar<int>, issued: nat, tracked receipt: &MpOfferReceipt<T, S>, item: T,
+    )
+        requires self.metered(meter, issued), self.published_offer(receipt, item),
+        ensures 0 <= receipt.slot_position() < issued,
+        opens_invariants [self.namespace()]
+    {
+        metered_publication(self.shared.borrow(), credit, meter, receipt.pub_receipt.tracked_borrow());
+    }
+
+    /// Every consumed position is covered by a prior grant on this partition.
+    pub proof fn funded_dequeue(
+        tracked &self, tracked credit: OpenInvariantCredit,
+        tracked meter: &GhostVar<int>, issued: nat, tracked deq: &MpDequeue<T, S>,
+    )
+        requires self.metered(meter, issued), self.dequeued(deq),
+        ensures 0 <= deq.position() < issued,
+        opens_invariants [self.namespace()]
+    {
+        metered_publication(self.shared.borrow(), credit, meter, &deq.receipt);
     }
 
     /// A producer can request credit for one reservation at a time on this session.

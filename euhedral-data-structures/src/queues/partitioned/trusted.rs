@@ -92,6 +92,17 @@ impl<H, T> DispatchHistory<H, T> {
         self._events = self._events.push(event);
     }
 
+    pub(super) proof fn append_offer(tracked &mut self, handle: H, item: T, result: Result<(), T>)
+        requires old(self).handles().contains(handle),
+        ensures
+            final(self).matches(old(self).identity(), old(self).handles()),
+            final(self).events() == old(self).events().push(Dispatch::Offer {
+                offer_handle: handle, offer_item: item, offer_result: result,
+            }),
+    {
+        self.append(Dispatch::Offer { offer_handle: handle, offer_item: item, offer_result: result });
+    }
+
     pub(super) proof fn append_seed(tracked &mut self, seed: u64)
         ensures
             final(self).matches(old(self).identity(), old(self).handles()),

@@ -14,8 +14,8 @@ use super::coherence::{
 use super::custody::{ChunkGenerations, SlotGrant};
 use super::cycle_budget::{
     CycleActiveSeq, CycleBudgetTok, CycleFloor, CycleInstance, CycleNextId, CycleObserverTok,
-    CycleRetiredSeq, CycleRetiredTok, CycleTail, PER_RESERVATION, obs_floor, obs_id, obs_weight,
-    retired_id, retired_weight, start_cycle_budget,
+    CycleRetiredSeq, CycleRetiredTok, CycleTail, METER_START, PER_RESERVATION, obs_floor, obs_id,
+    obs_weight, retired_id, retired_weight, start_cycle_budget,
 };
 use super::head_cover::{
     self, covering_live_in_view, head_covered, head_covered_live, head_covered_live_at,
@@ -3434,6 +3434,84 @@ proof fn observer_floor_le_cycle_tail<T, S: SlotStorage<T>>(
             assert(state.tails@.positions()[cov] < state.tails@.positions()[state.tails@.tip()]);
         }
     }
+}
+
+/// Exchange the entire initial budget for an exclusive issuance authority.
+pub(in crate::queues) proof fn start_meter<T, S: SlotStorage<T>>(
+    tracked shared: &LiveShared<T, S>, tracked credit: OpenInvariantCredit,
+    tracked floor: &mut CycleFloorTok, tracked budget: CycleBudgetTok,
+)
+    requires
+        old(floor).id() == shared.constant().cycle_floor_id,
+        old(floor)@ == 0,
+        budget.instance_id() == shared.constant().cycle.id(),
+        budget.count() == (TICKET_PERIOD - 1 - shared.constant().words.window()) as nat,
+    ensures
+        final(floor).id() == old(floor).id(),
+        final(floor)@ == METER_START,
+    opens_invariants [shared.namespace()]
+{
+    open_atomic_invariant_in_proof!(credit => shared.objective().inner() => parts => {
+        let tracked mut state = LiveState::unpack(parts);
+        reveal(live_inv);
+        state.cycle_floor_auth.agree(floor);
+        state.cycle_inst.start_meter(&mut state.cycle_floor, budget);
+        state.cycle_floor_auth.update(floor, METER_START);
+        assert(cycle_valid(shared.constant(), state));
+        parts = state.pack();
+    });
+}
+
+/// Issue the two tail units needed by one offer, including a resize.
+pub(in crate::queues) proof fn issue_pair<T, S: SlotStorage<T>>(
+    tracked shared: &LiveShared<T, S>, tracked credit: OpenInvariantCredit,
+    tracked floor: &mut CycleFloorTok,
+) -> (tracked units: CycleBudgetTok)
+    requires
+        old(floor).id() == shared.constant().cycle_floor_id,
+        old(floor)@ <= METER_START,
+    ensures
+        final(floor).id() == old(floor).id(),
+        final(floor)@ == old(floor)@ - 2,
+        units.instance_id() == shared.constant().cycle.id(),
+        units.count() == 2,
+    opens_invariants [shared.namespace()]
+{
+    let tracked units;
+    open_atomic_invariant_in_proof!(credit => shared.objective().inner() => parts => {
+        let tracked mut state = LiveState::unpack(parts);
+        reveal(live_inv);
+        state.cycle_floor_auth.agree(floor);
+        units = state.cycle_inst.issue_pair(&mut state.cycle_floor);
+        state.cycle_floor_auth.update(floor, state.cycle_floor.value());
+        assert(cycle_valid(shared.constant(), state));
+        parts = state.pack();
+    });
+    units
+}
+
+/// The slot release precedes a consumer observation even if the offer has yet to return.
+pub(in crate::queues) proof fn metered_publication<T, S: SlotStorage<T>>(
+    tracked shared: &LiveShared<T, S>, tracked credit: OpenInvariantCredit,
+    tracked floor: &CycleFloorTok, tracked publication: &PubReceipt<T>,
+)
+    requires
+        floor.id() == shared.constant().cycle_floor_id,
+        floor@ <= METER_START,
+        observations::pub_issued(*publication, shared.constant().pub_log),
+    ensures
+        2 * (publication.1@.0 + 1) <= METER_START - floor@,
+    opens_invariants [shared.namespace()]
+{
+    open_atomic_invariant_in_proof!(credit => shared.objective().inner() => parts => {
+        reveal(live_inv);
+        let tracked state = LiveState::unpack(parts);
+        state.cycle_floor_auth.agree(floor);
+        state.cycle_inst.metered_tail(&state.cycle_tail, &state.cycle_floor);
+        observations::authenticate_pub(&state.pub_log, &state.pub_log_inst, publication, state.pub_table@);
+        publication_before_tail(shared.constant(), state, publication.1@.0);
+        parts = state.pack();
+    });
 }
 
 /// Give up the aggregate ceiling once. The same exclusive token that can

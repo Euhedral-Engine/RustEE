@@ -72,6 +72,27 @@ A cancellation publisher signals before notifying its owner. The owner's
 weak upgrade, claim attempt and any later retry are separate operations.
 The proof does not join that entire path through the dynamic owner.
 
+## Entry transfer
+
+The [partition escrow](../../src/ingest/queue/verus/credits.rs) owns
+the exclusive [reservation meter](../../../euhedral-data-structures/proofs/queues/counter-limits.md)
+of a live pointer queue and one linear count entry for each funded
+position from the reader cursor to the number of grants. The count must
+have fewer than `2^63 - 1` live entries before each increment. The
+queue's per-observation distance limits still apply.
+
+Funding deposits one entry and returns the budget for one reservation.
+The grants can race, so entry ownership follows the number of funded
+positions. Frame identity comes from the authenticated publication.
+A removal at the next position proves that a grant already exists.
+Redemption moves its entry out and advances the exclusive cursor.
+Replaying that removal or presenting one from another partition
+cannot satisfy the redemption contract. No offer return is needed.
+
+A checked client starts with a fresh partition, funds an offer, polls
+the same pointer and redeems the entry. That entry prevents empty
+closure until the client releases it.
+
 ## Native boundaries
 
 The [adapter checks](../../../euhedral-hashing/tests/verus_trust/ingest_queue.rs)

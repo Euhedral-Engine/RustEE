@@ -329,7 +329,8 @@ pub(in crate::queues) trait Allocation<S: FrontWord>: Sized {
             Self::size(core) == Self::slots(*lease).len(),
         ensures
             *slot == Self::slots(*lease)[Self::index(core, position)],
-        opens_invariants any;
+        opens_invariants any
+        no_unwind;
 
     /// # Safety
     /// The caller holds an owned allocation lease and the index is in range.
@@ -460,7 +461,8 @@ pub(in crate::queues) trait Publisher<T>: Payload<T> {
                 pending.grant.0.right().mark.id(), value, final(seen)@,
             ),
             final(seen)@.contains(old(seen)@),
-        opens_invariants any;
+        opens_invariants any
+        no_unwind;
 
     /// # Safety
     /// The caller holds exclusive freeze custody on `pointer`'s LINK slot at `position`
