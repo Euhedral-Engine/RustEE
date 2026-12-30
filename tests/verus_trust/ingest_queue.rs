@@ -181,7 +181,7 @@ const AUDITED: &[(&str, &str, &str)] = &[
     (
         "impl QueueSource {",
         "request_direct",
-        "005498dbf7c24bf4c366ada33db4b7eaf5c4fde44927a2d056eb364ec274295c",
+        "b4b2a9e31588a36f40398cf7e53c023c473f956877c428e4487be6629c5a3ede",
     ),
     (
         "impl Drop for RequestDrainGuard<'_, '_> {",

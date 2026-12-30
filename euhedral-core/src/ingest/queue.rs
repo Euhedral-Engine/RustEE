@@ -435,8 +435,6 @@ impl QueueSource {
         ) {
             return;
         }
-        #[cfg(test)]
-        race::before_banking();
         self.add_demand(demand);
         self.drain_requests(true);
     }

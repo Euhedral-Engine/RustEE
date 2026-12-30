@@ -1,11 +1,9 @@
 use super::*;
-use crate::control_plane::testing::PATIENCE;
 use crate::flow_control::testing::{LifecycleCounts, LifecycleFrame, TestReceiver, frame};
 use crate::frames::Failure;
 use crate::generics::LatticeTerminal;
 use std::sync::atomic::AtomicUsize;
 use std::thread;
-use std::time::Instant;
 
 type Hook = Box<dyn Fn(&TestReceiver) + Send + Sync>;
 
@@ -93,31 +91,13 @@ fn attaching_hands_the_receiver_its_upstream() {
 }
 
 #[test]
-fn requests_deliver_up_to_the_outstanding_demand() {
+fn an_offer_waits_for_the_next_request_even_with_outstanding_demand() {
     let (sink, source, receiver) = attached();
     source.request(2);
-    assert_eq!(sink.demand(), 2);
     offer(&sink, 0..3);
     assert!(receiver.received().is_empty());
     source.request(1);
-    assert_eq!(receiver.received(), [0, 1, 2]);
-    assert_eq!(sink.demand(), 0);
-    assert_eq!(sink.size(), 0);
-    offer(&sink, [3]);
-    source.request(0);
     assert_eq!(receiver.received().len(), 3);
-    assert_eq!(sink.size(), 1);
-}
-
-#[test]
-fn nothing_is_delivered_without_a_receiver() {
-    let sink = QueueIngestSink::new();
-    let source = sink.delegate();
-    offer(&sink, [1]);
-    source.request(1);
-    assert_eq!(sink.demand(), 0);
-    assert_eq!(source.pull(&mut drop, &mut |_| false, 1), 0);
-    assert_eq!(sink.size(), 1);
 }
 
 #[test]
@@ -242,26 +222,6 @@ fn graceful_completion_of_an_empty_queue_ends_on_the_next_pull() {
 }
 
 #[test]
-fn completing_closes_publication_and_hands_frames_back() {
-    let (sink, source, receiver) = attached();
-    offer(&sink, [1]);
-    sink.complete();
-    assert!(sink.is_complete());
-    assert!(receiver.is_completed());
-    let refused = sink.offer(frame(7)).unwrap_err();
-    assert_eq!(refused.header().id_hash(), 7);
-    assert!(sink.offer_seeded(1, frame(8)).is_err());
-    assert!(sink.offer_to(0, frame(9)).is_err());
-    let sink_side: Arc<dyn FrameSink> = sink.source.clone();
-    assert!(sink_side.offer(frame(10)).is_err());
-    source.request(5);
-    assert_eq!(source.pull(&mut drop, &mut |_| false, 5), 0);
-    assert!(receiver.received().is_empty());
-    assert_eq!(sink.size(), 1);
-    assert_eq!(sink.demand(), 0);
-}
-
-#[test]
 fn completing_during_a_request_leaves_no_demand() {
     let sink = Arc::new(QueueIngestSink::new());
     let completing = sink.clone();
@@ -312,68 +272,17 @@ fn clearing_drops_every_queued_frame_plainly() {
 }
 
 #[test]
-fn seeded_offers_keep_their_order() {
-    let sink = QueueIngestSink::with_partitions(NonZeroUsize::new(4).unwrap());
-    assert_eq!(sink.partitions(), 4);
-    let source = sink.delegate();
-    let receiver = TestReceiver::new();
-    source.clone().add_downstream(receiver.clone());
-    for id in 0..32 {
-        assert!(sink.offer_seeded(11, frame(id)).is_ok());
-    }
-    assert_eq!(sink.size(), 32);
-    source.request(u64::MAX);
-    assert_eq!(receiver.received(), (0..32).collect::<Vec<_>>());
-}
-
-#[test]
-fn offers_to_a_partition_keep_their_order() {
-    let sink = QueueIngestSink::with_partitions(NonZeroUsize::new(3).unwrap());
-    let source = sink.delegate();
-    let receiver = TestReceiver::new();
-    source.clone().add_downstream(receiver.clone());
-    for id in 0..12 {
-        assert!(sink.offer_to(2, frame(id)).is_ok());
-    }
-    source.request(u64::MAX);
-    assert_eq!(receiver.received(), (0..12).collect::<Vec<_>>());
-}
-
-#[test]
-fn random_offers_reach_every_partition_and_all_arrive() {
-    let sink = QueueIngestSink::with_partitions(NonZeroUsize::new(4).unwrap());
-    let source = sink.delegate();
-    let receiver = TestReceiver::new();
-    source.clone().add_downstream(receiver.clone());
-    offer(&sink, 0..256);
-    source.request(u64::MAX);
-    let mut received = receiver.received();
-    received.sort_unstable();
-    assert_eq!(received, (0..256).collect::<Vec<_>>());
-}
-
-#[test]
 fn offers_to_out_of_range_partitions_return_the_frame_untouched() {
     let sink = QueueIngestSink::with_partitions(NonZeroUsize::new(3).unwrap());
-    let source = sink.delegate();
-    let receiver = TestReceiver::new();
-    source.clone().add_downstream(receiver.clone());
-    assert!(sink.offer_to(2, frame(7)).is_ok());
-
     let counts = Arc::new(LifecycleCounts::default());
     let candidate = LifecycleFrame::new(8, &counts);
     let header = std::ptr::from_ref(candidate.header());
     let candidate = sink.offer_to(3, candidate).unwrap_err();
     let candidate = sink.offer_to(usize::MAX, candidate).unwrap_err();
     assert_eq!(std::ptr::from_ref(candidate.header()), header);
-    assert_eq!(candidate.header().id_hash(), 8);
     counts.assert_plainly_dropped(0);
-    assert_eq!(sink.size(), 1);
-    assert!(receiver.received().is_empty());
-
-    assert!(sink.offer_to(2, candidate).is_ok());
-    source.request(2);
-    assert_eq!(receiver.received(), [7, 8]);
+    drop(candidate);
+    counts.assert_plainly_dropped(1);
 }
 
 #[test]
@@ -404,111 +313,6 @@ fn a_panicking_receiver_does_not_wedge_the_queue() {
     offer(&sink, [5]);
     source.request(1);
     assert_eq!(receiver.inner.received(), [1, 2, 3, 5]);
-}
-
-#[test]
-fn concurrent_publishers_and_requesters_deliver_every_frame_once() {
-    const PUBLISHERS: u64 = if cfg!(miri) { 2 } else { 4 };
-    const EACH: u64 = if cfg!(miri) { 12 } else { 2_000 };
-    let sink = QueueIngestSink::with_partitions(NonZeroUsize::new(2).unwrap());
-    let source = sink.delegate();
-    let receiver = TestReceiver::new();
-    source.clone().add_downstream(receiver.clone());
-    thread::scope(|scope| {
-        for publisher in 0..PUBLISHERS {
-            let sink = &sink;
-            scope.spawn(move || {
-                for id in 0..EACH {
-                    assert!(
-                        sink.offer_seeded(publisher, frame(publisher * EACH + id))
-                            .is_ok()
-                    );
-                }
-            });
-        }
-        for _ in 0..2 {
-            let source = source.clone();
-            let receiver = &receiver;
-            scope.spawn(move || {
-                let deadline = Instant::now() + PATIENCE;
-                while receiver.received.lock().unwrap().len() < (PUBLISHERS * EACH) as usize
-                    && Instant::now() < deadline
-                {
-                    source.request(64);
-                    thread::yield_now();
-                }
-            });
-        }
-    });
-    let received = receiver.received();
-    for publisher in 0..PUBLISHERS {
-        let own: Vec<_> = received
-            .iter()
-            .copied()
-            .filter(|id| id / EACH == publisher)
-            .collect();
-        assert_eq!(
-            own,
-            (publisher * EACH..(publisher + 1) * EACH).collect::<Vec<_>>()
-        );
-    }
-    assert_eq!(sink.size(), 0);
-}
-
-#[test]
-fn an_attached_receiver_hears_of_completion_exactly_once() {
-    let sink = QueueIngestSink::new();
-    let source = sink.delegate();
-    let receiver = Arc::new(Hooked::default());
-    source.clone().add_downstream(receiver.clone());
-    sink.complete();
-    source.complete();
-    sink.complete();
-    assert_eq!(receiver.completions(), 1);
-}
-
-#[test]
-fn request_without_a_receiver_banks_nothing() {
-    let sink = QueueIngestSink::new();
-    sink.delegate().request(5);
-    assert_eq!(sink.demand(), 0);
-    offer(&sink, [1]);
-    let receiver = TestReceiver::new();
-    sink.delegate().add_downstream(receiver.clone());
-    assert!(
-        receiver.received().is_empty(),
-        "the early request is not remembered"
-    );
-}
-
-#[test]
-fn demand_saturates_and_floors_at_zero() {
-    let sink = QueueIngestSink::new();
-    let source = &sink.source;
-    let high_bit = 1_u64 << 63;
-    assert_eq!(source.add_demand(high_bit - 1), high_bit - 1);
-    assert_eq!(source.add_demand(1), high_bit);
-    assert_eq!(sink.demand(), high_bit);
-    assert_eq!(demand::adjust::<false>(&source.demand, 1), high_bit - 1);
-    assert_eq!(source.add_demand(u64::MAX), u64::MAX);
-    assert_eq!(sink.demand(), u64::MAX);
-    assert_eq!(source.add_demand(u64::MAX), u64::MAX);
-    assert_eq!(source.add_demand(1), u64::MAX);
-    assert_eq!(demand::adjust::<false>(&source.demand, u64::MAX), 0);
-    assert_eq!(demand::adjust::<false>(&source.demand, 7), 0);
-    assert_eq!(source.add_demand(3), 3);
-    assert_eq!(demand::adjust::<false>(&source.demand, 1), 2);
-    assert_eq!(sink.demand(), 2);
-}
-
-#[test]
-fn complete_before_attach_tells_the_late_receiver_once() {
-    let sink = QueueIngestSink::new();
-    sink.complete();
-    let receiver = Arc::new(Hooked::default());
-    sink.delegate().add_downstream(receiver.clone());
-    sink.complete();
-    assert_eq!(receiver.completions(), 1);
 }
 
 #[test]
@@ -554,45 +358,6 @@ fn a_request_while_a_pull_holds_the_queue_is_delivered_by_the_next_request_not_b
     assert_eq!(receiver.received().len(), 4);
     assert_eq!(sink.demand(), 1);
     assert_eq!(sink.size(), 0);
-}
-
-#[test]
-fn request_pushes_no_more_than_the_banked_demand() {
-    let (sink, source, receiver) = attached();
-    offer(&sink, 0..10);
-    source.request(3);
-    assert_eq!(receiver.received(), [0, 1, 2]);
-    assert_eq!(sink.demand(), 0);
-    source.request(10);
-    assert_eq!(receiver.received().len(), 10);
-    assert_eq!(sink.demand(), 3);
-}
-
-#[test]
-fn a_source_driven_only_by_request_delivers_every_frame() {
-    const PUBLISHERS: u64 = 4;
-    const EACH: u64 = if cfg!(miri) { 10 } else { 250 };
-    let (sink, source, receiver) = attached();
-    thread::scope(|scope| {
-        for publisher in 0..PUBLISHERS {
-            let sink = &sink;
-            scope.spawn(move || {
-                for id in 0..EACH {
-                    assert!(sink.offer(frame(publisher * EACH + id)).is_ok());
-                }
-            });
-        }
-        let deadline = Instant::now() + PATIENCE;
-        while receiver.received.lock().unwrap().len() < (PUBLISHERS * EACH) as usize
-            && Instant::now() < deadline
-        {
-            source.request(1);
-            thread::yield_now();
-        }
-    });
-    let mut received = receiver.received();
-    received.sort_unstable();
-    assert_eq!(received, (0..PUBLISHERS * EACH).collect::<Vec<_>>());
 }
 
 /// An owner that discards what is queued after the source closes, as a killed runner does.

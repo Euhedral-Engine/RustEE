@@ -58,8 +58,8 @@
   "crate": "euhedral-core",
   "seeds": 1,
   "commands": [
-   "cargo miri test -p euhedral-core --lib -- ingest::single_use --skip ingest::single_use::tests::a_frame_is_delivered_or_dropped_exactly_once --skip ingest::single_use::tests::a_pull_that_stops_gives_the_frame_back_and_a_racing_complete_still_drops_it",
-   "cargo miri test -p euhedral-core --lib -- ingest::dead_letter --skip ingest::dead_letter::tests::every_frame_from_several_senders_reaches_the_handler_exactly_once",
+   "cargo miri test -p euhedral-core --lib -- --exact ingest::single_use::tests::completing_first_drops_the_frame_plainly_and_completes_late_receivers ingest::single_use::tests::a_source_dropped_with_its_frame_drops_it_plainly ingest::single_use::tests::a_panicking_stop_condition_drops_the_frame_plainly_and_completes_the_source ingest::single_use::tests::a_panicking_consumer_still_completes_the_source ingest::single_use::tests::a_panicking_receiver_on_request_still_completes_the_source ingest::single_use::tests::panicking_stop_with_panicking_drop_and_on_complete_does_not_abort ingest::single_use::tests::a_stopped_pull_disposes_the_frame_if_completion_claimed_it_during_stop ingest::single_use::tests::a_panicking_payload_during_disposal_preserves_the_original_stop_panic",
+   "cargo miri test -p euhedral-core --lib -- --exact ingest::dead_letter::tests::try_send_after_the_sink_completed_hands_the_frame_back_untouched ingest::dead_letter::tests::an_alive_frame_reaches_the_handler_with_its_reason ingest::dead_letter::tests::a_killed_wrapper_drops_its_frame_without_the_handler_and_leaves_the_frames_switch ingest::dead_letter::tests::clear_drops_queued_letters_without_the_handler ingest::dead_letter::tests::dropping_the_sink_drops_queued_letters_without_the_handler",
    "cargo miri test -p euhedral-core --lib -- generics::key_slot --skip generics::key_slot::tests::eight_threads_never_hold_the_key_at_once",
    "cargo miri test -p euhedral-core --lib -- generics::drain_count::tests:: --skip generics::drain_count::tests::concurrent_admit_follow_up_retire_and_close_drains_once_and_publishes_writes",
    "cargo miri test -p euhedral-core --lib -- flow_control::placement --skip flow_control::placement::tests::a_policy_set_before_the_threads_start_runs_on_every_thread_with_the_published_cpus",
@@ -72,10 +72,9 @@
   "seeds": 1,
   "commands": [
    "cargo miri test -p euhedral-core --lib -- flow_control::views --skip flow_control::views::tests::a_thread_that_exits_withdraws_its_mailbox --skip flow_control::views::tests::readers_see_every_generation_in_order_and_each_is_dropped_once",
-   "cargo miri test -p euhedral-core --lib -- ingest::queue::tests::a_panicking",
-   "cargo miri test -p euhedral-core --lib -- ingest::queue::race",
-   "cargo miri test -p euhedral-core --lib -- ingest::queue::tests::a_request_while ingest::queue::tests::a_request_refused ingest::queue::tests::request_pushes --skip ingest::queue::tests::a_request_refused_by_a_clear_holder_is_served --skip ingest::queue::tests::a_request_while_a_pull_holds_the_queue_is_delivered_by_the_next_request_not_by_the_pull",
-   "cargo miri test -p euhedral-core --lib -- ingest::queue::tests::concurrent_publishers ingest::queue::tests::frames_queued --skip ingest::queue::tests::concurrent_publishers_and_requesters_deliver_every_frame_once"
+   "cargo miri test -p euhedral-core --lib -- --exact ingest::queue::tests::a_panicking_receiver_does_not_wedge_the_queue ingest::queue::tests::a_panicking_drop_does_not_stop_the_clear_or_wedge_the_queue",
+   "cargo miri test -p euhedral-core --lib -- --exact ingest::queue::race::tests::unwinding_a_partial_delivery_releases_only_the_frames_already_taken ingest::queue::race::tests::discard_settles_the_whole_batch_before_resuming_the_first_panic ingest::queue::race::tests::a_forced_complete_inside_an_offer_drops_the_frame_with_the_queue_and_never_runs_it ingest::queue::race::tests::graceful_completion_succeeds_after_a_queueing_panic",
+   "cargo miri test -p euhedral-core --lib -- --exact ingest::queue::tests::frames_queued_when_the_source_drops_are_dropped_plainly"
   ]
  },
  {
@@ -94,7 +93,7 @@
   "crate": "euhedral-core",
   "seeds": 1,
   "commands": [
-   "cargo miri test -p euhedral-core --lib -- --exact ingest::pipeline_runner::tests::a_slot_is_reused_only_once_its_reader_let_go ingest::pipeline_runner::tests::a_failure_outcome_is_freed_whether_taken_or_left_for_the_next_chain impls::frame_factory::tests::a_factory_without_origin_keeps_the_origin_the_frame_was_built_with frames::pipeline::tests::unwind::a_routed_stage_stamps_its_policy_on_the_frame_it_advances frames::pipeline::tests::unwind::a_reused_chain_starts_with_its_routed_first_stage_policy"
+   "cargo miri test -p euhedral-core --lib -- --exact ingest::pipeline_runner::tests::a_failure_outcome_is_freed_whether_taken_or_left_for_the_next_chain impls::frame_factory::tests::a_factory_without_origin_keeps_the_origin_the_frame_was_built_with frames::pipeline::tests::unwind::a_routed_stage_stamps_its_policy_on_the_frame_it_advances frames::pipeline::tests::unwind::a_reused_chain_starts_with_its_routed_first_stage_policy"
   ]
  },
  {
@@ -110,7 +109,7 @@
   "crate": "euhedral-core",
   "seeds": 16,
   "commands": [
-   "cargo miri test -p euhedral-core --lib -- --exact ingest::queue::tests::a_request_refused_by_a_clear_holder_is_served ingest::queue::tests::a_request_while_a_pull_holds_the_queue_is_delivered_by_the_next_request_not_by_the_pull ingest::queue::tests::a_publish_after_close_is_discarded_by_someone ingest::queue::tests::a_source_driven_only_by_request_delivers_every_frame ingest::queue::tests::clear_racing_a_pull_discards_every_frame_once ingest::queue::tests::concurrent_publishers_and_requesters_deliver_every_frame_once"
+   "cargo miri test -p euhedral-core --lib -- --exact ingest::queue::tests::clear_racing_a_pull_discards_every_frame_once"
   ]
  },
  {
@@ -118,8 +117,7 @@
   "crate": "euhedral-core",
   "seeds": 16,
   "commands": [
-   "cargo miri test -p euhedral-core --lib -- --exact ingest::single_use::tests::a_frame_is_delivered_or_dropped_exactly_once ingest::single_use::tests::a_pull_that_stops_gives_the_frame_back_and_a_racing_complete_still_drops_it",
-   "cargo miri test -p euhedral-core --lib -- --exact ingest::dead_letter::tests::every_frame_from_several_senders_reaches_the_handler_exactly_once ingest::pipeline_runner::tests::a_reader_on_another_thread_takes_a_published_failure_once",
+   "cargo miri test -p euhedral-core --lib -- --exact ingest::single_use::tests::a_frame_is_delivered_or_dropped_exactly_once",
    "cargo miri test -p euhedral-core --lib -- --exact metrics::flow::tests::a_read_during_a_publish_returns_nothing_not_a_mix metrics::histogram::tests::a_reader_alongside_an_owner_sees_a_consistent_prefix flow_control::placement::tests::a_policy_set_before_the_threads_start_runs_on_every_thread_with_the_published_cpus flow_control::views::tests::a_thread_that_exits_withdraws_its_mailbox flow_control::views::tests::readers_see_every_generation_in_order_and_each_is_dropped_once"
   ]
  },

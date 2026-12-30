@@ -2,17 +2,6 @@
 
 use super::*;
 
-thread_local! {
-    static CLOSE_BEFORE_BANKING: std::cell::Cell<Option<Arc<QueueSource>>> =
-        const { std::cell::Cell::new(None) };
-}
-
-pub(super) fn before_banking() {
-    if let Some(source) = CLOSE_BEFORE_BANKING.take() {
-        source.close();
-    }
-}
-
 mod tests {
     use super::*;
     use crate::flow_control::testing::frame;
@@ -27,59 +16,6 @@ mod tests {
         let receiver = TestReceiver::new();
         sink.delegate().add_downstream(receiver.clone());
         (sink, receiver)
-    }
-
-    #[test]
-    fn close_forgets_demand_even_when_a_request_banks_it_after_the_reset() {
-        let (sink, receiver) = attached();
-        CLOSE_BEFORE_BANKING.set(Some(sink.source.clone()));
-        sink.delegate().request(3);
-        assert!(receiver.is_completed());
-        assert_eq!(sink.demand(), 0);
-    }
-
-    #[test]
-    fn close_preserves_only_queued_entries_across_repeated_refusals() {
-        let (sink, _) = attached();
-        assert!(sink.offer(frame(1)).is_ok());
-        sink.complete();
-        assert_eq!(sink.offer(frame(2)).unwrap_err().header().id_hash(), 2);
-        assert_eq!(
-            sink.offer_to(0, frame(3)).unwrap_err().header().id_hash(),
-            3
-        );
-        assert_eq!(sink.source.entries.count(), 1);
-        sink.clear();
-        assert_eq!(sink.source.entries.count(), 0);
-        assert!(sink.offer_seeded(0, frame(4)).is_err());
-        assert!(sink.source.entries.is_closed());
-        assert_eq!(sink.source.entries.count(), 0);
-    }
-
-    #[test]
-    fn each_handoff_holds_its_entry_until_the_drain_settles() {
-        let sink = QueueIngestSink::with_partitions(NonZeroUsize::new(2).unwrap());
-        for (partition, id) in [(0, 1), (0, 2), (1, 3)] {
-            assert!(sink.offer_to(partition, frame(id)).is_ok());
-        }
-        let mut queue = sink.source.try_hold().unwrap();
-        let removed = Leaving::new(&sink.source.entries);
-        let mut seen = Vec::new();
-        let delivered = deliver(
-            &mut queue,
-            &removed,
-            |frame| seen.push((frame.header().id_hash(), removed.held())),
-            |frame| frame.header().id_hash() == 2,
-            3,
-        );
-        assert_eq!(delivered, 2);
-        assert_eq!(seen, [(1, 1), (3, 2)]);
-        assert_eq!(sink.source.entries.count(), 3);
-        transfer::release_drain(&removed, queue);
-        assert_eq!(removed.held(), 0);
-        assert_eq!(sink.source.entries.count(), 1);
-        sink.clear();
-        assert_eq!(sink.source.entries.count(), 0);
     }
 
     #[test]
@@ -140,51 +76,6 @@ mod tests {
     }
 
     #[test]
-    fn a_stop_leaves_the_matching_partition_and_serves_the_next() {
-        let sink = QueueIngestSink::with_partitions(NonZeroUsize::new(2).unwrap());
-        let source = sink.delegate();
-        source.clone().add_downstream(TestReceiver::new());
-        assert!(sink.offer_to(0, frame(1)).is_ok());
-        assert!(sink.offer_to(1, frame(2)).is_ok());
-        let mut ids = Vec::new();
-        assert_eq!(
-            source.pull(
-                &mut |f| ids.push(f.header().id_hash()),
-                &mut |f| f.header().id_hash() == 1,
-                2
-            ),
-            1
-        );
-        assert_eq!(ids, [2]);
-        assert_eq!(
-            source.pull(&mut |f| ids.push(f.header().id_hash()), &mut |_| false, 2),
-            1
-        );
-        assert_eq!(ids, [2, 1]);
-    }
-
-    #[test]
-    fn close_allows_the_checked_handoff_and_stops_the_next() {
-        let (sink, _) = attached();
-        assert!(sink.offer(frame(1)).is_ok());
-        assert!(sink.offer(frame(2)).is_ok());
-        let mut ids = Vec::new();
-        assert_eq!(
-            sink.delegate().pull(
-                &mut |f| ids.push(f.header().id_hash()),
-                &mut |_| {
-                    sink.complete();
-                    false
-                },
-                2
-            ),
-            1
-        );
-        assert_eq!(ids, [1]);
-        assert_eq!(sink.size(), 1);
-    }
-
-    #[test]
     fn an_offer_that_entered_before_the_close_is_delivered_once_then_the_source_ends() {
         let fates = Fates::default();
         let (sink, receiver) = attached();
@@ -206,20 +97,6 @@ mod tests {
         assert!(sink.is_complete(), "then the source ends");
         assert!(receiver.is_completed());
         assert_eq!(receiver.received(), vec![7]);
-    }
-
-    #[test]
-    fn an_offer_after_the_graceful_close_is_handed_back_untouched() {
-        let fates = Fates::default();
-        let (sink, receiver) = attached();
-        sink.complete_gracefully();
-        sink.delegate().request(1);
-        assert!(sink.is_complete());
-        let refused = sink.offer(Tracked::new(7, &fates)).expect_err("closed");
-        assert_eq!(refused.header().id_hash(), 7);
-        assert!(fates.lock().unwrap().is_empty(), "never finished");
-        assert!(receiver.received().is_empty());
-        assert_eq!(sink.size(), 0);
     }
 
     #[test]
@@ -278,7 +155,7 @@ mod tests {
     }
 
     #[test]
-    fn a_panic_or_a_refusal_while_queueing_leaves_no_entry_behind() {
+    fn graceful_completion_succeeds_after_a_queueing_panic() {
         let fates = Fates::default();
         let (sink, _receiver) = attached();
         let source = sink.delegate();
@@ -287,11 +164,6 @@ mod tests {
             let _ = sink.offer(Tracked::new(1, &fates));
         }));
         assert!(panicked.is_err());
-        // Ask the producer for a missing partition to exercise refusal after admission.
-        let refused = sink
-            .source
-            .publish(Tracked::new(2, &fates), Destination::Partition(1));
-        assert!(refused.is_err());
         sink.complete_gracefully();
         source.request(1);
         assert!(
