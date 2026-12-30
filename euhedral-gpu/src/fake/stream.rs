@@ -32,7 +32,7 @@ pub struct FakeQueue {
 
 impl FakeQueue {
     /// Counts calls to the owning stream's [`Stream::quiesce`].
-    /// Fake work still advances only when the device is stepped.
+    /// The count saturates at `u64::MAX`. Fake work advances only on device steps.
     pub fn quiesce_count(&self) -> u64 {
         self.quiesce_count.load(Ordering::Relaxed)
     }
@@ -271,7 +271,11 @@ impl Stream for FakeStream {
     }
 
     fn quiesce(&mut self) {
-        self.queue.quiesce_count.fetch_add(1, Ordering::Relaxed);
+        // Only the owned stream writes its queue's count.
+        let count = self.queue.quiesce_count();
+        self.queue
+            .quiesce_count
+            .store(count.saturating_add(1), Ordering::Relaxed);
     }
 
     fn mark(&mut self) -> Result<Marker, GpuError> {
