@@ -521,12 +521,15 @@ impl ControlPlaneLattice {
         Ok(())
     }
 
-    /// Starts the lattice if needed, then feeds it from `source`.
+    /// Starts the lattice if needed, then attaches and registers `source`.
+    ///
+    /// Call from any thread, including a frame. This takes lifecycle locks.
+    /// Attaching to a running lattice does not rebalance it.
     pub fn add_upstream(
         &self,
         source: Arc<dyn LatticeSource>,
     ) -> Result<Arc<UpstreamInterceptor>, LatticeError> {
-        // Attaching a source is rebalance work, also when a frame does it.
+        // Source attachment takes lifecycle locks, even when a frame calls it.
         let _cold = HotScope::leave();
         log::trace!(target: &self.name, "adding an upstream");
         self.start()?;
