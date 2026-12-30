@@ -149,6 +149,7 @@ Compact index of RustEE changes, newest first. Scan [Breaking Changes](#breaking
 
 | Date | Crates | Label | Upgrade Impact | Summary | Details |
 |---|---|---|---|---|---|
+| 2026-12-30 | media | `fix` | Behavior | Report the packet picture before damaged extra pictures | [Details](docs/changelog/2026-12.md#report-the-packet-picture-before-damaged-extra-pictures-euhedral-media-2026-12-30) |
 | 2026-12-29 | ci, data-structures | `ci` | None | Measure Verus steps, split queue proofs and overlap the release audit with probes | [Details](docs/changelog/2026-12.md#measure-and-overlap-verus-ci-checks-ci-2026-12-29) |
 | 2026-12-29 | io | `perf` | Behavior | Reuse epoll completion storage and preserve pending outputs on unwind | [Details](docs/changelog/2026-12.md#reuse-epoll-completion-storage-and-preserve-pending-outputs-on-unwind-euhedral-io-2026-12-29) |
 | 2026-12-29 | graph | `fix` | Behavior | Finish a graph source close when delivery panics | [Details](docs/changelog/2026-12.md#finish-a-graph-source-close-when-delivery-panics-euhedral-graph-2026-12-29) |

@@ -122,6 +122,37 @@ struct PendingDecode {
     due_at: Instant,
 }
 
+struct DisplayOrder<T> {
+    ready: VecDeque<T>,
+    // A partial picture cannot use a display credit while its packet needs more input.
+    deferred: Vec<(usize, T)>,
+}
+
+impl<T> DisplayOrder<T> {
+    fn new() -> Self {
+        Self {
+            ready: VecDeque::with_capacity(8),
+            deferred: Vec::new(),
+        }
+    }
+
+    fn release(&mut self, first: usize) {
+        for (_, picture) in self.deferred.extract_if(.., |(tag, _)| *tag == first) {
+            self.ready.push_back(picture);
+        }
+    }
+
+    fn release_all(&mut self) {
+        self.ready
+            .extend(self.deferred.drain(..).map(|(_, picture)| picture));
+    }
+
+    fn clear(&mut self) {
+        self.ready.clear();
+        self.deferred.clear();
+    }
+}
+
 struct DisplayedPicture {
     decoder: Arc<DecoderHandle>,
     surface: c_int,
@@ -312,9 +343,10 @@ enum SurfaceState {
     Open,
     // Open with a picture built from part of a packet: it comes out as `Corrupt`.
     OpenPartial,
-    // Open with a partial further picture of the H.264 or HEVC packet with this pts: it comes out
-    // as `Corrupt` under that pts.
+    // A further picture whose packet can no longer produce a new `Picture`.
     OpenExtra(i64),
+    // Partial picture whose packet still has a whole picture waiting for display.
+    PartialExtra(i64, usize),
     // Open with one of several pictures of the H.264 or HEVC packet with this pts, tagged with the
     // surface of the packet's first picture. The first of them to be displayed is the packet's
     // `Picture`; the others then become `OpenExtra`. A tag is live on one packet only: the
@@ -344,7 +376,7 @@ struct CallbackState {
     decoder: Option<Arc<DecoderHandle>>,
     stream_format: Option<StreamFormat>,
     decoding: VecDeque<PendingDecode>,
-    displayed: VecDeque<DisplayedPicture>,
+    displayed: DisplayOrder<DisplayedPicture>,
     // Per decode surface: decoded into and not yet handed to display. A second field keeps its
     // frame's state; cleared by flush, a new decoder handle and the emitted end of stream.
     surface_states: Vec<SurfaceState>,
@@ -410,7 +442,7 @@ impl fmt::Debug for NvdecDecoder {
             .field("config", &self.state.config)
             .field("configured", &self.state.format.is_some())
             .field("decoding", &self.state.decoding.len())
-            .field("displayed", &self.state.displayed.len())
+            .field("displayed", &self.state.displayed.ready.len())
             .field("mapped", &self.mapped.len())
             .field("eos_received", &self.eos_received)
             .field("waiting_for_surface_slot", &self.waiting_for_surface_slot)
@@ -517,7 +549,7 @@ impl NvdecDecoder {
                 decoder: None,
                 stream_format: None,
                 decoding: VecDeque::with_capacity(config.max_queued_decodes + 1),
-                displayed: VecDeque::with_capacity(8),
+                displayed: DisplayOrder::new(),
                 surface_states: Vec::new(),
                 closing_partial: false,
                 parsing_packet: None,
@@ -620,7 +652,7 @@ impl NvdecDecoder {
             Some(fmt) => has_spare_surface_for(
                 fmt.surfaces,
                 fmt.min_surfaces,
-                self.state.displayed.len() as u32,
+                self.state.displayed.ready.len() as u32,
             ),
             None => true,
         }
@@ -722,14 +754,25 @@ impl NvdecDecoder {
                 .is_some_and(|state| *state != SurfaceState::Closed)
         };
         let displayed = |surface: c_int| {
-            self.state.displayed.iter().any(|picture| {
-                picture.surface == surface
-                    && self
-                        .state
-                        .decoder
-                        .as_ref()
-                        .is_some_and(|cur| Arc::ptr_eq(cur, &picture.decoder))
-            })
+            self.state
+                .displayed
+                .ready
+                .iter()
+                .chain(
+                    self.state
+                        .displayed
+                        .deferred
+                        .iter()
+                        .map(|(_, picture)| picture),
+                )
+                .any(|picture| {
+                    picture.surface == surface
+                        && self
+                            .state
+                            .decoder
+                            .as_ref()
+                            .is_some_and(|cur| Arc::ptr_eq(cur, &picture.decoder))
+                })
         };
         let uncounted_jobs = self
             .state
@@ -742,7 +785,8 @@ impl NvdecDecoder {
             .iter()
             .filter(|state| **state != SurfaceState::Closed)
             .count()
-            + self.state.displayed.len()
+            + self.state.displayed.ready.len()
+            + self.state.displayed.deferred.len()
             + uncounted_jobs
             + usize::from(self.pending_feed.is_some() || self.eos_after_feed)
     }
@@ -925,7 +969,7 @@ impl NvdecDecoder {
 
     fn emit_ready(&mut self, out: &mut Vec<DecodeOutput>) -> Result<(), MediaError> {
         self.waiting_for_surface_slot = false;
-        while let Some(head) = self.state.displayed.front() {
+        while let Some(head) = self.state.displayed.ready.front() {
             let head_decoder = Arc::clone(&head.decoder);
             let head_surface = head.surface;
             let head_pts = head.pts;
@@ -939,7 +983,7 @@ impl NvdecDecoder {
 
             // A job still decoding the surface stays queued, and `pending_decodes` counts it.
             if head_overwritten {
-                self.state.displayed.pop_front();
+                self.state.displayed.ready.pop_front();
                 out.push(DecodeOutput::Corrupt(Timestamp(head_pts)));
                 continue;
             }
@@ -960,7 +1004,7 @@ impl NvdecDecoder {
                     .retain(|entry| entry.surface != head_surface);
             }
             if status == CUVID_DECODE_STATUS_ERROR || status == CUVID_DECODE_STATUS_INVALID {
-                self.state.displayed.pop_front();
+                self.state.displayed.ready.pop_front();
                 out.push(DecodeOutput::Corrupt(Timestamp(head_pts)));
                 continue;
             }
@@ -990,7 +1034,7 @@ impl NvdecDecoder {
 
             match self.map_and_copy(&head_decoder, frame_meta, &mut surface)? {
                 Some(marker) => {
-                    self.state.displayed.pop_front();
+                    self.state.displayed.ready.pop_front();
                     out.push(DecodeOutput::Picture(DecodedPicture {
                         pts: Timestamp(head_pts),
                         surface,
@@ -1272,7 +1316,7 @@ impl NvdecDecoder {
             .map_or(SurfaceState::Closed, |state| {
                 std::mem::replace(state, SurfaceState::Closed)
             });
-        st.displayed.push_back(DisplayedPicture {
+        st.displayed.ready.push_back(DisplayedPicture {
             decoder,
             surface: surface.unwrap_or(-1),
             pts,
@@ -1522,7 +1566,7 @@ impl VideoDecoder for NvdecDecoder {
             decoder: None,
             stream_format: None,
             decoding: VecDeque::with_capacity(self.state.config.max_queued_decodes + 1),
-            displayed: VecDeque::with_capacity(8),
+            displayed: DisplayOrder::new(),
             surface_states: Vec::new(),
             closing_partial: false,
             parsing_packet: None,
@@ -1592,7 +1636,7 @@ impl VideoDecoder for NvdecDecoder {
             _ => false,
         };
 
-        let emit_ready = if let Some(head) = self.state.displayed.front() {
+        let emit_ready = if let Some(head) = self.state.displayed.ready.front() {
             if head.overwritten {
                 true
             } else {
@@ -1621,7 +1665,7 @@ impl VideoDecoder for NvdecDecoder {
             && self.eos_sent
             && !self.eos_emitted
             && self.pending_feed.is_none()
-            && self.state.displayed.is_empty()
+            && self.state.displayed.ready.is_empty()
             && self.state.decoding.is_empty();
 
         DecodeProbe {
@@ -1632,11 +1676,10 @@ impl VideoDecoder for NvdecDecoder {
 
     /// An error after a picture was submitted for decode is not a refusal: the packet is accepted
     /// and its pts comes out once, as `Picture` or `Corrupt`. An H.264 or HEVC packet holding
-    /// several pictures gives the first of them to be displayed as `Picture`, then one `Corrupt`
-    /// for each further picture, all under the packet's pts, whatever the decode order; a further
-    /// picture that was itself damaged can come out before the `Picture`, and when the picture
-    /// that comes out first is damaged (its decode failed, or its surface was decoded over while
-    /// it was queued) the packet gives no `Picture`. The two fields of one H.264 frame are one
+    /// several pictures reports its first whole picture in display order before any
+    /// `Corrupt` for that packet, including a partial picture from error recovery. If that
+    /// whole picture fails to decode or is overwritten before output, the packet gives
+    /// only `Corrupt`. The two fields of one H.264 frame are one
     /// picture; HEVC codes each field as a picture of its own. An AV1 or VP9 packet that shows
     /// several frames gives the first, then one `Corrupt` under its pts for each further one. A
     /// VP9 packet that shows an earlier frame again gives that frame under its pts, or `Corrupt`
@@ -1686,7 +1729,7 @@ impl VideoDecoder for NvdecDecoder {
         }
 
         let decodes_before = self.state.decodes_submitted;
-        let displayed_before = self.state.displayed.len();
+        let displayed_before = self.state.displayed.ready.len();
         let payload_len = if use_scratch {
             self.framing_scratch.len()
         } else {
@@ -1782,7 +1825,7 @@ impl VideoDecoder for NvdecDecoder {
             if shows_in_parse {
                 // Once a hidden frame is decoded, the VP9 parser labels each shown frame with an
                 // earlier packet's timestamp. A packet shows one frame: any further one is damaged.
-                let shown_here = self.state.displayed.iter_mut().skip(displayed_before);
+                let shown_here = self.state.displayed.ready.iter_mut().skip(displayed_before);
                 for (index, shown) in shown_here.enumerate() {
                     if vp9 || index > 0 {
                         shown.pts = pts;
@@ -1797,6 +1840,7 @@ impl VideoDecoder for NvdecDecoder {
                 && !self
                     .state
                     .displayed
+                    .ready
                     .iter()
                     .skip(displayed_before)
                     .any(|d| d.pts == packet.pts.ticks())
@@ -1864,6 +1908,9 @@ impl VideoDecoder for NvdecDecoder {
             return fed.and_then(|()| self.check_alive());
         }
         self.retire_decodes()?;
+        if self.eos_sent {
+            self.state.displayed.release_all();
+        }
         self.emit_ready(out)?;
         fed?;
 
@@ -1871,7 +1918,7 @@ impl VideoDecoder for NvdecDecoder {
             && self.eos_sent
             && !self.eos_emitted
             && self.pending_feed.is_none()
-            && self.state.displayed.is_empty()
+            && self.state.displayed.ready.is_empty()
             && self.state.decoding.is_empty()
         {
             self.eos_emitted = true;
@@ -2158,6 +2205,7 @@ unsafe extern "system" fn decode_callback(
         decoder.decodes.fetch_add(1, Ordering::Relaxed);
         // A VP9 frame can be shown again, so several waiting pictures may hold the surface.
         st.displayed
+            .ready
             .iter_mut()
             .filter(|d| Arc::ptr_eq(&d.decoder, &decoder) && d.surface == surface)
             .for_each(|d| d.overwritten = true);
@@ -2178,48 +2226,71 @@ unsafe extern "system" fn decode_callback(
             due_at,
         });
         st.decodes_submitted += 1;
-        if let Ok(slot) = usize::try_from(surface) {
-            if st.surface_states.len() <= slot {
-                st.surface_states.resize(slot + 1, SurfaceState::Closed);
-            }
-            // A new picture into the surface replaces whatever it held; the second field of a
-            // frame keeps the frame's state.
-            let previous = st.surface_states[slot];
-            let kept = second_field && previous != SurfaceState::Closed;
-            let next = if st.closing_partial {
-                // A partial further picture of a packet is reported under the packet's pts.
-                match st.parsing_packet {
-                    Some(packet) if packet.pictures > 0 => SurfaceState::OpenExtra(packet.pts),
-                    _ => SurfaceState::OpenPartial,
-                }
-            } else if kept {
-                previous
-            } else {
-                match st.parsing_packet.as_mut() {
-                    Some(packet) if !second_field => {
-                        packet.pictures += 1;
-                        let (pts, pictures) = (packet.pts, packet.pictures);
-                        if pictures == 1 {
-                            packet.first_surface = Some(surface);
-                            SurfaceState::Open
-                        } else {
-                            let first = packet.first_surface;
-                            join_multi_picture(&mut st.surface_states, pts, first, surface)
-                        }
-                    }
-                    _ => SurfaceState::Open,
-                }
-            };
-            if let SurfaceState::OpenMulti(pts, first) = previous
-                && first == slot
-                && next != previous
-            {
-                demote_multi_pictures(&mut st.surface_states, pts, first);
-            }
-            st.surface_states[slot] = next;
-        }
+        decode_surface(
+            &mut st.surface_states,
+            &mut st.displayed,
+            &mut st.parsing_packet,
+            surface,
+            second_field,
+            st.closing_partial,
+        );
         1
     })
+}
+
+fn decode_surface<T>(
+    states: &mut Vec<SurfaceState>,
+    display: &mut DisplayOrder<T>,
+    packet: &mut Option<ParsingPacket>,
+    surface: c_int,
+    second_field: bool,
+    closing_partial: bool,
+) {
+    let Ok(slot) = usize::try_from(surface) else {
+        return;
+    };
+    if states.len() <= slot {
+        states.resize(slot + 1, SurfaceState::Closed);
+    }
+    let previous = states[slot];
+    let kept = second_field && previous != SurfaceState::Closed;
+    let next = if closing_partial {
+        // A partial further picture of a packet is reported under the packet's pts.
+        match *packet {
+            Some(packet) if packet.pictures > 0 => {
+                match join_multi_picture(states, packet.pts, packet.first_surface, surface) {
+                    SurfaceState::OpenMulti(pts, first) => SurfaceState::PartialExtra(pts, first),
+                    other => other,
+                }
+            }
+            _ => SurfaceState::OpenPartial,
+        }
+    } else if kept {
+        previous
+    } else {
+        match packet.as_mut() {
+            Some(packet) if !second_field => {
+                packet.pictures += 1;
+                let (pts, pictures) = (packet.pts, packet.pictures);
+                if pictures == 1 {
+                    packet.first_surface = Some(surface);
+                    SurfaceState::Open
+                } else {
+                    let first = packet.first_surface;
+                    join_multi_picture(states, pts, first, surface)
+                }
+            }
+            _ => SurfaceState::Open,
+        }
+    };
+    if let SurfaceState::OpenMulti(pts, first) = previous
+        && first == slot
+        && next != previous
+    {
+        demote_multi_pictures(states, pts, first);
+        display.release(first);
+    }
+    states[slot] = next;
 }
 
 /// The state of a further picture of the packet with `pts` whose first picture is in
@@ -2249,7 +2320,8 @@ fn join_multi_picture(
 /// them was displayed, or the surface of the packet's first picture was decoded over.
 fn demote_multi_pictures(states: &mut [SurfaceState], pts: i64, first: usize) {
     for state in states {
-        if matches!(*state, SurfaceState::OpenMulti(_, tag) if tag == first) {
+        if matches!(*state, SurfaceState::OpenMulti(_, tag) | SurfaceState::PartialExtra(_, tag) if tag == first)
+        {
             *state = SurfaceState::OpenExtra(pts);
         }
     }
@@ -2288,6 +2360,39 @@ fn update_vp9_slots(slots: &mut [Option<c_int>; 8], surface: c_int, header: Opti
     }
 }
 
+fn display_surface<T>(
+    states: &mut [SurfaceState],
+    display: &mut DisplayOrder<T>,
+    surface: c_int,
+    timestamp: i64,
+    picture: impl FnOnce(i64, bool) -> T,
+) {
+    let surface_state = usize::try_from(surface)
+        .ok()
+        .and_then(|slot| states.get_mut(slot))
+        .map_or(SurfaceState::Closed, |state| {
+            std::mem::replace(state, SurfaceState::Closed)
+        });
+    // The parser invents a timestamp for a further picture of a packet.
+    let (pts, overwritten) = match surface_state {
+        SurfaceState::OpenPartial => (timestamp, true),
+        SurfaceState::OpenExtra(pts) => (pts, true),
+        SurfaceState::PartialExtra(pts, first) => {
+            display.deferred.push((first, picture(pts, true)));
+            return;
+        }
+        SurfaceState::OpenMulti(pts, first) => {
+            demote_multi_pictures(states, pts, first);
+            display.ready.push_back(picture(pts, false));
+            display.release(first);
+            return;
+        }
+        SurfaceState::Closed | SurfaceState::Open => (timestamp, false),
+    };
+
+    display.ready.push_back(picture(pts, overwritten));
+}
+
 #[allow(unsafe_code)]
 unsafe extern "system" fn display_callback(
     user: *mut c_void,
@@ -2305,34 +2410,24 @@ unsafe extern "system" fn display_callback(
         };
         // SAFETY: the parser passes a valid `CUVIDPARSERDISPINFO` pointer for the callback.
         let disp = unsafe { &*info };
-        let surface_state = usize::try_from(disp.picture_index)
-            .ok()
-            .and_then(|slot| st.surface_states.get_mut(slot))
-            .map_or(SurfaceState::Closed, |state| {
-                std::mem::replace(state, SurfaceState::Closed)
-            });
-        // The parser invents a timestamp for a further picture of a packet.
-        let (pts, overwritten) = match surface_state {
-            SurfaceState::OpenPartial => (disp.timestamp, true),
-            SurfaceState::OpenExtra(pts) => (pts, true),
-            SurfaceState::OpenMulti(pts, first) => {
-                demote_multi_pictures(&mut st.surface_states, pts, first);
-                (pts, false)
-            }
-            SurfaceState::Closed | SurfaceState::Open => (disp.timestamp, false),
-        };
-        st.displayed.push_back(DisplayedPicture {
-            decoder,
-            surface: disp.picture_index,
-            pts,
-            width: stream_fmt.width,
-            height: stream_fmt.height,
-            bytes_per_sample: stream_fmt.bytes_per_sample,
-            chroma_format: stream_fmt.chroma_format,
-            progressive: disp.progressive_frame != 0,
-            top_field_first: disp.top_field_first != 0,
-            overwritten,
-        });
+        display_surface(
+            &mut st.surface_states,
+            &mut st.displayed,
+            disp.picture_index,
+            disp.timestamp,
+            |pts, overwritten| DisplayedPicture {
+                decoder,
+                surface: disp.picture_index,
+                pts,
+                width: stream_fmt.width,
+                height: stream_fmt.height,
+                bytes_per_sample: stream_fmt.bytes_per_sample,
+                chroma_format: stream_fmt.chroma_format,
+                progressive: disp.progressive_frame != 0,
+                top_field_first: disp.top_field_first != 0,
+                overwritten,
+            },
+        );
         1
     })
 }
@@ -2437,6 +2532,7 @@ fn on_sequence(st: &mut CallbackState, fmt: &CuVideoFormat) -> Result<u32, Media
         st.stream_format = None;
         st.decoding.clear();
         st.surface_states.clear();
+        st.displayed.release_all();
     }
 
     let caps = query_decoder_caps(

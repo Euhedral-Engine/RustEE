@@ -1,4 +1,4 @@
-//! Unit tests for pure `NvdecDecoder` geometry, display-rect validation, and spare-surface logic.
+//! Unit tests for NVDEC geometry, surface capacity and packet output ordering.
 //!
 //! Runs without opening a GPU or loading `libnvcuvid`.
 
@@ -382,4 +382,115 @@ fn build_plane_copy_plans_copies_full_height_chroma_for_422() {
     assert_eq!(plans[1].rows, 48);
     assert_eq!(plans[1].dst_ptr, 0x10_0000 + 512 * 48);
     assert_eq!(plans[1].row_bytes, 128);
+}
+
+mod packet_damage {
+    use super::super::{
+        DisplayOrder, ParsingPacket, SurfaceState, decode_surface, display_surface,
+    };
+
+    struct Stream {
+        states: Vec<SurfaceState>,
+        output: DisplayOrder<(i64, bool)>,
+    }
+
+    impl Stream {
+        fn new() -> Self {
+            Self {
+                states: Vec::new(),
+                output: DisplayOrder::new(),
+            }
+        }
+
+        fn parse(&mut self, pts: i64, whole: &[i32], partial: Option<i32>) {
+            let mut packet = Some(ParsingPacket {
+                pts,
+                pictures: 0,
+                first_surface: None,
+            });
+            for &slot in whole.iter().chain(partial.iter()) {
+                decode_surface(
+                    &mut self.states,
+                    &mut self.output,
+                    &mut packet,
+                    slot,
+                    false,
+                    Some(slot) == partial,
+                );
+            }
+        }
+
+        fn display(&mut self, slot: i32, timestamp: i64) {
+            display_surface(
+                &mut self.states,
+                &mut self.output,
+                slot,
+                timestamp,
+                |pts, corrupt| (pts, corrupt),
+            );
+        }
+    }
+
+    #[test]
+    fn picture_precedes_early_damage_across_interleaved_packets() {
+        let mut stream = Stream::new();
+        stream.parse(10, &[0, 1], Some(2));
+        stream.display(2, 99);
+        stream.parse(20, &[3], None);
+        stream.display(3, 20);
+        stream.display(1, 98);
+        stream.display(0, 10);
+        assert_eq!(
+            stream.output.ready,
+            [(20, false), (10, false), (10, true), (10, true)]
+        );
+    }
+
+    #[test]
+    fn packets_sharing_a_timestamp_release_only_their_own_damage() {
+        let mut stream = Stream::new();
+        stream.parse(10, &[0], Some(1));
+        stream.parse(10, &[2], Some(3));
+        stream.display(1, 99);
+        stream.display(2, 10);
+        assert_eq!(stream.output.ready, [(10, false)]);
+        stream.display(3, 99);
+        stream.display(0, 10);
+        assert_eq!(
+            stream.output.ready,
+            [(10, false), (10, true), (10, false), (10, true)]
+        );
+    }
+
+    #[test]
+    fn partial_picture_alone_reports_damage_immediately() {
+        let mut stream = Stream::new();
+        stream.parse(10, &[], Some(0));
+        stream.display(0, 10);
+        assert_eq!(stream.output.ready, [(10, true)]);
+    }
+
+    #[test]
+    fn replacing_the_last_candidate_releases_damage_before_surface_reuse() {
+        let mut stream = Stream::new();
+        stream.parse(10, &[0], Some(1));
+        stream.display(1, 99);
+        assert!(stream.output.ready.is_empty());
+        stream.parse(20, &[0], None);
+        assert_eq!(stream.output.ready, [(10, true)]);
+        stream.display(0, 20);
+        assert_eq!(stream.output.ready, [(10, true), (20, false)]);
+    }
+
+    #[test]
+    fn drain_reports_damage_for_unshown_packets_and_flush_discards_it() {
+        let mut stream = Stream::new();
+        stream.parse(10, &[0], Some(1));
+        stream.display(1, 99);
+        stream.output.clear();
+        stream.parse(20, &[2], Some(3));
+        stream.display(3, 99);
+        stream.output.release_all();
+        assert_eq!(stream.output.ready, [(20, true)]);
+    }
 }
