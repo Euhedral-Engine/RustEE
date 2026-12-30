@@ -3,6 +3,7 @@ use crate::flow_control::testing::{LifecycleCounts, LifecycleFrame, TestReceiver
 use crate::frames::{Failure, FrameHeader};
 use crate::generics::LatticeTerminal;
 use std::sync::Mutex;
+use std::sync::atomic::AtomicBool;
 
 #[test]
 fn a_request_pushes_the_frame_once_and_completes() {
@@ -300,4 +301,49 @@ fn panicking_stop_with_panicking_drop_and_on_complete_does_not_abort() {
     assert!(dropped.load(Ordering::Acquire));
     assert!(source.is_complete());
     assert!(receiver.completed.load(Ordering::Acquire));
+}
+
+#[test]
+fn completion_notifies_the_receiver_with_the_frame_unavailable() {
+    struct Reentrant {
+        source: Weak<SingleUseSource>,
+        observed_closed: AtomicBool,
+    }
+
+    impl LatticeTerminal for Reentrant {
+        fn add_upstream(&self, _upstream: Arc<dyn LatticeSource>) {}
+    }
+
+    impl LatticeReceiver for Reentrant {
+        fn push(&self, _: FrameBox) {}
+        fn on_error(&self, _: Failure) {}
+        fn on_complete(&self) {
+            let source = self.source.upgrade().unwrap();
+            if source.is_complete() && source.pull(&mut |_| {}, &mut |_| false, 1) == 0 {
+                self.observed_closed.store(true, Ordering::Relaxed);
+            }
+        }
+    }
+
+    let source = SingleUseSource::wrap(frame(7));
+    let receiver = Arc::new(Reentrant {
+        source: Arc::downgrade(&source),
+        observed_closed: AtomicBool::new(false),
+    });
+    source.clone().add_downstream(receiver.clone());
+    source.complete();
+    assert!(receiver.observed_closed.load(Ordering::Relaxed));
+}
+
+#[test]
+fn a_stopped_pull_disposes_the_frame_if_completion_claimed_it_during_stop() {
+    let counts = Arc::new(LifecycleCounts::default());
+    let source = SingleUseSource::wrap(LifecycleFrame::new(5, &counts));
+    let mut stop = |_: &FrameBox| {
+        source.complete();
+        true
+    };
+    assert_eq!(source.pull(&mut |_| unreachable!(), &mut stop, 1), 0);
+    counts.assert_plainly_dropped(1);
+    assert_eq!(source.pull(&mut |_| unreachable!(), &mut |_| false, 1), 0);
 }
