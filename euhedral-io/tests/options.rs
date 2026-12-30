@@ -817,3 +817,62 @@ mod linux_wiring {
         assert_eq!(pos.pending(), 0);
     }
 }
+
+#[test]
+fn udp_bind_applies_broadcast_options_and_refuses_duplicate_default_bind() {
+    use euhedral_io::UdpSocketOptions;
+    use std::net::UdpSocket;
+
+    let io = AsyncIo::open_with_options(AsyncIoOptions {
+        positional_io: true,
+        windows_ioring: false,
+        ..AsyncIoOptions::default()
+    })
+    .unwrap();
+    let address = "127.0.0.1:0".parse().unwrap();
+    let (socket, _) = io
+        .udp_socket_bind(address, UdpSocketOptions::default())
+        .unwrap();
+    let socket = UdpSocket::from(socket);
+    assert!(!socket.broadcast().unwrap());
+    let error = io
+        .udp_socket_bind(socket.local_addr().unwrap(), UdpSocketOptions::default())
+        .unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::AddrInUse);
+    assert_eq!(io.pending(), 0);
+
+    let (socket, _) = io
+        .udp_socket_bind(
+            address,
+            UdpSocketOptions {
+                broadcast: true,
+                ..UdpSocketOptions::default()
+            },
+        )
+        .unwrap();
+    assert!(UdpSocket::from(socket).broadcast().unwrap());
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+#[test]
+fn udp_bind_reuses_an_address_when_both_sockets_opt_in() {
+    use euhedral_io::UdpSocketOptions;
+    use std::net::UdpSocket;
+
+    let io = AsyncIo::open_with_options(AsyncIoOptions {
+        positional_io: true,
+        ..AsyncIoOptions::default()
+    })
+    .unwrap();
+    let options = UdpSocketOptions {
+        reuse_addr: true,
+        ..UdpSocketOptions::default()
+    };
+    let (first, _) = io
+        .udp_socket_bind("127.0.0.1:0".parse().unwrap(), options)
+        .unwrap();
+    let first = UdpSocket::from(first);
+    let address = first.local_addr().unwrap();
+    let (second, _) = io.udp_socket_bind(address, options).unwrap();
+    assert_eq!(UdpSocket::from(second).local_addr().unwrap(), address);
+}
