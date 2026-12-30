@@ -45,7 +45,7 @@ fn defaults_match_documented_constants_and_round_trip_through_options() {
     let io = AsyncIo::open().expect("open with default options");
     let opts = io.options();
     assert!(opts.windows_ioring);
-    assert!(!opts.positional_io);
+    assert_eq!(opts.positional_io, cfg!(target_os = "android"));
     assert_eq!(opts.read_piece, DEFAULT_PIECE);
     assert_eq!(opts.send_piece, DEFAULT_PIECE);
     assert_eq!(opts.write_piece, DEFAULT_PIECE);
