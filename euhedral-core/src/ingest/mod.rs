@@ -1,4 +1,3 @@
-// verus: proven
 //! Sources that feed frames into a [`ControlPlaneLattice`](crate::control_plane::ControlPlaneLattice):
 //! hand an [`IngestSink`]'s [`delegate`](IngestSink::delegate) to
 //! [`add_upstream`](crate::control_plane::ControlPlaneLattice::add_upstream).
@@ -18,9 +17,6 @@ pub mod dead_letter;
 pub mod pipeline_runner;
 pub mod queue;
 pub mod single_use;
-
-#[cfg(verus_keep_ghost)]
-mod verus;
 
 pub use array::ArrayIngestSink;
 pub use dead_letter::{DeadLetterHandle, DeadLetterReason, give_up};

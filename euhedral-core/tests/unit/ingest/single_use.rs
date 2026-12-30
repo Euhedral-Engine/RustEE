@@ -3,7 +3,7 @@ use crate::flow_control::testing::{LifecycleCounts, LifecycleFrame, TestReceiver
 use crate::frames::{Failure, FrameHeader};
 use crate::generics::LatticeTerminal;
 use std::sync::Mutex;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 #[test]
 fn a_request_pushes_the_frame_once_and_completes() {

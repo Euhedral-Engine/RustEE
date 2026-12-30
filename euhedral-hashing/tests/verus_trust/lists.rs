@@ -21,6 +21,10 @@ pub(super) const COMMITTED: &[(&str, &str)] = &[
     ),
     ("euhedral-hashing", include_str!("../../verus-files.toml")),
     (
+        "euhedral-ingest-proofs",
+        include_str!("../../../euhedral-ingest-proofs/verus-files.toml"),
+    ),
+    (
         "euhedral-weak-memory",
         include_str!("../../../euhedral-weak-memory/verus-files.toml"),
     ),
