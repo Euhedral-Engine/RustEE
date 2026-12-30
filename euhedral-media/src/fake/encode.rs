@@ -127,17 +127,19 @@ impl BitstreamLocker for FakeBitstreamLocker {
         let Some(_reader) = buffer.reader.try_claim() else {
             return Err(MediaError::Busy);
         };
-        // Keep the frame published on refusal, even if the encoder is flushing.
-        if !buffer.pending.is_empty_seq_cst()
-            && let Some(error) = buffer.lock_error.take()
-        {
+        let no_pending_frame = || {
+            MediaError::InvalidConfig(format!(
+                "bitstream buffer {buffer_index} has no pending frame"
+            ))
+        };
+        // A publisher may already own an empty slot and publish after this read.
+        if buffer.pending.is_empty_seq_cst() {
+            return Err(no_pending_frame());
+        }
+        if let Some(error) = buffer.lock_error.take() {
             return Err(error);
         }
-        let Some(slot) = buffer.pending.take() else {
-            return Err(MediaError::InvalidConfig(format!(
-                "bitstream buffer {buffer_index} has no pending frame"
-            )));
-        };
+        let slot = buffer.pending.take().ok_or_else(no_pending_frame)?;
         receive(&slot.payload);
         Ok(LockedFrame {
             wait: slot.lock_wait,
