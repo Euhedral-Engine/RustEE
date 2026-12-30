@@ -153,18 +153,16 @@ impl<T> Slot<T> {
             return 0;
         }
         let (held, access, _) = self.take(false);
-        match held {
-            None => 0,
-            Some(frame) => {
-                let (frame, stopped) = test(frame);
-                if stopped {
-                    self.restore(frame, access);
-                    return 0;
-                }
-                deliver(frame);
-                1
-            },
+        if held.is_none() {
+            return 0;
         }
+        let (frame, stopped) = test(held.unwrap());
+        if stopped {
+            self.restore(frame, access);
+            return 0;
+        }
+        deliver(frame);
+        1
     }
 
     #[inline(always)]
@@ -184,16 +182,16 @@ impl<T> Slot<T> {
         if demand == 0 {
             return false;
         }
-        match receiver() {
-            None => false,
-            Some(target) => match self.take(false).0 {
-                None => false,
-                Some(frame) => {
-                    send(target, frame);
-                    true
-                },
-            },
+        let target = receiver();
+        if target.is_none() {
+            return false;
         }
+        let held = self.take(false).0;
+        if held.is_none() {
+            return false;
+        }
+        send(target.unwrap(), held.unwrap());
+        true
     }
 
     #[inline(always)]
