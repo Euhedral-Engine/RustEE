@@ -13,6 +13,8 @@ rust_lint_config(
         "feature": [],
         "loom": [],
         "test": [],
+        "verus_keep_ghost": [],
+        "verus_keep_ghost_body": [],
     },
 )
 
@@ -123,7 +125,9 @@ rust_library(
         "//euhedral-data-structures:euhedral_data_structures",
         "//euhedral-hardware-utils:euhedral_hardware_utils",
         "//euhedral-hashing:euhedral_hashing",
+        "//euhedral-weak-memory:euhedral_weak_memory",
         "@crates//:log",
+        "@crates//:vstd",
     ],
     edition = "2024",
     lint_config = ":lints",
@@ -189,8 +193,10 @@ rust_test(
         "//euhedral-data-structures:euhedral_data_structures",
         "//euhedral-hardware-utils:euhedral_hardware_utils",
         "//euhedral-hashing:euhedral_hashing",
+        "//euhedral-weak-memory:euhedral_weak_memory",
         ":euhedral_core",
         "@crates//:log",
+        "@crates//:vstd",
     ],
     edition = "2024",
     lint_config = ":lints",
@@ -228,8 +234,10 @@ rust_test(
         "//euhedral-data-structures:euhedral_data_structures",
         "//euhedral-hardware-utils:euhedral_hardware_utils",
         "//euhedral-hashing:euhedral_hashing",
+        "//euhedral-weak-memory:euhedral_weak_memory",
         ":euhedral_core",
         "@crates//:log",
+        "@crates//:vstd",
     ],
     edition = "2024",
     lint_config = ":lints",
@@ -271,8 +279,10 @@ rust_test(
         "//euhedral-data-structures:euhedral_data_structures",
         "//euhedral-hardware-utils:euhedral_hardware_utils",
         "//euhedral-hashing:euhedral_hashing",
+        "//euhedral-weak-memory:euhedral_weak_memory",
         ":euhedral_core",
         "@crates//:log",
+        "@crates//:vstd",
     ],
     edition = "2024",
     lint_config = ":lints",
@@ -311,8 +321,10 @@ rust_test(
         "//euhedral-data-structures:euhedral_data_structures",
         "//euhedral-hardware-utils:euhedral_hardware_utils",
         "//euhedral-hashing:euhedral_hashing",
+        "//euhedral-weak-memory:euhedral_weak_memory",
         ":euhedral_core",
         "@crates//:log",
+        "@crates//:vstd",
     ],
     edition = "2024",
     lint_config = ":lints",
@@ -350,8 +362,10 @@ rust_test(
         "//euhedral-data-structures:euhedral_data_structures",
         "//euhedral-hardware-utils:euhedral_hardware_utils",
         "//euhedral-hashing:euhedral_hashing",
+        "//euhedral-weak-memory:euhedral_weak_memory",
         ":euhedral_core",
         "@crates//:log",
+        "@crates//:vstd",
     ],
     edition = "2024",
     lint_config = ":lints",
@@ -389,8 +403,10 @@ rust_test(
         "//euhedral-data-structures:euhedral_data_structures",
         "//euhedral-hardware-utils:euhedral_hardware_utils",
         "//euhedral-hashing:euhedral_hashing",
+        "//euhedral-weak-memory:euhedral_weak_memory",
         ":euhedral_core",
         "@crates//:log",
+        "@crates//:vstd",
     ],
     edition = "2024",
     lint_config = ":lints",
@@ -428,8 +444,10 @@ rust_test(
         "//euhedral-data-structures:euhedral_data_structures",
         "//euhedral-hardware-utils:euhedral_hardware_utils",
         "//euhedral-hashing:euhedral_hashing",
+        "//euhedral-weak-memory:euhedral_weak_memory",
         ":euhedral_core",
         "@crates//:log",
+        "@crates//:vstd",
     ],
     edition = "2024",
     lint_config = ":lints",
@@ -467,8 +485,10 @@ rust_test(
         "//euhedral-data-structures:euhedral_data_structures",
         "//euhedral-hardware-utils:euhedral_hardware_utils",
         "//euhedral-hashing:euhedral_hashing",
+        "//euhedral-weak-memory:euhedral_weak_memory",
         ":euhedral_core",
         "@crates//:log",
+        "@crates//:vstd",
     ],
     edition = "2024",
     lint_config = ":lints",
@@ -484,3 +504,33 @@ rust_test(
     ),
     version = "0.1.0",
 )
+
+# Named by a `#[path]` in another package.
+exports_files(["src/ingest/array/batch.rs"], visibility = [
+    "//:__pkg__",
+    "//euhedral-ingest-proofs:__pkg__",
+])
+
+# Named by a `#[path]` in another package.
+exports_files(["src/ingest/dead_letter/dispatch.rs"], visibility = [
+    "//:__pkg__",
+    "//euhedral-ingest-proofs:__pkg__",
+])
+
+# Named by a `#[path]` in another package.
+exports_files(["src/ingest/single_use/access.rs"], visibility = [
+    "//:__pkg__",
+    "//euhedral-ingest-proofs:__pkg__",
+])
+
+# Named by a `#[path]` in another package.
+exports_files(["src/ingest/single_use/slot.rs"], visibility = [
+    "//:__pkg__",
+    "//euhedral-ingest-proofs:__pkg__",
+])
+
+# Named by a `#[path]` in another package.
+exports_files(["verus-files.toml"], visibility = [
+    "//:__pkg__",
+    "//euhedral-hashing:__pkg__",
+])

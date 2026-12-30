@@ -4,6 +4,8 @@ The RustEE runtime: frames, the lattice that runs them, and the sources that fee
 
 `euhedral-graph`, `euhedral-io`, `euhedral-memory`, `euhedral-gpu` and `euhedral-benchmarks` build on it, and so do applications.
 
+See [Core proofs](PROOFS.md) for ingest guarantees and their boundaries.
+
 ## How work moves
 
 A **frame** is a unit of work, like a kernel. A **`LatticeSource`** is a programmable stream of
@@ -164,8 +166,10 @@ The ingest sinks, all ready-made `LatticeSource`s:
 
 - **`QueueIngestSink`**: a partitioned queue any thread offers frames to (`offer`, `offer_seeded`,
   `offer_to`); frames of one partition are delivered in order. An out-of-range `offer_to`
-  returns the original frame. `complete_gracefully` completes it
-  once the lattice has drained it; `complete` stops it at once and leaves what is queued. `clear` drops the queued frames plainly.
+  returns the original frame. A pull stops only the partition whose front matches the stop
+  predicate and can continue in other partitions. `complete_gracefully` completes the sink once
+  the lattice has drained it. `complete` leaves queued frames in place and clears public demand.
+  A handoff that passed its completion check can finish. `clear` drops queued frames plainly.
 - **`ArrayIngestSink`**: a fixed batch, delivered in order, complete once its last frame is taken.
 - **`SingleUseSource`**: one frame.
 - **`PipelineRunner`**: runs typed `PipelineFrame` chains (below). `run_on` and `submit_on`

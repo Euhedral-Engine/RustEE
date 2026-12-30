@@ -12,10 +12,18 @@ pub(super) const FILE_LIST: &str = "verus-files.toml";
 /// files in the active checkout even when a different checkout built the test.
 pub(super) const COMMITTED: &[(&str, &str)] = &[
     (
+        "euhedral-core",
+        include_str!("../../../euhedral-core/verus-files.toml"),
+    ),
+    (
         "euhedral-data-structures",
         include_str!("../../../euhedral-data-structures/verus-files.toml"),
     ),
     ("euhedral-hashing", include_str!("../../verus-files.toml")),
+    (
+        "euhedral-ingest-proofs",
+        include_str!("../../../euhedral-ingest-proofs/verus-files.toml"),
+    ),
     (
         "euhedral-weak-memory",
         include_str!("../../../euhedral-weak-memory/verus-files.toml"),

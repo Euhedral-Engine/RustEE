@@ -8,12 +8,14 @@ license = "Apache-2.0"
 
 [dependencies]
 euhedral-data-structures = { path = "../euhedral-data-structures" }
-euhedral-hardware-utils = { path = "../euhedral-hardware-utils" }
+euhedral-hardware-utils = { path = "../euhedral-hardware-utils", version = "=0.1.0" }
 euhedral-hashing = { path = "../euhedral-hashing" }
-log = "0.4.29"
+log = "=0.4.34"
+euhedral-weak-memory = { path = "../euhedral-weak-memory" }
+vstd = "=0.0.0-2026-12-13-1030"
 
 [lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ["cfg(loom)"] }
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(loom)", "cfg(verus_keep_ghost)", "cfg(verus_keep_ghost_body)"] }
 
 # Bazel-only settings, which Cargo ignores (build/module/bazel-gen/README.md): the lock scanner reads every member's
 # sources and the audit its lifecycle ids are findings of.

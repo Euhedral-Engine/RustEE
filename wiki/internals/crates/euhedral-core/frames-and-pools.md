@@ -46,7 +46,7 @@ When a lattice configures `set_placement_policy`, [`Placement`](../../../../euhe
 | `execute` returns `Err(FrameError::Failed(err))` | Yes | `do_finally_with_error(frame, Failed(err))` | Carries the failure to downstream/responder error handlers. |
 | `execute` unwinds with a panic | Yes | `do_finally_with_error(frame, Failed(panic_msg))` | Caught via `catch_unwind`, logged with `log::error!`, and converted to `FrameError::Failed`. |
 | Finalizer itself panics | -- | Caught & logged; frame allocation is dropped | Worker thread survives. |
-| Never run: queued in `QueueIngestSink` on `clear`/drop, `SingleUseSource::complete`, `PipelineRunner` | **No** | `do_finally_with_error(frame, Cancelled)` | Sink cleanup finishes every unrun frame. |
+| Never run: queued in `QueueIngestSink` on `clear`/drop, `SingleUseSource::complete`, `PipelineRunner` | **No** | **None** | Ingest drops undelivered frames plainly. |
 | Never run: unroutable edge/vertex, retired `ControlPlaneCache`, unattached/completed `LatticeHotSource::accept` | **No** | `do_finally_with_error(frame, Failed(...))` | Hop cannot deliver. |
 | Never run: sitting in worker's `ControlPlaneCache` during `ControlPlaneLattice::clear` or forced clone close | **No** | **None** (dropped directly) | Complete sources and await `is_drained()` before closing or clearing if finalizers must run. |
 

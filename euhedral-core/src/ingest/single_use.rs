@@ -1,73 +1,40 @@
 //! A source of one frame.
-//!
-//! Java's `SingleUseSource` decides who takes the frame with `COMPLETE.compareAndSet(false, true)`;
-//! the frame is read only by the winner, so it sits in a plain cell.
 
-// The compare-and-set winner is the frame cell's only user.
-#![allow(unsafe_code, reason = "the compare-and-set winner owns the frame")]
+#![allow(unsafe_code, reason = "the successful claimant owns the frame")]
+
+mod access;
+mod slot;
 
 use crate::frames::FrameBox;
 use crate::generics::{DownstreamSlot, LatticeReceiver, LatticeSource};
 use euhedral_data_structures::sync::Callback;
+use slot::Slot;
 use std::any::Any;
-use std::cell::UnsafeCell;
-use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::atomic::{AtomicBool, Ordering, fence};
+use std::mem::forget;
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::{Arc, Weak};
+use std::thread::panicking;
 
 /// A source of one frame. It completes once the frame is taken; completed before that, it drops
 /// the frame plainly.
 ///
-/// `taken` is Java's `COMPLETE`: `pull`, `request` and `complete` each try to flip it, and the one
-/// that does owns the frame. A `pull` whose stop condition matches the frame gives it back and
-/// leaves the source untaken.
+/// A stopped pull gives the frame back unless completion reserved it for disposal.
+/// The registered callback waits for frame handoff or attempted disposal and
+/// the first closer's receiver notification. Notifications delivered by a
+/// concurrent or late attachment are independent.
 pub struct SingleUseSource {
-    taken: AtomicBool,
-    /// Read and written only by the holder of `taken`, or through `&mut self`.
-    frame: UnsafeCell<Option<FrameBox>>,
+    slot: Slot<FrameBox>,
     downstream: DownstreamSlot,
     this: Weak<SingleUseSource>,
 }
 
-// SAFETY: the frame is reached only by the thread that flipped `taken` from false to true (it
-// stays true until that thread hands the frame back or finishes with it), or through `&mut self`.
-// The frame is `Send`, and the cell never shares a reference to it between threads.
-unsafe impl Sync for SingleUseSource {}
-
 impl SingleUseSource {
     pub fn wrap(frame: FrameBox) -> Arc<Self> {
         Arc::new_cyclic(|this: &Weak<Self>| Self {
-            taken: AtomicBool::new(false),
-            frame: UnsafeCell::new(Some(frame)),
+            slot: Slot::new(frame),
             downstream: DownstreamSlot::new(),
             this: this.clone(),
         })
-    }
-
-    /// Flips `taken`; the caller that does so owns the frame.
-    #[inline]
-    fn try_take(&self) -> bool {
-        self.taken
-            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-            .is_ok()
-    }
-
-    /// The frame, for the holder of `taken`.
-    #[inline]
-    #[allow(
-        clippy::mut_from_ref,
-        reason = "the `taken` flag, not the borrow, makes the access exclusive"
-    )]
-    fn frame_mut(&self) -> &mut Option<FrameBox> {
-        // SAFETY: the caller holds `taken`, so no other thread reads or writes the cell.
-        unsafe { &mut *self.frame.get() }
-    }
-
-    /// Drops the frame plainly if nobody has taken it.
-    fn drop_untaken(&self) {
-        if self.try_take() {
-            drop(self.frame_mut().take());
-        }
     }
 
     /// Monomorphized pull path used by concrete internal dispatch.
@@ -78,63 +45,70 @@ impl SingleUseSource {
         stop: &mut impl FnMut(&FrameBox) -> bool,
         demand: u64,
     ) -> u64 {
-        if demand == 0 || !self.try_take() {
-            return 0;
-        }
-        let Some(frame) = self.frame_mut().take() else {
-            return 0;
-        };
-        // A panicking stop condition drops the frame plainly and completes the source, so the frame
-        // is neither lost nor left claimed with nothing to complete the source.
-        let mut stop_guard = StopGuard {
+        self.slot.pull(
+            demand,
+            |frame| self.test_stop(frame, stop),
+            |frame| self.deliver(frame, consumer),
+            |frame| self.dispose(frame, true),
+        )
+    }
+
+    #[inline]
+    fn test_stop(
+        &self,
+        frame: FrameBox,
+        stop: &mut impl FnMut(&FrameBox) -> bool,
+    ) -> (FrameBox, bool) {
+        let mut guard = StopGuard {
             source: self,
             frame: Some(frame),
         };
-        let stopped = stop(stop_guard.frame.as_ref().expect("held until disarmed"));
-        let frame = stop_guard.frame.take().expect("held until disarmed");
-        drop(stop_guard);
-        if stopped {
-            *self.frame_mut() = Some(frame);
-            self.taken.store(false, Ordering::SeqCst);
-            // A `complete` that found the frame held has left it to us: it set the slot's
-            // completion first, and the fence orders our store before this read.
-            fence(Ordering::SeqCst);
-            if self.downstream.is_complete() {
-                self.drop_untaken();
-            }
-            return 0;
-        }
-        // The frame is taken: the source completes whether or not `consumer` unwinds.
-        let mut complete_guard = CompleteOnUnwind {
+        let stopped = stop(guard.frame.as_ref().expect("held until disarmed"));
+        (guard.frame.take().expect("held until disarmed"), stopped)
+    }
+
+    #[inline]
+    fn deliver(&self, frame: FrameBox, consume: impl FnOnce(FrameBox)) {
+        let mut guard = CompleteOnUnwind {
             source: self,
             armed: true,
         };
-        consumer(frame);
-        complete_guard.armed = false;
+        consume(frame);
+        guard.armed = false;
+        self.finish_held();
+    }
+
+    fn finish_held(&self) {
         self.complete();
-        1
+        self.slot.arrive(|| self.downstream.fire_completion());
+    }
+
+    fn dispose(&self, frame: FrameBox, held: bool) {
+        let dropped = catch_unwind(AssertUnwindSafe(|| drop(frame)));
+        if held {
+            self.finish_held();
+        } else {
+            self.downstream.fire_completion();
+        }
+        if let Err(payload) = dropped {
+            if !panicking() {
+                resume_unwind(payload);
+            }
+            if let Err(secondary) = catch_unwind(AssertUnwindSafe(|| drop(payload))) {
+                // A secondary panic payload may itself panic when dropped.
+                forget(secondary);
+            }
+        }
     }
 
     /// Concrete request path used by internal dispatch.
     #[inline]
     pub(crate) fn request_direct(&self, demand: u64) {
-        if demand == 0 {
-            return;
-        }
-        let Some(receiver) = self.downstream.fast_receiver() else {
-            return;
-        };
-        if self.try_take()
-            && let Some(frame) = self.frame_mut().take()
-        {
-            let mut complete_guard = CompleteOnUnwind {
-                source: self,
-                armed: true,
-            };
-            receiver.push(frame);
-            complete_guard.armed = false;
-            self.complete();
-        }
+        self.slot.request(
+            demand,
+            || self.downstream.fast_receiver(),
+            |receiver, frame| self.deliver(frame, |frame| receiver.push(frame)),
+        );
     }
 }
 
@@ -147,10 +121,7 @@ struct StopGuard<'a> {
 impl Drop for StopGuard<'_> {
     fn drop(&mut self) {
         if let Some(frame) = self.frame.take() {
-            let _ = catch_unwind(AssertUnwindSafe(|| drop(frame)));
-            let _ = catch_unwind(AssertUnwindSafe(|| {
-                self.source.complete();
-            }));
+            let _ = catch_unwind(AssertUnwindSafe(|| self.source.dispose(frame, true)));
         }
     }
 }
@@ -165,7 +136,7 @@ impl Drop for CompleteOnUnwind<'_> {
     fn drop(&mut self) {
         if self.armed {
             let _ = catch_unwind(AssertUnwindSafe(|| {
-                self.source.complete();
+                self.source.finish_held();
             }));
         }
     }
@@ -200,14 +171,18 @@ impl LatticeSource for SingleUseSource {
     /// Completes the source, dropping the frame plainly if it was not taken.
     fn complete(&self) {
         // The callback runs after the release even if the receiver panics.
-        self.downstream.complete();
-        self.drop_untaken();
-        self.downstream.fire_completion();
+        self.slot.close(
+            || {
+                self.downstream.complete();
+            },
+            |frame| self.dispose(frame, false),
+            || self.downstream.fire_completion(),
+        );
     }
 
     #[inline]
     fn is_complete(&self) -> bool {
-        self.downstream.is_complete()
+        self.slot.is_closed().0
     }
 
     fn on_complete(&self, callback: Callback) -> Result<(), Callback> {

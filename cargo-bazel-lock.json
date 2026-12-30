@@ -1,5 +1,5 @@
 {
-  "checksum": "efaed4804fb2e25d5219e898a98bd0de428c1e9c992f2f95ae40480b324a1332",
+  "checksum": "ca62d361349873b88dc53756b19e61c925913446a2ff7241084c03e031e3ebaf",
   "conditions": {
     "aarch64-linux-android": [
       "aarch64-linux-android"
@@ -718,6 +718,10 @@
           {
             "id": "log 0.4.34",
             "target": "log"
+          },
+          {
+            "id": "vstd 0.0.0-2026-12-13-1030",
+            "target": "vstd"
           }
         ],
         "edition": "2024"
@@ -913,6 +917,33 @@
         {
           "Library": {
             "crate_name": "euhedral_hashing",
+            "crate_root": "src/lib.rs"
+          }
+        }
+      ],
+      "version": "0.1.0"
+    },
+    "euhedral-ingest-proofs 0.1.0": {
+      "common_attrs": {
+        "deps": [
+          {
+            "id": "vstd 0.0.0-2026-12-13-1030",
+            "target": "vstd"
+          }
+        ],
+        "edition": "2024"
+      },
+      "library_target_name": "euhedral_ingest_proofs",
+      "license": "Apache-2.0",
+      "license_ids": [
+        "Apache-2.0"
+      ],
+      "name": "euhedral-ingest-proofs",
+      "repository": null,
+      "targets": [
+        {
+          "Library": {
+            "crate_name": "euhedral_ingest_proofs",
             "crate_root": "src/lib.rs"
           }
         }
@@ -4825,6 +4856,7 @@
     "euhedral-graph 0.1.0": "euhedral-graph",
     "euhedral-hardware-utils 0.1.0": "euhedral-hardware-utils",
     "euhedral-hashing 0.1.0": "euhedral-hashing",
+    "euhedral-ingest-proofs 0.1.0": "euhedral-ingest-proofs",
     "euhedral-io 0.1.0": "euhedral-io",
     "euhedral-media 0.1.0": "euhedral-media",
     "euhedral-memory 0.1.0": "euhedral-memory",

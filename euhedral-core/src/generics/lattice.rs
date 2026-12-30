@@ -77,7 +77,8 @@ pub trait LatticeSource: Send + Sync {
     ///
     /// The demand is not accumulated like [`request`](Self::request)'s, and no frame is made to meet
     /// it. The pull stops before the first frame for which `stop` is true, leaving that frame in the
-    /// source.
+    /// source. For a partitioned queue, this stops only that partition. The pull can still
+    /// visit other partitions with the remaining demand.
     fn pull(
         &self,
         consumer: &mut dyn FnMut(FrameBox),

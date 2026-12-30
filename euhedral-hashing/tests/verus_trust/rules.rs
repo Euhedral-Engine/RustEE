@@ -3789,6 +3789,13 @@ fn one_word_effect(tokens: &[Token], method: &str, effect: &str) -> bool {
     })
 }
 
+pub(super) fn unsafe_impl_count(tokens: &[Token]) -> usize {
+    tokens
+        .windows(2)
+        .filter(|pair| pair[0].text == "unsafe" && pair[1].text == "impl")
+        .count()
+}
+
 /// Pins trusted synchronization boundaries: `unsafe impl` counts across `src/sync/` and the
 /// `CompletionHook` forwarding adapter over the proven generic `Hook`.
 pub(super) fn sync_trust_problems(path: &str, tokens: &[Token]) -> Vec<(usize, String)> {
@@ -3803,10 +3810,7 @@ pub(super) fn sync_trust_problems(path: &str, tokens: &[Token]) -> Vec<(usize, S
         "take_all.rs" => 2,
         _ => 0,
     };
-    let actual_unsafe_impls = tokens
-        .windows(2)
-        .filter(|pair| pair[0].text == "unsafe" && pair[1].text == "impl")
-        .count();
+    let actual_unsafe_impls = unsafe_impl_count(tokens);
     if actual_unsafe_impls != expected_unsafe_impls {
         problems.push((
             1,
@@ -3930,7 +3934,7 @@ fn completion_hook_methods_pinned(tokens: &[Token]) -> bool {
     saw_new && saw_register && saw_fire
 }
 
-fn required_effects(
+pub(super) fn required_effects(
     tokens: &[Token],
     methods: &[(&str, &str)],
     subject: &str,
