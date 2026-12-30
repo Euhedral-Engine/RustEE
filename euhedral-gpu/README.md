@@ -9,7 +9,7 @@ Asynchronous, backend-neutral GPU access for the RustEE control plane. A lattice
 
 **Documentation.** See [`../wiki/using/memory-and-gpu/INDEX.md`](../wiki/using/memory-and-gpu/INDEX.md) for application usage and teardown contracts, [`../docs/euhedral-gpu/README.md`](../docs/euhedral-gpu/README.md) for architecture and concurrency guides, and [`../wiki/internals/crates/euhedral-gpu/INDEX.md`](../wiki/internals/crates/euhedral-gpu/INDEX.md) for contributor reference.
 
-`euhedral-gpu` sits at Layer 6 alongside [`euhedral-io`](../euhedral-io/README.md) and builds on [`euhedral-core`](../euhedral-core/README.md), [`euhedral-graph`](../euhedral-graph/README.md), [`euhedral-memory`](../euhedral-memory/README.md), [`euhedral-data-structures`](../euhedral-data-structures/README.md), and [`euhedral-hashing`](../euhedral-hashing/README.md).
+`euhedral-gpu` builds on [`euhedral-core`](../euhedral-core/README.md), [`euhedral-graph`](../euhedral-graph/README.md), [`euhedral-memory`](../euhedral-memory/README.md), [`euhedral-data-structures`](../euhedral-data-structures/README.md), and [`euhedral-hashing`](../euhedral-hashing/README.md).
 
 ## Modules and thread safety
 

@@ -2,8 +2,6 @@
 
 The RustEE runtime: frames, the lattice that runs them, and the sources that feed it. See [`../wiki/using/frames-and-lattice.md`](../wiki/using/frames-and-lattice.md) for application usage and contracts, and [`../wiki/internals/crates/euhedral-core/INDEX.md`](../wiki/internals/crates/euhedral-core/INDEX.md) for this crate's implementation internals.
 
-`euhedral-graph`, `euhedral-io`, `euhedral-memory`, `euhedral-gpu` and `euhedral-benchmarks` build on it, and so do applications.
-
 See [Core proofs](PROOFS.md) for ingest guarantees and their boundaries.
 
 ## How work moves
