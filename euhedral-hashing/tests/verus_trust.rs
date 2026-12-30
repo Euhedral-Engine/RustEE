@@ -4392,6 +4392,12 @@ fn ingest_dispatch_preserves_the_checked_arguments_and_outcomes() {
             "self.dispose(frame, false)",
         ),
         ("single_use", "!panicking()", "panicking()"),
+        ("single_use", "forget(secondary)", "drop(secondary)"),
+        (
+            "single_use",
+            "self.slot.is_closed().0",
+            "self.downstream.is_complete()",
+        ),
         ("single_use", "self.slot.pull(", "self.unchecked.pull("),
         ("single_use", "use slot::Slot;", "use alternate::Slot;"),
         ("mod", "pub use array::", "pub use unchecked::"),

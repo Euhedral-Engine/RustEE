@@ -203,6 +203,36 @@ impl<T> Slot<T> {
         true
     }
 
+    pub(super) closed spec fn observed(closed: bool, history: AtomicHistory<u8>, time: nat) -> bool {
+        &&& history.contains_timestamp(time)
+        &&& closed == (history.value(time) >= CLOSED)
+    }
+
+    #[inline(always)]
+    pub(super) fn is_closed(&self) -> (result: (bool, Ghost<Transition>))
+        ensures Self::observed(result.0, result.1@.0, result.1@.1),
+    {
+        proof { use_type_invariant(self); }
+        let tracked mut view = ViewSeen::new();
+        let ghost transition;
+        let closed;
+        open_atomic_invariant!(self.invariant.borrow().inner() => inner => {
+            let (value, Ghost(read)) = self.state.load(
+                Ordering::Acquire, Tracked(&mut view), Tracked(&inner.0),
+            );
+            closed = value >= CLOSED;
+            proof {
+                let history = inner.0.hist();
+                assert(read.order == Ordering::Acquire);
+                assert(view@.contains(read.message_view));
+                assert(history.get(read.timestamp) == Some((value, read.message_view)));
+                assert(closed ==> history.value(inner.1.1@) >= CLOSED);
+                transition = (history, read.timestamp);
+            }
+        });
+        (closed, Ghost(transition))
+    }
+
     pub(super) closed spec fn closes(first: bool, history: AtomicHistory<u8>, time: nat) -> bool {
         &&& time > 0
         &&& history.value(time) >= CLOSED
