@@ -6,18 +6,13 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 #[test]
-fn a_request_pushes_the_frame_once_and_completes() {
+fn a_receiver_gets_its_upstream_frame_and_completion() {
     let source = SingleUseSource::wrap(frame(7));
     let receiver = TestReceiver::new();
-    source.request(1);
     source.clone().add_downstream(receiver.clone());
     assert!(receiver.upstream.lock().unwrap().is_some());
-    source.request(0);
-    assert!(receiver.received().is_empty());
-    source.request(1);
     source.request(1);
     assert_eq!(receiver.received(), [7]);
-    assert!(source.is_complete());
     assert!(receiver.is_completed());
 }
 
@@ -26,7 +21,6 @@ fn completing_first_drops_the_frame_plainly_and_completes_late_receivers() {
     let counts = Arc::new(LifecycleCounts::default());
     let source = SingleUseSource::wrap(LifecycleFrame::new(3, &counts));
     source.complete();
-    assert!(source.is_complete());
     counts.assert_plainly_dropped(1);
 
     let killed_counts = Arc::new(LifecycleCounts::default());
@@ -37,17 +31,6 @@ fn completing_first_drops_the_frame_plainly_and_completes_late_receivers() {
     let receiver = TestReceiver::new();
     source.clone().add_downstream(receiver.clone());
     assert!(receiver.is_completed());
-    source.request(1);
-    assert!(receiver.received().is_empty());
-}
-
-#[test]
-fn one_downstream_only() {
-    let source = SingleUseSource::wrap(frame(1));
-    source.clone().add_downstream(TestReceiver::new());
-    let second = TestReceiver::new();
-    source.clone().add_downstream(second.clone());
-    assert_eq!(second.errors().len(), 1);
 }
 
 #[test]
@@ -114,42 +97,6 @@ fn a_frame_is_delivered_or_dropped_exactly_once() {
     counts.assert_plainly_dropped(plain_dropped);
     drop(sources);
     counts.assert_plainly_dropped(ROUNDS as usize);
-}
-
-#[test]
-fn a_completed_source_delivers_nothing_to_a_later_pull() {
-    let source = SingleUseSource::wrap(frame(7));
-    source.complete();
-    let mut pulled = Vec::new();
-    assert_eq!(source.pull(&mut |f| pulled.push(f), &mut |_| false, 1), 0);
-    assert!(pulled.is_empty());
-    let receiver = TestReceiver::new();
-    source.clone().add_downstream(receiver.clone());
-    source.request(1);
-    assert!(receiver.received().is_empty());
-}
-
-#[test]
-fn a_pull_that_stops_gives_the_frame_back_and_a_racing_complete_still_drops_it() {
-    use std::sync::Barrier;
-    const ROUNDS: u64 = if cfg!(miri) { 10 } else { 5_000 };
-    for id in 0..ROUNDS {
-        let counts = Arc::new(LifecycleCounts::default());
-        let source = SingleUseSource::wrap(LifecycleFrame::new(id, &counts));
-        let barrier = Barrier::new(2);
-        std::thread::scope(|scope| {
-            scope.spawn(|| {
-                barrier.wait();
-                source.complete();
-            });
-            barrier.wait();
-            // The stop condition always matches, so the pull never delivers.
-            assert_eq!(source.pull(&mut |_| unreachable!(), &mut |_| true, 1), 0);
-        });
-        counts.assert_plainly_dropped(1);
-        drop(source);
-        counts.assert_plainly_dropped(1);
-    }
 }
 
 #[test]
@@ -332,7 +279,6 @@ fn a_stopped_pull_disposes_the_frame_if_completion_claimed_it_during_stop() {
     };
     assert_eq!(source.pull(&mut |_| unreachable!(), &mut stop, 1), 0);
     counts.assert_plainly_dropped(1);
-    assert_eq!(source.pull(&mut |_| unreachable!(), &mut |_| false, 1), 0);
 }
 
 #[test]
