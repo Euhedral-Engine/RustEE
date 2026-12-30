@@ -2,9 +2,10 @@
 
 ## Ingest
 
-The [verification target](../euhedral-ingest-proofs/src/lib.rs) loads production
-operations by path. Core compiles the same files with ghost state erased.
-[Source checks](../euhedral-hashing/tests/verus_trust/ingest.rs) compare the
+Run `cargo verus focus --locked --release -p euhedral-core --features verus`.
+With ghost state enabled, the [proof module](src/verus/mod.rs) loads the
+production operations by path. Native builds load them through their adapters.
+[Source checks](../tests/verus_trust/ingest.rs) compare the
 native adapter bodies and module declarations with the reviewed dispatch.
 The checks cover the calls, arguments and handling of results. They do not
 prove the behavior of the native callbacks.
@@ -41,8 +42,8 @@ prove the behavior of the native callbacks.
 ## Boundaries
 
 The [file list](verus-files.toml) identifies the proven operations and pins
-the [erased permission alias](src/ingest/access.rs). The verification
-target pins its module declarations separately. The proofs use Verus and
+the [erased permission alias](src/ingest/access.rs), the [crate root](src/lib.rs)
+and the [proof module declarations](src/verus/mod.rs). The proofs use Verus and
 its standard library, the [data structures](../euhedral-data-structures/PROOFS.md)
 and [weak memory](../euhedral-weak-memory/PROOFS.md) contracts.
 

@@ -12,7 +12,7 @@ verus! {
 
 /// A clear that loses the claim cannot be followed by a stale recheck.
 /// A later reset or another holder may already have taken that clear.
-pub(crate) proof fn recheck_after_busy<T>(
+pub(in super::super) proof fn recheck_after_busy<T>(
     signal: &DrainSignal, slot: &ClaimCell<T>,
     published: Event, failed: Poll, unlock: Event, fence: Event,
     observed: Poll, next: Option<ClaimGuard<'_, T>>,

@@ -6,6 +6,6 @@ RustEE bans mutexes, read-write locks, condition variables, channels, parks, sle
 
 | Page | Coverage |
 |---|---|
-| [Lock Policy & HotScope](lock-policy-and-hot-scope.md) | Hot/tick/lifecycle classification, `LifecycleMutex` and `LifecycleRwLock`, `HotScope` debug abort guard, [`clippy.toml`](../../../clippy.toml) disallow lists, and [`lock_scanner.rs`](../../../euhedral-core/tests/lock_scanner.rs) audit rules. |
+| [Lock Policy & HotScope](lock-policy-and-hot-scope.md) | Hot/tick/lifecycle classification, `LifecycleMutex` and `LifecycleRwLock`, `HotScope` debug abort guard, [`clippy.toml`](../../../clippy.toml) disallow lists, and [`lock_scanner.rs`](../../../tests/lock_scanner.rs) audit rules. |
 | [Synchronization Primitives](synchronization-primitives.md) | Implementation and memory-ordering contracts for `SourceCell`, `ClaimCell`, `DownstreamSlot`, `KeySlot` / `KeyPacing`, `Mailbox`, `TaskPool`, `TakeAllStack`, and `Owned<T>`. |
 | [Cells & Views](cells-and-views.md) | How changing control-plane state (`RoutingState`, `CacheRef`, `ParentRef`) reaches workers with zero read-side locks or atomic RMWs. |
