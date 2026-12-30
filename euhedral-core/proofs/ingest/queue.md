@@ -124,7 +124,7 @@ demand. Pull settlement leaves both before releasing the claim.
 
 ## Native boundaries
 
-The [adapter checks](../../../euhedral-hashing/tests/verus_trust/ingest_queue.rs)
+The [adapter checks](../../../tests/verus_trust/ingest_queue.rs)
 compare dispatch bodies and pin the longer native methods for review. They
 detect changes to the calls, arguments, unwind cleanup and ordering. They
 do not establish the behavior of those methods. The checks also cover

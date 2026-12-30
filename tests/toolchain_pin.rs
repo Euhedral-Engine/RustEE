@@ -6,8 +6,6 @@
     reason = "the test reads the workspace's pin files"
 )]
 
-use std::path::PathBuf;
-
 /// The text after `key =` on the first line of `text` that sets `key`, with quotes removed.
 fn value_of(text: &str, key: &str) -> Option<String> {
     text.lines().find_map(|line| {
@@ -28,7 +26,7 @@ fn mise_field(mise: &str, field: &str) -> Option<String> {
 }
 
 fn read(name: &str) -> String {
-    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..");
+    let root = std::env::current_dir().unwrap();
     std::fs::read_to_string(root.join(name)).unwrap_or_else(|e| panic!("read {name}: {e}"))
 }
 
@@ -114,8 +112,7 @@ fn check(mise: &str, toolchain: &str, module: Option<&str>) -> Result<(), String
 
 #[test]
 fn the_toolchain_pins_agree() {
-    let module = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../MODULE.bazel")
+    let module = std::path::Path::new("MODULE.bazel")
         .exists()
         .then(|| read("MODULE.bazel"));
     if let Err(e) = check(

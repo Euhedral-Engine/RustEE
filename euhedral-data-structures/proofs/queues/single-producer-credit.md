@@ -11,7 +11,7 @@ current chunk is still unobserved after checking the marker, the producer
 links a successor without sampling the head. Otherwise it samples the
 head and grows only if that sample grants no credit. Space can already
 exist or open before linking. Neither path requires a second check.
-The [source audit](../../../euhedral-hashing/tests/verus_trust/rules.rs)
+The [source audit](../../../tests/verus_trust/rules.rs)
 forbids plain duplicates in `core.rs` and `queue/spsc.rs`, enforces the
 `Growing` receiver on `sp_grow`, and audits the single-producer word effects in
 [spsc_words.rs](../../src/queues/sp_access/native/spsc_words.rs). The

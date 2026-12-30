@@ -55,12 +55,7 @@ const LOCK_TYPES: &[&str] = &[
 ];
 
 fn workspace() -> PathBuf {
-    // Cargo can reuse this binary from another checkout in a shared target directory.
-    // Use the running package path when supplied. Bazel also supports the compiled path.
-    let manifest = std::env::var_os("CARGO_MANIFEST_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")));
-    manifest.join("..")
+    std::env::current_dir().unwrap()
 }
 
 /// Whether `path` is test code, which the scanner skips. A `testing` module is not: it may ship behind a feature, and
@@ -1002,20 +997,7 @@ fn clippy_problems(root: &str, members: &[(String, Option<String>)]) -> Vec<Stri
     found
 }
 
-/// Bazel derives the test data paths from these includes. The scanner reads the
-/// active workspace at run time because another checkout may have built the test.
-const CLIPPY_FILES: [(&str, &str); 4] = [
-    ("", include_str!("../../clippy.toml")),
-    (
-        "euhedral-gpu",
-        include_str!("../../euhedral-gpu/clippy.toml"),
-    ),
-    (
-        "euhedral-graph",
-        include_str!("../../euhedral-graph/clippy.toml"),
-    ),
-    ("euhedral-io", include_str!("../../euhedral-io/clippy.toml")),
-];
+const CLIPPY_FILES: &[&str] = &["euhedral-gpu", "euhedral-graph", "euhedral-io"];
 
 #[test]
 fn the_frame_lifecycle_ban_is_in_every_clippy_file() {
@@ -1033,7 +1015,7 @@ fn the_frame_lifecycle_ban_is_in_every_clippy_file() {
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
                 Err(error) => panic!("could not read {}: {error}", path.display()),
             };
-            if own.is_some() != CLIPPY_FILES.iter().any(|(name, _)| *name == member) {
+            if own.is_some() != CLIPPY_FILES.contains(&member.as_str()) {
                 unnamed.push(format!(
                     "{member}/clippy.toml: add or remove it in CLIPPY_FILES"
                 ));

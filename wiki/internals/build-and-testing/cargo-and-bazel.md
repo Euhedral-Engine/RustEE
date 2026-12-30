@@ -4,7 +4,7 @@ RustEE builds and tests identically under Cargo and Bazel (`9.3.3`). Bazel drive
 
 ## Toolchain Pinning
 
-Rust `1.100.1` (`edition = "2024"`, `resolver = "3"`, `profile = "default"`) is pinned in four places across three files, verified on every test run by [`euhedral-hashing/tests/toolchain_pin.rs`](../../../euhedral-hashing/tests/toolchain_pin.rs):
+Rust `1.100.1` (`edition = "2024"`, `resolver = "3"`, `profile = "default"`) is pinned in four places across three files, verified by `bash scripts/ci/workspace_checks.sh` by [`tests/toolchain_pin.rs`](../../../tests/toolchain_pin.rs):
 
 1. [`mise.toml`](../../../mise.toml): `rust = { version = "1.100.1", profile = "default" }`
 2. [`rust-toolchain.toml`](../../../rust-toolchain.toml): `channel = "1.100.1"`, `profile = "default"`
@@ -56,8 +56,6 @@ Within any Bazel target's dependency graph, every workspace crate must come from
 
 Cargo ignores `[package.metadata.bazel]`, which supplies Bazel-specific target attributes:
 
-- `workspace_sources = true` (used on `euhedral-core`'s `lock_scanner` and `euhedral-hashing`'s `layering`, which includes root `tests/layering.rs`): attaches `data = ["//:workspace_sources"]` and sets `rustc_env = {"CARGO_MANIFEST_DIR": "<package>"}` relative to the Bazel runfiles root.
-- `data = ["//:..."]` (used on `lock_scanner` for the audit spec and `toolchain_pin` for root pin files): attaches exported root files and sets relative `CARGO_MANIFEST_DIR`.
 - `cpus = 4` (used on `euhedral-graph`'s `credit_graph`): emits `tags = ["cpu:4"]` so Bazel's scheduler reserves four cores when running tests in parallel.
 
 **Test temporary directories and binary paths under Bazel:**
@@ -74,7 +72,7 @@ MSVC `link.exe` refuses input paths of `260` characters or longer. Doctests link
 
 1. **`changes` ([`scripts/ci/affected.py`](../../../scripts/ci/affected.py)):** On Gitea, a push to `main` first checks (`scripts/ci/merge_push.py`) that the pushed commit is the merge commit of a merged pull request, that it merges the previous main and the pull request head and adds nothing of its own, and that the Actions record shows the head's `ci.yml` run and its `ci-ok` job succeeded; if so every job is skipped (the outputs of a change that affects nothing, so `ci-ok` passes) because the pull request ran CI already. A direct push to `main`, or any error or doubt, runs the pipeline in full. The wiki sync is its own workflow and still runs on every push to `main`. Computes affected crates from git diffs (root build/manifest/workflow files mark everything affected; docs-only changes skip code jobs) and emits dynamic Miri shard matrices.
 2. **`cargo-checks` (Linux only):** Runs only the Cargo checks Bazel does not cover: `cargo fmt --all --check`, `euhedral-net` Android (`aarch64-linux-android`) compile check, `RUSTDOCFLAGS="-D warnings" cargo doc --no-deps` (including `--features cuda` for `euhedral-memory` and `euhedral-gpu`), and Linux `loom` models (plus `--no-run` loom compile checks on comment-only changes).
-3. **`bazel` & `check-repo`:** Verifies vendored `build/module` against forge's registry (`check_vendored_module.py`), verifies lock freshness (`CARGO_BAZEL_REPIN=1`), verifies `bazel run //:gazelle -- -mode=diff`, runs Bazel Clippy (`--config=clippy`, grouping per-crate `clippy.toml` overrides across production, testing, and CUDA worlds), runs `bazel test //... --config=ci` (or `//euhedral-core:lock_scanner_test` on comment-only changes), runs `--config=release` stress tests (`euhedral-core`, `euhedral-graph`, `euhedral-gpu`), and checks that every `gpu`-tagged target is also `external` (C7).
+3. **`bazel` & `check-repo`:** Verifies vendored `build/module` against forge's registry (`check_vendored_module.py`), verifies lock freshness (`CARGO_BAZEL_REPIN=1`), verifies `bazel run //:gazelle -- -mode=diff`, runs Bazel Clippy (`--config=clippy`, grouping per-crate `clippy.toml` overrides across production, testing, and CUDA worlds), runs `bazel test //... --config=ci`, runs `--config=release` stress tests (`euhedral-core`, `euhedral-graph`, `euhedral-gpu`), and checks that every `gpu`-tagged target is also `external` (C7).
 4. **`device-bazel` (Gitea only, `arbiter-gpu-bazel`):** Runs `bazel test --config=ci --config=gpu --local_test_jobs=1` directly on affected device crates (`//euhedral-memory/...`, `//euhedral-gpu/...`) in parallel with `bazel`; `.bazelrc`'s `test:gpu` sets `EUHEDRAL_DEVICE_REQUIRED=1` so any missing driver, card, or NVRTC panics and fails the test.
 5. **`miri-build` & `miri`:** Compiles all affected Miri test selections once on the pinned nightly (`miri_build.py --check-names` rejects stale test filters), tars `target/miri` + sysroot + Cargo registry index, and fans out offline (`CARGO_NET_OFFLINE=true`) across shards.
 6. **`verus` (when `euhedral-data-structures` is affected):** Installs the Verus release named in `scripts/ci/verus-version` (checked against its SHA-256) and runs `cargo verus verify --locked -p euhedral-data-structures --features verus`, which proves the closable count.

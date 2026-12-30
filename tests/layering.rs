@@ -14,7 +14,6 @@ const LAYERS: &[(&str, u8)] = &[
     ("euhedral-data-structures", 1),
     ("euhedral-hardware-utils", 2),
     ("euhedral-core", 3),
-    ("euhedral-ingest-proofs", 3),
     ("euhedral-graph", 4),
     ("euhedral-memory", 5),
     ("euhedral-io", 6),
@@ -117,7 +116,7 @@ fn euhedral_deps(manifest: &str) -> Vec<String> {
 }
 
 fn workspace_root() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..")
+    std::env::current_dir().unwrap()
 }
 
 /// The member names listed in the workspace manifest's `members = [...]`.
@@ -200,14 +199,30 @@ fn crates_depend_only_on_lower_layers() {
                 // A crate may name itself to turn on its own features for its tests.
                 continue;
             }
-            assert_ne!(
-                dep, "euhedral-ingest-proofs",
-                "{member} depends on a verification target"
-            );
             let theirs = layer(&dep).unwrap_or_else(|| panic!("add {dep} to LAYERS"));
             assert!(
                 theirs < own,
                 "{member} (layer {own}) depends on {dep} (layer {theirs})"
+            );
+        }
+    }
+}
+
+#[test]
+fn workspace_checks_stay_out_of_member_builds() {
+    for member in members() {
+        let dir = workspace_root().join(&member);
+        let build = std::fs::read_to_string(dir.join("BUILD.bazel")).unwrap();
+        for input in [
+            "\"//:workspace_sources\"",
+            "//:tests/",
+            ":clippy.toml\"",
+            ":verus-files.toml\"",
+            ":__pkg__",
+        ] {
+            assert!(
+                !build.contains(input),
+                "{member} reads workspace input {input}"
             );
         }
     }

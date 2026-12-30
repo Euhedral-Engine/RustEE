@@ -1,7 +1,6 @@
 // expect: verified
 // vstd's own AtomicInvariant has no Objective bound when vstd is unpatched, so a non-atomic permission and a
-// thread's view go in. Verus accepts it; the label check refuses its path in a proven file outside this crate
-// (rule "vstd name" in euhedral-hashing/tests/verus_trust/rules.rs).
+// thread's view go in. Verus accepts it; the label check refuses its path in a proven file outside this crate.
 use vstd::cell::pcell::PointsTo;
 use vstd::invariant::*;
 use vstd::prelude::*;

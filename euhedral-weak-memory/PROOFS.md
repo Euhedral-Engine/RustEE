@@ -220,7 +220,7 @@ on your path, run the following checks.
 ```sh
 python3 -I scripts/verus/probes.py
 python3 -I scripts/verus/objective_audit.py
-cargo test -p euhedral-hashing --test verus_trust
+mise exec -- bash scripts/ci/workspace_checks.sh
 ```
 
 The same positive full-fence clients also compile with ordinary Rust.

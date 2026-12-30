@@ -87,6 +87,7 @@ GIT = "/usr/bin/git"
 
 # A change to any of these affects every crate. Patterns match the repo-relative path.
 EVERYTHING = [
+    "docs/euhedral-core/lock-free-hot-path-audit.md",
     "Cargo.toml",
     "Cargo.lock",
     "mise.toml",
