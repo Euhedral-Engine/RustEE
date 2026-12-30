@@ -8,16 +8,8 @@
 # Instead a push to main runs cache-warm.yml, which builds the Cargo and Bazel Miri inputs these jobs restore (only caches
 # made on the default branch are shared with pull requests). A new push to a branch cancels the run it supersedes.
 #
-# The first job, `changes`, runs scripts/ci/affected.py: it maps the changed files to crates, adds every crate
-# that depends on one (transitively, read from Cargo.toml manifests), and publishes the set. Layers below a change
-# are not run. A root build file (Cargo.toml, Cargo.lock, mise.toml, the Clippy and rustfmt configuration,
-# rust-toolchain, .cargo/, a file under .github/ or scripts/ci/ that nothing below names) or a manual run affects
-# everything; a change to documentation alone affects nothing, and every later job then skips. The CI files select
-# less (the rules are in scripts/ci/affected.py): this workflow runs the workspace jobs in full and, of Miri, the
-# shards the crates select plus a canary; the shards file runs changed and retained base definitions; the pinned Miri nightly runs
-# every Miri shard, as do changes to the Bazel Miri rules or shard tooling. Cache warming and other CI scripts do
-# not select crates. Each selected Miri shard has a reason in the `miri_reasons` output and in the `changes` log.
-# `ci-ok` always runs and fails only if a job failed, so it is the one check to require.
+# The non-digest gate retains changed or removed base Miri definitions.
+# ci-ok is the required job and accounts for failed or canceled checks.
 #
 # windows-2025 is Windows Server 2025 (build 26100), which has IoRing, so euhedral-io's
 # Windows engine runs on its kernel ring there (each of its tests also runs forced onto the
@@ -76,8 +68,7 @@ jobs:
           persist-credentials: false
           fetch-depth: 0
 
-      # First: no step before it runs code of the checkout, so a pull request cannot change what it selects.
-      - name: Select checks for changed crates
+      - name: Select checks
         id: affected
         env:
           PATH: /usr/bin:/bin
@@ -85,31 +76,27 @@ jobs:
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
           BEFORE: ${{ github.event.before }}
         run: |
-          case "$EVENT" in
-            # Against the merge base with the repository's default branch, not the PR's base: a stacked PR's run covers the whole stack.
-            # The selection script is the default branch's, copied outside the checkout: the pull request cannot edit its own selection.
-            pull_request)
-              base_scripts=$(
-                /usr/bin/python3 -I -c 'import tempfile; print(tempfile.mkdtemp())')
-              /usr/bin/git show "origin/$DEFAULT_BRANCH:scripts/ci/affected.py" > "$base_scripts/affected.py"
-              /usr/bin/python3 -I "$base_scripts/affected.py" --root "$PWD" --miri-shards scripts/ci/miri-shards.json \
-                --base "origin/$DEFAULT_BRANCH" --head HEAD --merge-base --github-output "$GITHUB_OUTPUT" ;;
-            # A push to main (Gitea's twin of this file runs on it): against the commit main was at before the push.
-            push)
-              if [ -n "$BEFORE" ] && [ "${BEFORE#0000}" = "$BEFORE" ]; then
-                /usr/bin/python3 -I scripts/ci/affected.py --base "$BEFORE" --head HEAD --github-output "$GITHUB_OUTPUT"
-              else
-                /usr/bin/python3 -I scripts/ci/affected.py --all --github-output "$GITHUB_OUTPUT"
-              fi ;;
-            *) /usr/bin/python3 -I scripts/ci/affected.py --all --github-output "$GITHUB_OUTPUT" ;;
-          esac
+          if [ "$EVENT" = pull_request ]; then
+            base="refs/remotes/origin/$DEFAULT_BRANCH"
+            trusted=$(mktemp -d)
+            if /usr/bin/git show "$base:scripts/ci/select_checks.py" > "$trusted/select_checks.py"; then
+              /usr/bin/python3 -I "$trusted/select_checks.py" --base "$base" --github-output "$GITHUB_OUTPUT"
+            else
+              /usr/bin/git show "$base:scripts/ci/affected.py" > "$trusted/affected.py"
+              /usr/bin/python3 -I "$trusted/affected.py" --root "$PWD" --all \
+                --miri-shards scripts/ci/miri-shards.json --github-output "$GITHUB_OUTPUT"
+            fi
+          elif [ "$EVENT" = push ] && [ -n "$BEFORE" ] && [ "${BEFORE#0000}" = "$BEFORE" ]; then
+            /usr/bin/python3 -I scripts/ci/select_checks.py --base "$BEFORE" --github-output "$GITHUB_OUTPUT"
+          else
+            /usr/bin/python3 -I scripts/ci/select_checks.py --github-output "$GITHUB_OUTPUT"
+          fi
 
-      # The image's own tools, by path and PATH: this job installs no toolchain (affected.py reads the Cargo.toml files).
       - name: Test CI and proof tooling
         env:
           PATH: /usr/bin:/bin
         run: |
-          /usr/bin/python3 -I scripts/ci/test_affected.py
+          /usr/bin/python3 -I scripts/ci/test_select_checks.py
           /usr/bin/python3 -I scripts/ci/test_layering.py
           /usr/bin/python3 -I scripts/ci/test_miri_build.py
           /usr/bin/python3 -I scripts/ci/test_workflow_twins.py
@@ -441,19 +428,19 @@ jobs:
             esac
             seen="$seen$crate "
             if [ -f "$crate/clippy.toml" ]; then
-              bazel build "//$crate:all" --config=ci --config=clippy "--@rules_rust//rust/settings:clippy.toml=//$crate:clippy.toml"
+              /usr/bin/python3 -I scripts/ci/run_selected.py linux-clippy build "//$crate:all" -- --config=ci --config=clippy "--@rules_rust//rust/settings:clippy.toml=//$crate:clippy.toml"
             else
               root_targets+=("//$crate:all")
             fi
           done
           test "$seen" != " " || { echo "no crate selected for clippy"; exit 1; }
           if [ "${#root_targets[@]}" -gt 0 ]; then
-            bazel build "${root_targets[@]}" --config=ci --config=clippy "--@rules_rust//rust/settings:clippy.toml=//:clippy.toml"
+            /usr/bin/python3 -I scripts/ci/run_selected.py linux-clippy build "${root_targets[@]}" -- --config=ci --config=clippy "--@rules_rust//rust/settings:clippy.toml=//:clippy.toml"
           fi
 
       - name: Run Bazel tests
         if: needs.changes.outputs.any == 'true'
-        run: bazel test //... --config=ci
+        run: /usr/bin/python3 -I scripts/ci/run_selected.py linux-tests test //... -- --config=ci
 
       # forge's C7, the query of build/scripts/check-repo.sh (the `check-repo` job skips it): every target tagged gpu is also
       # tagged external, so no configuration caches a device result. A failed query fails the step.
@@ -500,19 +487,19 @@ jobs:
       - name: Run release stress tests (euhedral-core)
         if: needs.changes.outputs.euhedral_core == 'true'
         run: >
-          bazel test //euhedral-core:unit_test --config=ci --config=release
+          /usr/bin/python3 -I scripts/ci/run_selected.py release-core test //euhedral-core:unit_test -- --config=ci --config=release
           --test_arg=flow_control::vertex --test_arg=generics:: --test_arg=ingest::
           --test_arg=flow_control::hot_source --test_arg=utils::stop_watch --test_arg=flow_control::edge
           --test_arg=control_plane::cache --test_arg=flow_control::views
 
       - name: Run release stress tests (euhedral-graph)
         if: needs.changes.outputs.euhedral_graph == 'true'
-        run: bazel test //euhedral-graph:unit_test --config=ci --config=release --test_arg=sequencer
+        run: /usr/bin/python3 -I scripts/ci/run_selected.py release-graph test //euhedral-graph:unit_test -- --config=ci --config=release --test_arg=sequencer
 
       # The build without debug assertions: a hit replayed as recorded runs no pass of the body.
       - name: Run euhedral-gpu release replay tests
         if: needs.changes.outputs.euhedral_gpu == 'true'
-        run: bazel test //euhedral-gpu:unit_test --config=ci --config=release --test_arg=graph_cache::shared::replay_tests::a_hit_replayed_as_recorded
+        run: /usr/bin/python3 -I scripts/ci/run_selected.py release-gpu test //euhedral-gpu:unit_test -- --config=ci --config=release --test_arg=graph_cache::shared::replay_tests::a_hit_replayed_as_recorded
 
       - name: Stop the Bazel server
         if: always()
