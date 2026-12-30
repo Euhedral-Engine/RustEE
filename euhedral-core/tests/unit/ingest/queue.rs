@@ -485,13 +485,19 @@ fn request_without_a_receiver_banks_nothing() {
 fn demand_saturates_and_floors_at_zero() {
     let sink = QueueIngestSink::new();
     let source = &sink.source;
+    let high_bit = 1_u64 << 63;
+    assert_eq!(source.add_demand(high_bit - 1), high_bit - 1);
+    assert_eq!(source.add_demand(1), high_bit);
+    assert_eq!(sink.demand(), high_bit);
+    assert_eq!(demand::adjust::<false>(&source.demand, 1), high_bit - 1);
     assert_eq!(source.add_demand(u64::MAX), u64::MAX);
+    assert_eq!(sink.demand(), u64::MAX);
     assert_eq!(source.add_demand(u64::MAX), u64::MAX);
     assert_eq!(source.add_demand(1), u64::MAX);
-    assert_eq!(source.take_demand(u64::MAX), 0);
-    assert_eq!(source.take_demand(7), 0);
+    assert_eq!(demand::adjust::<false>(&source.demand, u64::MAX), 0);
+    assert_eq!(demand::adjust::<false>(&source.demand, 7), 0);
     assert_eq!(source.add_demand(3), 3);
-    assert_eq!(source.take_demand(1), 2);
+    assert_eq!(demand::adjust::<false>(&source.demand, 1), 2);
     assert_eq!(sink.demand(), 2);
 }
 
@@ -639,7 +645,7 @@ fn cancellation_releases_frames_when_a_claim_finds_the_request_already_served() 
     let cancelling = owner.clone();
     REQUEST_CLAIM_HOOKS.with(|hooks| {
         hooks.replace(Some((
-            Box::new(move || earlier.drain_requests()),
+            Box::new(move || earlier.drain_requests(false)),
             Box::new(move || {
                 cancelling.complete(&held);
                 assert_eq!(
@@ -752,7 +758,7 @@ fn a_discard_from_the_tail_of_a_pull_during_a_kill_serves_no_request() {
     // was queued behind its last emptiness check, from inside the pull. The kill completes the downstream right
     // after, so a request left pending is not lost.
     assert!(
-        source.request_pending.load(Ordering::SeqCst),
+        source.request_pending.exchange(false).0,
         "the discard left the wakeup for the next request"
     );
     assert_eq!(source.demand(), 1, "and its banked demand");
@@ -780,15 +786,13 @@ fn concurrent_publications_behind_a_held_cancellation_drain_are_discarded_once()
                 let pending = frame(partition as u64);
                 let queue = &source;
                 let publisher = scope.spawn(move || {
-                    queue
-                        .publish(pending, |producer, pending| {
-                            admitted.send(()).unwrap();
-                            resume_rx
-                                .recv_timeout(guard)
-                                .expect("the cancellation drain did not reach the last partition");
-                            producer.offer_to(partition, pending)
-                        })
-                        .unwrap();
+                    before_offer(move || {
+                        admitted.send(()).unwrap();
+                        resume_rx
+                            .recv_timeout(guard)
+                            .expect("the cancellation drain did not reach the last partition");
+                    });
+                    queue.offer_to(partition, pending).unwrap();
                     published.send(()).unwrap();
                 });
                 (resume, publisher)

@@ -390,7 +390,20 @@ pub(super) fn proven_problems(
                     name.as_str(),
                     "vstd::raw_ptr::PointsTo" | "vstd::raw_ptr::ptr_ref"
                 );
+            let signal_history = matches!(
+                path,
+                "euhedral-core/src/ingest/queue/signal.rs"
+                    | "euhedral-core/src/ingest/queue/verus/history.rs"
+            ) && matches!(
+                name.as_str(),
+                "vstd::resource::algebra::ResourceAlgebra"
+                    | "vstd::resource::exclusive::ExclusiveRA"
+            );
+            let signal_record = path == "euhedral-core/src/ingest/queue/signal.rs"
+                && name == "vstd::resource::algebra::Resource";
             if !ALLOWED_VSTD.contains(&name.as_str())
+                && !signal_history
+                && !signal_record
                 && !queue_raw_owner
                 && !bounded_head_permission
                 && !is_tagged_cell

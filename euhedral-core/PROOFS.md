@@ -9,6 +9,7 @@ native adapter bodies and module declarations with the reviewed dispatch.
 The checks cover the calls, arguments and handling of results. They do not
 prove the behavior of the native callbacks.
 
+- [Queue](proofs/ingest/queue.md)
 - [Single-use source](src/ingest/single_use/slot.rs). The atomic history links
   the available state to full permission for the cell containing the original
   frame. Claim and close acquire that permission only from the available state.
