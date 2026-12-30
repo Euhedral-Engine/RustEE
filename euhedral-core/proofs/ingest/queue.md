@@ -35,10 +35,42 @@ dispatch histories, weak-memory views and the producer's reservation budget.
   saturating addition and subtraction over all 64 bits of the padded word.
   The successful exchange records both orderings and the previous and next
   values. A completed observation reports zero even after late credit.
+  Request settlement debits the held entries, leaves that many and empties
+  the guard. Both the normal request path and its unwind guard use this
+  operation.
 
 The [proof clients](../../tests/unit/ingest/queue/admission.rs) exercise
 graceful close with a held entry and forced close followed by late credit
-and an offer through an independent producer view.
+and an offer through an independent producer view. A third client holds
+one counted entry across forced close, checks the publisher notification
+decision and settles that entry without subtracting below zero.
+
+## Drain signals
+
+[Signal operations](../../src/ingest/queue/signal.rs) use the weak-memory
+Boolean history and claim events. The initial check after posting a request
+or clear cannot read an older timestamp. A positive check tries to claim
+the consumer. A successful claim returns an active guard for that cell.
+Taking a pending signal uses one sequentially consistent exchange. Each
+exchange acquires the preceding message and records both values.
+
+After releasing a claim the holder fences, runs the supplied release
+callback and checks the signal again. The callback includes the request
+owner's lifecycle work where applicable. A positive recheck retries the
+claim. The [handoff lemmas](../../src/ingest/queue/verus/handoff.rs) give
+two conditional results about these events.
+
+- If a publisher's failed claim read precedes the holder's release in
+  modification order, that holder's recheck cannot predate the publication.
+  A later reset may already have taken the signal.
+- If the release is the final free state in a common claim history and
+  that history covers the retry, a positive recheck wins the claim.
+
+These results require the stated ordering or common history. The queue
+adapter does not yet construct such a history across every owner call.
+A cancellation publisher signals before notifying its owner. The owner's
+weak upgrade, claim attempt and any later retry are separate operations.
+The proof does not join that entire path through the dynamic owner.
 
 ## Entry transfer
 
@@ -66,7 +98,10 @@ closure until the client releases it.
 The [adapter checks](../../../euhedral-hashing/tests/verus_trust/ingest_queue.rs)
 compare dispatch bodies and pin the longer native methods for review. They
 detect changes to the calls, arguments, unwind cleanup and ordering. They
-do not establish the behavior of those methods.
+do not establish the behavior of those methods. The checks also cover
+registration through the completion hook, firing, the completion transition
+and its acquire read. Registration may race receiver attachment. No order
+between the registered callback and a late receiver notification is assumed.
 
 The owner decision uses the supplied owner when present and otherwise
 requests local closure. Weak upgrades, receiver lookup, completion

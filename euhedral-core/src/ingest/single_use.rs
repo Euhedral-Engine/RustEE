@@ -10,13 +10,18 @@ use crate::generics::{DownstreamSlot, LatticeReceiver, LatticeSource};
 use euhedral_data_structures::sync::Callback;
 use slot::Slot;
 use std::any::Any;
-use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::mem::forget;
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::{Arc, Weak};
+use std::thread::panicking;
 
 /// A source of one frame. It completes once the frame is taken; completed before that, it drops
 /// the frame plainly.
 ///
 /// A stopped pull gives the frame back unless completion reserved it for disposal.
+/// The registered callback waits for frame handoff or attempted disposal and
+/// the first closer's receiver notification. Notifications delivered by a
+/// concurrent or late attachment are independent.
 pub struct SingleUseSource {
     slot: Slot<FrameBox>,
     downstream: DownstreamSlot,
@@ -44,6 +49,7 @@ impl SingleUseSource {
             demand,
             |frame| self.test_stop(frame, stop),
             |frame| self.deliver(frame, consumer),
+            |frame| self.dispose(frame, true),
         )
     }
 
@@ -69,7 +75,30 @@ impl SingleUseSource {
         };
         consume(frame);
         guard.armed = false;
+        self.finish_held();
+    }
+
+    fn finish_held(&self) {
         self.complete();
+        self.slot.arrive(|| self.downstream.fire_completion());
+    }
+
+    fn dispose(&self, frame: FrameBox, held: bool) {
+        let dropped = catch_unwind(AssertUnwindSafe(|| drop(frame)));
+        if held {
+            self.finish_held();
+        } else {
+            self.downstream.fire_completion();
+        }
+        if let Err(payload) = dropped {
+            if !panicking() {
+                resume_unwind(payload);
+            }
+            if let Err(secondary) = catch_unwind(AssertUnwindSafe(|| drop(payload))) {
+                // A secondary panic payload may itself panic when dropped.
+                forget(secondary);
+            }
+        }
     }
 
     /// Concrete request path used by internal dispatch.
@@ -92,10 +121,7 @@ struct StopGuard<'a> {
 impl Drop for StopGuard<'_> {
     fn drop(&mut self) {
         if let Some(frame) = self.frame.take() {
-            let _ = catch_unwind(AssertUnwindSafe(|| drop(frame)));
-            let _ = catch_unwind(AssertUnwindSafe(|| {
-                self.source.complete();
-            }));
+            let _ = catch_unwind(AssertUnwindSafe(|| self.source.dispose(frame, true)));
         }
     }
 }
@@ -110,7 +136,7 @@ impl Drop for CompleteOnUnwind<'_> {
     fn drop(&mut self) {
         if self.armed {
             let _ = catch_unwind(AssertUnwindSafe(|| {
-                self.source.complete();
+                self.source.finish_held();
             }));
         }
     }
@@ -149,16 +175,14 @@ impl LatticeSource for SingleUseSource {
             || {
                 self.downstream.complete();
             },
-            |untaken| {
-                drop(untaken);
-                self.downstream.fire_completion();
-            },
+            |frame| self.dispose(frame, false),
+            || self.downstream.fire_completion(),
         );
     }
 
     #[inline]
     fn is_complete(&self) -> bool {
-        self.downstream.is_complete()
+        self.slot.is_closed().0
     }
 
     fn on_complete(&self, callback: Callback) -> Result<(), Callback> {

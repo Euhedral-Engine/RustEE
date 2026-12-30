@@ -1,5 +1,7 @@
 mod demand;
+mod signal;
 mod transfer;
+use signal::DrainSignal;
 pub(super) use transfer::Ending;
 use transfer::{Destination, deliver, finish_if_empty, publish_counted};
 
@@ -56,11 +58,11 @@ pub(crate) struct QueueSource {
     consumer: ClaimCell<Consumer>,
     /// A request waiting for a drain: a wakeup, not outstanding demand, so an empty queue never
     /// spins (Java's `requestPending`).
-    request_pending: AtomicBool,
+    request_pending: DrainSignal,
     /// A `clear` waiting for whoever holds the queue.
-    clear_requested: AtomicBool,
+    clear_requested: DrainSignal,
     /// A publication while closed may have missed the consumer claim.
-    published_after_close: AtomicBool,
+    published_after_close: DrainSignal,
     finish: AtomicBool,
     /// Offers entered and frames still queued; its sign says whether publication has closed.
     entries: ClosableCount,
@@ -79,9 +81,9 @@ impl QueueSource {
             producer,
             consumer: ClaimCell::new(consumer),
             queue,
-            request_pending: AtomicBool::new(false),
-            clear_requested: AtomicBool::new(false),
-            published_after_close: AtomicBool::new(false),
+            request_pending: DrainSignal::new(),
+            clear_requested: DrainSignal::new(),
+            published_after_close: DrainSignal::new(),
             finish: AtomicBool::new(false),
             entries: ClosableCount::new(),
             ending,
@@ -120,7 +122,7 @@ impl QueueSource {
         transfer::notify_after_close(&self.entries, || {
             if let Some(owner) = self.owner() {
                 // Chain racing publications so the consumer acquires every signaled slot.
-                self.published_after_close.swap(true, Ordering::SeqCst);
+                self.published_after_close.exchange(true);
                 owner.drain_finished(self);
             }
         });
@@ -161,11 +163,6 @@ impl QueueSource {
         demand::adjust::<true>(&self.demand, demand)
     }
 
-    #[inline]
-    fn take_demand(&self, delivered: u64) -> u64 {
-        demand::adjust::<false>(&self.demand, delivered)
-    }
-
     /// Closes publication and completes the source, leaving what is queued, then fires its completion notification.
     pub(super) fn close(&self) {
         self.close_unfired();
@@ -191,7 +188,7 @@ impl QueueSource {
     /// What runs after a drain lets go of the queue (Java's `onDrainFinished`): a waiting `clear`,
     /// then the owner's. A panic in either is raised after both have run.
     fn drain_finished(&self) {
-        let cleared = self.apply_clear();
+        let cleared = self.apply_clear(false);
         if let Some(panic) = cleared {
             let _ = panic::catch_unwind(AssertUnwindSafe(|| {
                 if let Some(owner) = self.owner() {
@@ -233,22 +230,19 @@ impl QueueSource {
     /// is raised after the rest are handed over and the release's tail has run.
     pub(super) fn discard_queued(&self, mut consume: impl FnMut(FrameBox)) {
         let mut panicked = None;
-        loop {
-            let Some(mut consumer) = self.try_hold() else {
-                break;
-            };
-            self.published_after_close.swap(false, Ordering::SeqCst);
+        let mut next = self.try_hold();
+        while let Some(mut consumer) = next {
+            self.published_after_close.exchange(false);
             self.drain_catching(&mut consumer, &mut consume, &mut panicked);
-            // A racing publisher either takes the released claim or signals another drain.
-            consumer.release_seq_cst();
-            if !self.published_after_close.load(Ordering::SeqCst) {
-                break;
-            }
+            next = self
+                .published_after_close
+                .retry(&self.consumer, consumer, || {}, || || {})
+                .0;
         }
         // No `drain_requests` here, as Java's `discardQueued` has none: this runs from the tail of a pull (the owner's
         // `drain_finished`) when a kill is under way, and a worker that entered from a pull must not push. The kill
         // completes the downstream right after, so no request is lost by leaving one pending.
-        panicked = self.apply_clear().or(panicked);
+        panicked = self.apply_clear(false).or(panicked);
         if let Some(panic) = panicked {
             panic::resume_unwind(panic);
         }
@@ -279,9 +273,8 @@ impl QueueSource {
     /// Drops every queued frame plainly. A drain that holds the queue drops them when it lets go,
     /// so the call never waits.
     pub(super) fn clear(&self) {
-        self.clear_requested.store(true, Ordering::SeqCst);
-        let panicked = self.apply_clear();
-        self.drain_requests();
+        let panicked = self.apply_clear(true);
+        self.drain_requests(false);
         if let Some(panic) = panicked {
             panic::resume_unwind(panic);
         }
@@ -290,16 +283,17 @@ impl QueueSource {
     /// Drops the queued frames plainly while a `clear` is waiting, if the queue can be had. Only a
     /// holder takes the request off, so a `clear` that finds the queue held is answered by the
     /// holder. Returns the first panic from dropping a frame; the rest were dropped all the same.
-    fn apply_clear(&self) -> Option<Box<dyn Any + Send>> {
+    fn apply_clear(&self, post: bool) -> Option<Box<dyn Any + Send>> {
         let mut panicked = None;
-        while self.clear_requested.load(Ordering::SeqCst) {
-            let Some(mut consumer) = self.try_hold() else {
-                break;
-            };
-            if self.clear_requested.swap(false, Ordering::SeqCst) {
+        let mut next = self.clear_requested.start(&self.consumer, post, || || {}).0;
+        while let Some(mut consumer) = next {
+            if self.clear_requested.exchange(false).0 {
                 self.drain_catching(&mut consumer, drop, &mut panicked);
             }
-            consumer.release_seq_cst();
+            next = self
+                .clear_requested
+                .retry(&self.consumer, consumer, || {}, || || {})
+                .0;
         }
         panicked
     }
@@ -307,28 +301,26 @@ impl QueueSource {
     /// Delivers queued frames to the receiver while requests are waiting and no other drain holds
     /// the queue (Java's `drainRequests`).
     #[inline]
-    fn drain_requests(&self) {
-        // The wakeup is published before the claim is tried: the releasing holder either sees it,
-        // or the requester takes the claim itself.
-        while self.request_pending.load(Ordering::SeqCst) {
+    fn drain_requests(&self, post: bool) {
+        let prepare = || {
             #[cfg(test)]
             let after_claim = tests::before_request_claim();
-            let Some(consumer) = self.try_hold() else {
-                return;
+            move || {
+                #[cfg(test)]
+                if let Some(after_claim) = after_claim {
+                    after_claim();
+                }
+            }
+        };
+        let mut next = self.request_pending.start(&self.consumer, post, prepare).0;
+        while let Some(consumer) = next {
+            // Take the wakeup and acquire the demand banked before it.
+            let receiver = if self.request_pending.exchange(false).0 {
+                self.downstream.fast_receiver()
+            } else {
+                None
             };
-            #[cfg(test)]
-            if let Some(after_claim) = after_claim {
-                after_claim();
-            }
-            // One read-modify-write takes the wakeup and synchronizes with the store that set it,
-            // so the demand banked before that store is seen below (a plain store of `false`
-            // could overwrite a racing request's and leave this holder reading older demand).
-            if !self.request_pending.swap(false, Ordering::SeqCst) {
-                consumer.release_seq_cst();
-                self.drain_finished();
-                continue;
-            }
-            let delivered = match self.downstream.fast_receiver() {
+            let (consumer, delivered) = match receiver {
                 Some(receiver) if !self.downstream.is_complete() => {
                     // Counted before each push, so a push that panics still counts: the frame
                     // left the queue.
@@ -372,23 +364,27 @@ impl QueueSource {
                     let consumer = guard.consumer.take().expect("held until disarmed");
                     // Accounted before the claim is released, so the next holder cannot
                     // over-deliver.
-                    self.take_demand(delivered);
-                    transfer::release_drain(&pushed, consumer);
-                    Some(delivered)
+                    demand::settle(&self.demand, &pushed);
+                    (consumer, Some(delivered))
                 }
-                _ => {
-                    consumer.release_seq_cst();
-                    None
-                }
+                _ => (consumer, None),
             };
-            self.drain_finished();
-            // A request refused while the queue was held (or while `drain_finished` held it) is
-            // seen by the loop's condition.
-            if let Some(delivered) = delivered
-                && self.end_if_drained(delivered)
-            {
-                self.complete_owner();
-            }
+            next = self
+                .request_pending
+                .retry(
+                    &self.consumer,
+                    consumer,
+                    || {
+                        self.drain_finished();
+                        if let Some(delivered) = delivered
+                            && self.end_if_drained(delivered)
+                        {
+                            self.complete_owner();
+                        }
+                    },
+                    prepare,
+                )
+                .0;
         }
     }
 
@@ -452,26 +448,25 @@ impl QueueSource {
         #[cfg(test)]
         race::before_banking();
         self.add_demand(demand);
-        self.request_pending.store(true, Ordering::SeqCst);
-        self.drain_requests();
+        self.drain_requests(true);
     }
 }
 
 /// Accounts pushed demand, releases the queue claim, and runs `drain_finished` if a request drain
 /// unwinds before the guard is disarmed.
-struct RequestDrainGuard<'a> {
+struct RequestDrainGuard<'a, 'held> {
     source: &'a QueueSource,
     consumer: Option<ClaimGuard<'a, Consumer>>,
-    pushed: &'a Leaving<'a>,
+    pushed: &'held Leaving<'a>,
 }
 
-impl Drop for RequestDrainGuard<'_> {
+impl Drop for RequestDrainGuard<'_, '_> {
     fn drop(&mut self) {
         if let Some(consumer) = self.consumer.take() {
             // What was pushed is off the demand, so a later holder pushes no more than was asked
             // for.
-            self.source.take_demand(self.pushed.held());
-            transfer::release_drain(self.pushed, consumer);
+            demand::settle(&self.source.demand, self.pushed);
+            consumer.release_seq_cst();
             let _ = panic::catch_unwind(AssertUnwindSafe(|| self.source.drain_finished()));
         }
     }

@@ -525,6 +525,12 @@ exports_files(["src/ingest/queue/demand.rs"], visibility = [
 ])
 
 # Named by a `#[path]` in another package.
+exports_files(["src/ingest/queue/signal.rs"], visibility = [
+    "//:__pkg__",
+    "//euhedral-ingest-proofs:__pkg__",
+])
+
+# Named by a `#[path]` in another package.
 exports_files(["src/ingest/queue/transfer.rs"], visibility = [
     "//:__pkg__",
     "//euhedral-ingest-proofs:__pkg__",

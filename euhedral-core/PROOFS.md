@@ -9,6 +9,7 @@ native adapter bodies and module declarations with the reviewed dispatch.
 The checks cover the calls, arguments and handling of results. They do not
 prove the behavior of the native callbacks.
 
+- [Queue](proofs/ingest/queue.md)
 - [Single-use source](src/ingest/single_use/slot.rs). The atomic history links
   the available state to full permission for the cell containing the original
   frame. Claim and close acquire that permission only from the available state.
@@ -16,8 +17,13 @@ prove the behavior of the native callbacks.
   completion intervened. A pull delivers at most one frame within demand.
   Delivery requires a negative stop result. A push requires positive demand
   and a receiver. Close claims the slot before notification and passes the
-  untaken frame, if any, to the release callback. Once the history records
-  closure, every subsequent update preserves it.
+  untaken frame, if any, to disposal. The first close has no earlier closed
+  event in the history. Later closes preserve closure and any recorded
+  arrival. Status uses an acquire load of this history. A held frame alone
+  does not signal closure. The registered callback waits for frame release and
+  the first closer's receiver notification. Notifications delivered by concurrent
+  or late attachments are independent.
+  Tests check both orders, reentrancy and unwinding through disposal.
 - [Fixed batch](src/ingest/array/batch.rs). Given a positive maximum, the
   chunk size is the batch length clamped to one through that maximum. Offers
   to partition zero follow the input order. A refusal returns the failed
@@ -30,8 +36,6 @@ prove the behavior of the native callbacks.
   wrapping. Execution empties the letter and hands the original frame and
   reason to the handler on a positive liveness check. Giving up a frame passes
   it to disposal unless a live send succeeds.
-- [Queue](proofs/ingest/queue.md)
-- [Pipeline runner](proofs/ingest/pipeline_runner.md)
 
 ## Boundaries
 

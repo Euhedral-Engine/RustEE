@@ -347,3 +347,59 @@ fn a_stopped_pull_disposes_the_frame_if_completion_claimed_it_during_stop() {
     counts.assert_plainly_dropped(1);
     assert_eq!(source.pull(&mut |_| unreachable!(), &mut |_| false, 1), 0);
 }
+
+#[test]
+fn a_second_completion_reports_closed_before_the_first_notifies_the_receiver() {
+    let source = SingleUseSource::wrap(frame(7));
+    source.slot.close(
+        || {
+            source.complete();
+            assert!(source.is_complete());
+            assert!(source.downstream.complete());
+        },
+        |frame| source.dispose(frame, false),
+        || unreachable!(),
+    );
+}
+
+#[test]
+fn delivery_alone_reports_completion_only_after_the_consumer_returns() {
+    let source = SingleUseSource::wrap(frame(7));
+    assert_eq!(
+        source.pull(&mut |_| assert!(!source.is_complete()), &mut |_| false, 1),
+        1
+    );
+    assert!(source.is_complete());
+}
+
+#[test]
+fn a_panicking_payload_during_disposal_preserves_the_original_stop_panic() {
+    use crate::frames::Frame;
+    use std::panic::panic_any;
+
+    static PAYLOAD_DROPPED: AtomicBool = AtomicBool::new(false);
+    struct Recursive;
+    impl Drop for Recursive {
+        fn drop(&mut self) {
+            PAYLOAD_DROPPED.store(true, Ordering::Relaxed);
+            panic_any(Recursive);
+        }
+    }
+
+    struct FailingFrame;
+    impl Frame for FailingFrame {}
+    impl Drop for FailingFrame {
+        fn drop(&mut self) {
+            panic_any(Recursive);
+        }
+    }
+
+    let source = SingleUseSource::wrap(FrameBox::new(FrameHeader::new(11), FailingFrame));
+    let panic = catch_unwind(AssertUnwindSafe(|| {
+        source.pull(&mut |_| unreachable!(), &mut |_| panic!("stop failed"), 1)
+    }))
+    .unwrap_err();
+    assert!(PAYLOAD_DROPPED.load(Ordering::Relaxed));
+    assert_eq!(panic.downcast_ref::<&str>(), Some(&"stop failed"));
+    assert!(source.is_complete());
+}
