@@ -4370,6 +4370,8 @@ fn ingest_dispatch_preserves_the_checked_arguments_and_outcomes() {
     assert!(initial.is_empty(), "{initial:?}");
     for (module, before, after) in [
         ("single_use", "self.slot.pull(", "self.unchecked.pull("),
+        ("single_use", "use slot::Slot;", "use alternate::Slot;"),
+        ("mod", "pub use array::", "pub use unchecked::"),
         ("single_use", "guard.armed = false", "guard.armed = true"),
         ("single_use", "if self.armed", "if !self.armed"),
         ("single_use", "self.frame.take()", "None"),

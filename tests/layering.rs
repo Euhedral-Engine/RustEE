@@ -200,6 +200,10 @@ fn crates_depend_only_on_lower_layers() {
                 // A crate may name itself to turn on its own features for its tests.
                 continue;
             }
+            assert_ne!(
+                dep, "euhedral-ingest-proofs",
+                "{member} depends on a verification target"
+            );
             let theirs = layer(&dep).unwrap_or_else(|| panic!("add {dep} to LAYERS"));
             assert!(
                 theirs < own,

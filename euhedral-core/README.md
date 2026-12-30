@@ -4,6 +4,8 @@ The RustEE runtime: frames, the lattice that runs them, and the sources that fee
 
 `euhedral-graph`, `euhedral-io`, `euhedral-memory`, `euhedral-gpu` and `euhedral-benchmarks` build on it, and so do applications.
 
+See [Core proofs](PROOFS.md) for ingest guarantees and their boundaries.
+
 ## How work moves
 
 A **frame** is a unit of work, like a kernel. A **`LatticeSource`** is a programmable stream of

@@ -2,7 +2,7 @@
 
 use super::rules::{
     required_effects, unconditional_item_start, unconditional_module_item,
-    unconditional_private_module,
+    unconditional_private_module, unique_item_start,
 };
 use super::tokens::tokens;
 use super::workspace::Source;
@@ -64,11 +64,28 @@ const HOSTS: &[Adapter] = &[
 
 pub(super) fn problems(sources: &[Source]) -> Vec<String> {
     let mut issues = Vec::new();
+    let root = sources
+        .iter()
+        .find(|source| source.path == "euhedral-core/src/lib.rs")
+        .map(|source| tokens(&source.text))
+        .unwrap_or_default();
+    if unique_item_start(&root, &tokens("; pub mod ingest;")).is_none() {
+        issues.push("missing public core ingest module".to_owned());
+    }
     let parent = sources
         .iter()
         .find(|source| source.path == "euhedral-core/src/ingest/mod.rs")
         .map(|source| tokens(&source.text))
         .unwrap_or_default();
+    for export in [
+        "pub use array::ArrayIngestSink;",
+        "pub use dead_letter::{DeadLetterHandle, DeadLetterReason, give_up};",
+        "pub use single_use::SingleUseSource;",
+    ] {
+        if unconditional_item_start(&parent, &tokens(export)).is_none() {
+            issues.push(format!("missing ingest export {export}"));
+        }
+    }
     for (host, children, methods) in HOSTS {
         if !unconditional_private_module(&parent, &format!("pub mod {host};")) {
             issues.push(format!("missing public ingest module {host}"));
@@ -79,6 +96,27 @@ pub(super) fn problems(sources: &[Source]) -> Vec<String> {
             continue;
         };
         let body = tokens(&source.text);
+        let bindings: &[&str] = match *host {
+            "single_use" => &[
+                "use slot::Slot;",
+                "use crate::frames::FrameBox;",
+                "use crate::generics::{DownstreamSlot, LatticeReceiver, LatticeSource};",
+            ],
+            "array" => &[
+                "use super::queue::{DEFAULT_CHUNK, Ending, QueueSource};",
+                "use crate::frames::FrameBox;",
+            ],
+            "dead_letter" => &[
+                "use crate::frames::{Frame, FrameBox, FrameError, FrameHeader};",
+                "use crate::ingest::QueueIngestSink;",
+            ],
+            _ => unreachable!(),
+        };
+        for binding in bindings {
+            if unconditional_item_start(&body, &tokens(binding)).is_none() {
+                issues.push(format!("{path}: missing binding {binding}"));
+            }
+        }
         if *host == "single_use" {
             if unconditional_item_start(&body, &tokens("mod access;")).is_none() {
                 issues.push(format!("{path}: missing access permission"));
