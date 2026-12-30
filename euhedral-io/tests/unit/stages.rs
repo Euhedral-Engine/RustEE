@@ -3573,3 +3573,259 @@ fn attached_graceful_close_retires_orphaned_long_deadline_timer() {
     assert_eq!(fired.load(Ordering::SeqCst), 1);
     assert_eq!(raw_live.load(Ordering::SeqCst), 0);
 }
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+#[test]
+fn epoll_readiness_preserves_remaining_completions_after_unwind() {
+    use std::io::Write;
+    use std::os::fd::AsRawFd;
+    use std::os::unix::net::UnixStream;
+    use std::panic::{AssertUnwindSafe, catch_unwind, panic_any};
+
+    struct PanicOnDrop(Arc<AtomicUsize>);
+
+    impl Drop for PanicOnDrop {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            panic!("panic payload destructor");
+        }
+    }
+
+    let opts = unpaced_options(Clock::wall());
+    let transport = Arc::new(crate::positional::EpollTransport::new(&opts).unwrap());
+    let engine = IoStageEngine::unattached(transport, &opts).unwrap();
+    let (recv, mut send) = UnixStream::pair().unwrap();
+    let drops = Arc::new(AtomicUsize::new(0));
+    for id in [1, 2, 3] {
+        let drops = drops.clone();
+        assert!(matches!(
+            engine
+                .submit_direct(
+                    PrimitiveOp::Recv {
+                        sock: recv.as_raw_fd() as usize
+                    },
+                    IoBuf {
+                        bytes: vec![0],
+                        filled: 0
+                    }
+                    .into(),
+                    DirectKind::SingleFills,
+                    Then::Io(Box::new(move |done| {
+                        if id == 2 {
+                            panic_any(PanicOnDrop(drops));
+                        }
+                        result_frame(id, done)
+                    })),
+                    None,
+                    None,
+                )
+                .unwrap(),
+            DirectSubmitResult::Direct(_)
+        ));
+    }
+    engine
+        .start_quantum(
+            IoQuantum::direct_retry(
+                PrimitiveOp::Recv {
+                    sock: recv.as_raw_fd() as usize,
+                },
+                IoBuf {
+                    bytes: vec![0],
+                    filled: 0,
+                }
+                .into(),
+                DirectKind::SingleFills,
+                None,
+                Then::Io(Box::new(|done| result_frame(4, done))),
+                None,
+            ),
+            None,
+        )
+        .unwrap();
+    assert_eq!(engine.step_graph_once(), 1);
+    assert_eq!(engine.unreaped_count(), 4);
+    engine.complete_gracefully();
+    send.write_all(&[1, 2, 3, 4]).unwrap();
+
+    let marker = Arc::new(());
+    let mut first = Vec::new();
+    let panic = catch_unwind(AssertUnwindSafe(|| {
+        engine.shared.run_readiness(0, 4, &mut |frame| {
+            let id = frame.header().id_hash();
+            first.push((id, take_result::<IoDone>(frame).buf.bytes[0]));
+            engine.shared.run_readiness(0, 4, &mut |_| {
+                panic!("a nested poll must not replay detached frames");
+            });
+            panic_any(marker.clone());
+        });
+    }))
+    .expect_err("the emitter panic must propagate");
+    assert!(Arc::ptr_eq(
+        panic.downcast_ref::<Arc<()>>().unwrap(),
+        &marker
+    ));
+    assert_eq!(first, [(1, 1)]);
+    assert_eq!(drops.load(Ordering::Relaxed), 1);
+    assert_eq!(engine.panicked(), 1);
+    assert_eq!(engine.unreaped_count(), 0);
+    assert_eq!(engine.pending(), 2);
+    assert!(!engine.is_complete());
+
+    engine.reap();
+    let mut delivered = Vec::new();
+    engine.shared.run_readiness(0, 4, &mut |frame| {
+        let id = frame.header().id_hash();
+        let done = take_result::<IoDone>(frame);
+        assert_eq!(done.result.unwrap(), 1);
+        delivered.push((id, done.buf.bytes[0]));
+    });
+    assert_eq!(delivered, [(3, 3), (4, 4)]);
+    assert_eq!(engine.pending(), 0);
+    engine.reap();
+    assert!(engine.is_complete());
+}
+
+#[test]
+fn reentrant_forced_close_drains_queued_completions_even_when_delivery_unwinds() {
+    use std::panic::{AssertUnwindSafe, catch_unwind, panic_any};
+
+    struct DiagnosticReceiver {
+        emit: Box<dyn Fn(FrameBox) + Send + Sync>,
+        completes: Arc<AtomicUsize>,
+    }
+
+    impl LatticeTerminal for DiagnosticReceiver {
+        fn add_upstream(&self, _: Arc<dyn LatticeSource>) {}
+    }
+
+    impl LatticeReceiver for DiagnosticReceiver {
+        fn push(&self, frame: FrameBox) {
+            (self.emit)(frame);
+        }
+
+        fn on_complete(&self) {
+            self.completes.fetch_add(1, Ordering::SeqCst);
+        }
+
+        fn on_error(&self, error: Failure) {
+            panic!("unexpected downstream error: {error:?}");
+        }
+    }
+
+    for readiness in [false, true] {
+        for unwind in [false, true] {
+            let transport = FakeTransport::new();
+            let engine =
+                IoStageEngine::unattached(transport.clone(), &unpaced_options(Clock::wall()))
+                    .unwrap();
+            let source = engine.source().unwrap();
+            let drops = [
+                Arc::new(AtomicBool::new(false)),
+                Arc::new(AtomicBool::new(false)),
+            ];
+            for (id, dropped) in [7, 8].into_iter().zip(&drops) {
+                transport.push_blocking(BlockingStepResult::Done(StepOutcome::Unit));
+                engine
+                    .start_quantum(
+                        blocking_unit_quantum(id, DropTracker(dropped.clone())),
+                        None,
+                    )
+                    .unwrap();
+            }
+            engine.reap();
+            assert_eq!(
+                (engine.live(), engine.pending(), engine.unreaped_count()),
+                (0, 2, 0)
+            );
+
+            let seen = Arc::new(Seen::default());
+            let all_dropped = drops.clone();
+            assert!(
+                engine
+                    .on_complete(Box::new({
+                        let seen = seen.clone();
+                        move || {
+                            seen.released.store(
+                                all_dropped.iter().all(|flag| flag.load(Ordering::SeqCst)),
+                                Ordering::SeqCst,
+                            );
+                            seen.runs.fetch_add(1, Ordering::SeqCst);
+                        }
+                    }))
+                    .is_ok()
+            );
+
+            let completed_returned = Arc::new(AtomicBool::new(false));
+            let delivered = Arc::new(Mutex::new(Vec::new()));
+            let weak = Arc::downgrade(&engine);
+            let downstream_completed = Arc::new(AtomicUsize::new(0));
+            let receiver = Arc::new(DiagnosticReceiver {
+                emit: Box::new({
+                    let completed_returned = completed_returned.clone();
+                    let delivered = delivered.clone();
+                    let seen = seen.clone();
+                    let downstream_completed = downstream_completed.clone();
+                    move |frame| {
+                        let id = frame.header().id_hash();
+                        delivered
+                            .lock()
+                            .unwrap()
+                            .push((id, downstream_completed.load(Ordering::SeqCst)));
+                        if id == 7 {
+                            weak.upgrade().unwrap().complete();
+                            completed_returned.store(true, Ordering::SeqCst);
+                        }
+                        assert_eq!(seen.runs.load(Ordering::SeqCst), 0);
+                        drop(frame);
+                        if unwind {
+                            panic_any(73u32);
+                        }
+                    }
+                }),
+                completes: downstream_completed,
+            });
+            engine.add_compat_downstream(source, receiver.clone());
+
+            let result = catch_unwind(AssertUnwindSafe(|| {
+                if readiness {
+                    engine.request(2);
+                } else {
+                    assert_eq!(
+                        engine.pull(&mut |frame| receiver.push(frame), &mut |_| false, 2),
+                        2
+                    );
+                }
+            }));
+            match result {
+                Err(panic) if unwind => assert_eq!(panic.downcast_ref::<u32>(), Some(&73)),
+                Ok(()) if !unwind => {}
+                _ => panic!("queued delivery must propagate only the receiver's panic"),
+            }
+            assert!(completed_returned.load(Ordering::SeqCst));
+            let expected: &[(u64, usize)] = if unwind { &[(7, 0)] } else { &[(7, 0), (8, 1)] };
+            assert_eq!(*delivered.lock().unwrap(), expected);
+
+            assert_eq!(engine.pending(), 0, "queued suffix must retire");
+            assert_eq!(engine.unreaped_count(), 0);
+            assert!(engine.is_complete());
+            assert_eq!(seen.runs.load(Ordering::SeqCst), 1);
+            assert_eq!(receiver.completes.load(Ordering::SeqCst), 1);
+            assert!(seen.released.load(Ordering::SeqCst));
+            assert_eq!(
+                drops.each_ref().map(|flag| flag.load(Ordering::SeqCst)),
+                [true; 2]
+            );
+
+            assert_eq!(engine.reap(), 0);
+            engine.request(16);
+            assert_eq!(
+                engine.pull(&mut |frame| receiver.push(frame), &mut |_| false, 16),
+                0
+            );
+            engine.complete();
+            assert_eq!(*delivered.lock().unwrap(), expected);
+            assert_eq!(seen.runs.load(Ordering::SeqCst), 1);
+            assert_eq!(receiver.completes.load(Ordering::SeqCst), 1);
+        }
+    }
+}
