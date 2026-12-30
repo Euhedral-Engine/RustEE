@@ -1,8 +1,8 @@
 # The pipeline on Gitea's runners: the twin of .github/workflows/ci.yml (scripts/ci/test_workflow_twins.py pins the two
 # together). The steps shared with it are identical; a step whose name ends in `(gitea)` exists only here, and one that
-# ends in `(github)` only there. Bazel runs builds, Clippy (Linux and Windows), unit/integration/doc tests (`bazel`),
+# ends in `(github)` only there. Bazel runs builds, Clippy (Linux and Windows), unit/integration/doc tests (`bazel`), Miri shards (`miri`),
 # release stress and replay tests (`bazel-release`), and GPU device tests (`device-bazel`). Cargo stays only for checks
-# Bazel does not cover: rustfmt, rustdoc, the Android target check, loom models, and Miri shards; the `verus` job checks the proofs of weak memory, data structures and core. What this file has
+# Bazel does not cover: rustfmt, rustdoc, the Android target check, and loom models; the `verus` job checks the proofs of weak memory, data structures and core. What this file has
 # and the GitHub one lacks: the `workflows` job (actionlint + shellcheck), the `device-bazel` job (the machine's card
 # on `arbiter-gpu-bazel`), the `check-repo` job (forge's conformance check, fetched from forge's main), `windows-bazel`
 # (this file's name for GitHub's `bazel-windows`), and a run on a push to main. What the GitHub one has and this lacks:
@@ -17,8 +17,8 @@
 # was cancelled (a skipped job counts as passed): it is the one check to require, as `ci / ci-ok (pull_request)`. The
 # workflow's name and that job's id are what make the context's name, so they do not change.
 #
-# Labels (the runners' contract): `arbiter-docker` is a container job under the arbiter; `arbiter-docker-unconfined` is
-# the same with seccomp unconfined (used by Miri); `arbiter-docker-bazel` runs Bazel 9.3.3 with a CI-only Bazel store,
+# Labels (the runners' contract): `arbiter-docker` is a container job under the arbiter;
+# `arbiter-docker-bazel` runs Bazel 9.3.3 with a CI-only Bazel store,
 # gets the commit at /checkout and no token or secret (the runner enforces all three); `arbiter-gpu-bazel` is the same
 # Bazel runner with the card, driver libraries, and NVRTC attached; `arbiter-windows` is a fresh Windows VM per job
 # (one at a time, so Windows jobs queue; 30 minutes at most; the public internet only through an egress proxy; no
@@ -358,170 +358,35 @@ jobs:
         if: always()
         run: bazel shutdown
 
-  # Nothing is built twice: `miri-build` builds Miri's sysroot and, once, every selection of tests the shards run
-  # (scripts/ci/miri-shards.json, selected by `changes`), and hands its target directory, sysroot, and Cargo registry
-  # to the shards as an artifact (a tarball, which keeps file times), so a shard only installs the toolchain and runs
-  # tests offline.
-  miri-build:
-    name: Build Miri tests
-    needs: changes
-    if: needs.changes.outputs.miri == 'true'
-    runs-on: arbiter-docker-unconfined
-    env:
-      ARBITER_ARGS: "--threads 2 --mem 2G"
-      ARBITER_EST: "300"
-      MATRIX: ${{ needs.changes.outputs.miri_matrix }}
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-
-      # mise installs the toolchain; the later steps get its environment (rustup's directories, its toolchain) and its
-      # directories on PATH through the files the runner reads between steps.
-      - name: Install the pinned Rust toolchain (gitea)
-        run: |
-          mise install rust >/dev/null
-          mise env --json | /usr/bin/python3 -I -c '
-          import json, os, sys
-          env = json.load(sys.stdin)
-          with open(os.environ["GITHUB_ENV"], "a") as f:
-              for key in ("CARGO_HOME", "RUSTUP_HOME", "RUSTUP_TOOLCHAIN"):
-                  if key in env:
-                      f.write(key + "=" + env[key] + "\n")
-          have = os.environ["PATH"].split(":")
-          with open(os.environ["GITHUB_PATH"], "a") as f:
-              for entry in env.get("PATH", "").split(":"):
-                  if entry and entry not in have:
-                      f.write(entry + "\n")
-          '
-          eval "$(mise env -s bash)"
-          rustc --version
-          cargo --version
-
-      # CARGO_HOME is pinned to $HOME/.cargo after rustup installs the nightly toolchain into the runner's RUSTUP_HOME,
-      # so `miri-build` packs only this build's registry and parallel shards never unpack into a shared cache volume.
-      - name: Install the pinned nightly toolchain with Miri
-        run: |
-          toolchain=$(cat scripts/ci/miri-toolchain)
-          rustup toolchain install "$toolchain" --profile minimal --component miri --component rust-src
-          echo "RUSTUP_TOOLCHAIN=$toolchain" >> "$GITHUB_ENV"
-          echo "CARGO_HOME=$HOME/.cargo" >> "$GITHUB_ENV"
-
-      # Built from the fresh checkout, whose files are newer than anything restored: nothing stale is reused.
-      - name: Build Miri's sysroot and the tests
-        run: |
-          cargo miri setup
-          /usr/bin/python3 -I scripts/ci/miri_build.py --matrix "$MATRIX" > miri-build.sh
-          bash -ex miri-build.sh
-          # A name in a shard that no test has (a renamed test) would silently drop it from the run.
-          /usr/bin/python3 -I scripts/ci/miri_build.py --check-names --matrix "$MATRIX"
-
-      # The commit the build is of: a shard refuses a build that is not of its own checkout. The Cargo registry index
-      # (and crate archive cache when present) travels with target/miri and the sysroot so every shard runs offline.
-      - name: Pack the target directory, sysroot, and Cargo registry
-        run: |
-          git rev-parse HEAD > target/miri/built-from-commit
-          case "$GITHUB_WORKSPACE" in /*) ;; *) echo "GITHUB_WORKSPACE must be absolute, got ${GITHUB_WORKSPACE:-<unset>}"; exit 1 ;; esac
-          case "$HOME" in /*) ;; *) echo "HOME must be absolute, got ${HOME:-<unset>}"; exit 1 ;; esac
-          test "${CARGO_HOME:-}" = "$HOME/.cargo" || { echo "CARGO_HOME must be $HOME/.cargo, got ${CARGO_HOME:-<unset>}"; exit 1; }
-          test -d "$CARGO_HOME/registry/index" || { echo "missing Cargo registry index at $CARGO_HOME/registry/index"; exit 1; }
-          paths=(
-            "${GITHUB_WORKSPACE#/}/target/miri"
-            "${HOME#/}/.cache/miri"
-            "${CARGO_HOME#/}/registry/index"
-          )
-          if [ -d "$CARGO_HOME/registry/cache" ]; then
-            paths+=("${CARGO_HOME#/}/registry/cache")
-          fi
-          tar --use-compress-program="zstd -T0 -3" -C / -cf "$RUNNER_TEMP/miri-build.tar.zst" "${paths[@]}"
-
-      # Gitea's artifact backend takes the v3 actions; v4 refuses a server that is not github.com.
-      - name: Upload the build (gitea)
-        uses: actions/upload-artifact@v3
-        with:
-          name: miri-build
-          path: ${{ runner.temp }}/miri-build.tar.zst
-          # A re-run of one shard days later still finds it; a re-run of the build replaces it.
-          retention-days: 7
-
-  # One job per shard of `changes`' matrix (a dynamic matrix: Gitea 28 or newer). The `if` keeps an empty matrix from
-  # being expanded, which would fail the job. A matrix job's lease is the job's own, set before the matrix expands, so
-  # it asks for the largest shard: the most seeds one job runs (scripts/ci/affected.py SEEDS_PER_JOB) and the most memory
-  # a shard asks for (its `mem`, or MIRI_MEM); test_workflow_twins.py checks both against the shards file.
+  # Each selected seed range has its own Bazel test and CI job.
   miri:
     name: Miri (${{ matrix.name }})
-    needs: [changes, miri-build]
+    needs: changes
     if: needs.changes.outputs.miri == 'true'
     strategy:
       matrix: ${{ fromJSON(needs.changes.outputs.miri_matrix) }}
-    runs-on: arbiter-docker-unconfined
+    runs-on: arbiter-docker-bazel
     env:
       ARBITER_ARGS: "--threads 8 --mem 2G"
       ARBITER_EST: "240"
-      MIRIFLAGS: ${{ matrix.miriflags }}
-      COMMANDS: ${{ matrix.commands }}
+    defaults:
+      run:
+        shell: bash
     steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
+      - name: Copy the runner's checkout (gitea)
+        run: cp -a /checkout/. .
 
-      # mise installs the toolchain; the later steps get its environment (rustup's directories, its toolchain) and its
-      # directories on PATH through the files the runner reads between steps.
-      - name: Install the pinned Rust toolchain (gitea)
-        run: |
-          mise install rust >/dev/null
-          mise env --json | /usr/bin/python3 -I -c '
-          import json, os, sys
-          env = json.load(sys.stdin)
-          with open(os.environ["GITHUB_ENV"], "a") as f:
-              for key in ("CARGO_HOME", "RUSTUP_HOME", "RUSTUP_TOOLCHAIN"):
-                  if key in env:
-                      f.write(key + "=" + env[key] + "\n")
-          have = os.environ["PATH"].split(":")
-          with open(os.environ["GITHUB_PATH"], "a") as f:
-              for entry in env.get("PATH", "").split(":"):
-                  if entry and entry not in have:
-                      f.write(entry + "\n")
-          '
-          eval "$(mise env -s bash)"
-          rustc --version
-          cargo --version
+      - name: Check the pinned Bazel version
+        run: test "$(bazel --version)" = "bazel $(cat .bazelversion)"
 
-      # CARGO_HOME is pinned to $HOME/.cargo after rustup installs the nightly toolchain into the runner's RUSTUP_HOME,
-      # matching `miri-build` and keeping unpacked registry files private to this shard job.
-      - name: Install the pinned nightly toolchain with Miri
-        run: |
-          toolchain=$(cat scripts/ci/miri-toolchain)
-          rustup toolchain install "$toolchain" --profile minimal --component miri --component rust-src
-          echo "RUSTUP_TOOLCHAIN=$toolchain" >> "$GITHUB_ENV"
-          echo "CARGO_HOME=$HOME/.cargo" >> "$GITHUB_ENV"
-
-      # Cargo rebuilds what a source newer than its output may have changed. The build job built from this commit, so
-      # the sources are dated before its outputs, which are then used as they are.
-      - name: Restore source timestamps
-        run: git ls-files -z | xargs -0 touch -d 2000-01-01
-
-      - name: Download the build (gitea)
-        uses: actions/download-artifact@v3
-        with:
-          name: miri-build
-          path: ${{ runner.temp }}
-
-      - name: Unpack the target directory, sysroot, and Cargo registry
-        run: |
-          case "$HOME" in /*) ;; *) echo "HOME must be absolute, got ${HOME:-<unset>}"; exit 1 ;; esac
-          test "${CARGO_HOME:-}" = "$HOME/.cargo" || { echo "CARGO_HOME must be $HOME/.cargo, got ${CARGO_HOME:-<unset>}"; exit 1; }
-          tar --use-compress-program="zstd -T0" --no-same-owner -C / -xf "$RUNNER_TEMP/miri-build.tar.zst"
-          built=$(cat target/miri/built-from-commit)
-          test "$built" = "$(git rev-parse HEAD)" || { echo "the build is of $built, this checkout is $(git rev-parse HEAD): re-run the build job"; exit 1; }
-          test -d "$CARGO_HOME/registry/index" || { echo "missing Cargo registry index at $CARGO_HOME/registry/index after unpack"; exit 1; }
-
-      # -e stops at the first failing command; -x logs each command as it starts.
-      # CARGO_NET_OFFLINE=true fails closed if any shard tries to contact crates.io instead of using the packed registry.
-      - name: Miri
+      - name: Run the Miri shard
         env:
-          CARGO_NET_OFFLINE: "true"
-        run: bash -ex -c "$COMMANDS"
+          MIRI_ROW: ${{ toJSON(matrix) }}
+        run: /usr/bin/python3 -I scripts/ci/run_miri_shard.py
+
+      - name: Stop the Bazel server (gitea)
+        if: always()
+        run: bazel shutdown
 
   # Check the release proof counts for each action and audit
   # each crate's VIR from that build. Separate probes exercise the weak-memory rules.
@@ -962,7 +827,7 @@ jobs:
   # Always runs, and fails only if a job failed or was cancelled: a job skipped because no crate it covers was affected
   # counts as success. This is the one check to require on a branch.
   ci-ok:
-    needs: [changes, workflows, cargo-checks, check-repo, bazel, bazel-release, device-bazel, miri-build, miri, verus, windows-bazel]
+    needs: [changes, workflows, cargo-checks, check-repo, bazel, bazel-release, device-bazel, miri, verus, windows-bazel]
     if: always()
     runs-on: arbiter-docker
     env:

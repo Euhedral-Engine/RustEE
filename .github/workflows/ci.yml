@@ -1,11 +1,11 @@
 # Builds and tests the crates a change affects, on Linux and Windows: Bazel drives Clippy with warnings as errors,
 # unit/integration/doc tests (`bazel` and `bazel-windows`), and release stress and replay tests (`bazel-release`); Cargo
-# runs only checks Bazel does not cover (rustfmt, Android target compile check, rustdoc, loom models, and Miri shards), and Verus checks the proofs of weak memory, data structures and core (`verus`).
+# runs only checks Bazel does not cover (rustfmt, Android target compile check, rustdoc, and loom models), and Verus checks the proofs of weak memory, data structures and core (`verus`).
 # The toolchain is the one pinned in mise.toml; Miri's is the dated nightly in scripts/ci/miri-toolchain (bump the date
 # there, and the caches rebuild once).
 #
 # It runs for pull requests and on demand, and not again on a push to main: the pull request ran it already.
-# Instead a push to main runs cache-warm.yml, which builds the dependencies the Cargo jobs here restore (only caches
+# Instead a push to main runs cache-warm.yml, which builds the Cargo and Bazel Miri inputs these jobs restore (only caches
 # made on the default branch are shared with pull requests). A new push to a branch cancels the run it supersedes.
 #
 # The first job, `changes`, runs scripts/ci/affected.py: it maps the changed files to crates, adds every crate
@@ -14,7 +14,7 @@
 # rust-toolchain, .cargo/, a file under .github/ or scripts/ci/ that nothing below names) or a manual run affects
 # everything; a change to documentation alone affects nothing, and every later job then skips. The CI files select
 # less (the rules are in scripts/ci/affected.py): this workflow runs the workspace jobs in full and, of Miri, the
-# shards the crates select plus a canary; the shards file runs the shards that changed; the pinned Miri nightly runs
+# shards the crates select plus a canary; the shards file runs changed and retained base definitions; the pinned Miri nightly runs
 # every Miri shard; the scripts and cache-warm.yml run no crate (`changes` runs the script tests). Each Miri shard
 # that runs has its reason in the `miri_reasons` output and in the log of `changes`.
 # `ci-ok` always runs and fails only if a job failed, so it is the one check to require.
@@ -268,133 +268,38 @@ jobs:
   # cores; a GitHub runner has fewer cores, and the seeds then share them. The pools and queues the tests create are small under `cfg(miri)`, because filling a
   # 4096-frame pool dominated a test's time under Miri and says nothing more about undefined behavior.
   #
-  # Nothing is built twice: `miri-build` builds Miri's sysroot and, once, every selection of tests the shards run, and
-  # hands its target directory, sysroot, and Cargo registry to the shards as an artifact (a tarball, which keeps file
-  # times), so a shard only installs the toolchain and runs tests offline.
-  miri-build:
-    name: Build Miri tests
-    needs: changes
-    if: needs.changes.outputs.miri == 'true'
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    env:
-      MATRIX: ${{ needs.changes.outputs.miri_matrix }}
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-
-      # CARGO_HOME is pinned to $HOME/.cargo after rustup installs the nightly toolchain into the runner's RUSTUP_HOME,
-      # so `miri-build` packs only this build's registry and parallel shards never unpack into a shared cache volume.
-      - name: Install the pinned nightly toolchain with Miri
-        run: |
-          toolchain=$(cat scripts/ci/miri-toolchain)
-          rustup toolchain install "$toolchain" --profile minimal --component miri --component rust-src
-          echo "RUSTUP_TOOLCHAIN=$toolchain" >> "$GITHUB_ENV"
-          echo "CARGO_HOME=$HOME/.cargo" >> "$GITHUB_ENV"
-
-      - name: Drop the preinstalled stable toolchain (github)
-        run: rustup toolchain uninstall stable || true
-
-      - uses: Swatinem/rust-cache@v2
-        with:
-          shared-key: miri
-          cache-directories: ~/.cache/miri
-          save-if: false
-
-      # Built from the fresh checkout, whose files are newer than anything restored: nothing stale is reused.
-      - name: Build Miri's sysroot and the tests
-        run: |
-          cargo miri setup
-          /usr/bin/python3 -I scripts/ci/miri_build.py --matrix "$MATRIX" > miri-build.sh
-          bash -ex miri-build.sh
-          # A name in a shard that no test has (a renamed test) would silently drop it from the run.
-          /usr/bin/python3 -I scripts/ci/miri_build.py --check-names --matrix "$MATRIX"
-
-      # The commit the build is of: a shard refuses a build that is not of its own checkout. The Cargo registry index
-      # (and crate archive cache when present) travels with target/miri and the sysroot so every shard runs offline.
-      - name: Pack the target directory, sysroot, and Cargo registry
-        run: |
-          git rev-parse HEAD > target/miri/built-from-commit
-          case "$GITHUB_WORKSPACE" in /*) ;; *) echo "GITHUB_WORKSPACE must be absolute, got ${GITHUB_WORKSPACE:-<unset>}"; exit 1 ;; esac
-          case "$HOME" in /*) ;; *) echo "HOME must be absolute, got ${HOME:-<unset>}"; exit 1 ;; esac
-          test "${CARGO_HOME:-}" = "$HOME/.cargo" || { echo "CARGO_HOME must be $HOME/.cargo, got ${CARGO_HOME:-<unset>}"; exit 1; }
-          test -d "$CARGO_HOME/registry/index" || { echo "missing Cargo registry index at $CARGO_HOME/registry/index"; exit 1; }
-          paths=(
-            "${GITHUB_WORKSPACE#/}/target/miri"
-            "${HOME#/}/.cache/miri"
-            "${CARGO_HOME#/}/registry/index"
-          )
-          if [ -d "$CARGO_HOME/registry/cache" ]; then
-            paths+=("${CARGO_HOME#/}/registry/cache")
-          fi
-          tar --use-compress-program="zstd -T0 -3" -C / -cf "$RUNNER_TEMP/miri-build.tar.zst" "${paths[@]}"
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: miri-build
-          path: ${{ runner.temp }}/miri-build.tar.zst
-          # A re-run of one shard days later still finds it; a re-run of the build replaces it.
-          retention-days: 7
-          overwrite: true
-          compression-level: 0
-
-      - name: Cancel the run (github)
-        if: failure()
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: gh run cancel "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY"
-
+  # Each selected seed range has its own Bazel test and CI job.
   miri:
     name: Miri (${{ matrix.name }})
-    needs: [changes, miri-build]
+    needs: changes
     if: needs.changes.outputs.miri == 'true'
     strategy:
       matrix: ${{ fromJSON(needs.changes.outputs.miri_matrix) }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
-      MIRIFLAGS: ${{ matrix.miriflags }}
-      COMMANDS: ${{ matrix.commands }}
+      MIRI_DISK_CACHE: ~/.cache/bazel/miri
+    defaults:
+      run:
+        shell: bash
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
 
-      # CARGO_HOME is pinned to $HOME/.cargo after rustup installs the nightly toolchain into the runner's RUSTUP_HOME,
-      # matching `miri-build` and keeping unpacked registry files private to this shard job.
-      - name: Install the pinned nightly toolchain with Miri
-        run: |
-          toolchain=$(cat scripts/ci/miri-toolchain)
-          rustup toolchain install "$toolchain" --profile minimal --component miri --component rust-src
-          echo "RUSTUP_TOOLCHAIN=$toolchain" >> "$GITHUB_ENV"
-          echo "CARGO_HOME=$HOME/.cargo" >> "$GITHUB_ENV"
-
-      # Cargo rebuilds what a source newer than its output may have changed. The build job built from this commit, so
-      # the sources are dated before its outputs, which are then used as they are.
-      - name: Restore source timestamps
-        run: git ls-files -z | xargs -0 touch -d 2000-01-01
-
-      - uses: actions/download-artifact@v4
+      - uses: actions/cache/restore@v4
         with:
-          name: miri-build
-          path: ${{ runner.temp }}
+          path: ~/.cache/bazel/miri
+          key: bazel-miri-${{ runner.os }}-${{ runner.arch }}-${{ github.sha }}
+          restore-keys: bazel-miri-${{ runner.os }}-${{ runner.arch }}-
 
-      - name: Unpack the target directory, sysroot, and Cargo registry
-        run: |
-          case "$HOME" in /*) ;; *) echo "HOME must be absolute, got ${HOME:-<unset>}"; exit 1 ;; esac
-          test "${CARGO_HOME:-}" = "$HOME/.cargo" || { echo "CARGO_HOME must be $HOME/.cargo, got ${CARGO_HOME:-<unset>}"; exit 1; }
-          tar --use-compress-program="zstd -T0" --no-same-owner -C / -xf "$RUNNER_TEMP/miri-build.tar.zst"
-          built=$(cat target/miri/built-from-commit)
-          test "$built" = "$(git rev-parse HEAD)" || { echo "the build is of $built, this checkout is $(git rev-parse HEAD): re-run the build job"; exit 1; }
-          test -d "$CARGO_HOME/registry/index" || { echo "missing Cargo registry index at $CARGO_HOME/registry/index after unpack"; exit 1; }
+      - name: Check the pinned Bazel version
+        run: test "$(bazel --version)" = "bazel $(cat .bazelversion)"
 
-      # -e stops at the first failing command; -x logs each command as it starts.
-      # CARGO_NET_OFFLINE=true fails closed if any shard tries to contact crates.io instead of using the packed registry.
-      - name: Miri
+      - name: Run the Miri shard
         env:
-          CARGO_NET_OFFLINE: "true"
-        run: bash -ex -c "$COMMANDS"
+          MIRI_ROW: ${{ toJSON(matrix) }}
+        run: /usr/bin/python3 -I scripts/ci/run_miri_shard.py
 
       - name: Cancel the run (github)
         if: failure()
@@ -714,7 +619,7 @@ jobs:
   # Always runs, and fails only if a job failed or was cancelled: a job skipped because no crate it covers
   # was affected counts as success. This is the one check to require on a branch.
   ci-ok:
-    needs: [changes, cargo-checks, bazel, bazel-release, bazel-windows, miri-build, miri, verus]
+    needs: [changes, cargo-checks, bazel, bazel-release, bazel-windows, miri, verus]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5

@@ -12,6 +12,7 @@ import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import affected as A  # noqa: E402
+from run_miri_shard import test_arguments as miri_test_arguments  # noqa: E402
 
 NAMES = ["ds", "hash", "hw", "core", "graph", "io", "mem", "net", "gpu", "bench"]
 DEPS = {
@@ -641,7 +642,7 @@ class Miri(unittest.TestCase):
         shards_file = "scripts/ci/miri-shards.json"
         self.assertEqual(self.names(shards_file), [])
         changed = [dict(self.SHARDS[0], seeds=4), self.SHARDS[1], self.SHARDS[2]]
-        self.assertEqual(self.names(shards_file, old=changed), ["a"])
+        self.assertEqual(self.names(shards_file, old=changed), ["a", "a (base definition)"])
         self.assertIn("new or changed", self.select(shards_file, old=changed)[0][1])
         self.assertEqual(self.names(shards_file, old=self.SHARDS[:2]), ["c"])
         self.assertEqual(self.names(shards_file, old=[]), ["a", "b", "c"])
@@ -651,8 +652,36 @@ class Miri(unittest.TestCase):
         names = self.names("scripts/ci/miri-shards.json", "euhedral-core/src/a.rs", old=changed)
         self.assertEqual(names, ["a", "b", "b (base definition)"])
         why = dict((s["name"], w) for s, w in self.select("scripts/ci/miri-shards.json", "euhedral-gpu/src/x.rs", old=changed))
-        self.assertEqual(list(why), ["b"])
+        self.assertEqual(list(why), ["b", "b (base definition)"])
         self.assertIn("new or changed", why["b"])
+
+    def test_miri_rule_and_launcher_changes_run_all_shards(self):
+        for path in ("tools/miri/BUILD.bazel", "tools/miri/toolchain/pin.bzl", "scripts/ci/run_miri_shard.py"):
+            with self.subTest(path=path):
+                self.assertEqual(self.names(path), ["a", "b", "c"])
+
+    def test_current_matrix_rows_select_their_named_bazel_shard_and_seed_range(self):
+        shard = {**self.SHARDS[0], "name": "Core: pins / lifecycle", "seeds": 12}
+        rows = A.miri_matrix([(shard, "changed")])["include"]
+        self.assertEqual([miri_test_arguments(row, [shard]) for row in rows], [
+            ["//tools/miri:core_pins_lifecycle_seeds_0_6"],
+            ["//tools/miri:core_pins_lifecycle_seeds_6_12"],
+        ])
+
+    def test_removed_and_changed_shards_pass_the_base_inputs_as_one_argument(self):
+        shard = {**self.SHARDS[0], "commands": ["cargo miri test -p core --lib -- --exact 'test_name'"]}
+        row = A.miri_matrix([(shard, "changed")])["include"][0]
+        for base_row, current in ((row, []), (
+            {**row, "name": row["name"] + A.BASE_DEFINITION_TAG},
+            [{**shard, "commands": ["cargo miri test -p core --lib -- changed"]}],
+        )):
+            with self.subTest(row=base_row):
+                target, arg = miri_test_arguments(base_row, current)
+                self.assertEqual(target, "//tools/miri:historical")
+                self.assertEqual(json.loads(arg.removeprefix("--test_arg=")), [row["commands"], row["seed_range"]])
+        bogus = {**row, "miriflags": "-Zmiri-disable-isolation"}
+        with self.assertRaisesRegex(ValueError, "invalid Miri flags"):
+            miri_test_arguments(bogus, [])
 
     def test_every_reason_is_given(self):
         for f in [["euhedral-core/src/a.rs"], ["Cargo.lock"], ["scripts/ci/miri-toolchain"], [".github/workflows/ci.yml"]]:

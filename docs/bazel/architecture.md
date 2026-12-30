@@ -45,9 +45,7 @@ These were read from the workspace at the time of writing, and checked with a pr
 - `cargo test --workspace` runs 2307 tests: unit, integration, the unit tests of the benchmark binaries, and the
   doctests (the READMEs are doctests).
 - Tests use `CARGO_TARGET_TMPDIR` or their binary directory for scratch files.
-- Miri's nightly is selected with `RUSTUP_TOOLCHAIN` (`scripts/ci/miri-toolchain`), which outranks a
-  `rust-toolchain.toml`. The GitHub workspace job sets the version with `rustup default`, which a `rust-toolchain.toml`
-  overrides (with the same version, so nothing changes).
+- Miri uses a separate pinned nightly and sysroot in its Bazel targets.
 
 ## The prototype
 
@@ -268,8 +266,8 @@ included).
 - A check fails when any of `rust-toolchain.toml`, `mise.toml` and the two `MODULE.bazel` lines differ. It is a test of
   the generator crate, so it runs in `bazel test //...` and in `cargo test`. Until the Bazel files exist, it compares
   the first two.
-- **Miri** keeps its dated nightly in `scripts/ci/miri-toolchain`. The Miri jobs select it with `RUSTUP_TOOLCHAIN`,
-  which outranks `rust-toolchain.toml`, so they are unchanged.
+- **Miri** selects the dated nightly in `scripts/ci/miri-toolchain` through a Bazel transition. The
+  toolchain and the cached sysroot are inputs to the Miri tests.
 - **rust-analyzer** reads `Cargo.toml` and `rust-toolchain.toml` through Cargo, as phase 3 decided. There is no
   `rust-project.json`.
 
@@ -295,7 +293,7 @@ Rejected:
 | rustdoc | none | `RUSTDOCFLAGS="-D warnings" cargo doc --no-deps` | `bazel-gen` does not emit `rust_doc` targets |
 | Android target check (`euhedral-net`) | none | `cargo check --target aarch64-linux-android -p euhedral-net --no-default-features --features http2` | no Android platform triple or http2-only world in Bazel |
 | loom | none | `RUSTFLAGS=--cfg loom cargo test --release --lib` | `bazel-gen` intentionally skips `cfg(loom)` |
-| Miri | none | `cargo miri` shards | rules_rust has no Miri support; nightly toolchain |
+| Miri | Explicit `//tools/miri` test targets | Dedicated pinned nightly and cached sysroot | One target per shard and seed range |
 | Windows | `bazel build` (`--config=clippy`) and `bazel test //... --config=ci` on `windows_x86_64` | none | native MSVC Clippy, tests, and `euhedral-io` ring probe |
 
 - **GPU (C7):** the generator tags `gpu` and `external` every test whose resolved features include
@@ -644,3 +642,22 @@ The build task says RustEE has eleven crates and `build.rs` scripts. It has ten 
 no build script. The CUDA task's "local-toolkit repository rule" has nothing to compile against: there is no
 `build.rs`, no `#[link]`, and the NVRTC kernels have no `#include`. That plan and C10's exception are dropped. Its done
 condition becomes "the cuda world builds under Bazel and its `gpu` tests pass under `system-run --gpu` with no skip".
+
+
+## Miri shards
+
+Run a named shard explicitly on Linux x86-64. List its exact Bazel label with
+`bazel query 'labels(tests, //tools/miri:all_shards)'`. For example, the CPU sets canary runs with
+`bazel test //tools/miri:hardware_utils_cpu_sets_seeds_0_1 --config=ci --test_tag_filters=miri`.
+The shard tests carry the `manual` and `miri` tags so ordinary wildcard test runs omit them.
+
+`scripts/ci/miri-shards.json` defines the test selections and seed counts. CI uses the default
+branch's selector on pull requests. The selector expands affected shards into jobs that each run
+a seed range. A changed or removed shard also runs with the base definition when the selector
+includes that row. The historical target receives the selected commands and seed range as test
+arguments, so a changed definition has a distinct Bazel cache key.
+
+Each test declares its sources, dependencies, toolchain, and sysroot. Bazel caches the sysroot
+build and keys test results on their declared inputs and arguments. Gitea uses its CI Bazel
+store. GitHub restores the Bazel disk cache warmed by the default branch, which builds the
+shard inputs and sysroot. Shard jobs perform their own test and depend only on selection.

@@ -5,8 +5,7 @@
 #
 #   cargo-checks-linux  the loom build (`--cfg loom`), the Android target check (`aarch64-linux-android`), and rustdoc
 #                       dependencies (including the CUDA and Vulkan feature builds), with the toolchain pinned in mise.toml;
-#   miri                Miri's sysroot and the dependencies of every Miri test selection, with the dated nightly in
-#                       scripts/ci/miri-toolchain.
+#   bazel-miri          The pinned Miri sysroot and test inputs for the Bazel shards.
 #
 # The cache key changes only with the toolchain, Cargo.lock and the manifests, and a cache that is found under its exact
 # key is not saved again; so when it is found, the builds are skipped (a merge that changes no dependency does no work).
@@ -79,7 +78,7 @@ jobs:
         run: cargo test --release -p euhedral-graph -p euhedral-gpu --lib --no-run
 
   miri:
-    name: Warm the Miri cache
+    name: Warm the Bazel Miri cache
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
@@ -87,23 +86,20 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Install the pinned nightly toolchain with Miri
-        run: |
-          toolchain=$(cat scripts/ci/miri-toolchain)
-          rustup toolchain install "$toolchain" --profile minimal --component miri --component rust-src
-          echo "RUSTUP_TOOLCHAIN=$toolchain" >> "$GITHUB_ENV"
-          rustup toolchain uninstall stable || true
+      - name: Check the pinned Bazel version
+        run: test "$(bazel --version)" = "bazel $(cat .bazelversion)"
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/cache@v4
         id: cache
         with:
-          shared-key: miri
-          cache-directories: ~/.cache/miri
-          cache-on-failure: true
+          path: ~/.cache/bazel/miri
+          key: bazel-miri-${{ runner.os }}-${{ runner.arch }}-${{ github.sha }}
+          restore-keys: bazel-miri-${{ runner.os }}-${{ runner.arch }}-
 
-      - name: Build the Miri sysroot and test dependencies
+      - name: Build the Miri sysroot and test inputs
         if: steps.cache.outputs.cache-hit != 'true'
         run: |
-          cargo miri setup
-          /usr/bin/python3 -I scripts/ci/miri_build.py --all > miri-build.sh
-          bash -ex miri-build.sh
+          targets=$(bazel query 'labels(tests, //tools/miri:all_shards)' --output=label)
+          test -n "$targets"
+          mapfile -t labels <<< "$targets"
+          bazel build --config=ci --disk_cache="$HOME/.cache/bazel/miri" //tools/miri/toolchain:sysroot "${labels[@]}"
