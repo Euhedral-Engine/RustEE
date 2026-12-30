@@ -1,6 +1,9 @@
 // verus: trusted
 //! Checks the same operation bodies used by the core ingest adapters.
 
+// The native runtime uses hardware utilities for placement outside the ingest proofs.
+use euhedral_hardware_utils as _;
+
 #[path = "../ingest/access.rs"]
 mod access;
 #[path = "../ingest/pipeline_runner/admission.rs"]

@@ -1,3 +1,4 @@
+euhedral-core/src/ingest/queue/signal.rs Ledger objective
 euhedral-data-structures/src/atomics/atomic_double.rs FloatAddWitness objective
 euhedral-data-structures/src/atomics/atomic_double.rs FloatCallbackWitness objective
 euhedral-data-structures/src/atomics/atomic_long.rs CallbackWitness objective
@@ -521,6 +522,13 @@ euhedral-data-structures/src/queues/verus/publication_registry.rs RetainedPublic
 euhedral-data-structures/src/queues/verus/partitioned.rs PartitionBatch objective
 euhedral-data-structures/src/queues/verus/partitioned.rs PartitionPeek objective
 euhedral-data-structures/src/queues/verus/partitioned.rs PartitionPoll objective
+euhedral-data-structures/src/queues/verus/partitioned/credits.rs DrainCredits objective
+euhedral-data-structures/src/queues/verus/partitioned/credits.rs Entry objective
+euhedral-data-structures/src/queues/verus/partitioned/credits.rs OfferBudget objective
+euhedral-data-structures/src/queues/verus/partitioned/credits.rs OfferCredits objective
+euhedral-data-structures/src/queues/verus/partitioned/credits.rs OfferMeter objective
+euhedral-data-structures/src/queues/verus/partitioned/credits.rs Payment objective
+euhedral-data-structures/src/queues/verus/partitioned/credits.rs Payments objective
 euhedral-data-structures/src/queues/verus/producer_writer.rs SpscRefusal objective
 euhedral-data-structures/src/queues/verus/producer_writer.rs WriterLease objective
 euhedral-data-structures/src/queues/verus/producer_writer.rs WriterState objective
