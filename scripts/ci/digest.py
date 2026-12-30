@@ -65,6 +65,20 @@ def gpu_identity():
     return [devices[identifier] for identifier in visible]
 
 
+def option_values(options):
+    """Normalize separate option values before comparing effective settings."""
+    index = 0
+    while index < len(options):
+        option = options[index]
+        index += 1
+        if option.startswith("--") and "=" not in option and index < len(options):
+            value = options[index]
+            if not value.startswith("--") or option == "--test_arg":
+                option += "=" + value
+                index += 1
+        yield option
+
+
 def test_settings(workspace, flags):
     """Read the test behavior that can be absent from configured action records."""
     commands = ("common", "build", "test")
@@ -72,7 +86,7 @@ def test_settings(workspace, flags):
     for line in (workspace / ".bazelrc").read_text().splitlines():
         tokens = shlex.split(line, comments=True)
         if tokens:
-            sections[tokens[0]].extend(tokens[1:])
+            sections[tokens[0]].extend(option_values(tokens[1:]))
 
     selected = []
     active = set()
@@ -94,7 +108,7 @@ def test_settings(workspace, flags):
     platform = "windows" if WINDOWS in flags else "linux"
     if "--enable_platform_specific_config" in sections["common"]:
         expand((f"--config={platform}",))
-    expand(flags)
+    expand(option_values(flags))
     return tuple(selected)
 
 

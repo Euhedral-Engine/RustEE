@@ -128,6 +128,22 @@ class DigestTests(unittest.TestCase):
             stream.write("build:ci --test_arg=filter\n")
         self.assertNotEqual(options, test_settings(self.workspace, ["--config=ci"]))
 
+    def test_space_separated_rc_values_affect_settings_and_target_validation(self):
+        rc = self.workspace / ".bazelrc"
+        rc.write_text("test:ci --test_filter foo --test_tag_filters gpu --test_arg --exact\n")
+        before = test_settings(self.workspace, ["--config", "ci"])
+        self.assertEqual(("--test_filter=foo", "--test_tag_filters=gpu", "--test_arg=--exact"), before)
+        rc.write_text("test:ci --test_filter bar --test_tag_filters gpu --test_arg --exact\n")
+        self.assertNotEqual(before, test_settings(self.workspace, ["--config=ci"]))
+        bazel = Mock()
+        bazel.query.side_effect = lambda expression: ["//:ordinary"] if expression.startswith("kind(") else []
+        with self.assertRaisesRegex(ValueError, "non-manual test matching"):
+            compute(self.workspace, bazel, {
+                "linux-tests/:ordinary": {
+                    "step": "linux-tests", "kind": "test", "targets": ["//:ordinary"], "flags": ["--config=ci"],
+                },
+            }, "test@sha256:" + "a" * 64)
+
     def test_ineligible_explicit_test_fails_before_platform_or_hardware_fallback(self):
         (self.workspace / ".bazelrc").write_text(
             "build --test_tag_filters=-gpu,-exclusive\nbuild:gpu --test_tag_filters=gpu\n"
