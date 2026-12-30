@@ -21,10 +21,20 @@ fn submitted_root_keeps_its_slot<T: CompactPointer, O>(
     destination: Destination,
     cancelled: O,
     close_before_offer: bool,
+    reuse: bool,
 ) {
     let (gate, _available) = Admission::new();
     proof_decl! { let tracked (space, _) = gate.split_capacity(_available.get(), (CLOSED - 1) as nat); }
-    let (slot, _grant) = Slot::<O>::new();
+    let (mut slot, fresh) = {
+        proof_with! { Ghost(true) }
+        Slot::<O>::new()
+    };
+    let _grant = if reuse {
+        proof_with! { Ghost(true) }
+        slot.reset()
+    } else {
+        fresh
+    };
     let prepare = verus_exec_expr! {
         |input: T, reporter: Slot<O>| -> (out: (T, Slot<O>))
             ensures out == (input, reporter),
@@ -120,13 +130,20 @@ fn submitted_root_keeps_its_slot<T: CompactPointer, O>(
             reporter.publish(cancelled);
         }
         let (_, _space, _) = gate.finish(_entry);
-        let (result, _taken) = reporter.take();
+        proof_decl! { let tracked (identity, reader) = published.tracked_unwrap(); }
+        let (visible, _) = {
+            proof_with! { Tracked(Some(reader.tracked_borrow())) }
+            reporter.is_set()
+        };
+        let (result, _taken) = {
+            proof_with! { Tracked(reader) }
+            reporter.take()
+        };
         proof! {
             assert(gate.capacity(_space@, 1));
-            if result.is_some() {
-                reporter.same_result(published.tracked_borrow(), _taken.borrow().tracked_borrow(), cancelled, result);
-                assert(result == Some(cancelled));
-            }
+            assert(visible);
+            reporter.same_result(&identity, _taken.borrow().tracked_borrow(), cancelled, result);
+            assert(result == Some(cancelled));
         }
     }
 }
@@ -157,5 +174,41 @@ fn cancellation_attempts_discard_after_a_close_error() {
         assert(gate.capacity(returned, 1));
         assert(ready.published(published.0, published.1));
         assert(ready.observed(observed.0, observed.1, true));
+    }
+}
+
+#[verus_verify]
+fn competing_readers_take_the_published_outcome_at_most_once<T>(value: T) {
+    let (slot, grant) = {
+        proof_with! { Ghost(false) }
+        Slot::new()
+    };
+    proof_decl! { let tracked published; }
+    {
+        proof_with! { grant => Tracked(published) }
+        slot.publish(value);
+    }
+    let (a, first) = {
+        proof_with! { Tracked(None) }
+        slot.take()
+    };
+    let (b, second) = {
+        proof_with! { Tracked(None) }
+        slot.take()
+    };
+    proof! {
+        let tracked (sent, _) = published.tracked_unwrap();
+        if a.is_some() {
+            slot.same_result(&sent, first.borrow().tracked_borrow(), value, a);
+        }
+        if b.is_some() {
+            slot.same_result(&sent, second.borrow().tracked_borrow(), value, b);
+        }
+        if a.is_some() && b.is_some() {
+            slot.exclude_two_winners(sent, first.get().tracked_unwrap(), second.get().tracked_unwrap(), value, a, b);
+        }
+        assert(a.is_none() || b.is_none());
+        assert(a.is_some() ==> a == Some(value));
+        assert(b.is_some() ==> b == Some(value));
     }
 }

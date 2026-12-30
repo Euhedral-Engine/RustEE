@@ -58,7 +58,8 @@ a close receipt that forces refusal and preserves the dispatch history.
 A refusal returns the same frame, balances the queue entry and leaves
 the chain's completion right available. The
 client uses that right and the slot grant to model the frame's cancellation
-callback and checks the identity of a successfully taken cancellation.
+callback. For either a new or an exclusively reset slot, the sole reader
+with the publication view observes the set state and takes that cancellation.
 The queue and submission contracts separately quantify over the general
 partition count and the native frame preparation and disposal callbacks.
 
@@ -67,10 +68,15 @@ partition count and the native frame preparation and disposal callbacks.
 Each fresh [slot](../../src/ingest/pipeline_runner/outcome.rs) issues one
 publication grant. Its writer and one successful reader acquire exclusive
 [access](../../src/ingest/cell.rs) to the cell. Each release publishes
-the updated permission and thread view. The reader takes the exact value
-the publisher supplied. A successful claim consumes the available state
-even when another reader observed it earlier. A failed take returns no
-value. An acquire observation of the set state does not reserve the value.
+the updated permission and thread view.
+
+The proof distinguishes two uses of the same atomic operations. A sole
+reader carries the claim and a thread view that includes publication.
+The acquire load must see the set state and the compare-exchange must
+succeed. Competing readers instead share the claim through the invariant.
+At most one can take a value, and that value is exactly what the publisher
+supplied. An acquire observation alone does not reserve the value. A reader
+without a view covering publication has no guarantee of immediate visibility.
 
 The empty state after a take has no publication grant. Exclusive reset
 creates a fresh protocol and grant. The native pool reuses an allocation
