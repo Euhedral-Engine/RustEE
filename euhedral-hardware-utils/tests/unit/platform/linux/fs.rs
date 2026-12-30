@@ -86,7 +86,7 @@ fn permission_denied_after_seen_is_a_transient_failure() {
 
 fn latching_source(path: &str) -> OptionalSource {
     let source = OptionalSource::new(path.into());
-    #[cfg(target_os = "linux")]
+    #[cfg(not(target_os = "android"))]
     let source = OptionalSource {
         skip_on_denial: true,
         ..source
@@ -135,9 +135,9 @@ fn optional_sources_resume_reading_after_transient_errors() {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(not(target_os = "android"))]
 #[test]
-fn linux_optional_sources_retry_after_permission_denial() {
+fn optional_sources_retry_after_permission_denial_outside_android() {
     let mut source = OptionalSource::new("proc/diskstats".into());
     let read = source.read(|_| Err::<(), _>(io::Error::from(io::ErrorKind::PermissionDenied)));
     assert_eq!(
