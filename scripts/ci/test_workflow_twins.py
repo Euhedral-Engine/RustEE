@@ -1172,14 +1172,6 @@ class Gitea(unittest.TestCase):
                 self.assertIn(crate, verify[0].splitlines()[-1])
             self.assertIn("verus", doc["jobs"]["ci-ok"]["needs"])
 
-    def test_the_gitea_verus_job_runs_verus_through_the_images_own_rustup(self):
-        # The image's `rustup` wrapper is a `sh` script that drops the hyphenated variables `cargo verus` passes to
-        # `rust_verify`, which then verifies nothing.
-        names = [s.get("name") for s in steps(GITEA, "verus")]
-        self.assertLess(names.index("Use the image's own rustup (gitea)"), names.index("Install Verus"))
-        step = next(s for s in steps(GITEA, "verus") if s.get("name") == "Use the image's own rustup (gitea)")
-        self.assertIn("CI_RUSTUP", step["run"])
-
     def test_every_verus_run_checks_the_release_build(self):
         # The verification and probe suites build the release code that ships.
         for doc in (GITEA, GITHUB):

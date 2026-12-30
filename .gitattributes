@@ -6,6 +6,7 @@
 .bazelversion text eol=lf
 .bazelignore text eol=lf
 MODULE.bazel.lock text eol=lf
+scripts/bazel/rules_cc_msvc_release_crt.patch text eol=lf
 cargo-bazel-lock.json text eol=lf
 Cargo.toml text eol=lf
 Cargo.lock text eol=lf

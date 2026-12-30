@@ -219,7 +219,11 @@ The padded atomics follow Java's access modes: `get`/`set` are sequentially cons
 
 ## Proofs
 
-See the [proof index](proofs/README.md) for the crate's verified guarantees, trusted dependencies, and runtime coverage. Every user of this crate depends on `vstd` at the pinned version; a plain build needs no unstable feature.
+See the [proof overview](PROOFS.md) for verified guarantees, trusted
+boundaries and instructions for running the checks.
+
+Every user of this crate depends on `vstd` at the pinned version. A plain
+build needs no unstable feature.
 
 ## Build and test
 
