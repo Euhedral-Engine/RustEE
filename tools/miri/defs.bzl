@@ -14,8 +14,6 @@ def _workspace_inputs(ctx):
         options = words[:words.index("--")]
         package = options[options.index("-p") + 1]
         tests = closure.setdefault(package, {})
-        if "--lib" in options:
-            tests["unit"] = True
         if "--test" in options:
             tests[options[options.index("--test") + 1]] = True
         if "--lib" not in options and "--test" not in options:
@@ -59,13 +57,10 @@ def _discovery_entry(relative):
 def _test_input(relative, tests):
     if not relative.startswith("tests/") or "*" in tests:
         return True
-    if not tests:
-        return False
     directory, _, rest = relative[len("tests/"):].partition("/")
     if not rest:
         return directory.endswith(".rs") and directory[:-3] in tests
-    if directory == "unit":
-        return "unit" in tests
+    # Libraries can load modules from tests/unit and other support directories.
     return True
 
 def _rust_miri_test_impl(ctx):
