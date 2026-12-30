@@ -43,7 +43,7 @@ const METHODS: &[(&str, &str)] = &[
     ),
     (
         "with_partitions",
-        "let source = QueueSource::new(partitions, DEFAULT_CHUNK, Ending::Gracefully); let shared = Arc::new(Shared { source: source.clone(), kill_switch: Arc::new(AtomicBool::new(false)), admission: Admission::new().0, cancellation_ready: Cancellation::new().0, }); let owner: Arc<dyn Owner> = shared.clone(); source.set_owner(Arc::downgrade(&owner)); let sink: Arc<dyn FrameSink> = source; let kill_switch = shared.kill_switch.clone(); let manager = builder.compose(sink, consumer, !consume_in_parallel, kill_switch); let finished = Arc::downgrade(&shared); let completion: Arc<dyn Fn() + Send + Sync> = Arc::new(move || { if let Some(shared) = Weak::upgrade(&finished) { shared.chain_finished(); } }); PipelineRunner { manager, slots: SinglePool::new(), shared, completion, }",
+        "let source = QueueSource::new(partitions, DEFAULT_CHUNK, Ending::Gracefully); let shared = Arc::new(Shared { source: source.clone(), kill_switch: Arc::new(AtomicBool::new(false)), admission: Admission::new().0, cancellation_ready: Cancellation::new().0, }); let owner: Arc<dyn Owner> = shared.clone(); source.set_owner(Arc::downgrade(&owner)); let sink: Arc<dyn FrameSink> = source; let kill_switch = shared.kill_switch.clone(); let manager = builder.compose(sink, consumer, !consume_in_parallel, kill_switch); let finished = shared.clone(); let completion: Arc<dyn Fn() + Send + Sync> = Arc::new(move || finished.chain_finished()); PipelineRunner { manager, slots: SinglePool::new(), shared, completion, }",
     ),
     ("partitions", "self.shared.source.partitions()"),
     (
@@ -151,7 +151,7 @@ pub(super) fn problems(sources: &[Source]) -> Vec<String> {
         "use admission::Admission;",
         "use cancellation::Cancellation;",
         "use std::sync::atomic::{AtomicBool, Ordering};",
-        "use std::sync::{Arc, Weak};",
+        "use std::sync::Arc;",
         "use crate::frames::{Chain, FrameBox, Outcome, PipelineBuilder, PipelineFrame};",
     ] {
         if unconditional_item_start(&body, &tokens(binding)).is_none() {
@@ -230,6 +230,11 @@ fn pipeline_dispatch_preserves_ownership_and_close_order() {
         ),
         ("pipeline_runner", "Some(Arc::clone(slot))", "None"),
         ("pipeline_runner", "if last", "if !last"),
+        (
+            "pipeline_runner",
+            "let finished = shared.clone();",
+            "let finished = Arc::downgrade(&shared);",
+        ),
         (
             "pipeline_runner",
             "self.shared.kill()",

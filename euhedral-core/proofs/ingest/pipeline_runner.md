@@ -83,6 +83,11 @@ guard the native bindings, routing, callback order, panic handling,
 control delegation and slot reuse. The verified operations rely on the
 frame manager and chain to attach the supplied slot, report exactly once
 on termination or disposal, and return one completion right per admitted
-chain while the shared owner lives. Pool recycling, weak upgrades, destructor
+chain. Each chain holds its completion callback until termination or disposal.
+The callback retains the shared owner so that a pull releasing the queue after
+cancellation can still upgrade the weak owner and discard the remaining chains.
+The source itself keeps only a weak owner. As before, callers must complete
+the runner before dropping it because queued frames retain their sink.
+Pool recycling, weak upgrades, destructor
 and panic behavior, kill-switch observation and
 eventual execution or disposal remain outside these proofs.

@@ -16,8 +16,8 @@ use std::error::Error;
 use std::fmt;
 use std::num::NonZeroUsize;
 use std::panic::{self, AssertUnwindSafe};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Weak};
 
 /// Input refused because the runner no longer admits chains; the input is handed back.
 pub struct AdmissionClosed<I>(pub I);
@@ -258,12 +258,9 @@ impl<I: Send + 'static> PipelineRunner<I, Option<I>> {
         let sink: Arc<dyn FrameSink> = source;
         let kill_switch = shared.kill_switch.clone();
         let manager = builder.compose(sink, consumer, !consume_in_parallel, kill_switch);
-        let finished = Arc::downgrade(&shared);
-        let completion: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
-            if let Some(shared) = Weak::upgrade(&finished) {
-                shared.chain_finished();
-            }
-        });
+        // A queued chain keeps cancellation reachable if a pull holds the queue when the last owner leaves.
+        let finished = shared.clone();
+        let completion: Arc<dyn Fn() + Send + Sync> = Arc::new(move || finished.chain_finished());
         PipelineRunner {
             manager,
             slots: SinglePool::new(),
