@@ -56,7 +56,7 @@ UNCHECKED = ("external_body", "fn_specification", "type_specification", "assume"
 OBJECTIVE = "euhedral_weak_memory::t%objective_auto::t%Objective"
 VIEW_TYPE = "euhedral_weak_memory::t%thread_view::t%ViewSeen"
 ORDERING = "core::t%sync::t%atomic::t%Ordering"
-TOKEN = re.compile(r'"(?:[^"\\]|\\.)*"|[()]|[^\s()"]+')
+TOKEN = re.compile(r'"(?:[^"\\]|\\.)*"|[()"]|[^\s()"]+')
 STUB = "_VERUS_VERIFIED_"
 INFERRED_SPEC_READ = ["UnfinalizedReadKind", ":preliminary_kind", ["ReadKind", "Spec"], ":id", "18446744073709551615"]
 # Each row pins the method's VIR impl and the origin of its enum scrutinee.
@@ -174,6 +174,8 @@ def parse(text):
                 raise ValueError("unbalanced `)` in the VIR log")
             done = stack.pop()
             stack[-1].append(done)
+        elif token == '"':
+            raise ValueError(f"unterminated quoted atom at character {found.start() + 1} in the VIR log")
         else:
             stack[-1].append(token)
     if len(stack) != 1:
@@ -868,7 +870,11 @@ def check(logs, proven, crates=(), sourced=None):
         previous = seen.setdefault(text, crate)
         if previous != crate:
             problems.append(f"{crate}: VIR log has the same contents as {previous}")
-        items = parse(text)
+        try:
+            items = parse(text)
+        except ValueError as error:
+            problems.append(f"{crate}: {error}")
+            continue
         crate_files = proven.get(crate, [])
         functions, files, records, generated = function_paths(items, crate)
         proven_paths = {file.path for file in crate_files}
