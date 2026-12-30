@@ -127,12 +127,18 @@ def forge_only(step):
 
 def shared(doc, job):
     """The steps of `job` both files must have, with every key but the one Gitea-only condition `MERGE_SKIP_IF`."""
-    return [
+    result = [
         {k: v for k, v in s.items() if not (k == "if" and v == MERGE_SKIP_IF and doc is GITEA and job == "changes")}
         # every other key: a step that differs in any (`if`, `continue-on-error`, `with`, ...) is not a twin
         for s in steps(doc, job)
         if "uses" not in s and not forge_only(s)
     ]
+    if doc is GITEA and job == "miri":
+        for step in result:
+            if step.get("name") == "Run the Miri shard":
+                step["env"] = {k: v for k, v in step["env"].items() if k != "BAZEL_SELECTION"}
+    return result
+
 
 
 BUILD_ENV = re.compile(r"RUSTFLAGS|RUSTC\w*|RUSTDOC\w*|CARGO_\w+")
@@ -288,13 +294,15 @@ class Twins(unittest.TestCase):
             self.assertEqual(miri["strategy"], {
                 "matrix": "${{ fromJSON(needs.changes.outputs.miri_matrix) }}",
             })
-            self.assertEqual(miri["if"], "needs.changes.outputs.miri == 'true'")
-            self.assertEqual(miri["needs"], "changes")
+            self.assertIn("needs.changes.outputs.miri == 'true'", miri["if"])
+            self.assertEqual(miri["needs"], ["changes", "pick"] if doc is GITEA else "changes")
             self.assertIn("miri", doc["jobs"]["ci-ok"]["needs"])
             self.assertNotIn("miri-build", doc["jobs"])
             run = step(doc, "miri", "Run the Miri shard")
-            self.assertEqual(run["env"], {"MIRI_ROW": "${{ toJSON(matrix) }}"})
-            self.assertEqual(run["run"], "/usr/bin/python3 -I scripts/ci/run_miri_shard.py")
+            self.assertEqual(run["env"]["MIRI_ROW"], "${{ toJSON(matrix) }}")
+            if doc is GITEA:
+                self.assertEqual(run["env"]["BAZEL_SELECTION"], "${{ needs.pick.outputs.selection }}")
+            self.assertIn('runpy.run_path("scripts/ci/run_miri_shard.py"', run["run"])
             self.assertNotIn("${{", run["run"])
             self.assertNotIn("artifact", json.dumps(miri))
 
@@ -395,7 +403,7 @@ class Gitea(unittest.TestCase):
             "pick": "!cancelled() && needs.digest.result == 'success'",
             "attest": "!cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.pick.outputs.selection != ''",
             "device-bazel": "needs.changes.outputs.euhedral_memory == 'true' || needs.changes.outputs.euhedral_gpu == 'true' || needs.changes.outputs.euhedral_media == 'true'",
-            "miri": "needs.changes.outputs.miri == 'true'",
+            "miri": "!cancelled() && needs.changes.result == 'success' && needs.changes.outputs.miri == 'true'",
             "verus": "needs.changes.outputs.proofs == 'true'",
             "windows-bazel": ANY_OR_LINT,
             "ci-ok": "always()",

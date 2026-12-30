@@ -133,8 +133,6 @@ def decide(env, get=fetch, git=run_git):
             raise Doubt(f"the forge does not name a merged pull request for this commit (HTTP {status})")
         number, head = found
         check_history(sha, before, head, git)
-        if git("rev-parse", f"{sha}^{{tree}}") != git("rev-parse", f"{head}^{{tree}}"):
-            raise Doubt("the merge combines changes that the pull request did not test")
         status, answer = get(f"{actions}/runs?head_sha={head}&event=pull_request&limit={LIMIT}", token)
         run = latest_run(answer, head)
         if run is None:

@@ -9,7 +9,7 @@
 # `bazel-windows` and rust-cache.
 #
 # A push to main that is the merge commit of a merged pull request is not run again: `changes` checks first
-# (scripts/ci/merge_push.py: the forge names it, it has the tested pull request tree, and the head passed `ci-ok`),
+# (scripts/ci/merge_push.py: the forge names it, it adds nothing to its parents, and the head passed `ci-ok`),
 # publishes the same outputs as a change affecting no crates. Direct pushes and unverified merges select checks normally.
 #
 # The non-digest gate retains changed or removed base Miri definitions.
@@ -104,8 +104,8 @@ jobs:
           /usr/bin/git checkout -q --detach "$THIS_SHA"
 
       # Decides, before anything is installed, whether this push only merges a pull request that passed CI (the forge names
-      # it, the merge commit has the previous main and the pull request head as its parents and has the tested
-      # tree, and the head's `ci.yml` run and its `ci-ok` job succeeded). Only then are the steps below skipped.
+      # it, the merge commit has the previous main and the pull request head as its parents and adds nothing to their
+      # merge, and the head's `ci.yml` run and its `ci-ok` job succeeded). Only then are the steps below skipped.
       - name: Check the pull request's CI result (gitea)
         id: merge
         # Not on a pull request: this runs a script of the checkout, and no step of the checkout's code runs before `affected`.
@@ -444,8 +444,8 @@ jobs:
   # Each selected seed range has its own Bazel test and CI job.
   miri:
     name: Miri (${{ matrix.name }})
-    needs: changes
-    if: needs.changes.outputs.miri == 'true'
+    needs: [changes, pick]
+    if: "!cancelled() && needs.changes.result == 'success' && needs.changes.outputs.miri == 'true'"
     strategy:
       matrix: ${{ fromJSON(needs.changes.outputs.miri_matrix) }}
     runs-on: arbiter-docker-bazel
@@ -467,7 +467,8 @@ jobs:
       - name: Run the Miri shard
         env:
           MIRI_ROW: ${{ toJSON(matrix) }}
-        run: /usr/bin/python3 -I scripts/ci/run_miri_shard.py
+          BAZEL_SELECTION: ${{ needs.pick.outputs.selection }}
+        run: /usr/bin/python3 -I -c 'import runpy, sys; sys.path.insert(0, "scripts/ci"); runpy.run_path("scripts/ci/run_miri_shard.py", run_name="__main__")'
 
       - name: Stop the Bazel server (gitea)
         if: always()

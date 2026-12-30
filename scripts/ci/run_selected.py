@@ -19,8 +19,12 @@ def carried_keys(selection):
         result = json.loads(selection)
         carried = result["carried"]
         selected = result["selected"]
-        if not isinstance(carried, dict) or not isinstance(selected, list):
+        merged = result.get("merged", {})
+        if not isinstance(carried, dict) or not isinstance(selected, list) or not isinstance(merged, dict):
             return frozenset()
+        if set(merged) & set(carried):
+            return frozenset()
+        carried = carried | merged
         if any(not isinstance(value, str) or not ANCESTOR.fullmatch(value) for value in carried.values()):
             return frozenset()
         if any(not isinstance(key, str) or key in carried for key in selected):

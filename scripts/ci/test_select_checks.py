@@ -34,6 +34,11 @@ class TargetSelection(unittest.TestCase):
             )
         discover.assert_not_called()
 
+    def test_an_exact_tree_merge_receipt_can_reuse_a_target(self):
+        sha = "a" * 40
+        selection = f'{{"carried":{{}},"merged":{{"miri/core_seeds_0_8":"{sha}"}},"selected":[]}}'
+        self.assertEqual(carried_keys(selection), {"miri/core_seeds_0_8"})
+
     def test_a_pass_in_another_configuration_does_not_skip_a_target(self):
         discover = Mock()
         self.assertEqual(

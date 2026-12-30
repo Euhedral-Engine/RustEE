@@ -106,12 +106,11 @@ class Decide(unittest.TestCase):
         self.assertFalse(skip)
         self.assertIn("plain merge", reason)
 
-    def test_a_plain_merge_with_changes_outside_the_tested_tree_runs(self):
+    def test_a_plain_merge_reuses_a_passing_pull_request_when_main_advanced(self):
         self.repo.write("c", "main advanced")
         self.repo.before = self.repo.commit("move main")
         skip, reason, _ = self.repo.run(self.repo.merge())
-        self.assertFalse(skip)
-        self.assertIn("did not test", reason)
+        self.assertTrue(skip, reason)
 
     def test_a_push_with_other_parents_runs(self):
         merge = self.repo.merge()

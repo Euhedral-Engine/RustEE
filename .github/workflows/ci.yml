@@ -288,7 +288,7 @@ jobs:
       - name: Run the Miri shard
         env:
           MIRI_ROW: ${{ toJSON(matrix) }}
-        run: /usr/bin/python3 -I scripts/ci/run_miri_shard.py
+        run: /usr/bin/python3 -I -c 'import runpy, sys; sys.path.insert(0, "scripts/ci"); runpy.run_path("scripts/ci/run_miri_shard.py", run_name="__main__")'
 
       - name: Cancel the run (github)
         if: failure()
