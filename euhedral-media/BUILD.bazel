@@ -54,6 +54,7 @@ rust_library(
             "README.md",
             "src/**",
             "tests/unit/aac/config.rs",
+            "tests/unit/android.rs",
             "tests/unit/codec_lib.rs",
             "tests/unit/downmix.rs",
             "tests/unit/nvdec/decoder.rs",
@@ -93,6 +94,7 @@ rust_library(
             "README.md",
             "src/**",
             "tests/unit/aac/config.rs",
+            "tests/unit/android.rs",
             "tests/unit/codec_lib.rs",
             "tests/unit/downmix.rs",
             "tests/unit/nvdec/decoder.rs",
@@ -135,6 +137,7 @@ rust_library(
             "README.md",
             "src/**",
             "tests/unit/aac/config.rs",
+            "tests/unit/android.rs",
             "tests/unit/codec_lib.rs",
             "tests/unit/downmix.rs",
             "tests/unit/nvdec/decoder.rs",
@@ -181,6 +184,7 @@ rust_library(
             "README.md",
             "src/**",
             "tests/unit/aac/config.rs",
+            "tests/unit/android.rs",
             "tests/unit/codec_lib.rs",
             "tests/unit/downmix.rs",
             "tests/unit/nvdec/decoder.rs",
@@ -241,6 +245,46 @@ rust_doc_test(
         "fake",
     ],
     deps = ["//euhedral-hashing:euhedral_hashing"],
+)
+
+rust_test(
+    name = "android_decode_test",
+    compile_data = glob(
+        [
+            "README.md",
+            "tests/**",
+        ],
+        exclude = ["tests/**/*.rs"],
+        allow_empty = True,
+    ),
+    crate_features = [
+        "default",
+        "fake",
+    ],
+    crate_name = "android_decode",
+    crate_root = "tests/android_decode.rs",
+    deps = [
+        "//euhedral-core:euhedral_core",
+        "//euhedral-data-structures:euhedral_data_structures",
+        "//euhedral-gpu:euhedral_gpu_testing",
+        "//euhedral-graph:euhedral_graph_testing",
+        "//euhedral-hashing:euhedral_hashing",
+        "//euhedral-memory:euhedral_memory_testing",
+        ":euhedral_media_testing",
+    ],
+    edition = "2024",
+    lint_config = ":lints",
+    rustc_env = {
+        "CARGO_TARGET_TMPDIR": "unused-under-bazel",
+    },
+    srcs = glob(
+        [
+            "tests/android_decode.rs",
+            "tests/*/**/*.rs",
+        ],
+        allow_empty = True,
+    ),
+    version = "0.1.0",
 )
 
 rust_test(
@@ -762,6 +806,54 @@ rust_doc_test(
         "external",
         "gpu",
     ],
+)
+
+rust_test(
+    name = "android_decode_cuda_test",
+    compile_data = glob(
+        [
+            "README.md",
+            "tests/**",
+        ],
+        exclude = ["tests/**/*.rs"],
+        allow_empty = True,
+    ),
+    crate_features = [
+        "cuda",
+        "default",
+        "fake",
+        "nvdec",
+        "nvenc",
+        "nvidia",
+    ],
+    crate_name = "android_decode",
+    crate_root = "tests/android_decode.rs",
+    deps = [
+        "//euhedral-core:euhedral_core",
+        "//euhedral-data-structures:euhedral_data_structures",
+        "//euhedral-gpu:euhedral_gpu_cuda_testing",
+        "//euhedral-graph:euhedral_graph_testing",
+        "//euhedral-hashing:euhedral_hashing",
+        "//euhedral-memory:euhedral_memory_cuda_testing",
+        ":euhedral_media_cuda_testing",
+    ],
+    edition = "2024",
+    lint_config = ":lints",
+    rustc_env = {
+        "CARGO_TARGET_TMPDIR": "unused-under-bazel",
+    },
+    srcs = glob(
+        [
+            "tests/android_decode.rs",
+            "tests/*/**/*.rs",
+        ],
+        allow_empty = True,
+    ),
+    tags = [
+        "external",
+        "gpu",
+    ],
+    version = "0.1.0",
 )
 
 rust_test(

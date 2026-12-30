@@ -12,6 +12,8 @@
 #![deny(unsafe_code)]
 
 pub mod aac;
+#[cfg(any(target_os = "android", all(test, target_os = "linux")))]
+pub mod android;
 pub mod audio;
 mod audio_out;
 pub mod bitstream;
