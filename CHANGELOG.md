@@ -149,6 +149,8 @@ Compact index of RustEE changes, newest first. Scan [Breaking Changes](#breaking
 
 | Date | Crates | Label | Upgrade Impact | Summary | Details |
 |---|---|---|---|---|---|
+| 2026-12-29 | io | `perf` | Behavior | Reuse epoll completion storage and preserve pending outputs on unwind | [Details](docs/changelog/2026-12.md#reuse-epoll-completion-storage-and-preserve-pending-outputs-on-unwind-euhedral-io-2026-12-29) |
+| 2026-12-29 | graph | `fix` | Behavior | Finish a graph source close when delivery panics | [Details](docs/changelog/2026-12.md#finish-a-graph-source-close-when-delivery-panics-euhedral-graph-2026-12-29) |
 | 2026-12-29 | core | `fix` | Behavior | Continue executor recovery if dropping a caught panic payload panics | [Details](docs/changelog/2026-12.md#document-executor-recovery-after-finalizer-panics-euhedral-core-2026-12-29) |
 | 2026-12-29 | core | `docs` | None | Clarify source attachment from any thread | [Details](docs/changelog/2026-12.md#clarify-lattice-source-attachment-euhedral-core-2026-12-29) |
 | 2026-12-29 | data-structures | `docs` | None | Explain zero size when the sampled tail lags the head | [Details](docs/changelog/2026-12.md#clarify-the-queue-size-sample-euhedral-data-structures-2026-12-29) |

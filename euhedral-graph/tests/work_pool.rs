@@ -2338,6 +2338,113 @@ fn work_source_drops_what_it_held_before_the_callback_when_the_receiver_panics()
     assert_eq!(seen.load(Ordering::SeqCst), 3, "its three frames were gone");
 }
 
+struct CloseAndPanicSink {
+    source: std::sync::Weak<WorkSource<Job>>,
+    seen: Mutex<Vec<u64>>,
+    completes: AtomicU64,
+}
+
+impl LatticeTerminal for CloseAndPanicSink {
+    fn add_upstream(&self, _upstream: Arc<dyn LatticeSource>) {}
+}
+
+impl LatticeReceiver for CloseAndPanicSink {
+    fn push(&self, frame: FrameBox) {
+        lock(&self.seen).push(frame.header().id_hash());
+        self.source.upgrade().unwrap().complete();
+        std::panic::panic_any(42_u64);
+    }
+
+    fn on_complete(&self) {
+        self.completes.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn on_error(&self, _error: Failure) {}
+}
+
+fn source_holding_queued_and_deferred_frames(kit: &Kit) -> Arc<WorkSource<Job>> {
+    let clock = Clock::stepped(StepClock::new());
+    let source = Arc::new(WorkSource::new(WorkSourceSpec::new(1, clock)).unwrap());
+    source.offer(kit.frame(1, timeline(9))).unwrap();
+    assert_eq!(
+        source.pull(&mut |_| panic!("timeline pending"), &mut |_| false, 1),
+        0
+    );
+    source.offer(kit.frame(2, None)).unwrap();
+    source.offer(kit.frame(3, None)).unwrap();
+    source
+}
+
+#[test]
+fn work_source_finishes_close_when_push_receiver_unwinds() {
+    let kit = Kit::new();
+    let source = source_holding_queued_and_deferred_frames(&kit);
+    let sink = Arc::new(CloseAndPanicSink {
+        source: Arc::downgrade(&source),
+        seen: Mutex::new(Vec::new()),
+        completes: AtomicU64::new(0),
+    });
+    source.clone().add_downstream(sink.clone());
+    let (seen, runs) = (gauge(), gauge());
+    assert!(
+        source
+            .on_complete(seeing_drops(&kit.dropped, &seen, &runs))
+            .is_ok()
+    );
+
+    let panic = catch_unwind(AssertUnwindSafe(|| source.request(3))).unwrap_err();
+    assert_eq!(panic.downcast_ref::<u64>(), Some(&42));
+    assert_eq!(*lock(&sink.seen), [2]);
+    assert_eq!(stranded_ids(&kit), [1, 3]);
+    assert_eq!(seen.load(Ordering::SeqCst), 3);
+    assert_eq!(runs.load(Ordering::SeqCst), 1);
+    assert_eq!(sink.completes.load(Ordering::SeqCst), 1);
+
+    source.request(3);
+    source.complete();
+    assert_eq!(*lock(&sink.seen), [2]);
+    assert_eq!(runs.load(Ordering::SeqCst), 1);
+    assert_eq!(sink.completes.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn work_source_finishes_close_when_pull_consumer_unwinds() {
+    let kit = Kit::new();
+    let source = source_holding_queued_and_deferred_frames(&kit);
+    let (seen, runs) = (gauge(), gauge());
+    assert!(
+        source
+            .on_complete(seeing_drops(&kit.dropped, &seen, &runs))
+            .is_ok()
+    );
+
+    let mut pulled = Vec::new();
+    let panic = catch_unwind(AssertUnwindSafe(|| {
+        source.pull(
+            &mut |frame| {
+                pulled.push(frame.header().id_hash());
+                source.complete();
+                std::panic::panic_any(42_u64);
+            },
+            &mut |_| false,
+            3,
+        );
+    }))
+    .unwrap_err();
+    assert_eq!(panic.downcast_ref::<u64>(), Some(&42));
+    assert_eq!(pulled, [2]);
+    assert_eq!(stranded_ids(&kit), [1, 3]);
+    assert_eq!(seen.load(Ordering::SeqCst), 3);
+    assert_eq!(runs.load(Ordering::SeqCst), 1);
+
+    assert_eq!(
+        source.pull(&mut |_| panic!("source closed"), &mut |_| false, 3),
+        0
+    );
+    source.complete();
+    assert_eq!(runs.load(Ordering::SeqCst), 1);
+}
+
 #[test]
 fn a_panicking_pool_callback_does_not_delay_the_sources_own_callback() {
     let rig = Rig::new(1, 0);

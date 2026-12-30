@@ -12,6 +12,7 @@
 //! atomic slot word without any lock or private MPSC queue.
 #![allow(unsafe_code)]
 
+use std::cell::Cell;
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, VecDeque};
 use std::ffi::CString;
@@ -445,6 +446,55 @@ struct ReadyCompletion {
     buf: Buf,
     result: io::Result<StepOutcome>,
     target: WaiterTarget,
+}
+
+impl ReadyCompletion {
+    fn deliver(self, sink: &mut dyn PollEmit) {
+        match self.target {
+            WaiterTarget::Direct(direct) => direct.finish(self.buf, self.result, sink),
+            WaiterTarget::Stepped { slot, gate } => {
+                slot.write(StepCompletion {
+                    buf: Some(self.buf),
+                    result: self.result,
+                });
+                gate.release();
+            }
+        }
+    }
+}
+
+// A single readable descriptor can complete many waiters.
+const MAX_RETAINED_COMPLETIONS: usize = 256;
+
+thread_local! {
+    static COMPLETION_SCRATCH: Cell<Vec<ReadyCompletion>> = const { Cell::new(Vec::new()) };
+}
+
+struct CompletionBatch {
+    reusable: Vec<ReadyCompletion>,
+    overflow: Vec<ReadyCompletion>,
+}
+
+impl CompletionBatch {
+    fn new() -> Self {
+        Self {
+            reusable: COMPLETION_SCRATCH.try_with(Cell::take).unwrap_or_default(),
+            overflow: Vec::new(),
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.reusable.len() + self.overflow.len()
+    }
+
+    fn push(&mut self, item: ReadyCompletion) {
+        // An oversized batch must not grow or displace the reusable allocation.
+        if self.reusable.len() < MAX_RETAINED_COMPLETIONS {
+            self.reusable.push(item);
+        } else {
+            self.overflow.push(item);
+        }
+    }
 }
 
 enum Attempt {
@@ -1115,7 +1165,7 @@ impl EpollTransport {
     fn drain_cancelled(
         &self,
         state: &mut EpollState,
-        completions: &mut Vec<ReadyCompletion>,
+        completions: &mut CompletionBatch,
         limit: u64,
     ) {
         let mut to_cancel = Vec::new();
@@ -1146,7 +1196,7 @@ impl EpollTransport {
         &self,
         state: &mut EpollState,
         now: Instant,
-        completions: &mut Vec<ReadyCompletion>,
+        completions: &mut CompletionBatch,
         limit: u64,
     ) {
         let mut expired = Vec::new();
@@ -1675,7 +1725,7 @@ impl Transport for EpollTransport {
             return 0;
         };
         let state = &mut **guard;
-        let mut completions = Vec::new();
+        let mut completions = CompletionBatch::new();
 
         // 1. Drain already-completed operations (immediate syscalls or uncontended cancels).
         while (completions.len() as u64) < limit {
@@ -1851,19 +1901,24 @@ impl Transport for EpollTransport {
         }
 
         let reaped = completions.len();
-        for item in completions {
-            match item.target {
-                WaiterTarget::Direct(direct) => {
-                    direct.finish(item.buf, item.result, sink);
-                }
-                WaiterTarget::Stepped { slot, gate } => {
-                    slot.write(StepCompletion {
-                        buf: Some(item.buf),
-                        result: item.result,
-                    });
-                    gate.release();
-                }
-            }
+        let mut batch = completions
+            .reusable
+            .drain(..)
+            .chain(completions.overflow.drain(..));
+        let last = batch.next_back();
+        for item in batch {
+            item.deliver(sink);
+        }
+        let _ = COMPLETION_SCRATCH.try_with(|scratch| {
+            let spare = scratch.take();
+            scratch.set(if spare.capacity() > completions.reusable.capacity() {
+                spare
+            } else {
+                completions.reusable
+            });
+        });
+        if let Some(item) = last {
+            item.deliver(sink);
         }
         let saw_busy = self.busy_seen.swap(false, Ordering::SeqCst);
         if reaped > 0 {
