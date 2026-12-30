@@ -3,6 +3,7 @@
 
 import argparse
 from collections import defaultdict
+import csv
 import json
 import os
 from pathlib import Path
@@ -11,8 +12,8 @@ import shlex
 import subprocess
 import sys
 
-from action_graph import ActionGraph, SourceInputs, file_key, label
-from catalog import GPU, MANUAL, TESTS, WINDOWS, inventory
+from action_graph import ActionGraph, MissingAction, SourceInputs, file_key, label
+from catalog import TESTS, WINDOWS, inventory
 
 
 class Bazel:
@@ -41,29 +42,121 @@ class Bazel:
 
 
 def gpu_identity():
+    visible = os.environ.get("CUDA_VISIBLE_DEVICES", "").split(",")
+    uuid = r"GPU-[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}"
+    if len(set(visible)) != len(visible) or not all(re.fullmatch(uuid, value) for value in visible):
+        raise ValueError("CUDA_VISIBLE_DEVICES must name an unambiguous GPU UUID set")
     result = subprocess.run(
-        ["nvidia-smi", "--query-gpu=name,driver_version", "--format=csv,noheader"],
+        ["nvidia-smi", "--query-gpu=uuid,name,driver_version", "--format=csv,noheader"],
         stdout=subprocess.PIPE, text=True, check=True, timeout=15,
     )
-    devices = sorted(line.strip() for line in result.stdout.splitlines() if line.strip())
-    if not devices:
-        raise ValueError("no GPU identity available")
-    return devices
+    devices = {}
+    for row in csv.reader(result.stdout.splitlines(), strict=True):
+        if len(row) != 3:
+            raise ValueError("invalid nvidia-smi GPU row")
+        identifier, model, driver = (field.strip() for field in row)
+        if (not re.fullmatch(uuid, identifier) or identifier in devices
+                or not model or model.casefold().strip("[]") in {"n/a", "unknown", "not supported", "not available"}
+                or not re.fullmatch(r"[0-9]+(?:\.[0-9]+)+", driver)):
+            raise ValueError("invalid nvidia-smi GPU identity")
+        devices[identifier] = (model, driver)
+    if not set(visible) <= devices.keys():
+        raise ValueError("nvidia-smi cannot identify every visible GPU")
+    return [devices[identifier] for identifier in visible]
 
 
-def metadata(workspace, row, image, hardware):
+def test_settings(workspace, flags):
+    """Read the test behavior that can be absent from configured action records."""
+    commands = ("common", "build", "test")
+    sections = defaultdict(list)
+    for line in (workspace / ".bazelrc").read_text().splitlines():
+        tokens = shlex.split(line, comments=True)
+        if tokens:
+            sections[tokens[0]].extend(tokens[1:])
+
+    selected = []
+    active = set()
+
+    def expand(options):
+        for option in options:
+            if option.startswith("--config="):
+                config = option.partition("=")[2]
+                if config in active:
+                    raise ValueError(f"cyclic Bazel config {config}")
+                active.add(config)
+                expand(option for command in commands for option in sections[f"{command}:{config}"])
+                active.remove(config)
+            elif option.startswith(("--test_", "--run_under=", "--runs_per_test=", "--flaky_test_attempts=")):
+                if not option.startswith(("--test_output=", "--test_summary=", "--test_timeout=")):
+                    selected.append(option)
+
+    expand(option for command in commands for option in sections[command])
+    platform = "windows" if WINDOWS in flags else "linux"
+    if "--enable_platform_specific_config" in sections["common"]:
+        expand((f"--config={platform}",))
+    expand(flags)
+    return tuple(selected)
+
+
+def validate_targets(bazel, rows, settings):
+    tests = set(bazel.query(TESTS))
+    miri_roots = {target for row in rows.values() if row["step"] == "miri" for target in row["targets"]}
+    miri_labels = {}
+    if miri_roots:
+        expression = "set(" + " ".join(sorted(miri_roots)) + ")"
+        miri_tag = rf"attr(tags, '(\[|, )miri(,|\])', {expression})"
+        matches = bazel.query(f"kind('.*_test rule', {expression}) intersect {miri_tag}")
+        miri_labels = {target.rsplit(":", 1)[1]: target for target in matches}
+
+    tags = {"manual"}
+    for options in settings.values():
+        tags.update(option.lstrip("+-") for option in test_tags(options))
+    tagged = {}
+    for tag in sorted(tags):
+        if not re.fullmatch(r"[A-Za-z0-9_./-]+", tag):
+            raise ValueError(f"unsupported Bazel test tag filter {tag!r}")
+        pattern = re.escape(tag)
+        tagged[tag] = set(bazel.query(rf"attr(tags, '(\[|, ){pattern}(,|\])', //...)"))
+
+    resolved = {}
+    for name, row in rows.items():
+        targets = row["targets"]
+        if row["step"] == "miri":
+            targets = [miri_labels.get(target.rsplit(":", 1)[1]) for target in targets]
+            if None in targets:
+                raise ValueError(f"{name}: configured Miri allowlist target is missing or is not a test")
+        elif row["kind"] == "test":
+            filters = test_tags(settings[tuple(row["flags"])])
+            required = [tag.lstrip("+") for tag in filters if not tag.startswith("-")]
+            excluded = ["manual", *(tag[1:] for tag in filters if tag.startswith("-"))]
+            for target in targets:
+                if (target not in tests or any(target in tagged[tag] for tag in excluded)
+                        or (required and not any(target in tagged[tag] for tag in required))):
+                    raise ValueError(f"{name}: {target} must be a non-manual test matching {filters}")
+        resolved[name] = targets
+    return resolved
+
+
+def test_tags(options):
+    value = next((option.partition("=")[2] for option in reversed(options)
+                  if option.startswith("--test_tag_filters=")), "")
+    return [tag for tag in value.split(",") if tag]
+
+
+def metadata(workspace, row, image, hardware, settings=()):
     return {
-        "schema": 1,
+        "schema": 2,
         "image": image,
         "hardware": hardware,
         "kind": row["kind"],
         "targets": tuple(row["targets"]),
         "flags": tuple(row["flags"]),
+        "test_settings": settings,
         "miri": row.get("miri_row"),
         "inputs": {path: file_key(workspace / path) for path in row.get("inputs", ())},
         "harness": {
             path: file_key(workspace / path)
-            for path in (*row.get("harness", ()), ".bazelversion", ".bazelrc")
+            for path in (*row.get("harness", ()), ".bazelversion")
         },
     }
 
@@ -71,6 +164,11 @@ def metadata(workspace, row, image, hardware):
 def compute(workspace, bazel, rows, image):
     if not re.search(r"@sha256:[0-9a-f]{64}$", image):
         raise ValueError("GATE_IMAGE must identify the pinned Bazel runner image")
+    settings = {
+        flags: test_settings(workspace, flags)
+        for flags in {tuple(row["flags"]) for row in rows.values() if row["kind"] == "test"}
+    }
+    resolved = validate_targets(bazel, rows, settings)
     sources = SourceInputs(workspace, bazel.output_base())
     groups = defaultdict(dict)
     digests = {}
@@ -89,37 +187,14 @@ def compute(workspace, bazel, rows, image):
             continue
         groups[flags][name] = row
 
-    miri_roots = {row["targets"][0] for row in rows.values() if row["step"] == "miri"}
-    miri_labels = {}
-    if miri_roots:
-        try:
-            expression = "set(" + " ".join(sorted(miri_roots)) + ")"
-            matches = bazel.query(f"kind('.*_test rule', {expression})")
-            miri_labels = {target.rsplit(":", 1)[1]: target for target in matches}
-        except (OSError, subprocess.SubprocessError) as error:
-            print(f"Miri digests unavailable: {error}", file=sys.stderr)
-
-    test_targets = set(bazel.query(TESTS)) | set(miri_labels.values())
-    manual = set(bazel.query(MANUAL))
-    gpu = set(bazel.query(GPU))
     for flags, group in groups.items():
         valid = {}
         roots = {}
         for name, row in group.items():
             try:
-                targets = row["targets"]
-                if row["step"] == "miri":
-                    targets = [miri_labels[target.rsplit(":", 1)[1]] for target in targets]
-                for target in targets:
-                    if row["kind"] == "test" and (
-                        target not in test_targets
-                        or (target in manual and row["step"] != "miri")
-                        or (row["step"] == "device" and target not in gpu)
-                    ):
-                        raise ValueError(f"unexpected test target {target}")
                 identity = hardware if row["step"] == "device" else None
-                valid[name] = metadata(workspace, row, image, identity)
-                roots[name] = targets
+                valid[name] = metadata(workspace, row, image, identity, settings.get(flags, ()))
+                roots[name] = resolved[name]
             except (OSError, ValueError, KeyError) as error:
                 print(f"Digest unavailable for {name}: {error}", file=sys.stderr)
         targets = {target for labels in roots.values() for target in labels}
@@ -128,13 +203,16 @@ def compute(workspace, bazel, rows, image):
         try:
             graph = bazel.graph(flags, targets)
         except (OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
-            print(f"Bazel action graph unavailable for {flags}: {error}", file=sys.stderr)
-            continue
+            raise ValueError(f"Bazel action graph unavailable for {flags}: {error}") from error
         for name, extra in valid.items():
             row = group[name]
             expected = "TestRunner" if row["kind"] == "test" else "Clippy"
             try:
                 digests[name] = graph.digest(roots[name], sources, extra, expected)
+            except MissingAction as error:
+                if expected == "TestRunner":
+                    raise ValueError(f"{name}: {error}") from error
+                print(f"Digest unavailable for {name}: {error}", file=sys.stderr)
             except (OSError, ValueError, KeyError) as error:
                 print(f"Digest unavailable for {name}: {error}", file=sys.stderr)
         graph.clear_cache()
@@ -164,7 +242,11 @@ def main():
     emit("catalog", sorted(rows))
     if args.only:
         rows = {name: rows[name] for name in args.only}
-    emit("digests", compute(workspace, bazel, rows, os.environ.get("GATE_IMAGE", "")))
+    try:
+        digests = compute(workspace, bazel, rows, os.environ.get("GATE_IMAGE", ""))
+    except (ValueError, OSError, subprocess.SubprocessError) as error:
+        parser.exit(1, f"digest: {error}\n")
+    emit("digests", digests)
 
 
 if __name__ == "__main__":

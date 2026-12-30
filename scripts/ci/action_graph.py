@@ -46,6 +46,10 @@ class SourceInputs:
         return file_key(self._workspace / name)
 
 
+class MissingAction(ValueError):
+    """A required configured action was absent."""
+
+
 class ActionGraph:
     def __init__(self, graph):
         fragments = {item["id"]: item for item in graph.get("pathFragments", [])}
@@ -123,7 +127,7 @@ class ActionGraph:
             if not actions or (expected_action and not any(
                 self._actions[index]["mnemonic"] == expected_action for index in actions
             )):
-                raise ValueError(f"{root} has no {expected_action or 'configured'} action")
+                raise MissingAction(f"{root} has no {expected_action or 'configured'} action")
             pending.extend(actions)
 
         visited = set()

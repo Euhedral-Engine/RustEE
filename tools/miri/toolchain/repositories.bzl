@@ -33,13 +33,21 @@ miri_toolchain_repository = repository_rule(
     attrs = {"pin": attr.label(mandatory = True, allow_single_file = True)},
 )
 
-def _vendor_impl(ctx):
-    for package in ctx.read(ctx.attr.lock).split("[[package]]")[1:]:
+def _lock_packages(lock):
+    packages = []
+    for package in lock.split("[[package]]")[1:]:
         fields = {}
         for line in package.splitlines():
             key, separator, value = line.partition(" = ")
             if separator and key in ["name", "version", "source", "checksum"]:
                 fields[key] = json.decode(value)
+        _, separator, dependencies = package.partition("dependencies = [")
+        fields["dependencies"] = json.decode("[" + dependencies.partition("]")[0].rstrip().rstrip(",") + "]") if separator else []
+        packages.append(fields)
+    return packages
+
+def _vendor_impl(ctx):
+    for fields in _lock_packages(ctx.read(ctx.attr.lock)):
         if "source" not in fields:
             continue
         if fields["source"] != "registry+https://github.com/rust-lang/crates.io-index":
@@ -77,9 +85,23 @@ miri_vendor_repository = repository_rule(
 def _miri_rules_impl(ctx):
     for filename, source in ctx.attr.files.items():
         ctx.symlink(source, filename)
+    local_dependencies = {
+        package["name"]: [dependency.split(" ")[0] for dependency in package["dependencies"]]
+        for package in _lock_packages(ctx.read(ctx.attr.lock))
+        if "source" not in package
+    }
+    shards = json.decode(ctx.read(ctx.attr.shards))
+    ctx.file("inputs.bzl", "LOCAL_DEPENDENCIES = {}\nCOMMANDS = {}\n".format(
+        repr(local_dependencies),
+        repr({shard["name"]: shard["commands"] for shard in shards}),
+    ))
 
 
 miri_rules_repository = repository_rule(
     implementation = _miri_rules_impl,
-    attrs = {"files": attr.string_keyed_label_dict(mandatory = True)},
+    attrs = {
+        "files": attr.string_keyed_label_dict(mandatory = True),
+        "lock": attr.label(mandatory = True, allow_single_file = True),
+        "shards": attr.label(mandatory = True, allow_single_file = True),
+    },
 )
