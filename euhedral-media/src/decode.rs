@@ -9,7 +9,7 @@ use euhedral_graph::{Clock, Marker};
 
 use crate::bitstream::OpenGopFilter;
 use crate::error::MediaError;
-use crate::surface::VideoSurface;
+use crate::surface::{SurfaceMemory, VideoSurface, WakeDoorbell};
 use crate::types::{EncodedPacket, Timestamp, VideoFormat};
 
 /// One decoded video picture paired with its surface, optional device readiness [`Marker`], and
@@ -20,6 +20,16 @@ pub struct DecodedPicture {
     pub surface: VideoSurface,
     pub ready: Option<Marker>,
     pub flush_generation: u64,
+}
+
+impl DecodedPicture {
+    /// Returns the caller's packet tag if this output carried one.
+    pub fn tag(&self) -> Option<u64> {
+        match &self.surface.memory {
+            SurfaceMemory::Presentation(buffer) => buffer.tag(),
+            _ => None,
+        }
+    }
 }
 
 /// Output event produced by [`VideoDecoder::feed`], [`VideoDecoder::advance`], or
@@ -98,6 +108,34 @@ pub trait VideoDecoder: Send {
         packet: EncodedPacket,
         out: &mut Vec<DecodeOutput>,
     ) -> Result<(), (EncodedPacket, MediaError)>;
+
+    /// Submits a packet with a caller-selected tag, independent of its timestamp.
+    ///
+    /// Unsupported decoders return the packet untouched. Supporting decoders preserve the tag
+    /// on the corresponding picture, including when packets share a PTS or outputs reorder.
+    fn feed_tagged(
+        &mut self,
+        packet: EncodedPacket,
+        _tag: u64,
+        _out: &mut Vec<DecodeOutput>,
+    ) -> Result<(), (EncodedPacket, MediaError)> {
+        Err((
+            packet,
+            MediaError::Unsupported("tagged video decoding".into()),
+        ))
+    }
+
+    /// Installs a reusable wake callback for asynchronous decoder progress, including errors.
+    ///
+    /// An asynchronous decoder publishes work before ringing. A newly installed callback also
+    /// receives notification if work is already pending. Callbacks must be non-blocking and
+    /// must not reenter this decoder. Unsupported decoders return the callback untouched.
+    fn set_event_doorbell(
+        &mut self,
+        doorbell: Option<WakeDoorbell>,
+    ) -> Result<(), Option<WakeDoorbell>> {
+        Err(doorbell)
+    }
 
     fn end_of_stream(&mut self, out: &mut Vec<DecodeOutput>) -> Result<(), MediaError>;
 
