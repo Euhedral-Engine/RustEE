@@ -23,6 +23,8 @@ mod ingest_queue;
 mod labels;
 #[path = "verus_trust/lists.rs"]
 mod lists;
+#[path = "verus_trust/pipeline.rs"]
+mod pipeline;
 #[path = "verus_trust/prefix_fill.rs"]
 mod prefix_fill;
 #[path = "verus_trust/role_checkout.rs"]
@@ -141,6 +143,11 @@ struct ProofMount {
 }
 
 const PROOF_MOUNTS: &[ProofMount] = &[
+    ProofMount {
+        host: "euhedral-core/src/ingest/pipeline_runner/submission.rs",
+        client: "euhedral-core/tests/unit/ingest/pipeline_runner/submission.rs",
+        module: "#[cfg(verus_keep_ghost)]\n#[path = \"../../../tests/unit/ingest/pipeline_runner/submission.rs\"]\nmod clients;",
+    },
     ProofMount {
         host: "euhedral-core/src/ingest/queue/transfer.rs",
         client: "euhedral-core/tests/unit/ingest/queue/admission.rs",
@@ -409,6 +416,7 @@ fn check(root_manifest: &str, manifests: &[(String, String)], sources: &[Source]
     if members.contains("euhedral-core") {
         problems.extend(ingest::problems(sources));
         problems.extend(ingest_queue::problems(sources));
+        problems.extend(pipeline::problems(sources));
     }
     problems.extend(role_checkout::problems(sources, &tokenized));
     let labelled_members: BTreeSet<String> = labelled.keys().cloned().collect();

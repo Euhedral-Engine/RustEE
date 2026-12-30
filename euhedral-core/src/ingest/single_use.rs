@@ -2,7 +2,7 @@
 
 #![allow(unsafe_code, reason = "the successful claimant owns the frame")]
 
-mod access;
+use super::cell;
 mod slot;
 
 use crate::frames::FrameBox;

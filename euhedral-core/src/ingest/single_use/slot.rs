@@ -1,14 +1,14 @@
 // verus: proven
 //! The available state owns permission to take the original frame.
 
-use super::access::Permission;
+use super::cell::{Access, Permission, create, exchange};
 use core::sync::atomic::Ordering;
 use euhedral_data_structures::sync::Owned;
 use euhedral_weak_memory::atomic_weak::*;
 use euhedral_weak_memory::invariant::ObjectiveInvariant;
+use euhedral_weak_memory::thread_view::ViewAt;
 #[cfg(verus_keep_ghost)]
-use euhedral_weak_memory::thread_view::ThreadView;
-use euhedral_weak_memory::thread_view::{ViewAt, ViewSeen};
+use euhedral_weak_memory::thread_view::{ThreadView, ViewSeen};
 use vstd::cell::CellId;
 use vstd::invariant::InvariantPredicate;
 use vstd::open_atomic_invariant;
@@ -25,7 +25,6 @@ const CLOSED: u8 = 2;
 const WAITING: u8 = 3;  // CLOSED | HELD
 const ARRIVED: u8 = 7;  // WAITING with one party finished
 
-type Access<T> = (Permission<T>, ViewSeen);
 type Transition = (AtomicHistory<u8>, nat);
 type Claim<T> = (Option<T>, Tracked<Option<Access<T>>>, Ghost<Option<Transition>>, u8);
 type Key<T> = (CellId, Loc, nat, T);
@@ -114,7 +113,7 @@ impl<T> Slot<T> {
     pub(super) fn new(frame: T) -> (slot: Self)
         ensures slot.original() == frame,
     {
-        let (cell, Tracked(access)) = filled(frame);
+        let (cell, Tracked(access)) = create(Some(frame));
         let tracked (permission, seen) = access;
         let tracked (at, seen) = ViewAt::new_incl(permission, seen);
         let (state, Tracked(points), Tracked(initial), Ghost(first)) =
@@ -441,53 +440,3 @@ impl<T> Slot<T> {
 
 // SAFETY: a READY transition transfers exclusive access. A closed slot never transfers it again.
 unsafe impl<T: Send> Sync for Slot<T> {}
-
-#[verus_spec(slot =>
-    ensures
-        slot.1@.0.id() == slot.0.id(),
-        slot.1@.0.value() == Some(frame),
-        slot.1@.0.fraction() == 1real,
-        slot.1@.0.thread_view() == slot.1@.1@,
-)]
-fn filled<T>(frame: T) -> (Owned<Option<T>>, Tracked<Access<T>>) {
-    proof_decl! { let tracked initial; }
-    let cell = {
-        proof_with! { => Tracked(initial) }
-        Owned::new(Some(frame))
-    };
-    (cell, verus_exec_expr! { Tracked(initial) })
-}
-
-#[inline(always)]
-#[verus_spec(result =>
-    requires
-        _access@.0.id() == cell.id(),
-        _access@.0.fraction() == 1real,
-        _access@.1@.contains(_access@.0.thread_view()),
-    ensures
-        result.0 == _access@.0.value(),
-        result.1@.0.id() == cell.id(),
-        result.1@.0.value() == value,
-        result.1@.0.fraction() == 1real,
-        result.1@.0.thread_view() == result.1@.1@,
-)]
-fn exchange<T>(
-    cell: &Owned<Option<T>>,
-    value: Option<T>,
-    _access: Tracked<Access<T>>,
-) -> (Option<T>, Tracked<Access<T>>) {
-    proof_decl! {
-        let tracked (permission, view) = _access.get();
-        let tracked updated;
-    }
-    // SAFETY: this caller holds the full permission acquired from READY.
-    let old = unsafe {
-        proof_with! { Tracked(permission), Tracked(view) => Tracked(updated) }
-        cell.write(verus_exec_expr! {
-            |slot: &mut Option<T>| -> (prior: Option<T>)
-                ensures prior == *old(slot), *final(slot) == value,
-            { core::mem::replace(slot, value) }
-        })
-    };
-    (old, verus_exec_expr! { Tracked(updated) })
-}

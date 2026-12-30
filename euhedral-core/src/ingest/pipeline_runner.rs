@@ -1,20 +1,21 @@
+mod admission;
+mod outcome;
+mod submission;
+
 use super::IngestSink;
+use super::cell;
 use super::queue::{DEFAULT_CHUNK, Ending, Owner, QueueSource};
-use crate::frames::{Chain, FrameBox, Outcome, PipelineBuilder, PipelineFrame, TypedFrame};
+use crate::frames::{Chain, FrameBox, Outcome, PipelineBuilder, PipelineFrame};
 use crate::generics::{FrameSink, LatticeSource};
 use crate::impls::FrameManager;
+use admission::Admission;
 use euhedral_data_structures::pool::{PoolRecycler, SinglePool};
-use std::cell::UnsafeCell;
 use std::error::Error;
 use std::fmt;
 use std::num::NonZeroUsize;
 use std::panic::{self, AssertUnwindSafe};
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
-
-/// Set in the admission word once admission closes; the rest counts accepted chains that have not
-/// finished.
-const ADMISSION_CLOSED: u64 = 1 << 63;
 
 /// Input refused because the runner no longer admits chains; the input is handed back.
 pub struct AdmissionClosed<I>(pub I);
@@ -87,66 +88,33 @@ impl<I> Error for PartitionAdmissionError<I> {}
 /// A chain that is dropped without ending (a lattice closed under it) publishes [`Outcome::Cancelled`], so a reader never has to
 /// infer that nothing is coming.
 pub struct OutcomeSlot {
-    /// [`EMPTY`], [`WRITING`], [`SET`] or [`TAKING`]: who may touch `outcome`.
-    state: AtomicU8,
-    outcome: UnsafeCell<Option<Outcome>>,
-    /// The runner's pool of slots, which a slot rejoins when its chain has ended.
+    outcome: outcome::Slot<Outcome>,
     home: PoolRecycler<Arc<OutcomeSlot>>,
 }
 
-const EMPTY: u8 = 0;
-const WRITING: u8 = 1;
-const SET: u8 = 2;
-const TAKING: u8 = 3;
-
-// SAFETY: `outcome` is touched only by the one thread whose compare-exchange moved `state` to
-// WRITING or TAKING, and `Outcome` is `Send`; `home` is a multi-producer recycler, shared by design.
-unsafe impl Sync for OutcomeSlot {}
-
 impl OutcomeSlot {
-    #[inline]
-    fn publish(&self, outcome: Outcome) {
-        let claimed = self
-            .state
-            .compare_exchange(EMPTY, WRITING, Ordering::Acquire, Ordering::Relaxed)
-            .is_ok();
-        debug_assert!(claimed, "a chain ends once");
-        if claimed {
-            // SAFETY: WRITING gives this call alone access to `outcome`.
-            unsafe { *self.outcome.get() = Some(outcome) };
-            self.state.store(SET, Ordering::Release);
-        }
-    }
-
-    /// Empties the slot for its next chain; only a slot nobody else holds can be reached.
+    /// Only the last reference may replace the publication right.
     fn clear(&mut self) {
-        *self.outcome.get_mut() = None;
-        *self.state.get_mut() = EMPTY;
+        self.outcome.reset();
     }
 
     /// Publishes `outcome` and returns the slot to the runner's pool.
     pub(crate) fn finish(self: Arc<Self>, outcome: Outcome) {
-        self.publish(outcome);
+        let claimed = self.outcome.publish(outcome);
+        debug_assert!(claimed, "a chain ends once");
         self.home.clone().recycle(self);
     }
 
     /// Whether the chain has ended and its outcome has not been taken.
     #[inline]
     pub fn is_set(&self) -> bool {
-        self.state.load(Ordering::Acquire) == SET
+        self.outcome.is_set().0
     }
 
     /// The outcome, once the chain has ended; `None` before, and after it was taken.
     #[inline]
     pub fn take(&self) -> Option<Outcome> {
-        self.state
-            .compare_exchange(SET, TAKING, Ordering::Acquire, Ordering::Relaxed)
-            .ok()?;
-        // SAFETY: TAKING gives this call alone access to `outcome`, and the acquire makes the
-        // publisher's write visible.
-        let outcome = unsafe { (*self.outcome.get()).take() };
-        self.state.store(EMPTY, Ordering::Release);
-        outcome
+        self.outcome.take().0
     }
 }
 
@@ -168,8 +136,7 @@ pub(crate) fn reusable_slot(slots: &mut SinglePool<Arc<OutcomeSlot>>) -> Arc<Out
         }
     }
     Arc::new(OutcomeSlot {
-        state: AtomicU8::new(EMPTY),
-        outcome: UnsafeCell::new(None),
+        outcome: outcome::Slot::new().0,
         home: slots.recycler(),
     })
 }
@@ -178,32 +145,14 @@ pub(crate) fn reusable_slot(slots: &mut SinglePool<Arc<OutcomeSlot>>) -> Arc<Out
 struct Shared {
     source: Arc<QueueSource>,
     kill_switch: Arc<AtomicBool>,
-    admission: AtomicU64,
+    admission: Admission,
     cancellation_ready: AtomicBool,
 }
 
 impl Shared {
-    /// Counts in one more chain, unless admission is closed.
-    #[inline]
-    fn admit(&self) -> bool {
-        self.admission
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |state| {
-                (state & ADMISSION_CLOSED == 0).then_some(state + 1)
-            })
-            .is_ok()
-    }
-
-    /// Counts a chain out; the last one after admission closed ends the source.
     #[inline]
     fn chain_finished(&self) {
-        if self.admission.fetch_sub(1, Ordering::AcqRel) - 1 == ADMISSION_CLOSED {
-            self.end();
-        }
-    }
-
-    /// Closes admission; returns whether no accepted chain is left.
-    fn close_admission(&self) -> bool {
-        self.admission.fetch_or(ADMISSION_CLOSED, Ordering::AcqRel) & !ADMISSION_CLOSED == 0
+        self.admission.chain_finished(|| self.end());
     }
 
     /// Ends the source once no chain is left: completes it, drops what a kill left queued, then
@@ -215,24 +164,24 @@ impl Shared {
     }
 
     fn complete_gracefully(&self) {
-        if self.close_admission() {
-            self.end();
-        }
+        self.admission.graceful(|| self.end());
     }
 
     /// Kills every chain, closes admission and the source, then drops whatever is queued. The kill
     /// counts as a chain until then, so the source ends after the last running chain and this drop,
     /// whichever is later.
     fn kill(&self) {
-        self.kill_switch.store(true, Ordering::SeqCst);
-        self.admission.fetch_add(1, Ordering::AcqRel);
-        self.close_admission();
-        let closed = panic::catch_unwind(AssertUnwindSafe(|| self.source.close_unfired()));
-        // The holder checks this after it releases the claim. If it misses the store,
-        // the cancellation attempt below can claim the released queue.
-        self.cancellation_ready.store(true, Ordering::SeqCst);
-        let cancelled = panic::catch_unwind(AssertUnwindSafe(|| self.cancel_queued(&self.source)));
-        let finished = panic::catch_unwind(AssertUnwindSafe(|| self.chain_finished()));
+        let (closed, cancelled, last) = self.admission.cancel(
+            || self.kill_switch.store(true, Ordering::SeqCst),
+            || panic::catch_unwind(AssertUnwindSafe(|| self.source.close_unfired())),
+            || self.cancellation_ready.store(true, Ordering::SeqCst),
+            || panic::catch_unwind(AssertUnwindSafe(|| self.cancel_queued(&self.source))),
+        );
+        let finished = panic::catch_unwind(AssertUnwindSafe(|| {
+            if last {
+                self.end();
+            }
+        }));
         if let Err(panic) = closed.and(cancelled).and(finished) {
             panic::resume_unwind(panic);
         }
@@ -296,7 +245,7 @@ impl<I: Send + 'static> PipelineRunner<I, Option<I>> {
         let shared = Arc::new(Shared {
             source: source.clone(),
             kill_switch: Arc::new(AtomicBool::new(false)),
-            admission: AtomicU64::new(0),
+            admission: Admission::new().0,
             cancellation_ready: AtomicBool::new(false),
         });
         let owner: Arc<dyn Owner> = shared.clone();
@@ -327,17 +276,18 @@ impl<I: Send + 'static, C: Chain<Input = I>> PipelineRunner<I, C> {
     /// Runs `data` through the pipeline from a random partition.
     #[inline]
     pub fn run(&mut self, data: I) -> Result<(), AdmissionClosed<I>> {
-        let root = self.checkout(data, None)?;
-        self.publish(root, |source, root| source.offer(root));
-        Ok(())
+        self.start(data, (), |_| None, |source, root| source.offer(root))
     }
 
     /// Runs `data` from the partition `seed` picks: the same seed always picks the same one.
     #[inline]
     pub fn run_seeded(&mut self, seed: u64, data: I) -> Result<(), AdmissionClosed<I>> {
-        let root = self.checkout(data, None)?;
-        self.publish(root, |source, root| source.offer_seeded(seed, root));
-        Ok(())
+        self.start(
+            data,
+            (),
+            |_| None,
+            |source, root| source.offer_seeded(seed, root),
+        )
     }
 
     /// Runs `data` from `partition`, or returns it untouched if the partition is out of range
@@ -345,20 +295,25 @@ impl<I: Send + 'static, C: Chain<Input = I>> PipelineRunner<I, C> {
     #[inline]
     pub fn run_on(&mut self, partition: usize, data: I) -> Result<(), PartitionAdmissionError<I>> {
         let data = self.check_partition(partition, data)?;
-        let root = self
-            .checkout(data, None)
-            .map_err(PartitionAdmissionError::AdmissionClosed)?;
-        self.publish(root, |source, root| source.offer_to(partition, root));
-        Ok(())
+        self.start(
+            data,
+            (),
+            |_| None,
+            |source, root| source.offer_to(partition, root),
+        )
+        .map_err(PartitionAdmissionError::AdmissionClosed)
     }
 
     /// Like [`run`](Self::run), and reports how the chain ended.
     #[inline]
     pub fn submit(&mut self, data: I) -> Result<Arc<OutcomeSlot>, AdmissionClosed<I>> {
         let outcome = self.slot();
-        let root = self.checkout(data, Some(outcome.clone()))?;
-        self.publish(root, |source, root| source.offer(root));
-        Ok(outcome)
+        self.start(
+            data,
+            outcome,
+            |slot| Some(Arc::clone(slot)),
+            |source, root| source.offer(root),
+        )
     }
 
     /// Like [`run_seeded`](Self::run_seeded), and reports how the chain ended.
@@ -369,9 +324,12 @@ impl<I: Send + 'static, C: Chain<Input = I>> PipelineRunner<I, C> {
         data: I,
     ) -> Result<Arc<OutcomeSlot>, AdmissionClosed<I>> {
         let outcome = self.slot();
-        let root = self.checkout(data, Some(outcome.clone()))?;
-        self.publish(root, |source, root| source.offer_seeded(seed, root));
-        Ok(outcome)
+        self.start(
+            data,
+            outcome,
+            |slot| Some(Arc::clone(slot)),
+            |source, root| source.offer_seeded(seed, root),
+        )
     }
 
     /// Like [`run_on`](Self::run_on), and reports how the chain ended.
@@ -383,11 +341,13 @@ impl<I: Send + 'static, C: Chain<Input = I>> PipelineRunner<I, C> {
     ) -> Result<Arc<OutcomeSlot>, PartitionAdmissionError<I>> {
         let data = self.check_partition(partition, data)?;
         let outcome = self.slot();
-        let root = self
-            .checkout(data, Some(outcome.clone()))
-            .map_err(PartitionAdmissionError::AdmissionClosed)?;
-        self.publish(root, |source, root| source.offer_to(partition, root));
-        Ok(outcome)
+        self.start(
+            data,
+            outcome,
+            |slot| Some(Arc::clone(slot)),
+            |source, root| source.offer_to(partition, root),
+        )
+        .map_err(PartitionAdmissionError::AdmissionClosed)
     }
 
     /// An empty slot: one an ended chain returned and no reader holds any more, or a new one.
@@ -399,43 +359,38 @@ impl<I: Send + 'static, C: Chain<Input = I>> PipelineRunner<I, C> {
     #[inline]
     fn check_partition(&self, partition: usize, data: I) -> Result<I, PartitionAdmissionError<I>> {
         let partitions = self.partitions();
-        if partition >= partitions {
-            return Err(PartitionAdmissionError::InvalidPartition {
+        submission::partition(partition, partitions, data).map_err(|input| {
+            PartitionAdmissionError::InvalidPartition {
                 partition,
                 partitions,
-                input: data,
-            });
-        }
-        Ok(data)
+                input,
+            }
+        })
     }
 
-    /// A chain for `data`, counted in, reporting to `outcome` and the runner's completion.
     #[inline]
-    fn checkout(
+    fn start<S>(
         &mut self,
         data: I,
-        outcome: Option<Arc<OutcomeSlot>>,
-    ) -> Result<TypedFrame<PipelineFrame<I, C>>, AdmissionClosed<I>> {
-        if !self.shared.admit() {
-            return Err(AdmissionClosed(data));
-        }
-        let mut root = self.manager.get_or_create(data);
-        root.report_to(outcome, self.completion.clone());
-        Ok(root)
-    }
-
-    /// Queues `root` with `offer`, dropping it plainly if the runner has completed.
-    #[inline]
-    fn publish(
-        &self,
-        root: TypedFrame<PipelineFrame<I, C>>,
+        handle: S,
+        report: impl FnOnce(&S) -> Option<Arc<OutcomeSlot>>,
         offer: impl FnOnce(&QueueSource, FrameBox) -> Result<(), FrameBox>,
-    ) {
-        let _ = offer(&self.shared.source, root.into_box());
+    ) -> Result<S, AdmissionClosed<I>> {
+        submission::start(
+            &self.shared.admission,
+            data,
+            handle,
+            |input, handle| {
+                let mut root = self.manager.get_or_create(input);
+                root.report_to(report(&handle), self.completion.clone());
+                (root.into_box(), handle)
+            },
+            |root| offer(&self.shared.source, root),
+            drop,
+        )
+        .map_err(AdmissionClosed)
     }
-}
 
-impl<I: Send + 'static, C: Chain<Input = I>> PipelineRunner<I, C> {
     /// A handle that completes this runner from any thread.
     pub fn control(&self) -> PipelineControl {
         PipelineControl {

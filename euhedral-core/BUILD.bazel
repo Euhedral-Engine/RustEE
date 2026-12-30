@@ -100,6 +100,7 @@ rust_library(
             "tests/unit/ingest/array.rs",
             "tests/unit/ingest/dead_letter.rs",
             "tests/unit/ingest/pipeline_runner.rs",
+            "tests/unit/ingest/pipeline_runner/submission.rs",
             "tests/unit/ingest/queue.rs",
             "tests/unit/ingest/queue/admission.rs",
             "tests/unit/ingest/queue/race.rs",
@@ -507,13 +508,43 @@ rust_test(
 )
 
 # Named by a `#[path]` in another package.
+exports_files(["src/ingest/access.rs"], visibility = [
+    "//:__pkg__",
+    "//euhedral-ingest-proofs:__pkg__",
+])
+
+# Named by a `#[path]` in another package.
 exports_files(["src/ingest/array/batch.rs"], visibility = [
     "//:__pkg__",
     "//euhedral-ingest-proofs:__pkg__",
 ])
 
 # Named by a `#[path]` in another package.
+exports_files(["src/ingest/cell.rs"], visibility = [
+    "//:__pkg__",
+    "//euhedral-ingest-proofs:__pkg__",
+])
+
+# Named by a `#[path]` in another package.
 exports_files(["src/ingest/dead_letter/dispatch.rs"], visibility = [
+    "//:__pkg__",
+    "//euhedral-ingest-proofs:__pkg__",
+])
+
+# Named by a `#[path]` in another package.
+exports_files(["src/ingest/pipeline_runner/admission.rs"], visibility = [
+    "//:__pkg__",
+    "//euhedral-ingest-proofs:__pkg__",
+])
+
+# Named by a `#[path]` in another package.
+exports_files(["src/ingest/pipeline_runner/outcome.rs"], visibility = [
+    "//:__pkg__",
+    "//euhedral-ingest-proofs:__pkg__",
+])
+
+# Named by a `#[path]` in another package.
+exports_files(["src/ingest/pipeline_runner/submission.rs"], visibility = [
     "//:__pkg__",
     "//euhedral-ingest-proofs:__pkg__",
 ])
@@ -537,13 +568,13 @@ exports_files(["src/ingest/queue/verus/mod.rs"], visibility = [
 ])
 
 # Named by a `#[path]` in another package.
-exports_files(["src/ingest/single_use/access.rs"], visibility = [
+exports_files(["src/ingest/single_use/slot.rs"], visibility = [
     "//:__pkg__",
     "//euhedral-ingest-proofs:__pkg__",
 ])
 
 # Named by a `#[path]` in another package.
-exports_files(["src/ingest/single_use/slot.rs"], visibility = [
+exports_files(["tests/unit/ingest/pipeline_runner/submission.rs"], visibility = [
     "//:__pkg__",
     "//euhedral-ingest-proofs:__pkg__",
 ])
