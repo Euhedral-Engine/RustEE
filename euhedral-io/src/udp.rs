@@ -54,10 +54,21 @@ impl EcnCodepoint {
 }
 
 /// Configuration for [`AsyncIo::udp_socket_bind`](crate::AsyncIo::udp_socket_bind).
+///
+/// Use `..UdpSocketOptions::default()` for fields that can retain their defaults.
+/// Exhaustive struct literals must include `broadcast` and `reuse_addr`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct UdpSocketOptions {
     /// Allow IPv4-mapped traffic on an IPv6 socket (`IPV6_V6ONLY = 0`). Ignored for IPv4 binds.
     pub dual_stack: bool,
+    /// Allow sending IPv4 broadcast datagrams (`SO_BROADCAST`). Defaults to false.
+    pub broadcast: bool,
+    /// Set `SO_REUSEADDR` before binding. Defaults to false.
+    ///
+    /// On Linux and Android, overlapping unicast binds require both sockets to opt in.
+    /// On Windows, enabling reuse may allow binding to an address already in use without
+    /// the first socket opting in. Delivery to overlapping sockets can be indeterminate.
+    pub reuse_addr: bool,
     /// Requested `SO_RCVBUF` size in bytes, or `None` to leave the OS default.
     pub recv_buf_bytes: Option<usize>,
     /// Requested `SO_SNDBUF` size in bytes, or `None` to leave the OS default.
@@ -76,6 +87,8 @@ impl Default for UdpSocketOptions {
     fn default() -> Self {
         Self {
             dual_stack: false,
+            broadcast: false,
+            reuse_addr: false,
             recv_buf_bytes: None,
             send_buf_bytes: None,
             dont_fragment: true,
@@ -583,6 +596,13 @@ pub(crate) mod unix {
         // SAFETY: `raw` is a newly created descriptor exclusively owned here.
         let owned = unsafe { OwnedFd::from_raw_fd(raw) };
         let fd = owned.as_raw_fd();
+
+        if opts.broadcast {
+            set_sockopt_int(fd, libc::SOL_SOCKET, libc::SO_BROADCAST, 1)?;
+        }
+        if opts.reuse_addr {
+            set_sockopt_int(fd, libc::SOL_SOCKET, libc::SO_REUSEADDR, 1)?;
+        }
 
         if bind.is_ipv6() {
             let v6only = libc::c_int::from(!opts.dual_stack);

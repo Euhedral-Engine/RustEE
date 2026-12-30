@@ -490,6 +490,8 @@ impl<H: HttpService> QuicEndpointSource<H> {
 
         let udp_opts = UdpSocketOptions {
             dual_stack: false,
+            broadcast: false,
+            reuse_addr: false,
             recv_buf_bytes: None,
             send_buf_bytes: None,
             dont_fragment: false,
