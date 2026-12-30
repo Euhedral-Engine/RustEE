@@ -1726,10 +1726,11 @@ fn close_gracefully_waits_for_directly_pulled_frame_in_progress() {
 fn close_gracefully_waits_for_cached_ordered_frames_before_closing() {
     use crate::config::FragmentConfig;
     use crate::control_plane::testing::{SINGLE_CORE, pinned_turn};
-    use crate::frames::{Frame, FrameError, FrameHeader};
+    use crate::frames::{Frame, FrameError, FrameHeader, TypedFrame};
     use crate::impls::{BaseCloneableObject, DefaultExecutor};
     use crate::ingest::{IngestSink, QueueIngestSink};
     use std::num::NonZeroU64;
+    use std::panic::panic_any;
 
     const HANG_GUARD: Duration = Duration::from_secs(15);
 
@@ -1824,10 +1825,10 @@ fn close_gracefully_waits_for_cached_ordered_frames_before_closing() {
             Ok(())
         }
 
-        fn do_finally(frame: crate::frames::TypedFrame<Self>) {
+        fn do_finally(frame: TypedFrame<Self>) {
             if frame.step == 2 {
                 frame.order.lock().unwrap().push(Event::FinalizerEntered);
-                std::panic::panic_any(PanickingPayload(Arc::clone(&frame.order)));
+                panic_any(PanickingPayload(Arc::clone(&frame.order)));
             }
         }
     }
