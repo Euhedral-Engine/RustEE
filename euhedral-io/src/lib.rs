@@ -47,7 +47,9 @@ use std::time::Duration;
 
 use euhedral_core::control_plane::ControlPlaneLattice;
 use euhedral_core::frames::{Failure, Frame, FrameBox, FrameHeader, TypedFrame};
-use euhedral_core::generics::{AlreadyAttached, KeyPacing, LatticeReceiver, LatticeSource};
+use euhedral_core::generics::{
+    AlreadyAttached, KeyPacing, LatticeReceiver, LatticeSource, contain_completion_panic,
+};
 use euhedral_core::ingest::DeadLetterHandle;
 use euhedral_data_structures::pool::MAX_CAPACITY as MAX_POOL_CAPACITY;
 use euhedral_data_structures::queues::queue_utils::MAX_SIZE as MAX_QUEUE_SIZE;
@@ -1479,7 +1481,7 @@ impl Buf {
 
 fn catch_continuation(f: impl FnOnce() -> FrameBox) -> FrameBox {
     let mut frame = None;
-    euhedral_core::generics::contain_completion_panic(|| frame = Some(f()));
+    contain_completion_panic(|| frame = Some(f()));
     frame.unwrap_or_else(|| {
         LOST.with(|lost| lost.set(lost.get() + 1));
         FrameBox::new(FrameHeader::new(0), Lost)

@@ -1,4 +1,5 @@
 use std::alloc::{GlobalAlloc, Layout, System};
+use std::array::from_fn;
 use std::cell::Cell;
 use std::ffi::OsString;
 use std::fs::File;
@@ -1542,7 +1543,7 @@ fn productive_epoll_polls_reuse_completion_storage() {
         "one descriptor can complete a whole batch"
     );
 
-    let oversized: [u8; MAX_RETAINED_COMPLETIONS + 1] = std::array::from_fn(|index| index as u8);
+    let oversized: [u8; MAX_RETAINED_COMPLETIONS + 1] = from_fn(|index| index as u8);
     sink.emitted.reserve_exact(oversized.len());
     for _ in 0..2 {
         receive_epoll_batch(
