@@ -1461,3 +1461,101 @@ fn abandon_all_drains_waiters_and_breaks_gate_cycle_uncontended_and_contended() 
     assert!(!called2.load(Ordering::Acquire));
     assert_eq!(Arc::strong_count(&transport2), 1);
 }
+
+fn receive_epoll_batch(
+    transport: &EpollTransport,
+    ours: &UnixStream,
+    theirs: &mut UnixStream,
+    sink: &mut NoopSink,
+    bytes: &[u8],
+) -> usize {
+    for &byte in bytes {
+        let frame = FrameBox::new(FrameHeader::new(1), DoneFrame(byte));
+        let buf = IoBuf {
+            bytes: vec![0],
+            filled: 0,
+        };
+        let address = buf.bytes.as_ptr() as usize;
+        let direct = DirectCompletion {
+            kind: DirectKind::SingleFills,
+            then: Then::Io(Box::new(move |done| {
+                assert_eq!(done.result.unwrap(), 1);
+                assert_eq!(done.buf.bytes.as_ptr() as usize, address);
+                assert_eq!(&done.buf.bytes[..done.buf.filled], &[byte]);
+                frame
+            })),
+            deadline: None,
+            hash: None,
+            cancel: None,
+        };
+        assert!(
+            transport
+                .try_submit_primitive(
+                    PrimitiveOp::Recv {
+                        sock: ours.as_raw_fd() as usize,
+                    },
+                    buf.into(),
+                    None,
+                    None,
+                    CompletionTarget::Direct(direct),
+                )
+                .is_ok()
+        );
+    }
+
+    assert_eq!(transport.registered_fds.load(Ordering::Relaxed), 1);
+    theirs.write_all(bytes).unwrap();
+    let limit = bytes.len() as u64;
+    let before = ALLOCATIONS.with(Cell::get);
+    assert_eq!(transport.poll_partition(0, limit, sink), bytes.len());
+    let allocations = ALLOCATIONS.with(Cell::get) - before;
+    assert_eq!(sink.emitted.len(), bytes.len());
+    for (frame, &expected) in sink.emitted.drain(..).zip(bytes) {
+        let (_, DoneFrame(byte)) = frame.downcast::<DoneFrame<u8>>().unwrap().into_inner();
+        assert_eq!(byte, expected);
+    }
+    assert_eq!(transport.poll_partition(0, limit, sink), 0);
+    assert!(sink.emitted.is_empty());
+    allocations
+}
+
+#[test]
+fn productive_epoll_polls_reuse_completion_storage() {
+    let narrow = EpollTransport::new(&AsyncIoOptions {
+        epoll_events: 1,
+        ..AsyncIoOptions::default()
+    })
+    .unwrap();
+    let wide = EpollTransport::new(&AsyncIoOptions::default()).unwrap();
+    let (narrow_ours, mut narrow_theirs) = UnixStream::pair().unwrap();
+    let (wide_ours, mut wide_theirs) = UnixStream::pair().unwrap();
+    let mut sink = NoopSink::new();
+    let mut batch = [0u8; 16];
+    sink.emitted.reserve_exact(batch.len());
+    let mut measured_allocations = [0; 2];
+
+    for round in 0..=16u8 {
+        for (offset, byte) in batch.iter_mut().enumerate() {
+            *byte = round.wrapping_mul(16).wrapping_add(offset as u8);
+        }
+        let wide_allocations =
+            receive_epoll_batch(&wide, &wide_ours, &mut wide_theirs, &mut sink, &batch);
+        let narrow_allocations = receive_epoll_batch(
+            &narrow,
+            &narrow_ours,
+            &mut narrow_theirs,
+            &mut sink,
+            &batch[..1],
+        );
+        if round != 0 {
+            measured_allocations[0] += narrow_allocations;
+            measured_allocations[1] += wide_allocations;
+        }
+    }
+
+    assert_eq!(
+        measured_allocations,
+        [0, 0],
+        "allocations across 16 warmed polls per transport (one and 16 completions)"
+    );
+}

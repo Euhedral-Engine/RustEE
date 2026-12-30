@@ -9,10 +9,12 @@
     reason = "portable stage engine consumed by OS transport backends and unit tests"
 )]
 
+use std::any::Any;
 use std::fmt;
 use std::io;
 use std::mem;
 use std::num::NonZeroUsize;
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering, fence};
 use std::sync::{Arc, OnceLock, Weak};
@@ -918,12 +920,13 @@ impl<T: Transport> StageEngineShared<T> {
             shared: self,
             emit,
             graceful_guard: &mut graceful_guard,
-            emitted: 0,
+            panic: None,
             lost: 0,
         };
         let reaped = self
             .transport
             .poll_partition(partition, remaining, &mut sink);
+        let panic = sink.panic.take();
         let lost = sink.lost.max(take_lost());
         if lost > 0 {
             self.panicked.fetch_add(lost, Ordering::Relaxed);
@@ -941,6 +944,9 @@ impl<T: Transport> StageEngineShared<T> {
         }
         #[cfg(debug_assertions)]
         let stray = replace_stray(enclosing);
+        if let Some(panic) = panic {
+            resume_unwind(panic);
+        }
         #[cfg(debug_assertions)]
         if let Some((what, user_data)) = stray {
             debug_assert!(false, "{what} ({user_data:#x}) of no operation");
@@ -1079,12 +1085,16 @@ struct DirectReadinessSink<'a, 'b, T: Transport> {
     shared: &'a StageEngineShared<T>,
     emit: &'b mut dyn FnMut(FrameBox),
     graceful_guard: &'b mut PendingGracefulGuard<'a, T>,
-    emitted: u64,
+    panic: Option<Box<dyn Any + Send>>,
     lost: usize,
 }
 
 impl<T: Transport> PollEmit for DirectReadinessSink<'_, '_, T> {
     fn emit(&mut self, frame: FrameBox) {
+        if self.panic.is_some() {
+            self.shared.push_completed(frame);
+            return;
+        }
         self.graceful_guard.finish_one();
         if self.shared.forced_closed.load(Ordering::Acquire) {
             give_up(
@@ -1094,8 +1104,7 @@ impl<T: Transport> PollEmit for DirectReadinessSink<'_, '_, T> {
             );
             return;
         }
-        self.emitted += 1;
-        (self.emit)(frame);
+        self.panic = catch_unwind(AssertUnwindSafe(|| (self.emit)(frame))).err();
     }
 
     fn promote_short(&mut self, short: ShortTransfer) {

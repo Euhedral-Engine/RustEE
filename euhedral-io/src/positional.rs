@@ -12,6 +12,7 @@
 //! atomic slot word without any lock or private MPSC queue.
 #![allow(unsafe_code)]
 
+use std::cell::Cell;
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, VecDeque};
 use std::ffi::CString;
@@ -445,6 +446,25 @@ struct ReadyCompletion {
     buf: Buf,
     result: io::Result<StepOutcome>,
     target: WaiterTarget,
+}
+
+impl ReadyCompletion {
+    fn deliver(self, sink: &mut dyn PollEmit) {
+        match self.target {
+            WaiterTarget::Direct(direct) => direct.finish(self.buf, self.result, sink),
+            WaiterTarget::Stepped { slot, gate } => {
+                slot.write(StepCompletion {
+                    buf: Some(self.buf),
+                    result: self.result,
+                });
+                gate.release();
+            }
+        }
+    }
+}
+
+thread_local! {
+    static COMPLETION_SCRATCH: Cell<Vec<ReadyCompletion>> = const { Cell::new(Vec::new()) };
 }
 
 enum Attempt {
@@ -1675,7 +1695,10 @@ impl Transport for EpollTransport {
             return 0;
         };
         let state = &mut **guard;
-        let mut completions = Vec::new();
+        let mut completions = COMPLETION_SCRATCH.try_with(Cell::take).unwrap_or_default();
+        let retained_capacity = completions
+            .capacity()
+            .max(state.epoll.events.len().next_power_of_two().max(4));
 
         // 1. Drain already-completed operations (immediate syscalls or uncontended cancels).
         while (completions.len() as u64) < limit {
@@ -1851,19 +1874,23 @@ impl Transport for EpollTransport {
         }
 
         let reaped = completions.len();
-        for item in completions {
-            match item.target {
-                WaiterTarget::Direct(direct) => {
-                    direct.finish(item.buf, item.result, sink);
-                }
-                WaiterTarget::Stepped { slot, gate } => {
-                    slot.write(StepCompletion {
-                        buf: Some(item.buf),
-                        result: item.result,
-                    });
-                    gate.release();
-                }
-            }
+        let mut batch = completions.drain(..);
+        let last = batch.next_back();
+        for item in batch {
+            item.deliver(sink);
+        }
+        if completions.capacity() <= retained_capacity {
+            let _ = COMPLETION_SCRATCH.try_with(|scratch| {
+                let spare = scratch.take();
+                scratch.set(if spare.capacity() > completions.capacity() {
+                    spare
+                } else {
+                    completions
+                });
+            });
+        }
+        if let Some(item) = last {
+            item.deliver(sink);
         }
         let saw_busy = self.busy_seen.swap(false, Ordering::SeqCst);
         if reaped > 0 {
