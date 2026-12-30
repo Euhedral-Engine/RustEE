@@ -727,6 +727,25 @@ class GenericMachine(unittest.TestCase):
 
 
 class VirTrust(unittest.TestCase):
+    def test_rejects_unterminated_quoted_atoms(self):
+        for log in ('(a "bad)', '(a "bad)\\', r'(a "bad\")', '(a "bad)") "'):
+            with self.subTest(log=log):
+                with self.assertRaisesRegex(ValueError, "unterminated quoted atom"):
+                    vir_trust.parse(log)
+
+    def test_preserves_quoted_atoms(self):
+        quoted = r'"escaped \"quote\" and backslash \\"' "\n" '"\u03bb\n\n(a b)"'
+        self.assertEqual(
+            vir_trust.parse(f"(a {quoted})"),
+            [["a", r'"escaped \"quote\" and backslash \\"', '"\u03bb\n\n(a b)"']],
+        )
+
+    def test_reports_the_crate_with_a_malformed_quoted_atom(self):
+        self.assertEqual(
+            vir_trust.check({"c": '(a "bad)'}, {}),
+            ["c: unterminated quoted atom at character 4 in the VIR log"],
+        )
+
     def test_only_the_compilers_enum_temporary_resolution_is_accepted(self):
         datatype = "(Dt Path core::t%option::t%Option)"
         mutable_type = "(Typ MutRef (Typ Int (IntRange USize)))"
