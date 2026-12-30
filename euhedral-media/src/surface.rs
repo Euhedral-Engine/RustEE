@@ -183,6 +183,81 @@ pub enum SurfaceMemory {
     DevicePtr(u64),
     /// Host byte buffer holding the packed or pitched planes.
     Host(MediaBuf),
+    /// A decoded buffer held by a presentation target.
+    Presentation(PresentationBuffer),
+}
+
+/// How an output buffer is returned to its presentation target.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PresentationRelease {
+    /// Requests rendering at a CLOCK_MONOTONIC timestamp in nanoseconds.
+    PresentAt(i64),
+    /// Returns the buffer without rendering.
+    Discard,
+}
+
+/// Releases buffers belonging to one presentation epoch.
+///
+/// Implementations must return promptly without blocking and may enqueue the release for later
+/// execution. After invalidation, a release must never act on a buffer from another epoch.
+pub trait PresentationReleaseSink: Send + Sync {
+    fn release(&self, index: u32, action: PresentationRelease);
+}
+
+/// Single-use ownership of a decoded output buffer. Dropping it requests discard.
+///
+/// Thread safety: the token may be transferred between threads or borrowed concurrently.
+pub struct PresentationBuffer {
+    release: Option<Arc<dyn PresentationReleaseSink>>,
+    index: u32,
+    tag: Option<u64>,
+}
+
+impl PresentationBuffer {
+    /// Takes ownership of one live output buffer in the sink's epoch.
+    pub fn new(release: Arc<dyn PresentationReleaseSink>, index: u32, tag: Option<u64>) -> Self {
+        Self {
+            release: Some(release),
+            index,
+            tag,
+        }
+    }
+
+    /// Returns the caller's identity for the packet producing this output.
+    pub fn tag(&self) -> Option<u64> {
+        self.tag
+    }
+
+    /// Consumes the buffer and requests presentation at the supplied monotonic timestamp.
+    pub fn present_at(mut self, display_ns: i64) {
+        self.finish(PresentationRelease::PresentAt(display_ns));
+    }
+
+    /// Consumes the buffer and requests release without rendering.
+    pub fn discard(mut self) {
+        self.finish(PresentationRelease::Discard);
+    }
+
+    fn finish(&mut self, action: PresentationRelease) {
+        if let Some(release) = self.release.take() {
+            release.release(self.index, action);
+        }
+    }
+}
+
+impl fmt::Debug for PresentationBuffer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PresentationBuffer")
+            .field("index", &self.index)
+            .field("tag", &self.tag)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Drop for PresentationBuffer {
+    fn drop(&mut self) {
+        self.finish(PresentationRelease::Discard);
+    }
 }
 
 /// Lifetime guard that returns a [`VideoSurface`]'s slot to its owning pool on drop without

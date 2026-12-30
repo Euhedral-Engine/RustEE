@@ -2,6 +2,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
+use euhedral_data_structures::sync::ClaimCell;
 use euhedral_graph::Clock;
 use euhedral_graph::testing::StepClock;
 use euhedral_media::fake::{FakeSurfacePool, FakeVideoDecoder, FakeVideoDecoderConfig};
@@ -857,4 +858,72 @@ fn fake_decoder_refuses_with_busy_only_while_decodes_are_pending() {
         assert!(drained, "pending_decodes never read 0 after end of stream");
         assert!(ended, "EndOfStream came out before pending_decodes read 0");
     }
+}
+
+struct ReleaseLog(ClaimCell<Vec<(u32, euhedral_media::surface::PresentationRelease)>>);
+
+impl euhedral_media::surface::PresentationReleaseSink for ReleaseLog {
+    fn release(&self, index: u32, action: euhedral_media::surface::PresentationRelease) {
+        self.0
+            .try_claim()
+            .expect("release log")
+            .push((index, action));
+    }
+}
+
+#[test]
+fn each_presentation_buffer_releases_once_with_its_selected_action() {
+    use euhedral_media::surface::{PresentationBuffer, PresentationRelease};
+
+    let releases = Arc::new(ReleaseLog(ClaimCell::new(Vec::new())));
+    let timed = PresentationBuffer::new(releases.clone(), 2, Some(17));
+    assert_eq!(timed.tag(), Some(17));
+    timed.present_at(1_234_567_891);
+    PresentationBuffer::new(releases.clone(), 4, None).discard();
+    drop(PresentationBuffer::new(releases.clone(), 1, None));
+
+    assert_eq!(
+        *releases.0.try_claim().expect("release log"),
+        [
+            (2, PresentationRelease::PresentAt(1_234_567_891)),
+            (4, PresentationRelease::Discard),
+            (1, PresentationRelease::Discard),
+        ],
+    );
+}
+
+#[test]
+fn decoder_without_tag_support_returns_the_packet_untouched() {
+    let pool = FakeSurfacePool::new(SurfacePoolSpec {
+        width: 32,
+        height: 32,
+        pixel_format: PixelFormat::Nv12,
+        slots: 1,
+    })
+    .expect("pool");
+    let mut decoder = FakeVideoDecoder::new(
+        FakeVideoDecoderConfig {
+            queue_depth: 1,
+            reorder_depth: 0,
+            decode_latency: Duration::ZERO,
+        },
+        pool,
+        Clock::stepped(StepClock::new()),
+    )
+    .expect("decoder");
+    decoder.configure(&test_video_format()).expect("configure");
+
+    let input = packet(-901, true, 3);
+    let address = input.data.as_slice().as_ptr();
+    let mut out = Vec::new();
+    let (returned, error) = decoder
+        .feed_tagged(input, 56, &mut out)
+        .expect_err("decoder must preserve the tag or refuse");
+    assert!(matches!(error, MediaError::Unsupported(_)));
+    assert_eq!(returned.data.as_slice().as_ptr(), address);
+    assert_eq!(returned.pts, Timestamp(-901));
+    assert_eq!(returned.dts, Timestamp(-901));
+    assert!(returned.key);
+    assert!(out.is_empty());
+    assert_eq!(decoder.waits().pending_decodes, 0);
 }
