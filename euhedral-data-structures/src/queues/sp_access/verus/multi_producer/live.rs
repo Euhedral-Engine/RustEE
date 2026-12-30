@@ -625,6 +625,7 @@ impl<T, S: SlotStorage<T>> LiveState<T, S> {
         }
     }
 
+    #[verifier::spinoff_prover]
     pub(in crate::queues) proof fn pack(tracked self) -> (tracked parts: LiveStateParts<T, S>)
         ensures parts.is_some(), Self::from_parts(parts) == self,
     {
@@ -651,6 +652,7 @@ impl<T, S: SlotStorage<T>> LiveState<T, S> {
         ))
     }
 
+    #[verifier::spinoff_prover]
     pub(in crate::queues) proof fn unpack(tracked parts: LiveStateParts<T, S>) -> (tracked state: Self)
         requires parts.is_some(),
         ensures state == Self::from_parts(parts),
@@ -684,6 +686,7 @@ impl<T, S: SlotStorage<T>> LiveState<T, S> {
         }
     }
 
+    #[verifier::spinoff_prover]
     pub(in crate::queues) proof fn extract_head(
         tracked self,
     ) -> (tracked out: (HeadParts, LiveStateNoHead<T, S>))
@@ -710,6 +713,7 @@ impl<T, S: SlotStorage<T>> LiveState<T, S> {
         (head, rest)
     }
 
+    #[verifier::spinoff_prover]
     pub(in crate::queues) proof fn restore_head(
         tracked head: HeadParts,
         tracked rest: LiveStateNoHead<T, S>,
@@ -2208,6 +2212,7 @@ pub(in crate::queues) proof fn open_live_words<T, S: SlotStorage<T>>(
 }
 
 /// Registers a tail read in `state.tail_reads` while preserving the opaque `live_inv`.
+#[verifier::spinoff_prover]
 pub(in crate::queues) proof fn register_tail_read<T, S: SlotStorage<T>>(
     key: LiveKey<T, S>,
     tracked state: &mut LiveState<T, S>,
@@ -2229,6 +2234,7 @@ pub(in crate::queues) proof fn register_tail_read<T, S: SlotStorage<T>>(
 }
 
 /// Registers an epoch read in `state.epoch_reads` while preserving the opaque `live_inv`.
+#[verifier::spinoff_prover]
 pub(in crate::queues) proof fn register_epoch_read<T, S: SlotStorage<T>>(
     key: LiveKey<T, S>,
     tracked state: &mut LiveState<T, S>,
@@ -2250,6 +2256,7 @@ pub(in crate::queues) proof fn register_epoch_read<T, S: SlotStorage<T>>(
 }
 
 /// Registers a head start bound `(start_view, load_ts, pos)` in `state.head_bounds` while preserving `live_inv`.
+#[verifier::spinoff_prover]
 pub(in crate::queues) proof fn register_head_bound<T, S: SlotStorage<T>>(
     key: LiveKey<T, S>,
     tracked state: &mut LiveState<T, S>,
@@ -2280,6 +2287,7 @@ pub(in crate::queues) proof fn register_head_bound<T, S: SlotStorage<T>>(
 }
 
 /// Registers a head read in `state.head_reads` while preserving the opaque `live_inv`.
+#[verifier::spinoff_prover]
 pub(in crate::queues) proof fn register_head_read<T, S: SlotStorage<T>>(
     key: LiveKey<T, S>,
     tracked state: &mut LiveState<T, S>,
@@ -2302,6 +2310,7 @@ pub(in crate::queues) proof fn register_head_read<T, S: SlotStorage<T>>(
 }
 
 /// Registers a relaxed chunk pointer read in `state.chunk_reads` while preserving `live_inv`.
+#[verifier::spinoff_prover]
 pub(in crate::queues) proof fn register_chunk_read<T, S: SlotStorage<T>>(
     key: LiveKey<T, S>,
     tracked state: &mut LiveState<T, S>,
