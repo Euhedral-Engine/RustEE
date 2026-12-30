@@ -1605,3 +1605,38 @@ fn failed_bitstream_lock_keeps_frame_available_for_retry() {
     assert_eq!(locker.lock_bitstream(0, &mut output).unwrap().pts, meta.pts);
     assert_eq!(&output[21..], &[8; 8]);
 }
+
+#[test]
+fn flushing_discards_pending_frames_and_their_lock_errors() {
+    let mut encoder = FakeVideoEncoder::new(FakeVideoEncoderConfig::default());
+    encoder.configure(&test_encode_config(1)).unwrap();
+    let locker = encoder.locker();
+    let meta = EncodeMeta {
+        tag: 7,
+        pts: Timestamp(19),
+        force_idr: true,
+    };
+    let error = MediaError::DeviceLost("injected bitstream lock failure".into());
+    let mut output = Vec::new();
+
+    for fail_before_flush in [true, false] {
+        assert!(matches!(
+            locker.lock_bitstream(0, &mut output),
+            Err(MediaError::InvalidConfig(_)),
+        ));
+        encoder.set_next_lock_error(error.clone());
+        encoder.submit(host_input(7), meta, 0).unwrap();
+        if fail_before_flush {
+            assert_eq!(locker.lock_bitstream(0, &mut output), Err(error.clone()));
+        }
+
+        encoder.flush().unwrap();
+        assert!(matches!(
+            locker.lock_bitstream(0, &mut output),
+            Err(MediaError::InvalidConfig(_)),
+        ));
+        encoder.submit(host_input(8), meta, 0).unwrap();
+        locker.lock_bitstream(0, &mut output).unwrap();
+        assert_eq!(&output[21..], &[8; 8]);
+    }
+}

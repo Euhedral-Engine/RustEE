@@ -52,6 +52,7 @@ struct HeldFrame {
 #[derive(Debug)]
 struct FakeBitstreamBuffer {
     pending: Mailbox<FakeSlot>,
+    lock_error: Mailbox<MediaError>,
     reader: ClaimCell<()>,
 }
 
@@ -68,6 +69,7 @@ impl FakeBitstreamLocker {
         let slots = (0..buffer_count)
             .map(|_| FakeBitstreamBuffer {
                 pending: Mailbox::new(),
+                lock_error: Mailbox::new(),
                 reader: ClaimCell::new(()),
             })
             .collect::<Vec<_>>()
@@ -75,8 +77,12 @@ impl FakeBitstreamLocker {
         Arc::new(Self { slots })
     }
 
-    fn store(&self, buffer_index: usize, slot: FakeSlot) {
-        self.slots[buffer_index].pending.replace(slot);
+    fn store(&self, buffer_index: usize, mut slot: FakeSlot) {
+        let buffer = &self.slots[buffer_index];
+        if let Some(error) = slot.error.take() {
+            buffer.lock_error.replace(error);
+        }
+        buffer.pending.replace(slot);
     }
 
     fn is_occupied(&self, buffer_index: usize) -> bool {
@@ -90,6 +96,7 @@ impl FakeBitstreamLocker {
     fn clear_all(&self) {
         for slot in &self.slots {
             let _ = slot.pending.take();
+            let _ = slot.lock_error.take();
         }
     }
 }
@@ -120,15 +127,17 @@ impl BitstreamLocker for FakeBitstreamLocker {
         let Some(_reader) = buffer.reader.try_claim() else {
             return Err(MediaError::Busy);
         };
-        let Some(mut slot) = buffer.pending.take() else {
+        // Keep the frame published on refusal, even if the encoder is flushing.
+        if !buffer.pending.is_empty_seq_cst()
+            && let Some(error) = buffer.lock_error.take()
+        {
+            return Err(error);
+        }
+        let Some(slot) = buffer.pending.take() else {
             return Err(MediaError::InvalidConfig(format!(
                 "bitstream buffer {buffer_index} has no pending frame"
             )));
         };
-        if let Some(err) = slot.error.take() {
-            buffer.pending.replace(slot);
-            return Err(err);
-        }
         receive(&slot.payload);
         Ok(LockedFrame {
             wait: slot.lock_wait,
