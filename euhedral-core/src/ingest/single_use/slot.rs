@@ -113,8 +113,88 @@ impl<T> Slot<T> {
         &&& token.1@.contains(token.0.thread_view())
     }
 
+
+    /// Ownership stays with the stop guard until it returns the same frame.
     #[inline(always)]
-    pub(super) fn take(&self, close: bool) -> (result: (Option<T>, Tracked<Option<Access<T>>>))
+    pub(super) fn pull(
+        &self,
+        demand: u64,
+        test: impl FnOnce(T) -> (T, bool),
+        deliver: impl FnOnce(T),
+    ) -> (count: u64)
+        requires
+            demand > 0 ==> test.requires((self.original(),)),
+            forall|f: T, stop: bool| #[trigger] test.ensures((self.original(),), (f, stop)) ==> f == self.original(),
+            demand > 0 ==> deliver.requires((self.original(),)),
+        ensures
+            count <= 1, count <= demand,
+            count == 1 ==> test.ensures((self.original(),), (self.original(), false)),
+            count == 1 ==> deliver.ensures((self.original(),), ()),
+    {
+        if demand == 0 {
+            return 0;
+        }
+        let (held, access) = self.take(false);
+        match held {
+            None => 0,
+            Some(frame) => {
+                let (frame, stopped) = test(frame);
+                if stopped {
+                    self.restore(frame, access);
+                    return 0;
+                }
+                deliver(frame);
+                1
+            },
+        }
+    }
+
+    #[inline(always)]
+    pub(super) fn request<R>(
+        &self,
+        demand: u64,
+        receiver: impl FnOnce() -> Option<R>,
+        send: impl FnOnce(R, T),
+    ) -> (sent: bool)
+        requires
+            demand > 0 ==> receiver.requires(()),
+            forall|r: R| #[trigger] receiver.ensures((), Some(r)) ==> send.requires((r, self.original())),
+        ensures
+            sent ==> demand > 0,
+            sent ==> exists|r: R| receiver.ensures((), Some(r)) && #[trigger] send.ensures((r, self.original()), ()),
+    {
+        if demand == 0 {
+            return false;
+        }
+        match receiver() {
+            None => false,
+            Some(target) => match self.take(false).0 {
+                None => false,
+                Some(frame) => {
+                    send(target, frame);
+                    true
+                },
+            },
+        }
+    }
+
+    #[inline(always)]
+    pub(super) fn close(&self, notify: impl FnOnce(), release: impl FnOnce(Option<T>))
+        requires
+            notify.requires(()),
+            release.requires((None,)),
+            release.requires((Some(self.original()),)),
+        ensures
+            notify.ensures((), ()),
+            release.ensures((None,), ()) || release.ensures((Some(self.original()),), ()),
+    {
+        let (untaken, _) = self.take(true);
+        notify();
+        release(untaken);
+    }
+
+    #[inline(always)]
+    fn take(&self, close: bool) -> (result: (Option<T>, Tracked<Option<Access<T>>>))
         ensures
             result.0.is_some() == result.1@.is_some(),
             result.0 matches Some(frame) ==> frame == self.original() && self.holds(result.1@.unwrap()),
@@ -124,65 +204,65 @@ impl<T> Slot<T> {
         let tracked issued;
         let acquired;
         if close {
-        open_atomic_invariant!(self.invariant.borrow().inner() => inner => {
-            let tracked (mut points, (permission, last)) = inner;
-            let ghost key = self.invariant@.constant();
-            let ghost before = points.hist();
+            open_atomic_invariant!(self.invariant.borrow().inner() => inner => {
+                let tracked (mut points, (permission, last)) = inner;
+                let ghost key = self.invariant@.constant();
+                let ghost before = points.hist();
                 let (prior, Ghost(update)) = self.state.swap(
                     CLOSED, Ordering::SeqCst, Tracked(&mut view), Tracked(&mut points),
                 );
-                    acquired = prior == READY;
-                    proof {
-                        let t = update.load_timestamp;
-                        append(before, key.2, last@, t, if close { CLOSED } else { HELD }, update.store_message_view);
-                        assert(before.get(t) == Some((prior, update.load_message_view)));
-                        assert(before.value(t) == prior);
-                        assert(view@.contains(update.load_message_view));
-                        if acquired {
-                            assert(permission.is_some());
-                            assert(view@.contains(permission.unwrap().value().thread_view()));
-                        }
-                        issued = permission;
-                        inner = (points, (None, Ghost(t + 1)));
-                        assert(Protocol::inv(key, inner));
+                acquired = prior == READY;
+                proof {
+                    let t = update.load_timestamp;
+                    append(before, key.2, last@, t, CLOSED, update.store_message_view);
+                    assert(before.get(t) == Some((prior, update.load_message_view)));
+                    assert(before.value(t) == prior);
+                    assert(view@.contains(update.load_message_view));
+                    if acquired {
+                        assert(permission.is_some());
+                        assert(view@.contains(permission.unwrap().value().thread_view()));
                     }
-        });
+                    issued = permission;
+                    inner = (points, (None, Ghost(t + 1)));
+                    assert(Protocol::inv(key, inner));
+                }
+            });
         } else {
-        open_atomic_invariant!(self.invariant.borrow().inner() => inner => {
-            let tracked (mut points, (permission, last)) = inner;
-            let ghost key = self.invariant@.constant();
-            let ghost before = points.hist();
+            open_atomic_invariant!(self.invariant.borrow().inner() => inner => {
+                let tracked (mut points, (permission, last)) = inner;
+                let ghost key = self.invariant@.constant();
+                let ghost before = points.hist();
                 let (read, Ghost(update)) = self.state.compare_exchange(
                     READY, HELD, Ordering::SeqCst, Ordering::SeqCst,
                     Tracked(&mut view), Tracked(&mut points),
                 );
-            match read {
-                Ok(prior) => {
-                    acquired = prior == READY;
-                    proof {
-                        let t = update.load_timestamp;
-                        append(before, key.2, last@, t, if close { CLOSED } else { HELD }, update.store_message_view);
-                        assert(before.get(t) == Some((prior, update.load_message_view)));
-                        assert(before.value(t) == prior);
-                        assert(view@.contains(update.load_message_view));
-                        if acquired {
-                            assert(permission.is_some());
-                            assert(view@.contains(permission.unwrap().value().thread_view()));
+                match read {
+                    Ok(prior) => {
+                        acquired = prior == READY;
+                        proof {
+                            let t = update.load_timestamp;
+                            append(before, key.2, last@, t, HELD, update.store_message_view);
+                            assert(before.get(t) == Some((prior, update.load_message_view)));
+                            assert(before.value(t) == prior);
+                            assert(view@.contains(update.load_message_view));
+                            if acquired {
+                                assert(permission.is_some());
+                                assert(view@.contains(permission.unwrap().value().thread_view()));
+                            }
+                            issued = permission;
+                            inner = (points, (None, Ghost(t + 1)));
+                            assert(Protocol::inv(key, inner));
                         }
-                        issued = permission;
-                        inner = (points, (None, Ghost(t + 1)));
-                        assert(Protocol::inv(key, inner));
+                    }
+                    Err(_) => {
+                        acquired = false;
+                        proof {
+                            issued = None;
+                            inner = (points, (permission, last));
+                        }
                     }
                 }
-                Err(_) => {
-                    acquired = false;
-                    proof {
-                        issued = None;
-                        inner = (points, (permission, last));
-                    }
-                }
-            }
-        });
+            });
         }
         if !acquired {
             return (None, Tracked(None));
@@ -193,7 +273,7 @@ impl<T> Slot<T> {
     }
 
     #[inline(always)]
-    pub(super) fn restore(&self, frame: T, Tracked(access): Tracked<Option<Access<T>>>)
+    fn restore(&self, frame: T, Tracked(access): Tracked<Option<Access<T>>>)
         requires
             access.is_some(), self.holds(access.unwrap()),
             frame == self.original(),
@@ -203,19 +283,19 @@ impl<T> Slot<T> {
         let (_, Tracked(after)) = exchange(&self.frame, Some(frame), Tracked((cell, view)));
         let tracked (permission, seen) = after;
         let tracked (at, mut seen) = ViewAt::new_incl(permission, seen);
-        let accepted;
+        let result;
         let tracked declined;
         open_atomic_invariant!(self.invariant.borrow().inner() => inner => {
             let tracked (mut points, (held, last)) = inner;
             let ghost key = self.invariant@.constant();
             let ghost before = points.hist();
-            let (result, Ghost(update)) = self.state.compare_exchange(
+            let (observed, Ghost(update)) = self.state.compare_exchange(
                 HELD, READY, Ordering::SeqCst, Ordering::SeqCst,
                 Tracked(&mut seen), Tracked(&mut points),
             );
-            accepted = match result { Ok(_) => true, Err(_) => false };
+            result = observed;
             proof {
-                if accepted {
+                if result.is_ok() {
                     let t = update.load_timestamp;
                     append(before, key.2, last@, t, READY, update.store_message_view);
                     assert(update.store_message_view.contains(permission.thread_view()));
@@ -228,7 +308,7 @@ impl<T> Slot<T> {
                 }
             }
         });
-        if !accepted {
+        if result.is_err() {
             let tracked permission = declined.tracked_unwrap().into_inner(seen);
             let _dispose = exchange(&self.frame, None, Tracked((permission, seen)));
         }

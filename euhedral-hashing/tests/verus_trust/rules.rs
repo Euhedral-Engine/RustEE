@@ -3930,7 +3930,7 @@ fn completion_hook_methods_pinned(tokens: &[Token]) -> bool {
     saw_new && saw_register && saw_fire
 }
 
-fn required_effects(
+pub(super) fn required_effects(
     tokens: &[Token],
     methods: &[(&str, &str)],
     subject: &str,
