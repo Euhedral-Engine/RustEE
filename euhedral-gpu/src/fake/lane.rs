@@ -13,7 +13,7 @@ use crate::{
 
 use super::enqueue::Real;
 use super::stream::FakeQueue;
-use super::{FakeEnqueue, FakeGpu, FakeKernel, QOp};
+use super::{FakeEnqueue, FakeGpu, FakeKernel, FakeLibraryCall, QOp};
 
 thread_local! {
     /// `FakeQueue` addresses currently holding exclusive submission access on this thread.
@@ -55,6 +55,11 @@ pub struct FakeLaneEnqueue<'a> {
 }
 
 impl<'a> FakeLaneEnqueue<'a> {
+    /// Queues an opaque library call on the shared fake lane.
+    pub fn library_call(&mut self, call: &FakeLibraryCall) -> Result<(), GpuError> {
+        self.inner.library_call(call)
+    }
+
     fn new(queue: &'a FakeQueue, exclusive: Option<FakeExclusiveGuard>) -> Self {
         Self {
             inner: FakeEnqueue::on_lane_direct(queue, exclusive),

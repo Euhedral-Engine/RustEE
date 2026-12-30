@@ -25,6 +25,7 @@
 pub mod enqueue;
 pub mod graph;
 pub mod lane;
+mod library;
 pub mod module;
 pub mod stream;
 
@@ -48,6 +49,7 @@ pub use enqueue::FakeEnqueue;
 use enqueue::Real;
 pub use graph::{FakeGraph, FakeSequence};
 pub use lane::{FakeLaneEnqueue, FakeRawStream};
+pub use library::{FakeBuffer, FakeLibraryCall, FakeLibraryMemory};
 pub use module::{DEFAULT_DYNAMIC_SHARED_BYTES, FakeKernel, FakeModule, MAX_DYNAMIC_SHARED_BYTES};
 use stream::Placement;
 pub use stream::{FakeQueue, FakeStream};
@@ -84,12 +86,16 @@ pub enum FakeFault {
 
 impl FakeFault {
     fn error(self) -> GpuError {
+        self.error_at("fake kernel")
+    }
+
+    fn error_at(self, call: &'static str) -> GpuError {
         let (code, name) = match self {
             FakeFault::IllegalAddress => (700, "ILLEGAL_ADDRESS"),
             FakeFault::Trap => (710, "ASSERT"),
         };
         GpuError::Fault {
-            call: "fake kernel",
+            call,
             code,
             name: name.into(),
         }
@@ -137,6 +143,11 @@ impl FakeMemory {
 /// What ran, in the order it ran.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FakeOp {
+    /// A submitted fake library action reached execution.
+    LibraryCall {
+        lane: u16,
+        name: &'static str,
+    },
     Launch {
         lane: u16,
         kernel: String,
@@ -262,6 +273,7 @@ pub enum FakeMemoryEvent {
 
 /// A queued operation.
 pub(crate) enum QOp {
+    LibraryCall(FakeLibraryCall),
     Launch {
         name: Arc<str>,
         f: FakeKernelFn,
@@ -375,6 +387,19 @@ pub(crate) struct State {
 }
 
 impl State {
+    fn push(&mut self, index: usize, lane: u16, op: QOp, caller: FakeCaller) {
+        self.seq += 1;
+        if matches!(op, QOp::Mark { .. }) {
+            self.lanes[index].marks_enqueued += 1;
+        }
+        self.lanes[index].queue.push_back(Queued {
+            seq: self.seq,
+            caller,
+            lane,
+            op,
+        });
+    }
+
     /// Appends to the log what ran, with the submitter of the operation that is running.
     fn record(&mut self, op: FakeOp) {
         let caller = self.running.clone().unwrap_or_else(FakeCaller::here);
@@ -848,6 +873,7 @@ impl FakeGpu {
 
     /// Runs the oldest runnable operation of any stream; false when none is runnable.
     pub fn step(&self) -> bool {
+        let completed_library_call;
         let retire = {
             let mut st = self.lock();
             let fault = st.faulted.clone();
@@ -872,7 +898,26 @@ impl FakeGpu {
                 lane, op, caller, ..
             } = st.lanes[index].queue.pop_front().expect("a head");
             st.running = Some(caller);
-            self.run(&mut st, index, lane, op, fault.as_ref())
+            if fault.is_none() {
+                st.ticks += 1;
+            }
+            match op {
+                QOp::LibraryCall(call) => {
+                    // Keep action captures alive until the state lock is released.
+                    completed_library_call = call;
+                    if fault.is_none() {
+                        st.record(FakeOp::LibraryCall {
+                            lane,
+                            name: completed_library_call.name(),
+                        });
+                        if let Err(cause) = completed_library_call.run(&mut st.memory) {
+                            st.faulted = Some(cause);
+                        }
+                    }
+                    None
+                }
+                op => self.run(&mut st, index, lane, op, fault.as_ref()),
+            }
         };
         // The device delivers retirement notifications after releasing its state lock.
         match retire {
@@ -908,8 +953,8 @@ impl FakeGpu {
                 _ => None,
             };
         }
-        st.ticks += 1;
         let outcome: Result<(), FakeFault> = match op {
+            QOp::LibraryCall(_) => unreachable!("handled by step"),
             QOp::Stamp { id } => {
                 let now = st.ticks;
                 st.stamps.insert(id, now);
@@ -1060,17 +1105,7 @@ impl FakeGpu {
     pub(crate) fn push(&self, index: usize, lane: u16, op: QOp) {
         let caller = FakeCaller::here();
         let mut st = self.lock();
-        st.seq += 1;
-        let seq = st.seq;
-        if matches!(op, QOp::Mark { .. }) {
-            st.lanes[index].marks_enqueued += 1;
-        }
-        st.lanes[index].queue.push_back(Queued {
-            seq,
-            caller,
-            lane,
-            op,
-        });
+        st.push(index, lane, op, caller);
     }
 }
 

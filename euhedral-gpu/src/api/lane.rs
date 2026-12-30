@@ -59,9 +59,10 @@ pub trait Lane: Timeline + LaneControl + Sized + 'static {
     /// Validates `waits`, reserves a marker, orders work behind `waits`, runs `f`, and records the
     /// marker.
     ///
-    /// Validation and marker reservation happen before any device wait or call to `f`, so
-    /// `Err(GpuError::Invalid)` or `Err(GpuError::Busy)` leaves no waits on the lane and does not
-    /// run `f`. When `waits` is non-empty, waits and `f` serialize exclusively on the lane.
+    /// If wait validation or marker reservation fails, no waits are queued and `f` is never
+    /// called. When `waits` is non-empty, waits and `f` serialize exclusively on the lane.
+    /// If `f` returns an error, already queued waits and work stay on the lane. The reserved
+    /// marker slot is released without recording a marker.
     ///
     /// Device waits (`cuStreamWaitEvent` on CUDA) accept only markers from lanes opened in the same
     /// [`Gpu::open_lanes`], [`Gpu::open_lanes_at`], or
