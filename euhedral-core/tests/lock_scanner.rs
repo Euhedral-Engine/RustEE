@@ -1333,20 +1333,40 @@ fn owns_dispatch(path: &str, signature: &[&str]) -> bool {
     }
 }
 
-/// Pool returns take a value, task pools run a closure and executor calls take a frame.
+/// The private helper is imported only by the two batches, which borrow their members.
+fn batch_dispatch(path: &str, before: &[&str], after: &[&str], scopes: &[&[&str]]) -> bool {
+    let batch = match path {
+        "euhedral-core/src/frames/mod.rs" => return before.ends_with(&["fn"]) && scopes.is_empty(),
+        "euhedral-core/src/frames/array.rs" => "ArrayFrame",
+        "euhedral-core/src/frames/collection.rs" => "CollectionFrame",
+        _ => return false,
+    };
+    match scopes {
+        [import] => import.ends_with(&["use", "super", "::"]) && !after.starts_with(&["as"]),
+        [implementation, method] => {
+            implementation
+                .windows(3)
+                .any(|w| w == ["Frame", "for", batch])
+                && method.windows(2).any(|w| w == ["fn", "execute"])
+                && after.starts_with(&["("])
+        }
+        _ => false,
+    }
+}
+
+/// Both frame handles execute without arguments. The body takes a header.
+/// Leave other argument-bearing calls to Clippy, which resolves the receiver type.
 fn other_operation(path: &str, before: &[&str], method: &str, after: &[&str]) -> bool {
     match (before, method, after) {
         ([.., "."], "recycle", ["(", arg, ..]) => {
             *arg != ")" || path.starts_with("euhedral-data-structures/tests/")
         }
-        ([.., "."], "execute", ["(", "|" | "move", ..])
-        | ([.., "DefaultExecutor", "::", "new", "(", ")", "."], "execute", _)
-        | ([.., "AbstractExecutor", "::"], "execute", _) => true,
-        ([.., "dispatch", "::"], "execute", _) => path == "euhedral-core/src/ingest/dead_letter.rs",
-        ([.., "self", "."], "execute", ["(", "gpu" | "task", ..]) => matches!(
-            path,
-            "euhedral-core/src/utils/task_pool.rs" | "euhedral-gpu/src/graph_cache/shared.rs"
+        ([.., "."], "execute", ["(", args @ ..]) => !matches!(
+            args,
+            [")", ..] | ["&", "mut", "header" | "FrameHeader", ..] | ["header", ..]
         ),
+        ([.., "AbstractExecutor", "::"], "execute", _) => true,
+        ([.., "dispatch", "::"], "execute", _) => path == "euhedral-core/src/ingest/dead_letter.rs",
         ([.., "BufferPool", "::"], "recycle", _) => path == "euhedral-net/tests/unit/piece.rs",
         ([.., "PoolRecycler" | "SharedPool", "::"], "recycle", _) => matches!(
             path,
@@ -1369,7 +1389,7 @@ fn lifecycle_calls(path: &str, text: &str) -> Vec<String> {
         let mut before = &words[..i];
         match word {
             "{" => {
-                scopes.push(owns_dispatch(path, &words[start..i]));
+                scopes.push(&words[start..i]);
                 start = i + 1;
             }
             "}" => {
@@ -1379,13 +1399,32 @@ fn lifecycle_calls(path: &str, text: &str) -> Vec<String> {
             ";" => start = i + 1,
             _ => {}
         }
-        if !LIFECYCLE_METHODS.contains(&word) || scopes.contains(&true) {
+        if word != "execute_all" && !LIFECYCLE_METHODS.contains(&word) {
             continue;
         }
         if let Some(prefix) = before.strip_suffix(&["r", "#"]) {
             before = prefix;
         }
         let after = &words[i + 1..];
+        if word == "execute_all" {
+            if (path.starts_with("euhedral-core/src/frames/")
+                || path.starts_with("euhedral-core/tests/unit/frames"))
+                && !before.ends_with(&["."])
+                && !batch_dispatch(path, before, after, &scopes)
+            {
+                violations.push(format!(
+                    "{path}:{}: only batches dispatch member frames",
+                    tokens[i].line
+                ));
+            }
+            continue;
+        }
+        if scopes
+            .iter()
+            .any(|signature| owns_dispatch(path, signature))
+        {
+            continue;
+        }
         let associated = before.ends_with(&["::"]);
         let method = before.ends_with(&["."]) && matches!(after.first(), Some(&"(" | &"::"));
         if (associated || method) && !other_operation(path, before, word, after) {
@@ -1463,4 +1502,37 @@ fn the_lifecycle_scan_rejects_nested_calls_and_method_aliases() {
         )
         .is_empty()
     );
+}
+
+#[test]
+fn executor_calls_and_unrelated_work_are_accepted() {
+    for source in [
+        "let exec = DefaultExecutor::new(); exec.execute(&mut frame);",
+        "DefaultExecutor::on_cpu(0).execute(&mut frame);",
+        "fn run<E: AbstractExecutor>(exec: &E, frame: &mut FrameBox) { exec.execute(frame); }",
+        "pool.execute(task); renderer.execute(&mut command);",
+    ] {
+        assert!(
+            lifecycle_calls("euhedral-core/tests/public_api.rs", source).is_empty(),
+            "{source}"
+        );
+    }
+}
+
+#[test]
+fn only_the_two_batch_implementations_dispatch_members_inline() {
+    for path in [
+        "euhedral-core/src/frames/mod.rs",
+        "euhedral-core/src/frames/array.rs",
+        "euhedral-core/tests/unit/frames.rs",
+    ] {
+        for source in [
+            "fn check() { super::execute_all([&mut frame]); }",
+            "fn check() { let run = execute_all; run([&mut frame]); }",
+            "impl Frame for Third { fn execute(&mut self) { execute_all(&mut self.frames); } }",
+            "use super::execute_all as run;",
+        ] {
+            assert_eq!(lifecycle_calls(path, source).len(), 1, "{path}: {source}");
+        }
+    }
 }
