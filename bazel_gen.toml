@@ -12,3 +12,15 @@ crate_lock = "cargo-bazel-lock.json"
 member = "euhedral-memory"
 feature = "cuda"
 production = true
+
+# Each package's Clippy setting needs a local source label for its configuration.
+# The generator exports only root files. Using compile_data keeps each label private,
+# but changing a local configuration invalidates that package's Rust compilation inputs.
+[packages.euhedral-gpu]
+compile_data = ["clippy.toml"]
+
+[packages.euhedral-graph]
+compile_data = ["clippy.toml"]
+
+[packages.euhedral-io]
+compile_data = ["clippy.toml"]

@@ -67,6 +67,7 @@ rust_library(
             "tests/unit/win/slab.rs",
             "tests/unit/win/sys.rs",
             "tests/unit/win/tests.rs",
+            "clippy.toml",
         ],
         exclude = ["src/**/*.rs"],
         allow_empty = True,
@@ -126,6 +127,7 @@ rust_library(
             "tests/unit/win/slab.rs",
             "tests/unit/win/sys.rs",
             "tests/unit/win/tests.rs",
+            "clippy.toml",
         ],
         exclude = ["src/**/*.rs"],
         allow_empty = True,
@@ -185,6 +187,7 @@ rust_library(
             "tests/unit/win/slab.rs",
             "tests/unit/win/sys.rs",
             "tests/unit/win/tests.rs",
+            "clippy.toml",
         ],
         exclude = ["src/**/*.rs"],
         allow_empty = True,
@@ -244,6 +247,7 @@ rust_library(
             "tests/unit/win/slab.rs",
             "tests/unit/win/sys.rs",
             "tests/unit/win/tests.rs",
+            "clippy.toml",
         ],
         exclude = ["src/**/*.rs"],
         allow_empty = True,
@@ -308,6 +312,7 @@ rust_test(
         [
             "README.md",
             "tests/**",
+            "clippy.toml",
         ],
         exclude = ["tests/**/*.rs"],
         allow_empty = True,
@@ -358,6 +363,7 @@ rust_test(
         [
             "README.md",
             "tests/**",
+            "clippy.toml",
         ],
         exclude = ["tests/**/*.rs"],
         allow_empty = True,
@@ -408,6 +414,7 @@ rust_test(
         [
             "README.md",
             "tests/**",
+            "clippy.toml",
         ],
         exclude = ["tests/**/*.rs"],
         allow_empty = True,
@@ -458,6 +465,7 @@ rust_test(
         [
             "README.md",
             "tests/**",
+            "clippy.toml",
         ],
         exclude = ["tests/**/*.rs"],
         allow_empty = True,
@@ -508,6 +516,7 @@ rust_test(
         [
             "README.md",
             "tests/**",
+            "clippy.toml",
         ],
         exclude = ["tests/**/*.rs"],
         allow_empty = True,
@@ -558,6 +567,7 @@ rust_test(
         [
             "README.md",
             "tests/**",
+            "clippy.toml",
         ],
         exclude = ["tests/**/*.rs"],
         allow_empty = True,
@@ -608,6 +618,7 @@ rust_test(
         [
             "README.md",
             "tests/**",
+            "clippy.toml",
         ],
         exclude = ["tests/**/*.rs"],
         allow_empty = True,
@@ -658,6 +669,7 @@ rust_test(
         [
             "README.md",
             "tests/**",
+            "clippy.toml",
         ],
         exclude = ["tests/**/*.rs"],
         allow_empty = True,
@@ -708,6 +720,7 @@ rust_test(
         [
             "README.md",
             "tests/**",
+            "clippy.toml",
         ],
         exclude = ["tests/**/*.rs"],
         allow_empty = True,
@@ -758,6 +771,7 @@ rust_test(
         [
             "README.md",
             "tests/**",
+            "clippy.toml",
         ],
         exclude = ["tests/**/*.rs"],
         allow_empty = True,
@@ -808,6 +822,7 @@ rust_test(
         [
             "README.md",
             "tests/**",
+            "clippy.toml",
         ],
         exclude = ["tests/**/*.rs"],
         allow_empty = True,
@@ -858,6 +873,7 @@ rust_test(
         [
             "README.md",
             "tests/**",
+            "clippy.toml",
         ],
         exclude = ["tests/**/*.rs"],
         allow_empty = True,
@@ -939,6 +955,7 @@ rust_test(
         [
             "README.md",
             "tests/**",
+            "clippy.toml",
         ],
         exclude = ["tests/**/*.rs"],
         allow_empty = True,
@@ -993,6 +1010,7 @@ rust_test(
         [
             "README.md",
             "tests/**",
+            "clippy.toml",
         ],
         exclude = ["tests/**/*.rs"],
         allow_empty = True,
@@ -1047,6 +1065,7 @@ rust_test(
         [
             "README.md",
             "tests/**",
+            "clippy.toml",
         ],
         exclude = ["tests/**/*.rs"],
         allow_empty = True,
@@ -1101,6 +1120,7 @@ rust_test(
         [
             "README.md",
             "tests/**",
+            "clippy.toml",
         ],
         exclude = ["tests/**/*.rs"],
         allow_empty = True,
@@ -1155,6 +1175,7 @@ rust_test(
         [
             "README.md",
             "tests/**",
+            "clippy.toml",
         ],
         exclude = ["tests/**/*.rs"],
         allow_empty = True,
@@ -1209,6 +1230,7 @@ rust_test(
         [
             "README.md",
             "tests/**",
+            "clippy.toml",
         ],
         exclude = ["tests/**/*.rs"],
         allow_empty = True,
@@ -1263,6 +1285,7 @@ rust_test(
         [
             "README.md",
             "tests/**",
+            "clippy.toml",
         ],
         exclude = ["tests/**/*.rs"],
         allow_empty = True,
@@ -1317,6 +1340,7 @@ rust_test(
         [
             "README.md",
             "tests/**",
+            "clippy.toml",
         ],
         exclude = ["tests/**/*.rs"],
         allow_empty = True,
@@ -1371,6 +1395,7 @@ rust_test(
         [
             "README.md",
             "tests/**",
+            "clippy.toml",
         ],
         exclude = ["tests/**/*.rs"],
         allow_empty = True,
@@ -1425,6 +1450,7 @@ rust_test(
         [
             "README.md",
             "tests/**",
+            "clippy.toml",
         ],
         exclude = ["tests/**/*.rs"],
         allow_empty = True,
@@ -1479,6 +1505,7 @@ rust_test(
         [
             "README.md",
             "tests/**",
+            "clippy.toml",
         ],
         exclude = ["tests/**/*.rs"],
         allow_empty = True,
@@ -1533,6 +1560,7 @@ rust_test(
         [
             "README.md",
             "tests/**",
+            "clippy.toml",
         ],
         exclude = ["tests/**/*.rs"],
         allow_empty = True,
