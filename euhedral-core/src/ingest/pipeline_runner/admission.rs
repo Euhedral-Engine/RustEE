@@ -1,7 +1,10 @@
 // verus: proven
 //! Entry trades a unit of free capacity for the right to finish a chain.
 
+use super::cancellation::Cancellation;
 use core::sync::atomic::Ordering;
+#[cfg(verus_keep_ghost)]
+use euhedral_weak_memory::atomic_weak::full_fence::Event;
 use euhedral_weak_memory::atomic_weak::*;
 use euhedral_weak_memory::invariant::ObjectiveInvariant;
 #[cfg(verus_keep_ghost)]
@@ -332,13 +335,14 @@ impl Admission {
     }
 
     #[verus_spec(result =>
-        with Tracked(space): Tracked<Credit> -> out: (Tracked<Credit>, Ghost<u64>)
+        with Tracked(space): Tracked<Credit>, Tracked(view): Tracked<&mut ViewSeen>
+            -> out: (Tracked<Credit>, Ghost<u64>, Ghost<(Event, nat)>, Ghost<(Event, nat)>)
         requires
             self.capacity(space, 1), kill.requires(()), close.requires(()),
-            ready.requires(()), cancel.requires(()),
+            ready.known(old(view)@), cancel.requires(()),
         ensures
             self.capacity(out.0@, 1),
-            kill.ensures((), ()), ready.ensures((), ()),
+            kill.ensures((), ()), ready.published(out.2@.0, out.2@.1), ready.observed(out.3@.0, out.3@.1, true),
             close.ensures((), result.0), cancel.ensures((), result.1),
             result.2 == (out.1@ == CLOSED + 1),
     )]
@@ -346,7 +350,7 @@ impl Admission {
         &self,
         kill: impl FnOnce(),
         close: impl FnOnce() -> Result<(), E>,
-        ready: impl FnOnce(),
+        ready: &Cancellation,
         cancel: impl FnOnce() -> Result<(), E>,
     ) -> (Result<(), E>, Result<(), E>, bool) {
         kill();
@@ -354,10 +358,11 @@ impl Admission {
         let (_empty, _) = self.close(verus_exec_expr! { Tracked(Some(_reservation.borrow())) });
         proof! { assert(!_empty); }
         let closed = close();
-        ready();
-        let cancelled = cancel();
+        let _published = ready.publish(verus_exec_expr! { Tracked(view) });
+        let (enabled, _observed) = ready.recheck(verus_exec_expr! { Tracked(view) });
+        let cancelled = if enabled { cancel() } else { Ok(()) };
         let (last, _free, _word) = self.finish(_reservation);
-        proof_with! { |= (_free, _word) }
+        proof_with! { |= (_free, _word, _published, _observed) }
         (closed, cancelled, last)
     }
 }

@@ -98,3 +98,32 @@ fn submitted_root_keeps_its_slot<T: CompactPointer, O>(
         }
     }
 }
+
+use super::super::cancellation::Cancellation;
+
+#[verus_verify]
+fn cancellation_attempts_discard_after_a_close_error() {
+    let (gate, _available) = Admission::new();
+    let (ready, _view) = Cancellation::new();
+    proof_decl! {
+        let tracked (space, _) = gate.split_capacity(_available.get(), (CLOSED - 1) as nat);
+        let tracked mut view = _view.get();
+        let tracked returned;
+        let ghost published;
+        let ghost observed;
+    }
+    let close = verus_exec_expr! { || -> (out: Result<(), u8>) ensures out == Err(1u8) { Err(1) } };
+    let discard =
+        verus_exec_expr! { || -> (out: Result<(), u8>) ensures out == Err(2u8) { Err(2) } };
+    let (closed, cancelled, _) = {
+        proof_with! { Tracked(space), Tracked(&mut view) => (Tracked(returned), _, Ghost(published), Ghost(observed)) }
+        gate.cancel(|| {}, close, &ready, discard)
+    };
+    proof! {
+        assert(closed == Err(1u8));
+        assert(cancelled == Err(2u8));
+        assert(gate.capacity(returned, 1));
+        assert(ready.published(published.0, published.1));
+        assert(ready.observed(observed.0, observed.1, true));
+    }
+}

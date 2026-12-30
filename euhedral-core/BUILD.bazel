@@ -538,6 +538,12 @@ exports_files(["src/ingest/pipeline_runner/admission.rs"], visibility = [
 ])
 
 # Named by a `#[path]` in another package.
+exports_files(["src/ingest/pipeline_runner/cancellation.rs"], visibility = [
+    "//:__pkg__",
+    "//euhedral-ingest-proofs:__pkg__",
+])
+
+# Named by a `#[path]` in another package.
 exports_files(["src/ingest/pipeline_runner/outcome.rs"], visibility = [
     "//:__pkg__",
     "//euhedral-ingest-proofs:__pkg__",

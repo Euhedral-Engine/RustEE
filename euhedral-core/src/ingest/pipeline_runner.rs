@@ -1,4 +1,5 @@
 mod admission;
+mod cancellation;
 mod outcome;
 mod submission;
 
@@ -9,6 +10,7 @@ use crate::frames::{Chain, FrameBox, Outcome, PipelineBuilder, PipelineFrame};
 use crate::generics::{FrameSink, LatticeSource};
 use crate::impls::FrameManager;
 use admission::Admission;
+use cancellation::Cancellation;
 use euhedral_data_structures::pool::{PoolRecycler, SinglePool};
 use std::error::Error;
 use std::fmt;
@@ -146,7 +148,7 @@ struct Shared {
     source: Arc<QueueSource>,
     kill_switch: Arc<AtomicBool>,
     admission: Admission,
-    cancellation_ready: AtomicBool,
+    cancellation_ready: Cancellation,
 }
 
 impl Shared {
@@ -174,8 +176,8 @@ impl Shared {
         let (closed, cancelled, last) = self.admission.cancel(
             || self.kill_switch.store(true, Ordering::SeqCst),
             || panic::catch_unwind(AssertUnwindSafe(|| self.source.close_unfired())),
-            || self.cancellation_ready.store(true, Ordering::SeqCst),
-            || panic::catch_unwind(AssertUnwindSafe(|| self.cancel_queued(&self.source))),
+            &self.cancellation_ready,
+            || panic::catch_unwind(AssertUnwindSafe(|| self.source.discard_queued(drop))),
         );
         let finished = panic::catch_unwind(AssertUnwindSafe(|| {
             if last {
@@ -188,9 +190,8 @@ impl Shared {
     }
 
     fn cancel_queued(&self, source: &QueueSource) {
-        if self.cancellation_ready.load(Ordering::SeqCst) {
-            source.discard_queued(drop);
-        }
+        self.cancellation_ready
+            .discard_if_ready(|| source.discard_queued(drop));
     }
 }
 
@@ -246,7 +247,7 @@ impl<I: Send + 'static> PipelineRunner<I, Option<I>> {
             source: source.clone(),
             kill_switch: Arc::new(AtomicBool::new(false)),
             admission: Admission::new().0,
-            cancellation_ready: AtomicBool::new(false),
+            cancellation_ready: Cancellation::new().0,
         });
         let owner: Arc<dyn Owner> = shared.clone();
         source.set_owner(Arc::downgrade(&owner));

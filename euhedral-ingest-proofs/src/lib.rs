@@ -19,6 +19,8 @@ mod access;
 mod admission;
 #[path = "../../euhedral-core/src/ingest/array/batch.rs"]
 mod batch;
+#[path = "../../euhedral-core/src/ingest/pipeline_runner/cancellation.rs"]
+mod cancellation;
 #[path = "../../euhedral-core/src/ingest/cell.rs"]
 mod cell;
 #[cfg(verus_keep_ghost)]

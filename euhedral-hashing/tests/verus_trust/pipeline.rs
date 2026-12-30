@@ -30,11 +30,11 @@ const METHODS: &[(&str, &str)] = &[
     ),
     (
         "kill",
-        "let (closed, cancelled, last) = self.admission.cancel( || self.kill_switch.store(true, Ordering::SeqCst), || panic::catch_unwind(AssertUnwindSafe(|| self.source.close_unfired())), || self.cancellation_ready.store(true, Ordering::SeqCst), || panic::catch_unwind(AssertUnwindSafe(|| self.cancel_queued(&self.source))), ); let finished = panic::catch_unwind(AssertUnwindSafe(|| { if last { self.end(); } })); if let Err(panic) = closed.and(cancelled).and(finished) { panic::resume_unwind(panic); }",
+        "let (closed, cancelled, last) = self.admission.cancel( || self.kill_switch.store(true, Ordering::SeqCst), || panic::catch_unwind(AssertUnwindSafe(|| self.source.close_unfired())), &self.cancellation_ready, || panic::catch_unwind(AssertUnwindSafe(|| self.source.discard_queued(drop))), ); let finished = panic::catch_unwind(AssertUnwindSafe(|| { if last { self.end(); } })); if let Err(panic) = closed.and(cancelled).and(finished) { panic::resume_unwind(panic); }",
     ),
     (
         "cancel_queued",
-        "if self.cancellation_ready.load(Ordering::SeqCst) { source.discard_queued(drop); }",
+        "self.cancellation_ready.discard_if_ready(|| source.discard_queued(drop));",
     ),
     ("drain_finished", "self.cancel_queued(source);"),
     (
@@ -43,7 +43,7 @@ const METHODS: &[(&str, &str)] = &[
     ),
     (
         "with_partitions",
-        "let source = QueueSource::new(partitions, DEFAULT_CHUNK, Ending::Gracefully); let shared = Arc::new(Shared { source: source.clone(), kill_switch: Arc::new(AtomicBool::new(false)), admission: Admission::new().0, cancellation_ready: AtomicBool::new(false), }); let owner: Arc<dyn Owner> = shared.clone(); source.set_owner(Arc::downgrade(&owner)); let sink: Arc<dyn FrameSink> = source; let kill_switch = shared.kill_switch.clone(); let manager = builder.compose(sink, consumer, !consume_in_parallel, kill_switch); let finished = Arc::downgrade(&shared); let completion: Arc<dyn Fn() + Send + Sync> = Arc::new(move || { if let Some(shared) = Weak::upgrade(&finished) { shared.chain_finished(); } }); PipelineRunner { manager, slots: SinglePool::new(), shared, completion, }",
+        "let source = QueueSource::new(partitions, DEFAULT_CHUNK, Ending::Gracefully); let shared = Arc::new(Shared { source: source.clone(), kill_switch: Arc::new(AtomicBool::new(false)), admission: Admission::new().0, cancellation_ready: Cancellation::new().0, }); let owner: Arc<dyn Owner> = shared.clone(); source.set_owner(Arc::downgrade(&owner)); let sink: Arc<dyn FrameSink> = source; let kill_switch = shared.kill_switch.clone(); let manager = builder.compose(sink, consumer, !consume_in_parallel, kill_switch); let finished = Arc::downgrade(&shared); let completion: Arc<dyn Fn() + Send + Sync> = Arc::new(move || { if let Some(shared) = Weak::upgrade(&finished) { shared.chain_finished(); } }); PipelineRunner { manager, slots: SinglePool::new(), shared, completion, }",
     ),
     ("partitions", "self.shared.source.partitions()"),
     (
@@ -112,7 +112,7 @@ pub(super) fn problems(sources: &[Source]) -> Vec<String> {
         issues.push("missing pipeline exports".to_owned());
     }
     let body = contents(RUNNER);
-    for module in ["admission", "submission", "outcome"] {
+    for module in ["admission", "submission", "outcome", "cancellation"] {
         let path = format!("euhedral-core/src/ingest/pipeline_runner/{module}.rs");
         if !unconditional_private_module(&body, &format!("mod {module};"))
             || !sources
@@ -149,6 +149,7 @@ pub(super) fn problems(sources: &[Source]) -> Vec<String> {
         "use super::cell;",
         "use super::queue::{DEFAULT_CHUNK, Ending, Owner, QueueSource};",
         "use admission::Admission;",
+        "use cancellation::Cancellation;",
         "use std::sync::atomic::{AtomicBool, Ordering};",
         "use std::sync::{Arc, Weak};",
         "use crate::frames::{Chain, FrameBox, Outcome, PipelineBuilder, PipelineFrame};",
@@ -234,11 +235,7 @@ fn pipeline_dispatch_preserves_ownership_and_close_order() {
             "self.shared.kill()",
             "self.shared.complete_gracefully()",
         ),
-        (
-            "pipeline_runner",
-            "self.cancellation_ready.store(true",
-            "self.cancellation_ready.store(false",
-        ),
+        ("pipeline_runner", "discard_if_ready", "skip"),
         (
             "pipeline_runner",
             "self.shared.complete_gracefully()",

@@ -6,6 +6,7 @@ proven = [
     "src/ingest/cell.rs",
     "src/ingest/dead_letter/dispatch.rs",
     "src/ingest/pipeline_runner/admission.rs",
+    "src/ingest/pipeline_runner/cancellation.rs",
     "src/ingest/pipeline_runner/outcome.rs",
     "src/ingest/pipeline_runner/submission.rs",
     "src/ingest/queue/demand.rs",

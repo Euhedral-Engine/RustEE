@@ -62,6 +62,7 @@ rust_library(
         "//euhedral-core:src/ingest/cell.rs",
         "//euhedral-core:src/ingest/dead_letter/dispatch.rs",
         "//euhedral-core:src/ingest/pipeline_runner/admission.rs",
+        "//euhedral-core:src/ingest/pipeline_runner/cancellation.rs",
         "//euhedral-core:src/ingest/pipeline_runner/outcome.rs",
         "//euhedral-core:src/ingest/pipeline_runner/submission.rs",
         "//euhedral-core:src/ingest/queue/demand.rs",

@@ -5,4 +5,4 @@ proven = [
 ]
 
 [trusted]
-"src/lib.rs" = "ee514580a52d2b5e70bc2f6f194dfa4e1bb606e5241539e3847cc005a495c90d"
+"src/lib.rs" = "98cd044b9f529f859f71e023f42d0ae7a0b02e7fc557b6d550aede85dffcf9fb"

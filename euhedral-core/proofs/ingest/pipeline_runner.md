@@ -22,6 +22,15 @@ including when callbacks return captured panics. The native adapter runs the
 final completion when indicated, then propagates a captured panic. A drain
 that observes cancellation enabled tries discard again.
 
+The [cancellation flag](../../src/ingest/pipeline_runner/cancellation.rs)
+starts false. Every subsequent write publishes true. Given a view that
+includes initialization, a publisher's own sequentially consistent recheck
+sees cancellation. Each drain recheck supplies a load event. If the
+publisher's claim fails on the old holder, that holder's recheck after
+release and a full fence observes cancellation. This last conclusion
+requires the matching claim, release and fence events and their thread
+order. The proof does not reconstruct that order through native callbacks.
+
 The caller supplies one free unit for each possible increment, including
 concurrent cancellation reservations. There must be fewer than 2^63 - 1
 outstanding entries before an increment. This is an environmental bound.
@@ -72,5 +81,5 @@ control delegation and slot reuse. The verified operations rely on the
 frame manager and chain to attach the supplied slot, report exactly once
 on termination or disposal, and return one completion right per admitted
 chain while the shared owner lives. Pool recycling, weak upgrades, destructor
-and panic behavior, kill-switch observation, cancellation flag visibility,
-and eventual execution or disposal remain outside these proofs.
+and panic behavior, kill-switch observation and
+eventual execution or disposal remain outside these proofs.
