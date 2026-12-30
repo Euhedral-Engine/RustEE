@@ -4369,6 +4369,22 @@ fn ingest_dispatch_preserves_the_checked_arguments_and_outcomes() {
     let initial = ingest::problems(&sources);
     assert!(initial.is_empty(), "{initial:?}");
     for (module, before, after) in [
+        ("single_use/slot", "unsafe impl<T: Send>", "unsafe impl<T>"),
+        (
+            "single_use/slot",
+            "unsafe impl<T: Send>",
+            "#[cfg(test)] unsafe impl<T: Send>",
+        ),
+        (
+            "single_use/slot",
+            "unsafe impl<T: Send>",
+            "unsafe impl<T> Send for Slot<T> {} unsafe impl<T: Send>",
+        ),
+        (
+            "single_use",
+            "mod slot;",
+            "mod slot; unsafe impl Sync for SingleUseSource {}",
+        ),
         ("single_use", "self.slot.pull(", "self.unchecked.pull("),
         ("single_use", "use slot::Slot;", "use alternate::Slot;"),
         ("mod", "pub use array::", "pub use unchecked::"),

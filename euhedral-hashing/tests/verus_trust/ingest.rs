@@ -2,7 +2,7 @@
 
 use super::rules::{
     required_effects, unconditional_item_start, unconditional_module_item,
-    unconditional_private_module, unique_item_start,
+    unconditional_private_module, unique_item_start, unsafe_impl_count,
 };
 use super::tokens::tokens;
 use super::workspace::Source;
@@ -64,6 +64,28 @@ const HOSTS: &[Adapter] = &[
 
 pub(super) fn problems(sources: &[Source]) -> Vec<String> {
     let mut issues = Vec::new();
+    for source in sources.iter().filter(|source| {
+        source.path == "euhedral-core/src/ingest/single_use.rs"
+            || source
+                .path
+                .starts_with("euhedral-core/src/ingest/single_use/")
+    }) {
+        let body = tokens(&source.text);
+        let slot = source.path == "euhedral-core/src/ingest/single_use/slot.rs";
+        if unsafe_impl_count(&body) != usize::from(slot)
+            || (slot
+                && !unconditional_module_item(
+                    &body,
+                    "unsafe impl<T: Send> Sync for Slot<T> {",
+                    "}",
+                ))
+        {
+            issues.push(format!(
+                "{}: only Slot<T: Send> may implement Sync unsafely",
+                source.path
+            ));
+        }
+    }
     let root = sources
         .iter()
         .find(|source| source.path == "euhedral-core/src/lib.rs")

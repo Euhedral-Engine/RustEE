@@ -30,8 +30,6 @@ prove the behavior of the native callbacks.
   wrapping. Execution empties the letter and hands the original frame and
   reason to the handler on a positive liveness check. Giving up a frame passes
   it to disposal unless a live send succeeds.
-- [Queue](proofs/ingest/queue.md)
-- [Pipeline runner](proofs/ingest/pipeline_runner.md)
 
 ## Boundaries
 
