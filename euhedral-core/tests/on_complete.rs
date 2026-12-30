@@ -500,3 +500,52 @@ fn single_use_source_fires_once_after_a_panicking_disposal_and_preserves_the_ori
         assert_eq!(runs.load(Ordering::SeqCst), 1);
     }
 }
+
+#[test]
+fn single_use_source_fires_independently_of_a_receiver_attaching_during_release() {
+    use std::sync::mpsc::sync_channel;
+    use std::thread;
+    use std::time::Duration;
+
+    let released = Arc::new(AtomicUsize::new(0));
+    let source = SingleUseSource::wrap(tracked(1, &released));
+    let seen = Arc::new(AtomicUsize::new(9));
+    assert!(source.on_complete(seeing(&released, &seen)).is_ok());
+
+    thread::scope(|scope| {
+        let (notify, gate) = sync_channel(0);
+        let wait = Duration::from_secs(30);
+        let receiver = Arc::new(Completing(move || {
+            let _ = notify.send(());
+            let _ = notify.send(());
+        }));
+        let mut stop = |_: &FrameBox| {
+            source.complete();
+            let attaching = source.clone();
+            let receiver = receiver.clone();
+            scope.spawn(move || attaching.add_downstream(receiver));
+            gate.recv_timeout(wait)
+                .expect("attachment did not notify the receiver");
+            assert_eq!(seen.load(Ordering::SeqCst), 9);
+            true
+        };
+        assert_eq!(source.pull(&mut |_| unreachable!(), &mut stop, 1), 0);
+        assert_eq!(seen.load(Ordering::SeqCst), 1);
+        gate.recv_timeout(wait)
+            .expect("receiver did not finish notification");
+    });
+}
+
+#[test]
+fn single_use_source_notifies_a_late_receiver_after_the_callback_fired() {
+    let released = Arc::new(AtomicUsize::new(0));
+    let source = SingleUseSource::wrap(tracked(1, &released));
+    let runs = Arc::new(AtomicUsize::new(0));
+    assert!(source.on_complete(counting(&runs)).is_ok());
+    source.complete();
+    assert_eq!(runs.load(Ordering::SeqCst), 1);
+    let receiver = Arc::new(Told::default());
+    source.add_downstream(receiver.clone());
+    assert_eq!(receiver.0.load(Ordering::SeqCst), 1);
+    assert_eq!(runs.load(Ordering::SeqCst), 1);
+}

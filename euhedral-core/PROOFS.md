@@ -18,8 +18,10 @@ prove the behavior of the native callbacks.
   and a receiver. Close claims the slot before notification and passes the
   untaken frame, if any, to disposal. The first close has no earlier closed
   event in the history. Later closes preserve closure and any recorded
-  arrival. When a holder owns the frame, receiver notification and release
-  may finish in either order. The second arrival fires the registered callback.
+  arrival. Status uses an acquire load of this history. A held frame alone
+  does not signal closure. The registered callback waits for frame release and
+  the first closer's receiver notification. Notifications delivered by concurrent
+  or late attachments are independent.
   Tests check both orders, reentrancy and unwinding through disposal.
 - [Fixed batch](src/ingest/array/batch.rs). Given a positive maximum, the
   chunk size is the batch length clamped to one through that maximum. Offers
