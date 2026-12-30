@@ -2,10 +2,13 @@ use super::*;
 use crate::config::CloneConfig;
 use crate::frames::testing::outcome_of;
 use crate::frames::{Frame, FrameBox, FrameHeader, PipelineFrame, Status, TypedFrame};
-use crate::generics::{CloneableObject, FrameSink, LatticeReceiver, LatticeSource};
+use crate::generics::{
+    CloneableObject, FrameSink, LatticeReceiver, LatticeSource, contain_completion_panic,
+};
 use euhedral_hardware_utils::affinity::{self, PinnedThreadExecutor};
 use euhedral_hardware_utils::util::CpuSet;
 use std::collections::VecDeque;
+use std::panic::panic_any;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -520,7 +523,7 @@ fn batch_and_completion_recover_when_panic_payload_drop_panics() {
     impl Drop for Payload {
         fn drop(&mut self) {
             self.0.fetch_add(1, Ordering::Relaxed);
-            std::panic::panic_any(SecondaryPayload);
+            panic_any(SecondaryPayload);
         }
     }
 
@@ -532,13 +535,13 @@ fn batch_and_completion_recover_when_panic_payload_drop_panics() {
         }
 
         fn do_finally(frame: TypedFrame<Self>) {
-            std::panic::panic_any(Payload(frame.0.clone()));
+            panic_any(Payload(frame.0.clone()));
         }
     }
 
     let dropped = Arc::new(AtomicUsize::new(0));
-    crate::generics::contain_completion_panic(|| {
-        std::panic::panic_any(Payload(dropped.clone()));
+    contain_completion_panic(|| {
+        panic_any(Payload(dropped.clone()));
     });
     assert_eq!(dropped.load(Ordering::Relaxed), 1);
 
