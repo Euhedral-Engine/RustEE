@@ -32,16 +32,33 @@ pub struct LockedFrame {
     pub idr: bool,
 }
 
-/// Backend-provided handle that locks one encoder bitstream buffer and copies compressed bytes
-/// into `out`, returning what the encoder reports for the locked frame.
+/// Backend-provided handle that reads one encoder bitstream buffer.
 ///
 /// Thread safety: `Send + Sync + 'static`.
 pub trait BitstreamLocker: Send + Sync + 'static {
+    /// Copies compressed bytes into `out` and returns the locked frame metadata.
     fn lock_bitstream(
         &self,
         buffer_index: usize,
         out: &mut Vec<u8>,
     ) -> Result<LockedFrame, MediaError>;
+
+    /// Calls `receive` once with the exact encoded bytes while they are valid.
+    ///
+    /// Lock errors are reported before calling `receive`. An unlock error can be reported
+    /// after `receive` has run. Bytes cannot be borrowed beyond the callback.
+    /// A successful lock consumes the frame even if `receive` skips the copy or panics.
+    /// Reuse the buffer for a new submission only after the lock operation has finished.
+    /// Backends without borrowed access return [`MediaError::Unsupported`] without locking.
+    fn with_locked_bitstream(
+        &self,
+        _buffer_index: usize,
+        _receive: &mut dyn FnMut(&[u8]),
+    ) -> Result<LockedFrame, MediaError> {
+        Err(MediaError::Unsupported(
+            "borrowed bitstream access is unavailable".into(),
+        ))
+    }
 }
 
 /// Result delivered to a [`LockRequest`]'s completion callback once a bitstream lock finishes.

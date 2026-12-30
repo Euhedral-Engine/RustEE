@@ -87,6 +87,17 @@ impl BitstreamLocker for FakeBitstreamLocker {
         buffer_index: usize,
         out: &mut Vec<u8>,
     ) -> Result<LockedFrame, MediaError> {
+        self.with_locked_bitstream(buffer_index, &mut |bytes| {
+            out.clear();
+            out.extend_from_slice(bytes);
+        })
+    }
+
+    fn with_locked_bitstream(
+        &self,
+        buffer_index: usize,
+        receive: &mut dyn FnMut(&[u8]),
+    ) -> Result<LockedFrame, MediaError> {
         let Some(mailbox) = self.slots.get(buffer_index) else {
             return Err(MediaError::InvalidConfig(format!(
                 "bitstream buffer index {buffer_index} out of range (count {})",
@@ -101,8 +112,7 @@ impl BitstreamLocker for FakeBitstreamLocker {
         if let Some(err) = slot.error {
             return Err(err);
         }
-        out.clear();
-        out.extend_from_slice(&slot.payload);
+        receive(&slot.payload);
         Ok(LockedFrame {
             wait: slot.lock_wait,
             pts: slot.pts,

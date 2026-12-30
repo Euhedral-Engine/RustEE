@@ -1479,3 +1479,74 @@ fn encode_config_refuses_too_few_buffers_for_reordering() {
     };
     assert_eq!(enough.validate(), Ok(()));
 }
+
+#[test]
+fn borrowed_bitstream_copies_into_caller_owned_storage() {
+    let mut encoder = FakeVideoEncoder::new(FakeVideoEncoderConfig::default());
+    encoder.configure(&test_encode_config(1)).unwrap();
+    let meta = EncodeMeta {
+        tag: 7,
+        pts: Timestamp(19),
+        force_idr: true,
+    };
+    encoder.submit(host_input(7), meta, 0).unwrap();
+
+    let mut destination = [0xff; 32];
+    let mut received = 0;
+    let frame = encoder
+        .locker()
+        .with_locked_bitstream(0, &mut |bytes| {
+            received = bytes.len();
+            destination[..received].copy_from_slice(bytes);
+        })
+        .unwrap();
+
+    assert_eq!(frame.pts, meta.pts);
+    assert!(frame.idr);
+    assert_eq!(received, 29);
+    assert_eq!(&destination[..5], &[0, 0, 0, 1, 0x65]);
+    assert_eq!(&destination[5..13], &meta.tag.to_le_bytes());
+    assert_eq!(&destination[13..21], &meta.pts.0.to_le_bytes());
+    assert_eq!(&destination[21..29], &[7; 8]);
+    assert_eq!(&destination[29..], &[0xff; 3]);
+}
+
+#[test]
+fn borrowed_bitstream_releases_frame_when_destination_is_too_small() {
+    let mut encoder = FakeVideoEncoder::new(FakeVideoEncoderConfig::default());
+    encoder.configure(&test_encode_config(1)).unwrap();
+    let meta = EncodeMeta {
+        tag: 7,
+        pts: Timestamp(19),
+        force_idr: true,
+    };
+    encoder.submit(host_input(7), meta, 0).unwrap();
+
+    let mut destination = [0xff; 4];
+    let mut required = 0;
+    let locker = encoder.locker();
+    locker
+        .with_locked_bitstream(0, &mut |bytes| {
+            required = bytes.len();
+            if let Some(space) = destination.get_mut(..required) {
+                space.copy_from_slice(bytes);
+            }
+        })
+        .unwrap();
+
+    assert!(required > destination.len());
+    assert_eq!(destination, [0xff; 4]);
+    assert!(
+        locker
+            .with_locked_bitstream(0, &mut |_| panic!("the frame has been consumed"))
+            .is_err()
+    );
+
+    let error = MediaError::DeviceLost("injected bitstream lock failure".into());
+    encoder.set_next_lock_error(error.clone());
+    encoder.submit(host_input(7), meta, 0).unwrap();
+    assert_eq!(
+        locker.with_locked_bitstream(0, &mut |_| panic!("the frame failed to lock")),
+        Err(error),
+    );
+}

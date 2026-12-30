@@ -898,7 +898,7 @@ impl Drop for NvencSessionInner {
     }
 }
 
-/// RAII guard guaranteeing `nvEncUnlockBitstream` runs even if copying into `out` fails or panics.
+/// RAII guard guaranteeing `nvEncUnlockBitstream` runs even if the receiver panics.
 struct BitstreamUnlockGuard<'a> {
     session: &'a NvencSessionInner,
     bitstream: *mut c_void,
@@ -996,6 +996,17 @@ impl BitstreamLocker for NvencBitstreamLocker {
         buffer_index: usize,
         out: &mut Vec<u8>,
     ) -> Result<LockedFrame, MediaError> {
+        self.with_locked_bitstream(buffer_index, &mut |bytes| {
+            out.clear();
+            out.extend_from_slice(bytes);
+        })
+    }
+
+    fn with_locked_bitstream(
+        &self,
+        buffer_index: usize,
+        receive: &mut dyn FnMut(&[u8]),
+    ) -> Result<LockedFrame, MediaError> {
         let Some(session) = &self.session else {
             return Err(MediaError::InvalidConfig(
                 "NVENC encoder is not configured".into(),
@@ -1019,17 +1030,17 @@ impl BitstreamLocker for NvencBitstreamLocker {
             .enter()
             .map_err(|err| cuda_error_to_media(&session.gpu, err))?;
 
-        let mut lock = Box::new(NvencLockBitstream {
+        let mut lock = NvencLockBitstream {
             version: NV_ENC_LOCK_BITSTREAM_VER,
             output_bitstream: bitstream,
             ..NvencLockBitstream::default()
-        });
+        };
 
         let started = Instant::now();
         #[allow(unsafe_code)]
         // SAFETY: `session.encoder` is live, `bitstream` belongs to this session, `lock` is
         // versioned, and the primary CUDA context is current.
-        let status = unsafe { (session.nvenc.fns.lock_bitstream)(session.encoder, &mut *lock) };
+        let status = unsafe { (session.nvenc.fns.lock_bitstream)(session.encoder, &mut lock) };
         let waited = started.elapsed();
         let lock_ns = duration_to_ns(waited);
         if let Err(err) = check_nvenc(
@@ -1058,23 +1069,24 @@ impl BitstreamLocker for NvencBitstreamLocker {
             unlocked: false,
         };
 
-        out.clear();
         let size = lock.bitstream_size_in_bytes as usize;
-        if size > 0 {
-            if lock.bitstream_buffer_ptr.is_null() {
+        let bytes = if size == 0 {
+            &[]
+        } else {
+            if lock.bitstream_buffer_ptr.is_null() || size > isize::MAX as usize {
                 return Err(MediaError::Driver {
                     call: "nvEncLockBitstream",
                     code: NV_ENC_ERR_INVALID_PTR,
-                    message: format!("driver reported {size} bitstream bytes with null pointer"),
+                    message: format!("invalid driver bitstream pointer or size ({size} bytes)"),
                 });
             }
             #[allow(unsafe_code)]
-            // SAFETY: driver populated `bitstream_buffer_ptr` with `size` readable bytes valid
-            // until `nvEncUnlockBitstream` runs in `guard`.
-            let bytes =
-                unsafe { std::slice::from_raw_parts(lock.bitstream_buffer_ptr.cast::<u8>(), size) };
-            out.extend_from_slice(bytes);
-        }
+            // SAFETY: NVENC supplies `size` readable bytes until the guard unlocks the buffer.
+            unsafe {
+                std::slice::from_raw_parts(lock.bitstream_buffer_ptr.cast::<u8>(), size)
+            }
+        };
+        receive(bytes);
 
         let (output_time_stamp, picture_type) = (lock.output_time_stamp, lock.picture_type);
         guard.unlock()?;
