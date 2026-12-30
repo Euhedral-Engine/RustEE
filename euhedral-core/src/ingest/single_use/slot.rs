@@ -266,6 +266,8 @@ impl<T> Slot<T> {
                 (demand > 0 ==> out.2@.unwrap().0 == READY) &&
                 (out.0 == 0 ==> phase(final(witness)@) == READY && out.1@.is_none()) &&
                 (out.0 == 1 ==> phase(final(witness)@) >= CLOSED && fired(final(witness)@))),
+            old(witness)@.is_some() && phase(old(witness)@) != READY ==>
+                out.0 == 0 && out.1@.is_none() && phase(final(witness)@) == phase(old(witness)@),
             out.3@.is_some() == (out.0 == 1 || (out.2@ == Some((READY, true)) && out.1@.is_none())),
             out.3@ matches Some((h, time)) ==> out.0 == 0 ==> h.get_value(time) == Some(READY),
             out.0 <= 1, out.0 <= demand,

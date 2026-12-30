@@ -4411,6 +4411,41 @@ fn ingest_dispatch_preserves_the_checked_arguments_and_outcomes() {
     for (module, before, after) in [
         (
             "single_use/slot",
+            "deliver(frame);\n        assert(deliver.ensures((self.original(),), ()));\n        let (_, Ghost(closed), Tracked(other), _) = self.complete(&mut *witness, true, callbacks);",
+            "let (_, Ghost(closed), Tracked(other), _) = self.complete(&mut *witness, true, callbacks);\n        deliver(frame);\n        assert(deliver.ensures((self.original(),), ()));",
+        ),
+        (
+            "single_use/slot",
+            "deliver(frame);\n        assert(deliver.ensures((self.original(),), ()));",
+            "(callbacks.2)();\n        deliver(frame);\n        assert(deliver.ensures((self.original(),), ()));",
+        ),
+        (
+            "single_use/slot",
+            "send(target.unwrap(), held.unwrap());\n        assert(send.ensures((target.unwrap(), self.original()), ()));\n        let (_, Ghost(closed), Tracked(other), _) = self.complete(&mut *witness, true, callbacks);",
+            "let (_, Ghost(closed), Tracked(other), _) = self.complete(&mut *witness, true, callbacks);\n        send(target.unwrap(), held.unwrap());\n        assert(send.ensures((target.unwrap(), self.original()), ()));",
+        ),
+        (
+            "single_use/slot",
+            "send(target.unwrap(), held.unwrap());\n        assert(send.ensures((target.unwrap(), self.original()), ()));",
+            "(callbacks.2)();\n        send(target.unwrap(), held.unwrap());\n        assert(send.ensures((target.unwrap(), self.original()), ()));",
+        ),
+        (
+            "single_use/slot",
+            "let (notify, dispose, fire) = callbacks;",
+            "(callbacks.2)(); let (notify, dispose, fire) = callbacks;",
+        ),
+        (
+            "single_use/slot",
+            "|| { fire(); }",
+            "|| { fire(); fire(); }",
+        ),
+        (
+            "single_use/slot",
+            "if ready {\n            fire();",
+            "if ready {\n            fire(); fire();",
+        ),
+        (
+            "single_use/slot",
             "ready = value == ARRIVED;",
             "ready = false;",
         ),

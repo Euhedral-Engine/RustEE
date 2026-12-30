@@ -42,6 +42,35 @@ fn zero_demand_and_missing_receiver_preserve_the_frame<T>(frame: T) {
     assert(closed);
 }
 
+fn a_stopped_pull_preserves_one_delivery_and_the_next_pull_observes_closure<T>(frame: T) {
+    let ghost original = frame;
+    let (slot, mut cursor) = Slot::new(frame, Ghost(true));
+    let (zero, Tracked(taken), _, _) = slot.pull(&mut cursor,
+        0, |f: T| -> (out: (T, bool)) ensures out == (f, false), { (f, false) },
+        |f: T| requires f == original, {}, (|| {}, |_: T, _: bool| {}, || {}),
+    );
+    let closed = slot.is_closed(&cursor).0;
+    assert(zero == 0 && taken.is_none() && !closed);
+    let (stopped, Tracked(taken), _, _) = slot.pull(&mut cursor,
+        1, |f: T| -> (out: (T, bool)) ensures out == (f, true), { (f, true) },
+        |f: T| requires f == original, {}, (|| {}, |_: T, _: bool| {}, || {}),
+    );
+    let closed = slot.is_closed(&cursor).0;
+    assert(stopped == 0 && taken.is_none() && !closed);
+    let (count, Tracked(taken), _, _) = slot.pull(&mut cursor,
+        1, |f: T| -> (out: (T, bool)) ensures out == (f, false), { (f, false) },
+        |f: T| requires f == original, {}, (|| {}, |_: T, _: bool| {}, || {}),
+    );
+    let closed = slot.is_closed(&cursor).0;
+    assert(count == 1 && taken.is_some() && closed);
+    let (repeat, Tracked(taken), _, _) = slot.pull(&mut cursor,
+        1, |f: T| -> (out: (T, bool)) ensures out == (f, false), { (f, false) },
+        |f: T| requires f == original, {}, (|| {}, |_: T, _: bool| {}, || {}),
+    );
+    let closed = slot.is_closed(&cursor).0;
+    assert(repeat == 0 && taken.is_none() && closed);
+}
+
 fn pull_then_request_and_close_release_at_most_once<T>(frame: T, stop: bool) {
     let ghost original = frame;
     let (slot, mut cursor) = Slot::new(frame, Ghost(true));

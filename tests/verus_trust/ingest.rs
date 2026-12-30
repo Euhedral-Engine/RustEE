@@ -1,7 +1,7 @@
 //! Keep native dispatch tied to the exact checked ingest operations.
 
 use super::rules::{
-    required_effects, unconditional_item_start, unconditional_module_item,
+    method_sha, required_effects, unconditional_item_start, unconditional_module_item,
     unconditional_private_module, unique_item_start, unsafe_impl_count,
 };
 use super::tokens::tokens;
@@ -70,6 +70,42 @@ const HOSTS: &[Adapter] = &[
     ]),
 ];
 
+// Pin whole methods because a callback postcondition cannot count calls or order them.
+const SINGLE_USE_DISPATCH: &[(&str, &str)] = &[
+    (
+        "pull",
+        "61075e8f5369b6f0f6f00957ac1e2faa79c63cf70ef986d952f15150c32b85a8",
+    ),
+    (
+        "request",
+        "3bf824ff2575797491956b376f656c1829b8941f9103f2b89554062db696a5d8",
+    ),
+    (
+        "dispose",
+        "8185e3212952cb34993e45afea49f0ef2d26f315064663a8047b438289d4d1a4",
+    ),
+    (
+        "complete",
+        "9c85b0b6d5e0b838dd743780bd4a30154572dab8bf0dd86a8595d05e3ba1c5af",
+    ),
+    (
+        "close",
+        "f5b9eb03d90f2b3a09f166b08cf57651db129d0b61f89ba09dc703fa7c88777c",
+    ),
+    (
+        "notify_holder",
+        "b662e58310dc5757b47176402a4133539daf7f3c1494f6fbcbee9fe0734e2ff6",
+    ),
+    (
+        "arrive",
+        "c91ba2066dc0d678d50eea222b93fe5323b1807d3f221f54d20ae343728fdc37",
+    ),
+    (
+        "restore",
+        "ffb8e6abcd68bab903045bdf367651becb3339da65a562f3a829ce607522d3b4",
+    ),
+];
+
 pub(super) fn problems(sources: &[Source]) -> Vec<String> {
     let mut issues = Vec::new();
     for source in sources.iter().filter(|source| {
@@ -81,20 +117,11 @@ pub(super) fn problems(sources: &[Source]) -> Vec<String> {
         let body = tokens(&source.text);
         let slot = source.path == "euhedral-core/src/ingest/single_use/slot.rs";
         if slot {
-            // Pin callback order across the erased cursor and unwind boundaries.
-            for sequence in [
-                "deliver(frame); assert(deliver.ensures((self.original(),), ()));",
-                "send(target.unwrap(), held.unwrap()); assert(send.ensures((target.unwrap(), self.original()), ()));",
-                "notify(); assert(notify.ensures((), ())); dispose(untaken.unwrap(), false);",
-                "notify(); assert(notify.ensures((), ())); self.arrive(Tracked(&mut *cursor), Ghost(false), fire)",
-                "if held { self.arrive(Tracked(witness.borrow_mut()), Ghost(true), fire); } result",
-                "ready = value == ARRIVED;",
-                "if ready { fire(); } ready",
-                "{ let dropped = release(frame); if held { finish(&dropped); } else { fire(&dropped); } resume(dropped);",
-            ] {
-                if unique_item_start(&body, &tokens(sequence)).is_none() {
+            let lines: Vec<_> = source.text.lines().collect();
+            for &(name, digest) in SINGLE_USE_DISPATCH {
+                if method_sha(&lines, &body, name, Some(",")).as_deref() != Some(digest) {
                     issues.push(format!(
-                        "{}: missing single-use dispatch {sequence}",
+                        "{}: {name} differs from audited dispatch",
                         source.path
                     ));
                 }
