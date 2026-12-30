@@ -6,10 +6,12 @@ use euhedral_data_structures::sync::ClaimCell;
 use euhedral_graph::Clock;
 use euhedral_graph::testing::StepClock;
 use euhedral_media::fake::{FakeSurfacePool, FakeVideoDecoder, FakeVideoDecoderConfig};
+use euhedral_media::surface::{PresentationBuffer, PresentationRelease, PresentationReleaseSink};
 use euhedral_media::{
-    ColorInfo, DecodeOutput, DecodeProbe, DecodeSession, DecodeWaits, EncodedPacket, MediaBuf,
-    MediaError, PixelFormat, Rational, SurfaceMemory, SurfacePool, SurfacePoolSpec, Timestamp,
-    VideoCodec, VideoDecoder, VideoFormat,
+    ColorInfo, DecodeOutput, DecodeProbe, DecodeSession, DecodeWaits, DecodedPicture,
+    EncodedPacket, MediaBuf, MediaError, PixelFormat, Rational, SurfaceGuard, SurfaceLayout,
+    SurfaceMemory, SurfacePool, SurfacePoolSpec, Timestamp, VideoCodec, VideoDecoder, VideoFormat,
+    VideoSurface, WakeDoorbell,
 };
 
 fn test_video_format() -> VideoFormat {
@@ -860,10 +862,10 @@ fn fake_decoder_refuses_with_busy_only_while_decodes_are_pending() {
     }
 }
 
-struct ReleaseLog(ClaimCell<Vec<(u32, euhedral_media::surface::PresentationRelease)>>);
+struct ReleaseLog(ClaimCell<Vec<(u32, PresentationRelease)>>);
 
-impl euhedral_media::surface::PresentationReleaseSink for ReleaseLog {
-    fn release(&self, index: u32, action: euhedral_media::surface::PresentationRelease) {
+impl PresentationReleaseSink for ReleaseLog {
+    fn release(&self, index: u32, action: PresentationRelease) {
         self.0
             .try_claim()
             .expect("release log")
@@ -873,12 +875,24 @@ impl euhedral_media::surface::PresentationReleaseSink for ReleaseLog {
 
 #[test]
 fn each_presentation_buffer_releases_once_with_its_selected_action() {
-    use euhedral_media::surface::{PresentationBuffer, PresentationRelease};
-
     let releases = Arc::new(ReleaseLog(ClaimCell::new(Vec::new())));
     let timed = PresentationBuffer::new(releases.clone(), 2, Some(17));
-    assert_eq!(timed.tag(), Some(17));
-    timed.present_at(1_234_567_891);
+    let picture = DecodedPicture {
+        pts: Timestamp(7),
+        surface: VideoSurface {
+            slot: 2,
+            layout: SurfaceLayout::tight(32, 32, PixelFormat::Nv12).expect("surface layout"),
+            memory: SurfaceMemory::Presentation(timed),
+            guard: SurfaceGuard::None,
+        },
+        ready: None,
+        flush_generation: 3,
+    };
+    assert_eq!(picture.tag(), Some(17));
+    let SurfaceMemory::Presentation(buffer) = picture.surface.memory else {
+        panic!("expected presentation buffer");
+    };
+    buffer.present_at(1_234_567_891);
     PresentationBuffer::new(releases.clone(), 4, None).discard();
     drop(PresentationBuffer::new(releases.clone(), 1, None));
 
@@ -893,7 +907,7 @@ fn each_presentation_buffer_releases_once_with_its_selected_action() {
 }
 
 #[test]
-fn decoder_without_tag_support_returns_the_packet_untouched() {
+fn decoder_without_async_extensions_returns_inputs_untouched() {
     let pool = FakeSurfacePool::new(SurfacePoolSpec {
         width: 32,
         height: 32,
@@ -926,4 +940,26 @@ fn decoder_without_tag_support_returns_the_packet_untouched() {
     assert!(returned.key);
     assert!(out.is_empty());
     assert_eq!(decoder.waits().pending_decodes, 0);
+
+    let rings = Arc::new(AtomicUsize::new(0));
+    let observed = rings.clone();
+    let doorbell: WakeDoorbell = Arc::new(move || {
+        observed.fetch_add(1, Ordering::Relaxed);
+    });
+    let returned_doorbell = decoder
+        .set_event_doorbell(Some(doorbell.clone()))
+        .expect_err("synchronous decoder should refuse the doorbell")
+        .expect("return the original doorbell");
+    assert!(Arc::ptr_eq(&returned_doorbell, &doorbell));
+
+    decoder
+        .feed(returned, &mut out)
+        .expect("feed untagged packet");
+    decoder.advance(&mut out).expect("advance");
+    let Some(DecodeOutput::Picture(picture)) = out.pop() else {
+        panic!("expected host picture from untagged packet");
+    };
+    assert!(matches!(picture.surface.memory, SurfaceMemory::Host(_)));
+    assert_eq!(picture.tag(), None);
+    assert_eq!(rings.load(Ordering::Relaxed), 0);
 }
