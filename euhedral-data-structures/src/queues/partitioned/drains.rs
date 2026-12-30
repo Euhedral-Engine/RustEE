@@ -440,7 +440,9 @@ impl<'a, T, S: SlotStorage<T>, C: FnMut(T), F: FnMut(&T) -> bool, D: DrainGuard>
         proof {
             if self._payments@.value.is_some() {
                 let tracked (handle, mut credits) = self._payments.borrow_mut().value.tracked_take();
+                assert(credits.contains_key(partition as int));
                 let tracked credit = credits.tracked_remove(partition as int);
+                assert(credit.matches_reader(&prior_consumers[partition as int], self.guard.target().unwrap().0));
                 credit.explain(&prior_consumers[partition as int], self.guard.target().unwrap().0);
                 payment = Payment { value: Some((handle, credit)) };
                 rest = credits;
@@ -828,7 +830,51 @@ impl<T, S: SlotStorage<T>> PartitionedConsumer<T, Single, S> {
     }
 
     #[inline]
-    fn drain_selected_from_zero<C, F, D: DrainGuard>(
+    fn drain_selected_from_zero<C, F>(
+        &mut self,
+        consume: C,
+        stop: Option<F>,
+        limit: u64,
+        Tracked(view): Tracked<&mut ViewSeen>,
+        Tracked(prefixes): Tracked<Option<&Map<int, MpPublications<T>>>>,
+        Tracked(history): Tracked<&mut DispatchHistory<Consumer<T, Single, S>, T>>,
+    ) -> (result: DrainOutcome<T, S, Consumer<T, Single, S>, C, F>)
+        where C: FnMut(T), F: FnMut(&T) -> bool,
+        requires
+            old(self).checked_out(),
+            old(self).consumer_partitions().len() > 0,
+            old(history).matches(old(self).dispatch_identity(), old(self).consumer_partitions()),
+            limit == 0 || callbacks_ready::<T, C, F>(consume, stop),
+        ensures
+            old(self).drained_scan(final(self), result.1@.visits(), result.2@, old(view)@, final(view)@, borrowed_prefixes(prefixes)),
+            batch_callbacks(result.2@, consume, stop),
+            final(self).checked_out(),
+            final(self).consumer_partitions() == old(self).consumer_partitions(),
+            final(self).dispatch_identity() == old(self).dispatch_identity(),
+            final(self).checkout_view().contains(old(self).checkout_view()),
+            final(history).matches(old(history).identity(), old(history).handles()),
+            final(history).events() == old(history).events() + drain_effects(result.1@.visits()),
+            drain_visits(
+                result.1@.visits(),
+                old(self).consumer_partitions().len() as usize,
+                0,
+                limit,
+                result.0,
+            ),
+            visits_select(result.1@.visits(), old(self).consumer_partitions()),
+            result.1@.visits().len() == old(self).consumer_partitions().len() || result.0 == limit,
+            result.1@.handoffs().len() == result.1@.visits().len(),
+            result.1@.initial() == (consume, stop),
+            callbacks_follow(result.1@.handoffs(), (consume, stop)),
+            predicate_mode(result.1@.handoffs(), stop.is_some()),
+    {
+        self.drain_with_guard_from_zero((), Tracked(&mut Payments { value: None }),
+            consume, stop, limit, Tracked(view), Tracked(prefixes), Tracked(history))
+    }
+
+    #[inline]
+    #[allow(clippy::too_many_arguments, reason = "erased payment and visit witnesses accompany the callback arguments")]
+    fn drain_with_guard_from_zero<C, F, D: DrainGuard>(
         &mut self,
         guard: D,
         Tracked(payments): Tracked<&mut Payments>,
@@ -1185,7 +1231,7 @@ impl<T, S: SlotStorage<T>> PartitionedConsumer<T, Single, S> {
             let tracked mut payments = Payments { value: Some((handle, readers)) };
         }
         let (count, _trace, _batches) = verus_exec_expr! {
-            self.drain_selected_from_zero(guard, Tracked(&mut payments), consume, Some(stop), limit,
+            self.drain_with_guard_from_zero(guard, Tracked(&mut payments), consume, Some(stop), limit,
                 Tracked(view), Tracked(prefixes), Tracked(history))
         };
         proof_decl! {
@@ -1199,7 +1245,7 @@ impl<T, S: SlotStorage<T>> PartitionedConsumer<T, Single, S> {
 
 macro_rules! partition_drains {
     ($role:ty, $recv:ty, $initial:ident, $after:ident, $access:ident, $prefix:ty
-        $(, $idle:ident : $right:ty, $extra:ident, $next:ident)? $(; $guard:expr)?) => {
+        $(, $idle:ident : $right:ty, $extra:ident, $next:ident)?) => {
         #[verus_verify]
         impl<T, S: SlotStorage<T>> PartitionedConsumer<T, $role, S> {
             /// Like [`Self::drain`], also stopping each partition's visit before its first matching item.
@@ -1238,7 +1284,7 @@ macro_rules! partition_drains {
             pub fn drain_while<C, F>(self: $recv, consume: C, stop: F, limit: u64) -> u64
             where C: FnMut(T), F: FnMut(&T) -> bool,
             {
-                let (count, _trace, _batches $(, $next)?) = verus_exec_expr!(self.drain_selected_from_zero($($guard, Tracked(&mut Payments { value: None }),)? consume, Some(stop), limit, Tracked(view), Tracked(prefixes),
+                let (count, _trace, _batches $(, $next)?) = verus_exec_expr!(self.drain_selected_from_zero(consume, Some(stop), limit, Tracked(view), Tracked(prefixes),
                     $(Tracked($extra), Tracked($idle),)? Tracked(history)));
                 proof_with! { |= (_trace, _batches $(, $next)?) }
                 count
@@ -1279,7 +1325,7 @@ macro_rules! partition_drains {
             )]
             #[inline]
             pub fn drain<C: FnMut(T)>(self: $recv, consume: C, limit: u64) -> u64 {
-                let (count, _trace, _batches $(, $next)?) = verus_exec_expr!(self.drain_selected_from_zero($($guard, Tracked(&mut Payments { value: None }),)? consume, no_stop(|_: &T| false), limit, Tracked(view), Tracked(prefixes),
+                let (count, _trace, _batches $(, $next)?) = verus_exec_expr!(self.drain_selected_from_zero(consume, no_stop(|_: &T| false), limit, Tracked(view), Tracked(prefixes),
                     $(Tracked($extra), Tracked($idle),)? Tracked(history)));
                 proof! {
                     assert(predicate_mode(_trace@.handoffs(), false));
@@ -1323,7 +1369,7 @@ macro_rules! partition_drains {
             )]
             #[inline]
             pub fn drain_all<C: FnMut(T)>(self: $recv, consume: C) -> u64 {
-                let (count, _trace, _batches $(, $next)?) = verus_exec_expr!(self.drain_selected_from_zero($($guard, Tracked(&mut Payments { value: None }),)? consume, no_stop(|_: &T| false), u64::MAX, Tracked(view), Tracked(prefixes),
+                let (count, _trace, _batches $(, $next)?) = verus_exec_expr!(self.drain_selected_from_zero(consume, no_stop(|_: &T| false), u64::MAX, Tracked(view), Tracked(prefixes),
                     $(Tracked($extra), Tracked($idle),)? Tracked(history)));
                 proof! {
                     assert(predicate_mode(_trace@.handoffs(), false));
@@ -1390,6 +1436,6 @@ partition_drains!(
     old,
     final,
     checked_out,
-    Option<&Map<int, MpPublications<T>>>; ()
+    Option<&Map<int, MpPublications<T>>>
 );
 partition_drains!(Multi, &Self, current, current, poll_access, Prefixes<T>, idle: Option<Map<int, McIdle>>, extra, _next);

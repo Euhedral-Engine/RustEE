@@ -4541,6 +4541,8 @@ impl<T, S: SlotStorage<T>> ScDrainStep<T, S> for Core<T, S> {
                     },
                     !(mode is LiveMp) ==> start_mp_receipts.dom().is_empty(),
                 ensures
+                    drain_guard::ready(guard, *payment, core, orig_pub + *total as int),
+                    drain_guard::added(start_payment, *payment, *total as int - start_total as int),
                     view@.contains(start_view),
                     head_cursor.valid(),
                     head_cursor.at(*head),
