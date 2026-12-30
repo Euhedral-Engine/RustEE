@@ -12,7 +12,9 @@
 //! - [`give_up`]: releases an undelivered frame to an optional [`DeadLetterHandle`] or drops it
 //!   plainly without running frame lifecycle methods, containing any `Drop` panic.
 
+mod access;
 pub mod array;
+mod cell;
 pub mod dead_letter;
 pub mod pipeline_runner;
 pub mod queue;

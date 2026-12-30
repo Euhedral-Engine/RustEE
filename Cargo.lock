@@ -199,15 +199,6 @@ name = "euhedral-hashing"
 version = "0.1.0"
 
 [[package]]
-name = "euhedral-ingest-proofs"
-version = "0.1.0"
-dependencies = [
- "euhedral-data-structures",
- "euhedral-weak-memory",
- "vstd",
-]
-
-[[package]]
 name = "euhedral-io"
 version = "0.1.0"
 dependencies = [

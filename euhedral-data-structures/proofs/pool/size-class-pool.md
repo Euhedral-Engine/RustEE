@@ -224,7 +224,7 @@ callback count.
 
 Verus checks the history updates, the values and the order. A mutable
 closure's postcondition alone cannot distinguish two identical calls.
-The [source check](../../../euhedral-hashing/tests/verus_trust/rules.rs)
+The [source check](../../../tests/verus_trust/rules.rs)
 requires a single invocation inside the helper, one delivery immediately
 after each slot return, and forwarding of the original closure to the
 walk. The callback must accept every value.

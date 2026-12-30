@@ -308,6 +308,8 @@ impl<const CHAIN: bool> DrainSignal<CHAIN> {
         ensures
             result.2@.loc() == self.id(), result.2@.value() == snapshot(result.1@.2),
             self.recorded(result.2@, result.1@.1.load_timestamp + 1, value, result.1@.1.store_message_view),
+            self.timestamp(final(view)@).is_some(),
+            self.timestamp(final(view)@).unwrap() >= result.1@.1.load_timestamp + 1,
             final(view)@.contains(old(view)@),
             final(view)@.contains(result.1@.1.load_message_view),
             result.1@.1.store_message_view.contains(old(view)@),
@@ -398,6 +400,7 @@ impl<const CHAIN: bool> DrainSignal<CHAIN> {
             final(view)@.contains(old(view)@),
             released.ensures((), ()),
             self.observed(slot, Some(result.1@.1), result.0, result.1@.2),
+            self.timestamp(old(view)@) matches Some(t) ==> t <= result.1@.2.0.1,
             result.1@.0.occurred(), result.1@.1.occurred(),
             result.1@.0.execution() == execution(), result.1@.1.execution() == execution(),
             result.1@.1.kind() == EventKind::Fence,

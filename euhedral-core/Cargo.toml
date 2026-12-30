@@ -17,8 +17,8 @@ vstd = "=0.0.0-2026-12-13-1030"
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(loom)", "cfg(verus_keep_ghost)", "cfg(verus_keep_ghost_body)"] }
 
-# Bazel-only settings, which Cargo ignores (build/module/bazel-gen/README.md): the lock scanner reads every member's
-# sources and the audit its lifecycle ids are findings of.
-[package.metadata.bazel.test.lock_scanner]
-workspace_sources = true
-data = ["//:docs/euhedral-core/lock-free-hot-path-audit.md"]
+[features]
+verus = ["euhedral-data-structures/verus"]
+
+[package.metadata.verus]
+verify = true

@@ -160,7 +160,7 @@ orderings, and deviate only for a genuine Java bug or a missing Rust equivalent.
 
 ## Global Constraints
 
-- Layering, no cycles: utilities (`euhedral-data-structures`, `euhedral-hashing`, `euhedral-hardware-utils`) -> `euhedral-core` -> `euhedral-graph`, `euhedral-io` -> `euhedral-memory` -> `euhedral-gpu`. `euhedral-gpu/tests/layering.rs` enforces it. No dev-dependency or feature may point upward.
+- `tests/layering.rs` checks that dependencies point only to lower layers.
 - The hot path is lock-free. Locks are for lifecycle only (start, stop, rebalance). Nothing in Parts 1-4 takes a `Mutex`, `RwLock` or `Condvar` on a per-request, per-pull, per-item or per-delivery path. The fakes in `testing` are test code.
 - The lattice serializes a source's `request` and `pull` (single consumer). `SourceCell` relies on it.
 - **`request` is always called and pushes all ready work within the banked demand. `pull` may never be called and never banks demand.** No work is reachable only through `pull`.

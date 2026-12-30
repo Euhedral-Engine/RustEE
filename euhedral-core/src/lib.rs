@@ -1,3 +1,4 @@
+// verus: trusted
 //! Frames, frame pools and pipelines executed by the Euhedral control plane.
 //!
 //! - [`frames`]: the [`Frame`](frames::Frame) trait every unit of work implements, and the stock
@@ -21,6 +22,7 @@
 //! A frame is owned by whoever holds its `Box`: queues, executors and pools move it rather than
 //! share it, so a frame needs no locking and is never touched by two threads at once.
 
+#![cfg_attr(verus_keep_ghost, feature(proc_macro_hygiene))]
 #![cfg_attr(
     test,
     allow(
@@ -30,17 +32,40 @@
     )
 )]
 
+#[cfg(not(verus_keep_ghost))]
 pub mod config;
+#[cfg(not(verus_keep_ghost))]
 pub mod control_plane;
+#[cfg(not(verus_keep_ghost))]
 pub mod flow_control;
+#[cfg(not(verus_keep_ghost))]
 pub mod frames;
+#[cfg(not(verus_keep_ghost))]
 pub mod generics;
+#[cfg(not(verus_keep_ghost))]
 pub mod impls;
+#[cfg(not(verus_keep_ghost))]
 pub mod ingest;
+#[cfg(not(verus_keep_ghost))]
 pub mod metrics;
+#[cfg(not(verus_keep_ghost))]
 pub mod utils;
 
 /// Compiles and runs the examples in the crate README as doctests.
 #[cfg(doctest)]
 #[doc = include_str!("../README.md")]
 struct ReadmeDoctests;
+
+#[cfg(verus_keep_ghost)]
+#[allow(
+    unused_imports,
+    reason = "Verus requires its prelude at the crate root"
+)]
+use vstd::prelude::*;
+
+#[cfg(verus_keep_ghost)]
+#[allow(
+    dead_code,
+    reason = "native adapters call the shared ingest operations"
+)]
+mod verus;

@@ -34,7 +34,7 @@ case $layer in
         expected=("$package")
         ;;
     core)
-        package=euhedral-ingest-proofs
+        package=euhedral-core
         tar xf "$root/structures.tar"
         tar xf "$root/core.tar"
         expected=("$package")

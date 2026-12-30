@@ -23,6 +23,8 @@ mod ingest_queue;
 mod labels;
 #[path = "verus_trust/lists.rs"]
 mod lists;
+#[path = "verus_trust/pipeline.rs"]
+mod pipeline;
 #[path = "verus_trust/prefix_fill.rs"]
 mod prefix_fill;
 #[path = "verus_trust/role_checkout.rs"]
@@ -141,6 +143,11 @@ struct ProofMount {
 }
 
 const PROOF_MOUNTS: &[ProofMount] = &[
+    ProofMount {
+        host: "euhedral-core/src/ingest/pipeline_runner/submission.rs",
+        client: "euhedral-core/tests/unit/ingest/pipeline_runner/submission.rs",
+        module: "#[cfg(verus_keep_ghost)]\n#[path = \"../../../tests/unit/ingest/pipeline_runner/submission.rs\"]\nmod clients;",
+    },
     ProofMount {
         host: "euhedral-core/src/ingest/queue/transfer.rs",
         client: "euhedral-core/tests/unit/ingest/queue/admission.rs",
@@ -409,6 +416,7 @@ fn check(root_manifest: &str, manifests: &[(String, String)], sources: &[Source]
     if members.contains("euhedral-core") {
         problems.extend(ingest::problems(sources));
         problems.extend(ingest_queue::problems(sources));
+        problems.extend(pipeline::problems(sources));
     }
     problems.extend(role_checkout::problems(sources, &tokenized));
     let labelled_members: BTreeSet<String> = labelled.keys().cloned().collect();
@@ -561,7 +569,7 @@ fn the_committed_file_lists_match_the_labels() {
     let mut stale = Vec::new();
     for (member, _) in &manifests {
         let path = workspace().join(member).join(FILE_LIST);
-        let listed = COMMITTED.iter().any(|(name, _)| name == member);
+        let listed = COMMITTED.contains(&member.as_str());
         let committed = match fs::read_to_string(&path) {
             Ok(text) => Some(text.replace("\r\n", "\n")),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
@@ -4369,6 +4377,23 @@ fn core_external_dependencies_are_pinned() {
     assert!(!check(core, &hardware.replace("../", "../fake/"), "").is_empty());
     assert!(!check(core, &log.replace("34", "35"), "").is_empty());
     assert!(!check(core, log, "[patch.crates-io]\nlog = { path = \"other\" }\n").is_empty());
+}
+
+#[test]
+fn native_builds_load_the_production_ingest_module() {
+    let (_, _, mut sources) = read_workspace();
+    let root = sources
+        .iter_mut()
+        .find(|source| source.path == "euhedral-core/src/lib.rs")
+        .unwrap();
+    root.text = root
+        .text
+        .replace("pub mod ingest;", "#[path = \"other.rs\"] pub mod ingest;");
+    assert!(
+        ingest::problems(&sources)
+            .iter()
+            .any(|issue| issue.contains("public core ingest module"))
+    );
 }
 
 #[test]

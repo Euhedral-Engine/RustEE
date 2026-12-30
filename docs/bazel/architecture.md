@@ -44,9 +44,7 @@ These were read from the workspace at the time of writing, and checked with a pr
   `default, fake, test-hooks`; `euhedral-graph` `testing`; `euhedral-io` `async-io, default`; the rest none.
 - `cargo test --workspace` runs 2307 tests: unit, integration, the unit tests of the benchmark binaries, and the
   doctests (the READMEs are doctests).
-- Tests read three Cargo variables: `env!("CARGO_MANIFEST_DIR")` to read the workspace's sources
-  (`euhedral-core/tests/lock_scanner.rs`, `tests/layering.rs` wired via `euhedral-hashing/tests/layering.rs`), and `env!("CARGO_TARGET_TMPDIR")` or the
-  test binary's own directory for scratch files (`euhedral-io` and `euhedral-gpu`, six sites).
+- Tests use `CARGO_TARGET_TMPDIR` or their binary directory for scratch files.
 - Miri's nightly is selected with `RUSTUP_TOOLCHAIN` (`scripts/ci/miri-toolchain`), which outranks a
   `rust-toolchain.toml`. The GitHub workspace job sets the version with `rustup default`, which a `rust-toolchain.toml`
   overrides (with the same version, so nothing changes).
@@ -79,11 +77,7 @@ treats every crate the same way.
 - **Stale check:** an `sh_test` ran the toolchain's `cargo metadata --no-deps --offline` inside the sandbox, then the
   generator in check mode. It passes on fresh files. It fails, naming `euhedral-hashing/BUILD.bazel`, when a new
   `tests/*.rs` file is added.
-- **`CARGO_MANIFEST_DIR`:** rules_rust sets it at compile time to the sandbox's execution root, which no longer exists
-  when the test runs. Setting `rustc_env = {"CARGO_MANIFEST_DIR": "<package>"}` (a path relative to the runfiles root,
-  where Bazel tests start) and making the workspace's sources `data` makes `lock_scanner` pass unedited. The lock
-  scanner checks that every workspace member with a `src/` directory is scanned, so a missing source fails it rather
-  than passing vacuously.
+- **Workspace checks.** `bash scripts/ci/workspace_checks.sh` checks layering, locks, toolchain pins and Verus trust directly in the checkout, including comment-only changes. Each test runs independently of the Bazel build and proof caches.
 - **rustc flags:** `aquery` shows fastbuild passes `opt-level=0`, so `debug_assertions` are on as in `cargo test`.
   `-c opt` passes `opt-level=3`.
 
@@ -129,9 +123,6 @@ test (the shared generator gives an integration test its package's binaries). It
 - **Lints:** the `[lints]` table becomes a `rust_lint_config` on every target.
 - **Per-target extras that Cargo cannot express** live in `[package.metadata.bazel]` in the crate's `Cargo.toml`, which
   Cargo ignores:
-  - `test.<name>.workspace_sources = true` for `lock_scanner` and `layering`. It gives the test
-    `data = ["//:workspace_sources"]` (one `sources` filegroup per crate, gathered at the root, because a glob cannot
-    cross packages) and the package-relative `CARGO_MANIFEST_DIR`.
   - `test.<name>.cpus = N` becomes `tags = ["cpu:N"]`, so Bazel's scheduler reserves the cores a lattice test spins
     up. Candidates are the graph tests that read `EUHEDRAL_TEST_CPUS` (`credit_graph`). The generator step sets them from what those tests start.
 - **Integration tests** get `CARGO_TARGET_TMPDIR` set to a path that does not exist (Cargo sets it and the code reads it
@@ -178,9 +169,7 @@ test (the shared generator gives an integration test its package's binaries). It
   Its failure message names the stale files and the command that fixes them. Regenerating is the duty of whoever
   changes a `Cargo.toml` or adds a target file. The root `README.md` says so in one line, and the stale test enforces
   it.
-- **The pin check** (toolchain, below) is `euhedral-hashing/tests/toolchain_pin.rs`: the shared generator has no
-  equivalent, and the test must run under both Cargo and Bazel. It sits in the crate with no dependencies, with
-  `[package.metadata.bazel.test.toolchain_pin]` for its `data` (`rust-toolchain.toml`, `mise.toml`, `MODULE.bazel`).
+- **The pin check** in `tests/toolchain_pin.rs` runs with the workspace checks.
 - **Line endings:** `.gitattributes` sets `BUILD.bazel`, `*.bzl`, `MODULE.bazel`, `MODULE.bazel.lock`, `cargo-bazel-lock.json`, `Cargo.toml`
   and `Cargo.lock` to `eol=lf`. Otherwise a Windows checkout with CRLF fails the byte comparison of the stale check and
   the locks' digests.
@@ -418,13 +407,7 @@ A per-crate count is not a test to keep (it would only restate the generator).
 Each step is one pull request for one agent. The build starts after forge's rollover (phase 3) merges, and no step
 merges before it.
 
-1. **`rust-toolchain.toml` and the pin check.** (Written when the generator was RustEE's own crate, `tools/bazel-gen`; the
-   pin test now lives in `euhedral-hashing/tests`, see the pin check above.) This step adds:
-   - the toolchain file (version from `mise.toml`);
-   - the pin test (first in `tools/bazel-gen`, now in `euhedral-hashing`). It compares
-     `rust-toolchain.toml` with `mise.toml`, and with the two `MODULE.bazel` lines once they exist;
-   - its layer in `tests/layering.rs` (wired via `euhedral-hashing/tests/layering.rs`, `LAYERS`), since `every_member_has_a_layer` fails for a new
-     member. It depends on no workspace crate and none depends on it, so it gets layer 0.
+1. **Toolchain pins.** The workspace test `tests/toolchain_pin.rs` compares `rust-toolchain.toml`, `mise.toml` and both toolchain declarations in `MODULE.bazel`.
 
    `affected.py` already counts the toolchain file as a root build file. *Done:* the gate is green, the pin test fails
    on a mismatched pin, and the gate runs nothing else new. *Parallel with 2a and 2b.*
@@ -466,10 +449,7 @@ merges before it.
      `BUILD.bazel` of every crate in the three worlds. Every test whose resolved features include
      `euhedral-memory/cuda` is tagged `gpu` and `external` from the first generated file, and the generator refuses
      to write if the testing world resolves that feature, so `bazel test //...` never opens the card without a grant;
-   - `[package.metadata.bazel]` for `lock_scanner` and `layering` and the `cpus` of the lattice tests, and the root
-     `workspace_sources` filegroup;
-   - in the root `BUILD.bazel`, `exports_files(["Cargo.toml", "Cargo.lock", "MODULE.bazel", "cargo-bazel-lock.json",
-     "mise.toml", "rust-toolchain.toml"])`, so the pin test can name those root files in its `data`;
+   - `[package.metadata.bazel]` for lattice test CPU counts and the root `workspace_sources` filegroup;
    - the root README's line on regenerating.
 
    The pull request carries the one-time proofs:
@@ -534,7 +514,7 @@ merges before it.
    since `/cache` comes first on the image's PATH and earlier pull requests' jobs can write it. GitHub's twin runs the
    same steps on `ubuntu-latest` (Bazelisk, checked against `.bazelversion`), except on a run limited to one OS. Both
    jobs run when `changes` reports any crate affected. Every Rust, Cargo, BUILD, MODULE, `.bazel*` and generator file
-   does that, as does a file that a member's BUILD file names by label (the audit doc that `lock_scanner` reads).
+   does that, as does the lock audit read by the workspace checks.
    `test_workflow_twins.py` pins all of it.
 
    A pull request's `bazel` job uses the shared `ci-bazel` store, where an earlier pull request can have planted
@@ -588,7 +568,7 @@ them cached; a `<crate>_cuda` production target when a consumer module needs one
   step 5's first check.
 - **Windows runfiles:** tests that read `data` at run time need `--enable_runfiles` (applied only with
   `--enable_platform_specific_config`) and symlink rights on the runner. They are found by the generator, not by hand:
-  - every test with `data` (the `workspace_sources` key, today `lock_scanner` and `layering`);
+  - every test with `data`;
   - every test that reads `compile_data` at run time rather than through `include_*!`. Step 4 lists them with a search
     for `CARGO_MANIFEST_DIR` and `fs::read` under `tests/`, and gives them the same key.
 

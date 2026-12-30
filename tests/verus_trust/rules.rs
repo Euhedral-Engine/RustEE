@@ -390,6 +390,12 @@ pub(super) fn proven_problems(
                     name.as_str(),
                     "vstd::raw_ptr::PointsTo" | "vstd::raw_ptr::ptr_ref"
                 );
+            let chain_balance = path == "euhedral-core/src/ingest/pipeline_runner/admission.rs"
+                && matches!(
+                    name.as_str(),
+                    "vstd::resource::algebra::Resource"
+                        | "vstd::resource::algebra::ResourceAlgebra"
+                );
             let signal_history = matches!(
                 path,
                 "euhedral-core/src/ingest/queue/signal.rs"
@@ -404,6 +410,7 @@ pub(super) fn proven_problems(
             if !ALLOWED_VSTD.contains(&name.as_str())
                 && !signal_history
                 && !signal_record
+                && !chain_balance
                 && !queue_raw_owner
                 && !bounded_head_permission
                 && !is_tagged_cell
@@ -4346,6 +4353,11 @@ fn allows_atomic_cas_retry(path: &str, tokens: &[Token], start: usize) -> bool {
     };
     let name = |after: usize| tail.get(after).map(|token| token.text.as_str());
     match path {
+        "euhedral-core/src/ingest/pipeline_runner/admission.rs" => {
+            is_declared(&["pub", "(", "super", ")", "fn"])
+                && name(5) == Some("try_enter")
+                && implementation_item(tokens, start, &["impl", "Admission", "{"])
+        }
         "euhedral-data-structures/src/atomics/atomic_long.rs" => {
             is_declared(&["pub", "fn"])
                 && matches!(name(2), Some("transform" | "combine"))

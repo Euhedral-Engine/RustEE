@@ -98,7 +98,12 @@ pub(super) fn problems(sources: &[Source]) -> Vec<String> {
         .find(|source| source.path == "euhedral-core/src/lib.rs")
         .map(|source| tokens(&source.text))
         .unwrap_or_default();
-    if unique_item_start(&root, &tokens("; pub mod ingest;")).is_none() {
+    if unique_item_start(
+        &root,
+        &tokens("; #[cfg(not(verus_keep_ghost))] pub mod ingest;"),
+    )
+    .is_none()
+    {
         issues.push("missing public core ingest module".to_owned());
     }
     let parent = sources
@@ -148,7 +153,10 @@ pub(super) fn problems(sources: &[Source]) -> Vec<String> {
             }
         }
         if *host == "single_use" {
-            if unconditional_item_start(&body, &tokens("mod access;")).is_none() {
+            if unconditional_item_start(&body, &tokens("use super::cell;")).is_none()
+                || !unconditional_private_module(&parent, "mod access;")
+                || !unconditional_private_module(&parent, "mod cell;")
+            {
                 issues.push(format!("{path}: missing access permission"));
             }
             for (guard, cleanup) in [
