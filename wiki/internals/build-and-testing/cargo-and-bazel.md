@@ -1,6 +1,6 @@
 # Cargo, Bazel & CI
 
-RustEE builds and tests identically under Cargo and Bazel (`9.3.3`). Bazel drives CI builds, Clippy (Linux and Windows), unit/integration/doc tests, release-mode memory-ordering and graph-replay stress tests, and GPU device tests with cross-worktree and CI action/test caching. Cargo stays only for checks that `rules_rust` and `bazel-gen` do not cover: `rustfmt`, `rustdoc`, the Android target compile check, `loom`, and Miri.
+RustEE builds and tests identically under Cargo and Bazel (`9.3.3`). Bazel drives CI builds, Clippy (Linux and Windows), unit/integration/doc tests, release-mode memory-ordering and graph-replay stress tests, GPU device tests, and Miri shards with Bazel action and test caching. Cargo handles `rustfmt`, `rustdoc`, the Android target compile check, and `loom`.
 
 ## Toolchain Pinning
 
@@ -11,7 +11,7 @@ Rust `1.100.1` (`edition = "2024"`, `resolver = "3"`, `profile = "default"`) is 
 3. [`MODULE.bazel`](../../../MODULE.bazel): `rust.toolchain(versions = ["1.100.1"])`
 4. [`MODULE.bazel`](../../../MODULE.bazel): `rust_host_tools.host_tools(name = "rust_host_tools_pinned", version = "1.100.1")`, referenced by `crate.from_cargo(host_tools = "@rust_host_tools_pinned", ...)`
 
-Bumping the Rust toolchain requires updating all four locations and running `CARGO_BAZEL_REPIN=1 bazel mod deps --lockfile_mode=update`. Miri jobs override `rust-toolchain.toml` via the `RUSTUP_TOOLCHAIN` environment variable read from [`scripts/ci/miri-toolchain`](../../../scripts/ci/miri-toolchain).
+Bumping the Rust toolchain requires updating all four locations and running `CARGO_BAZEL_REPIN=1 bazel mod deps --lockfile_mode=update`. The Miri targets use a separate Bazel toolchain transition pinned by [`scripts/ci/miri-toolchain`](../../../scripts/ci/miri-toolchain).
 
 ## Bazel Build Generation (`@euhedral_build//bazel-gen`)
 
@@ -74,7 +74,7 @@ MSVC `link.exe` refuses input paths of `260` characters or longer. Doctests link
 2. **`cargo-checks` (Linux only):** Runs only the Cargo checks Bazel does not cover: `cargo fmt --all --check`, `euhedral-net` Android (`aarch64-linux-android`) compile check, `RUSTDOCFLAGS="-D warnings" cargo doc --no-deps` (including `--features cuda` for `euhedral-memory` and `euhedral-gpu`), and Linux `loom` models (plus `--no-run` loom compile checks on comment-only changes).
 3. **`bazel` & `check-repo`:** Verifies vendored `build/module` against forge's registry (`check_vendored_module.py`), verifies lock freshness (`CARGO_BAZEL_REPIN=1`), verifies `bazel run //:gazelle -- -mode=diff`, runs Bazel Clippy (`--config=clippy`, grouping per-crate `clippy.toml` overrides across production, testing, and CUDA worlds), runs `bazel test //... --config=ci`, runs `--config=release` stress tests (`euhedral-core`, `euhedral-graph`, `euhedral-gpu`), and checks that every `gpu`-tagged target is also `external` (C7).
 4. **`device-bazel` (Gitea only, `arbiter-gpu-bazel`):** Runs `bazel test --config=ci --config=gpu --local_test_jobs=1` directly on affected device crates (`//euhedral-memory/...`, `//euhedral-gpu/...`) in parallel with `bazel`; `.bazelrc`'s `test:gpu` sets `EUHEDRAL_DEVICE_REQUIRED=1` so any missing driver, card, or NVRTC panics and fails the test.
-5. **`miri-build` & `miri`:** Compiles all affected Miri test selections once on the pinned nightly (`miri_build.py --check-names` rejects stale test filters), tars `target/miri` + sysroot + Cargo registry index, and fans out offline (`CARGO_NET_OFFLINE=true`) across shards.
+5. **`miri`:** Runs one explicit Bazel test per selected shard and seed range. Bazel caches the pinned sysroot action and test results. On a result miss, each shard compiles its selected tests offline in its own Cargo scratch directory. Separate seed ranges can repeat compilation. GitHub's default-branch warmup populates the Bazel disk cache with build outputs, including the sysroot. Gitea uses its CI Bazel store.
 6. **`verus` (when `euhedral-data-structures` is affected):** Installs the Verus release named in `scripts/ci/verus-version` (checked against its SHA-256) and runs `cargo verus verify --locked -p euhedral-data-structures --features verus`, which proves the closable count.
 7. **`windows-bazel` / `bazel-windows`:** Runs native Windows Bazel Clippy (`--config=clippy`), `bazel test //... --config=ci` on `windows_x86_64`, and the `euhedral-io` `the_machines_ring_is_reported` ring probe.
 8. **`ci-ok`:** Single required branch-protection check; fails if any dependency failed or was canceled. When a job fails it cancels the rest of the run, and `ci-ok` reports the canceled run as failed.

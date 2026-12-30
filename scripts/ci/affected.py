@@ -29,7 +29,7 @@ The CI files select less than a root build file does:
                                   select no shard (the `changes` job runs the script tests), except as below
   scripts/ci/miri-shards.json     Miri runs added or changed shards and changed or removed base definitions
   scripts/ci/miri-toolchain       the pinned nightly changes Miri's results, so Miri runs every shard
-  tools/miri/, scripts/ci/run_miri_shard.py   Miri runs every shard
+  tools/miri/, scripts/ci/{miri_build,run_miri_shard}.py   Miri runs every shard
 Any other file under .github/, .gitea/ or scripts/ci/ is a root build file. build/module/** (the vendored build module,
 whatever the file) and scripts/ci/check_vendored_module.py run the workspace jobs in full: the Bazel job compares the copy
 with the published module.
@@ -655,7 +655,7 @@ def miri_selection(graph, files, shards, old_shards=(), comment_only=frozenset()
     ]
     why = {s["name"]: [] for s in shards + kept}
     rule_changed = any(
-        path.startswith("tools/miri/") or path == "scripts/ci/run_miri_shard.py"
+        path.startswith("tools/miri/") or path in {"scripts/ci/miri_build.py", "scripts/ci/run_miri_shard.py"}
         for path in files
     )
     for s in shards + kept:
@@ -671,7 +671,7 @@ def miri_selection(graph, files, shards, old_shards=(), comment_only=frozenset()
         if SHARDS_FILE in files and old.get(s["name"]) != s:
             why[s["name"]].append("the shard is new or changed in " + SHARDS_FILE)
         if rule_changed:
-            why[s["name"]].append("the Bazel Miri rule or shard launcher changed")
+            why[s["name"]].append("the Bazel Miri rule or shard tooling changed")
     changed_workflows = [w for w in CI_WORKFLOWS if w in files]
     if changed_workflows:
         canary = [s for s in shards if s.get("canary")]
@@ -692,7 +692,7 @@ SEEDS_PER_JOB = 8
 # The memory a Miri job asks for when its shard does not say (`"mem"`): the peak of a job measured at 0.5 GB and of
 # eight seeds at 1 GB, with a margin.
 MIRI_MEM = "2G"
-# A cold Bazel sysroot build peaks at 2.98 GiB, including the Bazel server.
+# The minimum covers cold sysroot setup and the Bazel server.
 MIRI_BAZEL_MIN_MEM_MIB = 4096
 # Leaks are ignored: the lock-free sources park frames on purpose. (Running the tests one at a time made no difference
 # to the time: Miri interleaves a process's threads on one core either way.)

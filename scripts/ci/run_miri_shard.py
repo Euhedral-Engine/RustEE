@@ -26,7 +26,10 @@ def test_arguments(row, shards):
     commands = row["commands"]
     shard = next((s for s in shards if s["name"] == name), None)
     if name.endswith(BASE_DEFINITION_TAG) or shard is None or commands != "\n".join(shard["commands"]):
-        payload = json.dumps([commands, seed_range], separators=(",", ":"))
+        paired = name.endswith(BASE_DEFINITION_TAG) and any(
+            s["name"] == name.removesuffix(BASE_DEFINITION_TAG) for s in shards
+        )
+        payload = json.dumps([commands, seed_range, not paired], separators=(",", ":"))
         return ["//tools/miri:historical", f"--test_arg={payload}"]
 
     label = re.sub(r"[^a-z0-9]+", "_", name.lower(), flags=re.ASCII).strip("_")

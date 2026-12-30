@@ -658,8 +658,12 @@ includes that row. The historical target receives the selected commands and seed
 arguments, so a changed definition has a distinct Bazel cache key.
 
 Each test declares its sources, dependencies, toolchain, and sysroot. Bazel caches the sysroot
-build and keys test results on their declared inputs and arguments. Gitea uses its CI Bazel
-store. GitHub restores the Bazel disk cache warmed by the default branch, which builds the
-shard inputs and sysroot. Shard jobs perform their own test and depend only on selection. Gitea grants at least
-4 GiB per shard to cover the cold sysroot build, which peaked at 2.98 GiB. The shard
-lease increases when its definition requests more memory.
+action and test results using their declared inputs. When a test result misses the cache, the
+shard compiles its selected tests with Cargo in its own scratch directory. That scratch directory
+does not travel between jobs, so separate seed ranges can compile the same selection again.
+
+Gitea uses its CI Bazel store. GitHub restores the Bazel disk cache warmed by the default
+branch, which builds the shard targets and sysroot without executing the tests. The warmup
+therefore prepares Bazel build outputs and does not precompile the Cargo test binaries in the
+shard scratch directory. Gitea grants each shard at least 4 GiB for cold setup and honors larger
+memory requests from its definition.

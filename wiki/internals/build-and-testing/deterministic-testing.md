@@ -56,12 +56,17 @@ RUSTFLAGS="--cfg loom" mise exec -- cargo test -p euhedral-gpu --release --lib -
 
 [`scripts/ci/miri-shards.json`](../../../scripts/ci/miri-shards.json) defines every unit and integration test run under Miri (both single-seed deterministic checks and multi-seed preemptive concurrency checks with `-Zmiri-many-seeds`).
 
-- **Renaming or deleting a Miri-covered test:** [`scripts/ci/miri_build.py`](../../../scripts/ci/miri_build.py) (`--check-names`) lists every test binary and fails CI if any filter or `--skip` in `miri-shards.json` matches zero tests. Update `scripts/ci/miri-shards.json` whenever you rename or move a covered test, and keep loop counts `#[cfg(miri)]`-scaled (`10-50` iterations instead of `10,000+`) so shards finish well inside their lease.
-- **Running Miri locally:**
-  ```sh
-  TOOLCHAIN=$(cat scripts/ci/miri-toolchain)
-  RUSTUP_TOOLCHAIN="$TOOLCHAIN" cargo miri test -p euhedral-core --lib -- generics::
-  ```
+Update the shard definition when renaming or moving a covered test. The Bazel runner validates
+filters and `--skip` names against the selected test binaries. A removed shard still validates
+its old names. When a same-name replacement accompanies a historical shard, the replacement
+validates names and the historical shard still executes its old selection.
+
+List the exact labels with `bazel query 'labels(tests, //tools/miri:all_shards)'`. Run a shard
+by its explicit label, for example:
+
+```sh
+bazel test //tools/miri:hardware_utils_cpu_sets_seeds_0_1 --config=ci --test_tag_filters=miri
+```
 
 ## Hardware-Dependent and GPU Timeline Test Conventions
 

@@ -656,7 +656,8 @@ class Miri(unittest.TestCase):
         self.assertIn("new or changed", why["b"])
 
     def test_miri_rule_and_launcher_changes_run_all_shards(self):
-        for path in ("tools/miri/BUILD.bazel", "tools/miri/toolchain/pin.bzl", "scripts/ci/run_miri_shard.py"):
+        for path in ("tools/miri/BUILD.bazel", "tools/miri/toolchain/pin.bzl",
+                     "scripts/ci/miri_build.py", "scripts/ci/run_miri_shard.py"):
             with self.subTest(path=path):
                 self.assertEqual(self.names(path), ["a", "b", "c"])
 
@@ -671,14 +672,22 @@ class Miri(unittest.TestCase):
     def test_removed_and_changed_shards_pass_the_base_inputs_as_one_argument(self):
         shard = {**self.SHARDS[0], "commands": ["cargo miri test -p core --lib -- --exact 'test_name'"]}
         row = A.miri_matrix([(shard, "changed")])["include"][0]
-        for base_row, current in ((row, []), (
-            {**row, "name": row["name"] + A.BASE_DEFINITION_TAG},
-            [{**shard, "commands": ["cargo miri test -p core --lib -- changed"]}],
-        )):
-            with self.subTest(row=base_row):
+        tagged_shard = {**shard, "name": shard["name"] + A.BASE_DEFINITION_TAG}
+        tagged = A.miri_matrix([(tagged_shard, "changed")])["include"][0]
+        changed = {**shard, "commands": ["cargo miri test -p core --lib -- changed"]}
+        for base_row, current, validate_names in (
+            (row, [], True),
+            (tagged, [], True),
+            (row, [changed], True),
+            (tagged, [changed], False),
+        ):
+            with self.subTest(row=base_row, validate_names=validate_names):
                 target, arg = miri_test_arguments(base_row, current)
                 self.assertEqual(target, "//tools/miri:historical")
-                self.assertEqual(json.loads(arg.removeprefix("--test_arg=")), [row["commands"], row["seed_range"]])
+                self.assertEqual(
+                    json.loads(arg.removeprefix("--test_arg=")),
+                    [row["commands"], row["seed_range"], validate_names],
+                )
         bogus = {**row, "miriflags": "-Zmiri-disable-isolation"}
         with self.assertRaisesRegex(ValueError, "invalid Miri flags"):
             miri_test_arguments(bogus, [])
