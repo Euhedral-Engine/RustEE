@@ -1,7 +1,5 @@
 # Decode and surface pools
 
-This page explains how `SurfacePool`, `CudaSurfacePool`, `BitstreamFraming`, `OpenGopFilter`, `DecodeSession`, and `NvdecDecoder` move compressed packets through hardware decoding into reusable GPU video surfaces without blocking or spawning OS threads. Arrows in the sequence diagram show calls, GPU lane work, and deferred release flow. Arrows in the state diagram show surface slot transitions.
-
 ## Surface pool seam and geometry
 
 `SurfacePool` (`euhedral-media/src/surface.rs`) is a `Send + Sync`, non-blocking, fixed-capacity pool of `VideoSurface` slots configured by `SurfacePoolSpec` (`width`, `height`, `pixel_format`, `slots`).
@@ -92,6 +90,16 @@ sequenceDiagram
     Pool->>Pool: reap() once lanes.reached(done_marker) -> slot Free + WakeDoorbell
 ```
 
+## Android native-window decode
+
+`AndroidVideoDecoder` on Android API 28 and later owns an acquired `NativeWindow` reference until codec teardown. The caller keeps the external window consumer alive through `shutdown`, which waits for teardown and runs outside lattice frames.
+
+Packet admission uses a bounded input queue. Input capacity returns when the codec accepts a packet or the owner discards it. A refused packet is returned untouched. The decoder uses its event doorbell to signal asynchronous progress and failures. Call `advance` to collect output, including `DecodeOutput::Failed`. Flush and reconfiguration advance the decoder generation and invalidate older presentation buffers.
+
+A decoded picture carries one `SurfaceMemory::Presentation` buffer. Consume it with `present_at` to request display at a CLOCK_MONOTONIC timestamp in nanoseconds, or discard it explicitly or by dropping it. NV12 and P010 describe 8-bit and 10-bit pictures logically. The window owns opaque storage.
+
+The configurable identity history preserves the exact input timestamp and optional tag through output reordering. Silent packets age out without a corruption event. A picture that arrives after its identity expires is discarded and reported as a decoder failure.
+
 ## Implementation anchors
 
 - [surface.rs](../../euhedral-media/src/surface.rs): `SurfacePool`, `SurfacePoolSpec`, `SurfaceLayout`, `SurfaceMemory`, `SurfaceGuard`, `VideoSurface`, and `WakeDoorbell`.
@@ -101,4 +109,4 @@ sequenceDiagram
 - [stats.rs](../../euhedral-media/src/stats.rs): `DriverCallStat`, `NvdecDriverStats`, and `DEFAULT_SLOW_DRIVER_CALL_THRESHOLD_NS`.
 - [nvdec/config.rs](../../euhedral-media/src/nvdec/config.rs) and [nvdec/decoder.rs](../../euhedral-media/src/nvdec/decoder.rs): `NvdecConfig`, `NvdecDecoder`, `resolve_max_coded_size`, and `choose_decode_surface_count`.
 
-This page omits encoder submission, bitstream locking, and fault teardown details. See [encode and lock runner](03-encode-and-lock-runner.md) and [faults and teardown](04-faults-and-teardown.md).
+See [encode and lock runner](03-encode-and-lock-runner.md) and [faults and teardown](04-faults-and-teardown.md).
