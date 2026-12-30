@@ -357,7 +357,7 @@ fn a_drain_claim_rechecks_the_same_signal_after_release<A: FnOnce()>(
         signal.start(&slot, true, prepare)
     };
     let (taken, change, reset) = {
-        proof_with! { Tracked(&mut view) }
+        proof_with! { Tracked(&mut view), Tracked(None) }
         signal.exchange(false)
     };
     proof! {
@@ -643,6 +643,7 @@ fn a_second_counted_offer_uses_only_its_renewed_reservation<T: CompactPointer>(
 #[verus_verify]
 fn discard_acquires_an_earlier_publication_through_intervening_signals<T: CompactPointer>(
     frame: T,
+    startup: bool,
 ) {
     let signal = DrainSignal::<true>::new();
     proof_decl! {
@@ -656,8 +657,8 @@ fn discard_acquires_an_earlier_publication_through_intervening_signals<T: Compac
         proof_with! { Ghost(false) => (Tracked(histories), Tracked(births), _) }
         PartitionedPointerMpscQueue::<T>::with_partitions_and_handles(2, 4)
     };
-    let count = {
-        proof_with! { Ghost(0), Ghost(1), Ghost(2), Ghost(false) => Tracked(start) }
+    let mut count = {
+        proof_with! { Ghost(0), Ghost(1), Ghost(2), Ghost(true) => Tracked(start) }
         ClosableCount::new()
     };
     proof_decl! {
@@ -698,18 +699,68 @@ fn discard_acquires_an_earlier_publication_through_intervening_signals<T: Compac
         drains.tracked_insert(1int, credit);
         meters.tracked_insert(1int, meter);
         assert(writers.ready_for(producer.producer_partitions(), publisher@));
+        let tracked (_, mut opening, mut cursor) = start;
         let tracked publication;
+        let tracked disposition;
         let ghost prior = offers.events();
         let ghost selected;
     }
-    let offered = {
-        proof_with! { Tracked(&mut offers), Tracked(&mut writers), Tracked(&mut funds), Tracked(&mut publisher), Ghost(4), Tracked(None) => (Ghost(selected), Tracked(publication), _) }
-        publish_counted(&count, frame, &producer, Destination::Random, || {})
+    // Before sharing, the unique cursor proves that the first entry succeeds.
+    // After sharing, the same publication may instead race a close.
+    let offered = if startup {
+        proof_decl! { let tracked admission: Admission; }
+        let entered = {
+            proof_with! { Tracked(&mut opening), Tracked(&mut cursor), Tracked(None) => Tracked(admission) }
+            enter_frame(&count, frame)
+        };
+        proof_decl! {
+            assert(entered == Ok(frame));
+            count.share(create_open_invariant_credit(), cursor.tracked_take(), opening@);
+            let ghost before = publisher@;
+            publisher = publisher.join(opening);
+            writers.ready_later(producer.producer_partitions(), before, publisher@);
+            let tracked mut handle;
+        }
+        let guard = {
+            proof_with! { Ghost(4) => Tracked(handle) }
+            Leaving::new(&count)
+        };
+        proof_with! { Tracked(admission.0.tracked_unwrap()), Tracked(&mut handle) }
+        guard.add(1);
+        let result = {
+            proof_with! {
+                Tracked(&mut offers), Tracked(&mut writers), Tracked(&mut funds), Tracked(&mut publisher),
+                Tracked(handle) => (Ghost(selected), Tracked(publication), Tracked(disposition))
+            }
+            producer.offer_counted(Destination::Random, entered.ok().unwrap(), guard)
+        };
+        proof! { assert(result.is_ok()); }
+        result
+    } else {
+        proof_decl! {
+            count.share(create_open_invariant_credit(), cursor.tracked_take(), opening@);
+            let tracked settled;
+        }
+        let result = {
+            proof_with! {
+                Tracked(&mut offers), Tracked(&mut writers), Tracked(&mut funds), Tracked(&mut publisher),
+                Ghost(4), Tracked(None) => (Ghost(selected), Tracked(publication), Tracked(settled))
+            }
+            publish_counted(&count, frame, &producer, Destination::Random, || {})
+        };
+        proof! { disposition = settled.0; }
+        result
     };
     if offered.is_err() {
+        proof! {
+            assert(!startup && offered == Err(frame) && publication.is_none());
+            assert(disposition matches Err(left) && left.instance_id() == count.id() && left.count() == 1);
+        }
         return;
     }
     proof! {
+        assert(disposition == Ok(()));
+        assert(funds[selected as int].remaining() == 0);
         assert(offers.events().len() == prior.len() + 2);
         assert(offers.events()[prior.len() as int] matches Dispatch::Seed { seed }
             && selected as int == seed as int * 2 / 0x1_0000_0000_0000_0000);
@@ -735,20 +786,28 @@ fn discard_acquires_an_earlier_publication_through_intervening_signals<T: Compac
         prefixes.tracked_insert(k, published_items);
         let ghost published = publisher@;
     }
+    proof_decl! { count.shared_access(publisher@); let tracked closed; let tracked observed; }
+    proof_with! { Tracked(&mut publisher), Tracked(&mut None) => Tracked(closed) }
+    count.close();
     let late = {
-        proof_with! { Tracked(&mut publisher), Tracked(None) => _ }
+        proof_with! { Tracked(&mut publisher), Tracked(Some(&closed)) => Tracked(observed) }
         notify_after_close(&count, || {})
     };
-    if !late {
-        return;
+    proof! {
+        assert(late && observed.is_some());
+        assert(observed.unwrap().instance_id() == count.id());
+        assert(publisher@.contains(published));
     }
     let (_, write, posted) = {
-        proof_with! { Tracked(&mut publisher) }
+        proof_with! { Tracked(&mut publisher), Tracked(None) }
         signal.exchange(true)
     };
     proof_decl! { let tracked mut holder = ViewSeen::new(); }
     let (_, read, reset) = {
-        proof_with! { Tracked(&mut holder) }
+        proof_with! {
+            Tracked(&mut holder),
+            Tracked(Some((posted.borrow(), Ghost(write@.1.load_timestamp + 1), Ghost(write@.1.store_message_view))))
+        }
         signal.exchange(false)
     };
     proof_decl! {
@@ -770,7 +829,11 @@ fn discard_acquires_an_earlier_publication_through_intervening_signals<T: Compac
         }
         remove_counted(&mut reader, &removed, |_| {}, u64::MAX)
     };
-    proof_decl! { let tracked mut handle = updated; let tracked left; }
+    proof_decl! {
+        assert(updated@.0 == delivered);
+        let tracked mut handle = updated;
+        let tracked left;
+    }
     proof_with! { Tracked(&mut holder), Tracked(&mut handle) => Tracked(left) }
     removed.leave_now();
     proof! {
@@ -779,34 +842,33 @@ fn discard_acquires_an_earlier_publication_through_intervening_signals<T: Compac
     }
     proof! {
         let t = write@.1.load_timestamp + 1;
-        if t <= read@.1.load_timestamp {
-            signal.acquires(create_open_invariant_credit(), posted.borrow(), reset.borrow(),
-                t, write@.1.store_message_view, read@.2, read@.1.load_timestamp);
-            assert(before_scan.contains(published));
-            assert(holder@.contains(published));
-            assert(visits.len() > 0);
-            assert(batches[0].before.contains(published));
-            if delivered < u64::MAX {
-                assert(0 <= k < visits.len());
-                assert(visits[k].0 == k && visits[k].1.1 > 0);
-                let ghost batch = batches[k];
-                assert(batch.before.contains(published));
-                origin.mp_attached_later(initial.checkout_view(), batch.before);
-                if batch.items.len() == 0 {
-                    assert(batch.miss.is_some());
-                    prefixes[k].carry_visibility(&origin, 0, published, batch.before);
-                    assert(false);
-                }
-                reader.same_partition_consumer(&initial, k);
-                let ghost current = reader.live_consumers()[k];
-                current.same_handle_preserves_consumer(&origin, &queue.configured()[k]);
-                session.bind_consumer(&queue.configured()[k], &current);
-                let tracked first = batches.tracked_borrow(k).mp.tracked_borrow(0);
-                session.bind_dequeue(&current, first);
-                session.dequeued_matches_offer(create_open_invariant_credit(), first, &offer, frame);
-                assert(batch.items[0] == frame);
-            }
+        assert(t <= read@.1.load_timestamp);
+        signal.acquires(create_open_invariant_credit(), posted.borrow(), reset.borrow(),
+            t, write@.1.store_message_view, read@.2, read@.1.load_timestamp);
+        assert(before_scan.contains(published));
+        assert(holder@.contains(published));
+        assert(visits.len() > 0);
+        assert(batches[0].before.contains(published));
+        assert(delivered < u64::MAX);
+        assert(0 <= k < visits.len());
+        assert(visits[k].0 == k && visits[k].1.1 > 0);
+        let ghost batch = batches[k];
+        assert(batch.before.contains(published));
+        origin.mp_attached_later(initial.checkout_view(), batch.before);
+        if batch.items.len() == 0 {
+            assert(batch.miss.is_some());
+            prefixes[k].carry_visibility(&origin, 0, published, batch.before);
+            assert(false);
         }
+        reader.same_partition_consumer(&initial, k);
+        let ghost current = reader.live_consumers()[k];
+        current.same_handle_preserves_consumer(&origin, &queue.configured()[k]);
+        session.bind_consumer(&queue.configured()[k], &current);
+        let tracked first = batches.tracked_borrow(k).mp.tracked_borrow(0);
+        session.bind_dequeue(&current, first);
+        session.dequeued_matches_offer(create_open_invariant_credit(), first, &offer, frame);
+        assert(batch.items[0] == frame);
+        assert(delivered > 0 && left.count() > 0);
     }
 }
 

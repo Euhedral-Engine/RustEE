@@ -125,6 +125,27 @@ impl<const CHAIN: bool> DrainSignal<CHAIN> {
         &&& exists|h: History| saved.value() == #[trigger] snapshot(h) && h.get(t) == Some((value, msg))
     }
 
+    /// The posted snapshot belongs to the history before this exchange.
+    /// A gap after the read would contradict the chain of exchanges.
+    proof fn post_precedes_swap(
+        &self, tracked log: &mut Record, tracked record: &Record,
+        history: History, t: nat, msg: ThreadView, source: nat,
+    )
+        requires
+            old(log).loc() == self.id(), old(log).value() == authority(history),
+            self.recorded(*record, t, true, msg), chained(history),
+            history.get(source).is_some(), !history.contains_timestamp(source + 1),
+        ensures *final(log) == *old(log), t <= source,
+    {
+        let h = choose|h: History| record.value() == #[trigger] snapshot(h)
+            && h.get(t) == Some((true, msg));
+        log.validate_2(record);
+        assert(Ledger::op(log.value(), record.value()).saved.contains(h));
+        assert(extends(history, h));
+        assert(history.get(t).is_some());
+        if source < t { assert(history.get(source + 1).is_some()); }
+    }
+
     pub(super) proof fn acquires(
         tracked &self, tracked credit: OpenInvariantCredit,
         tracked posted: &Record, tracked taken: &Record,
@@ -304,8 +325,12 @@ impl<const CHAIN: bool> DrainSignal<CHAIN> {
 #[verus_verify]
 impl<const CHAIN: bool> DrainSignal<CHAIN> {
     #[verus_spec(result =>
-        with Tracked(view): Tracked<&mut ViewSeen>
+        with Tracked(view): Tracked<&mut ViewSeen>,
+            Tracked(posted): Tracked<Option<(&Record, Ghost<nat>, Ghost<ThreadView>)>>
+        requires
+            posted matches Some((record, t, msg)) ==> CHAIN && self.recorded(*record, t@, true, msg@),
         ensures
+            posted matches Some((_, t, _)) ==> t@ <= result.1@.1.load_timestamp,
             result.2@.loc() == self.id(), result.2@.value() == snapshot(result.1@.2),
             self.recorded(result.2@, result.1@.1.load_timestamp + 1, value, result.1@.1.store_message_view),
             self.timestamp(final(view)@).is_some(),
@@ -337,6 +362,10 @@ impl<const CHAIN: bool> DrainSignal<CHAIN> {
                     self.flag.swap_sc_event(value, &mut order, Tracked(&mut *view), Tracked(&mut state.0));
                 previous = prior;
                 proof {
+                    if posted.is_some() {
+                        let tracked (record, t, msg) = posted.tracked_unwrap();
+                        self.post_precedes_swap(&mut state.1, record, prior_hist, t@, msg@, update.load_timestamp);
+                    }
                     if CHAIN {
                         append(prior_hist, update.load_timestamp, value, update.store_message_view);
                     }

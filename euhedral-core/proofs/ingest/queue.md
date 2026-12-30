@@ -69,11 +69,13 @@ without assuming their receipts refer to the same write.
   modification. A later debit can reduce demand. A store from a different
   publisher can also replace the post.
 - Cancellation uses only exchanges. Each exchange forwards the preceding
-  view. A discard taking a signal at or beyond a late publisher's exchange
-  carries that publication into its first partition visit, even through
-  intervening exchanges. The client follows a random offer into its
-  selected partition on a fresh queue. If the discard has budget left,
-  its batch for that partition begins with the same item.
+  view. The client publishes a random offer, closes the count and feeds
+  the close receipt to the publisher's notification check. The publisher
+  signals and an independent holder takes the signal. A snapshot of the
+  earlier exchange proves that this holder sees the publication, even
+  through intervening exchanges. The live count bounds the discard below
+  the full unsigned budget, so it reaches every partition. Its batch for
+  the selected partition begins with the offered item.
 
 After releasing a claim the holder fences, runs the supplied release
 callback and checks the signal again. A positive recheck retries the
@@ -117,6 +119,9 @@ cannot advance the cursor. No producer return is needed.
 The [clients](../../tests/unit/ingest/queue/admission.rs) cover
 renewal between successful offers and redemption after polling a funded
 pointer. A held entry rules out an empty close until it is released.
+The cancellation client admits the first item with the unique count
+cursor before sharing. It also checks the shared admission path, where
+a concurrent close can return the item and balance the entry.
 The two-offer client takes a claim, presents both publication receipts and
 checks that a drain delivers both items in FIFO order. The guard then
 holds two entries. Request settlement leaves both and debits two units of
