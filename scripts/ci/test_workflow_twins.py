@@ -251,7 +251,7 @@ class Twins(unittest.TestCase):
     def test_the_script_tests_run_in_both_files(self):
         for doc in (GITEA, GITHUB):
             text = "\n".join(runs(doc, "changes"))
-            for test in ["test_select_checks", "test_layering", "test_miri_build", "test_workflow_twins", "test_changelog_index",
+            for test in ["test_select_checks", "test_digest", "test_pick", "test_layering", "test_miri_build", "test_workflow_twins", "test_changelog_index",
                          "test_check_vendored_module", "test_publish_wiki", "test_merge_push"]:
                 self.assertIn(f"scripts/ci/{test}.py", text)
             for removed in ("test_device_check", "test_device_binaries"):
@@ -300,6 +300,14 @@ class Twins(unittest.TestCase):
 
 
 class Gitea(unittest.TestCase):
+    def test_status_read_uses_only_the_isolated_read_job_token(self):
+        job = GITEA["jobs"]["pick"]
+        self.assertEqual(job["permissions"], {"contents": "read", "actions": "read", "statuses": "read"})
+        reader = step(GITEA, "pick", "Compare trusted job history (gitea)")
+        self.assertEqual(reader["env"]["PICK_READ_TOKEN"], "${{ github.token }}")
+        self.assertNotIn("PICK_READ_TOKEN", json.dumps(GITEA["jobs"]["digest"]))
+        self.assertNotIn("FORGE_CI_SECRETS", json.dumps(job))
+
     def test_missing_digest_or_picker_outputs_leave_bazel_eligible(self):
         for name in ("bazel", "bazel-release"):
             job = GITEA["jobs"][name]
@@ -360,7 +368,7 @@ class Gitea(unittest.TestCase):
         keys = {
             "changes": {"runs-on", "defaults", "env", "outputs", "steps"},
             "digest": {"if", "runs-on", "defaults", "env", "outputs", "steps"},
-            "pick": {"needs", "if", "runs-on", "defaults", "env", "outputs", "steps"},
+            "pick": {"needs", "if", "runs-on", "permissions", "defaults", "env", "outputs", "steps"},
             "attest": {"needs", "if", "runs-on", "defaults", "env", "steps"},
             "workflows": {"if", "runs-on", "env", "steps"},
             "cargo-checks": {"needs", "if", "runs-on", "defaults", "env", "steps"},
@@ -561,14 +569,14 @@ class Gitea(unittest.TestCase):
         # `.bazelrc` enforces that skips fail closed under `--config=gpu`.
         with open(os.path.join(ROOT, ".bazelrc")) as f:
             bazelrc = f.read()
-        self.assertIn("test:gpu --test_tag_filters=gpu", bazelrc)
-        self.assertIn("test:gpu --test_env=EUHEDRAL_DEVICE_REQUIRED=1", bazelrc)
-        self.assertIn("test:gpu --test_env=EUHEDRAL_VULKAN_REQUIRED=1", bazelrc)
-        self.assertIn("test:gpu --test_env=EUHEDRAL_NVDEC_REQUIRED=1", bazelrc)
-        self.assertIn("test:gpu --test_env=EUHEDRAL_NVENC_REQUIRED=1", bazelrc)
-        self.assertIn("test:gpu --test_env=VK_ICD_FILENAMES", bazelrc)
-        self.assertIn("test:gpu --test_env=VK_DRIVER_FILES", bazelrc)
-        self.assertIn("test:gpu --test_arg=--test-threads=1", bazelrc)
+        self.assertIn("build:gpu --test_tag_filters=gpu", bazelrc)
+        self.assertIn("build:gpu --test_env=EUHEDRAL_DEVICE_REQUIRED=1", bazelrc)
+        self.assertIn("build:gpu --test_env=EUHEDRAL_VULKAN_REQUIRED=1", bazelrc)
+        self.assertIn("build:gpu --test_env=EUHEDRAL_NVDEC_REQUIRED=1", bazelrc)
+        self.assertIn("build:gpu --test_env=EUHEDRAL_NVENC_REQUIRED=1", bazelrc)
+        self.assertIn("build:gpu --test_env=VK_ICD_FILENAMES", bazelrc)
+        self.assertIn("build:gpu --test_env=VK_DRIVER_FILES", bazelrc)
+        self.assertIn("build:gpu --test_arg=--test-threads=1", bazelrc)
 
     def test_no_device_crate_no_device_job(self):
         condition = GITEA["jobs"]["device-bazel"]["if"]
@@ -1390,10 +1398,10 @@ class Bazel(unittest.TestCase):
         with open(os.path.join(ROOT, ".bazelrc")) as f:
             bazelrc = f.read()
         for line in (
-            "test:audio --test_env=EUHEDRAL_FDK_AAC=/ci-dependencies/audio/lib/libfdk-aac.so.2",
-            "test:audio --test_env=EUHEDRAL_OPUS=/ci-dependencies/audio/lib/libopus.so.0",
-            "test:audio --test_env=EUHEDRAL_AUDIO_REQUIRED=1",
-            "test:audio --test_env=EUHEDRAL_AUDIO_LIBS_SHA",
+            "build:audio --test_env=EUHEDRAL_FDK_AAC=/ci-dependencies/audio/lib/libfdk-aac.so.2",
+            "build:audio --test_env=EUHEDRAL_OPUS=/ci-dependencies/audio/lib/libopus.so.0",
+            "build:audio --test_env=EUHEDRAL_AUDIO_REQUIRED=1",
+            "build:audio --test_env=EUHEDRAL_AUDIO_LIBS_SHA",
         ):
             self.assertIn(line, bazelrc)
         gitea.insert(at, audio)

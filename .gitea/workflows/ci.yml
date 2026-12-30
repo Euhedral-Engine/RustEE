@@ -149,6 +149,8 @@ jobs:
           PATH: /usr/bin:/bin
         run: |
           /usr/bin/python3 -I scripts/ci/test_select_checks.py
+          /usr/bin/python3 -I scripts/ci/test_digest.py
+          /usr/bin/python3 -I scripts/ci/test_pick.py
           /usr/bin/python3 -I scripts/ci/test_layering.py
           /usr/bin/python3 -I scripts/ci/test_miri_build.py
           /usr/bin/python3 -I scripts/ci/test_workflow_twins.py
@@ -194,6 +196,10 @@ jobs:
     needs: digest
     if: "!cancelled() && needs.digest.result == 'success'"
     runs-on: arbiter-docker
+    permissions:
+      contents: read
+      actions: read
+      statuses: read
     defaults:
       run:
         shell: /usr/bin/bash --noprofile --norc -eo pipefail {0}
@@ -233,6 +239,7 @@ jobs:
           BEFORE: ${{ github.event.before }}
           API_URL: ${{ github.server_url }}/api/v1
           REPOSITORY: ${{ github.repository }}
+          PICK_READ_TOKEN: ${{ github.token }}
           DIGEST_RESULT: ${{ needs.digest.result }}
           DIGESTS: ${{ needs.digest.outputs.digests }}
           CATALOG: ${{ needs.digest.outputs.catalog }}

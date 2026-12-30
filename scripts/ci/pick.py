@@ -233,7 +233,7 @@ def main():
     protected = os.environ.get("GITHUB_REF") == "refs/heads/main"
     if args.api_url and args.repository and (protected or args.event == "pull_request"):
         try:
-            token = os.environ.get("PICK_READ_TOKEN", "") if protected else ""
+            token = os.environ.get("PICK_READ_TOKEN", "")
             api = Gitea(args.api_url, args.repository, token)
         except ValueError:
             print("Invalid Gitea API configuration", file=sys.stderr)
