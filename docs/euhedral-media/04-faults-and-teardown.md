@@ -13,6 +13,7 @@ Every bounded or validating boundary in `euhedral-media` obeys the refusal contr
 | `DecodeSession::hold_packet` | `Err(packet)` | Existing held packet stays intact; new `packet` returns untouched. |
 | `DecodeSession::configure` / `NvdecDecoder::configure` | `Err(err)` | Failed config leaves prior working session and held state intact (invalid `VideoFormat` fails before touching backend). |
 | `EncodeSession::submit` / `VideoEncoder::submit` | `Err((input, err))` | `input` returns untouched; bitstream buffer index and staging slots are not leaked. |
+| `EncodeSession::configure` | `Err(MediaError::Busy)` | Active or delivered lock outcomes must be resolved before replacing the session, including after flush. Abandoned requests can be discarded. |
 | `NvencEncoder::configure` | `Err(err)` | New session, bitstream buffers, host staging, headers, and matching surface registrations are staged before replacing the prior session; on failure the prior working session stays active. |
 | `NvencEncoder::register_surfaces` | `Err(err)` | Overlapping or failed batch registration validates and stages before swapping; prior registered slots remain usable on failure. Incompatible `configure()` clears saved descriptors so stale pointers are never resurrected later. |
 | `BitstreamLockRunner::try_submit` | `Err(req)` | `req` (including `on_done`) returns untouched when busy or shutting down. |

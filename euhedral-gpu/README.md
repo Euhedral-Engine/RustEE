@@ -28,6 +28,11 @@ Public types from the backend-neutral subsystem modules (`api`, `lanes`, `event_
 | [`cuda`](src/cuda/mod.rs) (feature `cuda`) | `CudaGpu`, `CudaStream`, `CudaQueue`, `CudaModule`, `CudaKernel`, `CudaGraph`, `Nvrtc` (`nvrtc::{pick_target, pick_arch_specific_target, Candidate, candidates}`), `is_fault`, `FAULT_CALL`, `classify`, `from_cuda`, plus submodules `enqueue`, `fns`, `graph`, `lane`, `launch`, `module`, `nvrtc`, `retire`, `stream`, `tensor_map`, `texture`. | `CudaGpu`, `CudaQueue`, `CudaModule`, `CudaKernel`, `Nvrtc`: `Send + Sync`. `CudaStream`, `CudaGraph`: `Send + !Sync`. |
 | [`vulkan`](src/vulkan/mod.rs) (feature `vulkan`) | `VulkanGpu`, `VulkanGpuOptions`, `VulkanStream`, `VulkanQueue`, `VulkanEnqueue`, `VulkanLaneEnqueue`, `VulkanModule`, `VulkanKernel`, `VulkanKernelOptions`, `VulkanArgsMode`, `VulkanSpecializationEntry`, `SPIRV_MAGIC`, `validate_spirv`, `parse_compute_entry_points`, `VulkanGraph`, `VulkanSequence`, `VulkanSeqEnqueue`, `MemoryBarrier`, `record_barrier`, `RetireQueue`, `PendingRetire`, `RetireTarget`, `CopyBackProducer`, `CopyBackQueue`, `CopyBackSource`, `CopyBackChunk`, `PendingCopyBack`, `FillPatternLut`, `MemsetPlan`, `MemsetSpan`, `plan_memset`, `is_fault`, `FAULT_CALL`, `classify`, `from_vulkan`, `vk`, plus submodules `barrier`, `device`, `error`, `graph`, `module`, `retire`, `stream`, `transfer`. | `VulkanGpu`, `VulkanQueue`, `RetireQueue`, `CopyBackQueue`, `FillPatternLut`, `MemoryBarrier`, `VulkanModule`, `VulkanKernel`, `VulkanKernelOptions`, `VulkanArgsMode`, `VulkanSpecializationEntry`: `Send + Sync`. `VulkanStream`, `VulkanGraph`, `VulkanSequence`, `VulkanSeqEnqueue`, `CopyBackProducer`: `Send + !Sync`. |
 
+The fake backend offers `FakeLibraryCall` for testing external library submissions. Bind live device ranges with
+`FakeGpu::buffer`, then enqueue the call on an owned stream or shared lane. The stepped action can read its named
+inputs, write its named outputs, or report a device fault. Keep every bound allocation live until the call retires.
+Calls are reusable and thread safe. They support direct submission only.
+
 ## Configurable defaults and thresholds
 
 Configurable settings have documented defaults that callers can override at construction; out-of-range settings return `Err(GpuError::Invalid(_))` (or clamp to a minimum where noted). Fixed thresholds are marked below:

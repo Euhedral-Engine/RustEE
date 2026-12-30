@@ -5,7 +5,7 @@
 //! and `/proc/schedstat`. Every signal is cumulative or a gauge as its type says; a source the host
 //! lacks is unsupported, one that fails to read or parse is a transient failure.
 
-use super::fs::{Read, Sources, read_trimmed, signal_of};
+use super::fs::{OptionalSource, Read, Sources, read_trimmed, signal_of};
 use super::parse::{self, StatLine};
 use super::paths::{CgroupMode, LinuxPaths};
 use crate::monitor::sampling::{
@@ -77,11 +77,11 @@ struct Files {
     io_pressure: Option<PathBuf>,
     meminfo: PathBuf,
     proc_stat: PathBuf,
-    schedstat: PathBuf,
-    diskstats: PathBuf,
+    schedstat: OptionalSource,
+    diskstats: OptionalSource,
     sys_block: PathBuf,
     cpu_root: PathBuf,
-    thermal: PathBuf,
+    thermal: OptionalSource,
     platform_profile: PathBuf,
 }
 
@@ -126,11 +126,11 @@ impl Files {
             io_pressure: paths.v2("io.pressure").or_else(|| host("pressure/io")),
             meminfo: paths.proc("meminfo"),
             proc_stat: paths.proc("stat"),
-            schedstat: paths.proc("schedstat"),
-            diskstats: paths.proc("diskstats"),
+            schedstat: OptionalSource::new(paths.proc("schedstat")),
+            diskstats: OptionalSource::new(paths.proc("diskstats")),
             sys_block: paths.sys("block"),
             cpu_root: paths.sys("devices/system/cpu"),
-            thermal: paths.sys("class/thermal"),
+            thermal: OptionalSource::new(paths.sys("class/thermal")),
             platform_profile: paths.sys("firmware/acpi/platform_profile"),
         }
     }
@@ -286,8 +286,7 @@ impl LinuxResources {
     }
 
     fn schedstat(&mut self) -> ParsedRead<HashMap<usize, u64>> {
-        let path = self.files.schedstat.clone();
-        let text = match self.read(Some(path)) {
+        let text = match self.sources.read_optional(&mut self.files.schedstat) {
             Read::Text(text) => text,
             Read::Absent => return ParsedRead::Absent,
             Read::Failed => return ParsedRead::Failed,
@@ -319,8 +318,7 @@ impl LinuxResources {
 
     /// Whole-disk sector bytes, completion latency, completed operations and the deepest queue.
     fn disks(&mut self, at: i64) -> [Signal<u64>; 3] {
-        let path = self.files.diskstats.clone();
-        let read = self.read(Some(path));
+        let read = self.sources.read_optional(&mut self.files.diskstats);
         let Read::Text(text) = &read else {
             let failed = signal_of(&read, at, |_| None::<u64>);
             return [failed; 3];
@@ -562,10 +560,9 @@ impl LinuxResources {
             }
         }
         sample.system_signals = SystemSlowSignals {
-            thermal_severity: thermal_severity(&self.files.thermal).map_or_else(
-                || Signal::unsupported(at),
-                |severity| Signal::valid(severity, at),
-            ),
+            thermal_severity: sample_thermal(&mut self.files.thermal, at, |path| {
+                std::fs::read_dir(path)
+            }),
             low_power_mode: read_trimmed(&self.files.platform_profile).map_or_else(
                 || Signal::unsupported(at),
                 |profile| Signal::valid(profile == "low-power", at),
@@ -576,12 +573,32 @@ impl LinuxResources {
     }
 }
 
+fn sample_thermal(
+    source: &mut OptionalSource,
+    at: i64,
+    read_dir: impl FnOnce(&Path) -> std::io::Result<std::fs::ReadDir>,
+) -> Signal<ThermalSeverity> {
+    match source.read(read_dir) {
+        Some(Ok(entries)) => thermal_severity(entries).map_or_else(
+            || Signal::unsupported(at),
+            |severity| Signal::valid(severity, at),
+        ),
+        Some(Err(error))
+            if cfg!(target_os = "android") && error.kind() != std::io::ErrorKind::NotFound =>
+        {
+            log::debug!("cannot read thermal zones: {error}");
+            Signal::transient_failure(at)
+        }
+        _ => Signal::unsupported(at),
+    }
+}
+
 /// The worst thermal state over the zones that declare a passive, hot or critical trip point.
 /// Within 5 degC of the passive trip is fair, at the passive trip serious, at the hot trip critical,
 /// and at the critical trip emergency.
-fn thermal_severity(thermal: &Path) -> Option<ThermalSeverity> {
+fn thermal_severity(entries: std::fs::ReadDir) -> Option<ThermalSeverity> {
     let mut worst: Option<ThermalSeverity> = None;
-    for entry in std::fs::read_dir(thermal).into_iter().flatten().flatten() {
+    for entry in entries.flatten() {
         if !entry
             .file_name()
             .to_string_lossy()

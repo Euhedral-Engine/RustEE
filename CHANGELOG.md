@@ -32,6 +32,8 @@ Compact index of RustEE changes, newest first. Scan [Breaking Changes](#breaking
 
 | Date | Crates | Summary | Migration / Details |
 |---|---|---|---|
+| 2026-12-29 | gpu | Fake execution logs include opaque library calls | Add a `FakeOp::LibraryCall` arm to exhaustive matches. [Details](docs/changelog/2026-12.md#step-opaque-library-calls-on-the-fake-gpu-euhedral-gpu-2026-12-29) |
+| 2026-12-29 | io | Configure broadcast and address reuse on UDP bind | Add both fields to exhaustive `UdpSocketOptions` literals or use struct update syntax. [Details](docs/changelog/2026-12.md#configure-broadcast-and-address-reuse-on-udp-bind-euhedral-io-2026-12-29) |
 | 2026-12-29 | gpu, graph | CUDA owned stream handles are query-only | Use the owner for submission or create shared lanes with `open_shared_lanes`. [Details](docs/changelog/2026-12.md#cuda-owned-stream-handles-are-query-only-euhedral-gpu-euhedral-graph-2026-12-29) |
 | 2026-12-29 | memory | Widen planner owner generations to 64 bits | Use `u64` for `OwnerId::generation`. Store the slot and generation separately if previously packed into a `u64`. [Details](docs/changelog/2026-12.md#widen-planner-owner-generations-euhedral-memory-2026-12-29) |
 | 2026-12-21 | data-structures | Require stable compact pointer borrows and conversions | Preserve pointer storage and ownership during shared access. Ensure conversions return normally on valid inputs. [Details](docs/changelog/2026-12.md#require-stable-compactpointer-borrows-and-conversions-euhedral-data-structures-2026-12-21) |
@@ -147,6 +149,14 @@ Compact index of RustEE changes, newest first. Scan [Breaking Changes](#breaking
 
 | Date | Crates | Label | Upgrade Impact | Summary | Details |
 |---|---|---|---|---|---|
+| 2026-12-29 | media | `behavior` | Behavior | Copy encoded bitstreams directly into caller-owned storage | [Details](docs/changelog/2026-12.md#copy-encoded-bitstreams-directly-into-caller-owned-storage-euhedral-media-2026-12-29) |
+| 2026-12-29 | media | `api` | Additive | Android native-window video decoding | [Details](docs/changelog/2026-12.md#android-native-window-video-decoding-euhedral-media-2026-12-29) |
+| 2026-12-29 | gpu | `breaking` | Breaking | Queue opaque library operations and inspect their execution in the fake log | [Details](docs/changelog/2026-12.md#step-opaque-library-calls-on-the-fake-gpu-euhedral-gpu-2026-12-29) |
+| 2026-12-29 | media | `api` | Additive | Timed video presentation buffers | [Details](docs/changelog/2026-12.md#timed-video-presentation-buffers-euhedral-media-2026-12-29) |
+| 2026-12-29 | core | `perf` | None | Reuse upstream queue chunks during worker rotation | [Details](docs/changelog/2026-12.md#reuse-upstream-queue-chunks-during-worker-rotation-euhedral-core-2026-12-29) |
+| 2026-12-29 | io | `breaking` | Breaking | Configure broadcast and address reuse on UDP bind | [Details](docs/changelog/2026-12.md#configure-broadcast-and-address-reuse-on-udp-bind-euhedral-io-2026-12-29) |
+| 2026-12-29 | hardware-utils | `fix` | Behavior | Stop retrying denied Android hardware metrics | [Details](docs/changelog/2026-12.md#stop-retrying-denied-android-hardware-metrics-euhedral-hardware-utils-2026-12-29) |
+| 2026-12-29 | gpu | `api` | Additive | Observe fake stream quiesce calls before resource release | [Details](docs/changelog/2026-12.md#observe-fake-stream-quiesce-calls-euhedral-gpu-2026-12-29) |
 | 2026-12-29 | gpu, graph | `breaking` | Breaking | CUDA owned stream handles support queries, and shared lanes handle multi-worker submission | [Details](docs/changelog/2026-12.md#cuda-owned-stream-handles-are-query-only-euhedral-gpu-euhedral-graph-2026-12-29) |
 | 2026-12-29 | media | `fix` | Behavior | NVENC keeps accepted inputs mapped through bitstream lock or synchronous end of stream | [Details](docs/changelog/2026-12.md#nvenc-retains-input-mappings-until-cleanup-is-safe-euhedral-media-2026-12-29) |
 | 2026-12-29 | media | `fix` | Behavior | NVENC holds one additional initialized session until the last encoder or locker finishes | [Details](docs/changelog/2026-12.md#preserve-an-initialized-nvenc-session-while-encoders-overlap-euhedral-media-2026-12-29) |

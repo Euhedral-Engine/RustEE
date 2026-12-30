@@ -19,6 +19,7 @@ use std::collections::VecDeque;
 use std::fmt::Display;
 #[cfg(feature = "nvdec")]
 use std::ops::Range;
+use std::panic::{AssertUnwindSafe, catch_unwind, panic_any};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -3106,4 +3107,135 @@ fn nvdec_reports_a_further_picture_of_a_packet_once_as_corrupt_under_its_pts() {
             "{codec:?}: the doubled packet must be larger than the small slice size"
         );
     }
+}
+
+#[test]
+fn borrowed_nvenc_bitstream_releases_buffer_after_callback_unwinds() {
+    let Some(gpu) = open_gpu() else { return };
+    let lanes = open_shared_lanes(&gpu, &[("nvenc-borrowed-lock", StreamOptions::default())])
+        .expect("open shared CUDA lane");
+    let Some(mut encoder) = open_test_nvenc(&gpu, &lanes.pool) else {
+        return;
+    };
+    encoder
+        .configure(&encode_config_test(VideoCodec::H264, 2))
+        .unwrap();
+    let locker = encoder.locker();
+    submit_immediate_input(&mut encoder, 0, 21);
+    let unwind = catch_unwind(AssertUnwindSafe(|| {
+        locker.with_locked_bitstream(0, &mut |bytes| {
+            assert!(has_annex_b_start_code(bytes));
+            assert_eq!(
+                locker.with_locked_bitstream(0, &mut |_| panic!("relocked active buffer")),
+                Err(MediaError::Busy),
+            );
+            let meta = EncodeMeta {
+                tag: 23,
+                pts: Timestamp(43_000),
+                force_idr: false,
+            };
+            let (input, error) = encoder.submit(immediate_host_input(), meta, 0).unwrap_err();
+            assert_eq!(error, MediaError::Busy);
+            assert_eq!(
+                encoder.submit(input, meta, 1).unwrap(),
+                EncodeStatus::Queued
+            );
+            panic_any("bitstream receiver panicked");
+        })
+    }))
+    .expect_err("the bitstream receiver should unwind");
+    assert_eq!(
+        unwind.downcast_ref::<&str>(),
+        Some(&"bitstream receiver panicked")
+    );
+    let mut consumed = Vec::new();
+    assert_eq!(encoder.poll_input_consumed(&mut consumed), 1);
+    assert_eq!(consumed[0].0, 21);
+
+    locker
+        .with_locked_bitstream(1, &mut |bytes| {
+            assert!(has_annex_b_start_code(bytes));
+        })
+        .unwrap();
+    submit_immediate_input(&mut encoder, 0, 22);
+    let mut destination = [0; 64 * 1024];
+    let mut received = 0;
+    let locked = locker
+        .with_locked_bitstream(0, &mut |bytes| {
+            received = bytes.len();
+            destination[..received].copy_from_slice(bytes);
+        })
+        .expect("lock the reused NVENC buffer");
+
+    assert!(has_annex_b_start_code(&destination[..received]));
+    assert_eq!(locked.pts, Timestamp(42_000));
+    assert!(locked.idr);
+    assert_eq!(encoder.driver_stats().unlock_bitstream.count, 3);
+    assert_eq!(encoder.poll_input_consumed(&mut consumed), 2);
+}
+
+#[test]
+fn a_delayed_bitstream_rejects_same_index_reentry_until_unlock() {
+    let Some(gpu) = open_gpu() else { return };
+    let lanes = open_shared_lanes(
+        &gpu,
+        &[("nvenc-borrowed-delayed", StreamOptions::default())],
+    )
+    .expect("open shared CUDA lane");
+    let Some(mut encoder) = open_test_nvenc(&gpu, &lanes.pool) else {
+        return;
+    };
+    encoder
+        .configure(&EncodeConfig {
+            b_frames: 2,
+            ..encode_config_test(VideoCodec::H264, 4)
+        })
+        .expect("configure delayed NVENC output");
+    let meta = EncodeMeta {
+        tag: 1,
+        pts: Timestamp(123),
+        force_idr: true,
+    };
+    encoder.submit(immediate_host_input(), meta, 0).unwrap();
+    let next = EncodeMeta {
+        tag: 2,
+        pts: Timestamp(456),
+        force_idr: false,
+    };
+    let (input, error) = encoder.submit(immediate_host_input(), next, 0).unwrap_err();
+    assert_eq!(error, MediaError::Busy);
+    encoder.submit(input, next, 1).unwrap();
+    encoder.drain().unwrap();
+
+    let locker = encoder.locker();
+    let frame = locker
+        .with_locked_bitstream(0, &mut |bytes| {
+            assert!(has_annex_b_start_code(bytes));
+            assert_eq!(
+                locker.with_locked_bitstream(0, &mut |_| panic!("relocked delayed output")),
+                Err(MediaError::Busy),
+            );
+            let (_, error) = encoder.submit(immediate_host_input(), meta, 0).unwrap_err();
+            assert_eq!(error, MediaError::Busy);
+        })
+        .unwrap();
+
+    assert_eq!(frame.pts, meta.pts);
+    encoder.frame_locked(frame.pts);
+    let sibling = locker
+        .with_locked_bitstream(1, &mut |bytes| {
+            assert!(has_annex_b_start_code(bytes));
+        })
+        .unwrap();
+    assert_eq!(sibling.pts, next.pts);
+    encoder.frame_locked(sibling.pts);
+    assert_eq!(encoder.driver_stats().unlock_bitstream.count, 2);
+    encoder.flush().unwrap();
+    encoder.submit(immediate_host_input(), meta, 0).unwrap();
+    let (input, error) = encoder.submit(immediate_host_input(), next, 0).unwrap_err();
+    assert_eq!(error, MediaError::Busy);
+    encoder.flush().expect("discard the still-pending output");
+    encoder
+        .submit(input, next, 0)
+        .expect("reuse the flushed index");
 }

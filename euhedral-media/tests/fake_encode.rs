@@ -13,12 +13,13 @@ use euhedral_core::impls::DefaultExecutor;
 use euhedral_graph::Clock;
 use euhedral_graph::testing::StepClock;
 use euhedral_media::fake::{FakeVideoEncoder, FakeVideoEncoderConfig};
+use euhedral_media::lock_runner::FailedLockDisposition;
 use euhedral_media::{
-    BitstreamLockRunner, ColorInfo, CompletionClock, CompletionClockConfig, EncodeConfig,
-    EncodeInput, EncodeMeta, EncodePreset, EncodeSession, EncodeStatus, EncodeTuning,
-    IntraRefreshConfig, KeyFrameLockRunner, LockOutcome, LockRequest, MediaBuf, MediaBufPool,
-    MediaError, MultiPassMode, PixelFormat, RateControl, Rational, SplitFrameMode, Timestamp,
-    VideoCodec, VideoEncoder,
+    BitstreamLockRunner, BitstreamLocker, ColorInfo, CompletionClock, CompletionClockConfig,
+    EncodeConfig, EncodeInput, EncodeMeta, EncodePreset, EncodeSession, EncodeStatus, EncodeTuning,
+    IntraRefreshConfig, KeyFrameLockRunner, LockOutcome, LockRequest, LockedFrame, MediaBuf,
+    MediaBufPool, MediaError, MultiPassMode, PixelFormat, RateControl, Rational, SplitFrameMode,
+    Timestamp, VideoCodec, VideoEncoder,
 };
 
 fn test_encode_config(buffers: usize) -> EncodeConfig {
@@ -1034,8 +1035,8 @@ fn encode_config_validates_intra_refresh_bounds_and_b_frames() {
 }
 
 /// Submits through `session` and returns the status; `pts` doubles as the tag's identity.
-fn submit_frame(
-    session: &mut EncodeSession<FakeVideoEncoder>,
+fn submit_frame<E: VideoEncoder>(
+    session: &mut EncodeSession<E>,
     tag: u64,
     pts: i64,
     idr: bool,
@@ -1055,16 +1056,16 @@ fn submit_frame(
 }
 
 /// Locks every queued frame in order and returns the outcomes after `on_lock_done`.
-fn lock_all(
-    session: &mut EncodeSession<FakeVideoEncoder>,
+fn lock_all<E: VideoEncoder>(
+    session: &mut EncodeSession<E>,
     now: std::time::Instant,
 ) -> Vec<LockOutcome> {
     lock_all_with(session, now, |_| {})
 }
 
 /// Like `lock_all`, letting `tamper` alter each outcome before the session sees it.
-fn lock_all_with(
-    session: &mut EncodeSession<FakeVideoEncoder>,
+fn lock_all_with<E: VideoEncoder>(
+    session: &mut EncodeSession<E>,
     now: std::time::Instant,
     mut tamper: impl FnMut(&mut LockOutcome),
 ) -> Vec<LockOutcome> {
@@ -1245,41 +1246,35 @@ fn reorder_session_with_group(
 }
 
 #[test]
-fn failed_lock_with_reordering_refuses_later_submits_and_keeps_the_buffer_out() {
+fn reordered_output_waits_for_an_explicit_retry_of_its_first_lock() {
     let (mut session, now) = reorder_session_with_group(6);
-    session
-        .encoder_mut()
-        .set_next_lock_error(MediaError::Corrupt("lock failed".into()));
+    let failure = MediaError::Corrupt("injected lock failure".into());
+    session.encoder_mut().set_next_lock_error(failure.clone());
     assert_eq!(
         submit_frame(&mut session, 4, 40, false, now),
         Ok(EncodeStatus::Queued)
     );
+    let mut outcomes = lock_all(&mut session, now);
+    assert_eq!(outcomes.len(), 1);
+    let failed = outcomes.remove(0);
+    assert!(matches!(failed.result, Err(ref error) if *error == failure));
+    assert_eq!(session.free_buffer_count(), 3);
+    assert!(session.next_lock_due().is_none());
+    assert!(lock_all(&mut session, now).is_empty());
+
+    assert!(session.retry_lock(failed.buffer_index));
+    assert!(!session.retry_lock(failed.buffer_index));
     let outcomes = lock_all(&mut session, now);
     assert_eq!(outcomes.len(), 3);
-    let failed: Vec<&LockOutcome> = outcomes.iter().filter(|o| o.result.is_err()).collect();
-    assert_eq!(failed.len(), 1);
-    // The failed buffer is not free, and no frame is reported under another frame's tag.
-    assert_eq!(session.free_buffer_count(), 5);
-    let mut seen: Vec<(u64, i64)> = outcomes
-        .iter()
-        .filter(|o| o.result.is_ok())
-        .map(|o| (o.tag, o.pts.0))
-        .collect();
-    seen.sort_unstable();
-    for (tag, pts) in seen {
-        assert_eq!(tag * 10, pts as u64, "pts {pts} reported under tag {tag}");
-    }
-    assert!(matches!(
-        submit_frame(&mut session, 5, 50, false, now),
-        Err(MediaError::Corrupt(_))
-    ));
-    assert_eq!(session.free_buffer_count(), 5);
-    session.flush().expect("flush");
-    assert_eq!(session.free_buffer_count(), 6);
     assert_eq!(
-        submit_frame(&mut session, 6, 60, true, now),
-        Ok(EncodeStatus::Queued)
+        session.encoder().locked_pts(),
+        &[Timestamp(10), Timestamp(40), Timestamp(20), Timestamp(30)]
     );
+    for outcome in outcomes {
+        assert!(outcome.result.is_ok());
+        assert_eq!(outcome.tag * 10, outcome.pts.0 as u64);
+    }
+    assert_eq!(session.free_buffer_count(), 6);
 }
 
 #[test]
@@ -1478,4 +1473,607 @@ fn encode_config_refuses_too_few_buffers_for_reordering() {
         ..test_encode_config(7)
     };
     assert_eq!(enough.validate(), Ok(()));
+}
+
+#[test]
+fn borrowed_bitstream_copies_into_caller_owned_storage() {
+    let mut encoder = FakeVideoEncoder::new(FakeVideoEncoderConfig::default());
+    encoder.configure(&test_encode_config(1)).unwrap();
+    let meta = EncodeMeta {
+        tag: 7,
+        pts: Timestamp(19),
+        force_idr: true,
+    };
+    encoder.submit(host_input(7), meta, 0).unwrap();
+
+    let mut destination = [0xff; 32];
+    let mut received = 0;
+    let frame = encoder
+        .locker()
+        .with_locked_bitstream(0, &mut |bytes| {
+            received = bytes.len();
+            destination[..received].copy_from_slice(bytes);
+        })
+        .unwrap();
+
+    assert_eq!(frame.pts, meta.pts);
+    assert!(frame.idr);
+    assert_eq!(received, 29);
+    assert_eq!(&destination[..5], &[0, 0, 0, 1, 0x65]);
+    assert_eq!(&destination[5..13], &meta.tag.to_le_bytes());
+    assert_eq!(&destination[13..21], &meta.pts.0.to_le_bytes());
+    assert_eq!(&destination[21..29], &[7; 8]);
+    assert_eq!(&destination[29..], &[0xff; 3]);
+}
+
+#[test]
+fn borrowed_bitstream_releases_frame_when_destination_is_too_small() {
+    let mut encoder = FakeVideoEncoder::new(FakeVideoEncoderConfig::default());
+    encoder.configure(&test_encode_config(1)).unwrap();
+    let meta = EncodeMeta {
+        tag: 7,
+        pts: Timestamp(19),
+        force_idr: true,
+    };
+    encoder.submit(host_input(7), meta, 0).unwrap();
+
+    let mut destination = [0xff; 4];
+    let mut required = 0;
+    let locker = encoder.locker();
+    locker
+        .with_locked_bitstream(0, &mut |bytes| {
+            required = bytes.len();
+            if let Some(space) = destination.get_mut(..required) {
+                space.copy_from_slice(bytes);
+            }
+        })
+        .unwrap();
+
+    assert!(required > destination.len());
+    assert_eq!(destination, [0xff; 4]);
+    assert!(
+        locker
+            .with_locked_bitstream(0, &mut |_| panic!("the frame has been consumed"))
+            .is_err()
+    );
+
+    let error = MediaError::DeviceLost("injected bitstream lock failure".into());
+    encoder.set_next_lock_error(error.clone());
+    encoder.submit(host_input(7), meta, 0).unwrap();
+    assert_eq!(
+        locker.with_locked_bitstream(0, &mut |_| panic!("the frame failed to lock")),
+        Err(error),
+    );
+}
+
+#[test]
+fn borrowed_bitstream_is_optional_for_legacy_lockers() {
+    struct LegacyLocker;
+
+    impl BitstreamLocker for LegacyLocker {
+        fn lock_bitstream(
+            &self,
+            _buffer_index: usize,
+            _out: &mut Vec<u8>,
+        ) -> Result<LockedFrame, MediaError> {
+            panic!("the default must not lock the buffer")
+        }
+    }
+
+    let locker: &dyn BitstreamLocker = &LegacyLocker;
+    assert!(matches!(
+        locker.with_locked_bitstream(0, &mut |_| panic!("the default must not call the receiver")),
+        Err(MediaError::Unsupported(_)),
+    ));
+}
+
+#[test]
+fn failed_bitstream_lock_keeps_frame_available_for_retry() {
+    let mut encoder = FakeVideoEncoder::new(FakeVideoEncoderConfig::default());
+    encoder.configure(&test_encode_config(1)).unwrap();
+    let meta = EncodeMeta {
+        tag: 7,
+        pts: Timestamp(19),
+        force_idr: true,
+    };
+    let locker = encoder.locker();
+    let error = MediaError::DeviceLost("injected bitstream lock failure".into());
+    let mut output = vec![0xff];
+
+    encoder.set_next_lock_error(error.clone());
+    encoder.submit(host_input(7), meta, 0).unwrap();
+    assert_eq!(locker.lock_bitstream(0, &mut output), Err(error.clone()));
+    assert_eq!(output, [0xff]);
+    let frame = locker
+        .with_locked_bitstream(0, &mut |bytes| {
+            assert_eq!(&bytes[21..], &[7; 8]);
+        })
+        .unwrap();
+    assert_eq!(frame.pts, meta.pts);
+
+    encoder.set_next_lock_error(error.clone());
+    encoder.submit(host_input(8), meta, 0).unwrap();
+    assert_eq!(
+        locker.with_locked_bitstream(0, &mut |_| panic!("a failed lock delivers no bytes")),
+        Err(error),
+    );
+    assert_eq!(locker.lock_bitstream(0, &mut output).unwrap().pts, meta.pts);
+    assert_eq!(&output[21..], &[8; 8]);
+}
+
+#[test]
+fn flushing_discards_pending_frames_and_their_lock_errors() {
+    let mut encoder = FakeVideoEncoder::new(FakeVideoEncoderConfig::default());
+    encoder.configure(&test_encode_config(1)).unwrap();
+    let locker = encoder.locker();
+    let meta = EncodeMeta {
+        tag: 7,
+        pts: Timestamp(19),
+        force_idr: true,
+    };
+    let error = MediaError::DeviceLost("injected bitstream lock failure".into());
+    let mut output = Vec::new();
+
+    for fail_before_flush in [true, false] {
+        assert!(matches!(
+            locker.lock_bitstream(0, &mut output),
+            Err(MediaError::InvalidConfig(_)),
+        ));
+        encoder.set_next_lock_error(error.clone());
+        encoder.submit(host_input(7), meta, 0).unwrap();
+        if fail_before_flush {
+            assert_eq!(locker.lock_bitstream(0, &mut output), Err(error.clone()));
+        }
+
+        encoder.flush().unwrap();
+        assert!(matches!(
+            locker.lock_bitstream(0, &mut output),
+            Err(MediaError::InvalidConfig(_)),
+        ));
+        encoder.submit(host_input(8), meta, 0).unwrap();
+        locker.lock_bitstream(0, &mut output).unwrap();
+        assert_eq!(&output[21..], &[8; 8]);
+    }
+}
+
+#[test]
+fn a_retryable_lock_keeps_the_only_buffer_until_retry_or_flush() {
+    let (mut session, now) = reorder_session(0, 0, 1);
+    let failure = MediaError::Corrupt("injected lock failure".into());
+
+    for tag in [1, 2] {
+        session.encoder_mut().set_next_lock_error(failure.clone());
+        submit_frame(&mut session, tag, 19, true, now).unwrap();
+        let failed = lock_all(&mut session, now).remove(0);
+        assert!(matches!(failed.result, Err(ref error) if *error == failure));
+        assert_eq!(session.free_buffer_count(), 0);
+        assert_eq!(
+            submit_frame(&mut session, 3, 20, true, now),
+            Err(MediaError::Busy)
+        );
+        assert!(lock_all(&mut session, now).is_empty());
+        assert!(session.next_lock_due().is_none());
+
+        if tag == 1 {
+            assert!(session.retry_lock(failed.buffer_index));
+            assert!(!session.retry_lock(failed.buffer_index));
+            session.on_lock_done(failed);
+            assert_eq!(session.free_buffer_count(), 0);
+            let retried = lock_all(&mut session, now).remove(0);
+            assert_eq!(retried.tag, tag);
+            assert!(retried.result.is_ok());
+        } else {
+            session.flush().unwrap();
+            session.on_lock_done(failed);
+            assert!(!session.retry_lock(0));
+            assert!(lock_all(&mut session, now).is_empty());
+        }
+        assert_eq!(session.free_buffer_count(), 1);
+    }
+}
+
+struct UnavailableLocker(Arc<dyn BitstreamLocker>, Arc<AtomicBool>);
+
+fn unavailable_test_error() -> MediaError {
+    MediaError::Driver {
+        call: "unlock test buffer",
+        code: 7,
+        message: "index is unavailable".into(),
+    }
+}
+
+impl BitstreamLocker for UnavailableLocker {
+    fn lock_bitstream(
+        &self,
+        buffer_index: usize,
+        out: &mut Vec<u8>,
+    ) -> Result<LockedFrame, MediaError> {
+        let locked = self.0.lock_bitstream(buffer_index, out)?;
+        if buffer_index == 0 {
+            self.1.store(true, Ordering::Release);
+            return Err(unavailable_test_error());
+        }
+        Ok(locked)
+    }
+
+    fn unavailable_error(&self, buffer_index: usize) -> Option<MediaError> {
+        (buffer_index == 0 && self.1.load(Ordering::Acquire)).then(unavailable_test_error)
+    }
+
+    fn failed_lock_disposition(
+        &self,
+        buffer_index: usize,
+        error: &MediaError,
+    ) -> FailedLockDisposition {
+        if matches!(
+            error,
+            MediaError::Driver {
+                call: "unlock test buffer",
+                ..
+            }
+        ) {
+            return FailedLockDisposition::Unavailable;
+        }
+        self.0.failed_lock_disposition(buffer_index, error)
+    }
+}
+
+struct UnavailableEncoder(FakeVideoEncoder, Arc<AtomicBool>);
+
+impl UnavailableEncoder {
+    fn new() -> Self {
+        Self(
+            FakeVideoEncoder::new(FakeVideoEncoderConfig::default()),
+            Arc::new(AtomicBool::new(false)),
+        )
+    }
+}
+
+impl VideoEncoder for UnavailableEncoder {
+    fn configure(&mut self, config: &EncodeConfig) -> Result<Vec<u8>, MediaError> {
+        let headers = self.0.configure(config)?;
+        self.1.store(false, Ordering::Release);
+        Ok(headers)
+    }
+
+    fn bitstream_buffer_count(&self) -> usize {
+        self.0.bitstream_buffer_count()
+    }
+
+    fn locker(&self) -> Arc<dyn BitstreamLocker> {
+        Arc::new(UnavailableLocker(self.0.locker(), Arc::clone(&self.1)))
+    }
+
+    fn submit(
+        &mut self,
+        input: EncodeInput,
+        meta: EncodeMeta,
+        buffer_index: usize,
+    ) -> Result<EncodeStatus, (EncodeInput, MediaError)> {
+        self.0.submit(input, meta, buffer_index)
+    }
+
+    fn reconfigure_bitrate(&mut self, rate_control: RateControl) -> Result<(), MediaError> {
+        self.0.reconfigure_bitrate(rate_control)
+    }
+
+    fn drain(&mut self) -> Result<(), MediaError> {
+        self.0.drain()
+    }
+
+    fn flush(&mut self) -> Result<(), MediaError> {
+        self.0.flush()
+    }
+
+    fn frame_locked(&mut self, pts: Timestamp) {
+        self.0.frame_locked(pts);
+    }
+}
+
+#[test]
+fn a_failed_unlock_excludes_only_its_index_until_encoder_replacement() {
+    let now = Clock::stepped(StepClock::new()).now();
+    let mut session = EncodeSession::new(
+        UnavailableEncoder::new(),
+        Arc::new(MediaBufPool::new(2, 128).unwrap()),
+        CompletionClock::new(CompletionClockConfig::default()).unwrap(),
+        CompletionClock::new(CompletionClockConfig::default()).unwrap(),
+    );
+
+    for buffers in [2, 1] {
+        let config = test_encode_config(buffers);
+        session.configure(&config).unwrap();
+        submit_frame(&mut session, 1, 10, true, now).unwrap();
+        let failed = lock_all(&mut session, now).remove(0);
+        let error = failed.result.unwrap_err();
+        assert!(matches!(error, MediaError::Driver { .. }));
+        assert_eq!(session.free_buffer_count(), buffers - 1);
+        assert!(!session.retry_lock(0));
+        session.flush().unwrap();
+        assert_eq!(session.free_buffer_count(), buffers - 1);
+        if buffers == 2 {
+            submit_frame(&mut session, 2, 20, true, now).unwrap();
+            assert_eq!(
+                submit_frame(&mut session, 3, 30, false, now),
+                Err(MediaError::Busy)
+            );
+            let outcome = lock_all(&mut session, now).remove(0);
+            assert_eq!(outcome.buffer_index, 1);
+            assert!(outcome.result.is_ok());
+        } else {
+            assert_eq!(submit_frame(&mut session, 2, 20, true, now), Err(error));
+        }
+    }
+    session.configure(&test_encode_config(1)).unwrap();
+    assert_eq!(session.free_buffer_count(), 1);
+}
+
+#[test]
+fn configure_waits_for_an_outstanding_completion_even_after_flush() {
+    let (mut session, now) = reorder_session(0, 0, 1);
+    let replacement = test_encode_config(2);
+
+    for flush_first in [false, true] {
+        submit_frame(&mut session, 7, 20, true, now).unwrap();
+        let original_locker = session.encoder().locker();
+        let runner = RecordingRunner::new(true);
+        let outcomes = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&outcomes);
+        assert!(
+            session.pump_locks(session.next_lock_due().unwrap(), &runner, move |outcome| {
+                sink.lock().unwrap().push(outcome);
+            })
+        );
+        assert!(runner.run_pending());
+        let outcome = outcomes.lock().unwrap().remove(0);
+        assert_eq!((outcome.buffer_index, outcome.tag), (0, 7));
+
+        if flush_first {
+            session.flush().unwrap();
+        }
+        assert_eq!(session.configure(&replacement), Err(MediaError::Busy));
+        assert!(Arc::ptr_eq(&original_locker, &session.encoder().locker()));
+        assert_eq!(session.free_buffer_count(), 0);
+        assert!(session.on_lock_done(outcome).result.is_ok());
+        assert_eq!(session.free_buffer_count(), 1);
+    }
+
+    session.configure(&replacement).unwrap();
+    assert_eq!(session.free_buffer_count(), 2);
+    submit_frame(&mut session, 7, 20, true, now).unwrap();
+    let outcome = lock_all(&mut session, now).remove(0);
+    assert_eq!((outcome.buffer_index, outcome.tag), (0, 7));
+    assert!(outcome.result.is_ok());
+}
+
+#[test]
+fn canceling_a_staged_lock_keeps_its_frame_available_for_retry() {
+    let (mut session, now) = reorder_session(0, 0, 1);
+    submit_frame(&mut session, 1, 10, true, now).unwrap();
+    let runner = KeyFrameLockRunner::new(7);
+    let outcomes = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&outcomes);
+    assert!(
+        session.pump_locks(session.next_lock_due().unwrap(), &*runner, move |outcome| {
+            sink.lock().unwrap().push(outcome);
+        })
+    );
+    runner.complete();
+
+    let canceled = session.on_lock_done(outcomes.lock().unwrap().remove(0));
+    assert!(matches!(canceled.result, Err(MediaError::DeviceLost(_))));
+    assert_eq!(session.free_buffer_count(), 0);
+    assert!(session.retry_lock(canceled.buffer_index));
+    let retried = lock_all(&mut session, now).remove(0);
+    assert!(retried.result.is_ok());
+    assert_eq!(session.free_buffer_count(), 1);
+}
+
+#[test]
+fn insufficient_surviving_capacity_refuses_submits_but_allows_drain() {
+    let now = Clock::stepped(StepClock::new()).now();
+    let mut session = EncodeSession::new(
+        UnavailableEncoder::new(),
+        Arc::new(MediaBufPool::new(2, 128).unwrap()),
+        CompletionClock::new(CompletionClockConfig::default()).unwrap(),
+        CompletionClock::new(CompletionClockConfig::default()).unwrap(),
+    );
+
+    for (b_frames, extra_output_delay) in [(0, 1), (1, 0)] {
+        session
+            .configure(&EncodeConfig {
+                b_frames,
+                extra_output_delay,
+                ..test_encode_config(2)
+            })
+            .unwrap();
+        submit_frame(&mut session, 1, 10, true, now).unwrap();
+        submit_frame(&mut session, 2, 20, false, now).unwrap();
+        let failure = lock_all(&mut session, now).remove(0);
+        assert_eq!(failure.buffer_index, 0);
+        let terminal = failure.result.unwrap_err();
+        assert!(matches!(terminal, MediaError::Driver { .. }));
+
+        assert_eq!(session.free_buffer_count(), 0);
+        assert!(session.next_lock_due().is_none());
+        assert_eq!(
+            submit_frame(&mut session, 3, 30, true, now),
+            Err(terminal.clone())
+        );
+
+        session.drain(now).unwrap();
+        let residual = lock_all(&mut session, now).remove(0);
+        assert_eq!(
+            (residual.buffer_index, residual.tag, residual.pts),
+            (1, 2, Timestamp(20))
+        );
+        assert!(residual.result.is_ok());
+
+        session.flush().unwrap();
+        assert_eq!(session.free_buffer_count(), 1);
+        assert_eq!(submit_frame(&mut session, 3, 30, true, now), Err(terminal));
+    }
+    session.configure(&test_encode_config(2)).unwrap();
+    assert_eq!(session.free_buffer_count(), 2);
+    assert!(submit_frame(&mut session, 3, 30, true, now).is_ok());
+}
+
+#[test]
+fn flushing_or_reconfiguring_recovers_a_discarded_lock_without_delivering_it() {
+    let (mut session, now) = reorder_session(0, 0, 1);
+    let config = test_encode_config(1);
+    let receiver = CaptureReceiver::new();
+    let runner = KeyFrameLockRunner::new(7);
+    Arc::clone(&runner).add_downstream(receiver.clone());
+
+    for flush_first in [false, true] {
+        submit_frame(&mut session, 7, 20, true, now).unwrap();
+        let due = session.next_lock_due().unwrap();
+        let refusing = RecordingRunner::new(false);
+        assert!(!session.pump_locks(due, &refusing, |_| panic!("refused callback ran")));
+        assert_eq!(session.pending_lock_count(), 1);
+        assert!(session.pump_locks(due, &*runner, |_| panic!("discarded callback ran")));
+        runner.request(1);
+        let frame = receiver.pop_frame().unwrap();
+        assert_eq!(session.configure(&config), Err(MediaError::Busy));
+        drop(frame);
+        assert!(runner.is_idle());
+        assert_eq!(session.free_buffer_count(), 0);
+
+        if flush_first {
+            session.flush().unwrap();
+        } else {
+            session.configure(&config).unwrap();
+        }
+        assert_eq!(session.free_buffer_count(), 1);
+        submit_frame(&mut session, 7, 20, true, now).unwrap();
+        let outcome = lock_all(&mut session, now).remove(0);
+        assert_eq!((outcome.buffer_index, outcome.tag), (0, 7));
+        assert!(outcome.result.is_ok());
+    }
+}
+
+#[test]
+fn a_panicking_locker_delivers_an_error_through_core_finalization() {
+    struct PanickingLocker;
+
+    impl BitstreamLocker for PanickingLocker {
+        fn lock_bitstream(
+            &self,
+            _buffer_index: usize,
+            _out: &mut Vec<u8>,
+        ) -> Result<LockedFrame, MediaError> {
+            panic!("testing a third-party locker panic")
+        }
+    }
+
+    let now = Clock::stepped(StepClock::new()).now();
+    let receiver = CaptureReceiver::new();
+    let runner = KeyFrameLockRunner::new(7);
+    Arc::clone(&runner).add_downstream(receiver.clone());
+    let outcomes = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&outcomes);
+    runner
+        .try_submit(LockRequest {
+            tag: 17,
+            pts: Timestamp(19),
+            buffer_index: 0,
+            idr: true,
+            due_at: now,
+            locker: Arc::new(PanickingLocker),
+            buf_pool: Arc::new(MediaBufPool::new(1, 128).unwrap()),
+            on_done: Box::new(move |outcome| sink.lock().unwrap().push(outcome)),
+        })
+        .unwrap();
+    runner.request(1);
+    DefaultExecutor::new().run(receiver.pop_frame().unwrap());
+
+    assert!(runner.is_idle());
+    let outcomes = outcomes.lock().unwrap();
+    assert_eq!(outcomes.len(), 1);
+    assert_eq!((outcomes[0].buffer_index, outcomes[0].tag), (0, 17));
+    assert!(matches!(outcomes[0].result, Err(MediaError::DeviceLost(_))));
+}
+
+#[test]
+fn flushing_an_abandoned_failed_unlock_keeps_its_index_unavailable() {
+    let now = Clock::stepped(StepClock::new()).now();
+    let mut session = EncodeSession::new(
+        UnavailableEncoder::new(),
+        Arc::new(MediaBufPool::new(1, 128).unwrap()),
+        CompletionClock::new(CompletionClockConfig::default()).unwrap(),
+        CompletionClock::new(CompletionClockConfig::default()).unwrap(),
+    );
+    session.configure(&test_encode_config(1)).unwrap();
+    submit_frame(&mut session, 7, 20, true, now).unwrap();
+    let runner = RecordingRunner::new(true);
+    assert!(
+        session.pump_locks(session.next_lock_due().unwrap(), &runner, |_| {
+            panic!("abandoned error callback ran")
+        })
+    );
+
+    let request = runner.pending.lock().unwrap().take().unwrap();
+    assert_eq!(
+        request
+            .locker
+            .lock_bitstream(request.buffer_index, &mut Vec::new()),
+        Err(unavailable_test_error()),
+    );
+    drop(request);
+
+    session.flush().unwrap();
+    assert_eq!(session.free_buffer_count(), 0);
+    assert_eq!(
+        submit_frame(&mut session, 7, 20, true, now),
+        Err(unavailable_test_error())
+    );
+    session.configure(&test_encode_config(1)).unwrap();
+    assert_eq!(session.free_buffer_count(), 1);
+}
+
+#[test]
+fn a_late_unlock_failure_keeps_drain_refused_after_an_unconfirmed_flush() {
+    let now = Clock::stepped(StepClock::new()).now();
+    let mut session = EncodeSession::new(
+        UnavailableEncoder::new(),
+        Arc::new(MediaBufPool::new(2, 128).unwrap()),
+        CompletionClock::new(CompletionClockConfig::default()).unwrap(),
+        CompletionClock::new(CompletionClockConfig::default()).unwrap(),
+    );
+    session
+        .configure(&EncodeConfig {
+            b_frames: 1,
+            ..test_encode_config(2)
+        })
+        .unwrap();
+    submit_frame(&mut session, 1, 10, true, now).unwrap();
+    submit_frame(&mut session, 2, 20, false, now).unwrap();
+
+    let runner = RecordingRunner::new(true);
+    let outcomes = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&outcomes);
+    assert!(
+        session.pump_locks(session.next_lock_due().unwrap(), &runner, move |outcome| {
+            sink.lock().unwrap().push(outcome);
+        })
+    );
+    assert!(runner.run_pending());
+    let outcome = outcomes.lock().unwrap().remove(0);
+    assert_eq!(outcome.buffer_index, 0);
+    assert_eq!(
+        outcome.result.as_ref().unwrap_err(),
+        &unavailable_test_error()
+    );
+
+    session.encoder_mut().0.fail_next_flush();
+    assert!(session.flush().is_err());
+    session.on_lock_done(outcome);
+    assert!(matches!(session.drain(now), Err(MediaError::Corrupt(_))));
+    assert_eq!(session.retained_buffer_count(), 1);
+    assert!(session.next_lock_due().is_none());
+
+    session.flush().unwrap();
+    assert_eq!(session.retained_buffer_count(), 0);
+    assert!(session.drain(now).is_ok());
 }

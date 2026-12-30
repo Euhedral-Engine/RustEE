@@ -894,6 +894,9 @@ impl NvencEncoder {
         staging: Option<usize>,
     ) {
         self.frame_seq += 1;
+        session.bitstreams[buffer_index]
+            .output_pending
+            .store(true, Ordering::Release);
         if let Some(input) = session.immediate_inputs.get(buffer_index) {
             input.submitted.store(self.frame_seq, Ordering::Release);
         }
@@ -989,7 +992,7 @@ impl NvencEncoder {
             frame_idx,
             input_time_stamp: meta.pts.0 as u64,
             input_buffer: map.mapped_resource,
-            output_bitstream: session.bitstreams[buffer_index],
+            output_bitstream: session.bitstreams[buffer_index].handle,
             buffer_fmt: session.nvenc_buffer_fmt,
             picture_struct: NV_ENC_PIC_STRUCT_FRAME,
             ..NvencPicParams::default()
@@ -1147,7 +1150,7 @@ impl VideoEncoder for NvencEncoder {
         if self.eos_pending_cleanup {
             return Err((input, MediaError::EndOfStream));
         }
-        if buffer_index >= session.bitstreams.len() {
+        let Some(buffer) = session.bitstreams.get(buffer_index) else {
             return Err((
                 input,
                 MediaError::InvalidConfig(format!(
@@ -1155,14 +1158,11 @@ impl VideoEncoder for NvencEncoder {
                     session.bitstreams.len()
                 )),
             ));
-        }
-
-        if let Some(input_state) = session.immediate_inputs.get(buffer_index)
-            && input_state.locked.load(Ordering::Acquire)
-                != input_state.submitted.load(Ordering::Relaxed)
-        {
-            return Err((input, MediaError::Busy));
-        }
+        };
+        let _use_claim = match buffer.try_submit(buffer_index) {
+            Ok(claim) => claim,
+            Err(error) => return Err((input, error)),
+        };
 
         if !session.immediate_inputs.is_empty()
             && let Err(err) = self.retire_inputs(false)
@@ -1508,6 +1508,9 @@ impl VideoEncoder for NvencEncoder {
         self.host_staging_error = None;
         self.host_staging_markers.fill(None);
         if let Some(session) = &self.session {
+            for buffer in &session.bitstreams {
+                buffer.discard_pending_output();
+            }
             for input in &session.immediate_inputs {
                 let submitted = input.submitted.load(Ordering::Relaxed);
                 input.locked.store(submitted, Ordering::Release);

@@ -11,11 +11,11 @@ use std::fmt;
 use std::mem::ManuallyDrop;
 use std::ptr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::time::Instant;
 
 use euhedral_data_structures::queues::{Multi, Producer};
-use euhedral_data_structures::sync::{HotScope, LifecycleMutex};
+use euhedral_data_structures::sync::{ClaimCell, ClaimGuard, HotScope, LifecycleMutex};
 use euhedral_gpu::cuda::{CudaGpu, CudaQueue, is_fault};
 use euhedral_gpu::{Gpu, Lane, LaneStream};
 use euhedral_graph::LanePool;
@@ -25,7 +25,7 @@ use euhedral_memory::cuda::{CuStream, CudaError, PinnedHost, PitchedAllocation};
 
 use crate::encode::{EncodeConfig, EncodePreset, EncodeTuning, MultiPassMode, RateControl};
 use crate::error::MediaError;
-use crate::lock_runner::{BitstreamLocker, LockedFrame};
+use crate::lock_runner::{BitstreamLocker, FailedLockDisposition, LockedFrame};
 use crate::stats::duration_to_ns;
 use crate::surface::SurfaceLayout;
 use crate::types::{PixelFormat, Timestamp, VideoCodec};
@@ -35,23 +35,23 @@ use super::ffi::{
     NV_ENC_AV1_PROFILE_MAIN_GUID, NV_ENC_BIT_DEPTH_8, NV_ENC_BIT_DEPTH_10,
     NV_ENC_BUFFER_FORMAT_NV12, NV_ENC_CAPS_NUM_MAX_BFRAMES, NV_ENC_CAPS_SUPPORT_LOOKAHEAD,
     NV_ENC_CAPS_SUPPORT_YUV422_ENCODE, NV_ENC_CONFIG_VER, NV_ENC_CREATE_BITSTREAM_BUFFER_VER,
-    NV_ENC_DEVICE_TYPE_CUDA, NV_ENC_ERR_ENCODER_BUSY, NV_ENC_ERR_INVALID_PTR, NV_ENC_ERR_LOCK_BUSY,
-    NV_ENC_ERR_OUT_OF_MEMORY, NV_ENC_ERR_UNIMPLEMENTED, NV_ENC_ERR_UNSUPPORTED_DEVICE,
-    NV_ENC_ERR_UNSUPPORTED_PARAM, NV_ENC_H264_PROFILE_HIGH_422_GUID,
-    NV_ENC_H264_PROFILE_HIGH_444_GUID, NV_ENC_H264_PROFILE_HIGH_GUID,
-    NV_ENC_HEVC_PROFILE_FREXT_GUID, NV_ENC_HEVC_PROFILE_MAIN_GUID, NV_ENC_HEVC_PROFILE_MAIN10_GUID,
-    NV_ENC_INITIALIZE_PARAMS_VER, NV_ENC_INPUT_IMAGE, NV_ENC_INPUT_RESOURCE_TYPE_CUDADEVICEPTR,
-    NV_ENC_LOCK_BITSTREAM_VER, NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS_VER,
-    NV_ENC_PARAMS_FRAME_FIELD_MODE_FRAME, NV_ENC_PARAMS_RC_CBR, NV_ENC_PARAMS_RC_CONSTQP,
-    NV_ENC_PARAMS_RC_VBR, NV_ENC_PIC_FLAG_EOS, NV_ENC_PIC_PARAMS_VER, NV_ENC_PIC_TYPE_IDR,
-    NV_ENC_PRESET_CONFIG_VER, NV_ENC_RC_PARAMS_VER, NV_ENC_REGISTER_RESOURCE_VER,
-    NV_ENC_SEQUENCE_PARAM_PAYLOAD_VER, NV_ENC_SUCCESS, NV_ENC_VUI_VIDEO_FORMAT_UNSPECIFIED,
-    NVENC_INFINITE_GOPLENGTH, NVENCAPI_VERSION, NvencCapsParam, NvencConfigRaw,
-    NvencCreateBitstreamBuffer, NvencGuid, NvencInitializeParams, NvencLib, NvencLockBitstream,
-    NvencOpenEncodeSessionExParams, NvencPicParams, NvencPresetConfig, NvencQp, NvencRcParams,
-    NvencRegisterResource, NvencSequenceParamPayload, NvencStatus, NvencVuiParameters,
-    is_nvenc_device_fault, multipass_to_nvenc, preset_to_guid, split_frame_to_nvenc, status_name,
-    tuning_to_nvenc, validate_codec_pixel_format,
+    NV_ENC_DEVICE_TYPE_CUDA, NV_ENC_ERR_DEVICE_NOT_EXIST, NV_ENC_ERR_ENCODER_BUSY,
+    NV_ENC_ERR_INVALID_PTR, NV_ENC_ERR_LOCK_BUSY, NV_ENC_ERR_OUT_OF_MEMORY,
+    NV_ENC_ERR_UNIMPLEMENTED, NV_ENC_ERR_UNSUPPORTED_DEVICE, NV_ENC_ERR_UNSUPPORTED_PARAM,
+    NV_ENC_H264_PROFILE_HIGH_422_GUID, NV_ENC_H264_PROFILE_HIGH_444_GUID,
+    NV_ENC_H264_PROFILE_HIGH_GUID, NV_ENC_HEVC_PROFILE_FREXT_GUID, NV_ENC_HEVC_PROFILE_MAIN_GUID,
+    NV_ENC_HEVC_PROFILE_MAIN10_GUID, NV_ENC_INITIALIZE_PARAMS_VER, NV_ENC_INPUT_IMAGE,
+    NV_ENC_INPUT_RESOURCE_TYPE_CUDADEVICEPTR, NV_ENC_LOCK_BITSTREAM_VER,
+    NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS_VER, NV_ENC_PARAMS_FRAME_FIELD_MODE_FRAME,
+    NV_ENC_PARAMS_RC_CBR, NV_ENC_PARAMS_RC_CONSTQP, NV_ENC_PARAMS_RC_VBR, NV_ENC_PIC_FLAG_EOS,
+    NV_ENC_PIC_PARAMS_VER, NV_ENC_PIC_TYPE_IDR, NV_ENC_PRESET_CONFIG_VER, NV_ENC_RC_PARAMS_VER,
+    NV_ENC_REGISTER_RESOURCE_VER, NV_ENC_SEQUENCE_PARAM_PAYLOAD_VER, NV_ENC_SUCCESS,
+    NV_ENC_VUI_VIDEO_FORMAT_UNSPECIFIED, NVENC_INFINITE_GOPLENGTH, NVENCAPI_VERSION,
+    NvencCapsParam, NvencConfigRaw, NvencCreateBitstreamBuffer, NvencGuid, NvencInitializeParams,
+    NvencLib, NvencLockBitstream, NvencOpenEncodeSessionExParams, NvencPicParams,
+    NvencPresetConfig, NvencQp, NvencRcParams, NvencRegisterResource, NvencSequenceParamPayload,
+    NvencStatus, NvencVuiParameters, is_nvenc_device_fault, multipass_to_nvenc, preset_to_guid,
+    split_frame_to_nvenc, status_name, tuning_to_nvenc, validate_codec_pixel_format,
 };
 
 const SEQUENCE_PARAM_BUFFER_BYTES: usize = 4096;
@@ -303,6 +303,72 @@ struct RetiredResources {
     mappings: Vec<*mut c_void>,
 }
 
+pub(crate) struct BitstreamBuffer {
+    pub(crate) handle: *mut c_void,
+    use_claim: ClaimCell<()>,
+    unlock_failure: AtomicI32,
+    pub(crate) output_pending: AtomicBool,
+}
+
+impl BitstreamBuffer {
+    fn new(handle: *mut c_void) -> Self {
+        Self {
+            handle,
+            use_claim: ClaimCell::new(()),
+            unlock_failure: AtomicI32::new(NV_ENC_SUCCESS),
+            output_pending: AtomicBool::new(false),
+        }
+    }
+
+    fn record_unlock_failure(&self, status: NvencStatus) {
+        self.unlock_failure.store(status, Ordering::Release);
+    }
+
+    pub(crate) fn discard_pending_output(&self) {
+        self.output_pending.store(false, Ordering::Release);
+    }
+
+    fn failed_lock_disposition(&self) -> FailedLockDisposition {
+        if self.unlock_failure.load(Ordering::Acquire) != NV_ENC_SUCCESS {
+            return FailedLockDisposition::Unavailable;
+        }
+        if self.output_pending.load(Ordering::Acquire) {
+            return FailedLockDisposition::Retry;
+        }
+        FailedLockDisposition::Released
+    }
+
+    pub(crate) fn try_use(&self, buffer_index: usize) -> Result<ClaimGuard<'_, ()>, MediaError> {
+        let claim = self.use_claim.try_claim();
+        if let Some(error) = self.unlock_error(buffer_index) {
+            return Err(error);
+        }
+        claim.ok_or(MediaError::Busy)
+    }
+
+    pub(crate) fn try_submit(&self, buffer_index: usize) -> Result<ClaimGuard<'_, ()>, MediaError> {
+        let claim = self.try_use(buffer_index)?;
+        if self.output_pending.load(Ordering::Acquire) {
+            return Err(MediaError::Busy);
+        }
+        Ok(claim)
+    }
+
+    fn unlock_error(&self, buffer_index: usize) -> Option<MediaError> {
+        let code = self.unlock_failure.load(Ordering::Acquire);
+        if code == NV_ENC_SUCCESS {
+            return None;
+        }
+        Some(MediaError::Driver {
+            call: "nvEncUnlockBitstream",
+            code,
+            message: format!(
+                "NVENC bitstream buffer {buffer_index} is unavailable until reconfiguration"
+            ),
+        })
+    }
+}
+
 /// Opened NVENC session state shared via `Arc` between [`NvencEncoder`](super::NvencEncoder) and
 /// [`NvencBitstreamLocker`].
 pub(crate) struct NvencSessionInner {
@@ -314,7 +380,7 @@ pub(crate) struct NvencSessionInner {
     // Stable heap address passed to `nvEncSetIOCudaStreams`.
     pub(crate) lane_stream: Box<CuStream>,
     pub(crate) encoder: *mut c_void,
-    pub(crate) bitstreams: Vec<*mut c_void>,
+    pub(crate) bitstreams: Vec<BitstreamBuffer>,
     pub(crate) immediate_inputs: Vec<BitstreamInput>,
     pub(crate) host_staging: Vec<HostStagingSlot>,
     pinned_host: Option<ManuallyDrop<PinnedHost>>,
@@ -625,7 +691,9 @@ impl NvencSessionInner {
                 "nvEncCreateBitstreamBuffer",
                 status,
             )?;
-            session.bitstreams.push(create.bitstream_buffer);
+            session
+                .bitstreams
+                .push(BitstreamBuffer::new(create.bitstream_buffer));
         }
 
         if backend_cfg.host_staging_slots > 0 {
@@ -852,7 +920,7 @@ impl Drop for NvencSessionInner {
                     }
                 }
 
-                for &bitstream in &self.bitstreams {
+                for bitstream in self.bitstreams.iter().map(|buffer| buffer.handle) {
                     if !bitstream.is_null() {
                         #[allow(unsafe_code)]
                         // SAFETY: `bitstream` came from `nvEncCreateBitstreamBuffer` on `self.encoder`.
@@ -898,18 +966,23 @@ impl Drop for NvencSessionInner {
     }
 }
 
-/// RAII guard guaranteeing `nvEncUnlockBitstream` runs even if copying into `out` fails or panics.
+/// RAII guard guaranteeing `nvEncUnlockBitstream` runs even if the receiver panics.
 struct BitstreamUnlockGuard<'a> {
     session: &'a NvencSessionInner,
-    bitstream: *mut c_void,
+    buffer: &'a BitstreamBuffer,
+    buffer_index: usize,
     lock_ns: u64,
-    unlocked: bool,
+    use_claim: Option<ClaimGuard<'a, ()>>,
 }
 
 impl<'a> BitstreamUnlockGuard<'a> {
-    fn unlock(mut self) -> Result<(), MediaError> {
-        self.unlocked = true;
+    fn unlock(&mut self) -> Result<(), MediaError> {
+        let Some(_claim) = self.use_claim.take() else {
+            return Ok(());
+        };
         if self.session.is_poisoned() {
+            self.buffer
+                .record_unlock_failure(NV_ENC_ERR_DEVICE_NOT_EXIST);
             let _ = self.session.lock_timings.offer(BitstreamCallSample {
                 lock_ns: self.lock_ns,
                 unlock_ns: None,
@@ -920,48 +993,39 @@ impl<'a> BitstreamUnlockGuard<'a> {
         }
         let started = Instant::now();
         #[allow(unsafe_code)]
-        // SAFETY: `self.bitstream` was just locked on `self.session.encoder` and context is current.
+        // SAFETY: `self.buffer.handle` was just locked on `self.session.encoder` and context is current.
         let status = unsafe {
-            (self.session.nvenc.fns.unlock_bitstream)(self.session.encoder, self.bitstream)
+            (self.session.nvenc.fns.unlock_bitstream)(self.session.encoder, self.buffer.handle)
         };
         let unlock_ns = duration_to_ns(started.elapsed());
         let _ = self.session.lock_timings.offer(BitstreamCallSample {
             lock_ns: self.lock_ns,
             unlock_ns: Some(unlock_ns),
         });
-        check_nvenc(
+        if status != NV_ENC_SUCCESS {
+            // An error does not establish that the driver released the buffer.
+            self.buffer.record_unlock_failure(status);
+        }
+        let result = check_nvenc(
             &self.session.nvenc,
             &self.session.gpu,
             self.session.encoder,
             "nvEncUnlockBitstream",
             status,
-        )
+        );
+        match result {
+            Err(MediaError::Busy) => Err(self
+                .buffer
+                .unlock_error(self.buffer_index)
+                .expect("failed unlock made the bitstream buffer unavailable")),
+            other => other,
+        }
     }
 }
 
 impl Drop for BitstreamUnlockGuard<'_> {
     fn drop(&mut self) {
-        if self.unlocked {
-            return;
-        }
-        if self.session.is_poisoned() {
-            let _ = self.session.lock_timings.offer(BitstreamCallSample {
-                lock_ns: self.lock_ns,
-                unlock_ns: None,
-            });
-            return;
-        }
-        let started = Instant::now();
-        #[allow(unsafe_code)]
-        // SAFETY: `self.bitstream` was locked on `self.session.encoder` and context is current.
-        unsafe {
-            (self.session.nvenc.fns.unlock_bitstream)(self.session.encoder, self.bitstream);
-        }
-        let unlock_ns = duration_to_ns(started.elapsed());
-        let _ = self.session.lock_timings.offer(BitstreamCallSample {
-            lock_ns: self.lock_ns,
-            unlock_ns: Some(unlock_ns),
-        });
+        let _ = self.unlock();
     }
 }
 
@@ -971,6 +1035,9 @@ impl Drop for BitstreamUnlockGuard<'_> {
 /// Holds an `Arc` to the opened NVENC session so reconfiguring or dropping
 /// [`NvencEncoder`](super::NvencEncoder) while a bitstream lock is in flight on a worker thread
 /// never destroys the underlying session or bitstream buffers underneath the worker.
+///
+/// Locking or submitting to an active buffer returns [`MediaError::Busy`].
+/// A driver unlock failure keeps that buffer unavailable until the session is replaced.
 ///
 /// Thread safety: `Send + Sync + 'static`.
 #[derive(Clone, Debug)]
@@ -996,6 +1063,39 @@ impl BitstreamLocker for NvencBitstreamLocker {
         buffer_index: usize,
         out: &mut Vec<u8>,
     ) -> Result<LockedFrame, MediaError> {
+        self.with_locked_bitstream(buffer_index, &mut |bytes| {
+            out.clear();
+            out.extend_from_slice(bytes);
+        })
+    }
+
+    fn unavailable_error(&self, buffer_index: usize) -> Option<MediaError> {
+        self.session
+            .as_ref()?
+            .bitstreams
+            .get(buffer_index)?
+            .unlock_error(buffer_index)
+    }
+
+    fn failed_lock_disposition(
+        &self,
+        buffer_index: usize,
+        _error: &MediaError,
+    ) -> FailedLockDisposition {
+        self.session
+            .as_ref()
+            .and_then(|session| session.bitstreams.get(buffer_index))
+            .map_or(
+                FailedLockDisposition::Released,
+                BitstreamBuffer::failed_lock_disposition,
+            )
+    }
+
+    fn with_locked_bitstream(
+        &self,
+        buffer_index: usize,
+        receive: &mut dyn FnMut(&[u8]),
+    ) -> Result<LockedFrame, MediaError> {
         let Some(session) = &self.session else {
             return Err(MediaError::InvalidConfig(
                 "NVENC encoder is not configured".into(),
@@ -1006,12 +1106,15 @@ impl BitstreamLocker for NvencBitstreamLocker {
                 "NVENC GPU context is poisoned or declared dead".into(),
             ));
         }
-        let Some(&bitstream) = session.bitstreams.get(buffer_index) else {
+        let Some(buffer) = session.bitstreams.get(buffer_index) else {
             return Err(MediaError::InvalidConfig(format!(
                 "NVENC bitstream buffer index {buffer_index} out of range for {} buffers",
                 session.bitstreams.len()
             )));
         };
+
+        let use_claim = buffer.try_use(buffer_index)?;
+        let bitstream = buffer.handle;
 
         let _ctx = session
             .gpu
@@ -1019,17 +1122,17 @@ impl BitstreamLocker for NvencBitstreamLocker {
             .enter()
             .map_err(|err| cuda_error_to_media(&session.gpu, err))?;
 
-        let mut lock = Box::new(NvencLockBitstream {
+        let mut lock = NvencLockBitstream {
             version: NV_ENC_LOCK_BITSTREAM_VER,
             output_bitstream: bitstream,
             ..NvencLockBitstream::default()
-        });
+        };
 
         let started = Instant::now();
         #[allow(unsafe_code)]
         // SAFETY: `session.encoder` is live, `bitstream` belongs to this session, `lock` is
         // versioned, and the primary CUDA context is current.
-        let status = unsafe { (session.nvenc.fns.lock_bitstream)(session.encoder, &mut *lock) };
+        let status = unsafe { (session.nvenc.fns.lock_bitstream)(session.encoder, &mut lock) };
         let waited = started.elapsed();
         let lock_ns = duration_to_ns(waited);
         if let Err(err) = check_nvenc(
@@ -1046,35 +1149,39 @@ impl BitstreamLocker for NvencBitstreamLocker {
             return Err(err);
         }
 
+        buffer.discard_pending_output();
         if let Some(input) = session.immediate_inputs.get(buffer_index) {
             let generation = input.submitted.load(Ordering::Acquire);
             input.locked.store(generation, Ordering::Release);
         }
 
-        let guard = BitstreamUnlockGuard {
+        let mut guard = BitstreamUnlockGuard {
             session,
-            bitstream,
+            buffer,
+            buffer_index,
             lock_ns,
-            unlocked: false,
+            use_claim: Some(use_claim),
         };
 
-        out.clear();
         let size = lock.bitstream_size_in_bytes as usize;
-        if size > 0 {
-            if lock.bitstream_buffer_ptr.is_null() {
+        let bytes = if size == 0 {
+            &[]
+        } else {
+            if lock.bitstream_buffer_ptr.is_null() || size > isize::MAX as usize {
+                guard.unlock()?;
                 return Err(MediaError::Driver {
                     call: "nvEncLockBitstream",
                     code: NV_ENC_ERR_INVALID_PTR,
-                    message: format!("driver reported {size} bitstream bytes with null pointer"),
+                    message: format!("invalid driver bitstream pointer or size ({size} bytes)"),
                 });
             }
             #[allow(unsafe_code)]
-            // SAFETY: driver populated `bitstream_buffer_ptr` with `size` readable bytes valid
-            // until `nvEncUnlockBitstream` runs in `guard`.
-            let bytes =
-                unsafe { std::slice::from_raw_parts(lock.bitstream_buffer_ptr.cast::<u8>(), size) };
-            out.extend_from_slice(bytes);
-        }
+            // SAFETY: NVENC supplies `size` readable bytes until the guard unlocks the buffer.
+            unsafe {
+                std::slice::from_raw_parts(lock.bitstream_buffer_ptr.cast::<u8>(), size)
+            }
+        };
+        receive(bytes);
 
         let (output_time_stamp, picture_type) = (lock.output_time_stamp, lock.picture_type);
         guard.unlock()?;
