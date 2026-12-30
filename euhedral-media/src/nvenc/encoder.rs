@@ -1159,17 +1159,10 @@ impl VideoEncoder for NvencEncoder {
                 )),
             ));
         };
-        let _use_claim = match buffer.try_use(buffer_index) {
+        let _use_claim = match buffer.try_submit(buffer_index) {
             Ok(claim) => claim,
             Err(error) => return Err((input, error)),
         };
-
-        if let Some(input_state) = session.immediate_inputs.get(buffer_index)
-            && input_state.locked.load(Ordering::Acquire)
-                != input_state.submitted.load(Ordering::Relaxed)
-        {
-            return Err((input, MediaError::Busy));
-        }
 
         if !session.immediate_inputs.is_empty()
             && let Err(err) = self.retire_inputs(false)
@@ -1515,6 +1508,9 @@ impl VideoEncoder for NvencEncoder {
         self.host_staging_error = None;
         self.host_staging_markers.fill(None);
         if let Some(session) = &self.session {
+            for buffer in &session.bitstreams {
+                buffer.discard_pending_output();
+            }
             for input in &session.immediate_inputs {
                 let submitted = input.submitted.load(Ordering::Relaxed);
                 input.locked.store(submitted, Ordering::Release);

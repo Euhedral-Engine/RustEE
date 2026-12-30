@@ -63,6 +63,11 @@ pub trait BitstreamLocker: Send + Sync + 'static {
         FailedLockDisposition::Released
     }
 
+    /// Reports a terminal buffer error when no completion was delivered.
+    fn unavailable_error(&self, _buffer_index: usize) -> Option<MediaError> {
+        None
+    }
+
     /// Calls `receive` once with the exact encoded bytes while they are valid.
     ///
     /// Lock errors are reported before calling `receive`. An unlock error can be reported
@@ -131,6 +136,7 @@ impl fmt::Debug for LockRequest {
 ///
 /// Refusal contract: [`try_submit`](Self::try_submit) returns `Err(req)` untouched whenever the
 /// runner is busy or shutting down, with zero side effects on `req`.
+/// A runner keeps an accepted request's callback until it has finished accessing the buffer.
 ///
 /// Thread safety: `Send + Sync + 'static`.
 pub trait BitstreamLockRunner: Send + Sync + 'static {
@@ -216,7 +222,7 @@ impl BitstreamLockFrame {
 
 impl Frame for BitstreamLockFrame {
     fn execute(&mut self, _header: &mut FrameHeader) -> Result<(), FrameError> {
-        let Some(req) = self.pending.take() else {
+        let Some(req) = self.pending.as_ref() else {
             return Ok(());
         };
         let mut buf = req.buf_pool.acquire();
@@ -249,6 +255,10 @@ impl Frame for BitstreamLockFrame {
             result,
             lock_wait: locked.wait,
         };
+        let req = self
+            .pending
+            .take()
+            .expect("the lock request is still pending");
         self.completed = Some(CompletedLock {
             on_done: req.on_done,
             outcome,

@@ -3197,6 +3197,14 @@ fn a_delayed_bitstream_rejects_same_index_reentry_until_unlock() {
         force_idr: true,
     };
     encoder.submit(immediate_host_input(), meta, 0).unwrap();
+    let next = EncodeMeta {
+        tag: 2,
+        pts: Timestamp(456),
+        force_idr: false,
+    };
+    let (input, error) = encoder.submit(immediate_host_input(), next, 0).unwrap_err();
+    assert_eq!(error, MediaError::Busy);
+    encoder.submit(input, next, 1).unwrap();
     encoder.drain().unwrap();
 
     let locker = encoder.locker();
@@ -3213,6 +3221,15 @@ fn a_delayed_bitstream_rejects_same_index_reentry_until_unlock() {
         .unwrap();
 
     assert_eq!(frame.pts, meta.pts);
-    assert_eq!(encoder.driver_stats().unlock_bitstream.count, 1);
     encoder.frame_locked(frame.pts);
+    let sibling = locker
+        .with_locked_bitstream(1, &mut |bytes| {
+            assert!(has_annex_b_start_code(bytes));
+        })
+        .unwrap();
+    assert_eq!(sibling.pts, next.pts);
+    encoder.frame_locked(sibling.pts);
+    assert_eq!(encoder.driver_stats().unlock_bitstream.count, 2);
+    encoder.flush().unwrap();
+    encoder.submit(immediate_host_input(), meta, 0).unwrap();
 }

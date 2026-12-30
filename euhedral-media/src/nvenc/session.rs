@@ -324,12 +324,34 @@ impl BitstreamBuffer {
         self.unlock_failure.store(status, Ordering::Release);
     }
 
+    pub(crate) fn discard_pending_output(&self) {
+        self.output_pending.store(false, Ordering::Release);
+    }
+
+    fn failed_lock_disposition(&self) -> FailedLockDisposition {
+        if self.unlock_failure.load(Ordering::Acquire) != NV_ENC_SUCCESS {
+            return FailedLockDisposition::Unavailable;
+        }
+        if self.output_pending.load(Ordering::Acquire) {
+            return FailedLockDisposition::Retry;
+        }
+        FailedLockDisposition::Released
+    }
+
     pub(crate) fn try_use(&self, buffer_index: usize) -> Result<ClaimGuard<'_, ()>, MediaError> {
         let claim = self.use_claim.try_claim();
         if let Some(error) = self.unlock_error(buffer_index) {
             return Err(error);
         }
         claim.ok_or(MediaError::Busy)
+    }
+
+    pub(crate) fn try_submit(&self, buffer_index: usize) -> Result<ClaimGuard<'_, ()>, MediaError> {
+        let claim = self.try_use(buffer_index)?;
+        if self.output_pending.load(Ordering::Acquire) {
+            return Err(MediaError::Busy);
+        }
+        Ok(claim)
     }
 
     fn unlock_error(&self, buffer_index: usize) -> Option<MediaError> {
@@ -1047,25 +1069,26 @@ impl BitstreamLocker for NvencBitstreamLocker {
         })
     }
 
+    fn unavailable_error(&self, buffer_index: usize) -> Option<MediaError> {
+        self.session
+            .as_ref()?
+            .bitstreams
+            .get(buffer_index)?
+            .unlock_error(buffer_index)
+    }
+
     fn failed_lock_disposition(
         &self,
         buffer_index: usize,
-        error: &MediaError,
+        _error: &MediaError,
     ) -> FailedLockDisposition {
-        let Some(buffer) = self
-            .session
+        self.session
             .as_ref()
             .and_then(|session| session.bitstreams.get(buffer_index))
-        else {
-            return FailedLockDisposition::Released;
-        };
-        if buffer.unlock_failure.load(Ordering::Acquire) != NV_ENC_SUCCESS {
-            return FailedLockDisposition::Unavailable;
-        }
-        if matches!(error, MediaError::Busy) || buffer.output_pending.load(Ordering::Acquire) {
-            return FailedLockDisposition::Retry;
-        }
-        FailedLockDisposition::Released
+            .map_or(
+                FailedLockDisposition::Released,
+                BitstreamBuffer::failed_lock_disposition,
+            )
     }
 
     fn with_locked_bitstream(
@@ -1126,7 +1149,7 @@ impl BitstreamLocker for NvencBitstreamLocker {
             return Err(err);
         }
 
-        buffer.output_pending.store(false, Ordering::Release);
+        buffer.discard_pending_output();
         if let Some(input) = session.immediate_inputs.get(buffer_index) {
             let generation = input.submitted.load(Ordering::Acquire);
             input.locked.store(generation, Ordering::Release);

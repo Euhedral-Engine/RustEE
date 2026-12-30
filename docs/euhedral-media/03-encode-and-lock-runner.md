@@ -8,10 +8,10 @@ Hardware video encoders separate frame submission (queuing GPU work into a fixed
 
 `EncodeSession<E: VideoEncoder>` (`euhedral-media/src/encode.rs`) implements two-key discipline:
 
-1. **Submission path (`submit`):** Polls a free bitstream buffer index from `PlainQueue<usize>` (`free_buffers`), calls `VideoEncoder::submit(input, meta, buffer_index)`, records a `PendingLock` entry with a predicted `due_at` deadline, and returns immediately without waiting for the hardware encode to finish. If no bitstream buffer is free, `submit` returns `Err((input, MediaError::Busy))` untouched.
-2. **Locking path (`pump_locks` and `on_lock_done`):** When `now >= head.due_at` and the `BitstreamLockRunner` is idle, `pump_locks` dispatches one `LockRequest` to the runner and marks that bitstream buffer `Dispatched`. When the runner finishes off-path and delivers `LockOutcome`, the owner calls `on_lock_done(outcome)`, which returns the bitstream buffer to `free_buffers` and feeds `outcome.lock_wait` back into the matching `CompletionClock`.
+1. **Submission path (`submit`):** Polls a free bitstream buffer index from `PlainQueue<usize>` (`free_buffers`), calls `VideoEncoder::submit(input, meta, buffer_index)`, records a `PendingLock` entry with a predicted `due_at` deadline, and returns immediately without waiting for the hardware encode to finish. If all usable buffers are occupied, `submit` returns the input with `MediaError::Busy`. If a failed unlock drops usable capacity below the minimum for the configured output delay, subsequent submits return the terminal error until reconfiguration.
+2. **Locking path (`pump_locks` and `on_lock_done`):** When `now >= head.due_at` and the `BitstreamLockRunner` is idle, `pump_locks` dispatches one `LockRequest` to the runner and marks that bitstream buffer `Dispatched`. When the runner finishes off-path and delivers `LockOutcome`, the owner calls `on_lock_done(outcome)`, which returns the buffer to the free pool and updates the completion clock on success. A retryable failure retains the frame for `retry_lock(buffer_index)` and another pump, or for discard on flush. A failed NVENC unlock permanently excludes that index from the current hardware session.
 
-Because `pump_locks` and `on_lock_done` proceed independently of `submit`, filling every bitstream buffer never prevents pending locks from draining and returning free buffers.
+Submission backpressure leaves queued locking and drain available. A reordered stream settles each dispatched lock before taking the next, so an explicit retry retains output order.
 
 ## Separate IDR/P `CompletionClock` pacing and epochs
 
@@ -25,15 +25,23 @@ Every `configure()` and `flush()` increments `EncodeSession::epoch`. Each bitstr
 
 ```mermaid
 stateDiagram-v2
-    [*] --> Free: "configure()"
-    Free --> Queued: "submit() -> EncodeStatus::Queued"
-    Queued --> Free: "flush() returns undispatched slot"
-    Queued --> Dispatched: "pump_locks() -> runner.try_submit() Ok"
-    Dispatched --> Free: "on_lock_done() matching (buffer_index, tag)"
-    Dispatched --> Dispatched: "flush() advances epoch; slot stays checked out"
+    [*] --> Free: configure
+    Free --> Retained: submit
+    Retained --> Queued: output ready or drain
+    Retained --> Free: flush
+    Queued --> Free: flush
+    Queued --> Dispatched: pump accepts
+    Dispatched --> Free: reusable completion or flush of an abandoned request
+    Dispatched --> Retained: lost or misidentified reordered output
+    Dispatched --> Retry: retained frame after a retryable error
+    Retry --> Queued: retry_lock
+    Retry --> Free: flush
+    Dispatched --> Unavailable: terminal unlock failure
+    Dispatched --> Dispatched: flush advances epoch
+    Unavailable --> Free: configure replaces hardware session
 ```
 
-Keeping `Dispatched` slots checked out across `flush()` ensures post-flush submissions never overwrite a bitstream buffer still being read by a worker. When the stale `LockOutcome` arrives later, `on_lock_done` returns the buffer index to `free_buffers` without corrupting the reset completion clocks (because `outcome`'s epoch differs from the current epoch), and ignores any duplicate or mismatched outcomes.
+A dispatched buffer remains checked out across flush. A stale completion settles ownership without updating either reset completion clock or scheduling a retry. A terminal unlock failure still excludes its index. Full reconfiguration returns `Busy` without changing the session while a callback remains outstanding or a delivered outcome awaits processing. A dropped callback marks abandoned work for discard on flush or reconfiguration.
 
 ## `KeyFrameLockRunner` on `ControlPlaneLattice`
 
@@ -43,7 +51,7 @@ Keeping `Dispatched` slots checked out across `flush()` ensures post-flush submi
 - **Staging (`try_submit`):** Takes the frame from `home`, marks `in_flight = true`, arms it with `LockRequest`, and places it in `staged: KeySlot`. If the runner is busy (`home` is empty) or shutting down (`finishing` or `complete`), `try_submit` returns `Err(req)` untouched. A `SeqCst` Dekker handshake with `complete()` / `complete_gracefully()` ensures no request is stranded when submission races shutdown.
 - **`pull` versus `request`:** `LatticeSource::pull` always returns `0` so the ordered key frame is never handed out on unordered pull paths. `LatticeSource::request(demand)` takes the armed frame from `staged` and pushes it to `DownstreamSlot::fast_receiver()`.
 - **Execution and homing:** A lattice worker runs `BitstreamLockFrame::execute`, which acquires a `MediaBuf` from `req.buf_pool`, invokes `req.locker.lock_bitstream(req.buffer_index, buf.as_mut_vec())`, and stores `CompletedLock`. In `do_finally` (or `do_finally_with_error`), the worker clears `in_flight`, homes the recycled frame back into `home` first, and then invokes `req.on_done(outcome)` guarded by `FinishGuard` so `complete_gracefully()` completes even if `on_done` unwinds.
-- **Unrun drop replacement:** If a downstream discards the frame without running `do_finally`, `BitstreamLockFrame::drop` clears `in_flight` and installs a replacement key frame via `KeySlot::home_replacement` so the slot is never permanently lost.
+- **Unrun drop replacement:** If a downstream discards the frame without running `do_finally`, `BitstreamLockFrame::drop` clears `in_flight` and installs a replacement key frame via `KeySlot::home_replacement` so the runner can accept another request. It drops the request without invoking its completion callback.
 
 ## `NvencEncoder` and `NvencBitstreamLocker`
 
@@ -55,9 +63,9 @@ Keeping `Dispatched` slots checked out across `flush()` ensures post-flush submi
 - **Host staging path (`EncodeInput::Host`):** `configure()` pre-allocates `NvencConfig::host_staging_slots` (default `DEFAULT_HOST_STAGING_SLOTS`, set `0` for zero-copy-only pipelines) pairs of pinned host memory (`PinnedHost`) and registered pitched GPU memory (`PitchedAllocation`). `submit` selects a retired staging slot, copies rows into pinned host memory, enqueues an async 2D copy (`cuMemcpy2DAsync_v2`) onto the encoder's CUDA lane, encodes from the registered GPU slot, and records an input-consumed `Marker` gating reuse of that staging slot. If all staging slots are still busy, `submit` returns `Err((input, MediaError::Busy))` untouched.
 - **Non-blocking input retirement (`poll_input_consumed`):** Checks recorded lane markers (`lanes.reached(marker) || lanes.is_dead()`) and yields `(tag, Instant)` pairs for `EncodeSession::mark_input_consumed`.
 - **Dynamic bitrate reconfiguration (`reconfigure_bitrate`):** Calls `nvEncReconfigureEncoder` in place without resetting the GOP or breaking registered surfaces.
-- **B-frames and lookahead (`EncodeConfig::b_frames`, `lookahead_depth`, `extra_output_delay`):** `NvencEncoder` accepts `b_frames` up to the card's reported maximum. A `b_frames` above that maximum, or a lookahead the card or codec cannot do, is refused with `MediaError::Unsupported`; `b_frames + lookahead_depth > 31`, `extra_output_delay > 8`, too few `bitstream_buffers` (the minimum is `b_frames + lookahead_depth + extra_output_delay + 1`) and too few host staging slots (0, or the same minimum) are refused with `MediaError::InvalidConfig`. In reorder mode a failed `LockOutcome` names the buffer's submitter, not the lost frame. The session keeps each submitted buffer until the encoder has output it and then locks buffers in submission order, so frames come out in decode order, each once, with the `pts` given at submit and the key flag the encoder reports. `extra_output_delay` (default `0`) makes the session wait that many more submits before it locks a frame; raise it if locks return stale or invalid data on a given driver or card. `EncodeSession::drain` ends the stream: the encoder outputs every held frame, those frames are locked as usual, and further submits return `MediaError::EndOfStream` until `flush`. `flush` discards held frames. If a lock fails, or the encoder cannot confirm a `flush`, the session refuses every later submit and `drain` with `MediaError::Corrupt` (naming the cause) until a `flush` succeeds or `configure` runs, and the affected buffers stay out of reuse. While `b_frames > 0` or `lookahead_depth > 0`, an input surface slot or host buffer is reusable only after `on_lock_done` returns its frame, and `pts` values must be unique among frames in flight. Single-owner, like the rest of the encoder.
+- **B-frames and lookahead (`EncodeConfig::b_frames`, `lookahead_depth`, `extra_output_delay`):** `NvencEncoder` accepts `b_frames` up to the card's reported maximum. A `b_frames` above that maximum, or a lookahead the card or codec cannot do, is refused with `MediaError::Unsupported`; `b_frames + lookahead_depth > 31`, `extra_output_delay > 8`, too few `bitstream_buffers` (the minimum is `b_frames + lookahead_depth + extra_output_delay + 1`) and too few host staging slots (0, or the same minimum) are refused with `MediaError::InvalidConfig`. In reorder mode a failed `LockOutcome` names the buffer's submitter, not the lost frame. The session keeps each submitted buffer until the encoder has output it and then locks buffers in submission order, so frames come out in decode order, each once, with the `pts` given at submit and the key flag the encoder reports. `extra_output_delay` (default `0`) makes the session wait that many more submits before it locks a frame; raise it if locks return stale or invalid data on a given driver or card. `EncodeSession::drain` ends the stream: the encoder outputs every held frame, those frames are locked as usual, and further submits return `MediaError::EndOfStream` until `flush`. `flush` discards held frames. An ordinary failure that loses reordered output identity or a failed flush requires a successful flush or reconfiguration. After a terminal unlock failure, drain can still release residual frames with their own timestamps. A successful flush clears retained output and retry state and keeps failed-unlock indices excluded. While `b_frames > 0` or `lookahead_depth > 0`, an input surface slot or host buffer is reusable only after `on_lock_done` returns its frame, and `pts` values must be unique among frames in flight. Single-owner, like the rest of the encoder.
 - **Gradual intra refresh (`EncodeConfig::intra_refresh`):** `IntraRefreshConfig { period, count, recovery_point_sei }` configures periodic intra-refresh waves (`count > 0`, `period > count`, `b_frames == 0`; use `gop_length = 0` for infinite GOP so NVENC activates periodic refresh). On H.264 and HEVC, `recovery_point_sei: true` emits recovery-point SEI NAL units alongside refresh waves. AV1 has no recovery-point SEI, so `recovery_point_sei: true` is refused with `MediaError::Unsupported` while `recovery_point_sei: false` configures AV1 intra refresh cleanly.
-- **Concurrent bitstream locking (`NvencBitstreamLocker`):** Shares `Arc<NvencSessionInner>` with `NvencEncoder`. When a lattice worker runs `lock_bitstream(buffer_index, out)`, it enters the primary CUDA context, calls `nvEncLockBitstream`, copies the compressed bytes into `out`, unlocks with `nvEncUnlockBitstream`, and returns the measured pure wait duration inside `nvEncLockBitstream`.
+- **Concurrent bitstream locking (`NvencBitstreamLocker`):** Shares `Arc<NvencSessionInner>` with `NvencEncoder`. When a lattice worker runs `lock_bitstream(buffer_index, out)`, it enters the primary CUDA context, calls `nvEncLockBitstream`, copies the compressed bytes into `out`, unlocks with `nvEncUnlockBitstream`, and returns the measured pure wait duration inside `nvEncLockBitstream`. For caller-owned output storage, `with_locked_bitstream` passes the exact bytes to a scoped callback. Check the slice length before copying directly into the destination. A successful lock consumes the frame even when the callback skips the copy, and NVENC unlocks on callback unwind. Direct NVENC submission keeps the index reserved while its frame is pending or being read.
 - **Driver call timing counters (`NvencDriverStats`):** `NvencEncoder` accumulates plain per-owner `DriverCallStat` counters (`encode`, `lock_bitstream`, `unlock_bitstream`, `map_input`, `unmap_input`, `reconfigure`) against `NvencConfig::slow_driver_call_threshold_ns` (default `DEFAULT_SLOW_DRIVER_CALL_THRESHOLD_NS`). Worker-thread lock/unlock samples hand off through a lock-free `MpscQueue` and drain on owner calls (`driver_stats()`, `take_driver_stats()`, `reset_driver_stats()`, and steady-state operations).
 
 ```mermaid
@@ -81,7 +89,7 @@ sequenceDiagram
     Locker-->>Worker: Ok(lock_wait) + compressed AccessUnit
     Worker->>Runner: home(BitstreamLockFrame), in_flight = false
     Worker-->>Owner: on_done(LockOutcome)
-    Owner->>Owner: on_lock_done(outcome) -> return buf_idx to free_buffers + update clock
+    Owner->>Owner: on_lock_done(outcome) -> settle buffer ownership and observe success
 ```
 
 ## Implementation anchors
