@@ -32,6 +32,17 @@ pub struct LockedFrame {
     pub idr: bool,
 }
 
+/// How a backend leaves a bitstream buffer after a failed lock.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FailedLockDisposition {
+    /// The backend uses the ordinary failed completion behavior.
+    Released,
+    /// The same frame is still reserved and may be locked again.
+    Retry,
+    /// The index cannot be reused until the encoder session is replaced.
+    Unavailable,
+}
+
 /// Backend-provided handle that reads one encoder bitstream buffer.
 ///
 /// Thread safety: `Send + Sync + 'static`.
@@ -42,6 +53,15 @@ pub trait BitstreamLocker: Send + Sync + 'static {
         buffer_index: usize,
         out: &mut Vec<u8>,
     ) -> Result<LockedFrame, MediaError>;
+
+    /// Reports buffer ownership after a failed lock, before the index is reused.
+    fn failed_lock_disposition(
+        &self,
+        _buffer_index: usize,
+        _error: &MediaError,
+    ) -> FailedLockDisposition {
+        FailedLockDisposition::Released
+    }
 
     /// Calls `receive` once with the exact encoded bytes while they are valid.
     ///

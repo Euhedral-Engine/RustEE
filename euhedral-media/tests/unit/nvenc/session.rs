@@ -1,17 +1,17 @@
 //! Codec-specific configuration and 4:2:2 refusal rules, run without a device.
 
 use super::{
-    check_reorder_caps, configure_codec_specific, validate_422_config, validate_host_staging_depth,
-    validate_reorder_depth,
+    BitstreamBuffer, check_reorder_caps, configure_codec_specific, validate_422_config,
+    validate_host_staging_depth, validate_reorder_depth,
 };
 use crate::encode::{
     EncodeConfig, EncodePreset, EncodeTuning, MultiPassMode, RateControl, SplitFrameMode,
 };
 use crate::error::MediaError;
 use crate::nvenc::ffi::{
-    NV_ENC_AV1_PROFILE_MAIN_GUID, NV_ENC_H264_PROFILE_HIGH_422_GUID, NV_ENC_H264_PROFILE_HIGH_GUID,
-    NV_ENC_HEVC_PROFILE_FREXT_GUID, NV_ENC_HEVC_PROFILE_MAIN_GUID, NV_ENC_HEVC_PROFILE_MAIN10_GUID,
-    NvencConfigRaw, NvencGuid,
+    NV_ENC_AV1_PROFILE_MAIN_GUID, NV_ENC_ERR_LOCK_BUSY, NV_ENC_H264_PROFILE_HIGH_422_GUID,
+    NV_ENC_H264_PROFILE_HIGH_GUID, NV_ENC_HEVC_PROFILE_FREXT_GUID, NV_ENC_HEVC_PROFILE_MAIN_GUID,
+    NV_ENC_HEVC_PROFILE_MAIN10_GUID, NvencConfigRaw, NvencGuid,
 };
 use crate::types::{ColorInfo, PixelFormat, Rational, VideoCodec};
 
@@ -296,4 +296,27 @@ fn immediate_output_delay_requires_room_for_the_frame_that_releases_the_first_lo
     ));
     assert_eq!(validate_host_staging_depth(&config, 3), Ok(()));
     assert_eq!(validate_host_staging_depth(&config, 0), Ok(()));
+}
+
+#[test]
+fn a_driver_unlock_failure_disables_only_its_index() {
+    let failed = BitstreamBuffer::new(std::ptr::null_mut());
+    let other = BitstreamBuffer::new(std::ptr::null_mut());
+    let claim = failed.try_use(0).unwrap();
+    assert!(matches!(failed.try_use(0), Err(MediaError::Busy)));
+    failed.record_unlock_failure(NV_ENC_ERR_LOCK_BUSY);
+    let assert_terminal = || {
+        assert!(matches!(
+            failed.try_use(0),
+            Err(MediaError::Driver {
+                call: "nvEncUnlockBitstream",
+                code: NV_ENC_ERR_LOCK_BUSY,
+                ..
+            }),
+        ));
+    };
+    assert_terminal();
+    drop(claim);
+    assert_terminal();
+    assert!(other.try_use(1).is_ok());
 }

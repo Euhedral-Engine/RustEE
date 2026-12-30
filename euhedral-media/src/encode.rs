@@ -23,7 +23,9 @@ use euhedral_graph::Marker;
 use crate::buf::{MediaBuf, MediaBufPool};
 use crate::completion_clock::CompletionClock;
 use crate::error::MediaError;
-use crate::lock_runner::{BitstreamLockRunner, BitstreamLocker, LockOutcome, LockRequest};
+use crate::lock_runner::{
+    BitstreamLockRunner, BitstreamLocker, FailedLockDisposition, LockOutcome, LockRequest,
+};
 use crate::types::{ColorInfo, PixelFormat, Rational, Timestamp, VideoCodec};
 
 /// Encoder rate-control mode.
@@ -455,8 +457,10 @@ enum BufferState {
     },
     Dispatched {
         epoch: u64,
-        tag: u64,
+        lock: PendingLock,
     },
+    Retry(PendingLock),
+    Unavailable,
 }
 
 /// A buffer the encoder kept for reordering, in submission order.
@@ -470,7 +474,7 @@ struct Retained {
     idr: bool,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct PendingLock {
     tag: u64,
     pts: Timestamp,
@@ -504,6 +508,8 @@ pub struct EncodeSession<E: VideoEncoder> {
     reorders: bool,
     draining: bool,
     failed: Option<&'static str>,
+    unavailable_error: Option<MediaError>,
+    reordered_lock: Option<usize>,
 }
 
 impl<E: VideoEncoder> fmt::Debug for EncodeSession<E> {
@@ -550,12 +556,24 @@ impl<E: VideoEncoder> EncodeSession<E> {
             reorders: false,
             draining: false,
             failed: None,
+            unavailable_error: None,
+            reordered_lock: None,
         }
     }
 
     /// Validates `config`, configures the underlying encoder, initializes the free bitstream
     /// buffer queue, and returns the encoder's out-of-band headers.
+    ///
+    /// Returns [`MediaError::Busy`] without changing the session while a dispatched lock
+    /// still awaits [`on_lock_done`](Self::on_lock_done), even after a flush.
     pub fn configure(&mut self, config: &EncodeConfig) -> Result<&[u8], MediaError> {
+        if self
+            .buffer_states
+            .iter()
+            .any(|state| matches!(state, BufferState::Dispatched { .. }))
+        {
+            return Err(MediaError::Busy);
+        }
         config.validate()?;
         let headers = self.encoder.configure(config)?;
         let count = self.encoder.bitstream_buffer_count();
@@ -568,6 +586,8 @@ impl<E: VideoEncoder> EncodeSession<E> {
         self.epoch = self.epoch.wrapping_add(1);
         self.free_buffers = PlainQueue::bounded(count);
         self.buffer_states = vec![BufferState::Free; count];
+        self.unavailable_error = None;
+        self.reordered_lock = None;
         for index in 0..count {
             let _ = self.free_buffers.offer(index);
         }
@@ -623,6 +643,15 @@ impl<E: VideoEncoder> EncodeSession<E> {
                 MediaError::InvalidConfig("encode session is not configured".into()),
             ));
         }
+        if let Some(error) = &self.unavailable_error
+            && self.free_buffer_count() == 0
+            && self
+                .buffer_states
+                .iter()
+                .all(|state| *state == BufferState::Unavailable)
+        {
+            return Err((input, error.clone()));
+        }
         if let Some(cause) = self.failed {
             return Err((input, Self::failed_error(cause)));
         }
@@ -644,7 +673,16 @@ impl<E: VideoEncoder> EncodeSession<E> {
         let status = match self.encoder.submit(input, meta, buffer_index) {
             Ok(status) => status,
             Err((input, err)) => {
-                let _ = self.free_buffers.offer(buffer_index);
+                let disposition = self
+                    .encoder
+                    .locker()
+                    .failed_lock_disposition(buffer_index, &err);
+                if disposition == FailedLockDisposition::Unavailable {
+                    self.buffer_states[buffer_index] = BufferState::Unavailable;
+                    self.unavailable_error = Some(err.clone());
+                } else {
+                    let _ = self.free_buffers.offer(buffer_index);
+                }
                 return Err((input, err));
             }
         };
@@ -798,6 +836,25 @@ impl<E: VideoEncoder> EncodeSession<E> {
         true
     }
 
+    /// Queues a failed lock for an explicit retry through [`pump_locks`](Self::pump_locks).
+    ///
+    /// Returns false when the index has no retryable failure or the retry was already queued.
+    /// A successful [`flush`](Self::flush) discards frames awaiting retry.
+    pub fn retry_lock(&mut self, buffer_index: usize) -> bool {
+        let Some(state) = self.buffer_states.get_mut(buffer_index) else {
+            return false;
+        };
+        let BufferState::Retry(lock) = *state else {
+            return false;
+        };
+        *state = BufferState::Queued {
+            epoch: self.epoch,
+            tag: lock.tag,
+        };
+        self.pending_locks.push_front(lock);
+        true
+    }
+
     /// Dispatches the head pending bitstream lock to `runner` if it is due at `now` and `runner`
     /// accepts it.
     ///
@@ -810,7 +867,12 @@ impl<E: VideoEncoder> EncodeSession<E> {
         let Some(&head) = self.pending_locks.front() else {
             return false;
         };
-        if now < head.due_at || !runner.is_idle() {
+        if self
+            .reordered_lock
+            .is_some_and(|index| index != head.buffer_index)
+            || now < head.due_at
+            || !runner.is_idle()
+        {
             return false;
         }
         let head = self
@@ -829,9 +891,12 @@ impl<E: VideoEncoder> EncodeSession<E> {
         };
         match runner.try_submit(req) {
             Ok(()) => {
+                if self.reorders {
+                    self.reordered_lock = Some(head.buffer_index);
+                }
                 self.buffer_states[head.buffer_index] = BufferState::Dispatched {
                     epoch: self.epoch,
-                    tag: head.tag,
+                    lock: head,
                 };
                 true
             }
@@ -842,19 +907,14 @@ impl<E: VideoEncoder> EncodeSession<E> {
         }
     }
 
-    /// Releases `outcome.buffer_index` back to the free buffer pool if it matches a currently
-    /// dispatched lock, updates the IDR or P [`CompletionClock`] of the reported picture type when
-    /// the outcome belongs to the current epoch and succeeded, and returns `outcome`.
+    /// Settles a dispatched lock and returns its outcome. A successful lock releases the
+    /// buffer and updates the appropriate completion clock. A retryable failure keeps the
+    /// frame reserved until a retry succeeds or the encoder is flushed.
+    /// A permanently unavailable index stays excluded through flush.
     ///
-    /// When the encoder reorders, a successful outcome's `tag` becomes the submitter's tag of the
-    /// frame the encoder reported (matched by pts), and the encoder is told that frame's input is
-    /// no longer needed.
-    ///
-    /// When the encoder reorders, a failed outcome names the buffer's submitter in `tag` and `pts`,
-    /// not the frame that was lost. A failed lock, or a successful one whose pts is not in flight
-    /// (returned as an error outcome), keeps its buffer out of the free pool, leaves the in-flight
-    /// table alone, and makes every later submit fail with [`MediaError::Corrupt`] until a
-    /// successful [`flush`](Self::flush) or [`configure`](Self::configure).
+    /// When the encoder reorders, successful output is matched to its submitter by PTS.
+    /// An ordinary failed completion or an unknown PTS requires a flush before submitting
+    /// again. A retryable reordered frame blocks later locks until its retry completes.
     ///
     /// Duplicate, out-of-range, or mismatched outcomes are ignored without corrupting the free
     /// buffer list or completion clocks.
@@ -862,16 +922,37 @@ impl<E: VideoEncoder> EncodeSession<E> {
         let Some(state) = self.buffer_states.get_mut(outcome.buffer_index) else {
             return outcome;
         };
-        let BufferState::Dispatched { epoch, tag } = *state else {
+        let BufferState::Dispatched { epoch, lock } = *state else {
             return outcome;
         };
-        if tag != outcome.tag {
+        if lock.tag != outcome.tag || (outcome.result.is_err() && lock.pts != outcome.pts) {
+            return outcome;
+        }
+        let disposition = outcome.result.as_ref().err().map(|error| {
+            self.encoder
+                .locker()
+                .failed_lock_disposition(outcome.buffer_index, error)
+        });
+        if disposition == Some(FailedLockDisposition::Unavailable) {
+            *state = BufferState::Unavailable;
+            self.unavailable_error = outcome.result.as_ref().err().cloned();
+            if epoch == self.epoch && self.reorders {
+                self.reordered_lock = None;
+                self.failed = Some("a frame was lost after an unsuccessful unlock");
+            }
             return outcome;
         }
         if epoch != self.epoch {
             *state = BufferState::Free;
             let _ = self.free_buffers.offer(outcome.buffer_index);
             return outcome;
+        }
+        if disposition == Some(FailedLockDisposition::Retry) {
+            *state = BufferState::Retry(lock);
+            return outcome;
+        }
+        if self.reordered_lock == Some(outcome.buffer_index) {
+            self.reordered_lock = None;
         }
         if self.reorders {
             // A reordering encoder's lock identity cannot be trusted after a failure: keep the
@@ -946,8 +1027,12 @@ impl<E: VideoEncoder> EncodeSession<E> {
         self.frames_since_idr = 0;
         self.draining = false;
         self.failed = None;
+        self.reordered_lock = None;
         for (index, state) in self.buffer_states.iter_mut().enumerate() {
-            let discard = matches!(*state, BufferState::Queued { .. } | BufferState::Retained);
+            let discard = matches!(
+                *state,
+                BufferState::Queued { .. } | BufferState::Retained | BufferState::Retry(_)
+            );
             if discard {
                 *state = BufferState::Free;
                 let _ = self.free_buffers.offer(index);
@@ -959,7 +1044,13 @@ impl<E: VideoEncoder> EncodeSession<E> {
     /// Returns the due instant of the next pending bitstream lock, if any.
     #[inline]
     pub fn next_lock_due(&self) -> Option<Instant> {
-        self.pending_locks.front().map(|item| item.due_at)
+        self.pending_locks
+            .front()
+            .filter(|item| {
+                self.reordered_lock
+                    .is_none_or(|index| index == item.buffer_index)
+            })
+            .map(|item| item.due_at)
     }
 
     /// Number of bitstream buffers currently available for submission.

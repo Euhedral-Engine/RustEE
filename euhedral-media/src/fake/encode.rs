@@ -9,7 +9,7 @@ use crate::encode::{
     EncodeConfig, EncodeInput, EncodeMeta, EncodeStatus, RateControl, VideoEncoder,
 };
 use crate::error::MediaError;
-use crate::lock_runner::{BitstreamLocker, LockedFrame};
+use crate::lock_runner::{BitstreamLocker, FailedLockDisposition, LockedFrame};
 use crate::types::Timestamp;
 
 /// Configuration for [`FakeVideoEncoder`].
@@ -111,6 +111,21 @@ impl BitstreamLocker for FakeBitstreamLocker {
             out.clear();
             out.extend_from_slice(bytes);
         })
+    }
+
+    fn failed_lock_disposition(
+        &self,
+        buffer_index: usize,
+        _error: &MediaError,
+    ) -> FailedLockDisposition {
+        if self
+            .slots
+            .get(buffer_index)
+            .is_some_and(|buffer| !buffer.pending.is_empty_seq_cst())
+        {
+            return FailedLockDisposition::Retry;
+        }
+        FailedLockDisposition::Released
     }
 
     fn with_locked_bitstream(

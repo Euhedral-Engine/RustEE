@@ -894,6 +894,9 @@ impl NvencEncoder {
         staging: Option<usize>,
     ) {
         self.frame_seq += 1;
+        session.bitstreams[buffer_index]
+            .output_pending
+            .store(true, Ordering::Release);
         if let Some(input) = session.immediate_inputs.get(buffer_index) {
             input.submitted.store(self.frame_seq, Ordering::Release);
         }
@@ -1156,8 +1159,9 @@ impl VideoEncoder for NvencEncoder {
                 )),
             ));
         };
-        let Some(_use_claim) = buffer.use_claim.try_claim() else {
-            return Err((input, MediaError::Busy));
+        let _use_claim = match buffer.try_use(buffer_index) {
+            Ok(claim) => claim,
+            Err(error) => return Err((input, error)),
         };
 
         if let Some(input_state) = session.immediate_inputs.get(buffer_index)
