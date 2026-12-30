@@ -1,36 +1,28 @@
+mod demand;
+mod transfer;
+pub(super) use transfer::Ending;
+use transfer::{Destination, deliver, finish_if_empty, publish_counted};
+
+type FrameProducer = transfer::Writer<FrameBox>;
+type Consumer = transfer::Reader<FrameBox>;
+
 use super::IngestSink;
 use crate::frames::FrameBox;
 use crate::generics::{
     AbstractExecutor, DownstreamSlot, FastReceiverKind, FrameSink, LatticeReceiver, LatticeSource,
 };
-use euhedral_data_structures::atomics::{CachePadded, ClosableCount, Leaving};
-use euhedral_data_structures::queues::PointerSlot;
-use euhedral_data_structures::queues::partitioned::{
-    PartitionedConsumer, PartitionedPointerMpscQueue, PartitionedProducer,
-};
-use euhedral_data_structures::queues::queue::{Multi, Single};
+use euhedral_data_structures::atomics::{ClosableCount, Leaving, PaddedAtomicLong};
+use euhedral_data_structures::queues::PartitionedPointerMpscQueue;
 use euhedral_data_structures::sync::{Callback, ClaimCell, ClaimGuard, HotScope};
 use std::any::Any;
 use std::num::NonZeroUsize;
 use std::panic::{self, AssertUnwindSafe};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering, fence};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
-
-type FrameProducer = PartitionedProducer<FrameBox, Multi, PointerSlot<FrameBox>>;
-type Consumer = PartitionedConsumer<FrameBox, Single, PointerSlot<FrameBox>>;
 
 /// The chunk size of the default queue. Under Miri it is small: initialising a chunk of the full size is most of what a
 /// test that builds a queue costs there, and a small chunk also makes the tests cross chunk boundaries.
 pub const DEFAULT_CHUNK: usize = if cfg!(miri) { 64 } else { 8192 };
-
-/// When a source that was told to finish completes.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum Ending {
-    /// When a drain finds nothing to deliver and the queue is empty.
-    Gracefully,
-    /// As soon as a drain leaves the queue empty.
-    Exhausted,
-}
 
 /// What an owner layered over the queue does when it completes and after each drain.
 pub(super) trait Owner: Send + Sync {
@@ -58,7 +50,7 @@ pub(super) trait Owner: Send + Sync {
 pub(crate) struct QueueSource {
     downstream: DownstreamSlot,
     /// Demand asked for and not yet delivered (Java's padded `demand`).
-    demand: CachePadded<AtomicU64>,
+    demand: PaddedAtomicLong,
     queue: PartitionedPointerMpscQueue<FrameBox>,
     producer: FrameProducer,
     consumer: ClaimCell<Consumer>,
@@ -83,7 +75,7 @@ impl QueueSource {
             PartitionedPointerMpscQueue::with_partitions_and_handles(partitions.get(), chunk_size);
         Arc::new_cyclic(|this: &Weak<Self>| Self {
             downstream: DownstreamSlot::new(),
-            demand: CachePadded::new(AtomicU64::new(0)),
+            demand: PaddedAtomicLong::new(0),
             producer,
             consumer: ClaimCell::new(consumer),
             queue,
@@ -114,46 +106,35 @@ impl QueueSource {
         self.queue.partitions()
     }
 
-    /// Queues `frame` with `offer`, unless publication has closed. The entry is counted first, and left again if
+    /// Queues `frame` at its destination, unless publication has closed. The entry is counted first, and left again if
     /// the offer refuses or panics, so the count never stays above the frames queued.
     #[inline]
-    fn publish(
-        &self,
-        frame: FrameBox,
-        offer: impl FnOnce(&FrameProducer, FrameBox) -> Result<(), FrameBox>,
-    ) -> Result<(), FrameBox> {
+    fn publish(&self, frame: FrameBox, destination: Destination) -> Result<(), FrameBox> {
         let _hot = HotScope::enter();
-        if !self.entries.enter() {
-            self.entries.leave(1);
-            return Err(frame);
-        }
-        let entered = Leaving::new(&self.entries);
-        entered.add(1);
-        #[cfg(test)]
-        tests::run_before_offer_hook();
-        offer(&self.producer, frame)?;
-        entered.keep();
+        publish_counted(&self.entries, frame, &self.producer, destination, || {
+            #[cfg(test)]
+            tests::run_before_offer_hook();
+        })?;
         // A forced close does not wait for publishers: a frame queued as the sink closes is seen either by
         // the drain after the close, or by its publisher here.
-        fence(Ordering::SeqCst);
-        if self.entries.is_closed()
-            && let Some(owner) = self.owner()
-        {
-            // Chain racing publications so the consumer's swap acquires every signaled slot.
-            self.published_after_close.swap(true, Ordering::SeqCst);
-            owner.drain_finished(self);
-        }
+        transfer::notify_after_close(&self.entries, || {
+            if let Some(owner) = self.owner() {
+                // Chain racing publications so the consumer acquires every signaled slot.
+                self.published_after_close.swap(true, Ordering::SeqCst);
+                owner.drain_finished(self);
+            }
+        });
         Ok(())
     }
 
     #[inline]
     pub(super) fn offer(&self, frame: FrameBox) -> Result<(), FrameBox> {
-        self.publish(frame, |producer, frame| producer.offer(frame))
+        self.publish(frame, Destination::Random)
     }
 
     #[inline]
     pub(super) fn offer_seeded(&self, seed: u64, frame: FrameBox) -> Result<(), FrameBox> {
-        self.publish(frame, |producer, frame| producer.offer_seeded(seed, frame))
+        self.publish(frame, Destination::Seed(seed))
     }
 
     #[inline]
@@ -161,7 +142,7 @@ impl QueueSource {
         if partition >= self.partitions() {
             return Err(frame);
         }
-        self.publish(frame, |producer, frame| producer.offer_to(partition, frame))
+        self.publish(frame, Destination::Partition(partition))
     }
 
     #[inline]
@@ -172,38 +153,17 @@ impl QueueSource {
     #[inline]
     pub(super) fn demand(&self) -> u64 {
         // A request past its admission check can bank demand after the closing reset.
-        if self.downstream.is_complete() {
-            return 0;
-        }
-        self.demand.load(Ordering::Acquire)
+        demand::outstanding(&self.demand, self.downstream.is_complete())
     }
 
-    /// Adds `demand`, stopping at the largest value, and returns the total (Java's `accumulate`
-    /// with a positive step, a compare-and-set loop).
     #[inline]
     fn add_demand(&self, demand: u64) -> u64 {
-        self.demand
-            .try_update(Ordering::SeqCst, Ordering::SeqCst, |current| {
-                Some(current.saturating_add(demand))
-            })
-            .map_or_else(
-                |current| current,
-                |previous| previous.saturating_add(demand),
-            )
+        demand::adjust::<true>(&self.demand, demand)
     }
 
-    /// Takes `delivered` off the demand, stopping at zero (Java's `accumulate` with a negative
-    /// step), and returns what is left.
     #[inline]
     fn take_demand(&self, delivered: u64) -> u64 {
-        self.demand
-            .try_update(Ordering::SeqCst, Ordering::SeqCst, |current| {
-                Some(current.saturating_sub(delivered))
-            })
-            .map_or_else(
-                |current| current,
-                |previous| previous.saturating_sub(delivered),
-            )
+        demand::adjust::<false>(&self.demand, delivered)
     }
 
     /// Closes publication and completes the source, leaving what is queued, then fires its completion notification.
@@ -215,11 +175,7 @@ impl QueueSource {
     /// Closes publication and completes the source. Once the caller releases the queued frames, it calls
     /// [`fire_completion`](Self::fire_completion).
     pub(super) fn close_unfired(&self) {
-        self.entries.close();
-        fence(Ordering::SeqCst);
-        // Java forgets the demand (`lazySet(0)`) before it tells the receiver.
-        self.demand.store(0, Ordering::Release);
-        self.downstream.complete();
+        transfer::close_publication(&self.entries, &self.demand, || self.downstream.complete());
     }
 
     /// Fires the source's completion notification.
@@ -229,10 +185,7 @@ impl QueueSource {
 
     /// Completes the source the way its owner does.
     fn complete_owner(&self) {
-        match self.owner() {
-            Some(owner) => owner.complete(self),
-            None => self.close(),
-        }
+        transfer::complete_owner(self.owner(), |owner| owner.complete(self), || self.close());
     }
 
     /// What runs after a drain lets go of the queue (Java's `onDrainFinished`): a waiting `clear`,
@@ -261,9 +214,12 @@ impl QueueSource {
     /// Closes publication, and so ends the source, if it is finishing and nothing is queued or entering.
     #[inline]
     fn end_if_drained(&self, delivered: u64) -> bool {
-        self.finish.load(Ordering::Acquire)
-            && (delivered == 0 || self.ending == Ending::Exhausted)
-            && self.entries.close_if_empty()
+        finish_if_empty(
+            &self.entries,
+            self.finish.load(Ordering::Acquire),
+            self.ending,
+            delivered,
+        )
     }
 
     /// The queue, unless a drain holds it.
@@ -317,7 +273,7 @@ impl QueueSource {
             consumer.drain_while(deliver, |_| false, visible);
             return;
         }
-        consumer.drain_all(deliver);
+        transfer::remove_queued(consumer, deliver);
     }
 
     /// Drops every queued frame plainly. A drain that holds the queue drops them when it lets go,
@@ -382,10 +338,11 @@ impl QueueSource {
                         consumer: Some(consumer),
                         pushed: &pushed,
                     };
-                    let demand = self.demand.load(Ordering::SeqCst);
+                    let demand = self.demand.get() as u64;
                     let queue = guard.consumer.as_mut().expect("held until disarmed");
                     let delivered = match receiver.kind() {
-                        FastReceiverKind::Interceptor(interceptor) => queue.drain_while(
+                        FastReceiverKind::Interceptor(interceptor) => deliver(
+                            queue,
                             |frame| {
                                 pushed.add(1);
                                 interceptor.push_direct(frame);
@@ -393,7 +350,8 @@ impl QueueSource {
                             |_| self.downstream.is_complete(),
                             demand,
                         ),
-                        FastReceiverKind::DefaultExec(executor) => queue.drain_while(
+                        FastReceiverKind::DefaultExec(executor) => deliver(
+                            queue,
                             |frame| {
                                 pushed.add(1);
                                 executor.run(frame);
@@ -401,7 +359,8 @@ impl QueueSource {
                             |_| self.downstream.is_complete(),
                             demand,
                         ),
-                        FastReceiverKind::Custom(custom) => queue.drain_while(
+                        FastReceiverKind::Custom(custom) => deliver(
+                            queue,
                             |frame| {
                                 pushed.add(1);
                                 custom.push(frame);
@@ -414,8 +373,7 @@ impl QueueSource {
                     // Accounted before the claim is released, so the next holder cannot
                     // over-deliver.
                     self.take_demand(delivered);
-                    pushed.leave_now();
-                    consumer.release_seq_cst();
+                    transfer::release_drain(&pushed, consumer);
                     Some(delivered)
                 }
                 _ => {
@@ -442,7 +400,11 @@ impl QueueSource {
         stop: &mut impl FnMut(&FrameBox) -> bool,
         demand: u64,
     ) -> u64 {
-        if demand == 0 || self.downstream.is_complete() || self.downstream.receiver().is_none() {
+        if !transfer::ready(
+            demand,
+            || self.downstream.is_complete(),
+            || self.downstream.receiver().is_some(),
+        ) {
             return 0;
         }
         let Some(queue) = self.try_hold() else {
@@ -455,21 +417,18 @@ impl QueueSource {
             queue: Some(queue),
             removed: &removed,
         };
-        let pulled = guard
-            .queue
-            .as_mut()
-            .expect("held until disarmed")
-            .drain_while(
-                |frame| {
-                    removed.add(1);
-                    consumer(frame);
-                },
-                |frame| self.downstream.is_complete() || stop(frame),
-                demand,
-            );
+        let queue = guard.queue.as_mut().expect("held until disarmed");
+        let pulled = deliver(
+            queue,
+            |frame| {
+                removed.add(1);
+                consumer(frame);
+            },
+            |frame| transfer::stop_before_handoff(frame, self.downstream.is_complete(), &mut *stop),
+            demand,
+        );
         let queue = guard.queue.take().expect("held until disarmed");
-        removed.leave_now();
-        queue.release_seq_cst();
+        transfer::release_drain(&removed, queue);
         // The tail of a pull is lifecycle work only: the waiting `clear` and the owner's hook. It serves no request and
         // pushes nothing (a worker that entered from a pull must not push): a request refused the queue while this pull
         // held it stays pending, with its demand banked, for the next `request`.
@@ -483,7 +442,11 @@ impl QueueSource {
     /// Concrete request path used by internal dispatch.
     #[inline]
     pub(crate) fn request_direct(&self, demand: u64) {
-        if demand == 0 || self.downstream.is_complete() || self.downstream.receiver().is_none() {
+        if !transfer::ready(
+            demand,
+            || self.downstream.is_complete(),
+            || self.downstream.receiver().is_some(),
+        ) {
             return;
         }
         #[cfg(test)]
@@ -508,8 +471,7 @@ impl Drop for RequestDrainGuard<'_> {
             // What was pushed is off the demand, so a later holder pushes no more than was asked
             // for.
             self.source.take_demand(self.pushed.held());
-            self.pushed.leave_now();
-            consumer.release_seq_cst();
+            transfer::release_drain(self.pushed, consumer);
             let _ = panic::catch_unwind(AssertUnwindSafe(|| self.source.drain_finished()));
         }
     }
@@ -526,8 +488,7 @@ struct PullDrainGuard<'a> {
 impl Drop for PullDrainGuard<'_> {
     fn drop(&mut self) {
         if let Some(queue) = self.queue.take() {
-            self.removed.leave_now();
-            queue.release_seq_cst();
+            transfer::release_drain(self.removed, queue);
             let _ = panic::catch_unwind(AssertUnwindSafe(|| self.source.drain_finished()));
         }
     }
@@ -536,7 +497,7 @@ impl Drop for PullDrainGuard<'_> {
 impl Drop for QueueSource {
     /// Drops every frame still queued plainly.
     fn drop(&mut self) {
-        self.consumer.get_mut().drain_all(drop);
+        transfer::remove_queued(self.consumer.get_mut(), drop);
     }
 }
 

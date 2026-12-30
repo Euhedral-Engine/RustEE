@@ -485,7 +485,13 @@ fn request_without_a_receiver_banks_nothing() {
 fn demand_saturates_and_floors_at_zero() {
     let sink = QueueIngestSink::new();
     let source = &sink.source;
+    let high_bit = 1_u64 << 63;
+    assert_eq!(source.add_demand(high_bit - 1), high_bit - 1);
+    assert_eq!(source.add_demand(1), high_bit);
+    assert_eq!(sink.demand(), high_bit);
+    assert_eq!(source.take_demand(1), high_bit - 1);
     assert_eq!(source.add_demand(u64::MAX), u64::MAX);
+    assert_eq!(sink.demand(), u64::MAX);
     assert_eq!(source.add_demand(u64::MAX), u64::MAX);
     assert_eq!(source.add_demand(1), u64::MAX);
     assert_eq!(source.take_demand(u64::MAX), 0);
@@ -780,15 +786,13 @@ fn concurrent_publications_behind_a_held_cancellation_drain_are_discarded_once()
                 let pending = frame(partition as u64);
                 let queue = &source;
                 let publisher = scope.spawn(move || {
-                    queue
-                        .publish(pending, |producer, pending| {
-                            admitted.send(()).unwrap();
-                            resume_rx
-                                .recv_timeout(guard)
-                                .expect("the cancellation drain did not reach the last partition");
-                            producer.offer_to(partition, pending)
-                        })
-                        .unwrap();
+                    before_offer(move || {
+                        admitted.send(()).unwrap();
+                        resume_rx
+                            .recv_timeout(guard)
+                            .expect("the cancellation drain did not reach the last partition");
+                    });
+                    queue.offer_to(partition, pending).unwrap();
                     published.send(()).unwrap();
                 });
                 (resume, publisher)

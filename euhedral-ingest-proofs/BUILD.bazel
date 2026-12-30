@@ -59,8 +59,12 @@ rust_library(
     srcs = [
         "//euhedral-core:src/ingest/array/batch.rs",
         "//euhedral-core:src/ingest/dead_letter/dispatch.rs",
+        "//euhedral-core:src/ingest/queue/demand.rs",
+        "//euhedral-core:src/ingest/queue/transfer.rs",
+        "//euhedral-core:src/ingest/queue/verus/mod.rs",
         "//euhedral-core:src/ingest/single_use/access.rs",
         "//euhedral-core:src/ingest/single_use/slot.rs",
+        "//euhedral-core:tests/unit/ingest/queue/admission.rs",
     ] + glob(["src/**/*.rs"]),
     version = "0.1.0",
     visibility = ["//visibility:public"],
