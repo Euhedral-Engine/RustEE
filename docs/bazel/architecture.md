@@ -141,8 +141,7 @@ test (the shared generator gives an integration test its package's binaries). It
     `benches/`, `build.rs`), gathered at the root, plus `Cargo.lock`, `cargo-bazel-lock.json` and `bazel_gen.toml`.
     Without them in `data` the sandbox has no copy to read.
   - It runs under Bazel only: there is no generator crate in the Cargo workspace any more, so `cargo test` does not run
-    it. The `bazel` CI job runs whenever any crate is affected (`scripts/ci/affected.py`; a root build file affects
-    all), which covers every change that can make a BUILD file stale.
+    it. The Linux Bazel job runs the generated-build check even when every individual target has a reusable pass.
   - The runfiles copy holds only the files the BUILD files gather, so it cannot see a BUILD file added by hand outside
     them (the old test, under Bazel, could not either; under Cargo it walked the real tree). The `bazel` CI job's step
     "The BUILD files are generated" runs `bazel run //:gazelle -- -mode=diff`, which walks the real tree and fails
@@ -274,9 +273,7 @@ included).
 Rejected:
 
 - **Documenting an exception to C10:** keeping `mise.toml` as the only source would make RustEE the one Rust repository
-  whose IDE toolchain and CI toolchain come from different files, and it gains nothing. The file costs one line in each
-  of the two workflows' "root build file" lists. `scripts/ci/affected.py` already treats `rust-toolchain.toml` as a
-  root build file, so CI needs no change to see it.
+  whose IDE toolchain and CI toolchain come from different files. The pinned toolchain is already a CI input.
 
 ### What runs where
 
@@ -407,8 +404,7 @@ merges before it.
 
 1. **Toolchain pins.** The workspace test `tests/toolchain_pin.rs` compares `rust-toolchain.toml`, `mise.toml` and both toolchain declarations in `MODULE.bazel`.
 
-   `affected.py` already counts the toolchain file as a root build file. *Done:* the gate is green, the pin test fails
-   on a mismatched pin, and the gate runs nothing else new. *Parallel with 2a and 2b.*
+   The gate fails when the pins disagree.
 2. **(a) Tests write scratch files under `TEST_TMPDIR` when it is set.** The six sites:
    - `euhedral-io`: `src/uring.rs`, `tests/unit/win/live.rs`, `tests/key_frame.rs`, `tests/io_owned.rs`;
    - `euhedral-gpu`: `src/module_cache.rs`, `tests/cuda.rs`.
@@ -434,14 +430,9 @@ merges before it.
    - In `.gitignore`: `/bazel-*` and `user.bazelrc`.
    - `.gitattributes` (LF for the Bazel files, `Cargo.toml` and `Cargo.lock`), `MODULE.bazel.lock` and `cargo-bazel-lock.json`. The pin test
      is extended to `MODULE.bazel`, and its failure message names `bazel mod deps`.
-   - `scripts/ci/affected.py` and its tests: the root Bazel files (`MODULE.bazel`, `MODULE.bazel.lock`, `.bazelrc`,
-     `.bazelversion`, `.bazelignore`, the root `BUILD.bazel`) affect everything (the full Cargo run and every Miri
-     shard). A crate's `BUILD.bazel` affects that crate. Any member's `Cargo.toml`, and any change under a member's
-     `src/`, `tests/`, `examples/` or `benches/` or to its `build.rs`, affected the generator crate (its stale test under Cargo); with the shared generator the stale test is a Bazel test
-     of the root, so the rule is gone and the Bazel job runs for any affected crate (see the stale check).
+   - The Linux Bazel job checks dependency locks and generated BUILD files independently of target reuse.
 
-   *Done:* `bazel query @crates//...` resolves, forge's `check-repo.sh .` passes C1 to C4, and the affected-file tests
-   cover the new files. *After 1.*
+   *Done:* `bazel query @crates//...` resolves, forge's `check-repo.sh .` passes C1 to C4, and the gate covers the new files. *After 1.*
 4. **The generator, the BUILD files and the stale check.** Add:
    - the generator (now the shared one, `bazel_gen.toml`), `//:gazelle`, the stale test with its lock check, and the generated
      `BUILD.bazel` of every crate in the three worlds. Every test whose resolved features include

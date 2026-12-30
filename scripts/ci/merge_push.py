@@ -13,7 +13,7 @@ Anything else, an error, a timeout, a missing token or malformed data runs the p
 
 Usage (the workflow's step; the token comes from the environment, never from an argument):
     python3 -I scripts/ci/merge_push.py --github-output "$GITHUB_OUTPUT"
-Writes `skip=true|false`. On a skip it also writes every output `affected.py` writes for a change that affects nothing.
+Writes `skip=true|false`. On a skip it also writes every output `select_checks.py` writes for a change that affects nothing.
 Prints one line naming the reason (and the HTTP status of a failed call).
 """
 
@@ -146,7 +146,7 @@ def decide(env, get=fetch, git=run_git):
 
 
 def workspace_crates(root):
-    """The output names of the workspace members, as `affected.py` makes them."""
+    """The output names of the workspace members, as `select_checks.py` makes them."""
     with open(os.path.join(root, "Cargo.toml")) as f:
         members = re.search(r"^members\s*=\s*\[([^\]]*)\]", f.read(), re.M)
     names = re.findall(r'"([^"]+)"', members.group(1)) if members else []
@@ -156,7 +156,7 @@ def workspace_crates(root):
 
 
 def nothing_affected(crates, reason):
-    """What `affected.py` publishes for a change that affects nothing."""
+    """What `select_checks.py` publishes for a change that affects nothing."""
     out = {"any": "false", "everything": "false", "args": "", "packages": "", "crates": ""}
     out.update({"lint_any": "false", "lint_packages": "", "lint_crates": ""})
     out.update({crate: "false" for crate in crates})

@@ -1,0 +1,141 @@
+"""Behavioral checks for digest history and attestation."""
+
+from pathlib import Path
+import sys
+import unittest
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from attest import records
+from pick import Gitea, clean_merge, match_history, merged_checks, plan
+
+KEY = "a" * 16
+OTHER = "b" * 16
+HEAD = "a" * 40
+BASE = "b" * 40
+STEP = "Run tests"
+
+
+def status(state, key, *, login="gate-rustee", number=1, check="test"):
+    return {
+        "creator": {"login": login},
+        "context": f"rustee/job/{check}",
+        "description": f"key {key}" if key else "",
+        "state": state,
+        "id": number,
+    }
+
+
+def job(state, step_state=None):
+    return {
+        "status": "completed",
+        "conclusion": state,
+        "steps": [{"name": STEP, "conclusion": step_state or state}],
+    }
+
+
+class History:
+    def __init__(self, rows):
+        self.rows = rows
+
+    def statuses(self, sha):
+        result = self.rows[sha]
+        if isinstance(result, OSError):
+            raise result
+        return result
+
+
+class PickTests(unittest.TestCase):
+    def test_a_revert_reuses_the_older_pass(self):
+        api = History({HEAD: [status("failure", OTHER)], BASE: [status("success", KEY)]})
+        self.assertEqual(match_history({"test": KEY}, [HEAD, BASE], api), ({"test": BASE}, set()))
+
+    def test_matching_and_legacy_failures_require_execution(self):
+        for key in (KEY, ""):
+            with self.subTest(key=key):
+                api = History({HEAD: [status("failure", key)], BASE: [status("success", KEY)]})
+                self.assertEqual(match_history({"test": KEY}, [HEAD, BASE], api), ({}, {"test"}))
+
+    def test_unreadable_statuses_run_unresolved_checks(self):
+        api = History({HEAD: [status("success", KEY)], BASE: OSError()})
+        carried, blocked = match_history({"test": KEY, "lint": KEY}, [HEAD, BASE], api)
+        self.assertEqual(carried, {"test": HEAD})
+        self.assertEqual(blocked, {"lint"})
+
+    def test_untrusted_status_does_not_replace_gate_failure(self):
+        api = History({HEAD: [
+            status("failure", KEY),
+            status("success", KEY, login="someone-else", number=2),
+        ]})
+        self.assertEqual(match_history({"test": KEY}, [HEAD], api), ({}, {"test"}))
+
+    def test_manual_dispatch_selects_every_check_without_reading_history(self):
+        self.assertEqual(
+            plan(["test", "lint"], {"test": KEY}, "workflow_dispatch", HEAD, BASE, History({})),
+            {"selected": ["test", "lint"], "carried": {}, "merged": {}},
+        )
+
+    def test_status_pagination_rejects_a_repeated_page(self):
+        api = Gitea("https://example.invalid/api/v1", "owner/repo", "")
+        with patch.object(api, "request", return_value=[status("success", KEY)]):
+            with self.assertRaises(ValueError):
+                api.statuses(HEAD)
+
+    def test_clean_merge_refuses_to_inherit_a_different_pr_tree(self):
+        api = Gitea("https://example.invalid/api/v1", "owner/repo", "")
+        pull = {
+            "number": 1,
+            "merged": True,
+            "merge_commit_sha": HEAD,
+            "base": {"ref": "main"},
+            "head": {"sha": BASE},
+        }
+        with (
+            patch.object(api, "request", return_value=pull),
+            patch.object(api, "pages") as pages,
+            patch("pick.check_history"),
+            patch("pick.run_git", side_effect=["pr-tree", "merged-tree"]),
+        ):
+            self.assertIsNone(clean_merge(api, HEAD, "c" * 40))
+            pages.assert_not_called()
+
+    def test_merge_proof_only_inherits_successful_execution_steps(self):
+        groups = {name: {"job": name, "step": STEP} for name in ("test", "lint", "absent")}
+        proof = BASE, {"test": job("success"), "lint": job("success", "skipped")}
+        self.assertEqual(merged_checks(groups, groups, proof), {"test": BASE})
+
+
+class AttestTests(unittest.TestCase):
+    def setUp(self):
+        self.groups = {name: {"job": "bazel", "step": STEP} for name in ("test", "lint")}
+        self.digests = dict.fromkeys(self.groups, KEY)
+
+    def test_skipped_cancelled_and_pre_execution_failures_are_not_revocations(self):
+        for outcome in (job("skipped"), job("cancelled"), job("failure", "skipped")):
+            with self.subTest(outcome=outcome):
+                selection = {"selected": ["test"], "carried": {}}
+                self.assertEqual(list(records(
+                    self.groups, {"bazel": outcome}, self.digests, selection, {},
+                )), [])
+
+    def test_grouped_execution_failure_does_not_blame_individual_targets(self):
+        selection = {"selected": ["test", "lint"], "carried": {}}
+        self.assertEqual(list(records(
+            self.groups, {"bazel": job("failure")}, self.digests, selection, {},
+        )), [])
+
+    def test_single_target_execution_failure_revokes_its_digest(self):
+        selection = {"selected": ["test"], "carried": {}}
+        self.assertEqual(list(records(
+            self.groups, {"bazel": job("failure")}, self.digests, selection, {},
+        )), [("test", "failure", f"key {KEY}")])
+
+    def test_carry_never_overwrites_a_standing_failure(self):
+        selection = {"selected": [], "carried": {"test": BASE, "lint": BASE}}
+        self.assertEqual(list(records(
+            self.groups, {}, self.digests, selection, {"test": "failure"},
+        )), [("lint", "success", f"carried from {BASE[:8]}; key {KEY}")])
+
+
+if __name__ == "__main__":
+    unittest.main()

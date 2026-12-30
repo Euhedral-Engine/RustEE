@@ -50,12 +50,19 @@ def gitea_bazel_options(row):
 def main():
     row = json.loads(os.environ["MIRI_ROW"])
     shards = json.loads(SHARDS_FILE.read_text(encoding="utf-8"))
+    from run_selected import carried_keys
+
+    targets = test_arguments(row, shards)
+    key = "miri/" + targets[0].rsplit(":", 1)[1]
+    if len(targets) == 1 and key in carried_keys(os.environ.get("BAZEL_SELECTION")):
+        print(f"Reused pass for {row['name']}")
+        return 0
     args = ["bazel", "test", "--config=ci", "--test_tag_filters=miri"]
     if os.environ.get("MIRI_BAZEL_CI") == "true":
         args.extend(gitea_bazel_options(row))
     if disk_cache := os.environ.get("MIRI_DISK_CACHE"):
         args.append(f"--disk_cache={Path(disk_cache).expanduser()}")
-    return subprocess.call(args + test_arguments(row, shards))
+    return subprocess.call(args + targets)
 
 
 if __name__ == "__main__":
