@@ -13,6 +13,7 @@ mod bounded_refresh;
 mod bounded_retirement;
 mod chunk_allocation;
 pub(in crate::queues) mod chunk_link;
+pub(in crate::queues) mod drain_guard;
 mod growing_handoff;
 #[cfg(verus_keep_ghost)]
 pub(in crate::queues) mod growing_protocol;

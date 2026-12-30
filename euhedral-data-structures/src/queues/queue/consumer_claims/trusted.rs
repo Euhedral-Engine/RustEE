@@ -402,12 +402,12 @@ impl<T, S: SlotStorage<T>> DiscardClaimed<T, S> for Consumer<T, Multi, S> {
         // SAFETY: the held claim keeps this caller the exclusive consumer throughout the drain.
         let _count = unsafe {
             proof_with! {
-                Tracked(&mut active), Tracked(&mut reader), Tracked(&mut op_view), Tracked(visible)
+                Tracked(&mut active), Tracked(&mut reader), Tracked(&mut op_view), Tracked(visible), Tracked(&mut None)
                 => (Tracked(claims), Ghost(trace), Tracked(empty), Tracked(pubs), Tracked(head))
             }
             consumer
                 .core
-                .sc_drain(&mut discard, &mut never_stop, u64::MAX)
+                .sc_drain(&(), &mut discard, &mut never_stop, u64::MAX)
         };
         proof_decl! {
             let ghost after_drain = op_view@;

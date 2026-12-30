@@ -23,8 +23,8 @@ use crate::queues::sp_access::verus::multi_producer::live::{
     head_bound_order as live_head_bound_order, head_read_budget_upper_bound, issue_pair,
     leave_observer as live_leave_observer, metered_publication, pending_after_front,
     prepare_reservation, publication_budget_bound, publications_span_chunks,
-    reclaim_observer_share as live_reclaim_observer_share, redeem_publication,
-    retire_cycle_ceiling, slide_cycle_floor_pair as live_slide_cycle_floor_pair,
+    reclaim_observer_share as live_reclaim_observer_share, retire_cycle_ceiling,
+    slide_cycle_floor_pair as live_slide_cycle_floor_pair,
     slide_cycle_floor_sole as live_slide_cycle_floor_sole, start_meter, tail_read_behind_capacity,
     tail_read_budget_upper_bound,
 };
@@ -478,17 +478,6 @@ impl<T, S: SlotStorage<T>> MpLiveSession<T, S> {
         opens_invariants [self.namespace()]
     {
         metered_publication(self.shared.borrow(), credit, floor, receipt.pub_receipt.tracked_borrow());
-    }
-
-    pub(in crate::queues) proof fn funded_dequeue(
-        tracked &self, tracked credit: OpenInvariantCredit,
-        tracked meter: CycleMeter, issued: nat, next: nat, tracked deq: &MpDequeue<T, S>,
-    ) -> (tracked updated: CycleMeter)
-        requires self.metered(&meter, issued, next), self.dequeued(deq), deq.position() == next,
-        ensures self.metered(&updated, issued, next + 1), next < issued,
-        opens_invariants [self.namespace()]
-    {
-        redeem_publication(self.shared.borrow(), credit, meter, &deq.receipt)
     }
 
     /// A producer can request credit for one reservation at a time on this session.
@@ -2135,6 +2124,7 @@ impl<T, S: SlotStorage<T>> MpLiveSession<T, S> {
         ensures
             self.shared@.namespace() == self.namespace(),
             consumer.arc().mp_attached(),
+            consumer.arc().mp_live_shared() == self.shared@,
             consumer.arc().mp_live_shared().constant().pub_log == self.shared@.constant().pub_log,
     {}
 

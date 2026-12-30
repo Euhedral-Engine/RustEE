@@ -109,6 +109,11 @@ Pass a `Leaving` guard holding one entry and an `OfferDestination` of
 must leave the entry once. An invalid partition or a guard with any other
 count returns the item unchanged and releases the held entries.
 
+With a single consumer, use `drain_counted(&guard, consume, stop, limit)` to
+hold each removed entry before its callback runs. Supply a guard for the
+same count used for every queued item. A stop retains the front item and
+continues at the next partition. Drop the guard to leave its entries.
+
 ```rust
 use euhedral_data_structures::queues::{MpscQueue, PartitionedMpscQueue};
 

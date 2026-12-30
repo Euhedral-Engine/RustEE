@@ -1879,10 +1879,10 @@ impl<T, S: SlotStorage<T>> McDrainBatch<T, S> for Consumer<T, Multi, S> {
         // SAFETY: `lock` keeps this caller the sole active consumer until released.
         let drained = unsafe {
             proof_with! {
-                Tracked(&mut active), Tracked(&mut reader), Tracked(&mut op_view), Tracked(prefix)
+                Tracked(&mut active), Tracked(&mut reader), Tracked(&mut op_view), Tracked(prefix), Tracked(&mut None)
                 => (Tracked(batch_claims), Ghost(drain_trace), Tracked(_batch_empty), Tracked(batch_mp_rcpts), Tracked(batch_mp_head))
             }
-            consumer.core.sc_drain(consume, stop, batch)
+            consumer.core.sc_drain(&(), consume, stop, batch)
         };
         *total += drained;
         let done = drained >= batch;

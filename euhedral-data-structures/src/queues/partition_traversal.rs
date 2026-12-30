@@ -111,6 +111,7 @@ pub(crate) trait PartitionDrain {
     #[verifier::prophetic]
     spec fn future_partitions(&self) -> Seq<Self::Partition>;
     spec fn anchor(&self) -> Self::Anchor;
+    spec fn held(&self) -> Option<int>;
     spec fn callbacks(&self) -> Self::Callbacks;
     spec fn uses_predicate(callbacks: Self::Callbacks) -> bool;
     #[verifier::prophetic]
@@ -137,6 +138,8 @@ pub(crate) trait PartitionDrain {
             final(self).partitions() == old(self).partitions(),
             final(self).future_partitions() == old(self).future_partitions(),
             final(self).anchor() == old(self).anchor(),
+            final(self).held().is_some() == old(self).held().is_some(),
+            old(self).held().is_some() ==> final(self).held().unwrap() == old(self).held().unwrap() + count,
             final(history).matches(old(history).identity(), old(history).handles()),
             final(history).events() == old(history).events().push(Dispatch::Drain {
                 drain_handle: old(self).partitions()[partition as int],
@@ -176,6 +179,8 @@ pub(crate) fn drain_partitions<D: PartitionDrain>(
         final(drain).partitions() == old(drain).partitions(),
         final(drain).future_partitions() == old(drain).future_partitions(),
         final(drain).anchor() == old(drain).anchor(),
+        final(drain).held().is_some() == old(drain).held().is_some(),
+        old(drain).held().is_some() ==> final(drain).held().unwrap() == old(drain).held().unwrap() + total,
         limit == 0 ==> *final(drain) == *old(drain),
         limit > 0 ==> final(drain).ready(),
         final(history).matches(old(history).identity(), old(history).handles()),
@@ -218,6 +223,8 @@ pub(crate) fn drain_partitions<D: PartitionDrain>(
             drain.partitions() == configured,
             drain.future_partitions() == forecast,
             drain.anchor() == fixed,
+            drain.held().is_some() == old(drain).held().is_some(),
+            old(drain).held().is_some() ==> drain.held().unwrap() == old(drain).held().unwrap() + total,
             fixed == old(drain).anchor(),
             forecast == old(drain).future_partitions(),
             configured == old(drain).partitions(),
@@ -286,6 +293,8 @@ pub(crate) fn drain_partitions_from_zero<D: PartitionDrain>(
         final(drain).partitions() == old(drain).partitions(),
         final(drain).future_partitions() == old(drain).future_partitions(),
         final(drain).anchor() == old(drain).anchor(),
+        final(drain).held().is_some() == old(drain).held().is_some(),
+        old(drain).held().is_some() ==> final(drain).held().unwrap() == old(drain).held().unwrap() + total,
         limit == 0 ==> *final(drain) == *old(drain),
         limit > 0 ==> final(drain).ready(),
         final(history).matches(old(history).identity(), old(history).handles()),
@@ -320,6 +329,8 @@ pub(crate) fn drain_partitions_from_zero<D: PartitionDrain>(
             drain.partitions() == configured,
             drain.future_partitions() == forecast,
             drain.anchor() == fixed,
+            drain.held().is_some() == old(drain).held().is_some(),
+            old(drain).held().is_some() ==> drain.held().unwrap() == old(drain).held().unwrap() + total,
             fixed == old(drain).anchor(),
             forecast == old(drain).future_partitions(),
             configured == old(drain).partitions(),

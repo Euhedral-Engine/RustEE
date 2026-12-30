@@ -494,6 +494,7 @@ impl<T, S: SlotStorage<T>> PartitionedConsumer<T, Single, S> {
         let (count, Ghost(event), Tracked(batch)) = drain_single(
             &mut self.consumers[index],
             Ghost(canonical),
+            &(), Tracked(&mut None),
             &mut consume,
             &mut stop,
             limit,
