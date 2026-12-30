@@ -402,10 +402,17 @@ jobs:
   # Check the release proof counts for each action and audit
   # each crate's VIR from that build. Separate probes exercise the weak-memory rules.
   verus:
+    name: verus (${{ matrix.crate }})
     needs: changes
     strategy:
       matrix:
-        root: [weak, structures, core]
+        include:
+          - root: weak
+            crate: euhedral-weak-memory
+          - root: structures
+            crate: euhedral-data-structures
+          - root: core
+            crate: euhedral-core
     if: needs.changes.outputs.proofs == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 60

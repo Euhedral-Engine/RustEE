@@ -922,7 +922,7 @@ class Gitea(unittest.TestCase):
             "device-bazel": {"needs", "if", "runs-on", "defaults", "env", "steps"},
             "miri-build": {"needs", "if", "runs-on", "env", "steps"},
             "miri": {"name", "needs", "if", "strategy", "runs-on", "env", "steps"},
-            "verus": {"needs", "if", "strategy", "runs-on", "defaults", "env", "steps"},
+            "verus": {"name", "needs", "if", "strategy", "runs-on", "defaults", "env", "steps"},
             "windows-bazel": {"needs", "if", "runs-on", "defaults", "steps"},
             "ci-ok": {"needs", "if", "runs-on", "env", "steps"},
         }
@@ -1155,11 +1155,20 @@ class Gitea(unittest.TestCase):
             self.assertIn("steps", body, job)
             self.assertIn("runs-on", body, job)
 
+    def test_verus_jobs_display_the_crate_for_each_proof_root(self):
+        for doc in (GITEA, GITHUB):
+            job = doc["jobs"]["verus"]
+            self.assertEqual(job.get("name"), "verus (${{ matrix.crate }})")
+            self.assertEqual(job["strategy"], {"matrix": {"include": [
+                {"root": "weak", "crate": "euhedral-weak-memory"},
+                {"root": "structures", "crate": "euhedral-data-structures"},
+                {"root": "core", "crate": "euhedral-core"},
+            ]}})
+
     def test_a_failed_proof_fails_the_run(self):
         for doc in (GITEA, GITHUB):
             self.assertEqual(doc["jobs"]["verus"]["if"], "needs.changes.outputs.proofs == 'true'")
             self.assertIn("steps.affected.outputs.euhedral_core", doc["jobs"]["changes"]["outputs"]["proofs"])
-            self.assertEqual(doc["jobs"]["verus"]["strategy"], {"matrix": {"root": ["weak", "structures", "core"]}})
             commands = [step.get("run") for step in steps(doc, "verus")]
             self.assertIn('/usr/bin/python3 -I scripts/verus/measure_step.py release /usr/bin/bash scripts/verus/release.sh "$PROOF_ROOT"',
                           commands)
