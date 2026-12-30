@@ -769,7 +769,9 @@ fn a_pool_with_frame_capacity_zero_takes_frames_and_yields_them_in_offer_order()
     let pool = WorkPool::unattached(kit.spec(1, 0, Clock::wall()).with_frame_capacity(0)).unwrap();
     let finished = pool.take_frame(1);
     let serial = finished.serial;
-    Job::do_finally(finished);
+    DefaultExecutor::new().run(finished.into_box());
+    assert_eq!(kit.seen.try_recv().unwrap(), Ev::Ran(1));
+    assert_eq!(kit.seen.try_recv().unwrap(), Ev::Finally(1));
     let next = pool.take_frame(2);
     assert_ne!(
         next.serial, serial,

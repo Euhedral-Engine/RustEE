@@ -53,6 +53,7 @@ filegroup(
         "//euhedral-data-structures:verus-files.toml",
         "//euhedral-gpu:clippy.toml",
         "//euhedral-graph:clippy.toml",
+        "//euhedral-hashing:tests/verus_trust/tokens.rs",
         "//euhedral-ingest-proofs:verus-files.toml",
         "//euhedral-io:clippy.toml",
         "//euhedral-weak-memory:verus-files.toml",

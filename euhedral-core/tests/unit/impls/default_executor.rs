@@ -288,7 +288,7 @@ fn a_custom_executor_supplies_execute_and_clone() {
 
         fn execute(&self, frame: &mut FrameBox) -> Result<(), FrameError> {
             self.executed.fetch_add(1, Ordering::Relaxed);
-            frame.execute()
+            DefaultExecutor::new().execute(frame)
         }
 
         fn hook_on_clone(&self, cpu: Option<usize>) -> Self {
@@ -554,4 +554,31 @@ fn batch_and_completion_recover_when_panic_payload_drop_panics() {
     assert_eq!(dropped.load(Ordering::Relaxed), 2);
     assert!(batch.is_empty());
     assert_eq!(events(&log), ["execute", "finally"]);
+}
+
+// Tests that observe or change a frame between execution and finalization.
+impl DefaultExecutor {
+    pub(crate) fn execute_typed<F: Frame>(frame: &mut TypedFrame<F>) -> Result<(), FrameError> {
+        frame.execute()
+    }
+
+    pub(crate) fn finish_typed<F: Frame>(frame: TypedFrame<F>) {
+        frame.do_finally();
+    }
+
+    pub(crate) fn fail_typed<F: Frame>(frame: TypedFrame<F>, error: FrameError) {
+        frame.do_finally_with_error(error);
+    }
+
+    pub(crate) fn recycle_typed<F: Frame>(frame: TypedFrame<F>) {
+        frame.recycle();
+    }
+
+    pub(crate) fn finish_box(frame: FrameBox) {
+        frame.do_finally();
+    }
+
+    pub(crate) fn fail_box(frame: FrameBox, error: FrameError) {
+        frame.do_finally_with_error(error);
+    }
 }

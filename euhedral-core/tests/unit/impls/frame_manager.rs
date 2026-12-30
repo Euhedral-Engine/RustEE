@@ -1,6 +1,7 @@
 use super::*;
 use crate::flow_control::RoutingPolicy;
 use crate::frames::{FrameError, FrameHeader};
+use crate::impls::DefaultExecutor;
 use euhedral_hardware_utils::topology::CpuInfo;
 use std::collections::HashSet;
 use std::sync::Barrier;
@@ -273,7 +274,7 @@ fn a_raw_checkout_keeps_the_last_run_and_a_refill_resets_it() {
     let last_hash = frame.header().routing_hash();
     frame.kill();
     let first = address(&frame);
-    frame.do_finally();
+    DefaultExecutor::finish_typed(frame);
 
     let raw = manager.get().unwrap();
     assert_eq!(address(&raw), first);
@@ -283,7 +284,7 @@ fn a_raw_checkout_keeps_the_last_run_and_a_refill_resets_it() {
     assert_eq!(raw.header().routing_hash(), last_hash);
     assert!(!raw.is_alive());
     assert!(manager.get().is_none());
-    raw.do_finally();
+    DefaultExecutor::finish_typed(raw);
 
     let refilled = manager.get_or_create(2);
     assert_eq!(address(&refilled), first);
@@ -347,9 +348,9 @@ fn recyclers_name_their_pool() {
 #[test]
 fn a_frame_returns_itself_through_its_recycler() {
     let mut manager = FrameManager::new();
-    Pooled::managed(1, 1, &manager).do_finally();
-    Pooled::managed(2, 2, &manager).do_finally_with_error(FrameError::Cancelled);
-    Pooled::managed(3, 3, &manager).recycle();
+    DefaultExecutor::finish_typed(Pooled::managed(1, 1, &manager));
+    DefaultExecutor::fail_typed(Pooled::managed(2, 2, &manager), FrameError::Cancelled);
+    DefaultExecutor::recycle_typed(Pooled::managed(3, 3, &manager));
     assert_eq!(manager.recycle_queue_size(), 3);
     assert_eq!(manager.dump(u64::MAX), 3);
 }
@@ -364,7 +365,7 @@ fn frames_returned_after_the_pool_is_gone_are_dropped() {
     drop(manager);
 
     assert!(!recycler.recycle(Pooled::new(2, 2)));
-    frame.do_finally();
+    DefaultExecutor::finish_typed(frame);
     assert_eq!(drops.load(Ordering::Relaxed), 1);
 }
 
@@ -375,7 +376,7 @@ fn dropping_the_pool_drops_the_frames_it_holds() {
     for i in 0..5 {
         let mut frame = Pooled::managed(i, i, &manager);
         frame._drops = Some(DropCounter(drops.clone()));
-        frame.do_finally();
+        DefaultExecutor::finish_typed(frame);
     }
     manager.get();
     assert_eq!(manager.buffered(), 4);

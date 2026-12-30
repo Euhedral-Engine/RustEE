@@ -1,4 +1,6 @@
 use super::*;
+use crate::generics::AbstractExecutor;
+use crate::impls::DefaultExecutor;
 use euhedral_hashing::hasher_api::mix;
 
 struct TestFrame {
@@ -193,18 +195,18 @@ fn kill_sets_the_shared_switch() {
 fn execute_runs_the_override_or_the_no_op_default() {
     let mut frame = TestFrame::new(0x8000);
     assert!(!frame.executed);
-    frame.execute().unwrap();
+    DefaultExecutor::execute_typed(&mut frame).unwrap();
     assert!(frame.executed);
 
     let mut default = TypedFrame::new(FrameHeader::new(0x8001), DefaultFrame);
-    assert!(default.execute().is_ok());
+    assert!(DefaultExecutor::execute_typed(&mut default).is_ok());
 }
 
 #[test]
 fn finalizers_without_a_pool_drop_the_frame() {
-    TestFrame::new(0x9000).do_finally();
-    TestFrame::new(0x9001).do_finally_with_error(FrameError::Cancelled);
-    TestFrame::new(0x9002).recycle();
+    DefaultExecutor::finish_typed(TestFrame::new(0x9000));
+    DefaultExecutor::fail_typed(TestFrame::new(0x9001), FrameError::Cancelled);
+    DefaultExecutor::recycle_typed(TestFrame::new(0x9002));
 }
 
 #[test]
@@ -215,12 +217,12 @@ fn frames_are_usable_as_frame_boxes() {
         DummyFrame::boxed(),
     ];
     for frame in &mut frames {
-        frame.execute().unwrap();
+        DefaultExecutor::new().execute(frame).unwrap();
     }
     let ids: Vec<u64> = frames.iter().map(|f| f.header().id_hash()).collect();
     assert_eq!(ids, [1, 2, 0]);
     for frame in frames {
-        frame.do_finally();
+        DefaultExecutor::finish_box(frame);
     }
 }
 
@@ -239,7 +241,7 @@ fn the_dummy_frame_is_inert() {
     assert_eq!(dummy.header().id_hash(), 0);
     assert!(dummy.header().is_ordered());
     assert!(dummy.is_alive());
-    assert!(dummy.execute().is_ok());
+    assert!(DefaultExecutor::execute_typed(&mut dummy).is_ok());
 }
 
 #[test]
@@ -299,7 +301,7 @@ fn frame_box_execute_allows_disjoint_header_and_body_mutation() {
 
     let mut frame = FrameBox::new(FrameHeader::new(11), HeaderMutator { runs: 0 });
     assert!(frame.header().is_ordered());
-    frame.execute().unwrap();
+    DefaultExecutor::new().execute(&mut frame).unwrap();
     assert!(!frame.header().is_ordered());
     assert_eq!(frame.downcast_ref::<HeaderMutator>().unwrap().runs, 1);
 }
@@ -360,8 +362,8 @@ fn frame_box_recycle_reuses_same_allocation_across_rounds() {
     let original_addr = &*typed as *const Pooled as usize;
 
     let mut boxed = typed.into_box();
-    boxed.execute().unwrap();
-    boxed.do_finally();
+    DefaultExecutor::new().execute(&mut boxed).unwrap();
+    DefaultExecutor::finish_box(boxed);
 
     let mut recycled = pool.lock().unwrap().pop().expect("frame returned to pool");
     assert_eq!(&*recycled as *const Pooled as usize, original_addr);
@@ -371,8 +373,8 @@ fn frame_box_recycle_reuses_same_allocation_across_rounds() {
         .set_routing_policy(RoutingPolicy::CacheLocal);
     let mut boxed = recycled.into_box();
     assert_eq!(boxed.header().routing_policy(), RoutingPolicy::CacheLocal);
-    boxed.execute().unwrap();
-    boxed.do_finally_with_error(FrameError::failed("boom"));
+    DefaultExecutor::new().execute(&mut boxed).unwrap();
+    DefaultExecutor::fail_box(boxed, FrameError::failed("boom"));
 
     let recycled_again = pool.lock().unwrap().pop().expect("returned after error");
     assert_eq!(&*recycled_again as *const Pooled as usize, original_addr);
@@ -420,7 +422,12 @@ fn frame_box_drops_cleanly_on_execute_or_finalizer_panic() {
             panic_finally: false,
         },
     );
-    assert!(catch_unwind(AssertUnwindSafe(|| frame.execute())).is_err());
+    assert!(
+        catch_unwind(AssertUnwindSafe(
+            || DefaultExecutor::new().execute(&mut frame)
+        ))
+        .is_err()
+    );
     drop(frame);
     assert_eq!(drops.load(Ordering::Acquire), 1);
 
@@ -432,7 +439,7 @@ fn frame_box_drops_cleanly_on_execute_or_finalizer_panic() {
             panic_finally: true,
         },
     );
-    assert!(catch_unwind(AssertUnwindSafe(|| frame.do_finally())).is_err());
+    assert!(catch_unwind(AssertUnwindSafe(|| DefaultExecutor::finish_box(frame))).is_err());
     assert_eq!(drops.load(Ordering::Acquire), 2);
 }
 
@@ -443,7 +450,7 @@ fn frame_box_and_typed_frame_are_send_across_threads() {
         scope
             .spawn(move || {
                 let mut boxed = typed.into_box();
-                boxed.execute().unwrap();
+                DefaultExecutor::new().execute(&mut boxed).unwrap();
                 boxed
             })
             .join()
@@ -492,7 +499,7 @@ fn frame_box_handles_over_aligned_body_layout_and_drop() {
     assert!(!frame.header().is_ordered());
     frame.header_mut().reset_hash();
     assert!(frame.header().is_ordered());
-    frame.execute().unwrap();
+    DefaultExecutor::new().execute(&mut frame).unwrap();
     assert!(!frame.header().is_ordered());
     assert_eq!(
         (frame.downcast_ref::<Aligned64>().unwrap() as *const Aligned64 as usize) % 64,

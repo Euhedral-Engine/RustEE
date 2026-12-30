@@ -62,6 +62,7 @@ pub mod benchmark;
 pub mod callback;
 pub mod collection;
 pub mod dummy;
+pub(crate) mod executor;
 pub mod once;
 pub mod pipeline;
 pub mod runnable;
@@ -81,6 +82,7 @@ use crate::flow_control::RoutingPolicy;
 use euhedral_data_structures::queues::{CompactPointer, PointerSlot};
 use euhedral_hardware_utils::topology::CpuInfo;
 use euhedral_hashing::hasher_api;
+use executor::execute_all;
 use std::any::{Any, TypeId};
 use std::error::Error;
 use std::fmt;
@@ -574,22 +576,14 @@ pub trait Frame: Any + Send + Sized {
 
     /// Runs after [`execute`](Self::execute) returned `Ok` or [`FrameError::Cancelled`], or after the
     /// executor skipped a dead frame. The default recycles the frame.
-    #[allow(
-        clippy::disallowed_methods,
-        reason = "EXECUTOR-LIFECYCLE: default Frame::do_finally delegates to Frame::recycle"
-    )]
     fn do_finally(frame: TypedFrame<Self>) {
-        Self::recycle(frame);
+        executor::recycle_default(frame);
     }
 
     /// Runs after [`execute`](Self::execute) failed. The default recycles the frame.
-    #[allow(
-        clippy::disallowed_methods,
-        reason = "EXECUTOR-LIFECYCLE: default Frame::do_finally_with_error delegates to Frame::recycle"
-    )]
     fn do_finally_with_error(frame: TypedFrame<Self>, error: FrameError) {
         let _ = error;
-        Self::recycle(frame);
+        executor::recycle_default(frame);
     }
 
     /// Returns the frame to its pool. The default, for frames without one, drops it.
@@ -607,21 +601,6 @@ struct FrameVTable {
     drop_in_place: unsafe fn(NonNull<FrameHead>),
 }
 
-impl FrameVTable {
-    const fn for_type<F: Frame>() -> &'static Self {
-        const {
-            &FrameVTable {
-                type_id: TypeId::of::<F>(),
-                execute: execute_erased::<F>,
-                do_finally: do_finally_erased::<F>,
-                do_finally_with_error: do_finally_with_error_erased::<F>,
-                recycle: recycle_erased::<F>,
-                drop_in_place: drop_erased::<F>,
-            }
-        }
-    }
-}
-
 #[repr(C)]
 pub(crate) struct FrameHead {
     header: FrameHeader,
@@ -632,53 +611,6 @@ pub(crate) struct FrameHead {
 struct FrameInner<F> {
     head: FrameHead,
     body: F,
-}
-
-#[allow(
-    clippy::disallowed_methods,
-    reason = "EXECUTOR-LIFECYCLE: FrameBox vtable shim delegates to Frame::execute"
-)]
-unsafe fn execute_erased<F: Frame>(ptr: NonNull<FrameHead>) -> RawExecResult {
-    // SAFETY: `ptr` was allocated as `Box<FrameInner<F>>` with full provenance and the caller
-    // holds `&mut FrameBox`, guaranteeing exclusive access.
-    let inner = unsafe { &mut *ptr.as_ptr().cast::<FrameInner<F>>() };
-    RawExecResult::from_result(inner.body.execute(&mut inner.head.header))
-}
-
-#[allow(
-    clippy::disallowed_methods,
-    reason = "EXECUTOR-LIFECYCLE: FrameBox vtable shim delegates to Frame::do_finally"
-)]
-unsafe fn do_finally_erased<F: Frame>(ptr: NonNull<FrameHead>) {
-    let frame = TypedFrame::<F> {
-        raw: FrameBox { ptr },
-        _marker: PhantomData,
-    };
-    F::do_finally(frame);
-}
-
-#[allow(
-    clippy::disallowed_methods,
-    reason = "EXECUTOR-LIFECYCLE: FrameBox vtable shim delegates to Frame::do_finally_with_error"
-)]
-unsafe fn do_finally_with_error_erased<F: Frame>(ptr: NonNull<FrameHead>, error: FrameError) {
-    let frame = TypedFrame::<F> {
-        raw: FrameBox { ptr },
-        _marker: PhantomData,
-    };
-    F::do_finally_with_error(frame, error);
-}
-
-#[allow(
-    clippy::disallowed_methods,
-    reason = "EXECUTOR-LIFECYCLE: FrameBox vtable shim delegates to Frame::recycle"
-)]
-unsafe fn recycle_erased<F: Frame>(ptr: NonNull<FrameHead>) {
-    let frame = TypedFrame::<F> {
-        raw: FrameBox { ptr },
-        _marker: PhantomData,
-    };
-    F::recycle(frame);
 }
 
 unsafe fn drop_erased<F: Frame>(ptr: NonNull<FrameHead>) {
@@ -769,41 +701,6 @@ impl FrameBox {
     #[inline]
     pub fn kill(&mut self) {
         self.header_mut().kill();
-    }
-
-    /// Runs [`Frame::execute`] on the inner frame.
-    #[inline]
-    pub fn execute(&mut self) -> Result<(), FrameError> {
-        let f = self.vtable().execute;
-        // SAFETY: `self.ptr` has full `FrameInner<F>` provenance and `&mut self` grants exclusive access.
-        unsafe { f(self.ptr) }.into_result()
-    }
-
-    /// Runs [`Frame::do_finally`] on the inner frame, consuming `self`.
-    #[inline]
-    pub fn do_finally(self) {
-        let this = ManuallyDrop::new(self);
-        let f = this.vtable().do_finally;
-        // SAFETY: `ManuallyDrop` suppresses `FrameBox::drop`; ownership of `this.ptr` moves to `f`.
-        unsafe { f(this.ptr) }
-    }
-
-    /// Runs [`Frame::do_finally_with_error`] on the inner frame, consuming `self`.
-    #[inline]
-    pub fn do_finally_with_error(self, error: FrameError) {
-        let this = ManuallyDrop::new(self);
-        let f = this.vtable().do_finally_with_error;
-        // SAFETY: `ManuallyDrop` suppresses `FrameBox::drop`; ownership of `this.ptr` moves to `f`.
-        unsafe { f(this.ptr, error) }
-    }
-
-    /// Runs [`Frame::recycle`] on the inner frame, consuming `self`.
-    #[inline]
-    pub fn recycle(self) {
-        let this = ManuallyDrop::new(self);
-        let f = this.vtable().recycle;
-        // SAFETY: `ManuallyDrop` suppresses `FrameBox::drop`; ownership of `this.ptr` moves to `f`.
-        unsafe { f(this.ptr) }
     }
 
     /// Whether the inner frame body has concrete type `F`.
@@ -946,47 +843,6 @@ impl<F: Frame> TypedFrame<F> {
         (&mut inner.head.header, &mut inner.body)
     }
 
-    /// Runs [`Frame::execute`] directly without virtual dispatch.
-    #[inline]
-    #[allow(
-        clippy::disallowed_methods,
-        reason = "EXECUTOR-LIFECYCLE: TypedFrame delegates to Frame::execute"
-    )]
-    pub fn execute(&mut self) -> Result<(), FrameError> {
-        let (header, body) = self.parts_mut();
-        body.execute(header)
-    }
-
-    /// Runs [`Frame::do_finally`] directly without virtual dispatch.
-    #[inline]
-    #[allow(
-        clippy::disallowed_methods,
-        reason = "EXECUTOR-LIFECYCLE: TypedFrame delegates to Frame::do_finally"
-    )]
-    pub fn do_finally(self) {
-        F::do_finally(self);
-    }
-
-    /// Runs [`Frame::do_finally_with_error`] directly without virtual dispatch.
-    #[inline]
-    #[allow(
-        clippy::disallowed_methods,
-        reason = "EXECUTOR-LIFECYCLE: TypedFrame delegates to Frame::do_finally_with_error"
-    )]
-    pub fn do_finally_with_error(self, error: FrameError) {
-        F::do_finally_with_error(self, error);
-    }
-
-    /// Runs [`Frame::recycle`] directly without virtual dispatch.
-    #[inline]
-    #[allow(
-        clippy::disallowed_methods,
-        reason = "EXECUTOR-LIFECYCLE: TypedFrame delegates to Frame::recycle"
-    )]
-    pub fn recycle(self) {
-        F::recycle(self);
-    }
-
     /// Borrows the underlying type-erased [`FrameBox`] view.
     #[inline]
     pub fn as_box(&self) -> &FrameBox {
@@ -1094,20 +950,6 @@ const _: () = {
 /// The routing hash [`FrameHeader::randomize_hash`] gives a frame with `id_hash` and `seed`.
 fn randomized_hash(id_hash: u64, seed: u64) -> u64 {
     id_hash ^ hasher_api::mix_with_zero_check(seed)
-}
-
-/// Executes each live frame in turn, stopping at the first error.
-#[allow(
-    clippy::disallowed_methods,
-    reason = "EXECUTOR-LIFECYCLE: batch Frame::execute helper for ArrayFrame and CollectionFrame"
-)]
-fn execute_all<'a>(frames: impl IntoIterator<Item = &'a mut FrameBox>) -> Result<(), FrameError> {
-    for frame in frames {
-        if frame.is_alive() {
-            frame.execute()?;
-        }
-    }
-    Ok(())
 }
 
 #[cfg(test)]

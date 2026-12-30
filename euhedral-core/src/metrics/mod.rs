@@ -146,7 +146,8 @@ thread_local! {
 /// use euhedral_core::metrics::time_execute;
 ///
 /// fn run_body(frame: &mut FrameBox) -> Result<(), FrameError> {
-///     time_execute(|| frame.execute())
+///     use euhedral_core::{generics::AbstractExecutor, impls::DefaultExecutor};
+///     time_execute(|| DefaultExecutor::new().execute(frame))
 /// }
 /// ```
 #[inline]

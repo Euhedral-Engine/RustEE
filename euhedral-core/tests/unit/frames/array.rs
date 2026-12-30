@@ -1,6 +1,7 @@
 use super::*;
 use crate::frames::OnceFrame;
 use crate::frames::testing::{InnerCounts, Recording, TrackedInner, run};
+use crate::impls::DefaultExecutor;
 use crate::impls::FrameManager;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -17,7 +18,7 @@ fn executes_every_member_in_order() {
         .collect();
     let mut batch = ArrayFrame::new(9, members, None);
     assert_eq!(batch.frames().len(), 3);
-    batch.execute().unwrap();
+    DefaultExecutor::execute_typed(&mut batch).unwrap();
     assert_eq!(*log.lock().unwrap(), [1, 2, 3]);
 }
 
@@ -36,7 +37,7 @@ fn skips_members_that_are_not_alive() {
         ],
         None,
     );
-    batch.execute().unwrap();
+    DefaultExecutor::execute_typed(&mut batch).unwrap();
     assert_eq!(*log.lock().unwrap(), [1, 3]);
 }
 
@@ -52,7 +53,7 @@ fn the_first_member_error_ends_the_batch() {
         ],
         None,
     );
-    let error = batch.execute().unwrap_err();
+    let error = DefaultExecutor::execute_typed(&mut batch).unwrap_err();
     assert_eq!(error.to_string(), "frame failed: member failed");
     assert_eq!(*log.lock().unwrap(), [1, 2]);
 }
@@ -68,13 +69,17 @@ fn a_member_cancellation_cancels_the_batch() {
         ],
         None,
     );
-    assert!(batch.execute().unwrap_err().is_cancelled());
+    assert!(
+        DefaultExecutor::execute_typed(&mut batch)
+            .unwrap_err()
+            .is_cancelled()
+    );
     assert_eq!(*log.lock().unwrap(), [1]);
 }
 
 #[test]
 fn an_empty_batch_succeeds() {
-    assert!(ArrayFrame::new(9, Vec::new(), None).execute().is_ok());
+    assert!(DefaultExecutor::execute_typed(&mut ArrayFrame::new(9, Vec::new(), None)).is_ok());
 }
 
 #[test]
@@ -87,7 +92,7 @@ fn replace_swaps_the_batch() {
     ]);
     assert_eq!(old.len(), 1);
     assert_eq!(old[0].header().id_hash(), 1);
-    batch.execute().unwrap();
+    DefaultExecutor::execute_typed(&mut batch).unwrap();
     assert_eq!(*log.lock().unwrap(), [2, 3]);
 }
 

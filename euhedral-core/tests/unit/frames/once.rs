@@ -2,6 +2,7 @@ use super::*;
 use crate::frames::FrameBox;
 use crate::frames::testing::run;
 use crate::generics::FrameSink;
+use crate::impls::DefaultExecutor;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
@@ -48,8 +49,8 @@ fn an_executed_frame_calls_the_continuation_once_with_true() {
 fn executing_twice_calls_the_continuation_once_and_dropping_after_adds_nothing() {
     let calls = Arc::new(Calls::default());
     let mut frame = OnceFrame::new(1, calls.record());
-    frame.execute().unwrap();
-    frame.execute().unwrap();
+    DefaultExecutor::execute_typed(&mut frame).unwrap();
+    DefaultExecutor::execute_typed(&mut frame).unwrap();
     assert_eq!(calls.seen(), (1, 0));
     drop(frame);
     assert_eq!(calls.seen(), (1, 0));
@@ -119,7 +120,7 @@ fn cancel_on_pending_calls_false_once_and_second_cancel_returns_false() {
 fn cancel_after_execute_returns_false_and_calls_nothing() {
     let calls = Arc::new(Calls::default());
     let mut frame = OnceFrame::new(1, calls.record());
-    frame.execute().unwrap();
+    DefaultExecutor::execute_typed(&mut frame).unwrap();
     assert_eq!(calls.seen(), (1, 0));
     assert!(!frame.cancel());
     assert_eq!(calls.seen(), (1, 0));
@@ -131,6 +132,6 @@ fn execute_after_cancel_does_nothing() {
     let mut frame = OnceFrame::new(1, calls.record());
     assert!(frame.cancel());
     assert_eq!(calls.seen(), (0, 1));
-    frame.execute().unwrap();
+    DefaultExecutor::execute_typed(&mut frame).unwrap();
     assert_eq!(calls.seen(), (0, 1));
 }
