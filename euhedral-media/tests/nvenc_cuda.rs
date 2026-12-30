@@ -3232,4 +3232,10 @@ fn a_delayed_bitstream_rejects_same_index_reentry_until_unlock() {
     assert_eq!(encoder.driver_stats().unlock_bitstream.count, 2);
     encoder.flush().unwrap();
     encoder.submit(immediate_host_input(), meta, 0).unwrap();
+    let (input, error) = encoder.submit(immediate_host_input(), next, 0).unwrap_err();
+    assert_eq!(error, MediaError::Busy);
+    encoder.flush().expect("discard the still-pending output");
+    encoder
+        .submit(input, next, 0)
+        .expect("reuse the flushed index");
 }

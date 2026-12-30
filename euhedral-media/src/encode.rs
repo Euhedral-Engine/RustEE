@@ -1031,7 +1031,8 @@ impl<E: VideoEncoder> EncodeSession<E> {
 
     /// Resets the stream: the encoder discards its held frames, the session epoch advances,
     /// queued and retained buffers return to the free pool (their frames are never locked), pending
-    /// locks are cleared, and both completion clocks restart. The session accepts submits again.
+    /// locks are cleared, and both completion clocks restart. Submission resumes when enough
+    /// usable indices survive for the configured output delay.
     ///
     /// Dispatched buffers remain checked out until [`on_lock_done`](Self::on_lock_done) settles
     /// their outcomes. A successful flush discards an abandoned request whose callback was
