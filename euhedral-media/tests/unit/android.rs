@@ -7,7 +7,7 @@ use std::os::unix::net::UnixDatagram;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::Duration;
 
-use super::owner::{CallbackSink, Codec, CodecEvent, OutputColor};
+use super::super::*;
 use super::*;
 use crate::surface::{PresentationRelease, SurfaceMemory};
 use crate::{ColorInfo, DecodedPicture, MediaBuf, MediaBufPool, PixelFormat, Rational, Timestamp};
@@ -323,7 +323,7 @@ fn async_error_wakes_readers_and_a_new_configuration_recovers() {
 
 #[test]
 fn rejected_explicit_color_configuration_retries_without_color_keys() {
-    use super::owner::configure_with_color_fallback;
+    use super::configure_with_color_fallback;
 
     let mut attempts = Vec::new();
     let format = configure_with_color_fallback(|explicit| {
@@ -782,4 +782,53 @@ fn picture_identity_survives_sustained_delivery_across_history_revolutions() {
         harness.release(4, PresentationRelease::Discard);
     }
     harness.decoder.shutdown();
+}
+
+#[test]
+fn coalesced_input_acceptance_is_observed_and_failure_after_reset_rings_again() {
+    let (mut decoder, mut owner, trace) = stepped_decoder(
+        AndroidDecoderConfig {
+            queue_depth: 1,
+            ..AndroidDecoderConfig::default()
+        },
+        &test_format(),
+    );
+    let callback = opened_callback(&trace);
+    let rings = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let count = rings.clone();
+    assert!(
+        decoder
+            .set_event_doorbell(Some(Arc::new(move || {
+                count.fetch_add(1, Ordering::Relaxed);
+            })))
+            .is_ok()
+    );
+
+    let mut out = Vec::new();
+    decoder
+        .feed(test_packet(), &mut out)
+        .expect("accept pending packet");
+    assert!(!decoder.probe().room);
+    callback.push(CodecEvent::Input(0));
+    assert!(owner.step(), "receive input index");
+    decoder.shared.ring();
+    assert_eq!(rings.load(Ordering::Relaxed), 2);
+    assert!(owner.step(), "accept input and coalesce its wake");
+    assert!(matches!(trace.try_recv().unwrap(), Trace::Submitted(1)));
+    assert_eq!(rings.load(Ordering::Relaxed), 2);
+    decoder
+        .advance(&mut out)
+        .expect("reset wake and observe acceptance");
+    assert!(decoder.probe().room);
+
+    callback.push(CodecEvent::Error {
+        status: -123,
+        action: 0,
+    });
+    assert!(owner.step(), "process codec error");
+    assert!(owner.step(), "publish codec failure");
+    assert_eq!(rings.load(Ordering::Relaxed), 3);
+    assert!(decoder.advance(&mut out).is_err());
+    assert!(matches!(out.as_slice(), [DecodeOutput::Failed(_)]));
+    drop(owner);
 }

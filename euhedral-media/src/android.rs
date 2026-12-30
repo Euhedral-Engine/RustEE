@@ -31,10 +31,6 @@ mod signal;
 #[cfg(target_os = "android")]
 pub use native::NativeWindow;
 
-#[cfg(test)]
-#[path = "../tests/unit/android.rs"]
-mod tests;
-
 /// Queue limits for an Android decoder.
 #[derive(Clone, Copy, Debug)]
 pub struct AndroidDecoderConfig {
@@ -434,7 +430,8 @@ impl VideoDecoder for AndroidVideoDecoder {
     }
 
     fn advance(&mut self, out: &mut Vec<DecodeOutput>) -> Result<(), MediaError> {
-        self.shared.wake_pending.store(false, Ordering::SeqCst);
+        // Acquire the owner publication even when it coalesced with an earlier ring.
+        self.shared.wake_pending.swap(false, Ordering::SeqCst);
         let mut consumed = false;
         for _ in 0..self.output.capacity() {
             let Some(published) = self.output.poll() else {

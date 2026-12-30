@@ -230,7 +230,7 @@ impl<F: CodecFactory> Owner<F> {
         }
     }
 
-    pub(super) fn step(&mut self) -> bool {
+    fn step(&mut self) -> bool {
         let requested = self.shared.requested.load(Ordering::Acquire);
         if requested != self.epoch {
             return self.transition(requested);
@@ -635,3 +635,7 @@ fn picture_packet(codec: crate::VideoCodec, bytes: &[u8]) -> bool {
         }
     })
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/android.rs"]
+mod tests;
