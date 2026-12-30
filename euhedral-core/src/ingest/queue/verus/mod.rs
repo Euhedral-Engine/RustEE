@@ -1,6 +1,5 @@
 // verus: proven
 pub(super) mod accounting;
-pub(super) mod credits;
 pub(super) mod handoff;
 use euhedral_data_structures::atomics::CountMachine;
 use euhedral_data_structures::queues::{
@@ -14,6 +13,8 @@ pub(super) type Admission = (
     Result<CountMachine::entries_multiset, CountMachine::left>,
     CountMachine::joined,
 );
+
+pub(super) type Settlement = (Result<(), CountMachine::left>, CountMachine::joined);
 
 pub(super) type Closing = (
     CountMachine::state_at,

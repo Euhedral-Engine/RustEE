@@ -3,6 +3,8 @@
 //! whether its chunk generation is still active or has been superseded by a peer resize.
 
 #[cfg(verus_keep_ghost)]
+use crate::queues::sp_access::verus::multi_producer::cycle_budget::CyclePermits;
+#[cfg(verus_keep_ghost)]
 pub(in crate::queues) mod proof;
 #[cfg(verus_keep_ghost)]
 use crate::queues::chunk::boxed_storage::link_types::{LinkPublication, StagedLink};
@@ -123,6 +125,8 @@ pub(in crate::queues) trait Allocation<S: FrontWord>: Sized {
         pub_view: ThreadView,
     ) -> bool;
 
+    spec fn paid(key: Self::WindowKey, payment: CyclePermits) -> bool;
+
     spec fn window_ready(
         key: Self::WindowKey,
         generation: nat,
@@ -168,10 +172,11 @@ pub(in crate::queues) trait Allocation<S: FrontWord>: Sized {
         tracked life: Slots<S, Self>,
         link_point: Option<AtomicPointsTo<Marker<S>>>,
         before: Slots<S, Self>,
-        tracked rest: Self::WindowRest,
+        tracked rest: Self::WindowRest, tracked payment: CyclePermits,
     ) -> (tracked out: (Self::WindowState, Self::PubAuth))
         requires
             Self::window_rest(key, generation, before, link_point, rest),
+            Self::paid(key, payment),
             life.valid_with_link(link_point),
             life.loaned_word == before.loaned_word,
             life.key == before.key,
@@ -509,6 +514,7 @@ pub(in crate::queues) open spec fn ready_for_key<T, S: Payload<T>, C: Allocation
     let owner = grant.share().resource();
     let slots = C::slots(owner);
     let index = k.index(p);
+    &&& C::paid(key, pending.payment)
     &&& C::window_ready(key, pending.generation, guarded_key(k, owner, pending.id), pending.instance, pending.receipt)
     &&& S::accepts(k, slots)
     &&& index < k.slots() && k.slots() == slots.len()
@@ -639,6 +645,10 @@ impl<T, S: SlotStorage<T>> Allocation<S> for Chunk<T, S> {
         }
     }
 
+    open spec fn paid(key: Self::WindowKey, payment: CyclePermits) -> bool {
+        key matches Some(k) && payment.instance_id() == k.cycle.id() && payment.count() == 2
+    }
+
     open spec fn window_ready(
         opt_key: Self::WindowKey,
         generation: nat,
@@ -692,11 +702,11 @@ impl<T, S: SlotStorage<T>> Allocation<S> for Chunk<T, S> {
         tracked life: Slots<S, Self>,
         link_point: Option<AtomicPointsTo<Marker<S>>>,
         before: Slots<S, Self>,
-        tracked rest: Self::WindowRest,
+        tracked rest: Self::WindowRest, tracked payment: CyclePermits,
     ) -> (tracked out: (Self::WindowState, Self::PubAuth)) {
         let ghost key = opt_key.unwrap();
         let tracked (next_state, pub_auth) = live::close_generation(
-            key, generation, position, mark_id, S::item(record), pub_view, life, link_point, before, rest,
+            key, generation, position, mark_id, S::item(record), pub_view, life, link_point, before, rest, payment,
         );
         let tracked packed = next_state.pack();
         live::live_mp_inv_iff(key, packed);
@@ -933,6 +943,7 @@ impl<T> Publisher<T> for TaggedSlot<T> {
             let tracked shared = _shared.get();
             let tracked instance = pending.instance;
             let tracked receipt = pending.receipt;
+            let tracked payment = pending.payment;
             let tracked (grant, cell) = pending.grant;
             let tracked (right, share) = grant.into_parts();
             let ghost slots = C::slots(share.resource());
@@ -1003,7 +1014,7 @@ impl<T> Publisher<T> for TaggedSlot<T> {
                         }
                     };
                     let tracked (next_state, pub_auth) = C::close_generation(
-                        key, pending.generation, p, mark_id, rec_val, seen@, live, link_point, before, rest,
+                        key, pending.generation, p, mark_id, rec_val, seen@, live, link_point, before, rest, payment,
                     );
                     sent = Published {
                         winner: pending.winner, offset: pending.offset, generation: pending.generation,
@@ -1192,6 +1203,7 @@ impl<T: CompactPointer> Publisher<T> for PointerSlot<T> {
             let tracked shared = _shared.get();
             let tracked instance = pending.instance;
             let tracked receipt = pending.receipt;
+            let tracked payment = pending.payment;
             let tracked (grant, _cell) = pending.grant;
             let tracked (right, share) = grant.into_parts();
             let ghost slots = C::slots(share.resource());
@@ -1259,7 +1271,7 @@ impl<T: CompactPointer> Publisher<T> for PointerSlot<T> {
                         }
                     };
                     let tracked (next_state, pub_auth) = C::close_generation(
-                        key, pending.generation, p, mark_id, rec_val, seen@, live, link_point, before, rest,
+                        key, pending.generation, p, mark_id, rec_val, seen@, live, link_point, before, rest, payment,
                     );
                     sent = Published {
                         winner: pending.winner, offset: pending.offset, generation: pending.generation,

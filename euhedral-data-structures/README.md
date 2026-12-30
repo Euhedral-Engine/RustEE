@@ -103,6 +103,12 @@ partition (`offer_to(partition)`, `offer_seeded(seed)`: the same seed always pic
 partition, or `offer` for a random one); consumers visit the partitions in order. There is no
 ordering between partitions. A partitioned queue with one partition is FIFO.
 
+A multi-producer handle also accepts `offer_counted(destination, item, guard)`.
+Pass a `Leaving` guard holding one entry and an `OfferDestination` of
+`Random`, `Seed(seed)` or `Partition(index)`. After success, the consumer
+must leave the entry once. An invalid partition or a guard with any other
+count returns the item unchanged and releases the held entries.
+
 ```rust
 use euhedral_data_structures::queues::{MpscQueue, PartitionedMpscQueue};
 

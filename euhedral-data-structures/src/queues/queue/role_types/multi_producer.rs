@@ -8,15 +8,19 @@ pub mod session;
 use super::{Multi, Producer, SlotStorage};
 use crate::atomics::Leaving;
 #[cfg(verus_keep_ghost)]
-use crate::atomics::{CountMachine, LeavingHandle};
+use crate::atomics::LeavingHandle;
 use crate::queues::core::assembly::mp_reserve::Reservation;
 pub(in crate::queues) use crate::queues::erased_queue_types::MpSinkAttachment;
+#[cfg(verus_keep_ghost)]
+use crate::queues::partitioned::OfferBudget;
 use crate::queues::queue_utils::INCREMENT;
 #[cfg(verus_keep_ghost)]
 pub use session::{
     MP_TICKET_PERIOD, MpConsumerHead, MpCycleBudget, MpCycleObserver, MpDequeue, MpFillReceipt,
     MpHeadObservation, MpLiveSession, MpObserverShare, MpOfferReceipt,
 };
+#[cfg(verus_keep_ghost)]
+use vstd::invariant::create_open_invariant_credit;
 use vstd::prelude::*;
 
 #[cfg(verus_keep_ghost)]
@@ -97,7 +101,7 @@ impl<T, S: SlotStorage<T>> Producer<T, Multi, S> {
         // SAFETY: a queue with multiple producers never uses the single-producer methods.
         let result = unsafe {
             proof_with! { Tracked(session.shared.borrow()), Tracked(ring), Tracked(&observer.inner),
-            Tracked(&mut budget.inner), Tracked(&mut witness), Tracked(&mut *view)
+            Tracked(&mut budget.inner), Tracked(&mut budget.permits), Tracked(&mut witness), Tracked(&mut *view)
             => (Tracked(event), Tracked(start_bound), Tracked(end_read), Tracked(refusal)) }
             self.core.mp_offer(item)
         };
@@ -115,30 +119,30 @@ impl<T, S: SlotStorage<T>> Producer<T, Multi, S> {
     #[verus_spec(result =>
         with Tracked(session): Tracked<&MpLiveSession<T, S>>,
             Tracked(observer): Tracked<&MpCycleObserver>,
-            Tracked(budget): Tracked<&mut MpCycleBudget>,
+            Tracked(budget): Tracked<&MpCycleBudget>, Tracked(funds): Tracked<&mut OfferBudget>,
             Tracked(view): Tracked<&mut ViewSeen>, Tracked(handle): Tracked<LeavingHandle>
-            -> out: (Tracked<MpOfferReceipt<T, S>>, Tracked<CountMachine::entries_multiset>)
+            -> out: Tracked<MpOfferReceipt<T, S>>
         requires
             session.matches_producer(self), !session.is_bounded(),
-            session.owns_budget(old(budget)), old(budget).remaining() >= 2,
+            session.owns_budget(budget), old(funds).bound(session, guard.id()), old(funds).remaining() >= 2,
             session.observer_ready(observer, old(view)@),
             guard.wf(), handle.id() == guard.handle_id(), handle@.0 == 1,
         ensures
             result == Ok(()),
-            session.owns_budget(final(budget)),
-            final(budget).remaining() == old(budget).remaining() - 2,
+            final(funds).bound(session, guard.id()),
+            final(funds).remaining() == old(funds).remaining() - 2,
             final(view)@.contains(old(view)@),
             session.observer_ready(observer, final(view)@),
-            session.published_offer(&out.0@, item),
-            out.0@.started_at() == old(view)@, out.0@.completed_at() == final(view)@,
-            out.0@.item() == Some(item), out.0@.slot_position() >= 0,
-            out.1@.instance_id() == guard.id(), out.1@.multiset().len() == 1,
+            session.published_offer(&out@, item),
+            out@.started_at() == old(view)@, out@.completed_at() == final(view)@,
+            out@.item() == Some(item), out@.slot_position() >= 0,
     )]
     pub(in crate::queues) fn offer_guarded(&self, item: T, guard: Leaving<'_>) -> Result<(), T> {
         proof_decl! {
             assert(INCREMENT == 2) by (compute);
             let ghost start = view@;
             self.bind_arc();
+            funds.open(session, guard.id());
             session.open_producer_call(self, observer, budget, view@);
             let tracked ring = match &session.ring {
                 Some(r) => Some(r.borrow()),
@@ -156,25 +160,31 @@ impl<T, S: SlotStorage<T>> Producer<T, Multi, S> {
         let reservation = unsafe {
             proof_with! {
                 Tracked(shared), Tracked(ring), Tracked(&observer.inner), Tracked(None), Tracked(None),
-                Tracked(&mut budget.inner), Tracked(&mut witness), Tracked(&mut *view)
+                Tracked(&mut funds.units), Tracked(&mut witness), Tracked(&mut *view)
                 => (Tracked(batch), Tracked(start_bound), Tracked(end_read), Tracked(refusal))
             }
             self.core.mp_reserve::<true>(INCREMENT)
         };
         proof_decl! {
             let tracked receipt;
-            let tracked entry;
         }
         let result = if let Reservation::Reserved { chunk, tail, .. } = reservation {
             proof_decl! {
                 let ghost reserved = view@;
                 let tracked event;
+                let tracked entry;
             }
             proof_with! { Tracked(&mut handle) => Tracked(entry) }
             guard.keep();
+            proof_decl! {
+                funds.close(session, guard.id());
+                let tracked payment = funds.credits.fund(
+                    session, entry, create_open_invariant_credit(), create_open_invariant_credit(),
+                );
+            }
             // SAFETY: This successful reservation owns the slot through its non-unwinding release.
             let result = unsafe {
-                proof_with! { Tracked(shared), Tracked(batch.tracked_unwrap()), Tracked(&mut *view) => Tracked(event) }
+                proof_with! { Tracked(shared), Tracked(batch.tracked_unwrap()), Tracked(payment), Tracked(&mut *view) => Tracked(event) }
                 self.core.mp_publish_offer(chunk, tail, item)
             };
             proof_decl! {
@@ -192,11 +202,10 @@ impl<T, S: SlotStorage<T>> Producer<T, Multi, S> {
             proof! {
                 assert(false);
                 receipt = proof_from_false();
-                entry = proof_from_false();
             }
             Err(item)
         };
-        proof_with! { |= (Tracked(receipt), Tracked(entry)) }
+        proof_with! { |= Tracked(receipt) }
         result
     }
 
@@ -286,7 +295,7 @@ impl<T, S: SlotStorage<T>> Producer<T, Multi, S> {
         // SAFETY: as for `offer`.
         let moved = unsafe {
             proof_with! { Tracked(session.shared.borrow()), Tracked(ring), Tracked(&observer.inner), Tracked(window),
-            Tracked(limits), Tracked(&mut budget.inner), Tracked(&mut witness), Tracked(&mut *view)
+            Tracked(limits), Tracked(&mut budget.inner), Tracked(&mut budget.permits), Tracked(&mut witness), Tracked(&mut *view)
             => (Tracked(events), Tracked(start_bound), Tracked(end_read), Tracked(refusal)) }
             self.core.mp_fill(items)
         };

@@ -1651,7 +1651,7 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
                     unsafe {
                         self.mp_publish(chunk, position, item);
                     }
-                    verus_exec_expr! { Tracked((BatchState { plan, shared, instance, grants, events }, seen)) }",
+                    verus_exec_expr! { Tracked((BatchState { plan, shared, instance, grants, permits, events }, seen)) }",
                 ),
                 (
                     "mp_publish_batch",
@@ -4456,9 +4456,8 @@ fn mp_reserve_retry_attribute(path: &str, tokens: &[Token], start: usize) -> boo
     if !head.iter().map(|token| token.text.as_str()).eq(prefix) {
         return false;
     }
-    let decl = super::tokens::tokens(
-        "pub(in crate::queues::core) unsafe fn mp_reserve<const SINGLE: bool>(",
-    );
+    let decl =
+        super::tokens::tokens("pub(in crate::queues) unsafe fn mp_reserve<const SINGLE: bool>(");
     let matches_decl = tokens
         .get(start + prefix.len()..start + prefix.len() + decl.len())
         .is_some_and(|tail| {

@@ -13,7 +13,6 @@ proven = [
     "src/ingest/queue/signal.rs",
     "src/ingest/queue/transfer.rs",
     "src/ingest/queue/verus/accounting.rs",
-    "src/ingest/queue/verus/credits.rs",
     "src/ingest/queue/verus/handoff.rs",
     "src/ingest/queue/verus/mod.rs",
     "src/ingest/single_use/slot.rs",

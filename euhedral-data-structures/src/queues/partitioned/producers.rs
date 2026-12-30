@@ -3,6 +3,8 @@
 use super::super::queue::role_types::{MpOfferReceipt, SpscEnqueue};
 use super::super::queue_utils::unsigned_multiply_high;
 #[cfg(verus_keep_ghost)]
+use super::OfferBudget;
+#[cfg(verus_keep_ghost)]
 use super::mp_access::PartitionedMpAccess;
 #[cfg(verus_keep_ghost)]
 use super::trusted::{Dispatch, DispatchHistory};
@@ -17,6 +19,8 @@ use vstd::prelude::*;
 #[cfg(verus_keep_ghost)]
 use vstd::resource::Loc;
 use vstd::resource::frac::FracGhost;
+#[cfg(verus_keep_ghost)]
+use vstd::tokens::InstanceId;
 
 /// Selects the partition for a counted offer.
 #[derive(Clone, Copy)]
@@ -31,6 +35,28 @@ pub enum OfferDestination {
 }
 
 verus! {
+
+impl OfferDestination {
+    pub open spec fn funded<T, S: SlotStorage<T>>(
+        self, partitions: nat, mp: &PartitionedMpAccess<T, S>, funds: &Map<int, OfferBudget>,
+        count: InstanceId,
+    ) -> bool {
+        forall |p: int| self.may_choose(p, partitions) ==> {
+            &&& #[trigger] funds.contains_key(p)
+            &&& funds[p].bound(&mp.sessions[p], count)
+            &&& funds[p].remaining() >= 2
+        }
+    }
+
+    pub open spec fn may_choose(self, p: int, partitions: nat) -> bool {
+        &&& 0 <= p < partitions
+        &&& match self {
+            Self::Random => true,
+            Self::Partition(i) => p == i,
+            Self::Seed(seed) => p == seed as int * partitions / 0x1_0000_0000_0000_0000,
+        }
+    }
+}
 
 /// The producing side of a [`PartitionedQueue`](super::PartitionedQueue).
 #[verifier::reject_recursive_types(T)]
@@ -406,32 +432,40 @@ impl<T, S: SlotStorage<T>> PartitionedProducer<T, Multi, S> {
     #[verus_spec(result =>
         with Tracked(history): Tracked<&mut DispatchHistory<Producer<T, Multi, S>, T>>,
             Tracked(mp): Tracked<&mut PartitionedMpAccess<T, S>>,
+            Tracked(funds): Tracked<&mut Map<int, OfferBudget>>,
             Tracked(view): Tracked<&mut ViewSeen>, Tracked(handle): Tracked<LeavingHandle>
             -> out: (Ghost<usize>, Tracked<Option<MpOfferReceipt<T, S>>>,
-                Tracked<Result<CountMachine::entries_multiset, CountMachine::left>>)
+                Tracked<Result<(), CountMachine::left>>)
         requires
             self.checked_out(), self.producer_partitions().len() > 0,
             old(history).matches(self.dispatch_identity(), self.producer_partitions()),
             old(mp).ready_for(self.producer_partitions(), old(view)@),
-            guard.wf(), handle.id() == guard.handle_id(), handle@.0 == 1,
-            destination is Random ==> old(mp).has_budget_all(self.producer_partitions().len() as int, 2),
-            destination matches OfferDestination::Partition(i) ==> i < self.producer_partitions().len()
-                ==> old(mp).has_budget(i as int, 2),
-            destination matches OfferDestination::Seed(s) ==> old(mp).has_budget(
-                s as int * self.producer_partitions().len() / 0x1_0000_0000_0000_0000, 2),
+            guard.wf(), handle.id() == guard.handle_id(),
+            handle@.0 == 1 ==> destination.funded(
+                self.producer_partitions().len(), old(mp), old(funds), guard.id(),
+            ),
         ensures
             final(history).matches(old(history).identity(), old(history).handles()),
             final(mp).ready_for(self.producer_partitions(), final(view)@),
-            final(mp).sessions == old(mp).sessions,
+            *final(mp) == *old(mp),
+            result.is_err() ==> *final(funds) == *old(funds),
+            result.is_ok() ==> {
+                let p = out.0@ as int;
+                &&& final(funds).contains_key(p)
+                &&& final(funds)[p].bound(&final(mp).sessions[p], guard.id())
+                &&& final(funds)[p].remaining() + 2 == old(funds)[p].remaining()
+                &&& *final(funds) == old(funds).insert(p, final(funds)[p])
+            },
             final(view)@.contains(old(view)@),
             result.is_ok() == (out.0@ < self.producer_partitions().len()),
-            destination matches OfferDestination::Partition(i) ==> out.0@ == i,
-            destination matches OfferDestination::Seed(s) ==> out.0@ as int ==
-                s as int * self.producer_partitions().len() / 0x1_0000_0000_0000_0000,
-            result.is_err() ==> destination is Partition && result == Err(item) &&
+            handle@.0 == 1 ==> (destination matches OfferDestination::Partition(i) ==> out.0@ == i),
+            handle@.0 == 1 ==> (destination matches OfferDestination::Seed(s) ==> out.0@ as int ==
+                s as int * self.producer_partitions().len() / 0x1_0000_0000_0000_0000),
+            handle@.0 != 1 ==> result == Err(item),
+            result.is_err() ==> (handle@.0 != 1 || destination is Partition) && result == Err(item) &&
                 final(history).events() == old(history).events() && *final(mp) == *old(mp)
-                && out.1@.is_none() && (out.2@ matches Err(left) && left.instance_id() == guard.id() && left.count() == 1),
-            result.is_ok() ==> (out.2@ matches Ok(entry) && entry.instance_id() == guard.id() && entry.multiset().len() == 1),
+                && out.1@.is_none() && (out.2@ matches Err(left) && left.instance_id() == guard.id() && left.count() == handle@.0),
+            result.is_ok() ==> out.2@ == Ok(()),
             result.is_ok() ==> (out.1@ matches Some(r)
                 && final(mp).sessions[out.0@ as int].published_offer(&r, item)
                 && r.started_at() == old(view)@ && r.completed_at() == final(view)@
@@ -455,20 +489,24 @@ impl<T, S: SlotStorage<T>> PartitionedProducer<T, Multi, S> {
             proof_with! { Tracked(&handle) }
             guard.held()
         };
-        let partition = match destination {
-            OfferDestination::Partition(i) => i,
-            OfferDestination::Seed(seed) => {
-                unsigned_multiply_high(seed, self.producers.len() as u64) as usize
-            }
-            OfferDestination::Random => {
-                let seed = {
-                    proof_with! { Tracked(&mut *history) => _ }
-                    super::partition_seed::<Producer<T, Multi, S>, T>()
-                };
-                unsigned_multiply_high(seed, self.producers.len() as u64) as usize
+        let partition = if held != 1 {
+            self.producers.len()
+        } else {
+            match destination {
+                OfferDestination::Partition(i) => i,
+                OfferDestination::Seed(seed) => {
+                    unsigned_multiply_high(seed, self.producers.len() as u64) as usize
+                }
+                OfferDestination::Random => {
+                    let seed = {
+                        proof_with! { Tracked(&mut *history) => _ }
+                        super::partition_seed::<Producer<T, Multi, S>, T>()
+                    };
+                    unsigned_multiply_high(seed, self.producers.len() as u64) as usize
+                }
             }
         };
-        let result = if held != 1 || partition >= self.producers.len() {
+        let result = if partition >= self.producers.len() {
             proof_decl! { let tracked left; }
             proof_with! { Tracked(&mut *view), Tracked(&mut handle) => Tracked(left) }
             guard.leave_now();
@@ -480,25 +518,27 @@ impl<T, S: SlotStorage<T>> PartitionedProducer<T, Multi, S> {
             Err(item)
         } else {
             proof_decl! {
-                let ghost prior = *mp;
                 let ghost part = partition as int;
-                let tracked mut budget = mp.budgets.tracked_remove(part);
+                assert(destination.may_choose(part, self.producer_partitions().len()));
+                assert(funds.contains_key(part));
+                assert(funds[part].bound(&mp.sessions[part], guard.id()));
+                let tracked mut grant = funds.tracked_remove(part);
                 let tracked sent;
-                let tracked entry;
             }
             let result = {
                 proof_with! {
                     Tracked(mp.sessions.tracked_borrow(part)), Tracked(mp.observers.tracked_borrow(part)),
-                    Tracked(&mut budget), Tracked(&mut *view), Tracked(handle) => (Tracked(sent), Tracked(entry))
+                    Tracked(mp.budgets.tracked_borrow(part)), Tracked(&mut grant), Tracked(&mut *view), Tracked(handle) => Tracked(sent)
                 }
                 self.producers[partition].offer_guarded(item, guard)
             };
             proof! {
                 history.append_offer(self.producers@[part], item, result);
-                mp.budgets.tracked_insert(part, budget);
-                mp.preserve_after_partition_offer(&prior, self.producer_partitions(), part, before, view@);
+                funds.tracked_insert(part, grant);
+                assert(*funds =~= old(funds).insert(part, grant));
+                mp.ready_later(self.producer_partitions(), before, view@);
                 receipt = Some(sent);
-                settlement = Ok(entry);
+                settlement = Ok(());
             }
             result
         };

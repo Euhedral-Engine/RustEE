@@ -19,8 +19,8 @@ use crate::queues::queue_utils::{
     INCREMENT, MAX_SIZE, RESIZING, rounded_power_of_two, rounded_slots,
 };
 use crate::queues::sp_access::verus::multi_producer::cycle_budget::{
-    CycleBudgetTok, CycleFloor, CycleInstance, CycleTail, PER_RESERVATION, budget_count, budget_id,
-    budget_join, budget_split, obs_floor, obs_weight, start_cycle_budget,
+    CycleBudgetTok, CycleFloor, CycleInstance, CyclePermits, CycleTail, PER_RESERVATION,
+    budget_count, budget_id, budget_join, budget_split, obs_floor, obs_weight, start_cycle_budget,
 };
 use crate::queues::sp_access::verus::multi_producer::head_cover::{
     view_covers_tail, view_covers_tail_seen,
@@ -68,7 +68,7 @@ proof fn spend_reservations(
     decreases positions,
 {
     if positions > 0 {
-        let tracked two = cycle.prepare_reservation(2, floor);
+        let tracked (Tracked(two), _) = cycle.prepare_reservation(2, floor);
         cycle.spend_tail(2, tail, two);
         spend_reservations(cycle, floor, tail, (positions - 1) as nat);
     }
@@ -77,7 +77,7 @@ proof fn spend_reservations(
 /// A live observer rooted at zero can span both the signed rollover and
 /// one full physical cycle. The old budget alone cannot bound this tail.
 proof fn reservation_accounting_can_cross_a_full_cycle_with_one_observer() {
-    let tracked (cycle, mut tail, mut floor, mut next, mut active, _, original) = start_cycle_budget(2, 0);
+    let tracked (cycle, mut tail, mut floor, mut next, mut active, _, (original, _), _) = start_cycle_budget(2, 0);
     let tracked observer = cycle.enter_initial(0, &floor, &mut next, &mut active);
     cycle.retire_ceiling(&mut floor);
     spend_reservations(&cycle, &floor, &mut tail, 0x3fff_ffff_ffff_ffffnat);
@@ -675,7 +675,7 @@ fn paused_older_generation_winner_publishes_after_peer_growth<T, S: SlotStorage<
         chunk_word.get_timestamp_monotonic(seen@, pre_rec);
         successor.get_timestamp_monotonic(seen@, pre_rec);
         let ghost generation = ledger.generation_at(progress.tip());
-        let tracked (shared, mut budget, obs, _floor_tok, _consumer_tok, _first_gen_rcpt, mut witness) =
+        let tracked (shared, (mut budget, mut permits), obs, _floor_tok, _consumer_tok, _first_gen_rcpt, mut witness) =
             start_live_growing(
                 words, core.tail_chunk_loc(), 2, generation, binding@.pointer(),
                 original.chunk_value().slot_values(), ring@, 200, 100, false, false,
@@ -684,6 +684,7 @@ fn paused_older_generation_winner_publishes_after_peer_growth<T, S: SlotStorage<
             );
         let tracked (obs, peer_obs) = enter_peer_observer(&shared, create_open_invariant_credit(), obs, seen@);
         let tracked mut peer_budget = budget_split(&mut budget, 100);
+        let tracked mut peer_permits = permits.split(100);
         let tracked mut peer_seen = seen;
         let tracked sample_a_opt;
     }
@@ -724,7 +725,7 @@ fn paused_older_generation_winner_publishes_after_peer_growth<T, S: SlotStorage<
     // while Producer A is STILL paused holding its generation-`g` batch.
     let moved_b = unsafe {
         proof_with! { Tracked(&shared), Tracked(Some(ring.borrow())), Tracked(&peer_obs), Tracked(None), Tracked(None),
-        Tracked(&mut peer_budget), Tracked(&mut witness), Tracked(&mut peer_seen)
+        Tracked(&mut peer_budget), Tracked(&mut peer_permits), Tracked(&mut witness), Tracked(&mut peer_seen)
         => (Tracked(peer_receipts), _, _, _) }
         peer.mp_fill(peer_items)
     };
@@ -733,7 +734,7 @@ fn paused_older_generation_winner_publishes_after_peer_growth<T, S: SlotStorage<
     }
     // THEN paused Producer A publishes its earlier generation-`g` item into the retained generation!
     let res_a = unsafe {
-        proof_with! { Tracked(&shared), Tracked(batch_a), Tracked(&mut seen) => Tracked(sent_a) }
+        proof_with! { Tracked(&shared), Tracked(batch_a), Tracked(permits.split(2)), Tracked(&mut seen) => Tracked(sent_a) }
         core.mp_publish_offer(claimed_chunk_a, claimed_tail_a, first_item)
     };
     proof! {
@@ -971,7 +972,7 @@ fn growing_live_frozen_link_crossing_and_positive_floor_slide<
             life.slot_words(i);
         };
         let ghost g0 = ledger.generation_at(progress.tip());
-        let tracked (shared, mut budget, mut obs, mut floor_tok, consumer_tok, first_gen_rcpt, mut witness) =
+        let tracked (shared, (mut budget, mut permits), mut obs, mut floor_tok, consumer_tok, first_gen_rcpt, mut witness) =
             start_live_growing(
                 words, core.tail_chunk_loc(), 2, g0, binding@.pointer(),
                 original.chunk_value().slot_values(), ring@, 200, 100, finish_at_creation || finish_after_offers,
@@ -1003,7 +1004,7 @@ fn growing_live_frozen_link_crossing_and_positive_floor_slide<
     let r0 = unsafe {
         proof_with! {
             Tracked(&shared), Tracked(Some(ring.borrow())), Tracked(&obs),
-            Tracked(&mut budget), Tracked(&mut witness), Tracked(&mut seen)
+            Tracked(&mut budget), Tracked(&mut permits), Tracked(&mut witness), Tracked(&mut seen)
             => (Tracked(ev0_opt), _, Tracked(er0_opt), _)
         }
         core.mp_offer(x0)
@@ -1024,7 +1025,7 @@ fn growing_live_frozen_link_crossing_and_positive_floor_slide<
     let r1 = unsafe {
         proof_with! {
             Tracked(&shared), Tracked(Some(ring.borrow())), Tracked(&obs),
-            Tracked(&mut budget), Tracked(&mut witness), Tracked(&mut seen)
+            Tracked(&mut budget), Tracked(&mut permits), Tracked(&mut witness), Tracked(&mut seen)
             => (Tracked(ev1_opt), Tracked(sb1_opt), Tracked(er1_opt), _)
         }
         core.mp_offer(x1)
@@ -1185,9 +1186,10 @@ fn growing_live_frozen_link_crossing_and_positive_floor_slide<
         obs = advance_observer_with_head(&shared, create_open_invariant_credit(), obs, hr2, seen@);
         assert(obs_floor(obs.token) == 2);
         let ghost pre_budget = budget_count(budget);
-        let tracked extra = slide_cycle_floor_sole(&shared, create_open_invariant_credit(), &mut obs, &mut floor_tok, 2, seen@);
+        let tracked (extra, more) = slide_cycle_floor_sole(&shared, create_open_invariant_credit(), &mut obs, &mut floor_tok, 2, seen@);
         assert(budget_count(extra) == 2 && budget_count(extra) > 0);
         budget_join(&mut budget, extra);
+        permits.join(more);
         assert(budget_count(budget) == pre_budget + 2);
     }
 
@@ -1234,9 +1236,10 @@ fn growing_live_frozen_link_crossing_and_positive_floor_slide<
         ThreadView::contains_trans(seen@, post_pub2, shared.constant().base);
         ThreadView::contains_trans(seen@, post_pub2, obs.anchor.unwrap().1@.0.observation().seen);
         obs = advance_observer_with_head(&shared, create_open_invariant_credit(), obs, hr4, seen@);
-        let tracked extra2 = slide_cycle_floor_sole(&shared, create_open_invariant_credit(), &mut obs, &mut floor_tok, 4, seen@);
+        let tracked (extra2, more) = slide_cycle_floor_sole(&shared, create_open_invariant_credit(), &mut obs, &mut floor_tok, 4, seen@);
         assert(budget_count(extra2) == 2 && budget_count(extra2) > 0);
         budget_join(&mut budget, extra2);
+        permits.join(more);
         assert(cursor.head_tok@.head_pos == 4);
         assert(floor_tok@ == 4);
     }
@@ -1247,7 +1250,7 @@ fn growing_live_frozen_link_crossing_and_positive_floor_slide<
 #[verus_spec(
     with Tracked(shared): Tracked<&LiveShared<T, S>>,
         Tracked(obs): Tracked<&CycleObserver>,
-        Tracked(budget): Tracked<&mut CycleBudgetTok>,
+        Tracked(budget): Tracked<&mut CycleBudgetTok>, Tracked(permits): Tracked<&mut CyclePermits>,
         Tracked(witness): Tracked<&mut LiveWitness<T, S>>,
         Tracked(view): Tracked<&mut ViewSeen>
         -> sent: Tracked<Published<S, Chunk<T, S>>>
@@ -1260,6 +1263,7 @@ fn growing_live_frozen_link_crossing_and_positive_floor_slide<
         shared.constant().observer_ready(*obs, old(view)@),
         budget_id(*old(budget)) == shared.constant().cycle.id(),
         budget_count(*old(budget)) >= INCREMENT as nat,
+        old(permits).instance_id() == shared.constant().cycle.id(), old(permits).count() == budget_count(*old(budget)),
         ({
             let w = old(witness).unwrap()@;
             let tp = w.tails.positions()[w.tails.tip()];
@@ -1278,6 +1282,7 @@ fn growing_live_frozen_link_crossing_and_positive_floor_slide<
         shared.constant().observer_ready(*obs, final(view)@),
         budget_id(*final(budget)) == shared.constant().cycle.id(),
         budget_count(*final(budget)) == budget_count(*old(budget)) - INCREMENT as nat,
+        final(permits).instance_id() == shared.constant().cycle.id(), final(permits).count() == budget_count(*final(budget)),
         ({
             let w0 = old(witness).unwrap()@;
             let w1 = final(witness).unwrap()@;
@@ -1335,7 +1340,7 @@ fn serial_bounded_offer_one<T, S: SlotStorage<T>>(core: &Core<T, S>, item: T) {
         let tracked sent;
     }
     let _res = unsafe {
-        proof_with! { Tracked(shared), Tracked(batch), Tracked(&mut *view) => Tracked(sent) }
+        proof_with! { Tracked(shared), Tracked(batch), Tracked(permits.split(2)), Tracked(&mut *view) => Tracked(sent) }
         core.mp_publish_offer(claimed_chunk, claimed_tail, item)
     };
     proof_decl! {
@@ -1516,7 +1521,7 @@ fn bounded_live_second_round_ring_wrap_and_positive_floor_slide<
             life.slot_words(i);
         };
         let ghost g0 = core.bounded_tail_stamp();
-        let tracked (shared, mut budget, mut obs, mut floor_tok, consumer_tok, first_gen_rcpt, mut witness) =
+        let tracked (shared, (mut budget, mut permits), mut obs, mut floor_tok, consumer_tok, first_gen_rcpt, mut witness) =
             start_live_bounded(
                 words, core.tail_chunk_loc(), 4, g0, binding@.pointer(),
                 original.chunk_value().slot_values(), core.bounded_tail_word(),
@@ -1547,11 +1552,11 @@ fn bounded_live_second_round_ring_wrap_and_positive_floor_slide<
     }
     // Round 1, slots 0 and 1 (tail: 0 -> 2 -> 4, epoch = 4).
     {
-        proof_with! { Tracked(&shared), Tracked(&obs), Tracked(&mut budget), Tracked(&mut witness), Tracked(&mut seen) => Tracked(ev0) }
+        proof_with! { Tracked(&shared), Tracked(&obs), Tracked(&mut budget), Tracked(&mut permits), Tracked(&mut witness), Tracked(&mut seen) => Tracked(ev0) }
         serial_bounded_offer_one(core_ref, x0);
     }
     {
-        proof_with! { Tracked(&shared), Tracked(&obs), Tracked(&mut budget), Tracked(&mut witness), Tracked(&mut seen) => Tracked(ev1) }
+        proof_with! { Tracked(&shared), Tracked(&obs), Tracked(&mut budget), Tracked(&mut permits), Tracked(&mut witness), Tracked(&mut seen) => Tracked(ev1) }
         serial_bounded_offer_one(core_ref, x1);
     }
     // Consume slot 0 -> head_pos = 2 > 0, slide floor 0 -> 2 (`extra.count() == 2 > 0`), join budget!
@@ -1577,9 +1582,10 @@ fn bounded_live_second_round_ring_wrap_and_positive_floor_slide<
         obs = advance_observer_with_head(&shared, create_open_invariant_credit(), obs, hr0, seen@);
         assert(obs_floor(obs.token) == 2);
         let ghost b_before = budget_count(budget);
-        let tracked extra = slide_cycle_floor_sole(&shared, create_open_invariant_credit(), &mut obs, &mut floor_tok, 2, seen@);
+        let tracked (extra, more) = slide_cycle_floor_sole(&shared, create_open_invariant_credit(), &mut obs, &mut floor_tok, 2, seen@);
         assert(budget_count(extra) == 2 && budget_count(extra) > 0);
         budget_join(&mut budget, extra);
+        permits.join(more);
         assert(budget_count(budget) == b_before + 2);
         ThreadView::contains_trans(seen@, hr0.1@.0.observation().seen, ev1.auth.0.1@.4);
     }
@@ -1600,11 +1606,11 @@ fn bounded_live_second_round_ring_wrap_and_positive_floor_slide<
     }
     // Round 1, slots 2 and 3 (tail: 4 -> 6 -> 8, epoch = 8).
     {
-        proof_with! { Tracked(&shared), Tracked(&obs), Tracked(&mut budget), Tracked(&mut witness), Tracked(&mut seen) => Tracked(ev2) }
+        proof_with! { Tracked(&shared), Tracked(&obs), Tracked(&mut budget), Tracked(&mut permits), Tracked(&mut witness), Tracked(&mut seen) => Tracked(ev2) }
         serial_bounded_offer_one(core_ref, x2);
     }
     {
-        proof_with! { Tracked(&shared), Tracked(&obs), Tracked(&mut budget), Tracked(&mut witness), Tracked(&mut seen) => Tracked(ev3) }
+        proof_with! { Tracked(&shared), Tracked(&obs), Tracked(&mut budget), Tracked(&mut permits), Tracked(&mut witness), Tracked(&mut seen) => Tracked(ev3) }
         serial_bounded_offer_one(core_ref, x3);
     }
     // Consume slots 2 and 3 -> head_pos = 8, renew epoch 8 -> 12!
@@ -1644,7 +1650,7 @@ fn bounded_live_second_round_ring_wrap_and_positive_floor_slide<
     }
     // Round 2, slot 0 (`position = 4 >= 4 == slots`, `tails[tip] = 10`, wrapping the 4-slot ring!).
     {
-        proof_with! { Tracked(&shared), Tracked(&obs), Tracked(&mut budget), Tracked(&mut witness), Tracked(&mut seen) => Tracked(ev4) }
+        proof_with! { Tracked(&shared), Tracked(&obs), Tracked(&mut budget), Tracked(&mut permits), Tracked(&mut witness), Tracked(&mut seen) => Tracked(ev4) }
         serial_bounded_offer_one(core_ref, x4);
     }
     proof! {
@@ -1676,8 +1682,9 @@ fn bounded_live_second_round_ring_wrap_and_positive_floor_slide<
         assert(cursor.head_tok@.gen_consumed == 5);
         assert(cursor.head_tok@.head_pos == 10);
         obs = advance_observer_with_head(&shared, create_open_invariant_credit(), obs, hr4, seen@);
-        let tracked extra2 = slide_cycle_floor_sole(&shared, create_open_invariant_credit(), &mut obs, &mut floor_tok, 10, seen@);
+        let tracked (extra2, more) = slide_cycle_floor_sole(&shared, create_open_invariant_credit(), &mut obs, &mut floor_tok, 10, seen@);
         assert(budget_count(extra2) == 8 && budget_count(extra2) > 0);
         budget_join(&mut budget, extra2);
+        permits.join(more);
     }
 }

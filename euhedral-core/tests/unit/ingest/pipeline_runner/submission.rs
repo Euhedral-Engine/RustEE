@@ -10,7 +10,9 @@ use euhedral_data_structures::atomics::{ClosableCount, PaddedAtomicLong};
 use euhedral_weak_memory::thread_view::group_thread_view_axioms;
 
 verus! { broadcast use group_thread_view_axioms; }
+use euhedral_data_structures::queues::partitioned::OfferCredits;
 use euhedral_data_structures::queues::{CompactPointer, PartitionedPointerMpscQueue};
+use vstd::invariant::create_open_invariant_credit;
 use vstd::prelude::*;
 
 #[verus_spec(
@@ -75,19 +77,38 @@ fn submitted_root_keeps_its_slot<T: CompactPointer, O>(
     }
     proof_decl! {
         let tracked (mut offers, _) = histories;
-        let tracked (mut writers, _, initial) = queue.start_live_mp(0, births);
+        let tracked (mut writers, mut heads, initial) = queue.start_live_mp(0, births);
         writers.bind_producers(queue.configured(), producer.producer_partitions(), initial@);
         let tracked mut view = close_view.join(initial);
         writers.ready_later(producer.producer_partitions(), initial@, view@);
         let tracked prior = if close_before_offer { Some(witness.tracked_borrow()) } else { None };
         let ghost before = offers.events();
-        assert(Writers::<T>::initial_budget_floor() >= 2) by (compute);
+        let tracked mut funds = Map::tracked_empty();
+        let tracked session = writers.sessions.tracked_borrow(0int);
+        let tracked mut budget = writers.budgets.tracked_remove(0int);
+        let tracked (_, _, mut meter, mut grant) = OfferCredits::start(
+            session, count.id(), session.namespace() + 1, heads.heads.tracked_remove(0int),
+            &mut budget, initial@, create_open_invariant_credit(),
+        );
+        meter.refill(session, 0, &mut grant, count.id(), create_open_invariant_credit());
+        writers.budgets.tracked_insert(0int, budget);
+        funds.tracked_insert(0int, grant);
+        let tracked session = writers.sessions.tracked_borrow(1int);
+        let tracked mut budget = writers.budgets.tracked_remove(1int);
+        let tracked (_, _, mut meter, mut grant) = OfferCredits::start(
+            session, count.id(), session.namespace() + 1, heads.heads.tracked_remove(1int),
+            &mut budget, initial@, create_open_invariant_credit(),
+        );
+        meter.refill(session, 0, &mut grant, count.id(), create_open_invariant_credit());
+        writers.budgets.tracked_insert(1int, budget);
+        funds.tracked_insert(1int, grant);
+        assert(writers.ready_for(producer.producer_partitions(), view@));
         let ghost partition;
         let tracked publication;
         let tracked settled;
     }
     let sent = {
-        proof_with! { Tracked(&mut offers), Tracked(&mut writers), Tracked(&mut view), Ghost(4), Tracked(prior)
+        proof_with! { Tracked(&mut offers), Tracked(&mut writers), Tracked(&mut funds), Tracked(&mut view), Ghost(4), Tracked(prior)
         => (Ghost(partition), Tracked(publication), Tracked(settled)) }
         transfer::publish_counted(&count, root, &producer, destination, || {})
     };

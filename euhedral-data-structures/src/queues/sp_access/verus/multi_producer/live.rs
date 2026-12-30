@@ -13,9 +13,10 @@ use super::coherence::{
 };
 use super::custody::{ChunkGenerations, SlotGrant};
 use super::cycle_budget::{
-    CycleActiveSeq, CycleBudgetTok, CycleFloor, CycleInstance, CycleNextId, CycleObserverTok,
-    CycleRetiredSeq, CycleRetiredTok, CycleTail, METER_START, PER_RESERVATION, obs_floor, obs_id,
-    obs_weight, retired_id, retired_weight, start_cycle_budget,
+    CycleActiveSeq, CycleBudgetTok, CycleFloor, CycleGrant, CycleInstance, CycleMeter, CycleNextId,
+    CycleObserverTok, CyclePermits, CyclePublished, CycleRetiredSeq, CycleRetiredTok, CycleTail,
+    METER_START, PER_RESERVATION, granted, obs_floor, obs_id, obs_weight, retired_id,
+    retired_weight, start_cycle_budget,
 };
 use super::head_cover::{
     self, covering_live_in_view, head_covered, head_covered_live, head_covered_live_at,
@@ -531,6 +532,7 @@ pub(in crate::queues) tracked struct LiveState<T, S: SlotStorage<T>> {
     pub tracked pub_log: PubLog<T>,
     pub tracked pub_slots_inst: PubSlotsInstance,
     pub tracked pub_slots_map: PubSlotsMap,
+    pub tracked published: CyclePublished,
     pub tracked start_bounds_inst: TicketInstance,
     pub tracked start_bounds: StartBoundLog,
     pub tracked head_bounds_inst: TicketInstance,
@@ -568,7 +570,7 @@ pub(in crate::queues) type LiveStatePartsInner<T, S> = (
                 ((TicketInstance, ReadLog), (TicketInstance, ChunkReadLog<T, S>)),
                 (
                     ((TicketInstance, GenLog<GenFixed<T, S>>), (TicketInstance, PubLog<T>)),
-                    ((PubSlotsInstance, PubSlotsMap), ((TicketInstance, StartBoundLog), (TicketInstance, StartBoundLog))),
+                    ((PubSlotsInstance, (PubSlotsMap, CyclePublished)), ((TicketInstance, StartBoundLog), (TicketInstance, StartBoundLog))),
                 ),
             ),
         ),
@@ -605,7 +607,7 @@ impl<T, S: SlotStorage<T>> LiveState<T, S> {
                         ((head_reads_inst, head_reads), (chunk_reads_inst, chunk_reads)),
                         (
                             ((gen_log_inst, gen_log), (pub_log_inst, pub_log)),
-                            ((pub_slots_inst, pub_slots_map), ((start_bounds_inst, start_bounds), (head_bounds_inst, head_bounds))),
+                            ((pub_slots_inst, (pub_slots_map, published)), ((start_bounds_inst, start_bounds), (head_bounds_inst, head_bounds))),
                         ),
                     ),
                 ),
@@ -619,7 +621,7 @@ impl<T, S: SlotStorage<T>> LiveState<T, S> {
             tail, tails, epoch, epochs, head, chunk_word, ledger, generations, staged_next, pub_table,
             tail_reads_inst, tail_reads, epoch_reads_inst, epoch_reads, head_reads_inst, head_reads,
             chunk_reads_inst, chunk_reads, gen_log_inst, gen_log, pub_log_inst, pub_log,
-            pub_slots_inst, pub_slots_map, start_bounds_inst, start_bounds, head_bounds_inst, head_bounds,
+            pub_slots_inst, pub_slots_map, published, start_bounds_inst, start_bounds, head_bounds_inst, head_bounds,
             cycle_inst, cycle_tail, cycle_floor, cycle_next_id, cycle_active_seq, cycle_retired_seq,
             take, phase_auth, phase_var, consumer_auth, cycle_floor_auth, auth,
         }
@@ -639,7 +641,7 @@ impl<T, S: SlotStorage<T>> LiveState<T, S> {
                         ((self.head_reads_inst, self.head_reads), (self.chunk_reads_inst, self.chunk_reads)),
                         (
                             ((self.gen_log_inst, self.gen_log), (self.pub_log_inst, self.pub_log)),
-                            ((self.pub_slots_inst, self.pub_slots_map), ((self.start_bounds_inst, self.start_bounds), (self.head_bounds_inst, self.head_bounds))),
+                            ((self.pub_slots_inst, (self.pub_slots_map, self.published)), ((self.start_bounds_inst, self.start_bounds), (self.head_bounds_inst, self.head_bounds))),
                         ),
                     ),
                 ),
@@ -666,7 +668,7 @@ impl<T, S: SlotStorage<T>> LiveState<T, S> {
                         ((head_reads_inst, head_reads), (chunk_reads_inst, chunk_reads)),
                         (
                             ((gen_log_inst, gen_log), (pub_log_inst, pub_log)),
-                            ((pub_slots_inst, pub_slots_map), ((start_bounds_inst, start_bounds), (head_bounds_inst, head_bounds))),
+                            ((pub_slots_inst, (pub_slots_map, published)), ((start_bounds_inst, start_bounds), (head_bounds_inst, head_bounds))),
                         ),
                     ),
                 ),
@@ -680,7 +682,7 @@ impl<T, S: SlotStorage<T>> LiveState<T, S> {
             tail, tails, epoch, epochs, head, chunk_word, ledger, generations, staged_next, pub_table,
             tail_reads_inst, tail_reads, epoch_reads_inst, epoch_reads, head_reads_inst, head_reads,
             chunk_reads_inst, chunk_reads, gen_log_inst, gen_log, pub_log_inst, pub_log,
-            pub_slots_inst, pub_slots_map, start_bounds_inst, start_bounds, head_bounds_inst, head_bounds,
+            pub_slots_inst, pub_slots_map, published, start_bounds_inst, start_bounds, head_bounds_inst, head_bounds,
             cycle_inst, cycle_tail, cycle_floor, cycle_next_id, cycle_active_seq, cycle_retired_seq,
             take, phase_auth, phase_var, consumer_auth, cycle_floor_auth, auth,
         }
@@ -698,7 +700,7 @@ impl<T, S: SlotStorage<T>> LiveState<T, S> {
             tail, tails, epoch, epochs, head, chunk_word, ledger, generations, staged_next, pub_table,
             tail_reads_inst, tail_reads, epoch_reads_inst, epoch_reads, head_reads_inst, head_reads,
             chunk_reads_inst, chunk_reads, gen_log_inst, gen_log, pub_log_inst, pub_log,
-            pub_slots_inst, pub_slots_map, start_bounds_inst, start_bounds, head_bounds_inst, head_bounds,
+            pub_slots_inst, pub_slots_map, published, start_bounds_inst, start_bounds, head_bounds_inst, head_bounds,
             cycle_inst, cycle_tail, cycle_floor, cycle_next_id, cycle_active_seq, cycle_retired_seq,
             take, phase_auth, phase_var, consumer_auth, cycle_floor_auth, auth,
         } = self;
@@ -706,7 +708,7 @@ impl<T, S: SlotStorage<T>> LiveState<T, S> {
             tail, tails, epoch, epochs, chunk_word, ledger, generations, staged_next, pub_table,
             tail_reads_inst, tail_reads, epoch_reads_inst, epoch_reads, head_reads_inst, head_reads,
             chunk_reads_inst, chunk_reads, gen_log_inst, gen_log, pub_log_inst, pub_log,
-            pub_slots_inst, pub_slots_map, start_bounds_inst, start_bounds, head_bounds_inst, head_bounds,
+            pub_slots_inst, pub_slots_map, published, start_bounds_inst, start_bounds, head_bounds_inst, head_bounds,
             cycle_inst, cycle_tail, cycle_floor, cycle_next_id, cycle_active_seq, cycle_retired_seq,
             take, phase_auth, phase_var, consumer_auth, cycle_floor_auth, auth,
         };
@@ -726,7 +728,7 @@ impl<T, S: SlotStorage<T>> LiveState<T, S> {
             tail, tails, epoch, epochs, chunk_word, ledger, generations, staged_next, pub_table,
             tail_reads_inst, tail_reads, epoch_reads_inst, epoch_reads, head_reads_inst, head_reads,
             chunk_reads_inst, chunk_reads, gen_log_inst, gen_log, pub_log_inst, pub_log,
-            pub_slots_inst, pub_slots_map, start_bounds_inst, start_bounds, head_bounds_inst, head_bounds,
+            pub_slots_inst, pub_slots_map, published, start_bounds_inst, start_bounds, head_bounds_inst, head_bounds,
             cycle_inst, cycle_tail, cycle_floor, cycle_next_id, cycle_active_seq, cycle_retired_seq,
             take, phase_auth, phase_var, consumer_auth, cycle_floor_auth, auth,
         } = rest;
@@ -734,7 +736,7 @@ impl<T, S: SlotStorage<T>> LiveState<T, S> {
             tail, tails, epoch, epochs, head, chunk_word, ledger, generations, staged_next, pub_table,
             tail_reads_inst, tail_reads, epoch_reads_inst, epoch_reads, head_reads_inst, head_reads,
             chunk_reads_inst, chunk_reads, gen_log_inst, gen_log, pub_log_inst, pub_log,
-            pub_slots_inst, pub_slots_map, start_bounds_inst, start_bounds, head_bounds_inst, head_bounds,
+            pub_slots_inst, pub_slots_map, published, start_bounds_inst, start_bounds, head_bounds_inst, head_bounds,
             cycle_inst, cycle_tail, cycle_floor, cycle_next_id, cycle_active_seq, cycle_retired_seq,
             take, phase_auth, phase_var, consumer_auth, cycle_floor_auth, auth,
         }
@@ -768,6 +770,7 @@ pub(in crate::queues) tracked struct LiveStateNoHead<T, S: SlotStorage<T>> {
     pub tracked pub_log: PubLog<T>,
     pub tracked pub_slots_inst: PubSlotsInstance,
     pub tracked pub_slots_map: PubSlotsMap,
+    pub tracked published: CyclePublished,
     pub tracked start_bounds_inst: TicketInstance,
     pub tracked start_bounds: StartBoundLog,
     pub tracked head_bounds_inst: TicketInstance,
@@ -811,6 +814,7 @@ impl<T, S: SlotStorage<T>> LiveStateNoHead<T, S> {
         &&& self.pub_log == state.pub_log
         &&& self.pub_slots_inst == state.pub_slots_inst
         &&& self.pub_slots_map == state.pub_slots_map
+        &&& self.published == state.published
         &&& self.start_bounds_inst == state.start_bounds_inst
         &&& self.start_bounds == state.start_bounds
         &&& self.head_bounds_inst == state.head_bounds_inst
@@ -2020,6 +2024,8 @@ pub(in crate::queues) open spec fn logs_valid<T, S: SlotStorage<T>>(
     &&& observations::pub_recorded(state.pub_log, key.pub_log, state.pub_table@)
     &&& state.pub_slots_inst == key.pub_slots
     &&& state.pub_slots_map.instance_id() == key.pub_slots.id()
+    &&& state.published.instance_id() == key.cycle.id()
+    &&& state.published.value() == state.pub_slots_map.value().dom()
     &&& state.start_bounds_inst == key.start_bounds
     &&& observations::start_bound_recorded(state.start_bounds, key.start_bounds, state.tail, state.tails@.positions())
     &&& head_bounds_valid(key.head_bounds, state.head_bounds, state.head_bounds_inst, head.word(), head.positions())
@@ -2363,7 +2369,7 @@ pub(in crate::queues) proof fn start_live_growing<T, S: SlotStorage<T>>(
     share_id0: Loc,
     tracked life0: LiveSlots<T, S>,
     tracked base_seen: ViewSeen,
-) -> (tracked out: (LiveShared<T, S>, CycleBudgetTok, CycleObserver, CycleFloorTok, ConsumerHeadTok, LiveGenReceipt<T, S>, LiveWitness<T, S>))
+) -> (tracked out: (LiveShared<T, S>, CycleGrant, CycleObserver, CycleFloorTok, ConsumerHeadTok, LiveGenReceipt<T, S>, LiveWitness<T, S>))
     requires
         2 <= slots <= MAX_SIZE,
         exists |shift: nat| shift <= 30 && slots == #[trigger] pow2(shift),
@@ -2433,8 +2439,7 @@ pub(in crate::queues) proof fn start_live_growing<T, S: SlotStorage<T>>(
         out.0.constant().take_id == Some(ring.constant().head_owner),
         out.0.constant().observer == witness_id(out.6),
         out.0.constant().cursor_only == cursor_only,
-        out.1.instance_id() == out.0.constant().cycle.id(),
-        out.1.count() == (TICKET_PERIOD - 1 - words.window()) as nat,
+        granted(out.1, out.0.constant().cycle.id(), TICKET_PERIOD - 1 - words.window()),
         out.0.constant().observer_ready(out.2, base_seen@),
         obs_id(out.2.token) == 0,
         obs_floor(out.2.token) == 0,
@@ -2472,7 +2477,7 @@ pub(in crate::queues) proof fn start_live_growing<T, S: SlotStorage<T>>(
     let tracked (pub_slots_inst, pub_slots_map) = start_pub_slots();
     let tracked (start_bounds_inst, start_bounds_next) = empty_tickets(0);
     let tracked (head_bounds_inst, head_bounds_next) = empty_tickets(0);
-    let tracked (cycle_inst, cycle_tail, cycle_floor, cycle_next_id, cycle_active_seq, cycle_retired_seq, budget) =
+    let tracked (cycle_inst, cycle_tail, cycle_floor, cycle_next_id, cycle_active_seq, cycle_retired_seq, budget, published) =
         start_cycle_budget(words.window() as int, 0);
     let ghost init_phase = ResizePhase::<T, S> {
         frozen_at: None, freeze_stamp: None, freeze_ticket: None, freeze_view: None,
@@ -2535,7 +2540,7 @@ pub(in crate::queues) proof fn start_live_growing<T, S: SlotStorage<T>>(
         chunk_reads_inst, chunk_reads: (chunk_reads_next, Map::tracked_empty()),
         gen_log_inst, gen_log,
         pub_log_inst, pub_log: (pub_log_next, Map::tracked_empty()),
-        pub_slots_inst, pub_slots_map,
+        pub_slots_inst, pub_slots_map, published,
         start_bounds_inst, start_bounds: (start_bounds_next, Map::tracked_empty()),
         head_bounds_inst, head_bounds: (head_bounds_next, Map::tracked_empty()),
         cycle_inst, cycle_tail, cycle_floor, cycle_next_id, cycle_active_seq, cycle_retired_seq,
@@ -2616,7 +2621,7 @@ pub(in crate::queues) proof fn start_live_bounded<T, S: SlotStorage<T>>(
     share_id0: Loc,
     tracked life0: LiveSlots<T, S>,
     tracked base_seen: ViewSeen,
-) -> (tracked out: (LiveShared<T, S>, CycleBudgetTok, CycleObserver, CycleFloorTok, ConsumerHeadTok, LiveGenReceipt<T, S>, LiveWitness<T, S>))
+) -> (tracked out: (LiveShared<T, S>, CycleGrant, CycleObserver, CycleFloorTok, ConsumerHeadTok, LiveGenReceipt<T, S>, LiveWitness<T, S>))
     requires
         2 <= slots <= MAX_SIZE,
         exists |shift: nat| shift <= 30 && slots == #[trigger] pow2(shift),
@@ -2681,8 +2686,7 @@ pub(in crate::queues) proof fn start_live_bounded<T, S: SlotStorage<T>>(
         out.0.constant().take_id.is_none(),
         out.0.constant().observer == witness_id(out.6),
         out.0.constant().cursor_only == cursor_only,
-        out.1.instance_id() == out.0.constant().cycle.id(),
-        out.1.count() == (TICKET_PERIOD - 1 - words.window()) as nat,
+        granted(out.1, out.0.constant().cycle.id(), TICKET_PERIOD - 1 - words.window()),
         out.0.constant().observer_ready(out.2, base_seen@),
         obs_id(out.2.token) == 0,
         obs_floor(out.2.token) == 0,
@@ -2720,7 +2724,7 @@ pub(in crate::queues) proof fn start_live_bounded<T, S: SlotStorage<T>>(
     let tracked (pub_slots_inst, pub_slots_map) = start_pub_slots();
     let tracked (start_bounds_inst, start_bounds_next) = empty_tickets(0);
     let tracked (head_bounds_inst, head_bounds_next) = empty_tickets(0);
-    let tracked (cycle_inst, cycle_tail, cycle_floor, cycle_next_id, cycle_active_seq, cycle_retired_seq, budget) =
+    let tracked (cycle_inst, cycle_tail, cycle_floor, cycle_next_id, cycle_active_seq, cycle_retired_seq, budget, published) =
         start_cycle_budget(words.window() as int, 0);
     let ghost init_phase = ResizePhase::<T, S> {
         frozen_at: None, freeze_stamp: None, freeze_ticket: None, freeze_view: None,
@@ -2783,7 +2787,7 @@ pub(in crate::queues) proof fn start_live_bounded<T, S: SlotStorage<T>>(
         chunk_reads_inst, chunk_reads: (chunk_reads_next, Map::tracked_empty()),
         gen_log_inst, gen_log,
         pub_log_inst, pub_log: (pub_log_next, Map::tracked_empty()),
-        pub_slots_inst, pub_slots_map,
+        pub_slots_inst, pub_slots_map, published,
         start_bounds_inst, start_bounds: (start_bounds_next, Map::tracked_empty()),
         head_bounds_inst, head_bounds: (head_bounds_next, Map::tracked_empty()),
         cycle_inst, cycle_tail, cycle_floor, cycle_next_id, cycle_active_seq, cycle_retired_seq,
@@ -3439,27 +3443,30 @@ proof fn observer_floor_le_cycle_tail<T, S: SlotStorage<T>>(
 /// Exchange the entire initial budget for an exclusive issuance authority.
 pub(in crate::queues) proof fn start_meter<T, S: SlotStorage<T>>(
     tracked shared: &LiveShared<T, S>, tracked credit: OpenInvariantCredit,
-    tracked floor: &mut CycleFloorTok, tracked budget: CycleBudgetTok,
-)
+    tracked floor: &mut CycleFloorTok, tracked budget: CycleGrant,
+) -> (tracked meter: CycleMeter)
     requires
         old(floor).id() == shared.constant().cycle_floor_id,
         old(floor)@ == 0,
-        budget.instance_id() == shared.constant().cycle.id(),
-        budget.count() == (TICKET_PERIOD - 1 - shared.constant().words.window()) as nat,
+        granted(budget, shared.constant().cycle.id(), TICKET_PERIOD - 1 - shared.constant().words.window()),
     ensures
         final(floor).id() == old(floor).id(),
         final(floor)@ == METER_START,
+        meter.instance_id() == shared.constant().cycle.id(),
+        meter.value() == (0nat, 0nat),
     opens_invariants [shared.namespace()]
 {
+    let tracked meter;
     open_atomic_invariant_in_proof!(credit => shared.objective().inner() => parts => {
         let tracked mut state = LiveState::unpack(parts);
         reveal(live_inv);
         state.cycle_floor_auth.agree(floor);
-        state.cycle_inst.start_meter(&mut state.cycle_floor, budget);
+        meter = state.cycle_inst.start_meter(&mut state.cycle_floor, budget.0, budget.1);
         state.cycle_floor_auth.update(floor, METER_START);
         assert(cycle_valid(shared.constant(), state));
         parts = state.pack();
     });
+    meter
 }
 
 /// Issue the two tail units needed by one offer, including a resize.
@@ -3514,6 +3521,54 @@ pub(in crate::queues) proof fn metered_publication<T, S: SlotStorage<T>>(
     });
 }
 
+pub(in crate::queues) proof fn pay_offer<T, S: SlotStorage<T>>(
+    tracked shared: &LiveShared<T, S>, tracked credit: OpenInvariantCredit, tracked meter: CycleMeter,
+) -> (tracked out: (CycleMeter, CyclePermits))
+    requires meter.instance_id() == shared.constant().cycle.id(),
+    ensures
+        out.0.instance_id() == meter.instance_id(),
+        out.0.value() == (meter.value().0 + 1, meter.value().1),
+        out.1.instance_id() == meter.instance_id(), out.1.count() == 2,
+    opens_invariants [shared.namespace()]
+{
+    let tracked result;
+    open_atomic_invariant_in_proof!(credit => shared.objective().inner() => parts => {
+        reveal(live_inv);
+        let tracked state = LiveState::unpack(parts);
+        let tracked (Tracked(permits), Tracked(updated)) =
+            state.cycle_inst.pay_pair(meter.value().0, meter.value().1, meter);
+        result = (updated, permits);
+        parts = state.pack();
+    });
+    result
+}
+
+pub(in crate::queues) proof fn redeem_publication<T, S: SlotStorage<T>>(
+    tracked shared: &LiveShared<T, S>, tracked credit: OpenInvariantCredit,
+    tracked meter: CycleMeter, tracked publication: &PubReceipt<T>,
+) -> (tracked updated: CycleMeter)
+    requires
+        meter.instance_id() == shared.constant().cycle.id(),
+        publication.1@.0 == meter.value().1,
+        observations::pub_issued(*publication, shared.constant().pub_log),
+    ensures
+        updated.instance_id() == shared.constant().cycle.id(),
+        updated.value() == (meter.value().0, meter.value().1 + 1),
+        meter.value().1 < meter.value().0,
+    opens_invariants [shared.namespace()]
+{
+    let tracked updated;
+    open_atomic_invariant_in_proof!(credit => shared.objective().inner() => parts => {
+        reveal(live_inv);
+        reveal(pub_valid);
+        let tracked state = LiveState::unpack(parts);
+        observations::authenticate_pub(&state.pub_log, &state.pub_log_inst, publication, state.pub_table@);
+        updated = state.cycle_inst.redeem(meter.value().0, meter.value().1, &state.published, meter);
+        parts = state.pack();
+    });
+    updated
+}
+
 /// Give up the aggregate ceiling once. The same exclusive token that can
 /// establish an idle tail or slide the floor is needed to make this switch.
 pub(in crate::queues) proof fn retire_cycle_ceiling<T, S: SlotStorage<T>>(
@@ -3547,14 +3602,13 @@ pub(in crate::queues) proof fn prepare_reservation<T, S: SlotStorage<T>>(
     tracked credit: OpenInvariantCredit,
     tracked floor: &CycleFloorTok,
     wanted: nat,
-) -> (tracked units: CycleBudgetTok)
+) -> (tracked units: CycleGrant)
     requires
         floor.id() == shared.constant().cycle_floor_id,
         floor@ == PER_RESERVATION,
         0 < wanted < TICKET_PERIOD,
     ensures
-        units.instance_id() == shared.constant().cycle.id(),
-        units.count() == wanted,
+        granted(units, shared.constant().cycle.id(), wanted as int),
     opens_invariants [shared.namespace()]
 {
     let tracked units;
@@ -3562,7 +3616,8 @@ pub(in crate::queues) proof fn prepare_reservation<T, S: SlotStorage<T>>(
         let tracked state = LiveState::unpack(parts);
         reveal(live_inv);
         state.cycle_floor_auth.agree(floor);
-        units = state.cycle_inst.prepare_reservation(wanted, &state.cycle_floor);
+        let tracked (Tracked(raw), Tracked(permits)) = state.cycle_inst.prepare_reservation(wanted, &state.cycle_floor);
+        units = (raw, permits);
         parts = state.pack();
     });
     units
@@ -3578,7 +3633,7 @@ pub(in crate::queues) proof fn slide_cycle_floor_sole<T, S: SlotStorage<T>>(
     tracked floor_tok: &mut CycleFloorTok,
     new_floor: int,
     view: ThreadView,
-) -> (tracked replenished: CycleBudgetTok)
+) -> (tracked replenished: CycleGrant)
     requires
         shared.constant().observer_ready(*old(obs), view),
         obs_weight(old(obs).token) == (1 as real),
@@ -3590,8 +3645,7 @@ pub(in crate::queues) proof fn slide_cycle_floor_sole<T, S: SlotStorage<T>>(
         final(obs).anchor == old(obs).anchor,
         final(floor_tok).id() == shared.constant().cycle_floor_id,
         final(floor_tok)@ == new_floor,
-        replenished.instance_id() == shared.constant().cycle.id(),
-        replenished.count() == (new_floor - old(floor_tok)@) as nat,
+        granted(replenished, shared.constant().cycle.id(), new_floor - old(floor_tok)@),
     opens_invariants [shared.namespace()]
 {
     let ghost key = shared.constant();
@@ -3610,10 +3664,11 @@ pub(in crate::queues) proof fn slide_cycle_floor_sole<T, S: SlotStorage<T>>(
         let ghost idx = choose |i: int| 0 <= i < state.cycle_active_seq.value().len()
             && #[trigger] state.cycle_active_seq.value()[i] == (id, floor, 1 as real);
         assert(new_floor <= state.cycle_tail.value());
-        out = state.cycle_inst.slide_floor_sole(
+        let tracked (Tracked(units), Tracked(permits)) = state.cycle_inst.slide_floor_sole(
             idx, id, floor, new_floor, &state.cycle_tail, &mut state.cycle_floor,
             &state.cycle_active_seq, &obs.token,
         );
+        out = (units, permits);
         state.cycle_floor_auth.update(floor_tok, new_floor);
         assert(cycle_valid(key, state));
         parts = state.pack();
@@ -3632,7 +3687,7 @@ pub(in crate::queues) proof fn slide_cycle_floor_pair<T, S: SlotStorage<T>>(
     tracked floor_tok: &mut CycleFloorTok,
     new_floor: int,
     view: ThreadView,
-) -> (tracked out: (CycleObserver, CycleObserver, CycleBudgetTok))
+) -> (tracked out: (CycleObserver, CycleObserver, CycleGrant))
     requires
         shared.constant().observer_ready(obs1, view),
         obs2.token.instance_id() == shared.constant().cycle.id(),
@@ -3651,8 +3706,7 @@ pub(in crate::queues) proof fn slide_cycle_floor_pair<T, S: SlotStorage<T>>(
         out.1.anchor == obs2.anchor,
         final(floor_tok).id() == shared.constant().cycle_floor_id,
         final(floor_tok)@ == new_floor,
-        out.2.instance_id() == shared.constant().cycle.id(),
-        out.2.count() == (new_floor - old(floor_tok)@) as nat,
+        granted(out.2, shared.constant().cycle.id(), new_floor - old(floor_tok)@),
     opens_invariants [shared.namespace()]
 {
     let ghost key = shared.constant();
@@ -3689,11 +3743,12 @@ pub(in crate::queues) proof fn slide_cycle_floor_pair<T, S: SlotStorage<T>>(
         assert(state.cycle_active_seq.value()[i1] == (id1, f1, w1));
         assert(state.cycle_active_seq.value()[i2] == (id2, f2, w2));
         assert(state.cycle_floor.value() <= new_floor <= state.cycle_tail.value());
-        replenished = state.cycle_inst.slide_floor_pair(
+        let tracked (Tracked(units), Tracked(permits)) = state.cycle_inst.slide_floor_pair(
             i1, id1, f1, w1, i2, id2, f2, w2, new_floor,
             &state.cycle_tail, &mut state.cycle_floor, &state.cycle_active_seq,
             &tok1_out, &tok2,
         );
+        replenished = (units, permits);
         state.cycle_floor_auth.update(floor_tok, new_floor);
         assert(cycle_valid(key, state));
         parts = state.pack();
@@ -3997,7 +4052,7 @@ proof fn live_data_window<T, S: SlotStorage<T>>(
 {
     reveal(live_inv);
     reveal(gen_entry_valid_fields);
-    reveal(gen_intervals_valid);
+
     let entry = GenEntry::from_parts(state.generations[g]);
     let life = Life::from_parts(entry.life.unwrap());
     assert(gen_entry_valid(key, state, g));
@@ -4015,6 +4070,7 @@ proof fn live_data_window<T, S: SlotStorage<T>>(
         let active = state.ledger@.generation_at(tip);
         assert(state.generations.contains_key(active));
         if g < active {
+            reveal(gen_intervals_valid);
             assert(gen_frozen(entry).is_some());
             assert(false);
         }
@@ -4529,9 +4585,10 @@ pub(in crate::queues) proof fn close_generation<T, S: SlotStorage<T>>(
     tracked life: LiveSlots<T, S>,
     link_point: Option<AtomicPointsTo<Marker<S>>>,
     before: LiveSlots<T, S>,
-    tracked rest: LiveRest<T, S>,
+    tracked rest: LiveRest<T, S>, tracked payment: CyclePermits,
 ) -> (tracked out: (LiveState<T, S>, LivePubAuth<T>))
     requires
+        payment.instance_id() == key.cycle.id(), payment.count() == 2,
         rest_matches_gen(key, generation, before, link_point, rest),
         key.observer.is_none() || key.cursor_only,
         life.valid_with_link(link_point),
@@ -4638,6 +4695,7 @@ pub(in crate::queues) proof fn close_generation<T, S: SlotStorage<T>>(
         reveal(pub_valid);
     };
 
+    state.cycle_inst.release_position(position, payment, &mut state.published);
     let tracked pos_tok = state.pub_slots_inst.record(position, generation, mark_id, &mut state.pub_slots_map);
     let ghost prior_pub_table = prior.pub_table@;
     let ghost next_pub_table = prior_pub_table.insert(position, (generation, mark_id, item, pub_view));

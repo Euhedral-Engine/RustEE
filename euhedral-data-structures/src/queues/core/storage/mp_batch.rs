@@ -7,6 +7,8 @@ use crate::queues::chunk::returned::proof::{BatchState, Prefix, Receipts};
 use crate::queues::chunk::{Chunk, SlotStorage};
 use crate::queues::core::Core;
 use crate::queues::queue_utils::SHIFT;
+#[cfg(verus_keep_ghost)]
+use crate::queues::sp_access::verus::multi_producer::cycle_budget::CyclePermits;
 use crate::queues::vec_prefix::VecPrefixDrain;
 use vstd::prelude::*;
 
@@ -44,7 +46,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
         let distance = (index as i64) << SHIFT;
         let position = tail.wrapping_add(distance);
         proof_decl! {
-            let tracked (BatchState { plan, shared, instance, mut grants, mut events }, mut seen) = _state.get();
+            let tracked (BatchState { plan, shared, instance, mut grants, mut events, mut permits }, mut seen) = _state.get();
             let ghost before = seen@;
             let ghost p = plan.first() + index;
             let ghost i = plan.cursor + index;
@@ -61,7 +63,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             ThreadView::contains_trans(before, plan.granted, plan.meta.owner.1@.initialized_at());
             let tracked request = self.prepare_publication(
                 shared, plan.generation, plan.meta, instance.clone(), plan.batch.0,
-                grant, position, index as int, plan.granted, before,
+                grant, position, index as int, plan.granted, before, permits.split(2),
             );
             let tracked event;
         }
@@ -80,7 +82,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             };
             events.tracked_insert(i, event);
         }
-        verus_exec_expr! { Tracked((BatchState { plan, shared, instance, grants, events }, seen)) }
+        verus_exec_expr! { Tracked((BatchState { plan, shared, instance, grants, permits, events }, seen)) }
     }
 
     /// # Safety
@@ -89,10 +91,11 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
     #[allow(clippy::unused_unit, reason = "the returned map is erased")]
     #[verus_spec(
         with Tracked(shared): Tracked<&'a LiveShared<T, S>>,
-            Tracked(batch): Tracked<LiveBatch<T, S>>, Tracked(seen): Tracked<&mut ViewSeen>
+            Tracked(batch): Tracked<LiveBatch<T, S>>, Tracked(permits): Tracked<CyclePermits>, Tracked(seen): Tracked<&mut ViewSeen>
             -> receipts: Tracked<Receipts<T, S>>
         requires
             self.live_publication_ready(shared),
+            permits.instance_id() == shared.constant().cycle.id(), permits.count() == 2 * count,
             shared.constant().batch_ok(batch, chunk, batch.0.interval().2, (2 * count) as int, old(seen)@),
             shared.constant().words.bounded() ==> self.has_bounded_chunk() && self.bounded_lease() == batch.2@.owner.1@,
             represents(tail, batch.0.interval().2),
@@ -141,7 +144,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             };
             let tracked (_winner, _gen, _meta, instance, grants) = batch;
             let tracked initial = (BatchState {
-                plan, shared, instance, grants, events: Map::tracked_empty(),
+                plan, shared, instance, grants, permits, events: Map::tracked_empty(),
             }, *seen);
             ThreadView::contains_refl(seen@);
             assert forall |p: int| #[trigger] initial.0.grants.contains_key(p)
