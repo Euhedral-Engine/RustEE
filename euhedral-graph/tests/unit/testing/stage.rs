@@ -1,6 +1,7 @@
 use std::sync::atomic::AtomicU32;
 use std::time::{Duration, Instant};
 
+#[cfg(debug_assertions)]
 use euhedral_data_structures::sync::LifecycleMutex;
 
 use super::*;
@@ -292,8 +293,10 @@ fn waits_are_normalised_as_the_graph_does() {
 }
 
 /// Takes a lifecycle lock in `run` and in `pass_gate`.
+#[cfg(debug_assertions)]
 struct Locker;
 
+#[cfg(debug_assertions)]
 impl Stage<u64> for Locker {
     fn run(&self, _: &u64, _: &StageCx<'_>) -> Result<Submitted, StageError> {
         let lock = LifecycleMutex::new(0);

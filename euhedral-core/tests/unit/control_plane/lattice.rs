@@ -5,7 +5,9 @@ use crate::flow_control::testing::{
     DelegatingWrapper, Fates, LifecycleCounts, LifecycleFrame, Tracked, frame,
 };
 use crate::flow_control::{LatticeHotSource, RoutingPolicy};
-use euhedral_hardware_utils::monitor::{HardwareUtilizationParts, ResourceMonitor};
+use euhedral_hardware_utils::monitor::HardwareUtilizationParts;
+#[cfg(debug_assertions)]
+use euhedral_hardware_utils::monitor::ResourceMonitor;
 use euhedral_hardware_utils::topology::CpuInfo;
 use euhedral_hardware_utils::topology::source::{CoreKind, LogicalCpu, TopologyInput, normalize};
 use euhedral_hardware_utils::util::CpuSet;
