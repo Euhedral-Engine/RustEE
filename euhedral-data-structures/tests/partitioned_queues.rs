@@ -257,3 +257,66 @@ fn counted_offers_return_the_item_and_balance_refused_entries() {
     }
     assert!(count.close_if_empty());
 }
+
+#[test]
+fn counted_drains_hold_each_accepted_entry_and_retain_a_stopped_front() {
+    let count = ClosableCount::new();
+    let (queue, producer, mut consumer) = PartitionedMpscQueue::with_partitions_and_handles(2, 4);
+    for (part, item) in [(0, 10), (0, 11), (1, 20), (1, 21)] {
+        let entry = Leaving::new(&count);
+        assert!(count.enter());
+        entry.add(1);
+        producer
+            .offer_counted(OfferDestination::Partition(part), item, entry)
+            .unwrap();
+    }
+
+    let guard = Leaving::new(&count);
+    let mut delivered = Vec::new();
+    let mut record = |item| delivered.push((item, guard.held()));
+    assert_eq!(consumer.drain_counted(&guard, &mut record, |_| false, 0), 0);
+    assert_eq!(
+        consumer.drain_counted(&guard, &mut record, |item| *item == 11, 2),
+        2
+    );
+    assert_eq!(guard.held(), 2);
+    assert_eq!(consumer.drain_counted(&guard, record, |_| false, 4), 2);
+    assert_eq!(delivered, [(10, 1), (20, 2), (11, 3), (21, 4)]);
+    assert!(queue.is_empty());
+    assert_eq!(count.count(), 4);
+    guard.leave_now();
+    assert!(count.close_if_empty());
+}
+
+#[test]
+fn counted_drains_release_a_panicking_callback_entry_and_keep_the_suffix() {
+    let count = ClosableCount::new();
+    let (_queue, producer, mut consumer) = PartitionedMpscQueue::with_partitions_and_handles(1, 4);
+    for item in [10, 11] {
+        let entry = Leaving::new(&count);
+        assert!(count.enter());
+        entry.add(1);
+        producer
+            .offer_counted(OfferDestination::Partition(0), item, entry)
+            .unwrap();
+    }
+    let mut seen = None;
+    let panic = catch_unwind(AssertUnwindSafe(|| {
+        let guard = Leaving::new(&count);
+        consumer.drain_counted(
+            &guard,
+            |item| {
+                seen = Some((item, guard.held()));
+                panic!("callback");
+            },
+            |_| false,
+            2,
+        )
+    }));
+    assert!(panic.is_err());
+    assert_eq!(seen, Some((10, 1)));
+    assert_eq!(count.count(), 1);
+    assert_eq!(consumer.poll_partition(0), Some(11));
+    count.leave(1);
+    assert!(count.close_if_empty());
+}

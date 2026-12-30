@@ -1,14 +1,17 @@
 // verus: proven
 //! Reservation units precede a claim. Only a deposited entry authorizes release.
 
-use crate::atomics::CountMachine;
+use crate::atomics::{CountMachine, LeavingHandle};
 use crate::queues::sp_access::verus::multi_producer::cycle_budget::{
     CycleBudgetTok, CycleMeter, CyclePermits, budget_count, budget_id, budget_join, budget_split,
 };
-use crate::queues::sp_access::verus::multi_producer::live::pay_offer;
+use crate::queues::sp_access::verus::multi_producer::live::{
+    ConsumerHeadTok, LiveShared, pay_offer, redeem_publication,
+};
+use crate::queues::sp_access::verus::multi_producer::observations::{self, PubReceipt};
 use crate::queues::{
-    MP_TICKET_PERIOD, MpConsumerHead, MpCycleBudget, MpDequeue, MpLiveSession, MpOfferReceipt,
-    SlotStorage,
+    Consumer, MP_TICKET_PERIOD, MpConsumerHead, MpCycleBudget, MpDequeue, MpLiveSession,
+    MpOfferReceipt, Single, SlotStorage,
 };
 use euhedral_weak_memory::invariant::ObjectiveInvariant;
 use euhedral_weak_memory::thread_view::ThreadView;
@@ -23,6 +26,18 @@ use vstd::shared::Shared;
 use vstd::tokens::InstanceId;
 
 verus! {
+
+pub(in crate::queues) tracked struct Entry {
+    pub tracked value: Option<CountMachine::entries_multiset>,
+}
+
+pub(in crate::queues) tracked struct Payment {
+    pub tracked value: Option<(LeavingHandle, DrainCredits)>,
+}
+
+pub(in crate::queues) tracked struct Payments {
+    pub tracked value: Option<(LeavingHandle, Map<int, DrainCredits>)>,
+}
 
 type Key = (InstanceId, InstanceId, Loc);
 type State = (CycleMeter, (GhostVarAuth<int>, Map<int, CountMachine::entries>));
@@ -218,20 +233,112 @@ impl OfferCredits {
             entry.instance_id() == count, entry.multiset().len() == 1,
         opens_invariants any
     {
+        session.expose_dequeued_publication(removal);
+        session.reveal_namespace();
+        self.redeem_at(session.shared.borrow(), count, cursor, &removal.receipt, outer, inner)
+    }
+
+    pub(in crate::queues) closed spec fn bound_at<T, S: SlotStorage<T>>(
+        &self, shared: LiveShared<T, S>, count: InstanceId,
+    ) -> bool {
+        &&& self.escrow@.constant().0 == shared.constant().cycle.id()
+        &&& self.escrow@.constant().1 == count
+        &&& self.escrow@.namespace() != shared.namespace()
+    }
+
+    proof fn redeem_at<T, S: SlotStorage<T>>(
+        tracked &self, tracked shared: &LiveShared<T, S>, count: InstanceId,
+        tracked cursor: &mut GhostVar<int>, tracked receipt: &PubReceipt<T>,
+        tracked outer: OpenInvariantCredit, tracked inner: OpenInvariantCredit,
+    ) -> (tracked entry: CountMachine::entries_multiset)
+        requires
+            self.bound_at(*shared, count), self.reader(*old(cursor)),
+            observations::pub_issued(*receipt, shared.constant().pub_log), receipt.1@.0 == old(cursor)@,
+        ensures
+            self.reader(*final(cursor)), final(cursor)@ == old(cursor)@ + 1,
+            entry.instance_id() == count, entry.multiset().len() == 1,
+        opens_invariants any
+    {
         let tracked token;
         let tracked escrow = self.escrow.borrow();
         open_atomic_invariant_in_proof!(outer => escrow.inner() => state => {
             let tracked (meter, (mut auth, mut entries)) = state;
             auth.agree(cursor);
             let ghost (issued, next) = meter.value();
-            let tracked updated = session.funded_dequeue(inner, meter, issued, next, removal);
-            token = entries.tracked_remove(removal.position());
-            auth.update(cursor, removal.position() + 1);
+            let tracked updated = redeem_publication(shared, inner, meter, receipt);
+            token = entries.tracked_remove(receipt.1@.0);
+            auth.update(cursor, receipt.1@.0 + 1);
             state = (updated, (auth, entries));
         });
         let tracked mut entry = CountMachine::entries_multiset::empty(count);
         entry.insert(token);
         entry
+    }
+}
+
+/// Exclusive right to redeem payments in the partition's FIFO order.
+pub tracked struct DrainCredits {
+    tracked credits: OfferCredits,
+    tracked cursor: GhostVar<int>,
+}
+
+impl DrainCredits {
+    pub proof fn new(tracked credits: OfferCredits, tracked cursor: GhostVar<int>) -> (tracked result: Self)
+        requires credits.reader(cursor),
+        ensures result.credits() == credits, result.position() == cursor@, result.valid(),
+    {
+        Self { credits, cursor }
+    }
+
+    pub closed spec fn valid(&self) -> bool { self.credits.reader(self.cursor) }
+    pub closed spec fn position(&self) -> int { self.cursor@ }
+    pub closed spec fn credits(&self) -> OfferCredits { self.credits }
+
+    pub closed spec fn matches_reader<T, S: SlotStorage<T>>(
+        &self, reader: &Consumer<T, Single, S>, count: InstanceId,
+    ) -> bool {
+        &&& reader.arc().mp_attached()
+        &&& self.ready(reader.arc().mp_live_shared(), count, reader.mp_consumed())
+    }
+
+    pub(in crate::queues) proof fn explain<T, S: SlotStorage<T>>(
+        &self, reader: &Consumer<T, Single, S>, count: InstanceId,
+    )
+        ensures self.matches_reader(reader, count) == (reader.arc().mp_attached()
+            && self.ready(reader.arc().mp_live_shared(), count, reader.mp_consumed())),
+    {}
+
+    pub proof fn bind<T, S: SlotStorage<T>>(
+        &self, session: &MpLiveSession<T, S>, count: InstanceId, reader: &Consumer<T, Single, S>,
+    )
+        requires self.valid(), self.credits().bound(session, count),
+            self.position() == reader.mp_consumed(), session.matches_consumer(reader),
+        ensures self.matches_reader(reader, count),
+    {
+        session.expose_consumer_publications(reader);
+    }
+
+    pub(in crate::queues) open spec fn ready<T, S: SlotStorage<T>>(
+        &self, shared: LiveShared<T, S>, count: InstanceId, position: int,
+    ) -> bool {
+        &&& self.valid()
+        &&& self.position() == position
+        &&& self.credits().bound_at(shared, count)
+    }
+
+    pub(in crate::queues) proof fn take<T, S: SlotStorage<T>>(
+        tracked &mut self, tracked shared: &LiveShared<T, S>, count: InstanceId,
+        tracked receipt: &PubReceipt<T>, tracked head: &ConsumerHeadTok,
+        tracked outer: OpenInvariantCredit, tracked inner: OpenInvariantCredit,
+    ) -> (tracked entry: CountMachine::entries_multiset)
+        requires old(self).ready(*shared, count, receipt.1@.0),
+            head.id() == shared.constant().consumer_id, head@.gen_consumed == receipt.1@.0 + 1,
+            observations::pub_issued(*receipt, shared.constant().pub_log),
+        ensures final(self).ready(*shared, count, receipt.1@.0 + 1),
+            entry.instance_id() == count, entry.multiset().len() == 1,
+        opens_invariants any
+    {
+        self.credits.redeem_at(shared, count, &mut self.cursor, receipt, outer, inner)
     }
 }
 

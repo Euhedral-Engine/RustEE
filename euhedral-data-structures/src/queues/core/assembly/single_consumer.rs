@@ -3,6 +3,7 @@
 //! uniformly across SPSC, live multi-producer, and stationary bounded multi-producer protocols.
 
 use super::super::trusted_drop::{HeadCommit, forget_head_commit};
+use super::drain_guard::{self, DrainGuard, Payment};
 use super::{Core, SlotStorage, UnifiedActiveFront};
 use crate::atomics::padding::padded_get;
 use crate::queues::SpscEmptyObs;
@@ -1005,8 +1006,10 @@ trait ScDrainSlotAttempt<T, S: SlotStorage<T>> {
         clippy::too_many_arguments,
         reason = "ghost witnesses erase from native Rust"
     )]
-    unsafe fn sc_drain_slot_attempt<F: FnMut(T), G: FnMut(&T) -> bool>(
+    unsafe fn sc_drain_slot_attempt<F: FnMut(T), G: FnMut(&T) -> bool, D: DrainGuard>(
         core: &Core<T, S>,
+        guard: &D,
+        Tracked(payment): Tracked<&mut Payment>,
         consume: &mut F,
         stop: &mut G,
         head: &mut i64,
@@ -1022,6 +1025,7 @@ trait ScDrainSlotAttempt<T, S: SlotStorage<T>> {
         Ghost(crossed): Ghost<bool>,
     ) -> (res: DrainAttemptResult<T, F, G>)
         requires
+            drain_guard::ready(guard, *old(payment), core, orig_published + *old(total) as int),
             *old(total) < limit,
             0 <= orig_published,
             0 <= core.slot_index(*old(head)) < core.ring_layout().slots(),
@@ -1083,6 +1087,8 @@ trait ScDrainSlotAttempt<T, S: SlotStorage<T>> {
             },
             !(core.consumer_mode() is LiveMp) ==> old(mp_receipts).dom().is_empty(),
         ensures
+            drain_guard::ready(guard, *final(payment), core, orig_published + *final(total) as int),
+            drain_guard::added(*old(payment), *final(payment), *final(total) as int - *old(total) as int),
             core.consumer_mode() is LiveMp && old(active).mp.unwrap().cursor.visible_front(
                 core.mp_live_shared().constant(), old(view)@,
             ) ==> res.0 != 3u8 && (res.0 == 0u8 ==> final(active).mp.unwrap().cursor.visible_front(
@@ -1480,8 +1486,10 @@ trait ScDrainStep<T, S: SlotStorage<T>> {
         clippy::too_many_arguments,
         reason = "ghost witnesses erase from native Rust"
     )]
-    unsafe fn sc_drain_step<F: FnMut(T), G: FnMut(&T) -> bool>(
+    unsafe fn sc_drain_step<F: FnMut(T), G: FnMut(&T) -> bool, D: DrainGuard>(
         core: &Core<T, S>,
+        guard: &D,
+        Tracked(payment): Tracked<&mut Payment>,
         consume: &mut F,
         stop: &mut G,
         head: &mut i64,
@@ -1496,6 +1504,7 @@ trait ScDrainStep<T, S: SlotStorage<T>> {
         Ghost(orig_published): Ghost<int>,
     ) -> (res: DrainStepResult<T, F, G>)
         requires
+            drain_guard::ready(guard, *old(payment), core, orig_published + *old(total) as int),
             *old(total) < limit,
             0 <= orig_published,
             old(head_cursor).valid(),
@@ -1540,6 +1549,8 @@ trait ScDrainStep<T, S: SlotStorage<T>> {
             },
             !(core.consumer_mode() is LiveMp) ==> old(mp_receipts).dom().is_empty(),
         ensures
+            drain_guard::ready(guard, *final(payment), core, orig_published + *final(total) as int),
+            drain_guard::added(*old(payment), *final(payment), *final(total) as int - *old(total) as int),
             core.consumer_mode() is LiveMp && res.1@ is Empty ==> {
                 let key = core.mp_live_shared().constant();
                 let cursor = final(active).mp.unwrap().cursor;
@@ -3213,7 +3224,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
         with Tracked(active): Tracked<&mut UnifiedActiveFront<T, S>>,
             Tracked(reader): Tracked<&mut Option<PhysicalReader>>,
             Tracked(view): Tracked<&mut ViewSeen>,
-            Tracked(prefix): Tracked<Option<&Map<int, PubReceipt<T>>>>
+            Tracked(prefix): Tracked<Option<&Map<int, PubReceipt<T>>>>, Tracked(payment): Tracked<&mut Payment>
             -> out: (
                 Tracked<Map<int, SpscClaimed<S>>>,
                 Ghost<SpscDrainTrace<T, F, G>>,
@@ -3222,6 +3233,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                 Tracked<Option<(HeadRead, StartBound)>>,
             )
         requires
+            drain_guard::ready(guard, *old(payment), self, unified_front_ticket(self, *old(active), *old(reader))),
             unified_consumer_active(self, *old(active), *old(reader), old(view)@, false),
             self.consumer_mode() is Spsc ==>
                 old(reader).unwrap()@.published == spsc_front_ticket(old(reader).unwrap()),
@@ -3232,6 +3244,8 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             limit == 0 || (forall |x: T| #[trigger] call_requires(*old(consume), (x,))),
             limit == 0 || (forall |x: &T| #[trigger] call_requires(*old(stop), (x,))),
         ensures
+            drain_guard::ready(guard, *final(payment), self, unified_front_ticket(self, *old(active), *old(reader)) + total as int),
+            drain_guard::added(*old(payment), *final(payment), total as int),
             self.consumer_mode() is LiveMp && total < limit && out.1@.checked.len() == total as int ==> {
                 let key = self.mp_live_shared().constant();
                 let pos = unified_front_ticket(self, *old(active), *old(reader)) + total as int;
@@ -3355,8 +3369,9 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                 ==> !unified_held_some(self, *final(active)),
         opens_invariants any
     )]
-    pub(in crate::queues) unsafe fn sc_drain<F: FnMut(T), G: FnMut(&T) -> bool>(
+    pub(in crate::queues) unsafe fn sc_drain<F: FnMut(T), G: FnMut(&T) -> bool, D: DrainGuard>(
         &self,
+        guard: &D,
         consume: &mut F,
         stop: &mut G,
         limit: u64,
@@ -3477,6 +3492,8 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                         })
                     },
                     !(mode is LiveMp) ==> mp_receipts.dom().is_empty(),
+                    drain_guard::ready(guard, *payment, self, orig_pub + total as int),
+                    drain_guard::added(*old(payment), *payment, total as int),
                     deliveries.len() == total as int,
                     *consume == orig_consume,
                     *consume == if total == 0 { orig_consume } else { deliveries[total as int - 1].2 },
@@ -3569,7 +3586,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                 // SAFETY: The sole consumer owns the active cursor.
                 let (more, _step, _step_empty) = unsafe {
                     Self::sc_drain_step(
-                        self, consume, stop, &mut commit.head, &mut total, limit,
+                        self, guard, Tracked(&mut *payment), consume, stop, &mut commit.head, &mut total, limit,
                         Tracked(&mut head_cursor), Tracked(&mut *active), Tracked(&mut *reader),
                         Tracked(&mut *view), Tracked(&mut claims), Tracked(&mut mp_receipts),
                         Ghost(orig_pub),
@@ -4398,8 +4415,10 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
 impl<T, S: SlotStorage<T>> ScDrainStep<T, S> for Core<T, S> {
     #[inline]
     #[verus_verify(spinoff_prover)]
-    unsafe fn sc_drain_step<F: FnMut(T), G: FnMut(&T) -> bool>(
+    unsafe fn sc_drain_step<F: FnMut(T), G: FnMut(&T) -> bool, D: DrainGuard>(
         core: &Core<T, S>,
+        guard: &D,
+        _payment: Tracked<&mut Payment>,
         consume: &mut F,
         stop: &mut G,
         head: &mut i64,
@@ -4415,6 +4434,7 @@ impl<T, S: SlotStorage<T>> ScDrainStep<T, S> for Core<T, S> {
     ) -> DrainStepResult<T, F, G> {
         core.ring_config().slots_are_power_of_two();
         proof_decl! {
+            let tracked payment = _payment.get();
             let tracked head_cursor = _head_cursor.get();
             let tracked active = _active.get();
             let tracked reader = _reader.get();
@@ -4431,6 +4451,7 @@ impl<T, S: SlotStorage<T>> ScDrainStep<T, S> for Core<T, S> {
             let ghost start_stop = *stop;
             let ghost start_reader = *reader;
             let ghost start_claims = *claims;
+            let ghost start_payment = *payment;
             let ghost start_mp_receipts = *mp_receipts;
             let ghost start_front_ready = unified_front_ready(core, *active, *reader);
             core.expose_consumer_mode();
@@ -4447,6 +4468,8 @@ impl<T, S: SlotStorage<T>> ScDrainStep<T, S> for Core<T, S> {
                         && active.mp.unwrap().cursor.visible_front(core.mp_live_shared().constant(), view@),
                     *head == start_head,
                     *total == start_total,
+                    drain_guard::ready(guard, *payment, core, orig_pub + *total as int),
+                    drain_guard::added(start_payment, *payment, 0),
                     *consume == start_consume,
                     *stop == start_stop,
                     *claims == start_claims,
@@ -4631,7 +4654,7 @@ impl<T, S: SlotStorage<T>> ScDrainStep<T, S> for Core<T, S> {
                 // SAFETY: The sole consumer owns the active cursor.
                 let (tag, step, step_empty) = unsafe {
                     Self::sc_drain_slot_attempt(
-                        core, consume, stop, head, total, limit,
+                        core, guard, Tracked(&mut *payment), consume, stop, head, total, limit,
                         Tracked(&mut *head_cursor), Tracked(&mut *active), Tracked(&mut *reader),
                         Tracked(&mut *view), Tracked(&mut *claims), Tracked(&mut *mp_receipts),
                         Ghost(orig_pub), Ghost(crossed),
@@ -5874,8 +5897,10 @@ impl<T, S: SlotStorage<T>> ScDrainSlotAttempt<T, S> for Core<T, S> {
         reason = "ghost witnesses erase from native Rust"
     )]
     #[verus_verify(spinoff_prover)]
-    unsafe fn sc_drain_slot_attempt<F: FnMut(T), G: FnMut(&T) -> bool>(
+    unsafe fn sc_drain_slot_attempt<F: FnMut(T), G: FnMut(&T) -> bool, D: DrainGuard>(
         core: &Core<T, S>,
+        guard: &D,
+        _payment: Tracked<&mut Payment>,
         consume: &mut F,
         stop: &mut G,
         head: &mut i64,
@@ -5891,6 +5916,7 @@ impl<T, S: SlotStorage<T>> ScDrainSlotAttempt<T, S> for Core<T, S> {
         _crossed: Ghost<bool>,
     ) -> DrainAttemptResult<T, F, G> {
         proof_decl! {
+            let tracked payment = _payment.get();
             let tracked head_cursor = _head_cursor.get();
             let tracked active = _active.get();
             let tracked reader = _reader.get();
@@ -6341,7 +6367,13 @@ impl<T, S: SlotStorage<T>> ScDrainSlotAttempt<T, S> for Core<T, S> {
                 proof_decl! {
                     let ghost cons_before = *consume;
                     let ghost item_val = item;
+                    let tracked paid = if payment.value.is_some() {
+                        Some(mp_receipts.tracked_borrow(cur_total as int))
+                    } else { None };
                 }
+                verus_exec_expr! {
+                    drain_guard::accept(core, guard, Tracked(&mut *payment), Tracked(&*active), Tracked(paid), Ghost(orig_ticket))
+                };
                 consume(item);
                 proof! {
                     assert(item_val == peeked_item);

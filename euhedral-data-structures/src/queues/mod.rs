@@ -81,6 +81,7 @@ pub(in crate::queues) mod erased_queue_types {
     };
     pub(in crate::queues) use super::queue::sink::TransferBound;
     pub(in crate::queues) use super::sp_access::verus::{IdleSize, SizeObservation};
+    pub(in crate::queues) use super::verus::partitioned::credits::{Entry, Payment, Payments};
     pub(in crate::queues) type ErasedRecyclerRing<T, S> =
         vstd::shared::Shared<super::verus::chunk_window::RingInvariant<super::chunk::Chunk<T, S>>>;
     pub(in crate::queues) type ErasedCoreMpProtocol<T, S> =
@@ -112,6 +113,9 @@ pub(in crate::queues) mod erased_queue_types {
 
 #[cfg(not(verus_keep_ghost))]
 pub(in crate::queues) mod erased_queue_types {
+    pub(in crate::queues) type Entry = ();
+    pub(in crate::queues) type Payment = ();
+    pub(in crate::queues) type Payments = ();
     use core::marker::PhantomData;
 
     pub(in crate::queues) type UnifiedActiveFront<T, S> = PhantomData<fn() -> (T, S)>;
