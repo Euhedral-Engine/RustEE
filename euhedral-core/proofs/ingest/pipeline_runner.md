@@ -25,12 +25,28 @@ that observes cancellation enabled tries discard again.
 The [cancellation flag](../../src/ingest/pipeline_runner/cancellation.rs)
 starts false. Every subsequent write publishes true. Given a view that
 includes initialization, a publisher's own sequentially consistent recheck
-sees cancellation. Each drain recheck supplies a load event. If the
-publisher's claim fails on the old holder, that holder's recheck after
-release and a full fence observes cancellation. This last conclusion
-uses failed-claim and release receipts from the same claim cell. It
-requires the matching fence and the thread order of the events.
-The proof does not reconstruct that order through native callbacks.
+sees cancellation. The publisher records the store and that recheck in
+thread order.
+
+The [pull client](../../tests/unit/ingest/pipeline_runner/submission.rs)
+starts with an active guard on a shared claim cell. It links publication,
+the publisher's check and claim attempt, and separately the holder's
+release, full fence, check and conditional claim. If the publisher's failed
+claim reads a state before the release, the holder sees cancellation.
+Otherwise a snapshot of the claim history shows either a holder or a
+later release. A failed retry after the fenced check also has one of
+these two explanations.
+
+A successful discard claim resets the [late publication signal](queue.md)
+and checks it again after releasing the claim. The retry cannot read a
+signal older than that reset. A positive check either obtains an active
+claim for this cell or finds evidence of a holder or a later release.
+
+These checks use the claim cell's event operations and two local event
+orders. They do not reconstruct those orders across the native owner
+callbacks, identify the last holder in a sequence of retries, or establish
+eventual removal of every published frame. The queue's partition scans
+and this retry protocol have separate proofs.
 
 The caller supplies one free unit for each possible increment, including
 concurrent cancellation reservations. There must be fewer than 2^63 - 1
@@ -58,7 +74,8 @@ a close receipt that forces refusal and preserves the dispatch history.
 A refusal returns the same frame, balances the queue entry and leaves
 the chain's completion right available. The
 client uses that right and the slot grant to model the frame's cancellation
-callback and checks the identity of a successfully taken cancellation.
+callback. For either a new or an exclusively reset slot, the sole reader
+with the publication view observes the set state and takes that cancellation.
 The queue and submission contracts separately quantify over the general
 partition count and the native frame preparation and disposal callbacks.
 
@@ -67,10 +84,15 @@ partition count and the native frame preparation and disposal callbacks.
 Each fresh [slot](../../src/ingest/pipeline_runner/outcome.rs) issues one
 publication grant. Its writer and one successful reader acquire exclusive
 [access](../../src/ingest/cell.rs) to the cell. Each release publishes
-the updated permission and thread view. The reader takes the exact value
-the publisher supplied. A successful claim consumes the available state
-even when another reader observed it earlier. A failed take returns no
-value. An acquire observation of the set state does not reserve the value.
+the updated permission and thread view.
+
+The proof distinguishes two uses of the same atomic operations. A sole
+reader carries the claim and a thread view that includes publication.
+The acquire load must see the set state and the compare-exchange must
+succeed. Competing readers instead share the claim through the invariant.
+At most one can take a value, and that value is exactly what the publisher
+supplied. An acquire observation alone does not reserve the value. A reader
+without a view covering publication has no guarantee of immediate visibility.
 
 The empty state after a take has no publication grant. Exclusive reset
 creates a fresh protocol and grant. The native pool reuses an allocation

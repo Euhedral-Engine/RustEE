@@ -7,7 +7,7 @@ use euhedral_data_structures::sync::{ClaimCell, FailedRead, ReleasedMessage};
 use euhedral_weak_memory::atomic_weak::full_fence::{Event, LocalOrder};
 #[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::atomic_weak::full_fence::{
-    EventKind, execution, recheck_after_publication, sequenced_before,
+    EventKind, execution, recheck_after_publication, records, sequenced_before,
 };
 use euhedral_weak_memory::atomic_weak::*;
 use euhedral_weak_memory::invariant::ObjectiveInvariant;
@@ -17,11 +17,14 @@ use euhedral_weak_memory::thread_view::ViewSeen;
 use vstd::invariant::InvariantPredicate;
 use vstd::open_atomic_invariant;
 use vstd::prelude::*;
+use vstd::thread::IsThread;
 
 verus! {
 
 broadcast use group_view_history;
 
+type Observation = (bool, Ghost<(Event, nat)>, Tracked<IsThread>);
+type Publication = (Ghost<(Event, nat)>, Observation);
 type Key = (AtomicPointsTo<bool>, nat);
 struct Protocol;
 
@@ -85,19 +88,25 @@ impl Cancellation {
     }
 
     #[inline]
-    pub(super) fn publish(&self, Tracked(view): Tracked<&mut ViewSeen>) -> (out: Ghost<(Event, nat)>)
+    pub(super) fn publish_and_check(&self, order: &mut LocalOrder, Tracked(view): Tracked<&mut ViewSeen>)
+        -> (out: Publication)
         requires self.known(old(view)@),
-        ensures self.published(out@.0, out@.1), self.enabled(final(view)@),
+        ensures
+            self.published(out.0@.0, out.0@.1),
+            out.1.0, self.observed(out.1.1@.0, out.1.1@.1, true),
+            sequenced_before(out.0@.0, out.1.1@.0),
+            final(order).last() == Some(out.1.1@.0),
+            out.1.1@.0.thread() == out.1.2@@,
     {
         proof { use_type_invariant(self); }
-        let mut order = LocalOrder::begin();
+        let tracked thread;
         let ghost receipt;
         open_atomic_invariant!(self.inv.borrow().inner() => points => {
             let ghost key = self.inv@.constant();
             let ghost before = points.hist();
             proof { key.0.get_timestamp_loc(points, view@); }
-            let (Ghost(store), Ghost(event), _) = self.ready.store_event(
-                true, Ordering::SeqCst, &mut order, Tracked(view), Tracked(&mut points),
+            let (Ghost(store), Ghost(event), Tracked(id)) = self.ready.store_event(
+                true, Ordering::SeqCst, order, Tracked(view), Tracked(&mut points),
             );
             proof {
                 let t = store.timestamp;
@@ -110,36 +119,41 @@ impl Cancellation {
                         assert(h.value(u) == before.value(u));
                     }
                 }
+                thread = id;
                 receipt = (event, t);
                 assert(Protocol::inv(key, points));
             }
         });
-        Ghost(receipt)
+        let observed = self.recheck(order, Tracked(view));
+        proof { thread.agrees(observed.2.get()); }
+        (Ghost(receipt), observed)
     }
 
     #[inline]
-    pub(super) fn recheck(&self, Tracked(view): Tracked<&mut ViewSeen>)
-        -> (out: (bool, Ghost<(Event, nat)>))
+    pub(super) fn recheck(&self, order: &mut LocalOrder, Tracked(view): Tracked<&mut ViewSeen>)
+        -> (out: Observation)
         ensures
+            records(*old(order), *final(order), out.2@, out.1@.0),
             self.observed(out.1@.0, out.1@.1, out.0),
             self.enabled(old(view)@) ==> out.0,
     {
         proof { use_type_invariant(self); }
-        let mut order = LocalOrder::begin();
+        let tracked thread;
         let ghost receipt;
         let ready;
         open_atomic_invariant!(self.inv.borrow().inner() => points => {
             proof { self.inv@.constant().0.get_timestamp_loc(points, view@); }
-            let (value, Ghost(load), Ghost(event), _) =
-                self.ready.load_sc_event(&mut order, Tracked(view), Tracked(&points));
+            let (value, Ghost(load), Ghost(event), Tracked(id)) =
+                self.ready.load_sc_event(order, Tracked(view), Tracked(&points));
             ready = value;
             proof {
                 assert(points.hist().get_value(load.timestamp) == Some(value));
                 assert(points.hist().contains_timestamp(load.timestamp));
+                thread = id;
                 receipt = (event, load.timestamp);
             }
         });
-        (ready, Ghost(receipt))
+        (ready, Ghost(receipt), Tracked(thread))
     }
 
     /// If a failed claim read the old holder, that holder's fenced recheck sees publication.
@@ -169,9 +183,10 @@ impl Cancellation {
         ensures self.observed(out.1@.0, out.1@.1, out.0), out.0 ==> discard.ensures((), ()),
     {
         let tracked mut view = ViewSeen::new();
-        let result = self.recheck(Tracked(&mut view));
+        let mut order = LocalOrder::begin();
+        let result = self.recheck(&mut order, Tracked(&mut view));
         if result.0 { discard(); }
-        result
+        (result.0, result.1)
     }
 }
 
