@@ -3,9 +3,10 @@
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import Mock, patch
 
 from action_graph import ActionGraph, SourceInputs
-from digest import metadata
+from digest import compute, metadata
 
 
 class DigestTests(unittest.TestCase):
@@ -93,6 +94,28 @@ class DigestTests(unittest.TestCase):
         path.unlink()
         with self.assertRaises(OSError):
             SourceInputs(self.workspace, self.workspace).digest(name)
+
+    def test_hardware_and_data_failures_leave_targets_uncached(self):
+        (self.workspace / ".bazelrc").touch()
+        (self.workspace / ".bazelversion").touch()
+        bazel = Mock()
+        bazel.output_base.return_value = self.workspace
+        bazel.query.side_effect = [
+            ["//:leaf", "//:device"],
+            [],
+            ["//:device"],
+        ]
+        image = "test@sha256:" + "a" * 64
+        rows = {
+            "audio": {"step": "linux-audio", "kind": "test", "targets": ["//:leaf"],
+                      "flags": [], "inputs": ["missing-audio-library"]},
+            "device": {"step": "device", "kind": "test", "targets": ["//:device"], "flags": []},
+        }
+        with patch.dict("os.environ", {"CI_DIGEST_DEVICE": "1"}), patch(
+            "digest.gpu_identity", side_effect=OSError("GPU is not attached")
+        ), patch("sys.stderr"):
+            self.assertEqual({}, compute(self.workspace, bazel, rows, image))
+        bazel.graph.assert_not_called()
 
     def test_sizing_changes_do_not_change_execution_identity(self):
         (self.workspace / ".bazelrc").touch()

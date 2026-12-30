@@ -28,7 +28,7 @@ class Bazel:
         return result.stdout
 
     def query(self, expression):
-        return [label(target) for target in self._run("query", "--output=label", expression).splitlines()]
+        return [label(target) for target in self._run("query", "--consistent_labels", "--output=label", expression).splitlines()]
 
     def output_base(self):
         return Path(self._run("info", "output_base").strip())
@@ -89,14 +89,28 @@ def compute(workspace, bazel, rows, image):
             continue
         groups[flags][name] = row
 
-    test_targets = set(bazel.query(TESTS))
+    miri_roots = {row["targets"][0] for row in rows.values() if row["step"] == "miri"}
+    miri_labels = {}
+    if miri_roots:
+        try:
+            expression = "set(" + " ".join(sorted(miri_roots)) + ")"
+            matches = bazel.query(f"kind('.*_test rule', {expression})")
+            miri_labels = {target.rsplit(":", 1)[1]: target for target in matches}
+        except (OSError, subprocess.SubprocessError) as error:
+            print(f"Miri digests unavailable: {error}", file=sys.stderr)
+
+    test_targets = set(bazel.query(TESTS)) | set(miri_labels.values())
     manual = set(bazel.query(MANUAL))
     gpu = set(bazel.query(GPU))
     for flags, group in groups.items():
         valid = {}
+        roots = {}
         for name, row in group.items():
             try:
-                for target in row["targets"]:
+                targets = row["targets"]
+                if row["step"] == "miri":
+                    targets = [miri_labels[target.rsplit(":", 1)[1]] for target in targets]
+                for target in targets:
                     if row["kind"] == "test" and (
                         target not in test_targets
                         or (target in manual and row["step"] != "miri")
@@ -105,9 +119,10 @@ def compute(workspace, bazel, rows, image):
                         raise ValueError(f"unexpected test target {target}")
                 identity = hardware if row["step"] == "device" else None
                 valid[name] = metadata(workspace, row, image, identity)
-            except (OSError, ValueError) as error:
+                roots[name] = targets
+            except (OSError, ValueError, KeyError) as error:
                 print(f"Digest unavailable for {name}: {error}", file=sys.stderr)
-        targets = {target for name in valid for target in group[name]["targets"]}
+        targets = {target for labels in roots.values() for target in labels}
         if not targets:
             continue
         try:
@@ -119,7 +134,7 @@ def compute(workspace, bazel, rows, image):
             row = group[name]
             expected = "TestRunner" if row["kind"] == "test" else "Clippy"
             try:
-                digests[name] = graph.digest(row["targets"], sources, extra, expected)
+                digests[name] = graph.digest(roots[name], sources, extra, expected)
             except (OSError, ValueError, KeyError) as error:
                 print(f"Digest unavailable for {name}: {error}", file=sys.stderr)
         graph.clear_cache()
