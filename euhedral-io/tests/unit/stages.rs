@@ -3582,6 +3582,8 @@ fn epoll_readiness_preserves_remaining_completions_after_unwind() {
     use std::os::unix::net::UnixStream;
     use std::panic::{AssertUnwindSafe, catch_unwind, panic_any};
 
+    use crate::positional::EpollTransport;
+
     struct PanicOnDrop(Arc<AtomicUsize>);
 
     impl Drop for PanicOnDrop {
@@ -3592,7 +3594,7 @@ fn epoll_readiness_preserves_remaining_completions_after_unwind() {
     }
 
     let opts = unpaced_options(Clock::wall());
-    let transport = Arc::new(crate::positional::EpollTransport::new(&opts).unwrap());
+    let transport = Arc::new(EpollTransport::new(&opts).unwrap());
     let engine = IoStageEngine::unattached(transport, &opts).unwrap();
     let (recv, mut send) = UnixStream::pair().unwrap();
     let drops = Arc::new(AtomicUsize::new(0));
