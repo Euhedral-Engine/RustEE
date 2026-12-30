@@ -6,12 +6,12 @@ MiriToolchainInfo = provider(
 )
 
 def _miri_transition_impl(_settings, _attr):
-    return {"//tools/miri/toolchain:distribution": "@miri_nightly//:files"}
+    return {"@miri//toolchain:distribution": "@miri_nightly//:files"}
 
 miri_transition = transition(
     implementation = _miri_transition_impl,
     inputs = [],
-    outputs = ["//tools/miri/toolchain:distribution"],
+    outputs = ["@miri//toolchain:distribution"],
 )
 
 def _sysroot_impl(ctx):

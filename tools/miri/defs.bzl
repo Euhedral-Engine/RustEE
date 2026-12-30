@@ -1,6 +1,6 @@
 """Native Bazel Miri test shards."""
 
-load("//tools/miri/toolchain:toolchain.bzl", "MiriToolchainInfo")
+load("//toolchain:toolchain.bzl", "MiriToolchainInfo")
 
 def _rust_miri_test_impl(ctx):
     toolchain = ctx.attr._toolchain[MiriToolchainInfo]
@@ -16,7 +16,7 @@ def _rust_miri_test_impl(ctx):
             "{shard}": ctx.attr.shard.replace("'", "'\"'\"'"),
             "{sysroot}": toolchain.sysroot.short_path,
             "{vendor}": toolchain.vendor.short_path,
-            "{workspace}": ctx.workspace_name,
+            "{runner}": ctx.file._runner.short_path,
         },
         is_executable = True,
     )
@@ -38,11 +38,11 @@ rust_miri_test = rule(
         "seed_range": attr.string(),
         "shard": attr.string(),
         "_launcher": attr.label(default = ":launcher.sh", allow_single_file = True),
-        "_lock": attr.label(default = "//:Cargo.lock", allow_single_file = True),
+        "_lock": attr.label(default = "@//:Cargo.lock", allow_single_file = True),
         "_runner": attr.label(default = ":runner.py", allow_single_file = True),
-        "_shards": attr.label(default = "//scripts/ci:miri-shards.json", allow_single_file = True),
-        "_toolchain": attr.label(default = "//tools/miri/toolchain:sysroot", providers = [MiriToolchainInfo]),
-        "_validation": attr.label(default = "//scripts/ci:miri_build.py", allow_single_file = True),
-        "_workspace": attr.label(default = "//:workspace_sources"),
+        "_shards": attr.label(default = ":miri-shards.json", allow_single_file = True),
+        "_toolchain": attr.label(default = "//toolchain:sysroot", providers = [MiriToolchainInfo]),
+        "_validation": attr.label(default = ":miri_build.py", allow_single_file = True),
+        "_workspace": attr.label(default = "@//:workspace_sources"),
     },
 )

@@ -36,9 +36,8 @@ class RuntimeCommands(unittest.TestCase):
                     self.assertEqual(selection[:2], ["-p", shard["crate"]])
 
     def test_named_shards_always_validate_test_names(self):
-        workspace = CI_DIRECTORY.parents[1]
         commands, seed_range, validate_names = runner.shard_arguments(
-            workspace, "hardware-utils: CPU sets", "0..1", [],
+            CI_DIRECTORY / "miri-shards.json", "hardware-utils: CPU sets", "0..1", [],
         )
         self.assertTrue(commands)
         self.assertEqual(seed_range, "0..1")
