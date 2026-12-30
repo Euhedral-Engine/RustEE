@@ -1,0 +1,42 @@
+#!/usr/bin/env python3
+"""Run the release VIR audit and independent probes, reporting the audit first."""
+
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+
+
+SCRIPTS = Path(__file__).resolve().parent
+
+
+def measured(label, script, *arguments):
+    python = [sys.executable, "-I"]
+    return [*python, str(SCRIPTS / "measure_step.py"), label, *python, str(SCRIPTS / script), *arguments]
+
+
+def main(argv):
+    if len(argv) != 1:
+        raise SystemExit("usage: post_checks.py VIR_DIRECTORY")
+
+    # One of the eight job threads remains available for the audit.
+    probe_jobs = str(max(1, min(7, len(os.sched_getaffinity(0)) - 1)))
+    environment = os.environ | {"CARGO_BUILD_JOBS": probe_jobs}
+    probes = measured("probes", "probes.py", "--jobs", probe_jobs)
+    audit = measured("vir-trust", "vir_trust.py", argv[0])
+    with tempfile.TemporaryFile(dir=os.environ["RUNNER_TEMP"]) as output:
+        with subprocess.Popen(probes, env=environment, stdout=output, stderr=subprocess.STDOUT) as probe:
+            audit_status = subprocess.run(audit).returncode
+            probe_status = probe.wait()
+        if audit_status:
+            return audit_status
+        output.seek(0)
+        shutil.copyfileobj(output, sys.stdout.buffer)
+    return probe_status
+
+
+if __name__ == "__main__":
+    status = main(sys.argv[1:])
+    sys.exit(128 - status if status < 0 else status)

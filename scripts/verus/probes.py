@@ -19,10 +19,11 @@ must-fail case cannot pass for another reason.
 Cases sit in folders under the suite's `cases/` that mirror the module they probe, and are named by their path from
 there without `.rs` (`atomic_weak/relaxed_load_does_not_see_message_view_FAIL`). A suite with no case fails: a moved folder must not
 pass by checking nothing.
-Usage: probes.py [case ...]   (a path as above or a file name without `.rs`; no names: every case). Needs `cargo verus`
-on PATH.
+Usage: probes.py [--jobs N] [case ...]
+Cases are named by path or file name without `.rs`. An empty case list runs every case.
 """
 
+import argparse
 from concurrent.futures import ThreadPoolExecutor
 import json
 import os
@@ -253,7 +254,7 @@ def run(probes, command, crate, lib, pins, work, case):
     return ok, lines
 
 
-def run_suite(probes, args, cases, pins):
+def run_suite(probes, args, cases, pins, worker_limit=8):
     selected = [validate(c.read_text(), name(probes, c)) for c in cases]
     crate = tomllib.loads((probes / "Cargo.toml").read_text())["package"]["name"].replace("-", "_")
     lib = (probes / "src" / "lib.rs").read_bytes()
@@ -262,8 +263,7 @@ def run_suite(probes, args, cases, pins):
     with tempfile.TemporaryDirectory(dir=target) as directory:
         work = pathlib.Path(directory)
         command = prepare(probes, args, crate, work)
-        # Leave room for Z3 alongside each verifier under CI's 4 GiB grant.
-        workers = min(len(cases), os.cpu_count() or 1, 4096 // 512)
+        workers = min(len(cases), os.cpu_count() or 1, worker_limit)
         with ThreadPoolExecutor(max_workers=workers) as pool:
             jobs = [pool.submit(run, probes, command, crate, lib, pins, work / str(i), case)
                     for i, case in enumerate(selected)]
@@ -273,7 +273,7 @@ def run_suite(probes, args, cases, pins):
                 yield ok
 
 
-def main(names):
+def main(names, jobs=None):
     results = []
     found = set()
     for probes, args in SUITES:
@@ -295,7 +295,9 @@ def main(names):
                 print(f"FAIL {case}: {PINS} pins the VIR of a case that is not a machine case run here")
                 results.append(False)
         if cases:
-            results.extend(run_suite(probes, args, cases, pins))
+            if jobs is not None:
+                args = [*args[:-1], "--num-threads", "1", args[-1]]
+            results.extend(run_suite(probes, args, cases, pins, worker_limit=jobs or 8))
     missing = set(names) - found
     for wanted in sorted(missing):
         print(f"FAIL {wanted}: no such case")
@@ -303,4 +305,8 @@ def main(names):
 
 
 if __name__ == "__main__":
-    sys.exit(main(sys.argv[1:]))
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--jobs", type=int, choices=range(1, 9), help="concurrent cases, each with one verifier worker")
+    parser.add_argument("cases", nargs="*")
+    options = parser.parse_args()
+    sys.exit(main(options.cases, options.jobs))

@@ -21,6 +21,8 @@ import json
 import os
 import re
 import shlex
+import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -1165,8 +1167,8 @@ class Gitea(unittest.TestCase):
             self.assertIn("scripts/verus/check_verified.py", verify[0])
             self.assertIn("scripts/verus/route_vir.py", verify[0])
             self.assertIn(
-                '/usr/bin/python3 -I scripts/verus/measure_step.py vir-trust '
-                '/usr/bin/python3 -I scripts/verus/vir_trust.py "$RUNNER_TEMP/verus-out/vir"',
+                '/usr/bin/python3 -I scripts/verus/measure_step.py post-verify '
+                '/usr/bin/python3 -I scripts/verus/post_checks.py "$RUNNER_TEMP/verus-out/vir"',
                 [s.get("run") for s in steps(doc, "verus")],
             )
             count_check = [line for line in verify[0].splitlines() if "scripts/verus/check_verified.py" in line]
@@ -1217,6 +1219,62 @@ class Gitea(unittest.TestCase):
                     if name == "verified":
                         self.assertIn("check_verified: vstd (1, 0)", result.stdout)
 
+    def test_verus_post_checks_overlap_and_report_in_order(self):
+        for doc in (GITEA, GITHUB):
+            command, = [s["run"] for s in steps(doc, "verus") if "scripts/verus/post_checks.py" in s.get("run", "")]
+            for audit_status, probe_status in ((0, 0), (42, 0), (0, 73), (42, 73)):
+                with self.subTest(audit=audit_status, probes=probe_status), tempfile.TemporaryDirectory() as directory:
+                    scripts = os.path.join(directory, "scripts", "verus")
+                    os.makedirs(scripts)
+                    for name in ("measure_step.py", "post_checks.py"):
+                        shutil.copy(os.path.join(ROOT, "scripts", "verus", name), scripts)
+                    gate = os.path.join(directory, "probe_started")
+                    done = os.path.join(directory, "probe_done")
+                    os.mkfifo(gate)
+                    with open(os.path.join(scripts, "vir_trust.py"), "w") as f:
+                        f.write(
+                            "import sys\n"
+                            f"assert sys.argv[1:] == [{os.path.join(directory, 'verus-out', 'vir')!r}]\n"
+                            f"with open({gate!r}) as channel:\n"
+                            "    assert channel.read() == 'started'\n"
+                            "print('audit completed')\n"
+                            f"sys.exit({audit_status})\n"
+                        )
+                    with open(os.path.join(scripts, "probes.py"), "w") as f:
+                        f.write(
+                            "import os, pathlib, sys\n"
+                            f"with open({gate!r}, 'w') as channel:\n"
+                            "    channel.write('started')\n"
+                            "jobs = str(max(1, min(7, len(os.sched_getaffinity(0)) - 1)))\n"
+                            "assert sys.argv[1:] == ['--jobs', jobs], sys.argv[1:]\n"
+                            "assert os.environ['CARGO_BUILD_JOBS'] == jobs\n"
+                            f"pathlib.Path({done!r}).touch()\n"
+                            "print('probes completed')\n"
+                            f"sys.exit({probe_status})\n"
+                        )
+                    with subprocess.Popen(
+                        ["/usr/bin/bash", "-eo", "pipefail", "-c", command],
+                        cwd=directory,
+                        env=os.environ | {"RUNNER_TEMP": directory},
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        text=True,
+                        start_new_session=True,
+                    ) as job:
+                        try:
+                            stdout, stderr = job.communicate(timeout=10)
+                        except subprocess.TimeoutExpired:
+                            os.killpg(job.pid, signal.SIGKILL)
+                            job.wait()
+                            self.fail("the probes never signaled that they started concurrently with the audit")
+                    expected = ["audit completed"] if audit_status else ["audit completed", "probes completed"]
+                    self.assertEqual(job.returncode, audit_status or probe_status, stdout + stderr)
+                    self.assertTrue(os.path.exists(done), stdout + stderr)
+                    self.assertEqual([line for line in stdout.splitlines() if not line.startswith("verus-metrics ")], expected)
+                    self.assertIn("verus-metrics step=vir-trust", stderr)
+                    self.assertIn("verus-metrics step=post-verify", stderr)
+                    self.assertEqual("verus-metrics step=probes" in stdout, not audit_status)
+
     def test_every_verus_run_checks_the_release_build(self):
         # The verification and probe suites build the release code that ships.
         for doc in (GITEA, GITHUB):
@@ -1238,11 +1296,6 @@ class Gitea(unittest.TestCase):
         for suite, args in probes.SUITES:
             self.assertEqual(args, ["focus", "--locked", "--release", "--features", "verus", "--", "--no-cheating"])
             self.assertEqual(probes.verus_tables((suite / "Cargo.toml").read_text()), {"package": {"verify": True}})
-        for doc in (GITEA, GITHUB):
-            self.assertIn(
-                "/usr/bin/python3 -I scripts/verus/measure_step.py probes /usr/bin/python3 -I scripts/verus/probes.py",
-                [s.get("run") for s in steps(doc, "verus")],
-            )
 
     def test_the_windows_bazel_job_is_needed_by_ci_ok(self):
         self.assertNotIn("windows-workspace", GITEA["jobs"])

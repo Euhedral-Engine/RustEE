@@ -51,6 +51,14 @@ class DriverCapture(unittest.TestCase):
 
 
 class ParallelCases(unittest.TestCase):
+    def test_explicit_jobs_limit_cases_and_each_verifier(self):
+        with patch.object(probes, "run_suite", return_value=[True]) as run:
+            self.assertEqual(probes.main(["raw_invariant_PASS"], jobs=7), 0)
+        args = run.call_args.args[1]
+        self.assertEqual(args, ["focus", "--locked", "--release", "--features", "verus", "--",
+                                "--num-threads", "1", "--no-cheating"])
+        self.assertEqual(run.call_args.kwargs, {"worker_limit": 7})
+
     def test_out_of_order_verification_reports_the_right_case_in_source_order(self):
         with tempfile.TemporaryDirectory() as directory:
             root = pathlib.Path(directory)
