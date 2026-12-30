@@ -10,6 +10,8 @@ use super::trusted::{CallbackReceipt, drain_multi, drain_single, poll_multi, pol
 use super::{Consumer, Multi, Role, Single, SlotStorage};
 use crate::queues::MpOfferReceipt;
 use crate::queues::consumer_claim::{Checkout, McIdle};
+#[cfg(verus_keep_ghost)]
+use crate::queues::core::assembly::drain_guard::Payment;
 use crate::queues::{MpPublications, PartitionBatch, PartitionPoll};
 use euhedral_weak_memory::thread_view::ViewSeen;
 #[cfg(verus_keep_ghost)]
@@ -494,7 +496,7 @@ impl<T, S: SlotStorage<T>> PartitionedConsumer<T, Single, S> {
         let (count, Ghost(event), Tracked(batch)) = drain_single(
             &mut self.consumers[index],
             Ghost(canonical),
-            &(), Tracked(&mut None),
+            &(), Tracked(&mut Payment { value: None }),
             &mut consume,
             &mut stop,
             limit,

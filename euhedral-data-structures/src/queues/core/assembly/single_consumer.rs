@@ -6367,7 +6367,7 @@ impl<T, S: SlotStorage<T>> ScDrainSlotAttempt<T, S> for Core<T, S> {
                 proof_decl! {
                     let ghost cons_before = *consume;
                     let ghost item_val = item;
-                    let tracked paid = if payment.is_some() {
+                    let tracked paid = if payment.value.is_some() {
                         Some(mp_receipts.tracked_borrow(cur_total as int))
                     } else { None };
                 }

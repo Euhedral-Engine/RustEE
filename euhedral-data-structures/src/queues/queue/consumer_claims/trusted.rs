@@ -10,6 +10,8 @@ use super::super::{Consumer, Multi, SlotStorage};
 use super::ConsumerClaims;
 use crate::queues::consumer_claim::McIdle;
 #[cfg(verus_keep_ghost)]
+use crate::queues::core::assembly::drain_guard::Payment;
+#[cfg(verus_keep_ghost)]
 use crate::queues::queue::MpPublications;
 #[cfg(verus_keep_ghost)]
 pub use crate::queues::verus::cleared::ClearedPrefix;
@@ -402,7 +404,7 @@ impl<T, S: SlotStorage<T>> DiscardClaimed<T, S> for Consumer<T, Multi, S> {
         // SAFETY: the held claim keeps this caller the exclusive consumer throughout the drain.
         let _count = unsafe {
             proof_with! {
-                Tracked(&mut active), Tracked(&mut reader), Tracked(&mut op_view), Tracked(visible), Tracked(&mut None)
+                Tracked(&mut active), Tracked(&mut reader), Tracked(&mut op_view), Tracked(visible), Tracked(&mut Payment { value: None })
                 => (Tracked(claims), Ghost(trace), Tracked(empty), Tracked(pubs), Tracked(head))
             }
             consumer

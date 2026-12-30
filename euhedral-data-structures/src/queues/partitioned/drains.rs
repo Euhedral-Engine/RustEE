@@ -19,6 +19,9 @@ use crate::atomics::LeavingHandle;
 use crate::queues::consumer_claim::{Checkout, McIdle};
 use crate::queues::core::assembly::drain_guard::DrainGuard;
 #[cfg(verus_keep_ghost)]
+use crate::queues::core::assembly::drain_guard::Payment;
+use crate::queues::erased_queue_types::Payments;
+#[cfg(verus_keep_ghost)]
 use crate::queues::partitioned::DrainCredits;
 use crate::queues::{MpPublications, PartitionBatch};
 #[cfg(verus_keep_ghost)]
@@ -27,19 +30,11 @@ use euhedral_weak_memory::thread_view::{ThreadView, ViewSeen};
 #[cfg(verus_keep_ghost)]
 use vstd::modes::tracked_swap;
 use vstd::prelude::*;
-#[cfg(verus_keep_ghost)]
-use vstd::resource::Loc;
 use vstd::resource::frac::FracGhost;
 #[cfg(verus_keep_ghost)]
 use vstd::tokens::InstanceId;
 
-#[cfg(not(verus_keep_ghost))]
-type Payments = ();
-
 verus! {
-
-#[cfg(verus_keep_ghost)]
-type Payments = Option<(LeavingHandle, Map<int, DrainCredits>)>;
 
 spec fn funded<T, S: SlotStorage<T>>(
     readers: Seq<Consumer<T, Single, S>>, credits: Map<int, DrainCredits>, count: InstanceId,
@@ -54,8 +49,8 @@ spec fn holds<T, S: SlotStorage<T>, D: DrainGuard>(
     guard: &D, readers: Seq<Consumer<T, Single, S>>, payments: Payments,
 ) -> bool {
     &&& guard.valid()
-    &&& guard.target().is_some() == payments.is_some()
-    &&& payments matches Some((handle, credits)) ==> {
+    &&& guard.target().is_some() == payments.value.is_some()
+    &&& payments.value matches Some((handle, credits)) ==> {
         &&& handle.id() == guard.target().unwrap().1
         &&& funded(readers, credits, guard.target().unwrap().0)
     }
@@ -366,10 +361,10 @@ impl<'a, T, S: SlotStorage<T>, C: FnMut(T), F: FnMut(&T) -> bool, D: DrainGuard>
     type Partition = Consumer<T, Single, S>;
     type Callbacks = (C, Option<F>);
     type Item = T;
-    type Anchor = (ThreadView, Seq<Self::Partition>, Prefixes<T>, Option<(InstanceId, Loc)>);
+    type Anchor = (ThreadView, Seq<Self::Partition>, Prefixes<T>, D);
 
     closed spec fn held(&self) -> Option<int> {
-        match self._payments@ {
+        match self._payments@.value {
             Some((handle, _)) => Some(handle@.0 as int),
             None => None,
         }
@@ -385,7 +380,7 @@ impl<'a, T, S: SlotStorage<T>, C: FnMut(T), F: FnMut(&T) -> bool, D: DrainGuard>
     }
 
     closed spec fn anchor(&self) -> Self::Anchor {
-        (self.orig_view@, self._prior@, borrowed_prefixes(self._prefixes@), self.guard.target())
+        (self.orig_view@, self._prior@, borrowed_prefixes(self._prefixes@), self.guard)
     }
 
     #[verifier::prophetic]
@@ -443,15 +438,15 @@ impl<'a, T, S: SlotStorage<T>, C: FnMut(T), F: FnMut(&T) -> bool, D: DrainGuard>
         let tracked mut rest;
         let tracked mut payment;
         proof {
-            if self._payments@.is_some() {
-                let tracked (handle, mut credits) = self._payments.borrow_mut().tracked_take();
+            if self._payments@.value.is_some() {
+                let tracked (handle, mut credits) = self._payments.borrow_mut().value.tracked_take();
                 let tracked credit = credits.tracked_remove(partition as int);
                 credit.explain(&prior_consumers[partition as int], self.guard.target().unwrap().0);
-                payment = Some((handle, credit));
+                payment = Payment { value: Some((handle, credit)) };
                 rest = credits;
             } else {
                 rest = Map::tracked_empty();
-                payment = None;
+                payment = Payment { value: None };
             }
         }
         let (count, event, Tracked(batch)) = drain_single(
@@ -467,8 +462,8 @@ impl<'a, T, S: SlotStorage<T>, C: FnMut(T), F: FnMut(&T) -> bool, D: DrainGuard>
             Tracked(callbacks),
         );
         proof {
-            if payment.is_some() {
-                let tracked (handle, credit) = payment.tracked_unwrap();
+            if payment.value.is_some() {
+                let tracked (handle, credit) = payment.value.tracked_unwrap();
                 let count_id = self.guard.target().unwrap().0;
                 credit.explain(&self.consumers@[partition as int], count_id);
                 rest.tracked_insert(partition as int, credit);
@@ -477,11 +472,11 @@ impl<'a, T, S: SlotStorage<T>, C: FnMut(T), F: FnMut(&T) -> bool, D: DrainGuard>
                     &&& rest[k].matches_reader(&self.consumers@[k], count_id)
                 } by {
                     if k != partition as int {
-                        assert(old(self)._payments@.unwrap().1.contains_key(k));
+                        assert(old(self)._payments@.value.unwrap().1.contains_key(k));
                         assert(self.consumers@[k] == prior_consumers[k]);
                     }
                 }
-                *self._payments.borrow_mut() = Some((handle, rest));
+                self._payments.borrow_mut().value = Some((handle, rest));
             }
             let after_view = self.view@@;
             ThreadView::contains_trans(after_view, before_view, self.orig_view@);
@@ -791,7 +786,7 @@ impl<T, S: SlotStorage<T>> PartitionedConsumer<T, Single, S> {
         }
         let mut drain = SingleDrainContext {
             guard: (),
-            _payments: Tracked(None),
+            _payments: Tracked(Payments { value: None }),
             consumers: &mut self.consumers,
             view: Tracked(init_view),
             initial: Ghost(initial),
@@ -853,7 +848,7 @@ impl<T, S: SlotStorage<T>> PartitionedConsumer<T, Single, S> {
             limit == 0 || callbacks_ready::<T, C, F>(consume, stop),
         ensures
             holds(&guard, final(self).live_consumers(), *final(payments)),
-            old(payments).is_some() ==> final(payments).unwrap().0@.0 == old(payments).unwrap().0@.0 + result.0,
+            old(payments).value.is_some() ==> final(payments).value.unwrap().0@.0 == old(payments).value.unwrap().0@.0 + result.0,
             old(self).drained_scan(final(self), result.1@.visits(), result.2@, old(view)@, final(view)@, borrowed_prefixes(prefixes)),
             batch_callbacks(result.2@, consume, stop),
             final(self).checked_out(),
@@ -903,10 +898,10 @@ impl<T, S: SlotStorage<T>> PartitionedConsumer<T, Single, S> {
                 }
             }
         }
-        let tracked initial_payments = if payments.is_some() { Some(payments.tracked_take()) } else { None };
+        let tracked initial_payments = if payments.value.is_some() { Some(payments.value.tracked_take()) } else { None };
         let mut drain = SingleDrainContext {
             guard,
-            _payments: Tracked(initial_payments),
+            _payments: Tracked(Payments { value: initial_payments }),
             consumers: &mut self.consumers,
             view: Tracked(init_view),
             initial: Ghost(initial),
@@ -922,8 +917,8 @@ impl<T, S: SlotStorage<T>> PartitionedConsumer<T, Single, S> {
             &mut drain, partitions, limit, Tracked(history), Tracked(&mut callbacks),
         );
         let tracked receipt = callbacks.finish(visits);
-        let SingleDrainContext { consumers: _consumers, view: returned_view, _batches: batches, _payments, .. } = drain;
-        proof { *payments = _payments.get(); }
+        let SingleDrainContext { consumers: _consumers, view: returned_view, _batches: batches, _payments: mut _returned, .. } = drain;
+        proof { tracked_swap(payments, _returned.borrow_mut()); }
         finish_borrow(_consumers);
         self._views.1 = returned_view;
         proof {
@@ -1187,14 +1182,14 @@ impl<T, S: SlotStorage<T>> PartitionedConsumer<T, Single, S> {
         proof_decl! {
             let tracked mut readers = Map::tracked_empty();
             tracked_swap(credits, &mut readers);
-            let tracked mut payments = Some((handle, readers));
+            let tracked mut payments = Payments { value: Some((handle, readers)) };
         }
         let (count, _trace, _batches) = verus_exec_expr! {
             self.drain_selected_from_zero(guard, Tracked(&mut payments), consume, Some(stop), limit,
                 Tracked(view), Tracked(prefixes), Tracked(history))
         };
         proof_decl! {
-            let tracked (updated, readers) = payments.tracked_unwrap();
+            let tracked (updated, readers) = payments.value.tracked_unwrap();
             *credits = readers;
         }
         proof_with! { |= (_trace, _batches, Tracked(updated)) }
@@ -1243,7 +1238,7 @@ macro_rules! partition_drains {
             pub fn drain_while<C, F>(self: $recv, consume: C, stop: F, limit: u64) -> u64
             where C: FnMut(T), F: FnMut(&T) -> bool,
             {
-                let (count, _trace, _batches $(, $next)?) = verus_exec_expr!(self.drain_selected_from_zero($($guard, Tracked(&mut None),)? consume, Some(stop), limit, Tracked(view), Tracked(prefixes),
+                let (count, _trace, _batches $(, $next)?) = verus_exec_expr!(self.drain_selected_from_zero($($guard, Tracked(&mut Payments { value: None }),)? consume, Some(stop), limit, Tracked(view), Tracked(prefixes),
                     $(Tracked($extra), Tracked($idle),)? Tracked(history)));
                 proof_with! { |= (_trace, _batches $(, $next)?) }
                 count
@@ -1284,7 +1279,7 @@ macro_rules! partition_drains {
             )]
             #[inline]
             pub fn drain<C: FnMut(T)>(self: $recv, consume: C, limit: u64) -> u64 {
-                let (count, _trace, _batches $(, $next)?) = verus_exec_expr!(self.drain_selected_from_zero($($guard, Tracked(&mut None),)? consume, no_stop(|_: &T| false), limit, Tracked(view), Tracked(prefixes),
+                let (count, _trace, _batches $(, $next)?) = verus_exec_expr!(self.drain_selected_from_zero($($guard, Tracked(&mut Payments { value: None }),)? consume, no_stop(|_: &T| false), limit, Tracked(view), Tracked(prefixes),
                     $(Tracked($extra), Tracked($idle),)? Tracked(history)));
                 proof! {
                     assert(predicate_mode(_trace@.handoffs(), false));
@@ -1328,7 +1323,7 @@ macro_rules! partition_drains {
             )]
             #[inline]
             pub fn drain_all<C: FnMut(T)>(self: $recv, consume: C) -> u64 {
-                let (count, _trace, _batches $(, $next)?) = verus_exec_expr!(self.drain_selected_from_zero($($guard, Tracked(&mut None),)? consume, no_stop(|_: &T| false), u64::MAX, Tracked(view), Tracked(prefixes),
+                let (count, _trace, _batches $(, $next)?) = verus_exec_expr!(self.drain_selected_from_zero($($guard, Tracked(&mut Payments { value: None }),)? consume, no_stop(|_: &T| false), u64::MAX, Tracked(view), Tracked(prefixes),
                     $(Tracked($extra), Tracked($idle),)? Tracked(history)));
                 proof! {
                     assert(predicate_mode(_trace@.handoffs(), false));

@@ -1,7 +1,7 @@
 // verus: proven
 //! Reservation units precede a claim. Only a deposited entry authorizes release.
 
-use crate::atomics::CountMachine;
+use crate::atomics::{CountMachine, LeavingHandle};
 use crate::queues::sp_access::verus::multi_producer::cycle_budget::{
     CycleBudgetTok, CycleMeter, CyclePermits, budget_count, budget_id, budget_join, budget_split,
 };
@@ -26,6 +26,18 @@ use vstd::shared::Shared;
 use vstd::tokens::InstanceId;
 
 verus! {
+
+pub(in crate::queues) tracked struct Entry {
+    pub tracked value: Option<CountMachine::entries_multiset>,
+}
+
+pub(in crate::queues) tracked struct Payment {
+    pub tracked value: Option<(LeavingHandle, DrainCredits)>,
+}
+
+pub(in crate::queues) tracked struct Payments {
+    pub tracked value: Option<(LeavingHandle, Map<int, DrainCredits>)>,
+}
 
 type Key = (InstanceId, InstanceId, Loc);
 type State = (CycleMeter, (GhostVarAuth<int>, Map<int, CountMachine::entries>));

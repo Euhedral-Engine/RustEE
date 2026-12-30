@@ -31,9 +31,9 @@ use crate::queues::chunk::spsc_consumer::proof::spsc_front_ticket;
 use crate::queues::consumer_reader::{PhysicalReader, ReaderLease};
 #[cfg(verus_keep_ghost)]
 use crate::queues::core::Core;
+use crate::queues::core::assembly::drain_guard::DrainGuard;
 #[cfg(verus_keep_ghost)]
-use crate::queues::core::assembly::drain_guard;
-use crate::queues::core::assembly::drain_guard::{DrainGuard, Payment};
+use crate::queues::core::assembly::drain_guard::{self, Payment};
 #[cfg(verus_keep_ghost)]
 use crate::queues::core::assembly::mp_protocol::{MpActiveFront, mp_consumer_active};
 #[cfg(verus_keep_ghost)]
@@ -1362,7 +1362,7 @@ impl<T, S: SlotStorage<T>> Consumer<T, Single, S> {
         }
         let count = {
             proof_with! {
-                Tracked(view), Tracked(prefix), Tracked(&mut None) => (
+                Tracked(view), Tracked(prefix), Tracked(&mut Payment { value: None }) => (
                     Tracked(out_receipts),
                     Ghost(drain_trace),
                     Tracked(out_empty),
