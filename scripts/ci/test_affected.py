@@ -655,6 +655,10 @@ class Miri(unittest.TestCase):
         self.assertEqual(list(why), ["b", "b (base definition)"])
         self.assertIn("new or changed", why["b"])
 
+    def test_gitea_sysroot_warmup_workflow_does_not_select_shards(self):
+        path = ".gitea/workflows/miri-cache-warm.yml"
+        self.assertEqual(self.names(path), [])
+
     def test_miri_rule_and_launcher_changes_run_all_shards(self):
         for path in ("tools/miri/BUILD.bazel", "tools/miri/toolchain/pin.bzl",
                      "scripts/ci/miri_build.py", "scripts/ci/run_miri_shard.py"):

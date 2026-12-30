@@ -533,6 +533,25 @@ class Gitea(unittest.TestCase):
         self.assertEqual(gh_cache["with"]["shared-key"], "cargo-checks-linux")
         self.assertIs(gh_cache["with"]["save-if"], False)
 
+    def test_gitea_publishes_only_the_sysroot_on_main(self):
+        workflow = load(".gitea/workflows/miri-cache-warm.yml")
+        self.assertEqual(workflow["on"], {
+            "push": {"branches": ["main"], "paths": [
+                "scripts/ci/miri-toolchain",
+                "tools/miri/toolchain/**",
+                ".gitea/workflows/miri-cache-warm.yml",
+            ]},
+            "workflow_dispatch": None,
+        })
+        self.assertEqual(set(workflow["jobs"]), {"sysroot"})
+        job = workflow["jobs"]["sysroot"]
+        self.assertEqual(job["if"], "github.ref == 'refs/heads/main'")
+        self.assertEqual(job["runs-on"], "arbiter-docker-bazel")
+        self.assertEqual([run for run in runs(workflow, "sysroot") if run.startswith("bazel ")], [
+            "bazel build --config=ci --local_resources=cpu=4 --local_resources=memory=2867 //tools/miri/toolchain:sysroot",
+            "bazel shutdown",
+        ])
+
     def test_cache_warm_matches_cargo_checks_and_miri(self):
         self.assertEqual(set(CACHE_WARM["jobs"]), {"cargo-checks", "miri"})
         cc = CACHE_WARM["jobs"]["cargo-checks"]

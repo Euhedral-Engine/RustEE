@@ -667,3 +667,8 @@ branch, which builds the shard targets and sysroot without executing the tests. 
 therefore prepares Bazel build outputs and does not precompile the Cargo test binaries in the
 shard scratch directory. Gitea grants each shard at least 4 GiB for cold setup and honors larger
 memory requests from its definition.
+
+Gitea pull requests read the protected Bazel cache. The first pull request for a new
+nightly or sysroot rule builds on a cold cache until main publishes the sysroot.
+The Gitea `miri-cache-warm` workflow builds only the sysroot on main when those
+inputs or the warmer change. Run it manually on main after cache eviction.

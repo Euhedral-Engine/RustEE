@@ -1,0 +1,29 @@
+name: miri-cache-warm
+on:
+  push:
+    branches: [main]
+    paths:
+      - scripts/ci/miri-toolchain
+      - tools/miri/toolchain/**
+      - .gitea/workflows/miri-cache-warm.yml
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  sysroot:
+    name: Publish the Miri sysroot to the Bazel cache
+    if: github.ref == 'refs/heads/main'
+    runs-on: arbiter-docker-bazel
+    env:
+      ARBITER_ARGS: "--threads 4 --mem 4G"
+      ARBITER_EST: "120"
+    steps:
+      - name: Copy the runner's checkout
+        run: cp -a /checkout/. .
+      - name: Check the pinned Bazel version
+        run: test "$(bazel --version)" = "bazel $(cat .bazelversion)"
+      - name: Build the Miri sysroot
+        run: bazel build --config=ci --local_resources=cpu=4 --local_resources=memory=2867 //tools/miri/toolchain:sysroot
+      - name: Stop the Bazel server
+        if: always()
+        run: bazel shutdown

@@ -123,6 +123,7 @@ SHARDS_FILE = "scripts/ci/miri-shards.json"
 TOOLCHAIN_FILE = "scripts/ci/miri-toolchain"
 CI_FILES_NOT_ROOT_BUILD = [
     ".github/workflows/cache-warm.yml",
+    ".gitea/workflows/miri-cache-warm.yml",
     ".github/workflows/wiki-sync.yml",
     ".gitea/workflows/wiki-sync.yml",
     ".github/actionlint.yaml",
