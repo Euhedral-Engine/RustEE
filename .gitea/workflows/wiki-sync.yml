@@ -26,6 +26,7 @@ permissions:
 
 jobs:
   sync-gitea-wiki:
+    name: Publish the Gitea wiki
     runs-on: arbiter-docker
     defaults:
       run:
@@ -52,7 +53,7 @@ jobs:
           test "$(git rev-parse FETCH_HEAD)" = "$THIS_SHA" || { echo "the ref $THIS_REF is no longer at $THIS_SHA"; exit 1; }
           git checkout -q --detach FETCH_HEAD
 
-      - name: Publish wiki to Gitea (gitea)
+      - name: Publish the wiki (gitea)
         env:
           FORGE_URL: ${{ github.server_url }}
           FORGE_TOKEN: ${{ github.token }}

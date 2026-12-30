@@ -13,8 +13,8 @@ Anything else, an error, a timeout, a missing token or malformed data runs the p
 
 Usage (the workflow's step; the token comes from the environment, never from an argument):
     python3 -I scripts/ci/merge_push.py --github-output "$GITHUB_OUTPUT"
-Writes `skip=true|false`. On a skip it also writes every output `affected.py` writes for a change that affects nothing,
-except for warming the protected proof cache. Prints one line naming the reason (and the HTTP status of a failed call).
+Writes `skip=true|false`. On a skip it also writes every output `affected.py` writes for a change that affects nothing.
+Prints one line naming the reason (and the HTTP status of a failed call).
 """
 
 from __future__ import annotations
@@ -164,14 +164,6 @@ def nothing_affected(crates, reason):
     return out
 
 
-def warm_proofs(git=run_git):
-    """Only protected jobs can publish proof actions for later pull requests."""
-    changed = git("diff", "--name-only", "HEAD^", "HEAD", "--", "Cargo.*", "*/Cargo.toml", "mise.toml",
-                  ".bazelversion", "scripts/ci/verus-version", "scripts/verus", "euhedral-weak-memory",
-                  "euhedral-data-structures", "euhedral-hashing", "euhedral-hardware-utils", "euhedral-core")
-    return "true" if changed else "false"
-
-
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     parser.add_argument("--github-output", required=True)
@@ -182,13 +174,13 @@ def main(argv=None):
         if skip:
             root = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..")
             lines.update(nothing_affected(workspace_crates(root), reason))
-            lines["proofs"] = warm_proofs()
     except Exception as error:  # fail closed: whatever went wrong, the pipeline runs
         skip, reason, lines = False, f"the decision failed ({type(error).__name__})", {}
     with open(args.github_output, "a") as out:
         for key, value in ({"skip": "false"} if not skip else lines).items():
             out.write(f"{key}={value}\n")
-    print(f"merge push: {'skipping CI, ' if skip else 'running CI: '}{reason}")
+    action = "Reuse pull request checks" if skip else "Select checks for this commit"
+    print(f"{action}: {reason}")
     return 0
 
 

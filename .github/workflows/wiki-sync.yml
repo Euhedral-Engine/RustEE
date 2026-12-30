@@ -25,6 +25,7 @@ permissions:
 
 jobs:
   sync-github-wiki:
+    name: Publish the GitHub wiki
     runs-on: ubuntu-latest
     timeout-minutes: 10
     defaults:
@@ -49,7 +50,7 @@ jobs:
           test "$(git rev-parse FETCH_HEAD)" = "$THIS_SHA" || { echo "the ref $THIS_REF is no longer at $THIS_SHA"; exit 1; }
           git checkout -q --detach FETCH_HEAD
 
-      - name: Publish wiki to GitHub (github)
+      - name: Publish the wiki (github)
         env:
           FORGE_URL: ${{ github.server_url }}
           FORGE_TOKEN: ${{ github.token }}

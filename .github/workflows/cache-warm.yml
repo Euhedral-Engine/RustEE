@@ -36,6 +36,7 @@ env:
 
 jobs:
   cargo-checks:
+    name: Warm the Cargo cache
     runs-on: ubuntu-latest
     timeout-minutes: 60
     defaults:
@@ -60,24 +61,25 @@ jobs:
           shared-key: cargo-checks-linux
           cache-on-failure: true
 
-      - name: Dependencies for the Android target check
+      - name: Build Android check dependencies
         if: steps.cache.outputs.cache-hit != 'true'
         run: cargo check --target aarch64-linux-android -p euhedral-net --no-default-features --features http2
 
-      - name: Dependencies for rustdoc
+      - name: Build Rust API doc dependencies
         if: steps.cache.outputs.cache-hit != 'true'
         run: |
           cargo doc --no-deps --workspace
           cargo doc --no-deps -p euhedral-memory -p euhedral-gpu --features cuda,vulkan
           cargo doc --no-deps -p euhedral-media --features nvidia,fake
 
-      - name: Dependencies for the loom models
+      - name: Build Loom dependencies
         if: steps.cache.outputs.cache-hit != 'true'
         env:
           RUSTFLAGS: --cfg loom
         run: cargo test --release -p euhedral-graph -p euhedral-gpu --lib --no-run
 
   miri:
+    name: Warm the Miri cache
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
@@ -99,7 +101,7 @@ jobs:
           cache-directories: ~/.cache/miri
           cache-on-failure: true
 
-      - name: Build Miri's sysroot and the dependencies of every test selection
+      - name: Build the Miri sysroot and test dependencies
         if: steps.cache.outputs.cache-hit != 'true'
         run: |
           cargo miri setup

@@ -220,37 +220,23 @@ class Outputs(unittest.TestCase):
 
 
 class Main(unittest.TestCase):
-    def test_only_proof_inputs_warm_the_protected_cache_after_merge(self):
-        with tempfile.TemporaryDirectory() as directory:
-            repo = Repo(directory)
-            self.assertEqual(M.warm_proofs(repo.git), "false")
-            os.makedirs(os.path.join(directory, "euhedral-core/src/ingest"))
-            repo.write("euhedral-core/src/ingest/queue.rs", "proof")
-            repo.commit("ingest")
-            self.assertEqual(M.warm_proofs(repo.git), "true")
-            repo.write("Cargo.lock", "dependency")
-            repo.commit("lock")
-            self.assertEqual(M.warm_proofs(repo.git), "true")
-
     def run_main(self, decide):
         with tempfile.TemporaryDirectory() as tmp:
             path = os.path.join(tmp, "out")
-            warm = M.warm_proofs
-            M.warm_proofs = lambda: "true"
             real = M.decide
             M.decide = decide
             try:
                 self.assertEqual(M.main(["--github-output", path]), 0)
             finally:
                 M.decide = real
-                M.warm_proofs = warm
             with open(path) as f:
                 return f.read().splitlines()
 
     def test_a_skip_writes_skip_true_and_the_empty_outputs_and_a_refusal_only_skip_false(self):
         lines = self.run_main(lambda env: (True, "r"))
         self.assertIn("skip=true", lines)
-        self.assertIn("proofs=true", lines)
+        self.assertIn("euhedral_core=false", lines)
+        self.assertNotIn("proofs=true", lines)
         self.assertIn("any=false", lines)
         self.assertIn('miri_matrix={"include":[]}', lines)
         self.assertEqual(self.run_main(lambda env: (False, "r")), ["skip=false"])
