@@ -170,6 +170,24 @@ pub struct WorkSource<F> {
     drain_fn: fn(&mut Partition<F>, Option<&DeadLetterHandle>),
 }
 
+/// Holds the visit claim until normal departure or unwind recovery.
+struct VisitGuard<'a, F> {
+    source: &'a WorkSource<F>,
+    state: Option<SourceGuard<'a, Partition<F>>>,
+}
+
+impl<F> Drop for VisitGuard<'_, F> {
+    #[cold]
+    fn drop(&mut self) {
+        if let Some(state) = self.state.take() {
+            state.release_seq_cst();
+            if self.source.downstream.is_complete() {
+                contain_completion_panic(|| self.source.drop_held());
+            }
+        }
+    }
+}
+
 impl<F: Deferrable> WorkSource<F> {
     /// Builds a standalone source from `spec`. Refuses `chunk_size` outside `1..=MAX_SIZE` with
     /// [`WorkPoolError::ChunkSize`].
@@ -243,6 +261,30 @@ impl<F: Deferrable> WorkSource<F> {
         self.producer.offer(frame)?;
         entered.keep();
         Ok(())
+    }
+
+    #[inline]
+    fn visit_and_leave(
+        &self,
+        state: SourceGuard<'_, Partition<F>>,
+        demand: u64,
+        stop: impl FnMut(&FrameBox) -> bool,
+        out: impl FnMut(FrameBox),
+        with_readiness: bool,
+    ) -> u64 {
+        let mut guard = VisitGuard {
+            source: self,
+            state: Some(state),
+        };
+        let total = self.visit(
+            guard.state.as_mut().expect("visit holds the claim"),
+            demand,
+            stop,
+            out,
+            with_readiness,
+        );
+        self.leave(guard.state.take().expect("visit holds the claim"), total);
+        total
     }
 
     /// One visit: hands `out` up to `demand` frames, and reports how many.
@@ -410,12 +452,10 @@ impl<F: Deferrable> LatticeSource for WorkSource<F> {
         if demand == 0 || self.downstream.is_complete() {
             return 0;
         }
-        let Some(mut state) = self.state.try_enter() else {
+        let Some(state) = self.state.try_enter() else {
             return 0;
         };
-        let total = self.visit(&mut state, demand, stop, consumer, false);
-        self.leave(state, total);
-        total
+        self.visit_and_leave(state, demand, stop, consumer, false)
     }
 
     fn request(&self, demand: u64) {
@@ -425,17 +465,10 @@ impl<F: Deferrable> LatticeSource for WorkSource<F> {
         let Some(receiver) = self.downstream.fast_receiver() else {
             return;
         };
-        let Some(mut state) = self.state.try_enter() else {
+        let Some(state) = self.state.try_enter() else {
             return;
         };
-        let delivered = self.visit(
-            &mut state,
-            demand,
-            |_| false,
-            |frame| receiver.push(frame),
-            true,
-        );
-        self.leave(state, delivered);
+        self.visit_and_leave(state, demand, |_| false, |frame| receiver.push(frame), true);
     }
 
     fn complete(&self) {
