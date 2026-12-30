@@ -1,7 +1,7 @@
 # Lock-free hot path: audit and fix design (2026-10-28)
 
-**Rule.** The hot path is lock-free. Locks are allowed only for lifecycle work: start, stop (shutdown, drop,
-complete, close) and rebalance (attach and detach of sources and receivers, lattice resizing, shard moves).
+**Rule.** The hot path is lock-free. Lifecycle work may take locks during start, stop, source or receiver
+attachment or detachment, and rebalance (lattice resizing or shard moves).
 
 **Locking** here means `Mutex`, `RwLock`, `Condvar`, `Barrier`, a contended `OnceLock`/`LazyLock` initialisation
 reachable after start, a spin-wait or back-off loop that waits on another thread, and a blocking system call or park,
