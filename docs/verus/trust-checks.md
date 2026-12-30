@@ -333,9 +333,11 @@ on `mp_fill`, `mp_offer` and helpers in that reservation module. The allowed
 `vstd` path list includes `vstd::tokens::CountToken` for the proven sliding-floor
 cycle budget machine in `sp_access/verus/multi_producer/cycle_budget.rs`.
 
-A crate with labeled files depends (in `[dependencies]`) only on path crates with labeled files or on Verus's own
-crates, each non-path one at an exact `=` version (rules "crate dependency", "loose version"); the workspace root has no
-`[patch]` or `[replace]` for any of them (rule "patch").
+A crate with labeled files builds on labeled workspace crates and pinned Verus crates.
+The production core crate also uses the workspace hardware utilities at version
+`=0.1.0` and `log` at `=0.4.34`. The checker restricts these two dependencies to
+those specifications in core. Hardware discovery and logging remain outside
+the proof. The workspace root cannot patch or replace these dependencies.
 
 The PlainQueue callback boundary also checks the executable shape of its two
 [invocation helpers](../../euhedral-data-structures/src/queues/plain_queue/callbacks/invocation.rs).
