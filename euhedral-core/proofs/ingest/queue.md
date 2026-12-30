@@ -45,6 +45,10 @@ graceful close with a held entry and forced close followed by late credit
 and an offer through an independent producer view. A third client holds
 one counted entry across forced close, checks the publisher notification
 decision and settles that entry without subtracting below zero.
+The sequential demand client crosses the signed boundary in both
+directions, saturates repeatedly at the unsigned maximum and floors a
+debit at zero. It checks the open source's observations before and after
+those updates and on a subsequent credit and debit.
 
 ## Drain signals
 

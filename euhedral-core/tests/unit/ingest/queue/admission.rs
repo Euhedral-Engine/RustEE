@@ -569,8 +569,8 @@ fn a_second_counted_offer_uses_only_its_renewed_reservation<T: CompactPointer>(
     };
     let limit = {
         proof_with! { Tracked(&mut view), Tracked(&mut cursors) => _ }
-        demand.get() as u64
-    };
+        demand.get()
+    } as u64;
     proof_decl! { assert(limit == 2); let ghost before = view@; }
     let never = verus_exec_expr! { |_: &T| -> (stop: bool) ensures !stop { false } };
     proof_decl! { let tracked updated; }
@@ -808,4 +808,92 @@ fn discard_acquires_an_earlier_publication_through_intervening_signals<T: Compac
             }
         }
     }
+}
+
+/// An ordered cursor represents one caller with no intervening writes.
+#[verus_verify(spinoff_prover)]
+fn demand_observations_follow_unsigned_updates_across_both_limits() {
+    proof_decl! { let tracked initial; }
+    let word = {
+        proof_with! { Ghost(3), Ghost(true) => Tracked(initial) }
+        PaddedAtomicLong::new(0)
+    };
+    proof_decl! { let tracked (mut view, mut cursors) = initial; }
+    let high = 1_u64 << 63;
+    proof! { assert((1u64 << 63) == 9_223_372_036_854_775_808u64) by(bit_vector); }
+    let observed = {
+        proof_with! { Tracked(&mut view), Tracked(&mut cursors) }
+        demand::outstanding(&word, false)
+    };
+    proof! { assert((observed as i64) as u64 == observed) by(bit_vector); assert(observed == 0); }
+    let total = {
+        proof_with! { Tracked(&mut view), Tracked(&mut cursors) => _ }
+        demand::adjust::<true>(&word, high - 1)
+    };
+    proof! { assert(total == high - 1); }
+    let total = {
+        proof_with! { Tracked(&mut view), Tracked(&mut cursors) => _ }
+        demand::adjust::<true>(&word, 1)
+    };
+    proof! { assert(total == high); }
+    let observed = {
+        proof_with! { Tracked(&mut view), Tracked(&mut cursors) }
+        demand::outstanding(&word, false)
+    };
+    proof! { assert((observed as i64) as u64 == observed) by(bit_vector); assert(observed == high); }
+    let total = {
+        proof_with! { Tracked(&mut view), Tracked(&mut cursors) => _ }
+        demand::adjust::<false>(&word, 1)
+    };
+    proof! { assert(total == high - 1); }
+    let total = {
+        proof_with! { Tracked(&mut view), Tracked(&mut cursors) => _ }
+        demand::adjust::<true>(&word, u64::MAX)
+    };
+    proof! { assert(total == u64::MAX); }
+    let observed = {
+        proof_with! { Tracked(&mut view), Tracked(&mut cursors) }
+        demand::outstanding(&word, false)
+    };
+    proof! { assert((observed as i64) as u64 == observed) by(bit_vector); assert(observed == u64::MAX); }
+    let total = {
+        proof_with! { Tracked(&mut view), Tracked(&mut cursors) => _ }
+        demand::adjust::<true>(&word, u64::MAX)
+    };
+    proof! { assert(total == u64::MAX); }
+    let total = {
+        proof_with! { Tracked(&mut view), Tracked(&mut cursors) => _ }
+        demand::adjust::<true>(&word, 1)
+    };
+    proof! { assert(total == u64::MAX); }
+    let total = {
+        proof_with! { Tracked(&mut view), Tracked(&mut cursors) => _ }
+        demand::adjust::<false>(&word, u64::MAX)
+    };
+    proof! { assert(total == 0); }
+    let total = {
+        proof_with! { Tracked(&mut view), Tracked(&mut cursors) => _ }
+        demand::adjust::<false>(&word, 7)
+    };
+    proof! { assert(total == 0); }
+    let observed = {
+        proof_with! { Tracked(&mut view), Tracked(&mut cursors) }
+        demand::outstanding(&word, false)
+    };
+    proof! { assert((observed as i64) as u64 == observed) by(bit_vector); assert(observed == 0); }
+    let total = {
+        proof_with! { Tracked(&mut view), Tracked(&mut cursors) => _ }
+        demand::adjust::<true>(&word, 3)
+    };
+    proof! { assert(total == 3); }
+    let total = {
+        proof_with! { Tracked(&mut view), Tracked(&mut cursors) => _ }
+        demand::adjust::<false>(&word, 1)
+    };
+    proof! { assert(total == 2); }
+    let observed = {
+        proof_with! { Tracked(&mut view), Tracked(&mut cursors) }
+        demand::outstanding(&word, false)
+    };
+    proof! { assert((observed as i64) as u64 == observed) by(bit_vector); assert(observed == 2); }
 }
