@@ -1989,6 +1989,7 @@ proof fn cross_link_retire_finish_inv<T, S: SlotStorage<T>>(
         state.pub_table == prior.pub_table,
         state.pub_slots_inst == prior.pub_slots_inst,
         state.pub_slots_map == prior.pub_slots_map,
+        state.published == prior.published,
         state.tail_reads_inst == prior.tail_reads_inst,
         state.tail_reads == prior.tail_reads,
         state.epoch_reads_inst == prior.epoch_reads_inst,
