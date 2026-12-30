@@ -83,3 +83,62 @@ fn permission_denied_after_seen_is_a_transient_failure() {
         SignalValidity::TransientFailure
     );
 }
+
+#[test]
+fn optional_sources_stop_reading_after_their_own_permission_denial() {
+    let expected = ["proc/schedstat", "proc/diskstats", "sys/class/thermal"];
+    let mut sources = expected.map(|path| OptionalSource {
+        skip_on_denial: true,
+        ..OptionalSource::new(path.into())
+    });
+    let mut attempts = [0; 3];
+
+    for sample in 0..5 {
+        for (index, source) in sources.iter_mut().enumerate() {
+            let read = source.read(|path| {
+                assert_eq!(path, Path::new(expected[index]));
+                attempts[index] += 1;
+                if index == sample {
+                    Err(io::Error::from(io::ErrorKind::PermissionDenied))
+                } else {
+                    Ok(())
+                }
+            });
+            assert_eq!(read.transpose().unwrap(), (sample < index).then_some(()));
+        }
+    }
+    assert_eq!(attempts, [1, 2, 3]);
+}
+
+#[test]
+fn optional_sources_resume_reading_after_transient_errors() {
+    let mut source = OptionalSource {
+        skip_on_denial: true,
+        ..OptionalSource::new("proc/schedstat".into())
+    };
+    let mut read = |result| {
+        source
+            .read(|_| result)
+            .expect("source should remain active")
+    };
+    for kind in [
+        io::ErrorKind::Interrupted,
+        io::ErrorKind::NotFound,
+        io::ErrorKind::InvalidData,
+    ] {
+        assert_eq!(read(Err(io::Error::from(kind))).unwrap_err().kind(), kind);
+        assert_eq!(read(Ok("sample")).unwrap(), "sample");
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_optional_sources_retry_after_permission_denial() {
+    let mut source = OptionalSource::new("proc/diskstats".into());
+    let read = source.read(|_| Err::<(), _>(io::Error::from(io::ErrorKind::PermissionDenied)));
+    assert_eq!(
+        read.unwrap().unwrap_err().kind(),
+        io::ErrorKind::PermissionDenied
+    );
+    assert_eq!(source.read(|_| Ok("sample")).unwrap().unwrap(), "sample");
+}

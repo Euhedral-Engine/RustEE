@@ -41,6 +41,43 @@ pub(crate) enum Read {
     Failed,
 }
 
+/// An optional kernel source that Android may deny for the lifetime of a monitor.
+#[derive(Debug, Default)]
+pub(crate) struct OptionalSource {
+    path: PathBuf,
+    skip_on_denial: bool,
+    denied: bool,
+}
+
+impl OptionalSource {
+    pub(crate) fn new(path: PathBuf) -> Self {
+        Self {
+            path,
+            skip_on_denial: cfg!(target_os = "android"),
+            denied: false,
+        }
+    }
+
+    pub(crate) fn read<T>(
+        &mut self,
+        read: impl FnOnce(&Path) -> io::Result<T>,
+    ) -> Option<io::Result<T>> {
+        if self.denied {
+            return None;
+        }
+        let result = read(&self.path);
+        if self.skip_on_denial
+            && result
+                .as_ref()
+                .is_err_and(|error| error.kind() == io::ErrorKind::PermissionDenied)
+        {
+            self.denied = true;
+            return None;
+        }
+        Some(result)
+    }
+}
+
 /// Reads sources and remembers which were ever read, so one that vanishes is a failure rather than
 /// a missing feature.
 pub(crate) struct Sources {
@@ -74,7 +111,18 @@ impl Sources {
         let Some(path) = path else {
             return Read::Absent;
         };
-        match (self.reader)(path) {
+        self.classify(path, (self.reader)(path))
+    }
+
+    pub(crate) fn read_optional(&mut self, source: &mut OptionalSource) -> Read {
+        match source.read(self.reader) {
+            Some(result) => self.classify(&source.path, result),
+            None => Read::Absent,
+        }
+    }
+
+    fn classify(&mut self, path: &Path, result: io::Result<String>) -> Read {
+        match result {
             Ok(text) => {
                 if !self.seen.contains(path) {
                     self.seen.insert(path.to_path_buf());
