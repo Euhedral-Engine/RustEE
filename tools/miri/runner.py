@@ -38,11 +38,14 @@ def command_arguments(command):
 def shard_arguments(workspace, shard, seed_range, extra):
     if not shard:
         if len(extra) != 1:
-            raise ValueError("Historical shards require one JSON argument with commands and seed range")
-        commands, seed_range = json.loads(extra[0])
-        if not isinstance(commands, str) or not isinstance(seed_range, str):
-            raise ValueError("Historical shard commands and seed range must be strings")
-        return commands.splitlines(), seed_range
+            raise ValueError("Historical shards require one JSON argument with commands, seed range, and validation mode")
+        payload = json.loads(extra[0])
+        if not isinstance(payload, list) or len(payload) != 3:
+            raise ValueError("Historical shard arguments must be a three-element array")
+        commands, seed_range, validate_names = payload
+        if not isinstance(commands, str) or not isinstance(seed_range, str) or type(validate_names) is not bool:
+            raise ValueError("Historical shards require two strings and a boolean validation mode")
+        return commands.splitlines(), seed_range, validate_names
 
     if extra:
         raise ValueError("Named shards take no test arguments")
@@ -53,7 +56,7 @@ def shard_arguments(workspace, shard, seed_range, extra):
 def main(argv):
     workspace, cargo, rustc, miri, sysroot, vendor = map(Path, argv[:6])
     shard, seed_range, *extra = argv[6:]
-    commands, seed_range = shard_arguments(workspace, shard, seed_range, extra)
+    commands, seed_range, validate_names = shard_arguments(workspace, shard, seed_range, extra)
     if not commands or not re.fullmatch(r"[0-9]+\.\.[0-9]+", seed_range):
         raise ValueError("Miri requires shard commands and a seed range")
     start, end = map(int, seed_range.split(".."))
@@ -85,7 +88,7 @@ def main(argv):
     }
     cargo_test = [str(cargo), "miri", "test", "--locked", "--offline"]
     listed = {}
-    if shard:
+    if validate_names:
         for command, selection, _ in selections:
             key = tuple(selection)
             if key not in listed:
