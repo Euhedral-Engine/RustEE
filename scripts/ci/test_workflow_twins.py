@@ -618,6 +618,10 @@ class Gitea(unittest.TestCase):
             if body.get("env", {}).get("ARBITER") == "off":
                 continue
             env = body["env"]
+            if job == "miri":
+                self.assertEqual(env["ARBITER_ARGS"], "--threads 8 --mem ${{ matrix.bazel_mem || '4096M' }}")
+                self.assertEqual(env["MIRI_BAZEL_CI"], "true")
+                continue
             self.assertRegex(env["ARBITER_ARGS"], r"^--threads \d+ --mem \d+[MG]( --gpu shared:\d+)?$", job)
             self.assertLessEqual(int(env["ARBITER_EST"]), 600, job)
 
@@ -635,19 +639,17 @@ class Gitea(unittest.TestCase):
         }
         self.assertEqual({j: b["runs-on"] for j, b in local_jobs(GITEA).items()}, expected)
 
-    def test_the_shard_lease_covers_the_largest_shard(self):
-        # The lease is the job's, set before the matrix expands, so it cannot follow a shard: it is the largest one's.
+    def test_the_miri_lease_covers_cold_setup_and_every_seed_range(self):
         with open(os.path.join(HERE, "miri-shards.json")) as f:
             shards = json.load(f)
-
-        def gigabytes(size):
-            return int(size[:-1]) / (1024 if size[-1] == "M" else 1)
-
-        most = max((s.get("mem", affected.MIRI_MEM) for s in shards), key=gigabytes)
-        args = GITEA["jobs"]["miri"]["env"]["ARBITER_ARGS"]
-        self.assertEqual(args, f"--threads {affected.SEEDS_PER_JOB} --mem {most}")
-        self.assertNotIn("matrix.", args)
-        self.assertNotIn("matrix.", GITEA["jobs"]["miri"]["env"]["ARBITER_EST"])
+        env = GITEA["jobs"]["miri"]["env"]
+        self.assertTrue(env["ARBITER_ARGS"].startswith(f"--threads {affected.SEEDS_PER_JOB} "))
+        self.assertEqual(env["ARBITER_EST"], "360")
+        for shard in shards:
+            memory_mib = affected.miri_memory_mib(shard.get("mem", affected.MIRI_MEM))
+            rows = affected.miri_matrix([(shard, "selected")])["include"]
+            for row in rows:
+                self.assertGreaterEqual(affected.miri_memory_mib(row["bazel_mem"]), max(4096, memory_mib))
 
     def test_a_docker_job_has_no_timeout_of_its_own(self):
         # The runner holds a docker job to its lease; the proxy job, which waits outside it, is the called workflow's.

@@ -35,10 +35,21 @@ def test_arguments(row, shards):
     return [f"//tools/miri:{label}_seeds_{lo}_{hi}"]
 
 
+def gitea_bazel_options(row):
+    memory = row.get("bazel_mem", "4096M")
+    if not re.fullmatch(r"[1-9][0-9]*M", memory):
+        raise ValueError(f"invalid Bazel memory lease: {memory!r}")
+    memory_mib = int(memory[:-1])
+    # Forge reserves 30% of the container lease for the Bazel server and runner.
+    return [f"--local_resources=memory={memory_mib * 7 // 10}", "--test_timeout=360"]
+
+
 def main():
     row = json.loads(os.environ["MIRI_ROW"])
     shards = json.loads(SHARDS_FILE.read_text(encoding="utf-8"))
     args = ["bazel", "test", "--config=ci", "--test_tag_filters=miri"]
+    if os.environ.get("MIRI_BAZEL_CI") == "true":
+        args.extend(gitea_bazel_options(row))
     if disk_cache := os.environ.get("MIRI_DISK_CACHE"):
         args.append(f"--disk_cache={Path(disk_cache).expanduser()}")
     return subprocess.call(args + test_arguments(row, shards))

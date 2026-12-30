@@ -367,8 +367,10 @@ jobs:
       matrix: ${{ fromJSON(needs.changes.outputs.miri_matrix) }}
     runs-on: arbiter-docker-bazel
     env:
-      ARBITER_ARGS: "--threads 8 --mem 2G"
-      ARBITER_EST: "240"
+      # The migration PR still uses the old selector, whose existing shards all request 2G.
+      ARBITER_ARGS: "--threads 8 --mem ${{ matrix.bazel_mem || '4096M' }}"
+      ARBITER_EST: "360"
+      MIRI_BAZEL_CI: "true"
     defaults:
       run:
         shell: bash

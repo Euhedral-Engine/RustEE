@@ -28,8 +28,8 @@ where the toolchain is pinned, what runs under Bazel and what stays on Cargo, an
 Cargo runs. It ends with the build steps and the changes it proposes to the contracts.
 
 Bazel is the primary CI driver for builds, Clippy (Linux and Windows), unit/integration/doc tests, release stress tests,
-and GPU device tests. Cargo stays only for checks that `rules_rust` / `bazel-gen` do not cover: `cargo fmt`, `cargo doc`,
-the Android target compile check, `loom`, and Miri shards.
+GPU device tests, and Miri shards. The Cargo checks run `cargo fmt`, `cargo doc`, the Android target
+compile check, and `loom`.
 
 ## Facts the design rests on
 
@@ -660,4 +660,6 @@ arguments, so a changed definition has a distinct Bazel cache key.
 Each test declares its sources, dependencies, toolchain, and sysroot. Bazel caches the sysroot
 build and keys test results on their declared inputs and arguments. Gitea uses its CI Bazel
 store. GitHub restores the Bazel disk cache warmed by the default branch, which builds the
-shard inputs and sysroot. Shard jobs perform their own test and depend only on selection.
+shard inputs and sysroot. Shard jobs perform their own test and depend only on selection. Gitea grants at least
+4 GiB per shard to cover the cold sysroot build, which peaked at 2.98 GiB. The shard
+lease increases when its definition requests more memory.

@@ -12,7 +12,7 @@ import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import affected as A  # noqa: E402
-from run_miri_shard import test_arguments as miri_test_arguments  # noqa: E402
+from run_miri_shard import gitea_bazel_options, test_arguments as miri_test_arguments  # noqa: E402
 
 NAMES = ["ds", "hash", "hw", "core", "graph", "io", "mem", "net", "gpu", "bench"]
 DEPS = {
@@ -682,6 +682,18 @@ class Miri(unittest.TestCase):
         bogus = {**row, "miriflags": "-Zmiri-disable-isolation"}
         with self.assertRaisesRegex(ValueError, "invalid Miri flags"):
             miri_test_arguments(bogus, [])
+
+    def test_miri_leases_cover_cold_setup_and_preserve_larger_shard_requests(self):
+        for request, expected in (("2G", "4096M"), ("6G", "6144M"), ("4608M", "4608M")):
+            with self.subTest(memory=request):
+                shard = {**self.SHARDS[0], "mem": request, "seeds": 12}
+                rows = A.miri_matrix([(shard, "selected base definition")])["include"]
+                self.assertEqual([row["bazel_mem"] for row in rows], [expected, expected])
+                self.assertEqual(rows[0]["mem"], request)
+        self.assertEqual(gitea_bazel_options({"mem": "2G"}), [
+            "--local_resources=memory=2867", "--test_timeout=360",
+        ])
+        self.assertEqual(gitea_bazel_options({"bazel_mem": "6144M"})[0], "--local_resources=memory=4300")
 
     def test_every_reason_is_given(self):
         for f in [["euhedral-core/src/a.rs"], ["Cargo.lock"], ["scripts/ci/miri-toolchain"], [".github/workflows/ci.yml"]]:

@@ -68,7 +68,7 @@ Outputs (stdout as `key=value`, and to --github-output):
   miri         `true` if any Miri shard runs
   miri_matrix  a `{"include": [...]}` matrix of the Miri shards (scripts/ci/miri-shards.json) that run; each entry has
                the job's name, its commands (newline-joined), its seeds (how many), its seed range, the MIRIFLAGS it runs
-               with, the cores (`cpu`) and memory (`mem`) it asks for, and why it runs. A shard with more seeds than
+               with, the cores (`cpu`), shard memory (`mem`), Bazel lease memory (`bazel_mem`), and why it runs. A shard with more seeds than
                SEEDS_PER_JOB becomes several jobs, each with a part of the range.
   miri_reasons the same reasons on one line (`name: why | name: why`)
   reason       one line saying why the workspace jobs run
@@ -692,6 +692,8 @@ SEEDS_PER_JOB = 8
 # The memory a Miri job asks for when its shard does not say (`"mem"`): the peak of a job measured at 0.5 GB and of
 # eight seeds at 1 GB, with a margin.
 MIRI_MEM = "2G"
+# A cold Bazel sysroot build peaks at 2.98 GiB, including the Bazel server.
+MIRI_BAZEL_MIN_MEM_MIB = 4096
 # Leaks are ignored: the lock-free sources park frames on purpose. (Running the tests one at a time made no difference
 # to the time: Miri interleaves a process's threads on one core either way.)
 MIRIFLAGS = "-Zmiri-ignore-leaks"
@@ -704,11 +706,17 @@ def seed_ranges(seeds):
     return [(lo, min(lo + size, seeds)) for lo in range(0, seeds, size)]
 
 
+def miri_memory_mib(size):
+    return int(size[:-1]) * (1024 if size.endswith("G") else 1)
+
+
 def miri_matrix(selection):
     """The matrix for the Miri jobs: one entry per selected (shard, why) and seed range."""
     include = []
     for s, why in selection:
         ranges = seed_ranges(s["seeds"])
+        memory = s.get("mem", MIRI_MEM)
+        bazel_memory = max(MIRI_BAZEL_MIN_MEM_MIB, miri_memory_mib(memory))
         for lo, hi in ranges:
             include.append({
                 "name": s["name"] if len(ranges) == 1 else f"{s['name']} (seeds {lo}..{hi})",
@@ -716,7 +724,8 @@ def miri_matrix(selection):
                 "seed_range": f"{lo}..{hi}",
                 "miriflags": f"-Zmiri-many-seeds={lo}..{hi} {MIRIFLAGS}",
                 "cpu": hi - lo,
-                "mem": s.get("mem", MIRI_MEM),
+                "mem": memory,
+                "bazel_mem": f"{bazel_memory}M",
                 "commands": "\n".join(s["commands"]),
                 "reason": why,
             })
