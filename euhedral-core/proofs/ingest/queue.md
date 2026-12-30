@@ -19,9 +19,10 @@ dispatch histories, weak-memory views and the producer's reservation budget.
   in order, carrying the remaining budget forward. The receipt records each
   FIFO prefix, the callback results and any retained stop item. A stop ends
   that visit. A scan with credit left visits every partition. A discard uses
-  the maximum budget without a stop predicate.
-- A delivery preserves the active claim. Given an entry guard, releasing a
-  drain leaves exactly the held count and empties the guard. The claim
+  the maximum budget and a predicate that always returns false.
+- A delivery preserves the active claim. Before each callback, the counted
+  drain transfers one entry from the selected partition to the guard.
+  Releasing a drain leaves exactly the held count and empties the guard. The claim
   returns the same consumer state with a release followed by a sequentially
   consistent fence.
 - Graceful finish tries to close after an empty delivery. Exhaustion also
@@ -66,8 +67,9 @@ without assuming their receipts refer to the same write.
 - Cancellation uses only exchanges. Each exchange forwards the preceding
   view. A discard taking a signal at or beyond a late publisher's exchange
   carries that publication into its first partition visit, even through
-  intervening exchanges. Removal of that particular item
-  requires a separate argument.
+  intervening exchanges. The client follows a random offer into its
+  selected partition on a fresh queue. If the discard has budget left,
+  its batch for that partition begins with the same item.
 
 After releasing a claim the holder fences, runs the supplied release
 callback and checks the signal again. A positive recheck retries the
@@ -111,6 +113,10 @@ cannot advance the cursor. No producer return is needed.
 The [clients](../../tests/unit/ingest/queue/admission.rs) cover
 renewal between successful offers and redemption after polling a funded
 pointer. A held entry rules out an empty close until it is released.
+The two-offer client takes a claim, presents both publication receipts and
+checks that a drain delivers both items in FIFO order. The guard then
+holds two entries. Request settlement leaves both and debits two units of
+demand. Pull settlement leaves both before releasing the claim.
 
 ## Native boundaries
 
@@ -130,7 +136,8 @@ claim retries, pending requests, clearing and notification of a publisher
 racing cancellation. The proofs do not guarantee progress or rule out a
 lost wakeup across these loops.
 
-A single authenticated removal can redeem its entry. The drain callback
-proof still takes an entry guard as input. Connecting each batch callback
-to its removal receipt, initial batch acceptance and global equality
-between the count and all outstanding items remain open. The [core proof boundaries](../../PROOFS.md) apply throughout.
+A counted drain requires a matching cursor for each funded partition.
+The final destructor uses an ordinary scan once exclusive ownership makes
+further count observations impossible. Initial batch acceptance and a
+global equality between the count and all outstanding items remain open.
+The [core proof boundaries](../../PROOFS.md) apply throughout.
