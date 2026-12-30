@@ -2098,7 +2098,8 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             self.config.0.size_geometry();
             let tracked (_, enrollment) = self.borrow_mc_lock_parts();
         }
-        // Head first, so a later tail sample includes prior reservations.
+        // Read head first. In single-producer mode, tail can still lag behind head.
+        // The size calculation reports zero for a lag within the publication window.
         let head = {
             proof_with! {
                 Ghost(mode), Tracked(spsc_inv), Tracked(mp_inv), Tracked(bmp_inv),

@@ -21,6 +21,8 @@ import json
 import os
 import re
 import shlex
+import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -1161,16 +1163,123 @@ class Gitea(unittest.TestCase):
             self.assertIn("--release", verify[0])
             self.assertIn("-p euhedral-data-structures", verify[0])
             # A run that only compiles exits 0: the step also fails unless the output shows each crate verified.
-            self.assertIn("set -o pipefail", verify[0])
+            self.assertIn("scripts/verus/measure_step.py release /usr/bin/bash -eo pipefail -s", verify[0])
             self.assertIn("scripts/verus/check_verified.py", verify[0])
             self.assertIn("scripts/verus/route_vir.py", verify[0])
             self.assertIn(
-                '/usr/bin/python3 -I scripts/verus/vir_trust.py "$RUNNER_TEMP/verus-out/vir"',
+                '/usr/bin/python3 -I scripts/verus/measure_step.py post-verify '
+                '/usr/bin/python3 -I scripts/verus/post_checks.py "$RUNNER_TEMP/verus-out/vir"',
                 [s.get("run") for s in steps(doc, "verus")],
             )
+            count_check = [line for line in verify[0].splitlines() if "scripts/verus/check_verified.py" in line]
+            self.assertEqual(len(count_check), 1)
             for crate in ("vstd", "euhedral-weak-memory", "euhedral-data-structures"):
-                self.assertIn(crate, verify[0].splitlines()[-1])
+                self.assertIn(crate, count_check[0])
             self.assertIn("verus", doc["jobs"]["ci-ok"]["needs"])
+
+    def test_measured_release_requires_a_successful_verifier_and_proof_counts(self):
+        proof_counts = "".join(
+            f"Checking {crate} v0.1.0\nverification results:: 1 verified, 0 errors\n"
+            for crate in ("vstd", "euhedral-weak-memory", "euhedral-data-structures")
+        )
+        cases = (
+            ("no counts", "", 0, False, 1),
+            ("verifier fails", proof_counts, 42, False, 42),
+            ("tee fails", proof_counts, 0, True, 73),
+            ("verified", proof_counts, 0, False, 0),
+        )
+        for doc in (GITEA, GITHUB):
+            verify, = [s["run"] for s in steps(doc, "verus") if "cargo-verus verus verify" in s.get("run", "")]
+            for name, output, verifier_status, fail_tee, expected in cases:
+                with self.subTest(name=name), tempfile.TemporaryDirectory() as directory:
+                    bin_dir = os.path.join(directory, "bin")
+                    os.mkdir(bin_dir)
+                    commands = {
+                        "cargo": "exit 0",
+                        "cargo-verus": (
+                            'if [ "${CARGO_PROFILE_RELEASE_BUILD_OVERRIDE_OPT_LEVEL:-}" != 1 ]; then\n'
+                            "  echo missing-release-build-override >&2\n"
+                            "  exit 74\n"
+                            "fi\n"
+                            f"cat >/dev/null\nprintf %s {shlex.quote(output)}\nexit {verifier_status}"
+                        ),
+                    }
+                    if fail_tee:
+                        commands["tee"] = "cat >/dev/null\nexit 73"
+                    for command, script in commands.items():
+                        executable = os.path.join(bin_dir, command)
+                        with open(executable, "w") as f:
+                            f.write(f"#!/usr/bin/bash\n{script}\n")
+                        os.chmod(executable, 0o700)
+                    result = subprocess.run(
+                        ["/usr/bin/bash", "-eo", "pipefail", "-c", verify],
+                        cwd=ROOT,
+                        env={"PATH": bin_dir + os.pathsep + os.defpath, "RUNNER_TEMP": directory},
+                        capture_output=True,
+                        text=True,
+                    )
+                    self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
+                    self.assertIn(f"status={expected}", result.stderr)
+                    if name == "no counts":
+                        self.assertIn("check_verified: 0 verification results lines", result.stderr)
+                    if name == "verified":
+                        self.assertIn("check_verified: vstd (1, 0)", result.stdout)
+
+    def test_verus_post_checks_overlap_and_report_in_order(self):
+        for doc in (GITEA, GITHUB):
+            command, = [s["run"] for s in steps(doc, "verus") if "scripts/verus/post_checks.py" in s.get("run", "")]
+            for audit_status, probe_status in ((0, 0), (42, 0), (0, 73), (42, 73)):
+                with self.subTest(audit=audit_status, probes=probe_status), tempfile.TemporaryDirectory() as directory:
+                    scripts = os.path.join(directory, "scripts", "verus")
+                    os.makedirs(scripts)
+                    for name in ("measure_step.py", "post_checks.py"):
+                        shutil.copy(os.path.join(ROOT, "scripts", "verus", name), scripts)
+                    gate = os.path.join(directory, "probe_started")
+                    done = os.path.join(directory, "probe_done")
+                    os.mkfifo(gate)
+                    with open(os.path.join(scripts, "vir_trust.py"), "w") as f:
+                        f.write(
+                            "import sys\n"
+                            f"assert sys.argv[1:] == [{os.path.join(directory, 'verus-out', 'vir')!r}]\n"
+                            f"with open({gate!r}) as channel:\n"
+                            "    assert channel.read() == 'started'\n"
+                            "print('audit completed')\n"
+                            f"sys.exit({audit_status})\n"
+                        )
+                    with open(os.path.join(scripts, "probes.py"), "w") as f:
+                        f.write(
+                            "import os, pathlib, sys\n"
+                            f"with open({gate!r}, 'w') as channel:\n"
+                            "    channel.write('started')\n"
+                            "jobs = str(max(1, min(7, len(os.sched_getaffinity(0)) - 1)))\n"
+                            "assert sys.argv[1:] == ['--jobs', jobs], sys.argv[1:]\n"
+                            "assert os.environ['CARGO_BUILD_JOBS'] == jobs\n"
+                            f"pathlib.Path({done!r}).touch()\n"
+                            "print('probes completed')\n"
+                            f"sys.exit({probe_status})\n"
+                        )
+                    with subprocess.Popen(
+                        ["/usr/bin/bash", "-eo", "pipefail", "-c", command],
+                        cwd=directory,
+                        env=os.environ | {"RUNNER_TEMP": directory},
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        text=True,
+                        start_new_session=True,
+                    ) as job:
+                        try:
+                            stdout, stderr = job.communicate(timeout=10)
+                        except subprocess.TimeoutExpired:
+                            os.killpg(job.pid, signal.SIGKILL)
+                            job.wait()
+                            self.fail("the probes never signaled that they started concurrently with the audit")
+                    expected = ["audit completed"] if audit_status else ["audit completed", "probes completed"]
+                    self.assertEqual(job.returncode, audit_status or probe_status, stdout + stderr)
+                    self.assertTrue(os.path.exists(done), stdout + stderr)
+                    self.assertEqual([line for line in stdout.splitlines() if not line.startswith("verus-metrics ")], expected)
+                    self.assertIn("verus-metrics step=vir-trust", stderr)
+                    self.assertIn("verus-metrics step=post-verify", stderr)
+                    self.assertEqual("verus-metrics step=probes" in stdout, not audit_status)
 
     def test_every_verus_run_checks_the_release_build(self):
         # The verification and probe suites build the release code that ships.
@@ -1193,8 +1302,6 @@ class Gitea(unittest.TestCase):
         for suite, args in probes.SUITES:
             self.assertEqual(args, ["focus", "--locked", "--release", "--features", "verus", "--", "--no-cheating"])
             self.assertEqual(probes.verus_tables((suite / "Cargo.toml").read_text()), {"package": {"verify": True}})
-        for doc in (GITEA, GITHUB):
-            self.assertIn("/usr/bin/python3 -I scripts/verus/probes.py", [s.get("run") for s in steps(doc, "verus")])
 
     def test_the_windows_bazel_job_is_needed_by_ci_ok(self):
         self.assertNotIn("windows-workspace", GITEA["jobs"])

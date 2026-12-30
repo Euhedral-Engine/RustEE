@@ -41,14 +41,15 @@ use std::fmt;
 use std::io;
 use std::mem::forget;
 use std::net::SocketAddr;
-use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 use euhedral_core::control_plane::ControlPlaneLattice;
 use euhedral_core::frames::{Failure, Frame, FrameBox, FrameHeader, TypedFrame};
-use euhedral_core::generics::{AlreadyAttached, KeyPacing, LatticeReceiver, LatticeSource};
+use euhedral_core::generics::{
+    AlreadyAttached, KeyPacing, LatticeReceiver, LatticeSource, contain_completion_panic,
+};
 use euhedral_core::ingest::DeadLetterHandle;
 use euhedral_data_structures::pool::MAX_CAPACITY as MAX_POOL_CAPACITY;
 use euhedral_data_structures::queues::queue_utils::MAX_SIZE as MAX_QUEUE_SIZE;
@@ -1479,13 +1480,12 @@ impl Buf {
 }
 
 fn catch_continuation(f: impl FnOnce() -> FrameBox) -> FrameBox {
-    match catch_unwind(AssertUnwindSafe(f)) {
-        Ok(frame) => frame,
-        Err(_) => {
-            LOST.with(|lost| lost.set(lost.get() + 1));
-            FrameBox::new(FrameHeader::new(0), Lost)
-        }
-    }
+    let mut frame = None;
+    contain_completion_panic(|| frame = Some(f()));
+    frame.unwrap_or_else(|| {
+        LOST.with(|lost| lost.set(lost.get() + 1));
+        FrameBox::new(FrameHeader::new(0), Lost)
+    })
 }
 
 /// The continuation's frame for an ended operation, the part the engines share. `fills` says the

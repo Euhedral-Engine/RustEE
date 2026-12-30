@@ -2,10 +2,13 @@ use super::*;
 use crate::config::CloneConfig;
 use crate::frames::testing::outcome_of;
 use crate::frames::{Frame, FrameBox, FrameHeader, PipelineFrame, Status, TypedFrame};
-use crate::generics::{CloneableObject, FrameSink, LatticeReceiver, LatticeSource};
+use crate::generics::{
+    CloneableObject, FrameSink, LatticeReceiver, LatticeSource, contain_completion_panic,
+};
 use euhedral_hardware_utils::affinity::{self, PinnedThreadExecutor};
 use euhedral_hardware_utils::util::CpuSet;
 use std::collections::VecDeque;
+use std::panic::panic_any;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -74,6 +77,9 @@ impl Frame for Scripted {
 
     fn do_finally_with_error(frame: TypedFrame<Self>, error: FrameError) {
         frame.record(format!("finally with error: {error}"));
+        if frame.panic_in_finalizer {
+            panic!("error finalizer panic");
+        }
     }
 }
 
@@ -249,11 +255,23 @@ fn a_panicking_frame_finishes_with_the_panic_as_its_error() {
 fn a_panicking_finalizer_does_not_escape_the_executor() {
     let log = log();
     let executor = DefaultExecutor::new();
-    let mut frame = Scripted::new(Behaviour::Succeed, &log);
-    frame.panic_in_finalizer = true;
-    executor.run(frame.into_box());
+    for behaviour in [Behaviour::Succeed, Behaviour::Fail] {
+        let mut frame = Scripted::new(behaviour, &log);
+        frame.panic_in_finalizer = true;
+        executor.run(frame.into_box());
+    }
     executor.run(Scripted::new(Behaviour::Succeed, &log).into_box());
-    assert_eq!(events(&log), ["execute", "finally", "execute", "finally"]);
+    assert_eq!(
+        events(&log),
+        [
+            "execute",
+            "finally",
+            "execute",
+            "finally with error: frame failed: scripted failure",
+            "execute",
+            "finally",
+        ]
+    );
 }
 
 #[test]
@@ -488,4 +506,52 @@ fn run_batch_recovers_when_both_execute_and_error_finalizer_panic() {
             "finally",
         ]
     );
+}
+
+#[test]
+fn batch_and_completion_recover_when_panic_payload_drop_panics() {
+    struct SecondaryPayload;
+
+    impl Drop for SecondaryPayload {
+        fn drop(&mut self) {
+            panic!("secondary panic payload was dropped");
+        }
+    }
+
+    struct Payload(Arc<AtomicUsize>);
+
+    impl Drop for Payload {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            panic_any(SecondaryPayload);
+        }
+    }
+
+    struct PanickingFinalizer(Arc<AtomicUsize>);
+
+    impl Frame for PanickingFinalizer {
+        fn execute(&mut self, _header: &mut FrameHeader) -> Result<(), FrameError> {
+            Ok(())
+        }
+
+        fn do_finally(frame: TypedFrame<Self>) {
+            panic_any(Payload(frame.0.clone()));
+        }
+    }
+
+    let dropped = Arc::new(AtomicUsize::new(0));
+    contain_completion_panic(|| {
+        panic_any(Payload(dropped.clone()));
+    });
+    assert_eq!(dropped.load(Ordering::Relaxed), 1);
+
+    let log = log();
+    let mut batch = vec![
+        FrameBox::new(FrameHeader::new(1), PanickingFinalizer(dropped.clone())),
+        Scripted::new(Behaviour::Succeed, &log).into_box(),
+    ];
+    DefaultExecutor::new().run_batch(&mut batch);
+    assert_eq!(dropped.load(Ordering::Relaxed), 2);
+    assert!(batch.is_empty());
+    assert_eq!(events(&log), ["execute", "finally"]);
 }
