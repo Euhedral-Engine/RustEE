@@ -1,6 +1,7 @@
 use super::*;
 use crate::frames::OnceFrame;
 use crate::frames::testing::{InnerCounts, Recording, TrackedInner, run};
+use crate::impls::DefaultExecutor;
 use crate::impls::{FrameFactory, FrameManager};
 use std::collections::{LinkedList, VecDeque};
 use std::sync::Mutex;
@@ -18,11 +19,11 @@ fn runs_a_vec_deque_and_a_linked_list_in_order() {
     let deque: VecDeque<FrameBox> = (1..=2)
         .map(|id| Recording::new(id, &log).into_box())
         .collect();
-    CollectionFrame::new(9, deque, None).execute().unwrap();
+    DefaultExecutor::execute_typed(&mut CollectionFrame::new(9, deque, None)).unwrap();
     let list: LinkedList<FrameBox> = (3..=4)
         .map(|id| Recording::new(id, &log).into_box())
         .collect();
-    CollectionFrame::new(9, list, None).execute().unwrap();
+    DefaultExecutor::execute_typed(&mut CollectionFrame::new(9, list, None)).unwrap();
     assert_eq!(*log.lock().unwrap(), [1, 2, 3, 4]);
 }
 
@@ -38,7 +39,11 @@ fn skips_dead_members_and_stops_at_the_first_error() {
         Recording::new(4, &log).into_box(),
     ];
     let mut frame = CollectionFrame::new(9, batch, None);
-    assert!(!frame.execute().unwrap_err().is_cancelled());
+    assert!(
+        !DefaultExecutor::execute_typed(&mut frame)
+            .unwrap_err()
+            .is_cancelled()
+    );
     assert_eq!(*log.lock().unwrap(), [1, 3]);
 }
 
@@ -46,13 +51,13 @@ fn skips_dead_members_and_stops_at_the_first_error() {
 fn the_collection_can_be_refilled_in_place_or_replaced() {
     let log = log();
     let mut frame = CollectionFrame::new(9, Batch::new(), None);
-    frame.execute().unwrap();
+    DefaultExecutor::execute_typed(&mut frame).unwrap();
     frame.frames_mut().push(Recording::new(1, &log).into_box());
-    frame.execute().unwrap();
+    DefaultExecutor::execute_typed(&mut frame).unwrap();
     let old = frame.replace(vec![Recording::new(2, &log).into_box()]);
     assert_eq!(old.len(), 1);
     assert_eq!(frame.frames().len(), 1);
-    frame.execute().unwrap();
+    DefaultExecutor::execute_typed(&mut frame).unwrap();
     assert_eq!(*log.lock().unwrap(), [1, 2]);
 }
 

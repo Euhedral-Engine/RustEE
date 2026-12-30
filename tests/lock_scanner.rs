@@ -34,8 +34,10 @@ const LIFECYCLE: &str = "LIFECYCLE(";
 const JAVA_BACKOFF: &str = "JAVA-BACKOFF";
 const EXECUTOR_LIFECYCLE: &str = "EXECUTOR-LIFECYCLE";
 
-/// The only library files permitted to use `EXECUTOR-LIFECYCLE` on `clippy::disallowed_methods`:
-/// `AbstractExecutor`, `DefaultExecutor`, and the core `Frame`/`Stepper` trait implementations.
+#[path = "verus_trust/tokens.rs"]
+mod tokens;
+
+/// Executors and the internal frame dispatch they drive.
 const EXECUTOR_LIFECYCLE_FILES: &[&str] = &[
     "euhedral-core/src/generics/executor.rs",
     "euhedral-core/src/impls/default_executor.rs",
@@ -65,17 +67,20 @@ fn is_test_code(path: &Path) -> bool {
     matches!(name, Some("tests.rs" | "tests"))
 }
 
-fn collect(dir: &Path, found: &mut Vec<PathBuf>) {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return;
+fn collect(dir: &Path, found: &mut Vec<PathBuf>, include_tests: bool) {
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return,
+        Err(err) => panic!("cannot read {}: {err}", dir.display()),
     };
-    for entry in entries.flatten() {
+    for entry in entries {
+        let entry = entry.expect("a readable source directory entry");
         let path = entry.path();
-        if is_test_code(&path) {
+        if !include_tests && is_test_code(&path) {
             continue;
         }
         if path.is_dir() {
-            collect(&path, found);
+            collect(&path, found, include_tests);
         } else if path.extension().is_some_and(|extension| extension == "rs") {
             found.push(path);
         }
@@ -299,7 +304,7 @@ fn sources() -> Vec<(String, String)> {
     crates.sort();
     let mut files = Vec::new();
     for src in &crates {
-        collect(src, &mut files);
+        collect(src, &mut files, false);
     }
     let texts: Vec<(PathBuf, String)> = files
         .into_iter()
@@ -790,6 +795,7 @@ fn executor_lifecycle_allow_is_scoped_to_methods_and_allowlisted_files() {
         );
     }
     for rejected in [
+        "euhedral-core/tests/unit/frames.rs",
         "euhedral-core/src/frames/callback.rs",
         "euhedral-core/src/frames/once.rs",
         "euhedral-core/src/ingest/queue.rs",
@@ -905,12 +911,8 @@ fn the_audit_names_findings_by_row() {
     assert!(!is_a_finding(audit, ""));
 }
 
-// The frame lifecycle ban. No code in the workspace calls `execute`, `do_finally`, `do_finally_with_error` or
-// `recycle` on `Frame`, `FrameBox` or `TypedFrame`, calls `Stepper` step methods, or returns a frame to a frame
-// pool by hand outside `AbstractExecutor`, its implementations, and internal `Frame`/`Stepper` trait
-// implementations in `euhedral-core`. Clippy reads only the first `clippy.toml` found walking up from a crate and
-// does not merge, so every file a crate resolves to (including `euhedral-core`) must carry the ban.
-
+// Clippy resolves methods by type. The token scan also covers test fixtures with
+// blocking-method allowances, uncompiled branches and function item references.
 const LIFECYCLE_TYPES: [&str; 3] = ["Frame", "FrameBox", "TypedFrame"];
 const LIFECYCLE_METHODS: [&str; 4] = ["execute", "do_finally", "do_finally_with_error", "recycle"];
 /// The step methods of `Stepper`, which only the lattice calls through `StepFrame`.
@@ -1266,4 +1268,253 @@ fn the_clippy_check_finds_a_dropped_path_in_any_crate() {
     // Even euhedral-core cannot ship a clippy.toml that omits the lifecycle ban.
     let unbanned_core = [member("euhedral-core", Some(&without_ban))];
     assert_eq!(clippy_problems(&root, &unbanned_core).len(), 22);
+}
+
+const TEST_EXECUTOR: &str = "euhedral-core/tests/unit/impls/default_executor.rs";
+
+/// Frame dispatch inside an executor, or forwarding of an already dispatched frame.
+fn owns_dispatch(path: &str, signature: &[&str]) -> bool {
+    if signature.contains(&"impl")
+        && (signature
+            .windows(2)
+            .any(|pair| pair == ["AbstractExecutor", "for"])
+            || path == TEST_EXECUTOR && signature.ends_with(&["impl", "DefaultExecutor"]))
+    {
+        return true;
+    }
+    let Some(name) = signature
+        .windows(2)
+        .find(|pair| pair[0] == "fn")
+        .map(|pair| pair[1])
+    else {
+        return false;
+    };
+    match path {
+        "euhedral-core/src/generics/executor.rs" => matches!(
+            name,
+            "run"
+                | "run_batch"
+                | "finalize_dead"
+                | "finish_error"
+                | "finish_error_unchecked"
+                | "finish_panic"
+        ),
+        "euhedral-core/src/frames/mod.rs" => {
+            LIFECYCLE_METHODS.contains(&name)
+                || matches!(
+                    name,
+                    "execute_erased"
+                        | "do_finally_erased"
+                        | "do_finally_with_error_erased"
+                        | "recycle_erased"
+                        | "execute_all"
+                )
+        }
+        "euhedral-core/src/frames/step.rs" => name == "finish",
+        _ => false,
+    }
+}
+
+/// The private helper is imported only by the two batches, which borrow their members.
+fn batch_dispatch(path: &str, before: &[&str], after: &[&str], scopes: &[&[&str]]) -> bool {
+    let batch = match path {
+        "euhedral-core/src/frames/mod.rs" => return before.ends_with(&["fn"]) && scopes.is_empty(),
+        "euhedral-core/src/frames/array.rs" => "ArrayFrame",
+        "euhedral-core/src/frames/collection.rs" => "CollectionFrame",
+        _ => return false,
+    };
+    match scopes {
+        [import] => import.ends_with(&["use", "super", "::"]) && !after.starts_with(&["as"]),
+        [implementation, method] => {
+            implementation
+                .windows(3)
+                .any(|w| w == ["Frame", "for", batch])
+                && method.windows(2).any(|w| w == ["fn", "execute"])
+                && after.starts_with(&["("])
+        }
+        _ => false,
+    }
+}
+
+/// Both frame handles execute without arguments. The body takes a header.
+/// Leave other argument-bearing calls to Clippy, which resolves the receiver type.
+fn other_operation(path: &str, before: &[&str], method: &str, after: &[&str]) -> bool {
+    match (before, method, after) {
+        ([.., "."], "recycle", ["(", arg, ..]) => {
+            *arg != ")" || path.starts_with("euhedral-data-structures/tests/")
+        }
+        ([.., "."], "execute", ["(", args @ ..]) => !matches!(
+            args,
+            [")", ..] | ["&", "mut", "header" | "FrameHeader", ..] | ["header", ..]
+        ),
+        ([.., "AbstractExecutor", "::"], "execute", _) => true,
+        ([.., "dispatch", "::"], "execute", _) => path == "euhedral-core/src/ingest/dead_letter.rs",
+        ([.., "BufferPool", "::"], "recycle", _) => path == "euhedral-net/tests/unit/piece.rs",
+        ([.., "PoolRecycler" | "SharedPool", "::"], "recycle", _) => matches!(
+            path,
+            "euhedral-graph/src/sequencer.rs" | "euhedral-graph/src/stage_graph.rs"
+        ),
+        _ => false,
+    }
+}
+
+fn lifecycle_calls(path: &str, text: &str) -> Vec<String> {
+    if !LIFECYCLE_METHODS.iter().any(|method| text.contains(method)) {
+        return Vec::new();
+    }
+    let tokens = tokens::tokens(text);
+    let words: Vec<_> = tokens.iter().map(|token| token.text.as_str()).collect();
+    let mut violations = Vec::new();
+    let mut start = 0;
+    let mut scopes = Vec::new();
+    for (i, &word) in words.iter().enumerate() {
+        let mut before = &words[..i];
+        match word {
+            "{" => {
+                scopes.push(&words[start..i]);
+                start = i + 1;
+            }
+            "}" => {
+                scopes.pop();
+                start = i + 1;
+            }
+            ";" => start = i + 1,
+            _ => {}
+        }
+        if word != "execute_all" && !LIFECYCLE_METHODS.contains(&word) {
+            continue;
+        }
+        if let Some(prefix) = before.strip_suffix(&["r", "#"]) {
+            before = prefix;
+        }
+        let after = &words[i + 1..];
+        if word == "execute_all" {
+            if (path.starts_with("euhedral-core/src/frames/")
+                || path.starts_with("euhedral-core/tests/unit/frames"))
+                && !before.ends_with(&["."])
+                && !batch_dispatch(path, before, after, &scopes)
+            {
+                violations.push(format!(
+                    "{path}:{}: only batches dispatch member frames",
+                    tokens[i].line
+                ));
+            }
+            continue;
+        }
+        if scopes
+            .iter()
+            .any(|signature| owns_dispatch(path, signature))
+        {
+            continue;
+        }
+        let associated = before.ends_with(&["::"]);
+        let method = before.ends_with(&["."]) && matches!(after.first(), Some(&"(" | &"::"));
+        if (associated || method) && !other_operation(path, before, word, after) {
+            violations.push(format!(
+                "{path}:{}: dispatch {word} through an executor",
+                tokens[i].line
+            ));
+        }
+    }
+    violations
+}
+
+#[test]
+fn only_executors_drive_frame_lifecycles_including_in_tests() {
+    let root = workspace();
+    let members = parse_members(&fs::read_to_string(root.join("Cargo.toml")).unwrap()).unwrap();
+    let mut files = Vec::new();
+    for member in members {
+        let dir = root.join(member);
+        for tree in ["src", "tests", "examples", "benches"] {
+            collect(&dir.join(tree), &mut files, true);
+        }
+        let build = dir.join("build.rs");
+        if build.is_file() {
+            files.push(build);
+        }
+    }
+    let mut found = Vec::new();
+    for file in files {
+        let path = file
+            .strip_prefix(&root)
+            .unwrap()
+            .to_string_lossy()
+            .replace('\\', "/");
+        let text = fs::read_to_string(&file).unwrap();
+        found.extend(lifecycle_calls(&path, &text));
+    }
+    assert!(found.is_empty(), "{}", found.join("\n"));
+}
+
+#[test]
+fn the_lifecycle_scan_rejects_nested_calls_and_method_aliases() {
+    for path in [
+        "euhedral-core/src/frames/mod.rs",
+        "euhedral-core/src/frames/step.rs",
+        "euhedral-core/src/generics/executor.rs",
+        "euhedral-core/src/impls/default_executor.rs",
+        TEST_EXECUTOR,
+        "euhedral-graph/tests/work_pool.rs",
+    ] {
+        for call in [
+            "run(|| self.inner /* comment */ .\n execute());",
+            "type Alias = TypedFrame<Job>; let finish = Alias::do_finally; finish(job);",
+            "let fail = <Job as Frame>::do_finally_with_error;",
+            "Self::recycle(frame);",
+            "frame.r#recycle();",
+            "FrameBox::execute(&mut f);",
+            "type dispatch = FrameBox; let alias = dispatch::execute;",
+            "job.execute(&mut header);",
+            "let _ = items.map(TypedFrame::<F>::do_finally);",
+        ] {
+            let source = format!("#[cfg(test)] fn check() {{ {call} }}");
+            assert_eq!(lifecycle_calls(path, &source).len(), 1, "{path}: {call}");
+        }
+    }
+    let executor =
+        "impl AbstractExecutor for Worker { fn execute(&self, f: &mut FrameBox) { f.execute(); } }";
+    assert!(lifecycle_calls("x.rs", executor).is_empty());
+    let source = "impl DefaultExecutor { fn finish(f: FrameBox) { f.do_finally(); } } fn test() { f.do_finally(); }";
+    assert_eq!(lifecycle_calls(TEST_EXECUTOR, source).len(), 1);
+    assert!(
+        lifecycle_calls(
+            "x.rs",
+            "manager.recycle(frame); pool.execute(|| {}); // f.execute()"
+        )
+        .is_empty()
+    );
+}
+
+#[test]
+fn executor_calls_and_unrelated_work_are_accepted() {
+    for source in [
+        "let exec = DefaultExecutor::new(); exec.execute(&mut frame);",
+        "DefaultExecutor::on_cpu(0).execute(&mut frame);",
+        "fn run<E: AbstractExecutor>(exec: &E, frame: &mut FrameBox) { exec.execute(frame); }",
+        "pool.execute(task); renderer.execute(&mut command);",
+    ] {
+        assert!(
+            lifecycle_calls("euhedral-core/tests/public_api.rs", source).is_empty(),
+            "{source}"
+        );
+    }
+}
+
+#[test]
+fn only_the_two_batch_implementations_dispatch_members_inline() {
+    for path in [
+        "euhedral-core/src/frames/mod.rs",
+        "euhedral-core/src/frames/array.rs",
+        "euhedral-core/tests/unit/frames.rs",
+    ] {
+        for source in [
+            "fn check() { super::execute_all([&mut frame]); }",
+            "fn check() { let run = execute_all; run([&mut frame]); }",
+            "impl Frame for Third { fn execute(&mut self) { execute_all(&mut self.frames); } }",
+            "use super::execute_all as run;",
+        ] {
+            assert_eq!(lifecycle_calls(path, source).len(), 1, "{path}: {source}");
+        }
+    }
 }

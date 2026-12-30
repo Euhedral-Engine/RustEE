@@ -3,6 +3,8 @@ use crate::flow_control::RoutingPolicy;
 use crate::frames::PlacementMark;
 use crate::frames::testing::{outcome_of, run};
 use crate::frames::{Frame, FrameBox};
+use crate::generics::AbstractExecutor;
+use crate::impls::DefaultExecutor;
 use crate::ingest::pipeline_runner::reusable_slot;
 use euhedral_data_structures::pool::SinglePool;
 use euhedral_hardware_utils::topology::CpuInfo;
@@ -86,9 +88,7 @@ fn execute_pipeline(root: impl Into<FrameBox>, sink: &TestSink) -> Vec<Step> {
 }
 
 fn execute(frame: impl Into<FrameBox>) {
-    let mut frame = frame.into();
-    let _ = frame.execute();
-    frame.do_finally();
+    run(frame.into());
 }
 
 fn results<T>() -> Arc<Mutex<Vec<T>>> {
@@ -272,7 +272,7 @@ fn one_builder_composes_independent_pools() {
     assert!(second.is_alive());
     assert!(!second_switch.load(Ordering::Acquire));
 
-    first.do_finally();
+    run(first.into_box());
     assert_eq!(first_manager.recycle_queue_size(), 1);
     assert_eq!(second_manager.recycle_queue_size(), 0);
 
@@ -320,7 +320,7 @@ fn killing_a_later_stage_ends_the_chain_without_advancing() {
     execute(root);
     let mut intermediate = sink.poll().unwrap();
     intermediate.kill();
-    intermediate.do_finally();
+    run(intermediate);
 
     assert!(kill_switch.load(Ordering::Acquire));
     assert_eq!(sink.len(), 0);
@@ -342,9 +342,9 @@ fn a_failing_stage_ends_the_chain_as_failed() {
 
     execute(root);
     let mut failing = sink.poll().unwrap();
-    let error = failing.execute().unwrap_err();
+    let error = DefaultExecutor::new().execute(&mut failing).unwrap_err();
     assert_eq!(error.to_string(), "frame failed: failed stage");
-    failing.do_finally_with_error(error);
+    DefaultExecutor::fail_box(failing, error);
 
     assert_eq!(manager.recycle_queue_size(), 1);
     assert_eq!(sink.len(), 0);
@@ -642,10 +642,10 @@ fn a_closed_sink_fails_the_chain_and_returns_it() {
         .compose_fanned_out(sink.clone(), |_| {}, switch());
     let mut root = manager.get_or_create(1);
     let outcome = outcome_of(&mut root);
-    root.execute().unwrap();
+    DefaultExecutor::execute_typed(&mut root).unwrap();
     sink.close();
 
-    root.do_finally();
+    DefaultExecutor::finish_typed(root);
     assert_eq!(manager.recycle_queue_size(), 1);
     let outcome = outcome.take().unwrap();
     assert_eq!(outcome.status(), Status::Failed);
@@ -668,9 +668,7 @@ fn a_kill_that_wins_against_scheduling_reports_cancelled() {
         .compose_fanned_out(sink, |_| {}, kill_switch);
     let mut root = manager.get_or_create(1);
     let outcome = outcome_of(&mut root);
-    root.execute().unwrap();
-
-    root.do_finally();
+    run(root.into_box());
     assert_eq!(status(&outcome), Some(Status::Cancelled));
     assert_eq!(manager.recycle_queue_size(), 1);
 }
@@ -697,18 +695,18 @@ fn every_ending_clears_every_payload() {
             .filter_output(move |_| ending != "filter")
             .compose_fanned_out(sink.clone(), drop, switch());
         let mut root = manager.get_or_create(Tracked(drops.clone()));
-        root.execute().unwrap();
+        DefaultExecutor::execute_typed(&mut root).unwrap();
         match ending {
             "success" => {
-                root.do_finally();
+                DefaultExecutor::finish_typed(root);
                 execute(sink.poll().unwrap());
             }
-            "failure" => root.do_finally_with_error(FrameError::failed("boom")),
+            "failure" => DefaultExecutor::fail_typed(root, FrameError::failed("boom")),
             "cancellation" => {
                 root.kill();
-                root.do_finally();
+                DefaultExecutor::finish_typed(root);
             }
-            _ => root.do_finally(),
+            _ => DefaultExecutor::finish_typed(root),
         }
 
         assert_eq!(drops.load(Ordering::Relaxed), 2, "ending by {ending}");
@@ -727,7 +725,7 @@ fn a_stage_without_input_fails() {
 
     let mut raw = manager.get().unwrap();
     assert!(
-        raw.execute()
+        DefaultExecutor::execute_typed(&mut raw)
             .unwrap_err()
             .to_string()
             .contains("without its input")
@@ -774,7 +772,7 @@ fn a_recycled_chain_publishes_cancelled_and_forgets_its_slot() {
         .compose_fanned_out(sink.clone(), |_| {}, switch());
     let mut root = manager.get_or_create(1);
     let outcome = outcome_of(&mut root);
-    root.recycle();
+    DefaultExecutor::recycle_typed(root);
     assert_eq!(status(&outcome), Some(Status::Cancelled));
 
     let reused = manager.get_or_create(2);
