@@ -11,10 +11,10 @@
     reason = "test fixtures lock their records and wait on a channel under a hang deadline"
 )]
 
-use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::panic::{AssertUnwindSafe, catch_unwind, panic_any};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 use euhedral_core::frames::{
@@ -2339,7 +2339,7 @@ fn work_source_drops_what_it_held_before_the_callback_when_the_receiver_panics()
 }
 
 struct CloseAndPanicSink {
-    source: std::sync::Weak<WorkSource<Job>>,
+    source: Weak<WorkSource<Job>>,
     seen: Mutex<Vec<u64>>,
     completes: AtomicU64,
 }
@@ -2352,7 +2352,7 @@ impl LatticeReceiver for CloseAndPanicSink {
     fn push(&self, frame: FrameBox) {
         lock(&self.seen).push(frame.header().id_hash());
         self.source.upgrade().unwrap().complete();
-        std::panic::panic_any(42_u64);
+        panic_any(42_u64);
     }
 
     fn on_complete(&self) {
@@ -2424,7 +2424,7 @@ fn work_source_finishes_close_when_pull_consumer_unwinds() {
             &mut |frame| {
                 pulled.push(frame.header().id_hash());
                 source.complete();
-                std::panic::panic_any(42_u64);
+                panic_any(42_u64);
             },
             &mut |_| false,
             3,
