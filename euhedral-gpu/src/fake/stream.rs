@@ -1,6 +1,7 @@
 //! Fake streams: a shared query side and a single-owner submitter.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use euhedral_graph::{FailureDomain, LaneControl, LaneId, Marker, QueueId, RetireSlot, Timeline};
@@ -18,6 +19,7 @@ pub struct FakeQueue {
     pub(crate) gpu: Arc<FakeGpu>,
     id: QueueId,
     name: String,
+    quiesce_count: AtomicU64,
     /// Global index of this stream's lane.
     global: usize,
     /// This lane's id in its pool, the first lane of the opening call and how many lanes it made: what a marker of
@@ -29,6 +31,12 @@ pub struct FakeQueue {
 }
 
 impl FakeQueue {
+    /// Counts calls to the owning stream's [`Stream::quiesce`].
+    /// Fake work still advances only when the device is stepped.
+    pub fn quiesce_count(&self) -> u64 {
+        self.quiesce_count.load(Ordering::Relaxed)
+    }
+
     /// Global index of this stream's lane.
     pub(crate) fn global(&self) -> usize {
         self.global
@@ -124,6 +132,7 @@ impl FakeStream {
             gpu: gpu.clone(),
             id,
             name: name.to_owned(),
+            quiesce_count: AtomicU64::new(0),
             global: base + index,
             lane,
             base,
@@ -259,6 +268,10 @@ impl Stream for FakeStream {
             hold: None,
             exclusive: std::cell::RefCell::new(None),
         })
+    }
+
+    fn quiesce(&mut self) {
+        self.queue.quiesce_count.fetch_add(1, Ordering::Relaxed);
     }
 
     fn mark(&mut self) -> Result<Marker, GpuError> {

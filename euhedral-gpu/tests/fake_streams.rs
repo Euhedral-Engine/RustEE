@@ -537,3 +537,23 @@ fn the_fake_module_records_the_arch_specific_option() {
     assert!(build(true).arch_specific());
     assert!(!build(false).arch_specific());
 }
+
+#[test]
+fn a_buffer_release_can_observe_quiesce_on_its_stream() {
+    let gpu = FakeGpu::new();
+    let (_pool, mut streams) = lanes(&gpu, &["owner", "other"]);
+    let owner = streams[0].shared();
+    let other = streams[1].shared();
+    let buffer = gpu.alloc(4);
+    let release = || {
+        assert_eq!(owner.quiesce_count(), 1);
+        assert_eq!(other.quiesce_count(), 0);
+        gpu.free(buffer);
+    };
+
+    assert_eq!(owner.quiesce_count(), 0);
+    Stream::quiesce(&mut streams[0]);
+    release();
+    Stream::quiesce(&mut streams[0]);
+    assert_eq!(owner.quiesce_count(), 2);
+}
