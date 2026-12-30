@@ -1,6 +1,7 @@
 // verus: proven
 pub(super) mod accounting;
 pub(super) mod handoff;
+pub(super) mod history;
 use euhedral_data_structures::atomics::CountMachine;
 use euhedral_data_structures::queues::{
     CompactPointer, Consumer, DispatchHistory, MpOfferReceipt, MpPublications, Multi,

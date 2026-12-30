@@ -54,23 +54,36 @@ the consumer. A successful claim returns an active guard for that cell.
 Taking a pending signal uses one sequentially consistent exchange. Each
 exchange acquires the preceding message and records both values.
 
+The [signal history](../../src/ingest/queue/verus/history.rs) retains
+snapshots from publishers and holders. An invariant ties each snapshot to
+the current history of that flag. This lets two callers compare timestamps
+without assuming their receipts refer to the same write.
+
+- A request publisher banks credit before posting. If the exchange takes
+  that post, the holder's demand load reads the bank update or a later
+  modification. A later debit can reduce demand. A store from a different
+  publisher can also replace the post.
+- Cancellation uses only exchanges. Each exchange forwards the preceding
+  view. A discard taking a signal at or beyond a late publisher's exchange
+  carries that publication into its first partition visit, even through
+  intervening exchanges. Removal of that particular item
+  requires a separate argument.
+
 After releasing a claim the holder fences, runs the supplied release
-callback and checks the signal again. The callback includes the request
-owner's lifecycle work where applicable. A positive recheck retries the
-claim. The [handoff lemmas](../../src/ingest/queue/verus/handoff.rs) give
-two conditional results about these events.
+callback and checks the signal again. A positive recheck retries the
+claim. A failed retry reads its source in the claim history. At that
+observation the cell is held or a later release has superseded this one.
+The [handoff proof](../../src/ingest/queue/verus/handoff.rs) connects the
+publisher and holder events in the request client. If a failed claim read
+precedes the holder's release in modification order, the recheck cannot
+predate the publication. A later reset may have taken the signal.
 
-- If a publisher's failed claim read precedes the holder's release in
-  modification order, that holder's recheck cannot predate the publication.
-  A later reset may already have taken the signal.
-- If the release is the final free state in a common claim history and
-  that history covers the retry, a positive recheck wins the claim.
-
-These results require the stated ordering or common history. The queue
-adapter does not yet construct such a history across every owner call.
-A cancellation publisher signals before notifying its owner. The owner's
-weak upgrade, claim attempt and any later retry are separate operations.
-The proof does not join that entire path through the dynamic owner.
+The clients check these orderings when the relevant timestamps match or
+are ordered as stated. They do not identify the final holder across every
+owner call. A cancellation publisher signals before notifying its owner.
+The owner's weak upgrade, claim attempt and any later retry are separate
+operations. The proof does not join that entire path through the dynamic
+owner.
 
 ## Native boundaries
 
