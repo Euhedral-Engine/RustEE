@@ -18,14 +18,16 @@ def measured(label, script, *arguments):
 
 
 def main(argv):
-    if len(argv) != 1:
-        raise SystemExit("usage: post_checks.py VIR_DIRECTORY")
+    if len(argv) != 2 or argv[1] not in {"weak", "structures", "core"}:
+        raise SystemExit("usage: post_checks.py VIR_DIRECTORY weak|structures|core")
+    audit = measured("vir-trust", "vir_trust.py", *argv)
+    if argv[1] != "weak":
+        return subprocess.run(audit).returncode
 
     # One of the eight job threads remains available for the audit.
     probe_jobs = str(max(1, min(7, len(os.sched_getaffinity(0)) - 1)))
     environment = os.environ | {"CARGO_BUILD_JOBS": probe_jobs}
     probes = measured("probes", "probes.py", "--jobs", probe_jobs)
-    audit = measured("vir-trust", "vir_trust.py", argv[0])
     with tempfile.TemporaryFile(dir=os.environ["RUNNER_TEMP"]) as output:
         with subprocess.Popen(probes, env=environment, stdout=output, stderr=subprocess.STDOUT) as probe:
             audit_status = subprocess.run(audit).returncode

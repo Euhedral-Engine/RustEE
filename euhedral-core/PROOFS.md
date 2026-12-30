@@ -16,8 +16,11 @@ prove the behavior of the native callbacks.
   completion intervened. A pull delivers at most one frame within demand.
   Delivery requires a negative stop result. A push requires positive demand
   and a receiver. Close claims the slot before notification and passes the
-  untaken frame, if any, to the release callback. Once the history records
-  closure, every subsequent update preserves it.
+  untaken frame, if any, to disposal. The first close has no earlier closed
+  event in the history. Later closes preserve closure and any recorded
+  arrival. When a holder owns the frame, receiver notification and release
+  may finish in either order. The second arrival fires the registered callback.
+  Tests check both orders, reentrancy and unwinding through disposal.
 - [Fixed batch](src/ingest/array/batch.rs). Given a positive maximum, the
   chunk size is the batch length clamped to one through that maximum. Offers
   to partition zero follow the input order. A refusal returns the failed
@@ -30,8 +33,6 @@ prove the behavior of the native callbacks.
   wrapping. Execution empties the letter and hands the original frame and
   reason to the handler on a positive liveness check. Giving up a frame passes
   it to disposal unless a live send succeeds.
-- [Queue](proofs/ingest/queue.md)
-- [Pipeline runner](proofs/ingest/pipeline_runner.md)
 
 ## Boundaries
 
