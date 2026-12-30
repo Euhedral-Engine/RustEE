@@ -1,8 +1,8 @@
 // verus: trusted
-//! Locks for start, stop and rebalance, and the debug check that keeps them off the hot path.
+//! Lifecycle locks and the debug check that keeps them off the hot path.
 //!
-//! Code that runs per unit of work takes no lock. Locks remain for lifecycle work only: start, stop (shutdown, drop,
-//! complete, close) and rebalance (attaching and detaching participants, resizing, moving work between owners).
+//! Code that runs per unit of work takes no lock. Locks remain for lifecycle work only. This includes start,
+//! stop, attaching and detaching participants, and rebalance (resizing or moving work between owners).
 //! [`LifecycleMutex`] and [`LifecycleRwLock`] are the lock types meant for that state, and each checks, in debug
 //! builds, that it is not taken inside a [`HotScope`]. Code that runs per unit of work opens one, so a lifecycle lock
 //! that such code reaches ends the test run instead of costing a stall in production.
