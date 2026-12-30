@@ -9,7 +9,7 @@
 # `bazel-windows` and rust-cache.
 #
 # A push to main that is the merge commit of a merged pull request is not run again: `changes` checks first
-# (scripts/ci/merge_push.py: the forge names it, it adds nothing to its parents, the pull request head passed `ci-ok`),
+# (scripts/ci/merge_push.py: the forge names it, it has the tested pull request tree, and the head passed `ci-ok`),
 # publishes the same outputs as a change affecting no crates. Direct pushes and unverified merges select checks normally.
 #
 # The non-digest gate retains changed or removed base Miri definitions.

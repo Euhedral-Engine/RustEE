@@ -16,7 +16,6 @@ import unittest
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 
-import affected  # noqa: E402
 import merge_push as M  # noqa: E402
 
 OTHER = "3f7e570ca9e9916f2338c9c6dd7bb7e883510be6"
@@ -41,8 +40,6 @@ class Repo:
         self.write("b", "b")
         self.head = self.commit("topic")
         self.git("checkout", "-q", "main")
-        self.write("c", "c")
-        self.before = self.commit("main moves")
 
     def git(self, *args):
         env = {**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@x", "GIT_COMMITTER_NAME": "t",
@@ -108,6 +105,13 @@ class Decide(unittest.TestCase):
         skip, reason, _ = self.repo.run(self.repo.merge(extra="evil"))
         self.assertFalse(skip)
         self.assertIn("plain merge", reason)
+
+    def test_a_plain_merge_with_changes_outside_the_tested_tree_runs(self):
+        self.repo.write("c", "main advanced")
+        self.repo.before = self.repo.commit("move main")
+        skip, reason, _ = self.repo.run(self.repo.merge())
+        self.assertFalse(skip)
+        self.assertIn("did not test", reason)
 
     def test_a_push_with_other_parents_runs(self):
         merge = self.repo.merge()
@@ -212,11 +216,12 @@ class Outputs(unittest.TestCase):
     def test_a_skip_publishes_what_a_change_affecting_nothing_publishes(self):
         crates = M.workspace_crates(os.path.join(HERE, "..", ".."))
 
-        class Graph:
-            dirs = {c.replace("_", "-"): c for c in crates}
-
-        expected = affected.outputs(Graph, set(), False, "r")
-        self.assertEqual(M.nothing_affected(crates, "r"), expected)
+        outputs = M.nothing_affected(crates, "verified merge")
+        self.assertEqual(outputs["any"], "false")
+        self.assertEqual(outputs["lint_any"], "false")
+        self.assertEqual(outputs["miri"], "false")
+        self.assertEqual(outputs["miri_matrix"], '{"include":[]}')
+        self.assertTrue(all(outputs[crate] == "false" for crate in crates))
 
 
 class Main(unittest.TestCase):
