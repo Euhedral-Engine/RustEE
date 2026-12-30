@@ -1469,8 +1469,8 @@ fn receive_epoll_batch(
     sink: &mut NoopSink,
     bytes: &[u8],
 ) -> usize {
-    for &byte in bytes {
-        let frame = FrameBox::new(FrameHeader::new(1), DoneFrame(byte));
+    for (index, &byte) in bytes.iter().enumerate() {
+        let frame = FrameBox::new(FrameHeader::new(1), DoneFrame((index, byte)));
         let buf = IoBuf {
             bytes: vec![0],
             filled: 0,
@@ -1510,9 +1510,12 @@ fn receive_epoll_batch(
     assert_eq!(transport.poll_partition(0, limit, sink), bytes.len());
     let allocations = ALLOCATIONS.with(Cell::get) - before;
     assert_eq!(sink.emitted.len(), bytes.len());
-    for (frame, &expected) in sink.emitted.drain(..).zip(bytes) {
-        let (_, DoneFrame(byte)) = frame.downcast::<DoneFrame<u8>>().unwrap().into_inner();
-        assert_eq!(byte, expected);
+    for (index, (frame, &expected)) in sink.emitted.drain(..).zip(bytes).enumerate() {
+        let (_, DoneFrame(tag)) = frame
+            .downcast::<DoneFrame<(usize, u8)>>()
+            .unwrap()
+            .into_inner();
+        assert_eq!(tag, (index, expected));
     }
     assert_eq!(transport.poll_partition(0, limit, sink), 0);
     assert!(sink.emitted.is_empty());
@@ -1539,7 +1542,7 @@ fn productive_epoll_polls_reuse_completion_storage() {
         "one descriptor can complete a whole batch"
     );
 
-    let oversized = [73; MAX_RETAINED_COMPLETIONS + 1];
+    let oversized: [u8; MAX_RETAINED_COMPLETIONS + 1] = std::array::from_fn(|index| index as u8);
     sink.emitted.reserve_exact(oversized.len());
     for _ in 0..2 {
         receive_epoll_batch(

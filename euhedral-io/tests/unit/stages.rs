@@ -3691,7 +3691,7 @@ fn reentrant_forced_close_drains_queued_completions_even_when_delivery_unwinds()
 
     struct DiagnosticReceiver {
         emit: Box<dyn Fn(FrameBox) + Send + Sync>,
-        completes: AtomicUsize,
+        completes: Arc<AtomicUsize>,
     }
 
     impl LatticeTerminal for DiagnosticReceiver {
@@ -3742,8 +3742,15 @@ fn reentrant_forced_close_drains_queued_completions_even_when_delivery_unwinds()
             let all_dropped = drops.clone();
             assert!(
                 engine
-                    .on_complete(probing(&engine, &seen, move || {
-                        all_dropped.iter().all(|flag| flag.load(Ordering::SeqCst))
+                    .on_complete(Box::new({
+                        let seen = seen.clone();
+                        move || {
+                            seen.released.store(
+                                all_dropped.iter().all(|flag| flag.load(Ordering::SeqCst)),
+                                Ordering::SeqCst,
+                            );
+                            seen.runs.fetch_add(1, Ordering::SeqCst);
+                        }
                     }))
                     .is_ok()
             );
@@ -3751,15 +3758,23 @@ fn reentrant_forced_close_drains_queued_completions_even_when_delivery_unwinds()
             let completed_returned = Arc::new(AtomicBool::new(false));
             let delivered = Arc::new(Mutex::new(Vec::new()));
             let weak = Arc::downgrade(&engine);
+            let downstream_completed = Arc::new(AtomicUsize::new(0));
             let receiver = Arc::new(DiagnosticReceiver {
                 emit: Box::new({
                     let completed_returned = completed_returned.clone();
                     let delivered = delivered.clone();
                     let seen = seen.clone();
+                    let downstream_completed = downstream_completed.clone();
                     move |frame| {
-                        delivered.lock().unwrap().push(frame.header().id_hash());
-                        weak.upgrade().unwrap().complete();
-                        completed_returned.store(true, Ordering::SeqCst);
+                        let id = frame.header().id_hash();
+                        delivered
+                            .lock()
+                            .unwrap()
+                            .push((id, downstream_completed.load(Ordering::SeqCst)));
+                        if id == 7 {
+                            weak.upgrade().unwrap().complete();
+                            completed_returned.store(true, Ordering::SeqCst);
+                        }
                         assert_eq!(seen.runs.load(Ordering::SeqCst), 0);
                         drop(frame);
                         if unwind {
@@ -3767,17 +3782,17 @@ fn reentrant_forced_close_drains_queued_completions_even_when_delivery_unwinds()
                         }
                     }
                 }),
-                completes: AtomicUsize::new(0),
+                completes: downstream_completed,
             });
             engine.add_compat_downstream(source, receiver.clone());
 
             let result = catch_unwind(AssertUnwindSafe(|| {
                 if readiness {
-                    engine.request(1);
+                    engine.request(2);
                 } else {
                     assert_eq!(
-                        engine.pull(&mut |frame| receiver.push(frame), &mut |_| false, 1),
-                        1
+                        engine.pull(&mut |frame| receiver.push(frame), &mut |_| false, 2),
+                        2
                     );
                 }
             }));
@@ -3787,7 +3802,8 @@ fn reentrant_forced_close_drains_queued_completions_even_when_delivery_unwinds()
                 _ => panic!("queued delivery must propagate only the receiver's panic"),
             }
             assert!(completed_returned.load(Ordering::SeqCst));
-            assert_eq!(*delivered.lock().unwrap(), [7]);
+            let expected: &[(u64, usize)] = if unwind { &[(7, 0)] } else { &[(7, 0), (8, 1)] };
+            assert_eq!(*delivered.lock().unwrap(), expected);
 
             assert_eq!(engine.pending(), 0, "queued suffix must retire");
             assert_eq!(engine.unreaped_count(), 0);
@@ -3807,7 +3823,7 @@ fn reentrant_forced_close_drains_queued_completions_even_when_delivery_unwinds()
                 0
             );
             engine.complete();
-            assert_eq!(*delivered.lock().unwrap(), [7]);
+            assert_eq!(*delivered.lock().unwrap(), expected);
             assert_eq!(seen.runs.load(Ordering::SeqCst), 1);
             assert_eq!(receiver.completes.load(Ordering::SeqCst), 1);
         }
