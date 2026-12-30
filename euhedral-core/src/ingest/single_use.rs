@@ -40,54 +40,46 @@ impl SingleUseSource {
         stop: &mut impl FnMut(&FrameBox) -> bool,
         demand: u64,
     ) -> u64 {
-        if demand == 0 {
-            return 0;
-        }
-        let (Some(frame), access) = self.slot.take(false) else {
-            return 0;
-        };
-        // A panicking stop condition drops the frame plainly and completes the source, so the frame
-        // is neither lost nor left claimed with nothing to complete the source.
-        let mut stop_guard = StopGuard {
+        self.slot.pull(
+            demand,
+            |frame| self.test_stop(frame, stop),
+            |frame| self.deliver(frame, consumer),
+        )
+    }
+
+    #[inline]
+    fn test_stop(
+        &self,
+        frame: FrameBox,
+        stop: &mut impl FnMut(&FrameBox) -> bool,
+    ) -> (FrameBox, bool) {
+        let mut guard = StopGuard {
             source: self,
             frame: Some(frame),
         };
-        let stopped = stop(stop_guard.frame.as_ref().expect("held until disarmed"));
-        let frame = stop_guard.frame.take().expect("held until disarmed");
-        drop(stop_guard);
-        if stopped {
-            self.slot.restore(frame, access);
-            return 0;
-        }
-        // The frame is taken: the source completes whether or not `consumer` unwinds.
-        let mut complete_guard = CompleteOnUnwind {
+        let stopped = stop(guard.frame.as_ref().expect("held until disarmed"));
+        (guard.frame.take().expect("held until disarmed"), stopped)
+    }
+
+    #[inline]
+    fn deliver(&self, frame: FrameBox, consume: impl FnOnce(FrameBox)) {
+        let mut guard = CompleteOnUnwind {
             source: self,
             armed: true,
         };
-        consumer(frame);
-        complete_guard.armed = false;
+        consume(frame);
+        guard.armed = false;
         self.complete();
-        1
     }
 
     /// Concrete request path used by internal dispatch.
     #[inline]
     pub(crate) fn request_direct(&self, demand: u64) {
-        if demand == 0 {
-            return;
-        }
-        let Some(receiver) = self.downstream.fast_receiver() else {
-            return;
-        };
-        if let (Some(frame), _) = self.slot.take(false) {
-            let mut complete_guard = CompleteOnUnwind {
-                source: self,
-                armed: true,
-            };
-            receiver.push(frame);
-            complete_guard.armed = false;
-            self.complete();
-        }
+        self.slot.request(
+            demand,
+            || self.downstream.fast_receiver(),
+            |receiver, frame| self.deliver(frame, |frame| receiver.push(frame)),
+        );
     }
 }
 
@@ -153,10 +145,15 @@ impl LatticeSource for SingleUseSource {
     /// Completes the source, dropping the frame plainly if it was not taken.
     fn complete(&self) {
         // The callback runs after the release even if the receiver panics.
-        let (untaken, _) = self.slot.take(true);
-        self.downstream.complete();
-        drop(untaken);
-        self.downstream.fire_completion();
+        self.slot.close(
+            || {
+                self.downstream.complete();
+            },
+            |untaken| {
+                drop(untaken);
+                self.downstream.fire_completion();
+            },
+        );
     }
 
     #[inline]

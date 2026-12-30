@@ -1,6 +1,8 @@
 //! A dead-letter handle: it runs a handler on a frame its holder can no longer hand on, on a lattice
 //! worker. The handler gets the frame; no lifecycle method is called on it.
 
+mod dispatch;
+
 use crate::frames::{Frame, FrameBox, FrameError, FrameHeader};
 use crate::ingest::QueueIngestSink;
 use std::fmt;
@@ -73,27 +75,33 @@ impl DeadLetterHandle {
     /// the frame is accepted until the sink has really ended, and handed back after; a forced completion racing the
     /// call may accept it and strand it: it stays queued and never runs.
     pub fn try_send(&self, frame: FrameBox, reason: DeadLetterReason) -> Result<(), FrameBox> {
-        if !frame.is_alive() {
-            return Err(frame);
-        }
+        dispatch::try_send(
+            frame,
+            reason,
+            FrameBox::is_alive,
+            |frame, reason| self.wrap(frame, reason),
+            |wrapper| self.sink.offer(wrapper),
+            |mut wrapper| {
+                wrapper
+                    .downcast_mut::<DeadLetterFrame>()
+                    .and_then(|body| body.letter.take())
+                    .map(|(frame, _)| frame)
+                    .expect("the wrapper made above holds its letter")
+            },
+        )
+    }
+
+    fn wrap(&self, frame: FrameBox, reason: DeadLetterReason) -> FrameBox {
         // The wrapper's own switch, never the frame's: killing a wrapper must not kill the frame's job.
         let mut header = FrameHeader::with_kill_switch(0, Some(Arc::new(AtomicBool::new(false))));
         header.set_routing_hash(frame.header().routing_hash());
-        let wrapper = FrameBox::new(
+        FrameBox::new(
             header,
             DeadLetterFrame {
                 letter: Some((frame, reason)),
                 handler: self.handler.clone(),
             },
-        );
-        // A completed sink hands the wrapper back; the frame is taken out of it.
-        self.sink.offer(wrapper).map_err(|mut wrapper| {
-            wrapper
-                .downcast_mut::<DeadLetterFrame>()
-                .and_then(|body| body.letter.take())
-                .map(|(frame, _)| frame)
-                .expect("the wrapper made above holds its letter")
-        })
+        )
     }
 }
 
@@ -111,13 +119,17 @@ impl fmt::Debug for DeadLetterHandle {
 /// Any panic from dropping `frame` is logged and contained so callers in `Drop` or cleanup paths
 /// never unwind or double-panic. Thread safe; callable from any thread.
 pub fn give_up(frame: FrameBox, dead_letters: Option<&DeadLetterHandle>, reason: DeadLetterReason) {
-    let frame = match dead_letters {
-        Some(handle) if frame.is_alive() => match handle.try_send(frame, reason) {
-            Ok(()) => return,
-            Err(frame) => frame,
-        },
-        _ => frame,
-    };
+    dispatch::give_up(
+        frame,
+        reason,
+        dead_letters,
+        FrameBox::is_alive,
+        DeadLetterHandle::try_send,
+        dispose,
+    );
+}
+
+fn dispose(frame: FrameBox) {
     if let Err(payload) = catch_unwind(AssertUnwindSafe(move || drop(frame))) {
         log::error!("frame Drop panicked during give_up");
         let _ = catch_unwind(AssertUnwindSafe(move || drop(payload)));
@@ -132,12 +144,9 @@ struct DeadLetterFrame {
 
 impl Frame for DeadLetterFrame {
     fn execute(&mut self, _header: &mut FrameHeader) -> Result<(), FrameError> {
-        if let Some((frame, reason)) = self.letter.take() {
-            // A frame killed since it was sent is dropped plainly, as `send` drops a dead frame.
-            if frame.is_alive() {
-                (self.handler)(frame, reason);
-            }
-        }
+        dispatch::execute(&mut self.letter, FrameBox::is_alive, |frame, reason| {
+            (self.handler)(frame, reason);
+        });
         Ok(())
     }
 }

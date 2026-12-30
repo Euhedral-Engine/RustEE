@@ -15,6 +15,8 @@ mod crates;
 mod drain_callbacks;
 #[path = "verus_trust/head_release.rs"]
 mod head_release;
+#[path = "verus_trust/ingest.rs"]
+mod ingest;
 #[path = "verus_trust/labels.rs"]
 mod labels;
 #[path = "verus_trust/lists.rs"]
@@ -396,6 +398,9 @@ fn check(root_manifest: &str, manifests: &[(String, String)], sources: &[Source]
                 ));
             }
         }
+    }
+    if members.contains("euhedral-core") {
+        problems.extend(ingest::problems(sources));
     }
     problems.extend(role_checkout::problems(sources, &tokenized));
     let labelled_members: BTreeSet<String> = labelled.keys().cloned().collect();
@@ -4356,4 +4361,49 @@ fn core_external_dependencies_are_pinned() {
     assert!(!check(core, &hardware.replace("../", "../fake/"), "").is_empty());
     assert!(!check(core, &log.replace("34", "35"), "").is_empty());
     assert!(!check(core, log, "[patch.crates-io]\nlog = { path = \"other\" }\n").is_empty());
+}
+
+#[test]
+fn ingest_dispatch_preserves_the_checked_arguments_and_outcomes() {
+    let (_, _, mut sources) = read_workspace();
+    let initial = ingest::problems(&sources);
+    assert!(initial.is_empty(), "{initial:?}");
+    for (module, before, after) in [
+        ("single_use", "self.slot.pull(", "self.unchecked.pull("),
+        ("single_use", "guard.armed = false", "guard.armed = true"),
+        ("single_use", "if self.armed", "if !self.armed"),
+        ("single_use", "self.frame.take()", "None"),
+        (
+            "mod",
+            "pub mod single_use;",
+            "#[cfg(test)] pub mod single_use;",
+        ),
+        (
+            "dead_letter",
+            "move || drop(frame)",
+            "move || forget(frame)",
+        ),
+        (
+            "single_use",
+            "self.downstream.complete();",
+            "self.downstream.fire_completion();",
+        ),
+        ("array", "mod batch;", "#[cfg(test)] mod batch;"),
+        (
+            "array",
+            "source.offer_to(partition, frame)",
+            "source.offer_to(1, frame)",
+        ),
+        ("array", "source.finish()", "source.close()"),
+        ("dead_letter", "FrameBox::is_alive", "|_| true"),
+        ("dead_letter", "body.letter.take()", "None"),
+        ("dead_letter", "Some((frame, reason))", "None"),
+    ] {
+        let path = format!("euhedral-core/src/ingest/{module}.rs");
+        let index = sources.iter().position(|s| s.path == path).unwrap();
+        let original = sources[index].text.clone();
+        sources[index].text = original.replacen(before, after, 1);
+        assert!(!ingest::problems(&sources).is_empty(), "{module}: {before}");
+        sources[index].text = original;
+    }
 }

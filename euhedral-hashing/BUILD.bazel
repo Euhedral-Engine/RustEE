@@ -38,6 +38,7 @@ rust_library(
     compile_data = [
         "//euhedral-core:verus-files.toml",
         "//euhedral-data-structures:verus-files.toml",
+        "//euhedral-ingest-proofs:verus-files.toml",
         "//euhedral-weak-memory:verus-files.toml",
     ] + glob(
         [
@@ -100,6 +101,7 @@ rust_test(
     compile_data = [
         "//euhedral-core:verus-files.toml",
         "//euhedral-data-structures:verus-files.toml",
+        "//euhedral-ingest-proofs:verus-files.toml",
         "//euhedral-weak-memory:verus-files.toml",
     ] + glob(
         [
@@ -133,6 +135,7 @@ rust_test(
     compile_data = [
         "//euhedral-core:verus-files.toml",
         "//euhedral-data-structures:verus-files.toml",
+        "//euhedral-ingest-proofs:verus-files.toml",
         "//euhedral-weak-memory:verus-files.toml",
     ] + glob(
         [
@@ -166,6 +169,7 @@ rust_test(
     compile_data = [
         "//euhedral-core:verus-files.toml",
         "//euhedral-data-structures:verus-files.toml",
+        "//euhedral-ingest-proofs:verus-files.toml",
         "//euhedral-weak-memory:verus-files.toml",
     ] + glob(
         [
@@ -201,6 +205,7 @@ rust_test(
     compile_data = [
         "//euhedral-core:verus-files.toml",
         "//euhedral-data-structures:verus-files.toml",
+        "//euhedral-ingest-proofs:verus-files.toml",
         "//euhedral-weak-memory:verus-files.toml",
     ] + glob(
         [
@@ -234,6 +239,7 @@ rust_test(
     compile_data = [
         "//euhedral-core:verus-files.toml",
         "//euhedral-data-structures:verus-files.toml",
+        "//euhedral-ingest-proofs:verus-files.toml",
         "//euhedral-weak-memory:verus-files.toml",
     ] + glob(
         [
@@ -273,6 +279,7 @@ rust_test(
     compile_data = [
         "//euhedral-core:verus-files.toml",
         "//euhedral-data-structures:verus-files.toml",
+        "//euhedral-ingest-proofs:verus-files.toml",
         "//euhedral-weak-memory:verus-files.toml",
     ] + glob(
         [

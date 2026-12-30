@@ -1,3 +1,5 @@
+mod batch;
+
 use super::IngestSink;
 use super::queue::{DEFAULT_CHUNK, Ending, QueueSource};
 use crate::frames::FrameBox;
@@ -14,14 +16,16 @@ pub struct ArrayIngestSink {
 impl ArrayIngestSink {
     pub fn new(frames: impl IntoIterator<Item = FrameBox>) -> Self {
         let frames: Vec<_> = frames.into_iter().collect();
-        let chunk = frames.len().clamp(1, DEFAULT_CHUNK);
+        let chunk = batch::chunk(frames.len(), DEFAULT_CHUNK);
         let source = QueueSource::new(NonZeroUsize::MIN, chunk, Ending::Exhausted);
-        for frame in frames {
-            if source.offer_to(0, frame).is_err() {
-                unreachable!("a new queue takes every frame");
-            }
+        let (result, _) = batch::publish(
+            frames,
+            |partition, frame| source.offer_to(partition, frame),
+            || source.finish(),
+        );
+        if result.is_err() {
+            unreachable!("a new queue takes every frame");
         }
-        source.finish();
         Self { source }
     }
 
