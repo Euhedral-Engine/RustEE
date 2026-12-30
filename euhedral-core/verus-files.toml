@@ -19,9 +19,10 @@ proven = [
     "src/ingest/single_use/slot.rs",
     "tests/unit/ingest/pipeline_runner/submission.rs",
     "tests/unit/ingest/queue/admission.rs",
+    "tests/unit/ingest/single_use/dispatch.rs",
 ]
 
 [trusted]
 "src/ingest/access.rs" = "edb3bf40b7857a71248ba533827f8bc6e3c59f2516e57612458e1cdeeae98dc1"
 "src/lib.rs" = "aa83d88ab16616838f7fd4a85a83afe179d658be54eeed281c48facdfd276ad7"
-"src/verus/mod.rs" = "e03c1b8385c6028b94a48acff75e776af32b75d71df9757f80bdc3c126cd57a6"
+"src/verus/mod.rs" = "f73ba647d98dcbbafc4c338dab91057d52df81583fbac707e960b0dcfb48e6ea"

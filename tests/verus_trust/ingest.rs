@@ -1,7 +1,7 @@
 //! Keep native dispatch tied to the exact checked ingest operations.
 
 use super::rules::{
-    required_effects, unconditional_item_start, unconditional_module_item,
+    method_sha, required_effects, unconditional_item_start, unconditional_module_item,
     unconditional_private_module, unique_item_start, unsafe_impl_count,
 };
 use super::tokens::tokens;
@@ -15,26 +15,27 @@ type Adapter = (
 
 const HOSTS: &[Adapter] = &[
     ("single_use", &["slot"], &[
-        ("wrap", "Arc::new_cyclic(|this: &Weak<Self>| Self { slot: Slot::new(frame), downstream: DownstreamSlot::new(), this: this.clone(), })"),
-        ("pull_generic", "self.slot.pull(demand, |frame| self.test_stop(frame, stop), |frame| self.deliver(frame, consumer), |frame| self.dispose(frame, true),)"),
+        ("wrap", "Arc::new_cyclic(|this: &Weak<Self>| Self { slot: Slot::shared(frame), downstream: DownstreamSlot::new(), this: this.clone(), })"),
+        ("pull_generic", "self.slot.pull(&mut slot::concurrent(), demand, |frame| self.test_stop(frame, stop), |frame| self.deliver(frame, consumer), self.callbacks(),).0"),
         ("test_stop", r#"let mut guard = StopGuard { source: self, frame: Some(frame), };
             let stopped = stop(guard.frame.as_ref().expect("held until disarmed"));
             (guard.frame.take().expect("held until disarmed"), stopped)"#),
-        ("deliver", "let mut guard = CompleteOnUnwind { source: self, armed: true, }; consume(frame); guard.armed = false; self.finish_held();"),
-        ("finish_held", "self.complete(); self.slot.arrive(|| self.downstream.fire_completion());"),
-        ("dispose", "let dropped = catch_unwind(AssertUnwindSafe(|| drop(frame)));
-            if held { self.finish_held(); } else { self.downstream.fire_completion(); }
+        ("deliver", "let mut guard = CompleteOnUnwind { source: self, armed: true, }; consume(frame); guard.armed = false;"),
+        ("callbacks", "(|| { self.downstream.complete(); }, |frame, held| self.dispose(frame, held), || self.downstream.fire_completion(),)"),
+        ("finish", "self.slot.complete(&mut slot::concurrent(), held, self.callbacks());"),
+        ("dispose", "Slot::dispose(frame, held, |frame| catch_unwind(AssertUnwindSafe(|| drop(frame))),
+            |_| self.finish(true), |_| self.downstream.fire_completion(), |dropped| {
             if let Err(payload) = dropped {
                 if !panicking() { resume_unwind(payload); }
                 if let Err(secondary) = catch_unwind(AssertUnwindSafe(|| drop(payload))) { forget(secondary); }
-            }"),
-        ("request_direct", "self.slot.request(demand, || self.downstream.fast_receiver(), |receiver, frame| self.deliver(frame, |frame| receiver.push(frame)),);"),
+            } },);"),
+        ("request_direct", "self.slot.request(&mut slot::concurrent(), demand, || self.downstream.fast_receiver(), |receiver, frame| self.deliver(frame, |frame| receiver.push(frame)), self.callbacks(),);"),
         ("pull", "self.pull_generic(&mut |frame| consumer(frame), &mut |frame| stop(frame), demand,)"),
         ("fast_source_erased", "self.this.upgrade().map(|source| Box::new(source) as Box<dyn Any>)"),
         ("request", "self.request_direct(demand);"),
-        ("complete", "self.slot.close(|| { self.downstream.complete(); }, |frame| self.dispose(frame, false), || self.downstream.fire_completion(),);"),
+        ("complete", "self.finish(false);"),
         ("add_downstream", "self.downstream.attach(self.clone(), downstream);"),
-        ("is_complete", "self.slot.is_closed().0"),
+        ("is_complete", "self.slot.is_closed(&slot::concurrent()).0"),
         ("on_complete", "self.downstream.on_complete(callback)"),
     ]),
     ("dead_letter", &["dispatch"], &[
@@ -69,6 +70,42 @@ const HOSTS: &[Adapter] = &[
     ]),
 ];
 
+// Pin whole methods because a callback postcondition cannot count calls or order them.
+const SINGLE_USE_DISPATCH: &[(&str, &str)] = &[
+    (
+        "pull",
+        "61075e8f5369b6f0f6f00957ac1e2faa79c63cf70ef986d952f15150c32b85a8",
+    ),
+    (
+        "request",
+        "3bf824ff2575797491956b376f656c1829b8941f9103f2b89554062db696a5d8",
+    ),
+    (
+        "dispose",
+        "8185e3212952cb34993e45afea49f0ef2d26f315064663a8047b438289d4d1a4",
+    ),
+    (
+        "complete",
+        "9c85b0b6d5e0b838dd743780bd4a30154572dab8bf0dd86a8595d05e3ba1c5af",
+    ),
+    (
+        "close",
+        "f5b9eb03d90f2b3a09f166b08cf57651db129d0b61f89ba09dc703fa7c88777c",
+    ),
+    (
+        "notify_holder",
+        "b662e58310dc5757b47176402a4133539daf7f3c1494f6fbcbee9fe0734e2ff6",
+    ),
+    (
+        "arrive",
+        "c91ba2066dc0d678d50eea222b93fe5323b1807d3f221f54d20ae343728fdc37",
+    ),
+    (
+        "restore",
+        "ffb8e6abcd68bab903045bdf367651becb3339da65a562f3a829ce607522d3b4",
+    ),
+];
+
 pub(super) fn problems(sources: &[Source]) -> Vec<String> {
     let mut issues = Vec::new();
     for source in sources.iter().filter(|source| {
@@ -79,6 +116,17 @@ pub(super) fn problems(sources: &[Source]) -> Vec<String> {
     }) {
         let body = tokens(&source.text);
         let slot = source.path == "euhedral-core/src/ingest/single_use/slot.rs";
+        if slot {
+            let lines: Vec<_> = source.text.lines().collect();
+            for &(name, digest) in SINGLE_USE_DISPATCH {
+                if method_sha(&lines, &body, name, Some(",")).as_deref() != Some(digest) {
+                    issues.push(format!(
+                        "{}: {name} differs from audited dispatch",
+                        source.path
+                    ));
+                }
+            }
+        }
         if unsafe_impl_count(&body) != usize::from(slot)
             || (slot
                 && !unconditional_module_item(
@@ -172,7 +220,7 @@ pub(super) fn problems(sources: &[Source]) -> Vec<String> {
                     "CompleteOnUnwind",
                     "fn drop(&mut self) {
                     if self.armed {
-                        let _ = catch_unwind(AssertUnwindSafe(|| { self.source.finish_held(); }));
+                        let _ = catch_unwind(AssertUnwindSafe(|| { self.source.finish(true); }));
                     }
                 } }",
                 ),

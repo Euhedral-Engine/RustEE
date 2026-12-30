@@ -6,6 +6,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import tomllib
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -23,6 +24,15 @@ def undeclared_names(graph, owner):
 
 
 class Layering(unittest.TestCase):
+    def test_bazel_can_select_each_members_own_clippy_configuration(self):
+        root = Path(__file__).resolve().parents[2]
+        graph = Graph.load(root)
+        packages = tomllib.loads((root / "bazel_gen.toml").read_text()).get("packages", {})
+        # The Clippy label flag needs a source target in the declaring package.
+        owners = {name for name, directory in graph.dirs.items() if (root / directory / "clippy.toml").is_file()}
+        configured = {name for name, package in packages.items() if "clippy.toml" in package.get("compile_data", [])}
+        self.assertEqual(owners, configured)
+
     def test_member_files_name_only_direct_dependencies(self):
         root = Path(__file__).resolve().parents[2]
         graph = Graph.load(root)

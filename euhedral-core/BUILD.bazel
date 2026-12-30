@@ -100,6 +100,7 @@ rust_library(
             "tests/unit/ingest/queue/admission.rs",
             "tests/unit/ingest/queue/race.rs",
             "tests/unit/ingest/single_use.rs",
+            "tests/unit/ingest/single_use/dispatch.rs",
             "tests/unit/metrics.rs",
             "tests/unit/metrics/flow.rs",
             "tests/unit/metrics/histogram.rs",

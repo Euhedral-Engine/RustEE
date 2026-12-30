@@ -144,6 +144,11 @@ struct ProofMount {
 
 const PROOF_MOUNTS: &[ProofMount] = &[
     ProofMount {
+        host: "euhedral-core/src/ingest/single_use/slot.rs",
+        client: "euhedral-core/tests/unit/ingest/single_use/dispatch.rs",
+        module: "#[cfg(verus_keep_ghost)]\n#[path = \"../../../tests/unit/ingest/single_use/dispatch.rs\"]\nmod clients;",
+    },
+    ProofMount {
         host: "euhedral-core/src/ingest/pipeline_runner/submission.rs",
         client: "euhedral-core/tests/unit/ingest/pipeline_runner/submission.rs",
         module: "#[cfg(verus_keep_ghost)]\n#[path = \"../../../tests/unit/ingest/pipeline_runner/submission.rs\"]\nmod clients;",
@@ -4404,6 +4409,62 @@ fn ingest_dispatch_preserves_the_checked_arguments_and_outcomes() {
     let initial = ingest::problems(&sources);
     assert!(initial.is_empty(), "{initial:?}");
     for (module, before, after) in [
+        (
+            "single_use/slot",
+            "deliver(frame);\n        assert(deliver.ensures((self.original(),), ()));\n        let (_, Ghost(closed), Tracked(other), _) = self.complete(&mut *witness, true, callbacks);",
+            "let (_, Ghost(closed), Tracked(other), _) = self.complete(&mut *witness, true, callbacks);\n        deliver(frame);\n        assert(deliver.ensures((self.original(),), ()));",
+        ),
+        (
+            "single_use/slot",
+            "deliver(frame);\n        assert(deliver.ensures((self.original(),), ()));",
+            "(callbacks.2)();\n        deliver(frame);\n        assert(deliver.ensures((self.original(),), ()));",
+        ),
+        (
+            "single_use/slot",
+            "send(target.unwrap(), held.unwrap());\n        assert(send.ensures((target.unwrap(), self.original()), ()));\n        let (_, Ghost(closed), Tracked(other), _) = self.complete(&mut *witness, true, callbacks);",
+            "let (_, Ghost(closed), Tracked(other), _) = self.complete(&mut *witness, true, callbacks);\n        send(target.unwrap(), held.unwrap());\n        assert(send.ensures((target.unwrap(), self.original()), ()));",
+        ),
+        (
+            "single_use/slot",
+            "send(target.unwrap(), held.unwrap());\n        assert(send.ensures((target.unwrap(), self.original()), ()));",
+            "(callbacks.2)();\n        send(target.unwrap(), held.unwrap());\n        assert(send.ensures((target.unwrap(), self.original()), ()));",
+        ),
+        (
+            "single_use/slot",
+            "let (notify, dispose, fire) = callbacks;",
+            "(callbacks.2)(); let (notify, dispose, fire) = callbacks;",
+        ),
+        (
+            "single_use/slot",
+            "|| { fire(); }",
+            "|| { fire(); fire(); }",
+        ),
+        (
+            "single_use/slot",
+            "if ready {\n            fire();",
+            "if ready {\n            fire(); fire();",
+        ),
+        (
+            "single_use/slot",
+            "ready = value == ARRIVED;",
+            "ready = false;",
+        ),
+        (
+            "single_use/slot",
+            "if ready {\n            fire();",
+            "if !ready {\n            fire();",
+        ),
+        (
+            "single_use/slot",
+            "self.arrive(Tracked(witness.borrow_mut()), Ghost(true), fire);",
+            "",
+        ),
+        (
+            "single_use/slot",
+            "let dropped = release(frame);",
+            "fire(&frame); let dropped = release(frame);",
+        ),
+        ("single_use/slot", "notify();", ""),
         ("single_use/slot", "unsafe impl<T: Send>", "unsafe impl<T>"),
         (
             "single_use/slot",
@@ -4420,20 +4481,27 @@ fn ingest_dispatch_preserves_the_checked_arguments_and_outcomes() {
             "mod slot;",
             "mod slot; unsafe impl Sync for SingleUseSource {}",
         ),
-        ("single_use", "self.slot.arrive(", "self.unchecked.arrive("),
         (
             "single_use",
-            "self.dispose(frame, true)",
+            ".complete(&mut slot::concurrent()",
+            ".unchecked_complete(&mut slot::concurrent()",
+        ),
+        (
+            "single_use",
+            "self.dispose(frame, held)",
             "self.dispose(frame, false)",
         ),
         ("single_use", "!panicking()", "panicking()"),
+        ("single_use", "self.finish(false)", "self.finish(true)"),
+        ("single_use", "self.finish(true)", "self.finish(false)"),
+        ("single_use", "Slot::dispose(", "unchecked::dispose("),
         ("single_use", "forget(secondary)", "drop(secondary)"),
         (
             "single_use",
-            "self.slot.is_closed().0",
+            "self.slot.is_closed(&slot::concurrent()).0",
             "self.downstream.is_complete()",
         ),
-        ("single_use", "self.slot.pull(", "self.unchecked.pull("),
+        ("single_use", ".pull(", ".unchecked_pull("),
         ("single_use", "use slot::Slot;", "use alternate::Slot;"),
         ("mod", "pub use array::", "pub use unchecked::"),
         ("single_use", "guard.armed = false", "guard.armed = true"),
