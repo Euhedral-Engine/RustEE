@@ -16,7 +16,7 @@ use crate::queues::chunk::{Chunk, SlotStorage};
 use crate::queues::core::initial_chunk::InitialChunk;
 use crate::queues::queue_utils::{MAX_SIZE, RESIZING};
 use crate::queues::sp_access::verus::multi_producer::cycle_budget::{
-    CycleBudgetTok, budget_count, budget_id, obs_floor, obs_id, obs_weight,
+    CycleGrant, granted, obs_floor, obs_id, obs_weight,
 };
 use crate::queues::sp_access::verus::multi_producer::live::{
     ConsumerCursor as MpConsumerCursor, ConsumerHeadState, ConsumerHeadTok, CursorRemainder,
@@ -869,7 +869,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
 pub(in crate::queues) tracked struct MpStartBundle<T, S: SlotStorage<T>> {
     pub tracked shared: Shared<LiveShared<T, S>>,
     pub tracked ring: Option<Shared<RingInvariant<Chunk<T, S>>>>,
-    pub tracked budget: CycleBudgetTok,
+    pub tracked budget: CycleGrant,
     pub tracked observer: CycleObserver,
     pub tracked floor: CycleFloorTok,
     pub tracked seen: ViewSeen,
@@ -888,8 +888,7 @@ impl<T, S: SlotStorage<T>> MpStartBundle<T, S> {
             (None, None) => true,
             _ => false,
         }
-        &&& budget_id(self.budget) == key.cycle.id()
-        &&& budget_count(self.budget) == (TICKET_PERIOD - 1 - key.words.window()) as nat
+        &&& granted(self.budget, key.cycle.id(), TICKET_PERIOD - 1 - key.words.window())
         &&& key.observer_ready(self.observer, self.seen@)
         &&& obs_id(self.observer.token) == 0
         &&& obs_floor(self.observer.token) == 0

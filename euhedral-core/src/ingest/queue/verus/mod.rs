@@ -15,6 +15,8 @@ pub(super) type Admission = (
     CountMachine::joined,
 );
 
+pub(super) type Settlement = (Result<(), CountMachine::left>, CountMachine::joined);
+
 pub(super) type Closing = (
     CountMachine::state_at,
     Result<CountMachine::closed_if_empty, CountMachine::close_if_empty_rights>,

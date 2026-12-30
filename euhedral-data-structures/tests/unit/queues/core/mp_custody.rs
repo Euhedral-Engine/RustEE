@@ -15,7 +15,7 @@ use crate::queues::queue_utils::{
     INCREMENT, MAX_SIZE, RESIZING, mp_fill_wanted, rounded_power_of_two,
 };
 use crate::queues::sp_access::verus::multi_producer::cycle_budget::{
-    budget_count, budget_id, budget_split,
+    CyclePermits, budget_count, budget_id, budget_split,
 };
 use crate::queues::sp_access::verus::multi_producer::live::{
     LiveBatch, LiveShared, enter_peer_observer, start_live_growing,
@@ -248,7 +248,7 @@ fn a_winning_reservation_borrows_the_sampled_generations_chunk(serial: bool, fil
         chunk_word.get_timestamp_monotonic(seen@, ledger.base());
         successor.get_timestamp_monotonic(seen@, ledger.base());
         let ghost generation = ledger.generation_at(initial.tail_stamp);
-        let tracked (shared, mut budget, obs, _floor_tok, _consumer_tok, _first_gen_rcpt, mut witness) = start_live_growing(
+        let tracked (shared, (mut budget, mut permits), obs, _floor_tok, _consumer_tok, _first_gen_rcpt, mut witness) = start_live_growing(
             words, core.tail_chunk_loc(), 2, generation, binding.pointer(),
             original.chunk_value().slot_values(), ring@, 200, 100, serial, serial,
             tail, progress, epoch, epochs, head, chunk_word, ledger, take,
@@ -370,7 +370,7 @@ fn a_winning_reservation_borrows_the_sampled_generations_chunk(serial: bool, fil
             proof_decl! { let tracked receipts; }
             // SAFETY: The winning interval fits the vector and owns each reserved slot.
             unsafe {
-                proof_with! { Tracked(&shared), Tracked(batch), Tracked(&mut seen) => Tracked(receipts) }
+                proof_with! { Tracked(&shared), Tracked(batch), Tracked(permits.split((2 * reserved_items) as nat)), Tracked(&mut seen) => Tracked(receipts) }
                 core.mp_publish_batch(claimed_pointer, claimed_ticket, &mut drain, reserved_items);
             }
             proof! {
@@ -386,7 +386,7 @@ fn a_winning_reservation_borrows_the_sampled_generations_chunk(serial: bool, fil
             proof_decl! { let tracked sent; }
             // SAFETY: Only the successful reservation owns this slot, including through the Release.
             let result = unsafe {
-                proof_with! { Tracked(&shared), Tracked(batch), Tracked(&mut seen) => Tracked(sent) }
+                proof_with! { Tracked(&shared), Tracked(batch), Tracked(permits.split(2)), Tracked(&mut seen) => Tracked(sent) }
                 core.mp_publish_offer(claimed_pointer, claimed_ticket, 41u64)
             };
             proof! {
@@ -470,7 +470,7 @@ fn a_winning_reservation_borrows_the_sampled_generations_chunk(serial: bool, fil
     // chunk pointer has already moved to `next_ptr` while the tail is frozen!
     // SAFETY: `LiveShared` retains prior generations so paused winners publish safely.
     let r0 = unsafe {
-        proof_with! { Tracked(&shared), Tracked(batch), Tracked(&mut seen) => Tracked(paused_sent) }
+        proof_with! { Tracked(&shared), Tracked(batch), Tracked(permits.split(2)), Tracked(&mut seen) => Tracked(paused_sent) }
         core.mp_publish_offer(claimed_pointer, claimed_ticket, 37u64)
     };
     proof! {
@@ -538,7 +538,7 @@ fn a_multi_entry_batch_publishes_each_reserved_occurrence_and_restores_the_suffi
         chunk_word.get_timestamp_monotonic(seen@, ledger.base());
         successor.get_timestamp_monotonic(seen@, ledger.base());
         let ghost generation = ledger.generation_at(initial.tail_stamp);
-        let tracked (shared, mut budget, obs, _floor_tok, _consumer_tok, _first_gen_rcpt, mut witness) = start_live_growing(
+        let tracked (shared, (mut budget, mut permits), obs, _floor_tok, _consumer_tok, _first_gen_rcpt, mut witness) = start_live_growing(
             words, core.tail_chunk_loc(), 4, generation, binding.pointer(),
             original.chunk_value().slot_values(), ring@, 200, 100, true, true,
             tail, progress, epoch, epochs, head, chunk_word, ledger, take,
@@ -615,7 +615,7 @@ fn a_multi_entry_batch_publishes_each_reserved_occurrence_and_restores_the_suffi
     }
     // SAFETY: All positions in the first reservation belong to this producer in the sampled chunk.
     unsafe {
-        proof_with! { Tracked(&shared), Tracked(rights1), Tracked(&mut seen) => Tracked(receipts1) }
+        proof_with! { Tracked(&shared), Tracked(rights1), Tracked(permits.split((2 * count1) as nat)), Tracked(&mut seen) => Tracked(receipts1) }
         core.mp_publish_batch(chunk1, tail1, &mut drain, count1);
     }
     proof_decl! {
@@ -682,7 +682,7 @@ fn a_multi_entry_batch_publishes_each_reserved_occurrence_and_restores_the_suffi
     }
     // SAFETY: The remaining position belongs to the second reservation on the same drain.
     unsafe {
-        proof_with! { Tracked(&shared), Tracked(rights2), Tracked(&mut seen) => Tracked(receipts2) }
+        proof_with! { Tracked(&shared), Tracked(rights2), Tracked(permits.split((2 * count2) as nat)), Tracked(&mut seen) => Tracked(receipts2) }
         core.mp_publish_batch(chunk2, tail2, &mut drain, count2);
     }
     proof! {
@@ -706,10 +706,11 @@ fn a_multi_entry_batch_publishes_each_reserved_occurrence_and_restores_the_suffi
 #[verus_verify]
 #[verus_spec(
     with Tracked(shared): Tracked<&LiveShared<T, S>>,
-        Tracked(batch): Tracked<LiveBatch<T, S>>,
+        Tracked(batch): Tracked<LiveBatch<T, S>>, Tracked(permits): Tracked<CyclePermits>,
         Tracked(seen): Tracked<&mut ViewSeen>
     requires
         core.live_publication_ready(shared),
+        permits.instance_id() == shared.constant().cycle.id(), permits.count() == 6,
         shared.constant().batch_ok(batch, chunk, batch.0.interval().2, 6, old(seen)@),
         shared.constant().words.bounded() ==> core.has_bounded_chunk() && core.bounded_lease() == batch.2@.owner.1@,
         represents((i64::MAX - 1) as i64, batch.0.interval().2),
@@ -736,7 +737,7 @@ fn a_generic_batch_publishes_across_signed_ticket_wrap<T, S: SlotStorage<T>>(
     }
     // SAFETY: The caller grants three consecutive slots starting at the signed wrap boundary.
     unsafe {
-        proof_with! { Tracked(shared), Tracked(batch), Tracked(&mut *seen) => Tracked(receipts) }
+        proof_with! { Tracked(shared), Tracked(batch), Tracked(permits), Tracked(&mut *seen) => Tracked(receipts) }
         core.mp_publish_batch(chunk, tail, &mut drain, 3);
     }
     proof! {

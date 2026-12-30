@@ -5,6 +5,8 @@ use super::growth::Growing;
 use super::{Chunk, Core, SlotStorage};
 use crate::atomics::padding::padded_get;
 use crate::queues::queue_utils::{INCREMENT, mp_fill_wanted, mp_used};
+#[cfg(verus_keep_ghost)]
+use crate::queues::sp_access::verus::multi_producer::cycle_budget::CyclePermits;
 use crate::queues::vec_prefix::VecPrefixDrain;
 use vstd::prelude::*;
 
@@ -43,7 +45,7 @@ verus! {
 broadcast use group_thread_view_axioms;
 
 /// What a producer got from [`Core::mp_reserve`].
-pub(in crate::queues::core) enum Reservation<T, S: SlotStorage<T>> {
+pub(in crate::queues) enum Reservation<T, S: SlotStorage<T>> {
     /// `count` counter units starting at `tail`, all in `chunk`.
     Reserved {
         chunk: *mut Chunk<T, S>,
@@ -629,7 +631,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
         opens_invariants any
     )]
     #[cfg_attr(verus_keep_ghost, verifier::exec_allows_no_decreases_clause)]
-    pub(in crate::queues::core) unsafe fn mp_reserve<const SINGLE: bool>(
+    pub(in crate::queues) unsafe fn mp_reserve<const SINGLE: bool>(
         &self,
         wanted: i64,
     ) -> Reservation<T, S> {
@@ -792,7 +794,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
         with Tracked(shared): Tracked<&LiveShared<T, S>>,
             Tracked(ring): Tracked<Option<&RingInvariant<Chunk<T, S>>>>,
             Tracked(obs): Tracked<&CycleObserver>,
-            Tracked(budget): Tracked<&mut CycleBudgetTok>,
+            Tracked(budget): Tracked<&mut CycleBudgetTok>, Tracked(permits): Tracked<&mut CyclePermits>,
             Tracked(witness): Tracked<&mut LiveWitness<T, S>>,
             Tracked(view): Tracked<&mut ViewSeen>
             -> out: (
@@ -806,6 +808,8 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             shared.constant().observer == witness_id(*old(witness)),
             shared.constant().observer_ready(*obs, old(view)@),
             budget_id(*old(budget)) == shared.constant().cycle.id(),
+            old(permits).instance_id() == shared.constant().cycle.id(),
+            old(permits).count() == budget_count(*old(budget)),
             budget_count(*old(budget)) >= INCREMENT as nat,
         ensures
             witness_id(*final(witness)) == witness_id(*old(witness)),
@@ -813,6 +817,8 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             final(view)@.contains(old(view)@),
             shared.constant().observer_ready(*obs, final(view)@),
             budget_id(*final(budget)) == shared.constant().cycle.id(),
+            final(permits).instance_id() == shared.constant().cycle.id(),
+            final(permits).count() == budget_count(*final(budget)),
             !shared.constant().words.bounded() ==> result == Ok::<(), T>(()),
             out.0@.is_some() == result.is_ok(),
             out.1@.is_some() == result.is_ok(),
@@ -874,7 +880,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                     let tracked sent;
                 }
                 let result = unsafe {
-                    proof_with! { Tracked(shared), Tracked(batch), Tracked(&mut *view) => Tracked(sent) }
+                    proof_with! { Tracked(shared), Tracked(batch), Tracked(permits.split(2)), Tracked(&mut *view) => Tracked(sent) }
                     self.mp_publish_offer(chunk, tail, item)
                 };
                 proof_decl! {
@@ -907,7 +913,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             Tracked(obs): Tracked<&CycleObserver>,
             Tracked(window): Tracked<Option<&crate::queues::MpFillWindow>>,
             Tracked(local): Tracked<Option<&CycleFloorTok>>,
-            Tracked(budget): Tracked<&mut CycleBudgetTok>,
+            Tracked(budget): Tracked<&mut CycleBudgetTok>, Tracked(permits): Tracked<&mut CyclePermits>,
             Tracked(witness): Tracked<&mut LiveWitness<T, S>>,
             Tracked(view): Tracked<&mut ViewSeen>
             -> out: (
@@ -921,6 +927,8 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             shared.constant().observer == witness_id(*old(witness)),
             shared.constant().observer_ready(*obs, old(view)@),
             budget_id(*old(budget)) == shared.constant().cycle.id(),
+            old(permits).instance_id() == shared.constant().cycle.id(),
+            old(permits).count() == budget_count(*old(budget)),
             local matches Some(floor) ==> {
                 &&& floor.id() == shared.constant().cycle_floor_id
                 &&& floor@ == PER_RESERVATION
@@ -937,6 +945,8 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
             final(view)@.contains(old(view)@),
             shared.constant().observer_ready(*obs, final(view)@),
             budget_id(*final(budget)) == shared.constant().cycle.id(),
+            final(permits).instance_id() == shared.constant().cycle.id(),
+            final(permits).count() == budget_count(*final(budget)),
             0 <= moved <= old(items)@.len(),
             window matches Some(held) ==> moved > 0 ==> 2 * published_pos(out.0@[moved - 1]) + 2 <= held.limit,
             window matches Some(held) ==> 2 * moved <= (held.limit - fill_lower(held.last, obs_floor(obs.token))) as nat,
@@ -1024,6 +1034,8 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                 view@.contains(start_view),
                 shared.constant().observer_ready(*obs, view@),
                 budget_id(*budget) == shared.constant().cycle.id(),
+                permits.instance_id() == shared.constant().cycle.id(),
+                permits.count() == budget_count(*budget),
                 drain.valid(),
                 drain.incoming() == incoming,
                 drain.capacity() == initial_cap,
@@ -1107,11 +1119,11 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                 let ghost iter_view = view@;
                 let ghost prev_cursor = drain.cursor();
                 let ghost available = budget_count(*budget);
-                let tracked mut units = match local {
+                let tracked (mut units, mut rights) = match local {
                     Some(floor) => prepare_reservation(
                         shared, vstd::invariant::create_open_invariant_credit(), floor, wanted as nat,
                     ),
-                    None => budget_split(&mut *budget, available),
+                    None => (budget_split(&mut *budget, available), permits.split(available)),
                 };
                 let tracked batch_opt;
                 let tracked sb_opt;
@@ -1138,7 +1150,9 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                 self.mp_reserve::<false>(wanted)
             };
             proof_decl! {
+                let tracked payment = rights.split((rights.count() - budget_count(units)) as nat);
                 if local.is_none() {
+                    permits.join(rights);
                     budget_join(&mut *budget, units);
                 }
                 let ghost after_reserve = view@;
@@ -1172,7 +1186,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                     // is by now: another producer may already have moved on to a newer one.
                     // SAFETY: The reservation is no larger than the remaining input.
                     unsafe {
-                        proof_with! { Tracked(shared), Tracked(batch), Tracked(&mut *view)
+                        proof_with! { Tracked(shared), Tracked(batch), Tracked(payment), Tracked(&mut *view)
                         => Tracked(batch_receipts) }
                         self.mp_publish_batch(chunk, tail, &mut drain, count);
                     }

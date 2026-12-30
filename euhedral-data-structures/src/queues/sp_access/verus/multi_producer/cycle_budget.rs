@@ -24,6 +24,10 @@ verus! {
 /// Logical positions start at zero. This marker belongs to the proof state alone.
 pub spec const PER_RESERVATION: int = -1;
 
+/// Below the ordinary per-reservation marker the exclusive floor token
+/// records a cumulative tail ceiling, decreasing by two for each admission.
+pub spec const METER_START: int = -2;
+
 pub open spec fn sum_real(s: Seq<real>) -> real
     decreases s.len(),
 {
@@ -144,6 +148,17 @@ proof fn lemma_sum_pos_ge_three(s: Seq<real>, i: int, j: int, k: int)
     lemma_sum_pos_ge_two(r, j1, k1);
 }
 
+proof fn prefix_length(log: Set<int>, next: nat)
+    requires forall |p: int| 0 <= p < next ==> #[trigger] log.contains(p),
+    ensures next <= log.len(),
+    decreases next,
+{
+    if next > 0 {
+        assert(log.contains(next - 1));
+        prefix_length(log.remove(next - 1), (next - 1) as nat);
+    }
+}
+
 tokenized_state_machine! { cycle_budget {
     fields {
         #[sharding(constant)]
@@ -183,12 +198,30 @@ tokenized_state_machine! { cycle_budget {
         /// Outstanding tail-advance units. Only a live shared floor gives them a ceiling.
         #[sharding(count)]
         pub budget: nat,
+
+        /// Reserving space never authorizes a release by itself.
+        #[sharding(count)]
+        pub permits: nat,
+
+        #[sharding(variable)]
+        pub published: Set<int>,
+
+        /// Number of deposited entries and next FIFO position to redeem.
+        #[sharding(option)]
+        pub meter: Option<(nat, nat)>,
     }
 
     #[invariant]
     pub fn within_cycle(&self) -> bool {
         &&& 0 < self.window < self.period
-        &&& PER_RESERVATION <= self.floor <= self.tail_pos
+        &&& self.floor <= self.tail_pos
+        &&& self.meter.is_some() == (self.floor <= METER_START)
+        &&& self.floor <= METER_START ==> self.tail_pos + self.budget <= METER_START - self.floor
+        &&& self.meter matches Some((issued, next)) ==> {
+            &&& 2 * self.published.len() + self.permits <= 2 * issued
+            &&& forall |p: int| 0 <= p < next ==> #[trigger] self.published.contains(p)
+        }
+        &&& self.floor == 0 ==> 2 * self.published.len() + self.permits <= self.period - 1 - self.window
         &&& 0 <= self.floor ==>
             (self.tail_pos + self.window) - self.floor + (self.budget as int) < self.period
         &&& forall |i: int| 0 <= i < self.active_seq.len() ==> {
@@ -235,6 +268,9 @@ tokenized_state_machine! { cycle_budget {
             init observers = Set::empty();
             init retired = Set::empty();
             init budget = (period - 1 - window) as nat;
+            init permits = (period - 1 - window) as nat;
+            init published = Set::empty();
+            init meter = None;
         }
     }
 
@@ -314,6 +350,59 @@ tokenized_state_machine! { cycle_budget {
     }
 
     transition! {
+        start_meter() {
+            require(pre.floor == 0);
+            remove budget -= ((pre.period - 1 - pre.window) as nat);
+            remove permits -= ((pre.period - 1 - pre.window) as nat);
+            update floor = METER_START;
+            add meter += Some((0nat, 0nat));
+        }
+    }
+
+    transition! {
+        issue_pair() {
+            require(pre.floor <= METER_START);
+            update floor = pre.floor - 2;
+            add budget += (2);
+        }
+    }
+
+    transition! {
+        pay_pair(issued: nat, next: nat) {
+            remove meter -= Some((issued, next));
+            add meter += Some((issued + 1, next));
+            add permits += (2);
+        }
+    }
+
+    transition! {
+        release_position(pos: int) {
+            require(!pre.published.contains(pos));
+            remove permits -= (2);
+            update published = pre.published.insert(pos);
+        }
+    }
+
+    property! {
+        metered_tail() {
+            require(pre.floor <= METER_START);
+            assert(pre.tail_pos <= METER_START - pre.floor);
+        }
+    }
+
+    transition! {
+        redeem(issued: nat, next: nat) {
+            require(pre.published.contains(next as int));
+            remove meter -= Some((issued, next));
+            assert(next < issued) by {
+                assert forall |p: int| 0 <= p < next + 1 implies #[trigger] pre.published.contains(p) by {};
+                prefix_length(pre.published, next + 1);
+            };
+            add meter += Some((issued, next + 1));
+        }
+    }
+
+    transition! {
         retire_ceiling() {
             require(0 <= pre.floor);
             update floor = PER_RESERVATION;
@@ -325,6 +414,7 @@ tokenized_state_machine! { cycle_budget {
             require(pre.floor == PER_RESERVATION);
             require(0 < wanted < pre.period);
             add budget += (wanted);
+            add permits += (wanted);
         }
     }
 
@@ -344,6 +434,7 @@ tokenized_state_machine! { cycle_budget {
             have observers >= set { (id, obs_floor, 1 as real) };
             update floor = new_floor;
             add budget += ((new_floor - pre.floor) as nat);
+            add permits += ((new_floor - pre.floor) as nat);
         }
     }
 
@@ -363,6 +454,7 @@ tokenized_state_machine! { cycle_budget {
             have observers >= set { (id2, f2, w2) };
             update floor = new_floor;
             add budget += ((new_floor - pre.floor) as nat);
+            add permits += ((new_floor - pre.floor) as nat);
         }
     }
 
@@ -646,11 +738,28 @@ tokenized_state_machine! { cycle_budget {
         assert(post.observers =~= pre.observers);
     }
 
+    #[inductive(start_meter)]
+    fn start_meter_inductive(pre: Self, post: Self) {}
+
+    #[inductive(issue_pair)]
+    fn issue_pair_inductive(pre: Self, post: Self) {}
+
     #[inductive(retire_ceiling)]
     fn retire_ceiling_inductive(pre: Self, post: Self) {}
 
     #[inductive(prepare_reservation)]
     fn prepare_reservation_inductive(pre: Self, post: Self, wanted: nat) {}
+
+    #[inductive(pay_pair)]
+    fn pay_pair_inductive(pre: Self, post: Self, issued: nat, next: nat) {}
+
+    #[inductive(redeem)]
+    fn redeem_inductive(pre: Self, post: Self, issued: nat, next: nat) {}
+
+    #[inductive(release_position)]
+    fn release_position_inductive(pre: Self, post: Self, pos: int) {
+        assert(post.published.len() == pre.published.len() + 1);
+    }
 
     #[inductive(spend_tail)]
     fn spend_tail_inductive(pre: Self, post: Self, delta: nat) {}
@@ -695,7 +804,7 @@ tokenized_state_machine! { cycle_budget {
 }}
 
 objective_tokens!(cycle_budget {
-    Instance, tail_pos, floor, next_id, active_seq, retired_seq, observers, retired, budget
+    Instance, tail_pos, floor, next_id, active_seq, retired_seq, observers, retired, budget, published, meter
 });
 
 pub(in crate::queues) type CycleInstance = cycle_budget::Instance;
@@ -707,6 +816,15 @@ pub(in crate::queues) type CycleRetiredSeq = cycle_budget::retired_seq;
 pub(in crate::queues) type CycleObserverTok = cycle_budget::observers;
 pub(in crate::queues) type CycleRetiredTok = cycle_budget::retired;
 pub(in crate::queues) type CycleBudgetTok = cycle_budget::budget;
+pub(in crate::queues) type CyclePermits = cycle_budget::permits;
+pub(in crate::queues) type CyclePublished = cycle_budget::published;
+pub(in crate::queues) type CycleMeter = cycle_budget::meter;
+pub(in crate::queues) type CycleGrant = (CycleBudgetTok, CyclePermits);
+
+pub(in crate::queues) open spec fn granted(grant: CycleGrant, id: InstanceId, amount: int) -> bool {
+    &&& grant.0.instance_id() == id && grant.1.instance_id() == id
+    &&& grant.0.count() == amount && grant.1.count() == amount
+}
 
 pub(in crate::queues) open spec fn budget_id(token: CycleBudgetTok) -> InstanceId {
     token.instance_id()
@@ -766,7 +884,7 @@ pub(in crate::queues) proof fn budget_join(
 pub(in crate::queues) proof fn start_cycle_budget(window: int, initial_pos: int)
     -> (tracked out: (
         CycleInstance, CycleTail, CycleFloor, CycleNextId,
-        CycleActiveSeq, CycleRetiredSeq, CycleBudgetTok,
+        CycleActiveSeq, CycleRetiredSeq, CycleGrant, CyclePublished,
     ))
     requires 0 < window < TICKET_PERIOD, 0 <= initial_pos,
     ensures
@@ -777,13 +895,14 @@ pub(in crate::queues) proof fn start_cycle_budget(window: int, initial_pos: int)
         out.3.instance_id() == out.0.id(), out.3.value() == 0nat,
         out.4.instance_id() == out.0.id(), out.4.value() == Seq::<(nat, int, real)>::empty(),
         out.5.instance_id() == out.0.id(), out.5.value() == Seq::<(nat, real)>::empty(),
-        out.6.instance_id() == out.0.id(), out.6.count() == (TICKET_PERIOD - 1 - window) as nat,
+        granted(out.6, out.0.id(), TICKET_PERIOD - 1 - window),
+        out.7.instance_id() == out.0.id(), out.7.value() == Set::<int>::empty(),
 {
     let tracked (
         Tracked(inst), Tracked(tail_pos), Tracked(floor), Tracked(next_id),
-        Tracked(active_seq), Tracked(retired_seq), _, _, Tracked(budget),
+        Tracked(active_seq), Tracked(retired_seq), _, _, Tracked(budget), Tracked(permits), Tracked(published), _,
     ) = cycle_budget::Instance::initialize(TICKET_PERIOD, window, initial_pos);
-    (inst, tail_pos, floor, next_id, active_seq, retired_seq, budget)
+    (inst, tail_pos, floor, next_id, active_seq, retired_seq, (budget, permits), published)
 }
 
 } // verus!

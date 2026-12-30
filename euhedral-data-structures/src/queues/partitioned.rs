@@ -9,6 +9,10 @@ use crate::atomics::thread_random;
 #[cfg(verus_keep_ghost)]
 use crate::atomics::thread_random::RandomStep;
 #[cfg(verus_keep_ghost)]
+pub use crate::queues::verus::partitioned::credits::{
+    DrainCredits, OfferBudget, OfferCredits, OfferMeter,
+};
+#[cfg(verus_keep_ghost)]
 pub use crate::queues::verus::partitioned::{PartitionBatch, PartitionPeek, PartitionPoll};
 pub use drains::PartitionedConsumer;
 #[cfg(verus_keep_ghost)]
@@ -16,7 +20,7 @@ pub use layout::sample_sum;
 pub use layout::{PartitionRefusal, PartitionedQueue};
 #[cfg(verus_keep_ghost)]
 pub use mp_access::{PartitionedMpAccess, PartitionedMpHeads};
-pub use producers::PartitionedProducer;
+pub use producers::{OfferDestination, PartitionedProducer};
 pub(super) use trusted::CallbackHistory;
 pub use trusted::DispatchHistory;
 pub use trusted::{CallbackReceipt, Dispatch};

@@ -671,6 +671,19 @@ thread_local! {
     static VISIBLE_PREFIX: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
 }
 
+#[test]
+fn a_panic_before_reservation_leaves_the_queue_open_and_empty() {
+    let source = QueueSource::new(NonZeroUsize::MIN, 4, Ending::Gracefully);
+    before_offer(|| panic!("stop before reservation"));
+    let stopped = panic::catch_unwind(AssertUnwindSafe(|| source.offer(frame(1))));
+    assert!(stopped.is_err());
+    assert_eq!(source.entries.count(), 0);
+    assert_eq!(source.size(), 0);
+    assert!(source.offer(frame(2)).is_ok());
+    assert_eq!(source.entries.count(), 1);
+    assert_eq!(source.size(), 1);
+}
+
 pub(in crate::ingest) fn before_offer(hook: impl FnOnce() + 'static) {
     BEFORE_OFFER.with(|slot| slot.replace(Some(Box::new(hook))));
 }

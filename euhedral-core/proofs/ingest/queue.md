@@ -85,6 +85,33 @@ The owner's weak upgrade, claim attempt and any later retry are separate
 operations. The proof does not join that entire path through the dynamic
 owner.
 
+## Entry transfer
+
+The [partition escrow](../../../euhedral-data-structures/src/queues/verus/partitioned/credits.rs)
+holds one linear count entry for each payment a consumer has yet to
+redeem. Starting it requires the whole initial budget and exclusive
+[reservation meter](../../../euhedral-data-structures/proofs/queues/counter-limits.md).
+The count must have fewer than `2^63 - 1` live entries before each
+increment. The queue's per-observation distance limits still apply.
+
+A successful counted offer spends two reservation units on the selected
+partition. Other partitions keep their budgets. The guard stays armed
+through selection and reservation. Once the producer owns the slot,
+it deposits its entry and receives permission for one release.
+The release cannot unwind. Refusal hands back the input and leaves
+the entry. Startup may also deposit an entry before reserving.
+
+Payment order can differ from FIFO order. Each slot release consumes
+one payment. The published set includes every redeemed position, so
+taking the next published item proves that at least one unredeemed
+entry remains. Frame identity comes from the queue's authenticated
+receipt. A second use of that receipt or one from another partition
+cannot advance the cursor. No producer return is needed.
+
+The [clients](../../tests/unit/ingest/queue/admission.rs) cover
+renewal between successful offers and redemption after polling a funded
+pointer. A held entry rules out an empty close until it is released.
+
 ## Native boundaries
 
 The [adapter checks](../../../tests/verus_trust/ingest_queue.rs)
@@ -103,9 +130,7 @@ claim retries, pending requests, clearing and notification of a publisher
 racing cancellation. The proofs do not guarantee progress or rule out a
 lost wakeup across these loops.
 
-Publication and removal have separate receipts. A consumer can take an
-item before its producer returns. The proof of release requires the entry
-guard for that drain. It does not derive that guard from publication for
-all interleavings. It also does not establish queue construction, initial
-batch acceptance or a global equality between the count and all outstanding
-items. The [core proof boundaries](../../PROOFS.md) apply throughout.
+A single authenticated removal can redeem its entry. The drain callback
+proof still takes an entry guard as input. Connecting each batch callback
+to its removal receipt, initial batch acceptance and global equality
+between the count and all outstanding items remain open. The [core proof boundaries](../../PROOFS.md) apply throughout.

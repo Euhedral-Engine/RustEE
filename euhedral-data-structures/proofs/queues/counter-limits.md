@@ -37,6 +37,37 @@ then establishes the distance limits. Giving up this bound permanently
 switches the session to per-reservation limits, including for its other
 producers. They can share that proof permission while the consumer runs.
 
+A fresh queue can instead surrender the entire initial budget and the
+exclusive floor authority to start a reservation meter. Its only source
+of new budget is a pair of counter units issued through that authority.
+After issuing `n` pairs, the logical tail plus all unspent units is at
+most `2 * n`. This covers the two separate advances during resize.
+An authenticated publication at position `p` requires a tail of at
+least `2 * (p + 1)`, so every such position is below `n`. A consumer
+can use this bound without waiting for the producer to return.
+
+Reservation units do not suffice to publish. The
+[cycle protocol](../../src/queues/sp_access/verus/multi_producer/cycle_budget.rs)
+tracks a second set of units for slot releases. Ordinary budget operations
+supply both. A counted partition surrenders both initial balances.
+Only a deposit in its [escrow](../../src/queues/verus/partitioned/credits.rs)
+supplies release units. Each release consumes two units and registers
+one distinct position. The number of released positions never exceeds
+the number of deposits.
+
+The sole reader holds a separate redemption cursor per partition. A
+[counted drain](../../src/queues/core/assembly/drain_guard.rs) checks the
+slot receipt against this cursor and the advanced consumer head. It
+moves one entry into the guard before calling the consumer. A rejected
+front leaves both cursors unchanged. The callback check also
+pins their order
+because a normal return alone cannot distinguish an early guard update
+from a late one.
+
+The meter counts grants across the lifetime of the queue. It places
+no limit on their total and cannot establish the distance from any
+saved observation. The same per-observation limits apply.
+
 The separate [stationary bounded protocol](../../src/queues/sp_access/native/bounded_mp.rs)
 uses six [trusted wrappers](../../src/queues/sp_access/native/counter_limits.rs).
 The loads of tail, epoch and head each return a linear observation token.

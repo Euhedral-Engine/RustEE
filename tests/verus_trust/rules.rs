@@ -1664,7 +1664,7 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
                     unsafe {
                         self.mp_publish(chunk, position, item);
                     }
-                    verus_exec_expr! { Tracked((BatchState { plan, shared, instance, grants, events }, seen)) }",
+                    verus_exec_expr! { Tracked((BatchState { plan, shared, instance, grants, permits, events }, seen)) }",
                 ),
                 (
                     "mp_publish_batch",
@@ -3309,7 +3309,7 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
                  }
                  let lock = consumer.core.consumer_lock_guard();
                  let batch = (limit - *total).min(consumer.core.max_consume_batch());
-                 let drained = unsafe { consumer.core.sc_drain(consume, stop, batch) };
+                 let drained = unsafe { consumer.core.sc_drain(&(), consume, stop, batch) };
                  *total += drained;
                  let done = drained >= batch;
                  { consumer_lock::finish_consumer_lock_with_right(lock); }
@@ -4469,9 +4469,8 @@ fn mp_reserve_retry_attribute(path: &str, tokens: &[Token], start: usize) -> boo
     if !head.iter().map(|token| token.text.as_str()).eq(prefix) {
         return false;
     }
-    let decl = super::tokens::tokens(
-        "pub(in crate::queues::core) unsafe fn mp_reserve<const SINGLE: bool>(",
-    );
+    let decl =
+        super::tokens::tokens("pub(in crate::queues) unsafe fn mp_reserve<const SINGLE: bool>(");
     let matches_decl = tokens
         .get(start + prefix.len()..start + prefix.len() + decl.len())
         .is_some_and(|tail| {
@@ -5250,9 +5249,12 @@ fn drain_prophecy(path: &str, tokens: &[Token], start: usize) -> bool {
                 || at("", "pub open spec fn callbacks_ready<T, C: FnMut(T), F: FnMut(&T) -> bool>(
                     consume: C, stop: Option<F>,
                 ) -> bool {")
-                || ["SingleDrainContext", "MultiDrainContext"].iter().any(|owner| {
-                    let context = format!("impl<'a, T, S: SlotStorage<T>, C: FnMut(T), F: FnMut(&T) -> bool>
-                        PartitionDrain for {owner}<'a, T, S, C, F> {{");
+                || [
+                    ("SingleDrainContext", ", D: DrainGuard", ", D"),
+                    ("MultiDrainContext", "", ""),
+                ].iter().any(|(owner, bound, argument)| {
+                    let context = format!("impl<'a, T, S: SlotStorage<T>, C: FnMut(T), F: FnMut(&T) -> bool{bound}>
+                        PartitionDrain for {owner}<'a, T, S, C, F{argument}> {{");
                     at(&context, "closed spec fn future_partitions(&self) -> Seq<Self::Partition> {")
                         || at(&context, "closed spec fn ready(&self) -> bool {")
                         || at(&context, "closed spec fn recorded(&self, visits: Visits<Self::Partition>) -> bool {")

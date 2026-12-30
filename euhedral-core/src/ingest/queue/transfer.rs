@@ -4,7 +4,8 @@
 mod admission;
 #[cfg(verus_keep_ghost)]
 use super::contracts::{
-    Admission, Batches, Closing, Drains, Entry, Offers, Prefixes, Published, Visits, Writers, scan,
+    Admission, Batches, Closing, Drains, Entry, Offers, Prefixes, Published, Settlement, Visits,
+    Writers, scan,
 };
 #[cfg(verus_keep_ghost)]
 use euhedral_data_structures::atomics::{CountCursor, CountMachine, WordCursors};
@@ -81,19 +82,16 @@ fn enter_frame<T>(count: &ClosableCount, frame: T) -> Result<T, T> {
     result
 }
 
-#[derive(Clone, Copy)]
-#[verus_verify]
-pub(super) enum Destination {
-    Random,
-    Seed(u64),
-    Partition(usize),
-}
+#[cfg(verus_keep_ghost)]
+use euhedral_data_structures::queues::partitioned::OfferBudget;
+pub(super) use euhedral_data_structures::queues::partitioned::OfferDestination as Destination;
 
 #[verus_spec(result =>
     with Tracked(history): Tracked<&mut Offers<T>>, Tracked(mp): Tracked<&mut Writers<T>>,
+        Tracked(funds): Tracked<&mut Map<int, OfferBudget>>,
         Tracked(view): Tracked<&mut ViewSeen>, Ghost(held_ns): Ghost<int>,
         Tracked(seen): Tracked<Option<&CountMachine::closed_at>>
-        -> publication: (Ghost<usize>, Tracked<Option<Published<T>>>, Tracked<Admission>)
+        -> publication: (Ghost<usize>, Tracked<Option<Published<T>>>, Tracked<Settlement>)
     requires
         count.wf(), count.shared(),
         call_requires(before_offer, ()),
@@ -103,11 +101,7 @@ pub(super) enum Destination {
         producer.producer_partitions().len() > 0,
         old(history).matches(producer.dispatch_identity(), producer.producer_partitions()),
         old(mp).ready_for(producer.producer_partitions(), old(view)@),
-        destination is Random ==> old(mp).has_budget_all(producer.producer_partitions().len() as int, 2),
-        destination matches Destination::Partition(i) ==> i < producer.producer_partitions().len()
-            ==> old(mp).has_budget(i as int, 2),
-        destination matches Destination::Seed(s) ==> old(mp).has_budget(
-            s as int * producer.producer_partitions().len() / 0x1_0000_0000_0000_0000, 2),
+        destination.funded(producer.producer_partitions().len(), old(mp), old(funds), count.id()),
     ensures
         seen.is_some() ==> result == Err(frame),
         publication.2@.1.instance_id() == count.id(),
@@ -117,8 +111,19 @@ pub(super) enum Destination {
             && final(history).events() == old(history).events() && *final(mp) == *old(mp),
         result.is_err() ==> (publication.2@.0 matches Err(left)
             && left.instance_id() == count.id() && left.count() == 1),
-        result.is_ok() ==> (publication.2@.0 matches Ok(entry)
-            && entry.instance_id() == count.id() && entry.multiset().len() == 1),
+        result.is_ok() ==> publication.2@.0 == Ok(()),
+        result.is_ok() ==> destination.recorded(
+            old(history), final(history), producer.producer_partitions(), publication.0@, frame,
+        ),
+        *final(mp) == *old(mp),
+        result.is_err() ==> *final(funds) == *old(funds),
+        result.is_ok() ==> {
+            let p = publication.0@ as int;
+            &&& final(funds).contains_key(p)
+            &&& final(funds)[p].bound(&final(mp).sessions[p], count.id())
+            &&& final(funds)[p].remaining() + 2 == old(funds)[p].remaining()
+            &&& *final(funds) == old(funds).insert(p, final(funds)[p])
+        },
         final(history).matches(old(history).identity(), old(history).handles()),
         final(mp).ready_for(producer.producer_partitions(), final(view)@),
         final(mp).sessions == old(mp).sessions,
@@ -146,7 +151,7 @@ pub(super) fn publish_counted<T: CompactPointer>(
         let ghost index: usize;
         count.shared_access(view@);
         let tracked admission: Admission;
-        let tracked settled: Admission;
+        let tracked settled: Settlement;
     }
     let entered_frame = {
         proof_with! { Tracked(&mut *view), Tracked(&mut None), Tracked(seen) => Tracked(admission) }
@@ -155,7 +160,7 @@ pub(super) fn publish_counted<T: CompactPointer>(
     proof! { mp.ready_later(producer.producer_partitions(), start, view@); }
     let result = if entered_frame.is_err() {
         let refused = entered_frame.err().unwrap();
-        proof! { settled = admission; receipt = None; index = 0usize; }
+        proof! { settled = (Err(admission.0.tracked_unwrap_err()), admission.1); receipt = None; index = 0usize; }
         Err(refused)
     } else {
         let frame = entered_frame.ok().unwrap();
@@ -167,46 +172,15 @@ pub(super) fn publish_counted<T: CompactPointer>(
         proof_with! { Tracked(admission.0.tracked_unwrap()), Tracked(&mut handle) }
         entered.add(1);
         before_offer();
-        let offered = match destination {
-            Destination::Random => {
-                proof_decl! { let ghost observation; }
-                let result = {
-                    proof_with! { Tracked(history), Tracked(mp), Tracked(&mut *view) => (Ghost(observation), Tracked(receipt)) }
-                    producer.offer(frame)
-                };
-                proof! { index = observation.1.unwrap().0; }
-                result
+        proof_decl! { let tracked disposition; }
+        let offered = {
+            proof_with! {
+                Tracked(history), Tracked(mp), Tracked(funds), Tracked(&mut *view), Tracked(handle)
+                => (Ghost(index), Tracked(receipt), Tracked(disposition))
             }
-            Destination::Seed(seed) => {
-                proof_decl! { let ghost observation; }
-                let result = {
-                    proof_with! { Tracked(history), Tracked(mp), Tracked(&mut *view) => (Ghost(observation), Tracked(receipt)) }
-                    producer.offer_seeded(seed, frame)
-                };
-                proof! { index = observation.unwrap().0; }
-                result
-            }
-            Destination::Partition(partition) => {
-                proof! { index = partition; }
-                proof_with! { Tracked(history), Tracked(mp), Tracked(&mut *view) => (_, Tracked(receipt)) }
-                producer.offer_to(partition, frame)
-            }
+            producer.offer_counted(destination, frame, entered)
         };
-
-        if offered.is_ok() {
-            proof_decl! { let tracked kept; }
-            proof_with! { Tracked(&mut handle) => Tracked(kept) }
-            entered.keep();
-            proof! { settled = (Ok(kept), admission.1); }
-        } else {
-            proof_decl! { let tracked left; let ghost before_leave = view@; }
-            proof_with! { Tracked(&mut *view), Tracked(&mut handle) => Tracked(left) }
-            entered.leave_now();
-            proof! {
-                mp.ready_later(producer.producer_partitions(), before_leave, view@);
-                settled = (Err(left), admission.1);
-            }
-        }
+        proof! { settled = (disposition, admission.1); }
         offered
     };
     proof_with! { |= (Ghost(index), Tracked(receipt), Tracked(settled)) }

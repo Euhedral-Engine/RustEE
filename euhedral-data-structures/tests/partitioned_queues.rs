@@ -4,6 +4,8 @@
     reason = "test fixtures: the test thread locks its drop records"
 )]
 
+use euhedral_data_structures::atomics::{ClosableCount, Leaving};
+use euhedral_data_structures::queues::partitioned::OfferDestination;
 use euhedral_data_structures::queues::{
     PartitionedMpmcQueue, PartitionedMpscQueue, PartitionedSpmcQueue, PartitionedSpscQueue,
 };
@@ -202,4 +204,119 @@ fn a_stateful_stop_sees_each_front_once_across_targeted_and_scanned_drains() {
     check!(PartitionedMpscQueue);
     check!(PartitionedSpmcQueue);
     check!(PartitionedMpmcQueue);
+}
+
+#[test]
+fn counted_offers_leave_each_entry_for_its_consumer() {
+    let count = ClosableCount::new();
+    let (queue, producer, mut consumer) = PartitionedMpscQueue::with_partitions_and_handles(2, 4);
+    for (item, destination) in [
+        OfferDestination::Partition(0),
+        OfferDestination::Seed(u64::MAX),
+        OfferDestination::Random,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let guard = Leaving::new(&count);
+        assert!(count.enter());
+        guard.add(1);
+        assert_eq!(producer.offer_counted(destination, item, guard), Ok(()));
+        assert_eq!(count.count(), 1);
+        assert!(!count.close_if_empty());
+        let removed = match destination {
+            OfferDestination::Partition(i) => consumer.poll_partition(i),
+            OfferDestination::Seed(_) => consumer.poll_partition(1),
+            OfferDestination::Random => consumer.poll(),
+        };
+        assert_eq!(removed, Some(item));
+        count.leave(1);
+        assert!(queue.is_empty());
+    }
+    assert!(count.close_if_empty());
+}
+
+#[test]
+fn counted_offers_return_the_item_and_balance_refused_entries() {
+    let count = ClosableCount::new();
+    let (queue, producer, _consumer) = PartitionedMpscQueue::with_partitions_and_handles(2, 4);
+    for (partition, held) in [(0, 0), (0, 2), (2, 1)] {
+        let guard = Leaving::new(&count);
+        for _ in 0..held {
+            assert!(count.enter());
+            guard.add(1);
+        }
+        let item = Box::new(held);
+        let original = std::ptr::from_ref(&*item);
+        let returned = producer
+            .offer_counted(OfferDestination::Partition(partition), item, guard)
+            .unwrap_err();
+        assert_eq!(std::ptr::from_ref(&*returned), original);
+        assert_eq!(count.count(), 0);
+        assert!(queue.is_empty());
+    }
+    assert!(count.close_if_empty());
+}
+
+#[test]
+fn counted_drains_hold_each_accepted_entry_and_retain_a_stopped_front() {
+    let count = ClosableCount::new();
+    let (queue, producer, mut consumer) = PartitionedMpscQueue::with_partitions_and_handles(2, 4);
+    for (part, item) in [(0, 10), (0, 11), (1, 20), (1, 21)] {
+        let entry = Leaving::new(&count);
+        assert!(count.enter());
+        entry.add(1);
+        producer
+            .offer_counted(OfferDestination::Partition(part), item, entry)
+            .unwrap();
+    }
+
+    let guard = Leaving::new(&count);
+    let mut delivered = Vec::new();
+    let mut record = |item| delivered.push((item, guard.held()));
+    assert_eq!(consumer.drain_counted(&guard, &mut record, |_| false, 0), 0);
+    assert_eq!(
+        consumer.drain_counted(&guard, &mut record, |item| *item == 11, 2),
+        2
+    );
+    assert_eq!(guard.held(), 2);
+    assert_eq!(consumer.drain_counted(&guard, record, |_| false, 4), 2);
+    assert_eq!(delivered, [(10, 1), (20, 2), (11, 3), (21, 4)]);
+    assert!(queue.is_empty());
+    assert_eq!(count.count(), 4);
+    guard.leave_now();
+    assert!(count.close_if_empty());
+}
+
+#[test]
+fn counted_drains_release_a_panicking_callback_entry_and_keep_the_suffix() {
+    let count = ClosableCount::new();
+    let (_queue, producer, mut consumer) = PartitionedMpscQueue::with_partitions_and_handles(1, 4);
+    for item in [10, 11] {
+        let entry = Leaving::new(&count);
+        assert!(count.enter());
+        entry.add(1);
+        producer
+            .offer_counted(OfferDestination::Partition(0), item, entry)
+            .unwrap();
+    }
+    let mut seen = None;
+    let panic = catch_unwind(AssertUnwindSafe(|| {
+        let guard = Leaving::new(&count);
+        consumer.drain_counted(
+            &guard,
+            |item| {
+                seen = Some((item, guard.held()));
+                panic!("callback");
+            },
+            |_| false,
+            2,
+        )
+    }));
+    assert!(panic.is_err());
+    assert_eq!(seen, Some((10, 1)));
+    assert_eq!(count.count(), 1);
+    assert_eq!(consumer.poll_partition(0), Some(11));
+    count.leave(1);
+    assert!(count.close_if_empty());
 }

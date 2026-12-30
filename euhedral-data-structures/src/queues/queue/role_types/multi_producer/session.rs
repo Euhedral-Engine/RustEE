@@ -11,8 +11,8 @@ use crate::queues::core::assembly::mp_reserve::{published_item, published_on_tai
 use crate::queues::queue::sink::TransferBound;
 use crate::queues::queue_utils::MAX_SIZE;
 use crate::queues::sp_access::verus::multi_producer::cycle_budget::{
-    CycleBudgetTok, PER_RESERVATION, budget_count, budget_id, budget_join, budget_split, obs_floor,
-    obs_id, obs_weight, retired_weight,
+    CycleBudgetTok, CycleMeter, CyclePermits, METER_START, PER_RESERVATION, budget_count,
+    budget_id, budget_join, budget_split, obs_floor, obs_id, obs_weight, retired_weight,
 };
 use crate::queues::sp_access::verus::multi_producer::live::{
     CycleFloorTok, CycleObserver, FullSample, HeadRead, LiveGrant, LiveShared, ObserverShare,
@@ -20,12 +20,12 @@ use crate::queues::sp_access::verus::multi_producer::live::{
     clone_publication, distinct_pub_positions, enter_peer_observer as live_enter_peer_observer,
     enter_peer_observer_at_head as live_enter_peer_observer_at_head, fifo_order_positions,
     head_bound_after_observer as live_head_bound_after_observer,
-    head_bound_order as live_head_bound_order, head_read_budget_upper_bound,
-    leave_observer as live_leave_observer, pending_after_front, prepare_reservation,
-    publication_budget_bound, publications_span_chunks,
+    head_bound_order as live_head_bound_order, head_read_budget_upper_bound, issue_pair,
+    leave_observer as live_leave_observer, metered_publication, pending_after_front,
+    prepare_reservation, publication_budget_bound, publications_span_chunks,
     reclaim_observer_share as live_reclaim_observer_share, retire_cycle_ceiling,
     slide_cycle_floor_pair as live_slide_cycle_floor_pair,
-    slide_cycle_floor_sole as live_slide_cycle_floor_sole, tail_read_behind_capacity,
+    slide_cycle_floor_sole as live_slide_cycle_floor_sole, start_meter, tail_read_behind_capacity,
     tail_read_budget_upper_bound,
 };
 use crate::queues::sp_access::verus::multi_producer::observations::{
@@ -42,7 +42,9 @@ use std::marker::PhantomData;
 use vstd::cell::CellId;
 use vstd::invariant::OpenInvariantCredit;
 use vstd::prelude::*;
+use vstd::resource::ghost_var::GhostVar;
 use vstd::shared::Shared;
+use vstd::tokens::CountToken;
 use vstd::tokens::ElementToken;
 use vstd::tokens::UniqueElementToken;
 
@@ -81,6 +83,7 @@ pub(in crate::queues) tracked struct MpSinkAttachment<T, S: SlotStorage<T>> {
 /// Renewable per-observation cycle budget for multi-producer claims and resizes.
 pub tracked struct MpCycleBudget {
     pub(in crate::queues) tracked inner: CycleBudgetTok,
+    pub(in crate::queues) tracked permits: CyclePermits,
 }
 
 /// Registered per-producer observation floor and quorum-share token.
@@ -352,7 +355,7 @@ impl<T, S: SlotStorage<T>> MpLiveSession<T, S> {
 
     /// Whether `budget` belongs to this session's cycle budget instance.
     pub closed spec fn owns_budget(&self, budget: &MpCycleBudget) -> bool {
-        budget_id(budget.inner) == self.shared@.constant().cycle.id()
+        budget_id(budget.inner) == self.shared@.constant().cycle.id() && budget.paired()
     }
 
     /// Whether `observer` is ready for observations at `view`.
@@ -405,6 +408,78 @@ impl<T, S: SlotStorage<T>> MpLiveSession<T, S> {
         &&& view.contains(self.shared@.constant().base)
     }
 
+    pub(in crate::queues) open spec fn metered(
+        &self, meter: &CycleMeter, issued: nat, next: nat,
+    ) -> bool {
+        &&& meter.instance_id() == self.shared@.constant().cycle.id()
+        &&& meter.value() == (issued, next)
+    }
+
+    pub(in crate::queues) open spec fn reserving(&self, floor: &GhostVar<int>, reservations: nat) -> bool {
+        &&& floor.id() == self.shared@.constant().cycle_floor_id
+        &&& floor@ == METER_START - 2 * reservations
+    }
+
+    pub(in crate::queues) proof fn start_meter(
+        tracked &self, tracked credit: OpenInvariantCredit,
+        tracked head: MpConsumerHead<T, S>, tracked budget: MpCycleBudget, view: ThreadView,
+    ) -> (tracked pair: (GhostVar<int>, CycleMeter))
+        requires
+            self.consumer_head_ready(&head, view), head.cycle_floor() == 0,
+            self.owns_budget(&budget),
+            budget.remaining() == (MP_TICKET_PERIOD - 1 - self.window()) as nat,
+        ensures self.reserving(&pair.0, 0), self.metered(&pair.1, 0, 0),
+        opens_invariants [self.namespace()]
+    {
+        let tracked mut floor = head.floor;
+        let tracked meter = start_meter(self.shared.borrow(), credit, &mut floor, (budget.inner, budget.permits));
+        (floor, meter)
+    }
+
+    pub(in crate::queues) proof fn reserve_offer(
+        tracked &self, tracked credit: OpenInvariantCredit,
+        tracked floor: &mut GhostVar<int>, reservations: nat,
+    ) -> (tracked units: CycleBudgetTok)
+        requires self.reserving(old(floor), reservations),
+        ensures
+            self.reserving(final(floor), reservations + 1),
+            budget_id(units) == self.shared@.constant().cycle.id(), budget_count(units) == 2,
+        opens_invariants [self.namespace()]
+    {
+        issue_pair(self.shared.borrow(), credit, floor)
+    }
+
+    pub(in crate::queues) proof fn paid_budget(
+        &self, tracked inner: CycleBudgetTok, tracked permits: CyclePermits,
+    ) -> (tracked budget: MpCycleBudget)
+        requires budget_id(inner) == self.shared@.constant().cycle.id(),
+            permits.instance_id() == budget_id(inner), permits.count() == budget_count(inner),
+        ensures self.owns_budget(&budget), budget.remaining() == budget_count(inner),
+    {
+        MpCycleBudget { inner, permits }
+    }
+
+    pub(in crate::queues) proof fn reveal_namespace(&self)
+        ensures self.namespace() == self.shared@.namespace(),
+    {}
+
+    pub(in crate::queues) proof fn reveal_budget(&self, budget: &MpCycleBudget)
+        requires self.owns_budget(budget),
+        ensures budget_id(budget.inner) == self.shared@.constant().cycle.id(),
+            budget_count(budget.inner) == budget.remaining(),
+    {}
+
+    pub(in crate::queues) proof fn metered_position(
+        tracked &self, tracked credit: OpenInvariantCredit, tracked floor: &GhostVar<int>, issued: nat,
+        tracked receipt: &MpOfferReceipt<T, S>, item: T,
+    )
+        requires self.reserving(floor, issued), self.published_offer(receipt, item),
+        ensures 0 <= receipt.slot_position() < issued,
+        opens_invariants [self.namespace()]
+    {
+        metered_publication(self.shared.borrow(), credit, floor, receipt.pub_receipt.tracked_borrow());
+    }
+
     /// A producer can request credit for one reservation at a time on this session.
     pub closed spec fn per_reservation(&self, head: &MpConsumerHead<T, S>) -> bool {
         &&& head.floor.id() == self.shared@.constant().cycle_floor_id
@@ -437,7 +512,7 @@ impl<T, S: SlotStorage<T>> MpLiveSession<T, S> {
         opens_invariants [self.namespace()]
     {
         let tracked inner = prepare_reservation(self.shared.borrow(), credit, &head.floor, 2);
-        MpCycleBudget { inner }
+        MpCycleBudget { inner: inner.0, permits: inner.1 }
     }
 
     pub(super) proof fn open_reservation_limits<'a>(
@@ -1572,7 +1647,7 @@ impl<T, S: SlotStorage<T>> MpLiveSession<T, S> {
         let tracked inner = live_slide_cycle_floor_sole(
             self.shared.borrow(), credit, &mut obs.inner, &mut head.floor, new_floor, view,
         );
-        MpCycleBudget { inner }
+        MpCycleBudget { inner: inner.0, permits: inner.1 }
     }
 
     /// Slides the shared cycle floor up to `new_floor` when two observers hold shares summing to `1`,
@@ -1611,7 +1686,7 @@ impl<T, S: SlotStorage<T>> MpLiveSession<T, S> {
         let tracked (o1, o2, extra) = live_slide_cycle_floor_pair(
             self.shared.borrow(), credit, obs1.inner, obs2.inner, &mut head.floor, new_floor, view,
         );
-        (MpCycleObserver { inner: o1 }, MpCycleObserver { inner: o2 }, MpCycleBudget { inner: extra })
+        (MpCycleObserver { inner: o1 }, MpCycleObserver { inner: o2 }, MpCycleBudget { inner: extra.0, permits: extra.1 })
     }
 
     /// Publications outside the held front's window are in later chunks.
@@ -2049,6 +2124,7 @@ impl<T, S: SlotStorage<T>> MpLiveSession<T, S> {
         ensures
             self.shared@.namespace() == self.namespace(),
             consumer.arc().mp_attached(),
+            consumer.arc().mp_live_shared() == self.shared@,
             consumer.arc().mp_live_shared().constant().pub_log == self.shared@.constant().pub_log,
     {}
 
@@ -2174,6 +2250,8 @@ impl<T, S: SlotStorage<T>> MpLiveSession<T, S> {
             self.shared@.constant().observer.is_none(),
             self.shared@.constant().observer_ready(observer.inner, view),
             budget_id(budget.inner) == self.shared@.constant().cycle.id(),
+            budget.permits.instance_id() == self.shared@.constant().cycle.id(),
+            budget.permits.count() == budget_count(budget.inner),
             budget_count(budget.inner) == budget.remaining(),
             self.shared@.constant().words.bounded() == self.is_bounded(),
             self.shared@.constant().words.window() == self.window(),
@@ -2194,6 +2272,8 @@ impl<T, S: SlotStorage<T>> MpLiveSession<T, S> {
             self.consumer_head_ready(head, view),
             self.shared@.constant().observer_ready(obs.inner, view),
             budget_id(budget.inner) == self.shared@.constant().cycle.id(),
+            budget.permits.instance_id() == self.shared@.constant().cycle.id(),
+            budget.permits.count() == budget_count(budget.inner),
             budget_count(budget.inner) + units == MP_TICKET_PERIOD - 1 - self.window(),
             observations::issued(*read, self.shared@.constant().tail_reads),
             observations::reached(*read, start + units),
@@ -2232,6 +2312,8 @@ impl<T, S: SlotStorage<T>> MpLiveSession<T, S> {
             },
             self.shared@.constant().observer_ready(observer.inner, end_view),
             budget_id(budget.inner) == self.shared@.constant().cycle.id(),
+            budget.permits.instance_id() == self.shared@.constant().cycle.id(),
+            budget.permits.count() == budget_count(budget.inner),
             event.is_some() == result.is_ok(),
             start_bound.is_some() == result.is_ok(),
             end_read.is_some() == result.is_ok(),
@@ -2336,6 +2418,8 @@ impl<T, S: SlotStorage<T>> MpLiveSession<T, S> {
             },
             self.shared@.constant().observer_ready(observer.inner, end_view),
             budget_id(budget.inner) == self.shared@.constant().cycle.id(),
+            budget.permits.instance_id() == self.shared@.constant().cycle.id(),
+            budget.permits.count() == budget_count(budget.inner),
             0 <= moved <= old_items@.len(),
             allocated_capacity(final_items) == allocated_capacity(old_items),
             forall |i: int| #[trigger] events.contains_key(i) <==> 0 <= i < moved,
@@ -2437,6 +2521,11 @@ impl<T, S: SlotStorage<T>> MpLiveSession<T, S> {
 }
 
 impl MpCycleBudget {
+    pub closed spec fn paired(&self) -> bool {
+        &&& self.permits.instance_id() == budget_id(self.inner)
+        &&& self.permits.count() == budget_count(self.inner)
+    }
+
     /// Remaining counter units available in this budget share.
     pub closed spec fn remaining(&self) -> nat {
         budget_count(self.inner)
@@ -2455,10 +2544,12 @@ impl MpCycleBudget {
             part.remaining() == amount,
             final(self).remaining() == old(self).remaining() - amount,
             part.same_queue(old(self)),
+            old(self).paired() ==> part.paired() && final(self).paired(),
             final(self).same_queue(old(self)),
     {
         let tracked inner = budget_split(&mut self.inner, amount);
-        Self { inner }
+        let tracked permits = self.permits.split(if self.permits.count() >= amount { amount } else { 0 });
+        Self { inner, permits }
     }
 
     /// Exposes budget identity preservation across `split`.
@@ -2486,7 +2577,11 @@ impl MpCycleBudget {
         ensures
             final(self).same_queue(old(self)),
             final(self).remaining() == old(self).remaining() + other.remaining(),
+            old(self).paired() && other.paired() ==> final(self).paired(),
     {
+        if self.permits.instance_id() == other.permits.instance_id() {
+            self.permits.join(other.permits);
+        }
         budget_join(&mut self.inner, other.inner);
     }
 
@@ -3150,7 +3245,7 @@ impl<T, C: Role, S: SlotStorage<T>> Queue<T, Multi, C, S> {
         };
         (
             session,
-            MpCycleBudget { inner: budget },
+            MpCycleBudget { inner: budget.0, permits: budget.1 },
             MpCycleObserver { inner: observer },
             MpConsumerHead { floor, _phantom: PhantomData },
             seen,
@@ -3204,7 +3299,7 @@ impl<T, C: Role, S: SlotStorage<T>> Queue<T, Multi, C, S> {
         };
         (
             session,
-            MpCycleBudget { inner: budget },
+            MpCycleBudget { inner: budget.0, permits: budget.1 },
             MpCycleObserver { inner: observer },
             MpConsumerHead { floor, _phantom: PhantomData },
             seen,
@@ -3259,7 +3354,7 @@ impl<T, C: Role, S: SlotStorage<T>> Queue<T, Multi, C, S> {
         };
         (
             session,
-            MpCycleBudget { inner: budget },
+            MpCycleBudget { inner: budget.0, permits: budget.1 },
             MpCycleObserver { inner: observer },
             MpConsumerHead { floor, _phantom: PhantomData },
             seen,

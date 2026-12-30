@@ -14,12 +14,12 @@ pub(super) fn prefix_fill_source_problems(
             (
                 tokens,
                 "mp_fill",
-                "953feedcee827b3f217e7e6a324001c03ff97b27376971557123f37acaff1c35",
+                "968a5d15faaf5377421c26a30fa2fb7a81ab78bc7c9b2c1962609c4e33cd2a2c",
             ),
             (
                 tokens,
                 "mp_reserve",
-                "de12da539daa636edf0b68589f2e8c3afd550c2225f02f41239646e4abd7fd53",
+                "13a5b3d4062282df272fec938c3fc331129508f63353821d8c60f36c7ffe28cf",
             ),
         ],
         "euhedral-data-structures/src/queues/vec_prefix.rs" => &[(
@@ -27,15 +27,27 @@ pub(super) fn prefix_fill_source_problems(
             "take_batch",
             "f13af1ffb890a6bf7b832608cc8fd6e178af2abbcd11ae79f63047b6bf14b914",
         )],
-        "euhedral-data-structures/src/queues/queue/role_types/multi_producer.rs" => &[(
-            unique_item_body(
-                tokens,
-                "#[verus_verify] impl<T, S: SlotStorage<T>> Producer<T, Multi, S> {",
-            )
-            .unwrap_or(&[]),
-            "fill",
-            "6cdf812f199c7319cb0e1c384136a9f8e2acf1e84b0cfcbfb1be7972c53950a8",
+        "euhedral-data-structures/src/queues/partitioned/producers.rs" => &[(
+            tokens,
+            "offer_counted",
+            "d84ebc3ac2ccee9a6a3268fb619c485fced96842466a16716fa6806bc91c7f30",
         )],
+        "euhedral-data-structures/src/queues/queue/role_types/multi_producer.rs" => &[
+            (
+                tokens,
+                "offer_guarded",
+                "1c0c98adb11a8c013195e5f9dce143cd7156a28a0b1e7978bf26359e0f33bdd8",
+            ),
+            (
+                unique_item_body(
+                    tokens,
+                    "#[verus_verify] impl<T, S: SlotStorage<T>> Producer<T, Multi, S> {",
+                )
+                .unwrap_or(&[]),
+                "fill",
+                "1886b172b74c78f43a43bd57fda5518161cae17f9fef0326a3f2bdd0c0a78277",
+            ),
+        ],
         _ => return Vec::new(),
     };
     let lines: Vec<_> = source.lines().collect();
@@ -58,6 +70,42 @@ pub(super) fn prefix_fill_source_problems(
 fn queue_fill_uses_the_reserved_prefix_and_publishes_each_item() {
     let (_, _, sources) = read_workspace();
     for (name, original, replacement, method) in [
+        (
+            "partitioned/producers.rs",
+            "};\n                    unsigned_multiply_high(seed, self.producers.len() as u64) as usize",
+            "};\n                    0usize",
+            "offer_counted",
+        ),
+        (
+            "partitioned/producers.rs",
+            "held != 1",
+            "held == 0",
+            "offer_counted",
+        ),
+        (
+            "partitioned/producers.rs",
+            "guard.leave_now();",
+            "guard.keep();",
+            "offer_counted",
+        ),
+        (
+            "queue/role_types/multi_producer.rs",
+            "guard.keep();",
+            "guard.leave_now();",
+            "offer_guarded",
+        ),
+        (
+            "queue/role_types/multi_producer.rs",
+            "let reservation = unsafe {",
+            "guard.keep(); let reservation = unsafe {",
+            "offer_guarded",
+        ),
+        (
+            "queue/role_types/multi_producer.rs",
+            "self.core.mp_publish_offer(chunk, tail, item)",
+            "self.core.mp_publish_offer(chunk, 0, item)",
+            "offer_guarded",
+        ),
         (
             "core/assembly/mp_reserve.rs",
             "self.mp_publish_batch(chunk, tail, &mut drain, count);",

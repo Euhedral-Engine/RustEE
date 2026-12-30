@@ -70,6 +70,8 @@ fn routes(source: &[Token]) -> Vec<(&str, Vec<&str>)> {
             if pair[0].text != "fn"
                 || !(name == "drain"
                     || name == "take_partition"
+                    || name == "record"
+                    || name == "accept"
                     || name.starts_with("drain_")
                     || name.starts_with("sc_drain")
                     || name.starts_with("sc_transfer"))
@@ -101,60 +103,98 @@ fn fingerprint(source: &str) -> (usize, String) {
 // checked even if the final predicate and consumer calls stay unchanged.
 const ROUTES: &[(&str, usize, &str)] = &[
     (
+        "core/assembly/drain_guard.rs",
+        3,
+        "c0cb082f180c931f2439e9f006f714feef535d1b931c877d3fec45b55ebc42ed",
+    ),
+    (
         "core/assembly/single_consumer.rs",
         6,
-        "ef8165d8801753ce1dd44e7beb66b400c07aa8458b895a2c4d9a4a7b18fa8a0b",
+        "7b6dac423a7c253868c241f6ceff31e08cb9aac44e8c322f9ced48d33fdad216",
     ),
     (
         "queue/spsc.rs",
         6,
-        "fb0b351e896b49589ead124ab5f7e3981f2e80ee1a99c468e29e06d895251992",
+        "f5170fd42ade37bbeb7ac492e63bb4d2786341b31d0f68d9faca104be380c52c",
     ),
     (
         "queue/mpmc.rs",
         5,
-        "a99b94e0a2fa185199e20488da1d9567a02d7749942c88839f97aae2c1d98128",
+        "d5c9981f0ef4c17af401e150aee8001e4687e5e35eff201b7e9f920c4a13f58f",
     ),
     (
         "partitioned/targeted.rs",
         4,
-        "755ec287029498498a9c8467539842455e10839f877739d95bca8519f56a6374",
+        "db70ba0051261965bbe16b411ea8a790d3d04a55c990cc9b7b51a8e947dfcd1a",
     ),
     (
         "partitioned/trusted.rs",
         4,
-        "5d3703d998ecac497287b6112c19d2f55a8f72c46796c5afa0f6d6cc3c3fab26",
+        "942370683d078022cf3ebde16ad6957cc37b9068298d077e7df6827283c590a5",
     ),
     (
         "partitioned/drains.rs",
-        10,
-        "025c0da1b70f74a2dc7c04aa355dde725fd6e2fe9d82a206a874c4039111b0d4",
+        12,
+        "a944df3bdcc4b1abc99de0df7cc298885e78434b06652987a5eda846b6432358",
     ),
     (
         "partition_traversal.rs",
         2,
-        "1a8a6e12da89244e8870350f318b81519d1de3e7930b1f5939b098342ece7c84",
+        "46b55701df37d0c384e852d2b3c46abff5c49bbeb7033da59b9dff92e2acb03c",
     ),
 ];
 
 #[test]
 fn a_queue_drain_calls_the_predicate_once_and_delivers_only_accepted_items() {
     let root = workspace().join("euhedral-data-structures/src/queues");
+    let mut changed = Vec::new();
     for &(file, count, expected) in ROUTES {
         let source = read_source(&root.join(file));
         let (bodies, actual) = fingerprint(&source);
-        assert_eq!(bodies, count, "{file}: drain method coverage changed");
-        assert_eq!(
-            actual, expected,
-            "{file}: review invocation count, stop decisions and callback forwarding"
-        );
+        if bodies != count || actual != expected {
+            changed.push((file, bodies, actual));
+        }
     }
+    assert!(
+        changed.is_empty(),
+        "review invocation counts, stop decisions and callback forwarding: {changed:?}"
+    );
 }
 
 #[test]
 fn each_drain_route_preserves_its_actual_callback_invocations() {
     let root = workspace().join("euhedral-data-structures/src/queues");
+    let source = read_source(&root.join("core/assembly/single_consumer.rs"));
+    let payment = source.find("drain_guard::accept(core, guard,").unwrap();
+    let start = source[..payment].rfind("verus_exec_expr!").unwrap();
+    let end = source[payment..].find("consume(item);").unwrap() + payment;
+    let late = source.replacen(
+        &source[start..end + "consume(item);".len()],
+        &format!("consume(item); {}", &source[start..end]),
+        1,
+    );
+    assert_ne!(fingerprint(&source), fingerprint(&late));
     for (file, original, changed) in [
+        (
+            "core/assembly/drain_guard.rs",
+            "self.add(1);",
+            "self.add(0);",
+        ),
+        (
+            "core/assembly/drain_guard.rs",
+            "guard.record(",
+            "skip_payment(",
+        ),
+        (
+            "core/assembly/single_consumer.rs",
+            "drain_guard::accept(core, guard,",
+            "drain_guard::accept(core, &(),",
+        ),
+        (
+            "partitioned/drains.rs",
+            "self.drain_with_guard_from_zero(guard,",
+            "self.drain_with_guard_from_zero((),",
+        ),
         (
             "core/assembly/single_consumer.rs",
             "let stopped = stop(item_ref);",
@@ -212,8 +252,8 @@ fn each_drain_route_preserves_its_actual_callback_invocations() {
         ),
         (
             "queue/spsc.rs",
-            "self.core.sc_drain(consume, stop, limit)",
-            "self.core.sc_drain(consume, stop, 0)",
+            "self.core.sc_drain(guard, consume, stop, limit)",
+            "self.core.sc_drain(guard, consume, stop, 0)",
         ),
         (
             "queue/mpmc.rs",
@@ -222,8 +262,8 @@ fn each_drain_route_preserves_its_actual_callback_invocations() {
         ),
         (
             "partitioned/trusted.rs",
-            "consumer.drain_while_mut(consume, predicate, limit)",
-            "consumer.drain_while_mut(consume, &mut never_stop, limit)",
+            "consumer.drain_while_mut(guard, consume, predicate, limit)",
+            "consumer.drain_while_mut(guard, consume, &mut never_stop, limit)",
         ),
         (
             "partitioned/trusted.rs",
