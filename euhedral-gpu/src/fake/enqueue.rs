@@ -10,10 +10,11 @@ use euhedral_graph::{LaneId, Marker};
 
 use crate::{
     Args, Enqueue, GpuError, GraphHold, Kernel, Lane, LaneEnqueue, LaneStream, Launch, RawStream,
+    Stream,
 };
 
 use super::lane::FakeExclusiveGuard;
-use super::{FakeKernel, FakeQueue, FakeStream, QOp};
+use super::{FakeKernel, FakeLibraryCall, FakeQueue, FakeStream, QOp};
 
 /// An operation of a recording, replayed in recording order.
 #[derive(Clone, Debug)]
@@ -170,6 +171,28 @@ impl<'a> FakeEnqueue<'a> {
             rec: None,
             hold: None,
             exclusive: RefCell::new(exclusive),
+        }
+    }
+
+    /// Queues an opaque library call on the stepped device.
+    ///
+    /// Capture refuses the call because arbitrary host actions cannot be replayed as graph operations.
+    pub fn library_call(&mut self, call: &FakeLibraryCall) -> Result<(), GpuError> {
+        if self.rec.is_some() {
+            return Err(GpuError::Capture(
+                "fake library calls support direct submission only".into(),
+            ));
+        }
+        match &self.target {
+            Some(Real::Stream(stream)) => {
+                stream
+                    .gpu()
+                    .push_library(stream.global(), stream.lane_id(), call)
+            }
+            Some(Real::Lane(lane)) => lane.gpu.push_library(lane.global(), lane.lane.0, call),
+            None => Err(GpuError::Invalid(
+                "fake library call requires a stream".into(),
+            )),
         }
     }
 

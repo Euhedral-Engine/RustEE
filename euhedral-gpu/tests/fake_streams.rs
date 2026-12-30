@@ -11,10 +11,10 @@
 
 use std::sync::Arc;
 
-use euhedral_gpu::fake::{FakeFault, FakeGpu, FakeOp, FakeStream};
+use euhedral_gpu::fake::{FakeFault, FakeGpu, FakeLibraryCall, FakeOp, FakeStream};
 use euhedral_gpu::{
-    Args, CompileOptions, Enqueue, Gpu, GpuError, LaneEnqueue, Launch, Module, POISONED_STATUS,
-    Stream, StreamOptions,
+    Args, CompileOptions, Enqueue, Gpu, GpuError, Lane, LaneEnqueue, Launch, Module,
+    POISONED_STATUS, Sequence, Stream, StreamOptions,
 };
 use euhedral_graph::{LaneId, Marker, QueueId};
 
@@ -556,4 +556,224 @@ fn a_buffer_release_can_observe_quiesce_on_its_stream() {
     release();
     Stream::quiesce(&mut streams[0]);
     assert_eq!(owner.quiesce_count(), 2);
+}
+
+#[test]
+fn a_library_call_reads_ordered_inputs_and_writes_once_on_its_lane() {
+    let gpu = FakeGpu::new();
+    let (pool, mut streams) = lanes(&gpu, &["producer", "library", "independent"]);
+    let input = gpu.alloc(2);
+    let output = gpu.alloc(2);
+    let untouched = gpu.alloc(1);
+    let op = FakeLibraryCall::new(
+        "library copy",
+        &[("input", gpu.buffer(input, 2).unwrap())],
+        &[("output", gpu.buffer(output, 2).unwrap())],
+        |memory| {
+            let bytes: [u8; 2] = memory.read("input")?.try_into().unwrap();
+            let out = memory.write("output")?;
+            out[0] = bytes[0];
+            out[1] += bytes[1];
+            Ok(())
+        },
+    )
+    .unwrap();
+
+    streams[0]
+        .submit(|q| {
+            // SAFETY: the input remains live for the device steps.
+            unsafe { q.memset(input, 3, 2) }
+        })
+        .unwrap();
+    let ready = streams[0].mark().unwrap();
+    let library = streams[1].shared();
+    let (_, done) = library
+        .submit_marked_after(&[ready], |q| q.library_call(&op))
+        .unwrap();
+    streams[2]
+        .submit(|q| {
+            // SAFETY: the independent buffer remains live for the device steps.
+            unsafe { q.memset(untouched, 9, 1) }
+        })
+        .unwrap();
+    assert_eq!(gpu.read(output, 2), [0, 0]);
+
+    assert!(gpu.step());
+    assert!(!pool.reached(ready));
+    assert!(gpu.step());
+    assert!(pool.reached(ready));
+    assert!(gpu.step());
+    assert_eq!(gpu.read(output, 2), [0, 0]);
+
+    assert!(gpu.step());
+    assert!(!pool.reached(done));
+    assert_eq!(gpu.read(output, 2), [3, 3]);
+    assert_eq!(gpu.read(untouched, 1), [0]);
+
+    assert!(gpu.step());
+    assert!(pool.reached(done));
+    assert!(gpu.step());
+    assert_eq!(gpu.read(untouched, 1), [9]);
+    assert!(!gpu.step());
+    assert_eq!(
+        gpu.log()
+            .iter()
+            .filter(|op| matches!(
+                op,
+                FakeOp::LibraryCall {
+                    lane: 1,
+                    name: "library copy"
+                }
+            ))
+            .count(),
+        1
+    );
+    gpu.free(input);
+    gpu.free(output);
+    gpu.free(untouched);
+}
+
+#[test]
+fn a_refused_library_call_leaves_the_stream_and_buffers_untouched() {
+    let gpu = FakeGpu::new();
+    let foreign = FakeGpu::new();
+    let (_, mut streams) = lanes(&gpu, &["owner"]);
+    let addr = gpu.alloc(4);
+    assert_eq!(foreign.alloc(4), addr);
+    assert!(matches!(gpu.buffer(addr + 3, 2), Err(GpuError::Invalid(_))));
+    assert!(matches!(
+        gpu.buffer(addr + 1, usize::MAX),
+        Err(GpuError::Invalid(_))
+    ));
+    let op = FakeLibraryCall::new(
+        "foreign buffer",
+        &[],
+        &[("output", foreign.buffer(addr, 4).unwrap())],
+        |memory| {
+            memory.write("output")?.fill(5);
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert!(matches!(
+        streams[0].submit(|q| q.library_call(&op)),
+        Err(GpuError::Invalid(_))
+    ));
+
+    let local = FakeLibraryCall::new(
+        "local buffer",
+        &[],
+        &[("output", gpu.buffer(addr + 1, 2).unwrap())],
+        |memory| {
+            memory.write("output")?.fill(5);
+            Ok(())
+        },
+    )
+    .unwrap();
+    let captured = gpu.record(&mut [&mut streams[0]], |seq| {
+        seq.submit(0, |q| q.library_call(&local))
+    });
+    assert!(matches!(captured, Err(GpuError::Capture(_))));
+    assert!(!gpu.step());
+    assert_eq!(gpu.read(addr, 4), [0; 4]);
+    assert_eq!(foreign.read(addr, 4), [0; 4]);
+    assert!(gpu.log().is_empty());
+
+    streams[0].submit(|q| q.library_call(&local)).unwrap();
+    assert!(gpu.step());
+    assert_eq!(gpu.read(addr, 4), [0, 5, 5, 0]);
+    gpu.free(addr);
+    assert!(matches!(
+        streams[0].submit(|q| q.library_call(&local)),
+        Err(GpuError::Invalid(_))
+    ));
+    assert!(!gpu.step());
+}
+
+#[test]
+fn a_scripted_library_fault_retires_once_and_skips_waiting_work() {
+    let gpu = FakeGpu::new();
+    let (pool, mut streams) = lanes(&gpu, &["library", "waiting"]);
+    let retirer = Retirer::new(&pool);
+    let addr = gpu.alloc(1);
+    let fault =
+        FakeLibraryCall::new("scripted failure", &[], &[], |_| Err(FakeFault::Trap)).unwrap();
+    streams[0].submit(|q| q.library_call(&fault)).unwrap();
+    let capture = Arc::new(());
+    let pending_capture = Arc::downgrade(&capture);
+    let skipped = FakeLibraryCall::new("skipped call", &[], &[], move |_| {
+        assert_eq!(Arc::strong_count(&capture), 1);
+        panic!("a call behind a library fault must not execute");
+    })
+    .unwrap();
+    streams[0].submit(|q| q.library_call(&skipped)).unwrap();
+    drop(skipped);
+    assert!(pending_capture.upgrade().is_some());
+    let marker = streams[0].mark().unwrap();
+    streams[1].await_marker(marker).unwrap();
+    streams[1]
+        .submit(|q| {
+            // SAFETY: the buffer is live throughout the device steps.
+            unsafe { q.memset(addr, 8, 1) }
+        })
+        .unwrap();
+    retirer.arm(streams.remove(0));
+
+    assert!(gpu.step());
+    assert_eq!(
+        gpu.log(),
+        [FakeOp::LibraryCall {
+            lane: 0,
+            name: "scripted failure"
+        }]
+    );
+    gpu.run_until_idle();
+    assert!(pending_capture.upgrade().is_none());
+    let mut settled = retirer.settled();
+    assert_eq!(settled.len(), 1);
+    let (mut stream, ticket) = settled.remove(0);
+    assert_eq!(ticket.status(), 710);
+    assert!(matches!(
+        stream.confirm_retired(ticket),
+        Some(GpuError::Poisoned(cause))
+            if matches!(*cause, GpuError::Fault { call: "scripted failure", code: 710, .. })
+    ));
+    assert!(!gpu.step());
+    assert!(retirer.settled().is_empty());
+    assert_eq!(gpu.read(addr, 1), [0]);
+    gpu.free(addr);
+}
+
+#[test]
+fn a_library_call_checks_buffer_liveness_before_starting_its_action() {
+    let gpu = FakeGpu::new();
+    let (_, mut streams) = lanes(&gpu, &["library"]);
+    let input = gpu.alloc(2);
+    let output = gpu.alloc(1);
+    let op = FakeLibraryCall::new(
+        "read released memory",
+        &[("input", gpu.buffer(input, 2).unwrap())],
+        &[("output", gpu.buffer(output, 1).unwrap())],
+        |memory| {
+            memory.write("output")?[0] = 6;
+            Ok(())
+        },
+    )
+    .unwrap();
+    streams[0].submit(|q| q.library_call(&op)).unwrap();
+    gpu.free(input);
+
+    assert!(gpu.step());
+    assert_eq!(gpu.read(output, 1), [0]);
+    gpu.observe_fault();
+    assert!(matches!(
+        gpu.poisoned(),
+        Some(GpuError::Fault {
+            call: "read released memory",
+            code: 700,
+            ..
+        })
+    ));
+    assert!(!gpu.step());
+    gpu.free(output);
 }
