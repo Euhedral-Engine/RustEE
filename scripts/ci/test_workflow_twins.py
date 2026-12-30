@@ -495,14 +495,15 @@ class Twins(unittest.TestCase):
         self.assertEqual(merge["if"], "github.event_name != 'pull_request'")
 
     def test_the_lock_scanner_runs_when_any_crate_changes_or_on_comment_only_changes(self):
-        # When `any` is true, `bazel test //... --config=ci` runs `//euhedral-core:lock_scanner_test` and
-        # `//euhedral-hashing:verus_trust_test`; when only comments changed (`any != 'true' && lint_any == 'true'`),
-        # `bazel` runs both explicitly, so a comment in a vendored Verus file still meets its pinned hash.
         for doc in (GITEA, GITHUB):
-            scanner = [s for s in steps(doc, "bazel") if "lock_scanner_test" in s.get("run", "") and not forge_only(s)]
-            self.assertEqual(len(scanner), 1)
-            self.assertEqual(scanner[0]["if"], "needs.changes.outputs.any != 'true' && needs.changes.outputs.lint_any == 'true'")
-            self.assertEqual(scanner[0]["run"], "bazel test //euhedral-core:lock_scanner_test //euhedral-hashing:verus_trust_test --config=ci")
+            job = doc["jobs"]["cargo-checks"]
+            self.assertEqual(job["if"], ANY_OR_LINT)
+            self.assertIn("cargo-checks", doc["jobs"]["ci-ok"]["needs"])
+            scanner, = [s for s in job["steps"] if "workspace_checks.sh" in s.get("run", "")]
+            self.assertEqual(scanner, {
+                "name": "Check workspace layering, toolchain, locks and Verus trust",
+                "run": "/usr/bin/bash scripts/ci/workspace_checks.sh",
+            })
             bazel_test = step(doc, "bazel", "Bazel test")
             self.assertEqual(bazel_test["if"], "needs.changes.outputs.any == 'true'")
             self.assertEqual(bazel_test["run"], "bazel test //... --config=ci")
@@ -856,17 +857,15 @@ class Gitea(unittest.TestCase):
                     if "needs.changes.outputs.any == 'true'" in cond:
                         continue
                     # Steps that can run when `any != 'true'` never execute unit/integration/loom tests
-                    # (except lock_scanner_test, verus_trust_test and --no-run loom compiles).
-                    filtered = cmd.replace("bazel test //euhedral-core:lock_scanner_test //euhedral-hashing:verus_trust_test --config=ci", "")
-                    filtered = "\n".join(line for line in filtered.splitlines() if "--no-run" not in line)
+                    # (except --no-run loom compiles).
+                    filtered = "\n".join(line for line in cmd.splitlines() if "--no-run" not in line)
                     for banned in ("cargo test", "bazel test", "miri", "nextest"):
                         self.assertNotIn(banned, filtered, f"{job}: {s.get('name')}")
             cargo_cmds = "\n".join(runs(doc, "cargo-checks"))
             for wanted in ("cargo fmt --all --check", "cargo doc --no-deps", "--cfg loom"):
                 self.assertIn(wanted, cargo_cmds)
             bazel_cmds = "\n".join(runs(doc, "bazel"))
-            for wanted in ("--config=clippy", "//euhedral-core:lock_scanner_test", "//euhedral-hashing:verus_trust_test"):
-                self.assertIn(wanted, bazel_cmds)
+            self.assertIn("--config=clippy", bazel_cmds)
 
     def test_it_runs_for_pull_requests_and_pushes_to_main(self):
         on = GITEA["on"]
@@ -1024,8 +1023,7 @@ class Gitea(unittest.TestCase):
             # No artifact upload in cargo-checks (device tests run directly under Bazel).
             self.assertEqual([s for s in steps(doc, "cargo-checks") if "upload-artifact" in s.get("uses", "")], [])
         gh_install = step(GITHUB, "cargo-checks", "Install the toolchain pinned in mise.toml (github)")["run"]
-        self.assertIn("--component rustfmt\n", gh_install)
-        self.assertNotIn("--component clippy", gh_install)
+        self.assertIn("--component rustfmt --component clippy\n", gh_install)
         self.assertNotIn("x86_64-pc-windows-gnu", gh_install)
         gh_cache = next(s for s in steps(GITHUB, "cargo-checks") if "rust-cache" in s.get("uses", ""))
         self.assertEqual(gh_cache["with"]["shared-key"], "cargo-checks-linux")
@@ -1191,7 +1189,7 @@ class Gitea(unittest.TestCase):
                 "scripts/verus/route_vir.py", "scripts/verus/check_verified.py",
                 "euhedral-gpu/examples/demo.rs", "euhedral-memory/examples/demo.rs",
                 "euhedral-weak-memory/src/lib.rs", "euhedral-data-structures/tests/unit/queues/core/pending.rs",
-                "euhedral-hashing/tests/verus_trust/ingest.rs", "euhedral-hashing/src/lib.rs",
+                "tests/verus_trust/ingest.rs", "euhedral-hashing/src/lib.rs",
                 "euhedral-hashing/build.rs", "euhedral-hashing/BUILD.bazel", "euhedral-hashing/verus-files.toml",
                 "euhedral-core/src/ingest/queue.rs", "euhedral-ingest-proofs/src/lib.rs",
                 "euhedral-hardware-utils/src/lib.rs", "euhedral-hashing/Cargo.toml",
@@ -1208,7 +1206,7 @@ class Gitea(unittest.TestCase):
             before = inputs()
             self.assertEqual(set(before), {"workspace", "weak", "structures", "core", "vendor", "verus"})
             for name, changed in (
-                ("euhedral-hashing/tests/verus_trust/ingest.rs", set()),
+                ("tests/verus_trust/ingest.rs", set()),
                 ("euhedral-hashing/BUILD.bazel", set()),
                 ("euhedral-hashing/verus-files.toml", set()),
                 ("euhedral-core/src/ingest/queue.rs", {"core"}),
@@ -1826,11 +1824,6 @@ BAZEL_STEPS = [
             "LINT_CRATES": "${{ needs.changes.outputs.lint_crates }}",
         },
         "run": BAZEL_CLIPPY_RUN,
-    },
-    {
-        "name": "Workspace lock scanner and Verus trust check",
-        "if": "needs.changes.outputs.any != 'true' && needs.changes.outputs.lint_any == 'true'",
-        "run": "bazel test //euhedral-core:lock_scanner_test //euhedral-hashing:verus_trust_test --config=ci",
     },
     {
         "name": "Bazel test",

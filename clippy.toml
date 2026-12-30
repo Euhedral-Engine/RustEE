@@ -1,7 +1,7 @@
 # The hot path takes no lock, waits on nothing, and does not park: locks are for start, stop, and rebalance, and they
 # are `LifecycleMutex` and `LifecycleRwLock` (`euhedral_data_structures::sync`), which a debug build refuses inside a
 # hot scope. A listed type or call stays only under an `#[allow]` whose reason says why
-# (`euhedral-core/tests/lock_scanner.rs` checks every library source):
+# (`tests/lock_scanner.rs` checks every library source):
 #
 # - `LIFECYCLE(<id>)`: start, stop, or rebalance work that still uses a standard blocking primitive;
 # - `JAVA-BACKOFF`: a back-off the upstream design has too (idle parks, the spin-wait of the hot receiver);
@@ -42,7 +42,7 @@ disallowed-types = [
     { path = "lock_api::ReentrantMutex", reason = "no locks on the hot path", allow-invalid = true },
 ]
 disallowed-methods = [
-    # Frame lifecycle: only AbstractExecutor and internal Frame/Stepper impls drive frame lifecycles (`euhedral-core/tests/lock_scanner.rs` checks every crate carries these).
+    # Frame lifecycle: only AbstractExecutor and internal Frame/Stepper impls drive frame lifecycles (`tests/lock_scanner.rs` checks every crate carries these).
     { path = "euhedral_core::frames::Frame::execute", reason = "only the lattice's workers run or finalize a frame: drive it with a lattice or DefaultExecutor", allow-invalid = true },
     { path = "euhedral_core::frames::Frame::do_finally", reason = "only the lattice's workers run or finalize a frame: drive it with a lattice or DefaultExecutor", allow-invalid = true },
     { path = "euhedral_core::frames::Frame::do_finally_with_error", reason = "only the lattice's workers run or finalize a frame: drive it with a lattice or DefaultExecutor", allow-invalid = true },

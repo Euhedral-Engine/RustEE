@@ -28,7 +28,7 @@ A Relaxed load and constructed update metadata could satisfy the same
 failure relation. The relation alone cannot identify or count executed
 instructions.
 
-The [checkout source audit](../../../euhedral-hashing/tests/verus_trust/role_checkout.rs)
+The [checkout source audit](../../../tests/verus_trust/role_checkout.rs)
 requires both public methods to forward one strong compare-exchange on
 the selected flag. It checks the role projections, the operation and its
 result, and the sole refusal construction from that operation's failure
@@ -104,13 +104,13 @@ private receiver for that same unbounded core. Acquiring a fresh or pooled
 chunk, linking it and installing it as the producer's new chunk require
 that receiver.
 
-The [offer dispatch audit](../../../euhedral-hashing/tests/verus_trust/rules.rs)
+The [offer dispatch audit](../../../tests/verus_trust/rules.rs)
 checks the verified single-producer entry points, forbids plain duplicates in
 `core.rs` and `queue/spsc.rs`, and audits multi-producer dispatch.
 When the single producer exhausts its bounded credit, it attempts a
 [credit refresh](single-producer-credit.md). If that returns `None`,
 `offer` returns the original item in `Err`. The unbounded path either
-renews credit or installs a successor. The [multi-producer reservation](../../../euhedral-hashing/tests/verus_trust/prefix_fill.rs)
+renews credit or installs a successor. The [multi-producer reservation](../../../tests/verus_trust/prefix_fill.rs)
 retries or reports full on the bounded branch before any freeze or resize.
 Only that full result returns the original item in `Err`. On the unbounded
 path a producer retries or obtains a reservation, including the first slot

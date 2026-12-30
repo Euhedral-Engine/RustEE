@@ -2,9 +2,8 @@
 
 ## Ingest
 
-The [verification target](../euhedral-ingest-proofs/src/lib.rs) loads production
-operations by path. Core compiles the same files with ghost state erased.
-[Source checks](../euhedral-hashing/tests/verus_trust/ingest.rs) compare the
+Verus checks the production operations. Core compiles the same files with ghost state erased.
+[Source checks](../tests/verus_trust/ingest.rs) compare the
 native adapter bodies and module declarations with the reviewed dispatch.
 The checks cover the calls, arguments and handling of results. They do not
 prove the behavior of the native callbacks.

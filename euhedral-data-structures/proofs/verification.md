@@ -53,7 +53,7 @@ separate examples through Verus, including cases that must fail for a
 specific reason.
 
 ```bash
-cargo test --locked -p euhedral-hashing --test verus_trust
+mise exec -- bash scripts/ci/workspace_checks.sh
 python3 -I scripts/verus/objective_audit.py
 python3 -I scripts/verus/probes.py
 ```

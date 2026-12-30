@@ -13,10 +13,9 @@ separately, including examples that must fail verification.
   alongside unchecked bodies, axioms, native glue and external specifications.
 - A plain file has no label and no Verus code.
 
-The workspace test `verus_trust` in
-[euhedral-hashing](../../euhedral-hashing/tests/verus_trust.rs) checks
+The workspace test [`verus_trust`](../../tests/verus_trust.rs) checks
 source tokens and lines against the rules for each label. Run it with
-`cargo test -p euhedral-hashing --test verus_trust`. Reviewers still
+`mise exec -- bash scripts/ci/workspace_checks.sh`. Reviewers still
 check the assumptions and whether each contract states the public behavior.
 
 | Label | What the check requires |
@@ -147,7 +146,7 @@ holds the `Drop` implementation for `DrainGuard`, the cold default-capacity
 panic helper, and the erased native aliases for `ValueVault` and
 `SizeClassPoolAccess`. It is labeled `trusted` and pinned as a whole in both
 `euhedral-data-structures/verus-files.toml` and `SIZE_CLASS_DRAIN_GUARD_SHA256`
-in `euhedral-hashing/tests/verus_trust.rs`. Review changes to that file and
+in `tests/verus_trust.rs`. Review changes to that file and
 its SHA-256 pin together.
 
 `NextLink::allocate` has one bounded initialization loop in
@@ -171,7 +170,7 @@ queue specifications and on the exact `Owned::write_transition` declaration.
 The marker lets these specifications refer to the value at the end of a borrow
 or to a callback or iterator observation. Verus still checks their bodies.
 
-For drains the [declaration check](../../euhedral-hashing/tests/verus_trust/rules.rs)
+For drains the [declaration check](../../tests/verus_trust/rules.rs)
 matches the complete specification signature under its direct owner inside
 the file's Verus block. It covers the single-consumer `checked_prefix`,
 the partition batch predicates `delivered` and `tested`, the free functions
@@ -186,7 +185,7 @@ the acquired snapshot is drained and one unpark obligation is consumed per entry
 The native guard drops before the notifications through Rust destructor dispatch.
 
 The synchronization trust check (`sync_trust_problems` in
-`euhedral-hashing/tests/verus_trust/rules.rs`) pins the exact count of
+`tests/verus_trust/rules.rs`) pins the exact count of
 `unsafe impl` blocks across `euhedral-data-structures/src/sync/`
 (`claim_cell.rs`: 3, `mailbox.rs`: 2, `owned/trusted.rs`: 1, `take_all.rs`: 2,
 and 0 elsewhere) and pins the `CompletionHook` adapter in
@@ -244,7 +243,7 @@ contract.
 ## Native queue dispatch
 
 A callback's Verus contract can hold for two successive calls on the
-same argument. The [drain source check](../../euhedral-hashing/tests/verus_trust/drain_callbacks.rs)
+same argument. The [drain source check](../../tests/verus_trust/drain_callbacks.rs)
 therefore records the reviewed method bodies from the public queue and
 partition adapters through the consumer's slot operation. It includes
 the branch that stops at the held item and the branch that advances the
@@ -275,7 +274,7 @@ The proof build and native Rust use different dispatch in several places.
   the destinations apply through those calls. A custom sink defines its
   own behavior.
 
-The [single-role checkout audit](../../euhedral-hashing/tests/verus_trust/role_checkout.rs)
+The [single-role checkout audit](../../tests/verus_trust/role_checkout.rs)
 checks the queue module mounts, implementation headers, receipt factory
 and method bodies along both checkout paths. The private fields make
 the whole receipt module a construction boundary. Before changing a pin,
@@ -358,7 +357,7 @@ its trusted files with the SHA-256 of each. The same test writes them: run norma
 differs from what the labels give; run with `VERUS_FILES_UPDATE=1` it rewrites them:
 
 ```sh
-VERUS_FILES_UPDATE=1 cargo test -p euhedral-hashing --test verus_trust
+VERUS_FILES_UPDATE=1 mise exec -- bash scripts/ci/workspace_checks.sh
 ```
 
 A changed list is reviewed with the change that caused it.

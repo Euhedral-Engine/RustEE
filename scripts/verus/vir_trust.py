@@ -4,7 +4,7 @@
 `cargo verus focus --locked -p <package> -- --log vir --log-dir <dir>/<crate>` verifies one crate and writes its VIR,
 its code after macro expansion and name resolution as Verus checks it, to `<dir>/<crate>/crate.vir` (Verus names the
 file `crate.vir` whatever the crate, so each crate gets its own directory). The proven files are those each crate's
-`verus-files.toml` lists (the labels; `euhedral-hashing/tests/verus_trust.rs` checks the lists match them). In the
+`verus-files.toml` lists (the labels; `tests/verus_trust.rs` checks the lists match them). In the
 module of a proven file this fails on each use of a construct that makes Verus take something unchecked:
 
 - `external_body`: a function whose body Verus does not check (an `axiom fn` too);

@@ -233,6 +233,9 @@ jobs:
       - name: Format
         run: cargo fmt --all --check
 
+      - name: Check workspace layering, toolchain, locks and Verus trust
+        run: /usr/bin/bash scripts/ci/workspace_checks.sh
+
       - name: Add the Android target (gitea)
         if: needs.changes.outputs.euhedral_net == 'true' || contains(format(' {0} ', needs.changes.outputs.lint_crates), ' euhedral-net ')
         run: |
@@ -708,7 +711,7 @@ jobs:
           grep -qE '^check-repo: \.: C5 pins ok \(' "$RUNNER_TEMP/check-repo.out" || { echo "forge's check did not report the pin alignment (C5)"; exit 1; }
           grep -qE '^check-repo: \.: C13 vendored copies ok \([1-9][0-9]* compared' "$RUNNER_TEMP/check-repo.out" || { echo "forge's check did not compare a vendored copy (C13)"; exit 1; }
 
-  # Bazel Clippy, tests (including the stale test of the BUILD files and lock_scanner), and C7 on Linux
+  # Bazel Clippy, tests (including the stale test of the BUILD files), and C7 on Linux
   # (`arbiter-docker-bazel`): Bazel 9.3.3 from the image, the CI-only Bazel store at /bazel and the container rc at
   # /etc/bazel.bazelrc. The runner checks the commit out and binds it read-only at /checkout; the job gets no token and no
   # secret (enforced by the runner), so it copies the tree instead of running actions/checkout. The rc's
@@ -777,12 +780,6 @@ jobs:
           if [ "${#root_targets[@]}" -gt 0 ]; then
             bazel build "${root_targets[@]}" --config=ci --config=clippy "--@rules_rust//rust/settings:clippy.toml=//:clippy.toml"
           fi
-
-      # Comment-only changes skip `bazel test //...`; run lock_scanner_test and verus_trust_test explicitly so lock-policy
-      # comments stay checked and a comment change in a trusted Verus file still meets its pinned hash.
-      - name: Workspace lock scanner and Verus trust check
-        if: needs.changes.outputs.any != 'true' && needs.changes.outputs.lint_any == 'true'
-        run: bazel test //euhedral-core:lock_scanner_test //euhedral-hashing:verus_trust_test --config=ci
 
       - name: Bazel test
         if: needs.changes.outputs.any == 'true'

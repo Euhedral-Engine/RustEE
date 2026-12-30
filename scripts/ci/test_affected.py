@@ -65,6 +65,7 @@ class Affected(unittest.TestCase):
 
     def test_root_build_files_are_everything(self):
         for f in [
+            "docs/euhedral-core/lock-free-hot-path-audit.md",
             "Cargo.lock", "Cargo.toml", "mise.toml", "clippy.toml", ".clippy.toml", "rustfmt.toml", ".rustfmt.toml",
             "rust-toolchain", "rust-toolchain.toml", ".cargo/config.toml", "build.rs",
             "MODULE.bazel", "MODULE.bazel.lock", "cargo-bazel-lock.json", ".bazelrc", ".bazelversion", ".bazelignore", "BUILD.bazel",
@@ -153,7 +154,6 @@ class Affected(unittest.TestCase):
             self.assertEqual(run(f"euhedral-net/{d}/notes.md"), (["net"], False), d)
 
     def test_a_doc_that_a_crates_target_reads_affects_that_crate(self):
-        # lock_scanner reads the audit doc: it is in the test's `data`, so a docs-only change to it still runs it.
         audit = "docs/specs/audit.md"
         g = A.Graph(DIRS, DEPS, {audit: {"net"}})
         crates, everything, _ = A.affected(g, [audit])

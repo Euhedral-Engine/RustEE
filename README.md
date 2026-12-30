@@ -64,6 +64,7 @@ The toolchain is pinned in [`mise.toml`](mise.toml) (Rust 1.100.1 with rustfmt a
 mise install
 mise exec -- cargo build --workspace
 mise exec -- cargo test --workspace
+mise exec -- bash scripts/ci/workspace_checks.sh  # layering, toolchain, locks and Verus trust
 mise exec -- cargo test -p euhedral-core   # one crate
 ```
 

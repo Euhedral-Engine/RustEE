@@ -117,7 +117,7 @@ fn euhedral_deps(manifest: &str) -> Vec<String> {
 }
 
 fn workspace_root() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..")
+    std::env::current_dir().unwrap()
 }
 
 /// The member names listed in the workspace manifest's `members = [...]`.
@@ -208,6 +208,25 @@ fn crates_depend_only_on_lower_layers() {
             assert!(
                 theirs < own,
                 "{member} (layer {own}) depends on {dep} (layer {theirs})"
+            );
+        }
+    }
+}
+
+#[test]
+fn workspace_checks_stay_out_of_member_builds() {
+    for member in members() {
+        let dir = workspace_root().join(&member);
+        let build = std::fs::read_to_string(dir.join("BUILD.bazel")).unwrap();
+        for input in [
+            "\"//:workspace_sources\"",
+            "//:tests/",
+            ":clippy.toml\"",
+            ":verus-files.toml\"",
+        ] {
+            assert!(
+                !build.contains(input),
+                "{member} reads workspace input {input}"
             );
         }
     }

@@ -147,7 +147,7 @@ jobs:
       - name: Install the toolchain pinned in mise.toml (github)
         run: |
           version=$(sed -n 's/^rust = .*version = "\([^"]*\)".*/\1/p' mise.toml)
-          rustup toolchain install "$version" --profile minimal --component rustfmt
+          rustup toolchain install "$version" --profile minimal --component rustfmt --component clippy
           rustup default "$version"
           rustc --version
           cargo --version
@@ -166,6 +166,9 @@ jobs:
       # Cheap, so it checks the whole workspace (including tests/unit/*.rs in compile_data).
       - name: Format
         run: cargo fmt --all --check
+
+      - name: Check workspace layering, toolchain, locks and Verus trust
+        run: /usr/bin/bash scripts/ci/workspace_checks.sh
 
       - name: Add the Android target (github)
         if: needs.changes.outputs.euhedral_net == 'true' || contains(format(' {0} ', needs.changes.outputs.lint_crates), ' euhedral-net ')
@@ -468,7 +471,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: gh run cancel "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY"
 
-  # Bazel Clippy, tests (including the stale test of the BUILD files and lock_scanner), and C7 on Linux, the twin of
+  # Bazel Clippy, tests (including the stale test of the BUILD files), and C7 on Linux, the twin of
   # Gitea's `bazel` job. The runner image's `bazel` is Bazelisk, which runs the version in .bazelversion (checked first);
   # `euhedral_build` resolves from the vendored copy, the rest from the BCR.
   bazel:
@@ -530,12 +533,6 @@ jobs:
           if [ "${#root_targets[@]}" -gt 0 ]; then
             bazel build "${root_targets[@]}" --config=ci --config=clippy "--@rules_rust//rust/settings:clippy.toml=//:clippy.toml"
           fi
-
-      # Comment-only changes skip `bazel test //...`; run lock_scanner_test and verus_trust_test explicitly so lock-policy
-      # comments stay checked and a comment change in a trusted Verus file still meets its pinned hash.
-      - name: Workspace lock scanner and Verus trust check
-        if: needs.changes.outputs.any != 'true' && needs.changes.outputs.lint_any == 'true'
-        run: bazel test //euhedral-core:lock_scanner_test //euhedral-hashing:verus_trust_test --config=ci
 
       - name: Bazel test
         if: needs.changes.outputs.any == 'true'
