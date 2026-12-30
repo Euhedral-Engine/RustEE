@@ -109,15 +109,12 @@ impl FakeLibraryCall {
         self.name
     }
 
-    fn ranges(&self) -> impl Iterator<Item = &FakeBuffer> {
-        self.reads
-            .iter()
-            .chain(self.writes.iter())
-            .map(|(_, range)| range)
+    fn bindings(&self) -> impl Iterator<Item = &(&'static str, FakeBuffer)> {
+        self.reads.iter().chain(self.writes.iter())
     }
 
     pub(super) fn run(&self, memory: &mut FakeMemory) -> Result<(), GpuError> {
-        for range in self.ranges() {
+        for (_, range) in self.bindings() {
             memory
                 .range(range.addr, range.bytes)
                 .map_err(|fault| fault.error_at(self.name))?;
@@ -132,7 +129,9 @@ impl FakeGpu {
     /// live through execution.
     pub fn buffer(self: &Arc<Self>, addr: u64, bytes: usize) -> Result<FakeBuffer, GpuError> {
         self.lock().memory.range(addr, bytes).map_err(|_| {
-            GpuError::Invalid("library buffer range is outside a live allocation".into())
+            GpuError::Invalid(format!(
+                "library buffer at {addr:#x} ({bytes} bytes) is outside a live allocation"
+            ))
         })?;
         Ok(FakeBuffer {
             device: Arc::downgrade(self),
@@ -149,16 +148,23 @@ impl FakeGpu {
     ) -> Result<(), GpuError> {
         let caller = super::FakeCaller::here();
         let mut state = self.lock();
-        for range in call.ranges() {
-            if !std::ptr::eq(range.device.as_ptr(), self) {
-                return Err(GpuError::Invalid(
-                    "library buffer belongs to another device".into(),
-                ));
+        for (key, range) in call.bindings() {
+            let FakeBuffer {
+                device,
+                addr,
+                bytes,
+            } = range;
+            if !std::ptr::eq(device.as_ptr(), self) {
+                return Err(GpuError::Invalid(format!(
+                    "library binding {key} at {addr:#x} ({bytes} bytes) belongs to another device"
+                )));
             }
             state
                 .memory
-                .range(range.addr, range.bytes)
-                .map_err(|_| GpuError::Invalid("library buffer has been freed".into()))?;
+                .range(*addr, *bytes)
+                .map_err(|_| GpuError::Invalid(format!(
+                    "library binding {key} at {addr:#x} ({bytes} bytes) is outside a live allocation"
+                )))?;
         }
         state.push(index, lane, QOp::LibraryCall(call.clone()), caller);
         Ok(())
