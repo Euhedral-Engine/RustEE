@@ -148,6 +148,7 @@ Compact index of RustEE changes, newest first. Scan [Breaking Changes](#breaking
 
 | Date | Crates | Label | Upgrade Impact | Summary | Details |
 |---|---|---|---|---|---|
+| 2026-12-29 | core | `perf` | None | Reuse upstream queue chunks during worker rotation | [Details](docs/changelog/2026-12.md#reuse-upstream-queue-chunks-during-worker-rotation-euhedral-core-2026-12-29) |
 | 2026-12-29 | io | `breaking` | Breaking | Configure broadcast and address reuse on UDP bind | [Details](docs/changelog/2026-12.md#configure-broadcast-and-address-reuse-on-udp-bind-euhedral-io-2026-12-29) |
 | 2026-12-29 | hardware-utils | `fix` | Behavior | Stop retrying denied Android hardware metrics | [Details](docs/changelog/2026-12.md#stop-retrying-denied-android-hardware-metrics-euhedral-hardware-utils-2026-12-29) |
 | 2026-12-29 | gpu | `api` | Additive | Observe fake stream quiesce calls before resource release | [Details](docs/changelog/2026-12.md#observe-fake-stream-quiesce-calls-euhedral-gpu-2026-12-29) |
