@@ -30,12 +30,12 @@ def test_arguments(row, shards):
             s["name"] == name.removesuffix(BASE_DEFINITION_TAG) for s in shards
         )
         payload = json.dumps([commands, seed_range, not paired], separators=(",", ":"))
-        return ["//tools/miri:historical", f"--test_arg={payload}"]
+        return ["@miri//:historical", f"--test_arg={payload}"]
 
     label = re.sub(r"[^a-z0-9]+", "_", name.lower(), flags=re.ASCII).strip("_")
     if not label:
         raise ValueError(f"invalid Miri shard name: {name!r}")
-    return [f"//tools/miri:{label}_seeds_{lo}_{hi}"]
+    return [f"@miri//:{label}_seeds_{lo}_{hi}"]
 
 
 def gitea_bazel_options(row):

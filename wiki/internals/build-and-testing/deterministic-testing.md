@@ -61,11 +61,11 @@ filters and `--skip` names against the selected test binaries. A removed shard s
 its old names. When a same-name replacement accompanies a historical shard, the replacement
 validates names and the historical shard still executes its old selection.
 
-List the exact labels with `bazel query 'labels(tests, //tools/miri:all_shards)'`. Run a shard
+List the exact labels with `bazel query 'labels(tests, @miri//:all_shards)'`. Run a shard
 by its explicit label, for example:
 
 ```sh
-bazel test //tools/miri:hardware_utils_cpu_sets_seeds_0_1 --config=ci --test_tag_filters=miri
+bazel test @miri//:hardware_utils_cpu_sets_seeds_0_1 --config=ci --test_tag_filters=miri
 ```
 
 ## Hardware-Dependent and GPU Timeline Test Conventions
