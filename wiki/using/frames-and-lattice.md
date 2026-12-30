@@ -44,6 +44,9 @@ Allocate frames through a single-owner [`FrameManager`](../../euhedral-core/src/
 
 Stock frames in [`euhedral-core::frames`](../../euhedral-core/src/frames/mod.rs) cover common cases without custom types: `RunnableFrame`, `CallbackFrame`, `ArrayFrame`, `CollectionFrame`, `PipelineFrame`, `DummyFrame`, and `BenchmarkFrame`.
 
+The executor catches and logs an unwinding panic in either finalizer and continues with later work.
+See [Finalizer Panics](execution-model.md#finalizer-panics) for cleanup, direct calls and shutdown.
+
 ## Feeding Work into the Lattice
 
 Ready-made sources in [`euhedral-core::ingest`](../../euhedral-core/src/ingest/mod.rs) implement [`IngestSink`](../../euhedral-core/src/ingest/mod.rs). Pass `sink.delegate()` to `ControlPlaneLattice::add_upstream`.

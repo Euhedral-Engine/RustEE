@@ -1786,26 +1786,49 @@ fn close_gracefully_waits_for_cached_ordered_frames_before_closing() {
         return;
     }
 
+    #[derive(Debug, PartialEq, Eq)]
+    enum Event {
+        Execute(u64),
+        FinalizerEntered,
+        PayloadDropped,
+    }
+
+    struct PanickingPayload(Arc<Mutex<Vec<Event>>>);
+
+    impl Drop for PanickingPayload {
+        fn drop(&mut self) {
+            self.0.lock().unwrap().push(Event::PayloadDropped);
+            panic!("ordered finalizer payload panicked during drop");
+        }
+    }
+
     struct OrderedStepFrame {
         step: u64,
-        order: Arc<Mutex<Vec<u64>>>,
+        order: Arc<Mutex<Vec<Event>>>,
         entered: Option<mpsc::Sender<()>>,
         release: Option<mpsc::Receiver<()>>,
         done: Option<mpsc::Sender<()>>,
     }
     impl Frame for OrderedStepFrame {
         fn execute(&mut self, _header: &mut FrameHeader) -> Result<(), FrameError> {
+            self.order.lock().unwrap().push(Event::Execute(self.step));
             if let Some(entered) = &self.entered {
                 let _ = entered.send(());
             }
             if let Some(release) = &self.release {
                 let _ = release.recv_timeout(HANG_GUARD);
             }
-            self.order.lock().unwrap().push(self.step);
             if let Some(done) = &self.done {
                 let _ = done.send(());
             }
             Ok(())
+        }
+
+        fn do_finally(frame: crate::frames::TypedFrame<Self>) {
+            if frame.step == 2 {
+                frame.order.lock().unwrap().push(Event::FinalizerEntered);
+                std::panic::panic_any(PanickingPayload(Arc::clone(&frame.order)));
+            }
         }
     }
 
@@ -1865,8 +1888,8 @@ fn close_gracefully_waits_for_cached_ordered_frames_before_closing() {
         "close_gracefully finished while ordered frames were still cached and running"
     );
 
-    // Release frame 1; frame 2 finishes the poll-mode batch (in_progress drops to 0), while frame 3
-    // remains cached and must keep close_gracefully waiting until frame 3 enters and finishes.
+    // Release frame 1. Frame 2 panics in its finalizer, and frame 3 must still enter and finish
+    // before close_gracefully completes.
     first_release_tx.send(()).unwrap();
     third_entered_rx
         .recv_timeout(HANG_GUARD)
@@ -1890,7 +1913,16 @@ fn close_gracefully_waits_for_cached_ordered_frames_before_closing() {
         "graceful close after cached ordered frames",
     );
     cleanup.lattice.take();
-    assert_eq!(*order.lock().unwrap(), [1, 2, 3]);
+    assert_eq!(
+        *order.lock().unwrap(),
+        [
+            Event::Execute(1),
+            Event::Execute(2),
+            Event::FinalizerEntered,
+            Event::PayloadDropped,
+            Event::Execute(3),
+        ],
+    );
     assert!(closing.is_finished());
     assert!(lattice.is_drained());
     sink.complete_gracefully();
