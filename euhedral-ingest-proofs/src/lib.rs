@@ -24,6 +24,8 @@ mod contracts;
 mod demand;
 #[path = "../../euhedral-core/src/ingest/dead_letter/dispatch.rs"]
 mod dispatch;
+#[path = "../../euhedral-core/src/ingest/queue/signal.rs"]
+mod signal;
 #[path = "../../euhedral-core/src/ingest/single_use/slot.rs"]
 mod slot;
 #[path = "../../euhedral-core/src/ingest/queue/transfer.rs"]

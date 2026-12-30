@@ -1,5 +1,5 @@
 // verus: proven
-//! An entered_frame frame rules out empty close until the holder releases it.
+//! A counted frame rules out empty close until the holder releases it.
 use super::*;
 use euhedral_data_structures::atomics::{CountCursor, CountMachine};
 use euhedral_weak_memory::thread_view::ViewSeen;
@@ -118,5 +118,111 @@ fn completed_queue_refuses_the_same_frame_and_hides_late_credit<T: CompactPointe
         assert(refused == Err(frame));
         assert(offers.events() == before && publication.is_none());
         assert(settled.0 matches Err(left) && left.count() == 1);
+    }
+}
+
+#[verus_verify]
+fn close_during_a_counted_handoff_signals_and_settles_only_that_entry<T>(frame: T) {
+    proof_decl! { let tracked start; let tracked word; }
+    let count = {
+        proof_with! { Ghost(0), Ghost(1), Ghost(2), Ghost(false) => Tracked(start) }
+        ClosableCount::new()
+    };
+    let demand = {
+        proof_with! { Ghost(3), Ghost(true) => Tracked(word) }
+        PaddedAtomicLong::new(1)
+    };
+    proof_decl! {
+        let tracked (_, producer, _) = start;
+        let tracked (demand_view, mut cursors) = word;
+        let tracked mut view = producer.join(demand_view);
+        demand.key().preserve(cursors, cursors, demand_view@, view@);
+        count.shared_access(view@);
+        let tracked admission: Admission;
+    }
+    let entry = {
+        proof_with! { Tracked(&mut view), Tracked(&mut None), Tracked(None) => Tracked(admission) }
+        enter_frame(&count, frame)
+    };
+    if entry.is_err() {
+        proof! { assert(entry == Err(frame)); }
+        return;
+    }
+    proof_decl! { let tracked mut held; }
+    let guard = {
+        proof_with! { Ghost(4) => Tracked(held) }
+        Leaving::new(&count)
+    };
+    proof_with! { Tracked(admission.0.tracked_unwrap()), Tracked(&mut held) }
+    guard.add(1);
+    proof_decl! {
+        let tracked closed;
+        demand.key().preserve(cursors, cursors, demand_view@, view@);
+    }
+    {
+        proof_with! { Tracked(&mut view), Tracked(&mut cursors) => Tracked(closed) }
+        close_publication(&count, &demand, || true);
+    }
+    proof_decl! { let ghost before_notice = view@; }
+    let notified = {
+        proof_with! { Tracked(&mut view), Tracked(Some(&closed)) => _ }
+        notify_after_close(&count, || {})
+    };
+    proof_decl! {
+        assert(notified);
+        demand.key().preserve(cursors, cursors, before_notice, view@);
+        let tracked left;
+    }
+    let remaining = {
+        proof_with! { Tracked(&mut view), Tracked(&mut cursors), Tracked(&mut held) => (Tracked(left), _) }
+        demand::settle(&demand, &guard)
+    };
+    proof! {
+        assert(remaining == 0);
+        assert(left.count() == 1);
+        assert(held@.0 == 0);
+    }
+}
+
+use super::super::signal::DrainSignal;
+use euhedral_data_structures::sync::ClaimCell;
+
+#[verus_spec(
+    requires prepare.requires(()),
+        forall|a: A| #[trigger] prepare.ensures((), a) ==> a.requires(()),
+)]
+fn a_drain_claim_rechecks_the_same_signal_after_release<A: FnOnce()>(
+    prepare: impl Copy + FnOnce() -> A,
+) {
+    let signal = DrainSignal::new();
+    let mut slot = {
+        proof_with! { Ghost(1) }
+        ClaimCell::new(0u64)
+    };
+    proof! {
+        let tracked (_, cursor) = slot.take_initial(0u64);
+        slot.share_access(create_open_invariant_credit(), cursor);
+    }
+    let (claim, start) = signal.start(&slot, true, prepare);
+    proof! {
+        assert(start@.0.is_some());
+        assert(start@.0.unwrap().kind() matches EventKind::Write { timestamp, .. }
+            && timestamp <= start@.1.0.1);
+    }
+    if claim.is_none() {
+        return;
+    }
+    let guard = claim.unwrap();
+    let (taken, change, _) = signal.exchange(false);
+    proof! {
+        let step = change@.1;
+        assert(change@.2.get_value(step.load_timestamp) == Some(taken));
+        assert(change@.2.get_value(step.load_timestamp + 1) == Some(false));
+    }
+    let (retry, evidence) = signal.retry(&slot, guard, || {}, prepare);
+    proof! {
+        assert(sequenced_before(evidence@.0, evidence@.1));
+        assert(sequenced_before(evidence@.1, evidence@.2.0.0));
+        assert(retry.is_some() ==> retry.unwrap().cell() == &slot && evidence@.2.0.2);
     }
 }
