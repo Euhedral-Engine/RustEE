@@ -21,11 +21,15 @@ bazel_dep(name = "platforms", version = "1.1.0")
 bazel_dep(name = "bazel_skylib", version = "1.9.2")
 bazel_dep(name = "rules_rust", version = "0.75.0")
 
+# Linux prefers LLD and falls back to BFD when available for both exec and target links.
 # Keep MSVC's CRT choice independent of the debug information selected by dbg mode.
 single_version_override(
     module_name = "rules_cc",
     patch_strip = 1,
-    patches = ["//:scripts/bazel/rules_cc_msvc_release_crt.patch"],
+    patches = [
+        "//:scripts/bazel/rules_cc_linux_linker.patch",
+        "//:scripts/bazel/rules_cc_msvc_release_crt.patch",
+    ],
 )
 
 # The toolchain is rust-toolchain.toml's version (and mise.toml's). rules_rust takes only a literal, so the version is written

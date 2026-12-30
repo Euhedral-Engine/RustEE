@@ -25,6 +25,12 @@ common:windows --compilation_mode=dbg
 # Rust uses the release dynamic CRT. Select it for MSVC compile and link actions even in dbg mode.
 build:windows --features=release_dynamic_msvcrt
 
+# The net tests link native exports from aws-lc-sys. Keep the exports without unused .lib and .exp files.
+build:windows --@rules_rust//rust/settings:per_crate_rustc_flag=//euhedral-net:unit_@-Clink-arg=/NOIMPLIB
+build:windows --@rules_rust//rust/settings:per_crate_rustc_flag=//euhedral-net:unit_@-Clink-arg=/NOEXP
+build:windows --@rules_rust//rust/settings:per_crate_rustc_flag=euhedral-net/tests/@-Clink-arg=/NOIMPLIB
+build:windows --@rules_rust//rust/settings:per_crate_rustc_flag=euhedral-net/tests/@-Clink-arg=/NOEXP
+
 # C7
 test --test_tag_filters=-gpu,-exclusive
 test --test_output=errors
