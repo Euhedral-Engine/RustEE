@@ -921,6 +921,66 @@ fn a_frame_in_a_workers_hands_keeps_it_undrained_and_closing_does_not_wait() {
 }
 
 #[test]
+fn an_idle_worker_visits_one_peer_per_cycle_in_cpu_order() {
+    use std::num::NonZeroU64;
+
+    let Some((core, cpu)) = *SINGLE_CORE else {
+        return;
+    };
+    let span = Topology::system().cpu_span();
+    if span < 3 {
+        return;
+    }
+    for batch in [
+        FragmentConfig::DEFAULT_MAX_BATCH_SIZE,
+        NonZeroU64::new(2).unwrap(),
+    ] {
+        let config = FragmentConfig::default().with_max_batch_size(batch);
+        let fixture = Fixture::new(&config, core, &[cpu]);
+        let peer = |slot| {
+            ControlPlaneCache::new(
+                config.cache_config(),
+                &CloneConfig::new("peer", 0, CpuSet::from_iter([slot])),
+                slot,
+                false,
+                &fixture.directory,
+            )
+        };
+        let first = peer((cpu + 1) % span);
+        let second = peer((cpu + span - 1) % span);
+        second.push(unordered(2, 99));
+
+        let registry = fixture.registry();
+        registry.register_with(|| Some(cpu));
+        registry.add_handle(Source::with([]));
+        let mut worker = WorkerContext::new(registry);
+        let mut policy = DecisionTree::with_thresholds(
+            quick_idle(),
+            BodyCost::new(),
+            Duration::from_micros(1),
+            Duration::from_micros(1),
+        );
+        let mut cycle = Cycle::new(cpu, None);
+        let mut visit = || {
+            fixture
+                .fragment
+                .run_cycle(&mut policy, &mut cycle, &mut worker)
+        };
+        visit();
+        assert!(
+            fixture.receiver.received().is_empty(),
+            "first peer was empty"
+        );
+        first.push(unordered(1, 99));
+        visit();
+        assert_eq!(fixture.receiver.received(), [2]);
+        visit();
+        assert_eq!(fixture.receiver.received(), [2, 1]);
+        registry.remove_thread();
+    }
+}
+
+#[test]
 fn an_idle_worker_steals_from_the_other_caches() {
     let Some(fixture) = Fixture::single() else {
         return;

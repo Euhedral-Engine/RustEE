@@ -12,10 +12,22 @@ use std::convert::Infallible;
 use std::fmt;
 use std::marker::PhantomData;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::AtomicBool;
 
 /// Keeps a value when true.
 type Filter<T> = Arc<dyn Fn(&T) -> bool + Send + Sync>;
+
+mod payload;
+mod report;
+mod routing;
+mod transition;
+
+use payload::{filter_input, passed_previous, transform};
+use report::report;
+use routing::{
+    StagePlacement, draw_seed, new_seed, placement, rewind, stage_placement, stage_seed,
+};
+use transition::{Transition, clear_disposition, transition};
 
 /// Reads the topology record of the calling thread's CPU; tests inject a fixed one.
 /// Function returning the current logical CPU's topology info, injectable for custom pipeline composition.
@@ -160,10 +172,7 @@ pub struct ChainStep<Prev: Chain, F, Out> {
 impl<Prev: Chain, F, Out> ChainStep<Prev, F, Out> {
     /// Whether the input passes the filter. A missing input passes, so the stage reports it.
     fn passes(&self) -> bool {
-        match (&self.filter, self.prev.output()) {
-            (Some(filter), Some(input)) => filter(input),
-            _ => true,
-        }
+        filter_input(self.prev.output(), self.filter.as_deref())
     }
 }
 
@@ -204,16 +213,17 @@ where
         let index = Prev::STAGES;
         if stage < index {
             // The stage that made this stage's input filters it, so a dropped value goes no further.
-            return Ok(self.prev.run(stage)? && (stage + 1 < index || self.passes()));
+            return passed_previous(self.prev.run(stage), stage, index, || self.passes());
         }
         if index == 0 && !self.passes() {
             return Ok(false);
         }
-        let Some(input) = self.prev.take_output() else {
-            return Err(FrameError::failed("pipeline stage ran without its input"));
-        };
-        self.value = Some((self.function)(input)?);
-        Ok(true)
+        transform(
+            self.prev.take_output(),
+            &mut self.value,
+            |input| (self.function)(input),
+            || FrameError::failed("pipeline stage ran without its input"),
+        )
     }
 
     fn route(&self, stage: usize) -> (bool, Option<RoutingPolicy>) {
@@ -383,12 +393,8 @@ impl<I, C: Chain<Input = I>> PipelineStepper<I, C> {
         if self.chain.route(stage).0 {
             id_hash
         } else {
-            randomized_hash(id_hash, self.routing_seed.wrapping_add(stage as u64 - 1))
+            randomized_hash(id_hash, stage_seed(self.routing_seed, stage as u64))
         }
-    }
-
-    fn is_terminal(&self) -> bool {
-        self.stage + 1 == C::STAGES
     }
 }
 
@@ -397,12 +403,24 @@ impl<I, C> PipelineStepper<I, C> {
     fn abandon(&mut self) {
         let outcome = self.outcome.take();
         let completion = self.completion.take();
-        if let Some(outcome) = outcome {
-            outcome.finish(Outcome::Cancelled);
-        }
-        if let Some(completion) = completion {
-            completion();
-        }
+        Self::report_terminal(Outcome::Cancelled, outcome, completion);
+    }
+
+    fn report_terminal(
+        outcome: Outcome,
+        slot: Option<Arc<OutcomeSlot>>,
+        completion: Option<Arc<dyn Fn() + Send + Sync>>,
+    ) {
+        report(
+            outcome,
+            slot,
+            completion,
+            |slot, outcome, completion| {
+                slot.finish(outcome);
+                completion
+            },
+            |completion| completion(),
+        );
     }
 }
 
@@ -430,27 +448,25 @@ impl<I: Send + 'static, C: Chain<Input = I>> Stepper for PipelineStepper<I, C> {
     /// stamping its routing policy, or the default after a routed stage, with this CPU as the
     /// origin.
     fn next_step(&mut self, header: &FrameHeader) -> NextStep<Self> {
-        if self.cancelled {
-            NextStep::Finish(Outcome::Cancelled)
-        } else if self.filtered {
-            NextStep::Finish(Outcome::Filtered)
-        } else if self.is_terminal() {
-            NextStep::Finish(Outcome::Success)
-        } else {
-            if self.stage == 0 {
-                self.first_hash = header.routing_hash();
-            }
-            self.stage += 1;
-            // A routed stage's policy ends with it, so an ordered stage after it keeps its order.
-            let policy = match self.chain.route(self.stage).1 {
-                None if self.chain.route(self.stage - 1).1.is_some() => {
-                    Some(RoutingPolicy::default())
+        match transition(self.stage, C::STAGES, self.cancelled, self.filtered) {
+            Transition::Cancelled => NextStep::Finish(Outcome::Cancelled),
+            Transition::Filtered => NextStep::Finish(Outcome::Filtered),
+            Transition::Success => NextStep::Finish(Outcome::Success),
+            Transition::Advance(next) => {
+                if self.stage == 0 {
+                    self.first_hash = header.routing_hash();
                 }
-                policy => policy,
-            };
-            NextStep::Advance {
-                routing_hash: self.routing_hash_of(self.stage, header.id_hash()),
-                placement: policy.map(|policy| (policy, (self.cpu)())),
+                self.stage = next;
+                // A routed stage's policy ends with it, so an ordered stage after it keeps its order.
+                let policy = placement(
+                    self.chain.route(self.stage).1,
+                    || self.chain.route(self.stage - 1).1,
+                    RoutingPolicy::default,
+                );
+                NextStep::Advance {
+                    routing_hash: self.routing_hash_of(self.stage, header.id_hash()),
+                    placement: policy.map(|policy| (policy, (self.cpu)())),
+                }
             }
         }
     }
@@ -485,27 +501,25 @@ impl<I: Send + 'static, C: Chain<Input = I>> Stepper for PipelineStepper<I, C> {
     }
 
     fn after_recycle((outcome, slot, completion): Self::AfterRecycle) {
-        if let Some(slot) = slot {
-            slot.finish(outcome);
-        }
-        if let Some(completion) = completion {
-            completion();
-        }
+        Self::report_terminal(outcome, slot, completion);
     }
 
     /// Rewinds the chain to its first stage, with the first stage's routing, and drops its payload.
     fn reset(&mut self, header: &mut FrameHeader) {
         self.abandon();
-        if self.stage != 0 {
-            if (0..=self.stage).any(|stage| self.chain.route(stage).1.is_some()) {
-                header.set_routing_policy(self.chain.route(0).1.unwrap_or_default());
+        if let Some((_, hash)) = rewind(&mut self.stage, self.first_hash, |last_stage| {
+            let policy = (0..=last_stage)
+                .any(|stage| self.chain.route(stage).1.is_some())
+                .then(|| self.chain.route(0).1.unwrap_or_default());
+            if let Some(policy) = policy {
+                header.set_routing_policy(policy);
             }
-            self.stage = 0;
-            header.set_routing_hash(self.first_hash);
+            policy
+        }) {
+            header.set_routing_hash(hash);
         }
         self.chain.clear();
-        self.filtered = false;
-        self.cancelled = false;
+        clear_disposition(&mut self.filtered, &mut self.cancelled);
     }
 }
 
@@ -564,7 +578,9 @@ impl<C: Chain> PipelineBuilder<C> {
         self,
         function: impl Fn(C::Output) -> N + Send + Sync + 'static,
     ) -> PipelineBuilder<impl Chain<Input = C::Input, Output = N>> {
-        self.append(false, None, move |value| Ok(function(value)))
+        self.append(StagePlacement::Unrouted { ordered: false }, move |value| {
+            Ok(function(value))
+        })
     }
 
     /// Like [`fan_out`](Self::fan_out), for a stage routed by `policy`, with the CPU that ran the
@@ -574,7 +590,9 @@ impl<C: Chain> PipelineBuilder<C> {
         policy: RoutingPolicy,
         function: impl Fn(C::Output) -> N + Send + Sync + 'static,
     ) -> PipelineBuilder<impl Chain<Input = C::Input, Output = N>> {
-        self.append(false, Some(policy), move |value| Ok(function(value)))
+        self.append(StagePlacement::Routed(policy), move |value| {
+            Ok(function(value))
+        })
     }
 
     /// Appends a stage that runs in order across the chains of a pipeline.
@@ -582,7 +600,9 @@ impl<C: Chain> PipelineBuilder<C> {
         self,
         function: impl Fn(C::Output) -> N + Send + Sync + 'static,
     ) -> PipelineBuilder<impl Chain<Input = C::Input, Output = N>> {
-        self.append(true, None, move |value| Ok(function(value)))
+        self.append(StagePlacement::Unrouted { ordered: true }, move |value| {
+            Ok(function(value))
+        })
     }
 
     /// Like [`fan_out`](Self::fan_out), for a stage that can fail or cancel its chain.
@@ -590,7 +610,7 @@ impl<C: Chain> PipelineBuilder<C> {
         self,
         function: impl Fn(C::Output) -> Result<N, FrameError> + Send + Sync + 'static,
     ) -> PipelineBuilder<impl Chain<Input = C::Input, Output = N>> {
-        self.append(false, None, function)
+        self.append(StagePlacement::Unrouted { ordered: false }, function)
     }
 
     /// Like [`fan_out_routed`](Self::fan_out_routed), for a stage that can fail or cancel its chain.
@@ -599,7 +619,7 @@ impl<C: Chain> PipelineBuilder<C> {
         policy: RoutingPolicy,
         function: impl Fn(C::Output) -> Result<N, FrameError> + Send + Sync + 'static,
     ) -> PipelineBuilder<impl Chain<Input = C::Input, Output = N>> {
-        self.append(false, Some(policy), function)
+        self.append(StagePlacement::Routed(policy), function)
     }
 
     /// Like [`fan_in`](Self::fan_in), for a stage that can fail or cancel its chain.
@@ -607,19 +627,19 @@ impl<C: Chain> PipelineBuilder<C> {
         self,
         function: impl Fn(C::Output) -> Result<N, FrameError> + Send + Sync + 'static,
     ) -> PipelineBuilder<impl Chain<Input = C::Input, Output = N>> {
-        self.append(true, None, function)
+        self.append(StagePlacement::Unrouted { ordered: true }, function)
     }
 
     fn append<N, F>(
         self,
-        ordered: bool,
-        policy: Option<RoutingPolicy>,
+        placement: StagePlacement<RoutingPolicy>,
         function: F,
     ) -> PipelineBuilder<ChainStep<C, F, N>>
     where
         N: Send + 'static,
         F: Fn(C::Output) -> Result<N, FrameError> + Send + Sync + 'static,
     {
+        let (ordered, policy) = stage_placement(placement);
         PipelineBuilder {
             chain: ChainStep {
                 prev: self.chain,
@@ -683,23 +703,21 @@ impl<C: Chain> PipelineBuilder<C> {
     {
         let chain = self
             .clone()
-            .append(terminal_ordered, None, move |value| {
-                consumer(value);
-                Ok(())
-            })
+            .append(
+                StagePlacement::Unrouted {
+                    ordered: terminal_ordered,
+                },
+                move |value| {
+                    consumer(value);
+                    Ok(())
+                },
+            )
             .chain;
 
-        // Each chain draws one seed per stage after the first, so no two chains share a stage seed.
+        // Each draw advances the sampled seed by the stage span with wrapping addition.
         let span = (C::STAGES as u64).max(1);
-        let create_seeds = Arc::new(AtomicU64::new(random::next_u64()));
+        let create_seeds = Arc::new(new_seed(random::next_u64()).0);
         let replace_seeds = Arc::clone(&create_seeds);
-        // The manager's owner calls both closures, one at a time, so a draw is a load and a store.
-        fn draw(seeds: &AtomicU64, span: u64) -> u64 {
-            let seed = seeds.load(Ordering::Relaxed);
-            seeds.store(seed.wrapping_add(span), Ordering::Relaxed);
-            seed
-        }
-
         let mut manager = FrameManager::new();
         let recycler = manager.recycler();
         let factory = FrameFactory::with_origin(
@@ -712,12 +730,12 @@ impl<C: Chain> PipelineBuilder<C> {
                     Arc::clone(&sink),
                     recycler.clone(),
                     Arc::clone(&kill_switch),
-                    draw(&create_seeds, span),
+                    draw_seed(&create_seeds, span),
                     cpu,
                 )
             },
             move |input, frame: &mut TypedFrame<PipelineFrame<C::Input, _>>| {
-                frame.stepper.refill(input, draw(&replace_seeds, span));
+                frame.stepper.refill(input, draw_seed(&replace_seeds, span));
             },
         );
         manager

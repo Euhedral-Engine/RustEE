@@ -10,6 +10,9 @@ It adds to the `vstd` crate and does not replace it:
   The ordinary `SeqCst` access rules use the matching release/acquire ordering.
   The full-fence proof API also checks Boolean publication and retry protocols
   that use actual SC accesses and fences.
+- [Standard Boolean atomics](PROOFS.md#standard-boolean-atomics) support fresh initialization,
+  acquire loads and release stores through `atomic_weak::std_bool`. Each access needs the
+  matching location history in the proof build.
 - `invariant`: `ObjectiveInvariant`, an atomic invariant that only values that do not depend on one thread's view can
   enter, opened with vstd's `open_atomic_invariant!` on its `inner()`.
 - `objective`: `objective_tokens!` marks the tokens of a tokenized state machine as such values, after checking that

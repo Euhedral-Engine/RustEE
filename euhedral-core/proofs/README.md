@@ -8,25 +8,50 @@
 - [Dead-letter delivery](ingest/dead-letters.md) returns the original frame on refusal.
 - [Pipeline runner](ingest/pipeline_runner.md) accounts for admitted chains through completion and cancellation.
 
+## Frames
+
+The [frame module](../src/frames/mod.rs) defines the generic frame and
+its handles. [Base operations](../src/frames/base) include the header,
+compact results and shared batch loop. The [Verus clients](../src/frames/verus)
+check default methods, ownership, placement and atomic ordering.
+
+- [Ownership and defaults](frames/ownership.md) cover exclusive moves,
+  downcast refusal, compact results and the four default methods of `Frame`.
+- [Headers](frames/header.md) cover placement restoration, routing hashes,
+  origin encoding and kill switches.
+- [Frame forms](frames/forms.md) cover batch iteration, task invocation,
+  one-shot continuations, callback results and benchmark seeds.
+- [Step and pipeline frames](frames/pipeline.md) cover action selection,
+  payload updates, stage transitions, routing and reporting arguments.
+
+The [switch](frames/header.md#ordering-proof-handles) and
+[seed](frames/pipeline.md#seed-ordering-proof-handles) proofs use the
+ordering handles exported by `euhedral_core::frame_ordering`.
+
 ## Verification scope
 
-The [core proof module](../src/verus/mod.rs) loads production ingest
+The [core proof module](../src/verus/mod.rs) loads production ingest and frame
 operations by path with ghost state enabled. Native builds load those
 operations through adapters. The [file manifest](../verus-files.toml) lists
 checked files and pins the erased permission alias, crate root and proof
 module declarations.
 
-The [native source checks](../../tests/verus_trust/ingest.rs) compare adapter
-bodies and module declarations with the reviewed dispatch. They check calls,
-arguments and result handling. The [trust checks](../../docs/verus/trust-checks.md)
+The native source checks compare module declarations, dispatch bodies,
+arguments and result handling against the reviewed sources for
+[ingest](../../tests/verus_trust/ingest.rs) and [frames](../../tests/verus_trust/frames.rs). The [trust checks](../../docs/verus/trust-checks.md)
 audit the boundary between the verified and native builds. Native callbacks
 require review.
 
 ## Runtime coverage
 
-Proof results concern normal returns. Frame storage, downcasts, kill
-switches, routing metadata, dynamic receiver dispatch, downstream completion
-and callback registration remain native. Tests cover concrete dispatch,
+Proof results concern normal returns. Frame proofs cover the local effects
+of each operation under its callback contracts. Native source checks guard
+the calls to these operations. Layout, concrete type checks, vtable selection,
+reference counting and destructor effects remain native. Atomic proofs
+use the [weak-memory rules](../../euhedral-weak-memory/PROOFS.md).
+
+For ingest, dynamic receiver dispatch, downstream completion and callback
+registration remain native. Tests cover concrete dispatch,
 reentrancy, destructor behavior and panic containment. Scheduling, completion
 of user callbacks and eventual execution of queued letters are outside the
 proof scope.

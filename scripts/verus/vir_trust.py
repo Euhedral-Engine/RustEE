@@ -24,6 +24,7 @@ Usage: vir_trust.py <log dir> [weak|structures|core]. A single root also require
 
 from collections import Counter, defaultdict
 from dataclasses import dataclass
+from hashlib import sha256
 import pathlib
 import posixpath
 import re
@@ -44,6 +45,30 @@ FILE_LIST = "verus-files.toml"
 PROOF_CLIENTS = "tests/unit/"
 CORE = "euhedral-core"
 INGEST_CLIENTS = PROOF_CLIENTS + "ingest/"
+FRAME_BATCH = "src/frames/base/batch.rs"
+FRAME_CLIENTS = {
+    "src/frames/verus/header.rs": "header_proof",
+    "src/frames/verus/ownership.rs": "frame_ownership_client",
+    "src/frames/verus/ordering_client.rs": "frame_ordering_client",
+    "src/frames/verus/defaults.rs": "frame_defaults",
+}
+FRAME_MODULES = {
+    FRAME_BATCH: "frame_batch",
+    "src/frames/base/header_flags.rs": "header_flags",
+    "src/frames/base/header_values.rs": "header_values",
+    "src/frames/base/ownership.rs": "frame_ownership",
+    "src/frames/verus/ordering.rs": "frame_ordering_receipts",
+    "src/frames/benchmark/routing.rs": "benchmark_routing",
+    "src/frames/callback/result.rs": "callback_result",
+    "src/frames/once/continuation.rs": "once_continuation",
+    "src/frames/pipeline/payload.rs": "pipeline_payload",
+    "src/frames/pipeline/report.rs": "pipeline_report",
+    "src/frames/pipeline/routing.rs": "pipeline_routing",
+    "src/frames/pipeline/transition.rs": "pipeline_transition",
+    "src/frames/runnable/task.rs": "runnable_task",
+    "src/frames/step/terminal.rs": "step_terminal",
+    "src/frames/step/transfer.rs": "step_transfer",
+}
 PATTERNS = (
     "external_body",
     "fn_specification",
@@ -63,6 +88,57 @@ ORDERING = "core::t%sync::t%atomic::t%Ordering"
 TOKEN = re.compile(r'"(?:[^"\\]|\\.)*"|[()"]|[^\s()"]+')
 STUB = "_VERUS_VERIFIED_"
 INFERRED_SPEC_READ = ["UnfinalizedReadKind", ":preliminary_kind", ["ReadKind", "Spec"], ":id", "18446744073709551615"]
+# The pinned Verus build emits these inferred enum resolutions for frame
+# moves. Fingerprints cover the whole VIR node, with expression spans erased
+# and local numbers canonicalized by function binding order. Scrutinees,
+# projections, inferred read IDs, types, local kinds and references must match.
+# The audit requires the exact multiset per function.
+FRAME_ENUM_RESOLUTIONS = {
+    "euhedral_core::verus::frame_batch::cursor::impl&%0::advance": (
+        "d734de68ce8c939b686a6a792f6f4b20fcdf6ab7114b619a3637dee70ab87ab2",
+        "248fa3f9fe2ce8022c611ac431e806cb8d985f70f6da03840fa11cae409ff07c",
+    ),
+    "euhedral_core::verus::frame_batch::execute": (
+        "44ee6802e8f6d1eb8032ce04a9dca2de62a3eded282a90decf43bc9216e8f78f",
+    ),
+    "euhedral_core::verus::once_continuation::complete": (
+        "97693edfc9a520482a572018403e636841ddaa59b0547d03aff25084d421c0dd",
+    ),
+    "euhedral_core::verus::pipeline_payload::filter_input": (
+        "56aef5af537dc135bba7fb04358be75779b43f45b8207d3905c982619ae2ac00",
+    ),
+    "euhedral_core::verus::pipeline_payload::passed_previous": (
+        "964a95f87baeb15fbd5c27edb7400e8f5f4728914292792f65b1bedb12ea1f8c",
+    ),
+    "euhedral_core::verus::pipeline_payload::transform": (
+        "74d1ffd2b19208eaaed0137bdc983b86d40d4acd7495767e6965436a35c108a7",
+        "00f34214a4dfbd0af4e65884316e78a853f8fdeb88a1b1f1cf5e19473a7354da",
+        "6dadb560a6bd26a33407c04930f30c71292250a2e9aba2b32b4422a79f2406b9",
+    ),
+    "euhedral_core::verus::pipeline_report::report": (
+        "172cbdb19271aad5f71f79876f8dedd0da34526a2632248921ec10515e85b1c4",
+        "ba2746ac8e5e56d5f2ff70913c51d5f40e5a9d50e7f72588ea398a5378057c1e",
+    ),
+    "euhedral_core::verus::pipeline_routing::placement": (
+        "3d360cfb788fe9aa930780f20fc87c5de8e536c46da1f31455f6e856ecb62715",
+        "a8e4f3b5fc0c5a66c44f5c4dbe13e934ffaad00ee4506fb0ac65cb5d1e64bf74",
+    ),
+    "euhedral_core::verus::pipeline_routing::stage_placement": (
+        "56d638f20c8944ea46c9d87930cf64f663eda778e08bdb69e48c4fd60ef7fc6b",
+    ),
+    "euhedral_core::verus::step_transfer::dispatch": (
+        "b5167d403fd51130dbf996e0a218e66ebfe168cfbee009441ce1920c6ac0e223",
+        "1a77f8f723b1d8735160ec0a1f9743b379417f39d703515047c1b2aa14d772c2",
+        "89c965682bd10252ea1b63332f8e1715c75c55272a0512d0f8dae0073ed8efc7",
+        "1a77f8f723b1d8735160ec0a1f9743b379417f39d703515047c1b2aa14d772c2",
+        "89c965682bd10252ea1b63332f8e1715c75c55272a0512d0f8dae0073ed8efc7",
+        "b5167d403fd51130dbf996e0a218e66ebfe168cfbee009441ce1920c6ac0e223",
+    ),
+    "euhedral_core::verus::step_transfer::settle_offer": (
+        "68011692bed86024515c2233d51b6ae6e2757f12beca0357ee0e7abc5afbf429",
+    ),
+}
+
 # Each row pins the method's VIR impl and the origin of its enum scrutinee.
 # None is a verifier-created temporary. A string is a named Rust local.
 SCOPED_ENUM_MOVES = {
@@ -344,16 +420,76 @@ def is_has_resolved(assumption, scoped_moves=()):
             return False
 
 
+def frame_local_identity(node):
+    match node:
+        case ["VarIdent", str(name), ["VarIdentDisambiguate", kind, str(number)]] if (
+            kind in ("RustcId", "ResInfTemp") and re.fullmatch(r"0|[1-9][0-9]{0,19}", number)
+        ):
+            return name, kind, number
+        case _:
+            return None
+
+
+def frame_local_bindings(function):
+    """Assign stable local numbers from function parameters and pattern bindings."""
+    bindings = {}
+    for node in walk(function):
+        if not isinstance(node, list) or not node or node[0] not in ("Param", "PatternBinding"):
+            continue
+        identity = frame_local_identity(field(node, ":name"))
+        if identity is not None and identity not in bindings:
+            bindings[identity] = str(len(bindings))
+    return bindings
+
+
+def frame_resolution_shape(node, bindings):
+    if not isinstance(node, list):
+        return node
+    if node and node[0] == "@@":
+        return ["@@", "_", *(frame_resolution_shape(child, bindings) for child in node[2:])]
+    identity = frame_local_identity(node)
+    if identity is not None:
+        name, kind, _ = identity
+        return ["VarIdent", name, ["VarIdentDisambiguate", kind, bindings[identity]]]
+    return [frame_resolution_shape(child, bindings) for child in node]
+
+
+def frame_resolution_fingerprint(assumption, bindings):
+    if len(assumption) != 8 or field(assumption, ":msg") != "None":
+        return None
+    expr = field(assumption, ":expr")
+    if not isinstance(expr, list) or len(expr) != 4 or expr[0] != "@@":
+        return None
+    logic = expr[2]
+    if not isinstance(logic, list) or logic[:3] != [">", "Logical", ["LogicalOp", "Implies"]]:
+        return None
+    nodes = [node for node in walk(expr) if isinstance(node, list)]
+    reads = [node for node in nodes if node[:2] == [">", "ReadPlace"]]
+    if not reads or any(node[-1] != INFERRED_SPEC_READ for node in reads):
+        return None
+    if not any(node[:2] == ["UnaryOpr", "HasResolved"] for node in nodes):
+        return None
+    identities = {identity for node in nodes if (identity := frame_local_identity(node)) is not None}
+    if not identities or not identities.issubset(bindings):
+        return None
+    return sha256(repr(frame_resolution_shape(assumption, bindings)).encode()).hexdigest()
+
+
 def uses_in_body(function, views):
     """The trust-adding uses inside one function's specification and body: pattern -> count."""
     found = {}
     module = field(function, ":owning_module")
     path = fun_path(field(function, ":name"))
     scoped_moves = ()
+    expected_frame_moves = Counter()
+    frame_moves = Counter()
     if isinstance(module, str) and path is not None:
         owner = module_name(module)
         if module_name(path).startswith(owner + "::"):
+            expected_frame_moves = Counter(FRAME_ENUM_RESOLUTIONS.get(module_name(path), ()))
             scoped_moves = SCOPED_ENUM_MOVES.get(owner, {}).get(within(path, module), ())
+
+    bindings = frame_local_bindings(function) if expected_frame_moves else {}
 
     def add(pattern):
         found[pattern] = found.get(pattern, 0) + 1
@@ -363,7 +499,11 @@ def uses_in_body(function, views):
             continue
         if node[0] == ">" and node[1] == "AssertAssume" and field(node, ":is_assume") == "true":
             if not is_has_resolved(node, scoped_moves):
-                add("assume")
+                fingerprint = frame_resolution_fingerprint(node, bindings) if expected_frame_moves else None
+                if fingerprint in expected_frame_moves:
+                    frame_moves[fingerprint] += 1
+                else:
+                    add("assume")
         if node[0] == ">" and node[1] == "Call":
             target = field(node, ":target")
             if isinstance(target, list):
@@ -381,6 +521,8 @@ def uses_in_body(function, views):
         if node[0] == "Pattern" and len(node) >= 4 and node[1] == "Constructor":
             if node[2] == ["Dt", "Path", ORDERING] and node[3] == '"Relaxed"':
                 add("relaxed")
+    if frame_moves != expected_frame_moves:
+        add("assume")
     return found
 
 
@@ -542,23 +684,31 @@ def read_proven(root, *, only=None):
             path.relative_to(root / member).as_posix(): path.read_text() for path in (root / member / "src").rglob("*.rs")
         }
         member_dir = (root / member).resolve()
-        production = set()
+        production = {}
+        if member == CORE:
+            missing = (FRAME_MODULES.keys() | FRAME_CLIENTS.keys()) - set(proven)
+            if missing:
+                raise ValueError(f"{CORE}: missing frame proof sources: {sorted(missing)}")
         for relative in proven:
             if member == CORE:
-                if not relative.startswith(("src/ingest/", INGEST_CLIENTS)):
-                    raise ValueError(f"{member}/{relative}: expected an ingest source or proof client")
-                if relative.startswith("src/ingest/") and "/verus/" not in relative:
-                    production.add(relative)
+                if relative in FRAME_MODULES:
+                    production[relative] = FRAME_MODULES[relative]
+                elif relative in FRAME_CLIENTS:
+                    production[relative] = FRAME_CLIENTS[relative]
+                elif not relative.startswith(("src/ingest/", INGEST_CLIENTS)):
+                    raise ValueError(f"{member}/{relative}: expected an ingest or frame source or proof client")
+                elif relative.startswith("src/ingest/") and "/verus/" not in relative:
+                    production[relative] = pathlib.PurePosixPath(relative).stem
             elif not relative.startswith(PROOF_CLIENTS):
                 continue
             path = pathlib.PurePosixPath(relative)
             source = member_dir / path
             if (path.as_posix() != relative or ".." in path.parts or path.suffix != ".rs"
                     or source.resolve() != source or not source.is_file()):
-                kind = "ingest input" if member == CORE else f"proof client beneath {PROOF_CLIENTS}"
+                kind = "core proof input" if member == CORE else f"proof client beneath {PROOF_CLIENTS}"
                 raise ValueError(f"{member}/{relative}: expected a regular {kind}")
             texts[relative] = source.read_text()
-        if member == CORE and not production:
+        if member == CORE and not any(path.startswith("src/ingest/") for path in production):
             raise ValueError(f"{CORE}: no proven production ingest sources")
         rules = {}
         modules = modules_of(crate, texts, inherited_rules=rules)
@@ -568,7 +718,7 @@ def read_proven(root, *, only=None):
             if relative not in modules:
                 raise ValueError(f"{member}/{relative}: proven, but no module in the proof build declares this file")
             if relative in production:
-                expected = f"{crate}::verus::{pathlib.PurePosixPath(relative).stem}"
+                expected = f"{crate}::verus::{production[relative]}"
                 if modules[relative] != expected:
                     raise ValueError(f"{member}/{relative}: expected production module {expected}")
             found.setdefault(crate, []).append(ProvenFile(
@@ -719,10 +869,13 @@ def check_clients(files, records):
             file = clients.get(nearest_module(owner_name, clients))
         if file is None:
             continue
-        local_name = within(path, file.module) if path.startswith(file.module + "::") else ""
+        owner = file.module
+        if file.path == f"{CORE}/{FRAME_BATCH}" and owner_name == file.module + "::cursor":
+            owner = owner_name
+        local_name = within(path, owner) if path.startswith(owner + "::") else ""
         if (
             source != file.path
-            or owner_name != file.module
+            or owner_name != owner
             or not re.fullmatch(r"(?:impl&%[0-9]+::)?[^:]+", local_name)
         ):
             problems.append(

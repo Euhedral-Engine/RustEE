@@ -255,10 +255,15 @@ pub(super) fn proven_problems(
                         || mp_reserve_retry_attribute(path, tokens, start)
                         || allows_consumer_clear_attribute(path, tokens, start)
                 });
+            let frame_loop = attribute == "exec_allows_no_decreases_clause"
+                && at.checked_sub(2).is_some_and(|start| {
+                    super::frames::allows_batch_annotation(path, tokens, start, attribute)
+                });
             let prophetic = attribute == "prophetic"
                 && at.checked_sub(2).is_some_and(|start| {
                     allows_owned_write_transition(path, tokens, start)
                         || allows_collection_prophecy(path, tokens, start)
+                        || super::frames::allows_batch_annotation(path, tokens, start, attribute)
                 });
             let release = attribute == "atomic" && release_attribute == Some(at);
             let link_atomic = attribute == "atomic"
@@ -272,6 +277,7 @@ pub(super) fn proven_problems(
                 && !cas_retry
                 && !guarded_retry
                 && !prophetic
+                && !frame_loop
                 && !release
             {
                 add(
@@ -390,6 +396,14 @@ pub(super) fn proven_problems(
                     name.as_str(),
                     "vstd::raw_ptr::PointsTo" | "vstd::raw_ptr::ptr_ref"
                 );
+            let frame_owner_client = path == "euhedral-core/src/frames/verus/ownership.rs"
+                && matches!(
+                    name.as_str(),
+                    "vstd::raw_ptr::ptr_ref"
+                        | "vstd::std_specs::result::ResultAdditionalSpecFns"
+                        | "vstd::layout::align_of::<"
+                        | "vstd::layout::size_of::<"
+                );
             let chain_balance = path == "euhedral-core/src/ingest/pipeline_runner/admission.rs"
                 && matches!(
                     name.as_str(),
@@ -411,6 +425,7 @@ pub(super) fn proven_problems(
                 && !signal_history
                 && !signal_record
                 && !chain_balance
+                && !frame_owner_client
                 && !queue_raw_owner
                 && !bounded_head_permission
                 && !is_tagged_cell
@@ -1297,8 +1312,8 @@ fn compact_pointer_problems(path: &str, tokens: &[Token]) -> Vec<(usize, String)
                 "#[repr(transparent)] pub struct FrameBox {",
                 "ptr: NonNull<FrameHead>, }",
                 "unsafe impl CompactPointer for FrameBox {",
-                "let this = ManuallyDrop::new(self); this.ptr.as_ptr().cast::<u8>()",
-                "Self { ptr: unsafe { NonNull::new_unchecked(ptr.cast::<FrameHead>()) }, }",
+                "let this = ManuallyDrop::new(self); ownership::cast_pointer::<_, u8>(this.ptr.as_ptr())",
+                "Self { ptr: unsafe { NonNull::new_unchecked(ownership::cast_pointer::<_, FrameHead>(ptr)) }, }",
             ),
             (
                 "#[repr(transparent)] pub struct TypedFrame<F> {",
@@ -1347,6 +1362,72 @@ fn compact_pointer_problems(path: &str, tokens: &[Token]) -> Vec<(usize, String)
 
 pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usize, String)> {
     let mut problems = slot_word_problems(path, tokens);
+    if path == "euhedral-core/src/frames/base/header_values.rs" {
+        problems.extend(required_effects(
+            tokens,
+            &[
+                (
+                    "new_stopped_switch",
+                    "let switch = { new_bool(true) }; switch",
+                ),
+                (
+                    "sample_liveness",
+                    "if let Some(switch) = switch {
+                    let stopped = { load_bool(switch, Ordering::Acquire) }; !stopped
+                } else { true }",
+                ),
+                (
+                    "stop_shared",
+                    "if let Some(switch) = switch {
+                    { store_bool(switch, true, Ordering::Release); }
+                    ()
+                } else { () }",
+                ),
+            ],
+            "frame kill switch ordering",
+        ));
+    }
+    if path == "euhedral-core/src/frames/pipeline/routing.rs" {
+        problems.extend(required_effects(
+            tokens,
+            &[
+                ("new_seed", "PAtomicWeakU64::new(value)"),
+                (
+                    "draw_seed",
+                    "let (seed, _load) = verus_exec_expr! {
+                     seeds.load(Ordering::Relaxed, Tracked(view), Tracked(&*points))
+                 };
+                 let inserted = next_seed(seed, span);
+                 let _store = verus_exec_expr! {
+                     seeds.store(inserted, Ordering::Relaxed, Tracked(view), Tracked(points))
+                 };
+                 seed",
+                ),
+            ],
+            "pipeline seed ordering",
+        ));
+    }
+    if path == "euhedral-core/src/frames/base/ownership.rs" {
+        problems.extend(required_effects(
+            tokens,
+            &[
+                ("success", "Ok(())"),
+                ("dispatch_owner", "dispatch(owner)"),
+                (
+                    "dispatch_with_discarded_error",
+                    "let _ = error; dispatch_owner(frame, recycle)",
+                ),
+                ("discard", "let _ = value;"),
+                ("cast_pointer", "pointer as *mut U"),
+                (
+                    "transfer_pointer",
+                    "let output = cast_pointer(pointer); output",
+                ),
+            ],
+            "frame raw ownership transfer",
+        ));
+    }
+
     problems.extend(compact_pointer_problems(path, tokens));
     let Some(file) = path.strip_prefix("euhedral-data-structures/src/") else {
         return problems;
@@ -4026,6 +4107,23 @@ pub(super) fn unconditional_module_item(tokens: &[Token], head: &str, body: &str
     let head = super::tokens::tokens(head);
     unconditional_item_start(tokens, &head)
         .is_some_and(|start| item_body_matches(tokens, start + head.len() - 1, body))
+}
+
+pub(super) fn can_introduce_module_macro(tokens: &[Token]) -> bool {
+    let mut at = 0;
+    while let Some(token) = tokens.get(at) {
+        if token.text == "macro"
+            || tokens.get(at + 1).is_some_and(|next| next.text == "!") && token.text != "#"
+        {
+            return true;
+        }
+        at = if matches!(token.text.as_str(), "(" | "[" | "{") {
+            close_of(tokens, at) + 1
+        } else {
+            at + 1
+        };
+    }
+    false
 }
 
 pub(super) fn unconditional_item_start(tokens: &[Token], head: &[Token]) -> Option<usize> {

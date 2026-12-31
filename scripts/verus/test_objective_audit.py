@@ -81,6 +81,33 @@ const _: fn() = || {
     def test_accepts_the_active_ambiguity_check_in_the_claim_source(self):
         self.assertTrue(self.check_is_active(self.declaration + self.check))
 
+    def test_frame_box_owner_requires_its_proof_module_and_witness(self):
+        claim = objective_audit.FRAME_BOX_OWNER
+        probe = self.check.replace(
+            "crate::queue::Claim<u64, Slot<u64>>", "crate::verus::box_owner::BoxOwner<u64>"
+        )
+        with tempfile.TemporaryDirectory() as directory, patch.object(
+            objective_audit, "ROOT", pathlib.Path(directory)
+        ):
+            source = objective_audit.ROOT / claim[0]
+            source.parent.mkdir(parents=True)
+
+            def review(proof, kind):
+                source.write_text(self.declaration.replace("Claim", "BoxOwner") + proof)
+                inherited = objective_audit.local_inherited_exclusions({claim})
+                return list(objective_audit.exclusion_problems({claim: kind}, set(), inherited))
+
+            self.assertEqual(review(probe, "contains-negative"), [])
+            self.assertTrue(review(probe, "objective"))
+            for invalid in (
+                "",
+                probe.replace("crate::verus::box_owner", "crate::frames::box_owner"),
+                probe.replace("BoxOwner<u64>", "BoxOwner<Other>"),
+                probe.replace("BoxOwner<u64>", "BoxOwner"),
+            ):
+                with self.subTest(probe=invalid):
+                    self.assertTrue(review(invalid, "contains-negative"))
+
     def test_queue_probes_must_be_active_in_the_pinned_files(self):
         for key, location in objective_audit.QUEUE_PROBE_SOURCES.items():
             with self.subTest(location=location, key=key), tempfile.TemporaryDirectory() as directory, patch.object(
