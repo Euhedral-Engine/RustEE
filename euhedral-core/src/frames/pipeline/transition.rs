@@ -2,10 +2,6 @@
 
 use vstd::prelude::*;
 
-#[cfg(verus_keep_ghost)]
-#[path = "../../../tests/unit/frames/pipeline_proof.rs"]
-mod clients;
-
 verus! {
 
 pub(super) enum Transition {

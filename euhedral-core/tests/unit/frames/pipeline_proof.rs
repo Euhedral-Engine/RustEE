@@ -1,8 +1,8 @@
 // verus: proven
-use super::super::pipeline_payload::{filter_input, transform};
-use super::super::pipeline_report::report;
-use super::super::step_terminal::retire;
-use super::{Transition, transition};
+use super::pipeline_payload::{filter_input, transform};
+use super::pipeline_report::report;
+use super::pipeline_transition::{Transition, transition};
+use super::step_terminal::retire;
 use vstd::prelude::*;
 
 verus! {
@@ -69,10 +69,10 @@ fn a_recycle_panic_still_delivers_the_report_payload() {
 fn completion_runs_without_a_slot() {
     report(
         (),
-        None::<()>,
+        None::<u64>,
         Some(9u64),
-        |slot: (), outcome: (), completion: Option<u64>| -> (receipt: Option<u64>)
-            requires false,
+        |slot: u64, outcome: (), completion: Option<u64>| -> (receipt: Option<u64>)
+            requires completion == Some(slot) && slot == 7,
             ensures receipt == completion,
         { completion },
         |callback: u64| requires callback == 9 {},
