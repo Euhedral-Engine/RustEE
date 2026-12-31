@@ -12,7 +12,7 @@ from tempfile import TemporaryDirectory
 CHECKED_PATHS = [
     ".gitea/workflows/ci.yml", "scripts/ci/action_graph.py", "scripts/ci/attest.py", "scripts/ci/catalog.py",
     "scripts/ci/digest.py", "scripts/ci/merge_push.py", "scripts/ci/pick.py",
-    "scripts/ci/pick_workflow.py", "scripts/ci/run_selected.py",
+    "scripts/ci/pick_workflow.py", "scripts/ci/proof_digest.py", "scripts/ci/run_selected.py",
     "scripts/ci/run_miri_shard.py", "scripts/ci/select_checks.py",
 ]
 GROUPS = {
@@ -24,6 +24,16 @@ GROUPS = {
     "release-gpu": ("Release stress and replay tests", "Run euhedral-gpu release replay tests"),
 }
 DIGEST = re.compile(r"[0-9a-f]{16}")
+VERUS_ROWS = (
+    ("weak", "euhedral-weak-memory"),
+    ("structures", "euhedral-data-structures"),
+    ("core", "euhedral-core"),
+)
+RELEASE_KEYS = {
+    "release-core/euhedral-core:unit_test",
+    "release-graph/euhedral-graph:unit_test",
+    "release-gpu/euhedral-gpu:unit_test",
+}
 
 
 def git(*args):
@@ -74,6 +84,40 @@ def miri_groups(trusted, catalog):
     return groups
 
 
+def verus_groups(catalog):
+    verify = "Verify release proofs"
+    audit = "Audit release VIR"
+    groups = {}
+    for _, crate in VERUS_ROWS:
+        key = f"verus/{crate}"
+        if key not in catalog:
+            continue
+        groups[key] = {"job": f"verus ({crate})", "step": verify, "required_steps": [verify, audit]}
+    return groups
+
+
+def remaining_work(selection, miri_matrix, miri_target):
+    carried = selection["carried"].keys() | selection["merged"].keys()
+    miri = []
+    for row in (miri_matrix or {"include": []})["include"]:
+        arguments = miri_target(row)
+        key = "miri/" + arguments[0].rsplit(":", 1)[1]
+        if len(arguments) != 1 or key not in carried:
+            miri.append(row)
+    verus = [
+        {"root": root, "crate": crate}
+        for root, crate in VERUS_ROWS if f"verus/{crate}" not in carried
+    ]
+    schedule = {"verus_run": bool(verus), "release_run": not RELEASE_KEYS <= carried}
+    if miri_matrix is not None:
+        schedule["miri_run"] = bool(miri)
+    if miri:
+        schedule["miri_matrix"] = {"include": miri}
+    if verus:
+        schedule["verus_matrix"] = {"include": verus}
+    return schedule
+
+
 def choose(env):
     inputs = verified_inputs(env)
     if inputs is None:
@@ -89,6 +133,7 @@ def choose(env):
         for script in ("pick.py", "merge_push.py", "select_checks.py", "run_miri_shard.py", "run_selected.py"):
             (trusted / script).write_text(git("show", f"{revision}:scripts/ci/{script}") + "\n", encoding="utf-8")
         groups.update(miri_groups(trusted, catalog))
+        groups.update(verus_groups(catalog))
         keys = list(groups)
         digests = {key: digests[key] for key in keys if key in digests}
         picker = subprocess.run(
@@ -99,13 +144,20 @@ def choose(env):
                 "--groups", packed(groups), "--api-url", env["API_URL"], "--repository", env["REPOSITORY"],
             ], check=True, capture_output=True, text=True,
         )
-    return {"digests": digests, "selection": json.loads(picker.stdout), "groups": groups}
+        selection = json.loads(picker.stdout)
+        from run_miri_shard import test_arguments
+        from select_checks import load_shards
+
+        shards = load_shards(Path("scripts/ci/miri-shards.json").read_text(encoding="utf-8"))
+        matrix = json.loads(env["MIRI_MATRIX"]) if env.get("MIRI_MATRIX") else None
+        schedule = remaining_work(selection, matrix, lambda row: test_arguments(row, shards))
+    return {"digests": digests, "selection": selection, "groups": groups, **schedule}
 
 
 def main():
     try:
         result = choose(os.environ)
-    except (KeyError, ValueError, OSError, subprocess.CalledProcessError) as error:
+    except (KeyError, ValueError, TypeError, OSError, subprocess.CalledProcessError) as error:
         print(f"Running all Bazel targets after {type(error).__name__}", file=sys.stderr)
         result = {}
     with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as output:

@@ -219,8 +219,8 @@ jobs:
 
   pick:
     name: Pick Bazel targets (gitea)
-    needs: digest
-    if: "!cancelled() && needs.digest.result == 'success'"
+    needs: [changes, digest]
+    if: "!cancelled() && needs.changes.result == 'success' && needs.digest.result == 'success'"
     runs-on: arbiter-docker
     permissions:
       contents: read
@@ -235,6 +235,11 @@ jobs:
       FORGE_NO_CANCEL_ON_FAILURE: "true"
     outputs:
       selection: ${{ steps.pick.outputs.selection }}
+      miri_matrix: ${{ steps.pick.outputs.miri_matrix }}
+      miri_run: ${{ steps.pick.outputs.miri_run }}
+      verus_matrix: ${{ steps.pick.outputs.verus_matrix }}
+      verus_run: ${{ steps.pick.outputs.verus_run }}
+      release_run: ${{ steps.pick.outputs.release_run }}
       groups: ${{ steps.pick.outputs.groups }}
       digests: ${{ steps.pick.outputs.digests }}
     steps:
@@ -269,6 +274,7 @@ jobs:
           DIGEST_RESULT: ${{ needs.digest.result }}
           DIGESTS: ${{ needs.digest.outputs.digests }}
           CATALOG: ${{ needs.digest.outputs.catalog }}
+          MIRI_MATRIX: ${{ needs.changes.outputs.miri_matrix }}
         run: |
           if [ "$EVENT" = pull_request ]; then
             trusted=$(mktemp -d)
@@ -346,6 +352,12 @@ jobs:
 
       - name: Check workspace layering, toolchain, locks and Verus trust
         run: /usr/bin/bash scripts/ci/workspace_checks.sh
+
+      - name: Audit the proof workspace
+        run: |
+          /usr/bin/python3 -I scripts/verus/vir_trust.py --check-inventory
+          cargo metadata --locked --format-version 1 --filter-platform x86_64-unknown-linux-gnu >/dev/null
+          /usr/bin/python3 -I scripts/verus/measure_step.py objective /usr/bin/python3 -I scripts/verus/objective_audit.py
 
       - name: Add the Android target (gitea)
         if: needs.changes.outputs.euhedral_net == 'true' || contains(format(' {0} ', needs.changes.outputs.lint_crates), ' euhedral-net ')
@@ -471,9 +483,9 @@ jobs:
   miri:
     name: Miri (${{ matrix.name }})
     needs: [changes, pick]
-    if: "!cancelled() && needs.changes.result == 'success' && needs.changes.outputs.miri == 'true'"
+    if: "!cancelled() && needs.changes.result == 'success' && needs.changes.outputs.miri == 'true' && needs.pick.outputs.miri_run != 'false'"
     strategy:
-      matrix: ${{ fromJSON(needs.changes.outputs.miri_matrix) }}
+      matrix: ${{ fromJSON(needs.pick.outputs.miri_matrix || needs.changes.outputs.miri_matrix) }}
     runs-on: arbiter-docker-bazel
     env:
       # The migration PR still uses the old selector, whose existing shards all request 2G.
@@ -491,15 +503,7 @@ jobs:
       - name: Check the pinned Bazel version
         run: test "$(bazel --version)" = "bazel $(cat .bazelversion)"
 
-      - name: Check for a carried Miri pass (gitea)
-        id: carried
-        env:
-          BAZEL_SELECTION: ${{ needs.pick.outputs.selection }}
-          MIRI_ROW: ${{ toJSON(matrix) }}
-        run: /usr/bin/python3 -I -c 'import runpy, sys; sys.path.insert(0, "scripts/ci"); runpy.run_path("scripts/ci/run_miri_shard.py", run_name="__main__")' --check-carried
-
       - name: Run the Miri shard
-        if: steps.carried.outputs.skip != 'true'
         env:
           MIRI_ROW: ${{ toJSON(matrix) }}
         run: /usr/bin/python3 -I -c 'import runpy, sys; sys.path.insert(0, "scripts/ci"); runpy.run_path("scripts/ci/run_miri_shard.py", run_name="__main__")'
@@ -512,17 +516,10 @@ jobs:
   # each crate's VIR from that build. Separate probes exercise the weak-memory rules.
   verus:
     name: verus (${{ matrix.crate }})
-    needs: changes
+    needs: [changes, pick]
     strategy:
-      matrix:
-        include:
-          - root: weak
-            crate: euhedral-weak-memory
-          - root: structures
-            crate: euhedral-data-structures
-          - root: core
-            crate: euhedral-core
-    if: needs.changes.outputs.proofs == 'true'
+      matrix: ${{ fromJSON(needs.pick.outputs.verus_matrix || '{"include":[{"root":"weak","crate":"euhedral-weak-memory"},{"root":"structures","crate":"euhedral-data-structures"},{"root":"core","crate":"euhedral-core"}]}') }}
+    if: "!cancelled() && needs.changes.result == 'success' && needs.changes.outputs.proofs == 'true' && needs.pick.outputs.verus_run != 'false'"
     runs-on: arbiter-docker-bazel
     defaults:
       run:
@@ -530,6 +527,7 @@ jobs:
     env:
       ARBITER_ARGS: "--threads 8 --mem 32G"
       ARBITER_EST: "600"
+      FORGE_NO_CANCEL_ON_FAILURE: "true"
     steps:
       - name: Copy the runner's checkout (gitea)
         run: cp -a /checkout/. .
@@ -591,11 +589,6 @@ jobs:
         env:
           PROOF_ROOT: ${{ matrix.root }}
         run: /usr/bin/python3 -I scripts/verus/measure_step.py post-verify /usr/bin/python3 -I scripts/verus/post_checks.py "$RUNNER_TEMP/verus-out/vir" "$PROOF_ROOT"
-
-      # Every type that can hold a permission or a view is classified, so a new one cannot become objective unseen.
-      - name: Audit Objective classifications
-        if: matrix.root == 'weak'
-        run: /usr/bin/python3 -I scripts/verus/measure_step.py objective /usr/bin/python3 -I scripts/verus/objective_audit.py
 
   # forge's conformance check of the build contracts (build/CONTRACTS.md), from forge's main, never from this checkout: the
   # code under test does not supply its own checker. The bazel label's jobs get no token, so this job, which has one,
@@ -835,7 +828,7 @@ jobs:
   bazel-release:
     name: Release stress and replay tests
     needs: [changes, pick]
-    if: "!cancelled() && needs.changes.result == 'success' && (needs.changes.outputs.any == 'true' && (needs.changes.outputs.euhedral_core == 'true' || needs.changes.outputs.euhedral_graph == 'true' || needs.changes.outputs.euhedral_gpu == 'true'))"
+    if: "!cancelled() && needs.changes.result == 'success' && (needs.changes.outputs.any == 'true' && (needs.changes.outputs.euhedral_core == 'true' || needs.changes.outputs.euhedral_graph == 'true' || needs.changes.outputs.euhedral_gpu == 'true')) && needs.pick.outputs.release_run != 'false'"
     runs-on: arbiter-docker-bazel
     defaults:
       run:

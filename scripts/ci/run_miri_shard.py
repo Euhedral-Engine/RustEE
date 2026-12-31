@@ -50,15 +50,7 @@ def gitea_bazel_options(row):
 def main():
     row = json.loads(os.environ["MIRI_ROW"])
     shards = json.loads(SHARDS_FILE.read_text(encoding="utf-8"))
-    from run_selected import carried_keys
-
     targets = test_arguments(row, shards)
-    key = "miri/" + targets[0].rsplit(":", 1)[1]
-    if sys.argv[1:] == ["--check-carried"]:
-        skip = len(targets) == 1 and key in carried_keys(os.environ.get("BAZEL_SELECTION"))
-        with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as output:
-            output.write(f"skip={str(skip).lower()}\n")
-        return 0
     args = ["bazel", "test", "--config=ci", "--test_tag_filters=miri"]
     if os.environ.get("MIRI_BAZEL_CI") == "true":
         args.extend(gitea_bazel_options(row))

@@ -170,10 +170,8 @@ def exact_tree_evidence(logs, jobs=None, groups=None):
         return {}
     passed = {name for name, result in target_evidence(reports[0]).items() if result == "success"}
     for name, group in (groups or {}).items():
-        if name.startswith("miri/"):
-            job, step = group_step(group)
-            if execution((jobs or {}).get(job, {}), step) == "success":
-                passed.add(name)
+        if name.startswith(("miri/", "verus/")) and check_execution(group, jobs or {}) == "success":
+            passed.add(name)
     return valid_digests(json.loads(digests[0]), passed)
 
 
@@ -219,6 +217,19 @@ def group_step(group):
     if isinstance(group, str):
         return group, RUN_STEP
     return group["job"], group["step"]
+
+
+def check_execution(group, jobs):
+    """Pass only when every required step ran, and fail only on an observed required step."""
+    job, step = group_step(group)
+    record = jobs.get(job, {})
+    required = group.get("required_steps", (step,)) if isinstance(group, dict) else (step,)
+    results = [execution(record, name) for name in required]
+    if results and all(result == "success" for result in results):
+        return "success"
+    if any(result in FAILURES for result in results):
+        return "failure"
+    return None
 
 
 def merged_checks(digests, proof):

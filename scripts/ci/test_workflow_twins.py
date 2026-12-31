@@ -133,10 +133,6 @@ def shared(doc, job):
         for s in steps(doc, job)
         if "uses" not in s and not forge_only(s)
     ]
-    if doc is GITEA and job == "miri":
-        for step in result:
-            if step.get("name") == "Run the Miri shard" and step.get("if") == "steps.carried.outputs.skip != 'true'":
-                step.pop("if")
     return result
 
 
@@ -294,7 +290,8 @@ class Twins(unittest.TestCase):
         for doc in (GITEA, GITHUB):
             miri = doc["jobs"]["miri"]
             self.assertEqual(miri["strategy"], {
-                "matrix": "${{ fromJSON(needs.changes.outputs.miri_matrix) }}",
+                "matrix": ("${{ fromJSON(needs.pick.outputs.miri_matrix || needs.changes.outputs.miri_matrix) }}"
+                           if doc is GITEA else "${{ fromJSON(needs.changes.outputs.miri_matrix) }}"),
             })
             self.assertIn("needs.changes.outputs.miri == 'true'", miri["if"])
             self.assertEqual(miri["needs"], ["changes", "pick"] if doc is GITEA else "changes")
@@ -303,10 +300,8 @@ class Twins(unittest.TestCase):
             run = step(doc, "miri", "Run the Miri shard")
             self.assertEqual(run["env"]["MIRI_ROW"], "${{ toJSON(matrix) }}")
             if doc is GITEA:
-                check = step(doc, "miri", "Check for a carried Miri pass (gitea)")
-                self.assertEqual(check["env"]["BAZEL_SELECTION"], "${{ needs.pick.outputs.selection }}")
-                self.assertTrue(check["run"].endswith(" --check-carried"))
-                self.assertEqual(run["if"], "steps.carried.outputs.skip != 'true'")
+                self.assertIn("needs.pick.outputs.miri_run != 'false'", miri["if"])
+            self.assertNotIn("if", run)
             self.assertIn('runpy.run_path("scripts/ci/run_miri_shard.py"', run["run"])
             self.assertNotIn("${{", run["run"])
             self.assertNotIn("artifact", json.dumps(miri))
@@ -326,7 +321,10 @@ class Gitea(unittest.TestCase):
             job = GITEA["jobs"][name]
             self.assertEqual(job["needs"], ["changes", "pick"])
             self.assertIn("!cancelled()", job["if"])
-            self.assertNotIn("needs.pick.", job["if"])
+            if name == "bazel":
+                self.assertNotIn("needs.pick.", job["if"])
+            else:
+                self.assertIn("needs.pick.outputs.release_run != 'false'", job["if"])
             self.assertEqual(job["env"]["BAZEL_SELECTION"], "${{ needs.pick.outputs.selection }}")
             self.assertIn(name, GITEA["jobs"]["ci-ok"]["needs"])
         self.assertEqual(GITEA["jobs"]["digest"]["env"]["FORGE_NO_CANCEL_ON_FAILURE"], "true")
@@ -403,13 +401,13 @@ class Gitea(unittest.TestCase):
             "cargo-checks": ANY_OR_LINT,
             "check-repo": "needs.changes.outputs.any == 'true'",
             "bazel": f"!cancelled() && needs.changes.result == 'success' && ({ANY_OR_LINT})",
-            "bazel-release": f"!cancelled() && needs.changes.result == 'success' && ({BAZEL_RELEASE_IF})",
+            "bazel-release": f"!cancelled() && needs.changes.result == 'success' && ({BAZEL_RELEASE_IF}) && needs.pick.outputs.release_run != 'false'",
             "digest": "github.event_name != 'workflow_dispatch'",
-            "pick": "!cancelled() && needs.digest.result == 'success'",
+            "pick": "!cancelled() && needs.changes.result == 'success' && needs.digest.result == 'success'",
             "attest": "!cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.pick.outputs.selection != ''",
             "device-bazel": "needs.changes.outputs.euhedral_memory == 'true' || needs.changes.outputs.euhedral_gpu == 'true' || needs.changes.outputs.euhedral_media == 'true'",
-            "miri": "!cancelled() && needs.changes.result == 'success' && needs.changes.outputs.miri == 'true'",
-            "verus": "needs.changes.outputs.proofs == 'true'",
+            "miri": "!cancelled() && needs.changes.result == 'success' && needs.changes.outputs.miri == 'true' && needs.pick.outputs.miri_run != 'false'",
+            "verus": "!cancelled() && needs.changes.result == 'success' && needs.changes.outputs.proofs == 'true' && needs.pick.outputs.verus_run != 'false'",
             "windows-bazel": ANY_OR_LINT,
             "ci-ok": "always()",
         }
@@ -651,18 +649,24 @@ class Gitea(unittest.TestCase):
             self.assertIn("runs-on", body, job)
 
     def test_verus_jobs_display_the_crate_for_each_proof_root(self):
+        expected = {"include": [
+            {"root": "weak", "crate": "euhedral-weak-memory"},
+            {"root": "structures", "crate": "euhedral-data-structures"},
+            {"root": "core", "crate": "euhedral-core"},
+        ]}
         for doc in (GITEA, GITHUB):
             job = doc["jobs"]["verus"]
             self.assertEqual(job.get("name"), "verus (${{ matrix.crate }})")
-            self.assertEqual(job["strategy"], {"matrix": {"include": [
-                {"root": "weak", "crate": "euhedral-weak-memory"},
-                {"root": "structures", "crate": "euhedral-data-structures"},
-                {"root": "core", "crate": "euhedral-core"},
-            ]}})
+            matrix = job["strategy"]["matrix"]
+            if doc is GITEA:
+                prefix = "${{ fromJSON(needs.pick.outputs.verus_matrix || '"
+                self.assertTrue(matrix.startswith(prefix))
+                matrix = json.loads(matrix.removeprefix(prefix).removesuffix("') }}"))
+            self.assertEqual(matrix, expected)
 
     def test_a_failed_proof_fails_the_run(self):
         for doc in (GITEA, GITHUB):
-            self.assertEqual(doc["jobs"]["verus"]["if"], "needs.changes.outputs.proofs == 'true'")
+            self.assertIn("needs.changes.outputs.proofs == 'true'", doc["jobs"]["verus"]["if"])
             self.assertIn("steps.affected.outputs.euhedral_core", doc["jobs"]["changes"]["outputs"]["proofs"])
             commands = [step.get("run") for step in steps(doc, "verus")]
             self.assertIn('/usr/bin/python3 -I scripts/verus/measure_step.py release /usr/bin/bash scripts/verus/release.sh "$PROOF_ROOT"',
@@ -672,13 +676,24 @@ class Gitea(unittest.TestCase):
                 '/usr/bin/python3 -I scripts/verus/post_checks.py "$RUNNER_TEMP/verus-out/vir" "$PROOF_ROOT"', commands)
             self.assertIn("verus", doc["jobs"]["ci-ok"]["needs"])
             for check in ("release.sh", "post_checks.py"):
-                step, = [step for step in steps(doc, "verus") if check in step.get("run", "")]
-                self.assertNotIn("if", step)
-                self.assertEqual(step["env"], {"PROOF_ROOT": "${{ matrix.root }}"})
-            objective, = [s for s in steps(doc, "verus") if "objective_audit.py" in s.get("run", "")]
-            self.assertEqual(objective["if"], "matrix.root == 'weak'")
-        self.assertEqual(steps(GITEA, "verus")[0]["run"], "cp -a /checkout/. .")
+                proof_step, = [step for step in steps(doc, "verus") if check in step.get("run", "")]
+                self.assertNotIn("if", proof_step)
+                self.assertEqual(proof_step["env"], {"PROOF_ROOT": "${{ matrix.root }}"})
+            workspace = step(doc, "cargo-checks", "Audit the proof workspace")
+            self.assertIn("vir_trust.py --check-inventory", workspace["run"])
+            self.assertIn("cargo metadata --locked", workspace["run"])
+            self.assertIn("objective_audit.py", workspace["run"])
+            self.assertNotIn("if", workspace)
+        self.assertEqual(step(GITEA, "verus", "Copy the runner's checkout (gitea)")["run"], "cp -a /checkout/. .")
         self.assertFalse(any("uses" in step for step in steps(GITEA, "verus")))
+
+    def test_carried_verus_rows_are_removed_before_runner_allocation(self):
+        job = GITEA["jobs"]["verus"]
+        self.assertEqual(job["needs"], ["changes", "pick"])
+        self.assertIn("needs.pick.outputs.verus_run != 'false'", job["if"])
+        self.assertIn("needs.pick.outputs.verus_matrix || ", job["strategy"]["matrix"])
+        self.assertEqual(job["env"]["ARBITER_ARGS"], "--threads 8 --mem 32G")
+        self.assertEqual(job["env"]["FORGE_NO_CANCEL_ON_FAILURE"], "true")
 
     def test_only_release_inputs_and_mounted_proof_clients_invalidate_structure_proofs(self):
         pack = os.path.join(ROOT, "scripts/verus/pack_inputs.sh")

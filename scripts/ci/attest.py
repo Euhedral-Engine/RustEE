@@ -9,7 +9,7 @@ import sys
 
 from pick import (
     Doubt, FAILURES, Gitea, PREFIX, SHA, add_arguments, clean_merge, evidence,
-    execution, group_step, merged_checks, run_jobs, target_evidence, valid_digests,
+    check_execution, execution, group_step, merged_checks, run_jobs, target_evidence, valid_digests,
 )
 
 
@@ -22,8 +22,8 @@ def outcomes(selected, groups, jobs, digests, reported):
             continue
         job, step = group_step(groups[name])
         record = jobs.get(job, {})
-        if name.startswith("miri/"):
-            result = execution(record, step)
+        if name.startswith(("miri/", "verus/")):
+            result = check_execution(groups[name], jobs)
         elif execution(record, step) in ("success", "failure"):
             result = reported.get(name)
         else:

@@ -9,6 +9,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from attest import records
 from pick import Gitea, clean_merge, exact_tree_evidence, match_history, merged_checks, plan
 from run_selected import target_results
+from pick_workflow import RELEASE_KEYS, VERUS_ROWS, remaining_work, verus_groups
 
 KEY = "a" * 16
 OTHER = "b" * 16
@@ -171,6 +172,62 @@ class AttestTests(unittest.TestCase):
         self.assertEqual(list(records(
             self.groups, {"bazel": job("failure")}, self.digests, selection, {}, {"test": "failure"},
         )), [("test", "failure", f"key {KEY}")])
+
+    def test_verus_attests_every_required_check_and_never_revokes_cancelled_work(self):
+        key = "verus/euhedral-weak-memory"
+        groups = verus_groups({key})
+        group = groups[key]
+        selection = {"selected": [key], "carried": {}}
+        checks = group["required_steps"]
+        self.assertEqual(checks, ["Verify release proofs", "Audit release VIR"])
+        for job_result, step_results, expected in (
+            ("success", ("success", "success"), "success"),
+            ("success", ("success", "skipped"), None),
+            ("failure", ("success", "failure"), "failure"),
+            ("failure", ("skipped", "skipped"), None),
+            ("cancelled", ("success", "failure"), None),
+        ):
+            with self.subTest(job_result=job_result, step_results=step_results):
+                jobs = {group["job"]: {
+                    "status": "completed", "conclusion": job_result,
+                    "steps": [{"name": name, "conclusion": result} for name, result in zip(checks, step_results)],
+                }}
+                actual = list(records(groups, jobs, {key: KEY}, selection, {}))
+                self.assertEqual(actual, [(key, expected, f"key {KEY}")] if expected else [])
+
+    def test_scheduling_omits_carried_rows_and_keeps_historical_miri(self):
+        rows = [
+            {"target": ["@miri//:carried"]},
+            {"target": ["@miri//:selected"]},
+            {"target": ["@miri//:historical", "--test_arg=previous"]},
+        ]
+        carried = dict.fromkeys(("miri/carried", "verus/euhedral-weak-memory", *RELEASE_KEYS), BASE)
+        schedule = remaining_work({"carried": carried, "merged": {}}, {"include": rows}, lambda row: row["target"])
+        self.assertEqual(schedule["miri_matrix"], {"include": rows[1:]})
+        self.assertEqual(schedule["verus_matrix"], {
+            "include": [{"root": root, "crate": crate} for root, crate in VERUS_ROWS[1:]],
+        })
+        self.assertFalse(schedule["release_run"])
+
+    def test_scheduling_skips_all_carried_matrices_and_leaves_absent_input_open(self):
+        carried = dict.fromkeys(("miri/only", *(f"verus/{crate}" for _, crate in VERUS_ROWS)), BASE)
+        selection = {"carried": {}, "merged": carried}
+        schedule = remaining_work(selection, {"include": [{"name": "only"}]}, lambda _: ["@miri//:only"])
+        self.assertEqual(schedule, {"miri_run": False, "verus_run": False, "release_run": True})
+        self.assertNotIn("miri_run", remaining_work(selection, None, lambda _: []))
+
+    def test_exact_tree_verus_pass_requires_the_same_digest_and_all_audits(self):
+        key = "verus/euhedral-core"
+        groups = verus_groups({key})
+        group = groups[key]
+        logs = f'rustee-bazel-evidence-v1 ,\nrustee-bazel-digests-v1 {{"{key}":"{KEY}"}}\n'
+        job_steps = [{"name": name, "conclusion": "success"} for name in group["required_steps"]]
+        jobs = {group["job"]: {"status": "completed", "conclusion": "success", "steps": job_steps}}
+        proof = BASE, exact_tree_evidence(logs, jobs, groups)
+        self.assertEqual(merged_checks({key: KEY}, proof), {key: BASE})
+        self.assertEqual(merged_checks({key: OTHER}, proof), {})
+        job_steps[-1]["conclusion"] = "skipped"
+        self.assertEqual(exact_tree_evidence(logs, jobs, groups), {})
 
     def test_carry_never_overwrites_a_standing_failure(self):
         selection = {"selected": [], "carried": {"test": BASE, "lint": BASE}}

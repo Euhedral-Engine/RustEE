@@ -188,6 +188,12 @@ jobs:
       - name: Check workspace layering, toolchain, locks and Verus trust
         run: /usr/bin/bash scripts/ci/workspace_checks.sh
 
+      - name: Audit the proof workspace
+        run: |
+          /usr/bin/python3 -I scripts/verus/vir_trust.py --check-inventory
+          cargo metadata --locked --format-version 1 --filter-platform x86_64-unknown-linux-gnu >/dev/null
+          /usr/bin/python3 -I scripts/verus/measure_step.py objective /usr/bin/python3 -I scripts/verus/objective_audit.py
+
       - name: Add the Android target (github)
         if: needs.changes.outputs.euhedral_net == 'true' || contains(format(' {0} ', needs.changes.outputs.lint_crates), ' euhedral-net ')
         run: rustup target add aarch64-linux-android
@@ -389,11 +395,6 @@ jobs:
         env:
           PROOF_ROOT: ${{ matrix.root }}
         run: /usr/bin/python3 -I scripts/verus/measure_step.py post-verify /usr/bin/python3 -I scripts/verus/post_checks.py "$RUNNER_TEMP/verus-out/vir" "$PROOF_ROOT"
-
-      # Every type that can hold a permission or a view is classified, so a new one cannot become objective unseen.
-      - name: Audit Objective classifications
-        if: matrix.root == 'weak'
-        run: /usr/bin/python3 -I scripts/verus/measure_step.py objective /usr/bin/python3 -I scripts/verus/objective_audit.py
 
       - name: Cancel the run (github)
         if: failure()
