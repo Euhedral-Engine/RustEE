@@ -77,10 +77,15 @@ pub use pipeline::{Chain, Outcome, PipelineBuilder, PipelineFrame, PipelineStepp
 pub use runnable::{RunnableFrame, Task};
 pub use step::{NextStep, StepFrame, Stepper};
 
+mod header_flags;
+mod header_values;
+mod ownership;
+
 use crate::flow_control::RoutingPolicy;
 use euhedral_data_structures::queues::{CompactPointer, PointerSlot};
 use euhedral_hardware_utils::topology::CpuInfo;
 use euhedral_hashing::hasher_api;
+use header_flags::POLICY_MASK;
 use std::any::{Any, TypeId};
 use std::error::Error;
 use std::fmt;
@@ -167,7 +172,7 @@ pub(crate) struct RawExecResult(*mut FailureInner);
 
 impl RawExecResult {
     const OK: *mut FailureInner = ptr::null_mut();
-    const CANCELLED: *mut FailureInner = ptr::without_provenance_mut(1);
+    const CANCELLED: *mut FailureInner = ptr::without_provenance_mut(ownership::CANCELLED_ADDRESS);
 
     #[inline]
     pub(crate) fn from_result(result: Result<(), FrameError>) -> Self {
@@ -184,7 +189,7 @@ impl RawExecResult {
             FrameError::Cancelled => Self(Self::CANCELLED),
             FrameError::Failed(failure) => {
                 let raw = failure.into_raw();
-                debug_assert!(!raw.is_null() && raw != Self::CANCELLED);
+                debug_assert!(ownership::has_failure(raw));
                 Self(raw)
             }
         }
@@ -194,33 +199,26 @@ impl RawExecResult {
     pub(crate) fn into_result(self) -> Result<(), FrameError> {
         let raw = self.0;
         std::mem::forget(self);
-        if raw.is_null() {
-            Ok(())
-        } else {
-            Err(Self::decode_error(raw))
-        }
+        ownership::decode_result(raw, Self::decode_error)
     }
 
     #[cold]
     #[inline(never)]
     fn decode_error(raw: *mut FailureInner) -> FrameError {
-        if raw == Self::CANCELLED {
-            FrameError::Cancelled
-        } else {
-            // SAFETY: `raw` came from `Failure::into_raw` and `self` was forgotten in
-            // `into_result`, transferring ownership of the boxed error cleanly.
-            FrameError::Failed(unsafe { Failure::from_raw(raw) })
-        }
+        ownership::decode_error(raw, FrameError::Cancelled, |failure| {
+            // SAFETY: `failure` carries the box moved out of the forgotten result.
+            FrameError::Failed(unsafe { Failure::from_raw(failure) })
+        })
     }
 }
 
 impl Drop for RawExecResult {
     #[inline]
     fn drop(&mut self) {
-        if !self.0.is_null() && self.0 != Self::CANCELLED {
-            // SAFETY: `self.0` came from `Failure::into_raw` and was not consumed by `into_result`.
-            drop(unsafe { Failure::from_raw(self.0) });
-        }
+        let _ = ownership::drop_failure(self.0, |failure| {
+            // SAFETY: `failure` is the boxed failure held by this result.
+            drop(unsafe { Failure::from_raw(failure) });
+        });
     }
 }
 
@@ -262,15 +260,6 @@ impl Error for FrameError {
         }
     }
 }
-
-const POLICY_MASK: u8 = 0b0000_0011;
-const OWNER_POLICY_SHIFT: u8 = 2;
-const OWNER_POLICY_MASK: u8 = 0b0000_1100;
-const POLICY_MARKED_BIT: u8 = 0b0001_0000;
-const ORIGIN_MARKED_BIT: u8 = 0b0010_0000;
-/// Set while the kill switch was lent by a pool rather than carried by the frame itself.
-const KILL_SWITCH_LENT_BIT: u8 = 0b0100_0000;
-const PLACEMENT_MASK: u8 = OWNER_POLICY_MASK | POLICY_MARKED_BIT | ORIGIN_MARKED_BIT;
 
 #[inline]
 const fn routing_policy_from_bits(bits: u8) -> RoutingPolicy {
@@ -319,25 +308,18 @@ impl CompactOrigin {
                     "origin socket {} exceeds CompactOrigin capacity",
                     info.socket
                 );
-                Self {
-                    cpu: info.cpu.min((PlacementMark::NO_CPU - 1) as usize) as u16,
-                    core: info.core.min(u16::MAX as usize) as u16,
-                    socket: info.socket.min(u8::MAX as usize) as u8,
-                }
+                let (cpu, core, socket) =
+                    header_values::encode_origin(info.cpu, info.core, info.socket);
+                Self { cpu, core, socket }
             }
         }
     }
 
     #[inline]
     pub(crate) const fn to_option(self) -> Option<CpuInfo> {
-        if self.cpu == PlacementMark::NO_CPU {
-            None
-        } else {
-            Some(CpuInfo {
-                cpu: self.cpu as usize,
-                core: self.core as usize,
-                socket: self.socket as usize,
-            })
+        match header_values::decode_origin(self.cpu, self.core, self.socket) {
+            None => None,
+            Some((cpu, core, socket)) => Some(CpuInfo { cpu, core, socket }),
         }
     }
 }
@@ -375,7 +357,7 @@ pub(crate) struct PlacementMark {
 
 impl PlacementMark {
     /// The `owner_cpu` of a frame with no origin.
-    pub(crate) const NO_CPU: u16 = u16::MAX;
+    pub(crate) const NO_CPU: u16 = header_values::NO_CPU;
 }
 
 impl FrameHeader {
@@ -421,7 +403,11 @@ impl FrameHeader {
     /// seed.
     #[inline]
     pub fn randomize_hash(&mut self, seed: u64) {
-        self.routing_hash = randomized_hash(self.id_hash, seed);
+        header_values::randomize_routing(
+            &self.id_hash,
+            &mut self.routing_hash,
+            hasher_api::mix_with_zero_check(seed),
+        );
     }
 
     /// Sets the routing hash directly. Setting it equal to [`id_hash`](Self::id_hash) makes the
@@ -455,7 +441,7 @@ impl FrameHeader {
         self.origin_cpu = compact.cpu;
         self.origin_core = compact.core;
         self.origin_socket = compact.socket;
-        self.flags &= !ORIGIN_MARKED_BIT;
+        self.flags = header_flags::write_origin(self.flags);
     }
 
     #[inline]
@@ -466,7 +452,7 @@ impl FrameHeader {
     /// Sets the routing policy as the owner's: a placement policy no longer treats it as its own mark.
     #[inline]
     pub fn set_routing_policy(&mut self, routing_policy: RoutingPolicy) {
-        self.flags = (self.flags & !(POLICY_MASK | POLICY_MARKED_BIT)) | routing_policy.level();
+        self.flags = header_flags::write_policy(self.flags, routing_policy.level());
     }
 
     /// Writes the fields a placement policy chose, keeping `mark` (what it overwrote) for the next placement.
@@ -477,36 +463,21 @@ impl FrameHeader {
         self.origin_core = compact.core;
         self.origin_socket = compact.socket;
         self.owner_cpu = mark.owner_cpu;
-        self.flags = (self.flags & KILL_SWITCH_LENT_BIT)
-            | policy.level()
-            | (mark.owner_policy.level() << OWNER_POLICY_SHIFT)
-            | if mark.policy_marked {
-                POLICY_MARKED_BIT
-            } else {
-                0
-            }
-            | if mark.origin_marked {
-                ORIGIN_MARKED_BIT
-            } else {
-                0
-            };
+        self.flags = header_flags::place(
+            self.flags,
+            policy.level(),
+            mark.owner_policy.level(),
+            mark.policy_marked,
+            mark.origin_marked,
+        );
     }
 
     /// Puts back the fields a placement policy marked, given the origin to restore.
     #[inline]
     pub(crate) fn unplace(&mut self, origin: impl FnOnce(u16) -> Option<CpuInfo>) {
-        let flags = self.flags;
-        if flags & (POLICY_MARKED_BIT | ORIGIN_MARKED_BIT) == 0 {
-            return;
-        }
-        let owner_cpu = self.owner_cpu;
-        self.owner_cpu = PlacementMark::NO_CPU;
-        self.flags &= !PLACEMENT_MASK;
-        if flags & POLICY_MARKED_BIT != 0 {
-            let owner_policy = (flags >> OWNER_POLICY_SHIFT) & POLICY_MASK;
-            self.flags = (self.flags & !POLICY_MASK) | owner_policy;
-        }
-        if flags & ORIGIN_MARKED_BIT != 0 {
+        if let Some(owner_cpu) =
+            header_flags::restore_placement(&mut self.flags, &mut self.owner_cpu)
+        {
             let compact = CompactOrigin::from_option(origin(owner_cpu));
             self.origin_cpu = compact.cpu;
             self.origin_core = compact.core;
@@ -523,40 +494,37 @@ impl FrameHeader {
     /// kept. Returns whether it was lent. [`return_kill_switch`](Self::return_kill_switch) takes a lent switch back.
     #[inline]
     pub fn lend_kill_switch(&mut self, kill_switch: Arc<AtomicBool>) -> bool {
-        if self.kill_switch.is_some() && self.flags & KILL_SWITCH_LENT_BIT == 0 {
-            return false;
-        }
-        self.kill_switch = Some(kill_switch);
-        self.flags |= KILL_SWITCH_LENT_BIT;
-        true
+        header_flags::lend_switch(&mut self.flags, &mut self.kill_switch, kill_switch)
     }
 
     /// Drops the kill switch if it was lent, so a frame reused for new work does not carry the old lender's switch.
     #[inline]
     pub fn return_kill_switch(&mut self) {
-        if self.flags & KILL_SWITCH_LENT_BIT != 0 {
-            self.kill_switch = None;
-            self.flags &= !KILL_SWITCH_LENT_BIT;
-        }
+        header_flags::return_switch(&mut self.flags, &mut self.kill_switch);
     }
 
     /// False once the kill switch is set. A frame without one is always alive.
     #[inline]
     pub fn is_alive(&self) -> bool {
-        self.kill_switch
-            .as_ref()
-            .is_none_or(|kill_switch| !kill_switch.load(Ordering::Acquire))
+        header_values::sample_liveness(self.kill_switch.as_ref(), |switch| {
+            switch.load(Ordering::Acquire)
+        })
     }
 
     /// Sets the kill switch, stopping this frame and every frame sharing the switch. Does nothing
     /// without one. A frame holding a lent switch is stopped alone: the lender's switch is left as it is.
     #[inline]
     pub fn kill(&mut self) {
-        if self.flags & KILL_SWITCH_LENT_BIT != 0 {
-            self.kill_switch = Some(Arc::new(AtomicBool::new(true)));
-            self.flags &= !KILL_SWITCH_LENT_BIT;
-        } else if let Some(kill_switch) = &self.kill_switch {
-            kill_switch.store(true, Ordering::Release);
+        if header_flags::is_lent(self.flags) {
+            header_flags::detach_switch(
+                &mut self.flags,
+                &mut self.kill_switch,
+                Arc::new(AtomicBool::new(true)),
+            );
+        } else {
+            header_values::stop_shared(self.kill_switch.as_ref(), |switch| {
+                switch.store(true, Ordering::Release);
+            });
         }
     }
 }
@@ -569,7 +537,7 @@ impl FrameHeader {
 pub trait Frame: Any + Send + Sized {
     /// Does the work. The default does nothing.
     fn execute(&mut self, _header: &mut FrameHeader) -> Result<(), FrameError> {
-        Ok(())
+        ownership::success()
     }
 
     /// Runs after [`execute`](Self::execute) returned `Ok` or [`FrameError::Cancelled`], or after the
@@ -579,7 +547,7 @@ pub trait Frame: Any + Send + Sized {
         reason = "EXECUTOR-LIFECYCLE: default Frame::do_finally delegates to Frame::recycle"
     )]
     fn do_finally(frame: TypedFrame<Self>) {
-        Self::recycle(frame);
+        ownership::dispatch_owner(frame, Self::recycle);
     }
 
     /// Runs after [`execute`](Self::execute) failed. The default recycles the frame.
@@ -589,7 +557,7 @@ pub trait Frame: Any + Send + Sized {
     )]
     fn do_finally_with_error(frame: TypedFrame<Self>, error: FrameError) {
         let _ = error;
-        Self::recycle(frame);
+        ownership::dispatch_owner(frame, Self::recycle);
     }
 
     /// Returns the frame to its pool. The default, for frames without one, drops it.
@@ -641,7 +609,7 @@ struct FrameInner<F> {
 unsafe fn execute_erased<F: Frame>(ptr: NonNull<FrameHead>) -> RawExecResult {
     // SAFETY: `ptr` was allocated as `Box<FrameInner<F>>` with full provenance and the caller
     // holds `&mut FrameBox`, guaranteeing exclusive access.
-    let inner = unsafe { &mut *ptr.as_ptr().cast::<FrameInner<F>>() };
+    let inner = unsafe { &mut *ownership::cast_pointer::<_, FrameInner<F>>(ptr.as_ptr()) };
     RawExecResult::from_result(inner.body.execute(&mut inner.head.header))
 }
 
@@ -654,7 +622,7 @@ unsafe fn do_finally_erased<F: Frame>(ptr: NonNull<FrameHead>) {
         raw: FrameBox { ptr },
         _marker: PhantomData,
     };
-    F::do_finally(frame);
+    ownership::dispatch_owner(frame, F::do_finally);
 }
 
 #[allow(
@@ -666,7 +634,9 @@ unsafe fn do_finally_with_error_erased<F: Frame>(ptr: NonNull<FrameHead>, error:
         raw: FrameBox { ptr },
         _marker: PhantomData,
     };
-    F::do_finally_with_error(frame, error);
+    ownership::dispatch_owner((frame, error), |(frame, error)| {
+        F::do_finally_with_error(frame, error);
+    });
 }
 
 #[allow(
@@ -678,12 +648,12 @@ unsafe fn recycle_erased<F: Frame>(ptr: NonNull<FrameHead>) {
         raw: FrameBox { ptr },
         _marker: PhantomData,
     };
-    F::recycle(frame);
+    ownership::dispatch_owner(frame, F::recycle);
 }
 
 unsafe fn drop_erased<F: Frame>(ptr: NonNull<FrameHead>) {
     // SAFETY: `ptr` came from `Box::into_raw(Box::new(FrameInner<F>)).cast::<FrameHead>()`.
-    drop(unsafe { Box::from_raw(ptr.as_ptr().cast::<FrameInner<F>>()) });
+    drop(unsafe { Box::from_raw(ownership::cast_pointer::<_, FrameInner<F>>(ptr.as_ptr())) });
 }
 
 /// An owned, type-erased [`Frame`] stored behind an opaque 8-byte thin pointer.
@@ -709,14 +679,14 @@ unsafe impl CompactPointer for FrameBox {
     #[inline]
     fn into_raw(self) -> *mut u8 {
         let this = ManuallyDrop::new(self);
-        this.ptr.as_ptr().cast::<u8>()
+        ownership::cast_pointer::<_, u8>(this.ptr.as_ptr())
     }
 
     #[inline]
     unsafe fn from_raw(ptr: *mut u8) -> Self {
         // SAFETY: caller guarantees `ptr` came from `FrameBox::into_raw` and is non-null.
         Self {
-            ptr: unsafe { NonNull::new_unchecked(ptr.cast::<FrameHead>()) },
+            ptr: unsafe { NonNull::new_unchecked(ownership::cast_pointer::<_, FrameHead>(ptr)) },
         }
     }
 }
@@ -732,7 +702,7 @@ impl FrameBox {
             },
             body,
         });
-        let ptr = Box::into_raw(inner).cast::<FrameHead>();
+        let ptr = ownership::cast_pointer::<_, FrameHead>(Box::into_raw(inner));
         // SAFETY: `Box::into_raw` is non-null; `FrameInner<F>` is `#[repr(C)]` with `head` at
         // offset 0; `.cast::<FrameHead>()` preserves the full `FrameInner<F>` provenance.
         Self {
@@ -785,7 +755,7 @@ impl FrameBox {
         let this = ManuallyDrop::new(self);
         let f = this.vtable().do_finally;
         // SAFETY: `ManuallyDrop` suppresses `FrameBox::drop`; ownership of `this.ptr` moves to `f`.
-        unsafe { f(this.ptr) }
+        ownership::dispatch_owner(this.ptr, |pointer| unsafe { f(pointer) });
     }
 
     /// Runs [`Frame::do_finally_with_error`] on the inner frame, consuming `self`.
@@ -794,7 +764,9 @@ impl FrameBox {
         let this = ManuallyDrop::new(self);
         let f = this.vtable().do_finally_with_error;
         // SAFETY: `ManuallyDrop` suppresses `FrameBox::drop`; ownership of `this.ptr` moves to `f`.
-        unsafe { f(this.ptr, error) }
+        ownership::dispatch_owner((this.ptr, error), |(pointer, error)| unsafe {
+            f(pointer, error)
+        });
     }
 
     /// Runs [`Frame::recycle`] on the inner frame, consuming `self`.
@@ -803,7 +775,7 @@ impl FrameBox {
         let this = ManuallyDrop::new(self);
         let f = this.vtable().recycle;
         // SAFETY: `ManuallyDrop` suppresses `FrameBox::drop`; ownership of `this.ptr` moves to `f`.
-        unsafe { f(this.ptr) }
+        ownership::dispatch_owner(this.ptr, |pointer| unsafe { f(pointer) });
     }
 
     /// Whether the inner frame body has concrete type `F`.
@@ -815,14 +787,11 @@ impl FrameBox {
     /// Recovers the concrete [`TypedFrame<F>`] if the inner body is of type `F`, or hands `self` back.
     #[inline]
     pub fn downcast<F: Frame>(self) -> Result<TypedFrame<F>, Self> {
-        if self.is::<F>() {
-            Ok(TypedFrame {
-                raw: self,
-                _marker: PhantomData,
-            })
-        } else {
-            Err(self)
-        }
+        let matches = self.is::<F>();
+        ownership::downcast_owner(self, matches).map(|raw| TypedFrame {
+            raw,
+            _marker: PhantomData,
+        })
     }
 
     /// Borrows the inner body as `&F` if its concrete type is `F`.
@@ -830,7 +799,7 @@ impl FrameBox {
     pub fn downcast_ref<F: Frame>(&self) -> Option<&F> {
         if self.is::<F>() {
             // SAFETY: `is::<F>()` verified the concrete body type is `F`.
-            Some(unsafe { &(*self.ptr.as_ptr().cast::<FrameInner<F>>()).body })
+            Some(unsafe { &(*ownership::cast_pointer::<_, FrameInner<F>>(self.ptr.as_ptr())).body })
         } else {
             None
         }
@@ -842,7 +811,9 @@ impl FrameBox {
         if self.is::<F>() {
             // SAFETY: `is::<F>()` verified the concrete body type is `F`, and `&mut self` grants
             // exclusive access.
-            Some(unsafe { &mut (*self.ptr.as_ptr().cast::<FrameInner<F>>()).body })
+            Some(unsafe {
+                &mut (*ownership::cast_pointer::<_, FrameInner<F>>(self.ptr.as_ptr())).body
+            })
         } else {
             None
         }
@@ -854,7 +825,7 @@ impl Drop for FrameBox {
     fn drop(&mut self) {
         let drop_fn = self.vtable().drop_in_place;
         // SAFETY: `self.ptr` is owned by `self` and will not be touched again after `drop`.
-        unsafe { drop_fn(self.ptr) }
+        ownership::dispatch_owner(self.ptr, |pointer| unsafe { drop_fn(pointer) });
     }
 }
 
@@ -934,7 +905,7 @@ impl<F: Frame> TypedFrame<F> {
     #[inline]
     pub fn parts(&self) -> (&FrameHeader, &F) {
         // SAFETY: `self.raw.ptr` points to a live `FrameInner<F>`.
-        let inner = unsafe { &*self.raw.ptr.as_ptr().cast::<FrameInner<F>>() };
+        let inner = unsafe { &*ownership::cast_pointer::<_, FrameInner<F>>(self.raw.ptr.as_ptr()) };
         (&inner.head.header, &inner.body)
     }
 
@@ -942,7 +913,8 @@ impl<F: Frame> TypedFrame<F> {
     #[inline]
     pub fn parts_mut(&mut self) -> (&mut FrameHeader, &mut F) {
         // SAFETY: `&mut self` grants exclusive access to `FrameInner<F>`.
-        let inner = unsafe { &mut *self.raw.ptr.as_ptr().cast::<FrameInner<F>>() };
+        let inner =
+            unsafe { &mut *ownership::cast_pointer::<_, FrameInner<F>>(self.raw.ptr.as_ptr()) };
         (&mut inner.head.header, &mut inner.body)
     }
 
@@ -964,7 +936,7 @@ impl<F: Frame> TypedFrame<F> {
         reason = "EXECUTOR-LIFECYCLE: TypedFrame delegates to Frame::do_finally"
     )]
     pub fn do_finally(self) {
-        F::do_finally(self);
+        ownership::dispatch_owner(self, F::do_finally);
     }
 
     /// Runs [`Frame::do_finally_with_error`] directly without virtual dispatch.
@@ -974,7 +946,9 @@ impl<F: Frame> TypedFrame<F> {
         reason = "EXECUTOR-LIFECYCLE: TypedFrame delegates to Frame::do_finally_with_error"
     )]
     pub fn do_finally_with_error(self, error: FrameError) {
-        F::do_finally_with_error(self, error);
+        ownership::dispatch_owner((self, error), |(frame, error)| {
+            F::do_finally_with_error(frame, error);
+        });
     }
 
     /// Runs [`Frame::recycle`] directly without virtual dispatch.
@@ -984,7 +958,7 @@ impl<F: Frame> TypedFrame<F> {
         reason = "EXECUTOR-LIFECYCLE: TypedFrame delegates to Frame::recycle"
     )]
     pub fn recycle(self) {
-        F::recycle(self);
+        ownership::dispatch_owner(self, F::recycle);
     }
 
     /// Borrows the underlying type-erased [`FrameBox`] view.
@@ -1003,7 +977,7 @@ impl<F: Frame> TypedFrame<F> {
     #[inline]
     pub fn into_inner(self) -> (FrameHeader, F) {
         let this = ManuallyDrop::new(self);
-        let ptr = this.raw.ptr.as_ptr().cast::<FrameInner<F>>();
+        let ptr = ownership::cast_pointer::<_, FrameInner<F>>(this.raw.ptr.as_ptr());
         // SAFETY: `this.raw` holds a valid `FrameInner<F>` and `ManuallyDrop` suppresses drop.
         let inner = unsafe { Box::from_raw(ptr) };
         (inner.head.header, inner.body)
@@ -1038,7 +1012,7 @@ impl<F: Frame> Deref for TypedFrame<F> {
     #[inline]
     fn deref(&self) -> &F {
         // SAFETY: `self.raw.ptr` points to a live `FrameInner<F>`.
-        unsafe { &(*self.raw.ptr.as_ptr().cast::<FrameInner<F>>()).body }
+        unsafe { &(*ownership::cast_pointer::<_, FrameInner<F>>(self.raw.ptr.as_ptr())).body }
     }
 }
 
@@ -1046,7 +1020,7 @@ impl<F: Frame> DerefMut for TypedFrame<F> {
     #[inline]
     fn deref_mut(&mut self) -> &mut F {
         // SAFETY: `&mut self` grants exclusive access to `FrameInner<F>`.
-        unsafe { &mut (*self.raw.ptr.as_ptr().cast::<FrameInner<F>>()).body }
+        unsafe { &mut (*ownership::cast_pointer::<_, FrameInner<F>>(self.raw.ptr.as_ptr())).body }
     }
 }
 
@@ -1093,7 +1067,7 @@ const _: () = {
 
 /// The routing hash [`FrameHeader::randomize_hash`] gives a frame with `id_hash` and `seed`.
 fn randomized_hash(id_hash: u64, seed: u64) -> u64 {
-    id_hash ^ hasher_api::mix_with_zero_check(seed)
+    header_values::route_with_mix(id_hash, hasher_api::mix_with_zero_check(seed))
 }
 
 mod batch;
