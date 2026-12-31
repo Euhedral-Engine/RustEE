@@ -299,6 +299,58 @@ fn start_server(
 }
 ```
 
+### Caller-driven serving and socket handoff
+
+Use `serve_manual` to run HTTP on the caller's thread with a dedicated I/O engine.
+Call `drive(budget)` repeatedly to advance I/O and run up to that many frames.
+A return of zero can mean the server is waiting for I/O. The driver has one owner.
+Its cloned `HttpServerHandle` can be shared across threads.
+
+With a pre-bound listener, the caller can block in `accept` while idle, then start
+the server and give it the first client. Pass the stream directly from `accept` so
+the server receives the client's first bytes, including any TLS handshake.
+
+```no_run
+use std::io;
+use std::net::TcpListener;
+use std::num::NonZeroU64;
+
+use euhedral_graph::clock::Clock;
+use euhedral_io::AsyncIoOptions;
+use euhedral_net::{EuhedralHttpServer, HttpServerConfig, HttpService, ManualHttpServer};
+
+fn start_on_first_client(
+    listener: TcpListener,
+    service: impl HttpService,
+) -> io::Result<ManualHttpServer> {
+    let (client, _) = listener.accept()?;
+    let mut server = EuhedralHttpServer::serve_manual_with_listener(
+        HttpServerConfig::default(),
+        listener,
+        AsyncIoOptions::default(),
+        Clock::wall(),
+        service,
+    )?;
+    server.adopt_tcp(client).map_err(|(error, _client)| error)?;
+    server.drive(NonZeroU64::MIN);
+    Ok(server)
+}
+```
+
+Call `driver.attach(&lattice)` to move serving to lattice workers, including open
+connections and pending work. If attachment fails, the error returns the driver
+so the caller can keep driving it. A refused `adopt_tcp` returns the client stream.
+
+Call `handle.detach(policy)` to stop intake and drain or cancel connections under
+`StopPolicy` while keeping the bound TCP and UDP sockets. Continue driving a
+manual server or keep the source lattice running until `completion.try_take()`
+returns the sockets. The sockets can then start a new caller-driven server with
+`serve_manual_with_sockets`, using a configuration without bind addresses. On
+Linux and Android, `into_std` returns the standard-library sockets. On Windows,
+detach is available for servers started with a dedicated engine. A server
+started with a caller-supplied lattice-bound `AsyncIo` rejects detach and keeps
+serving.
+
 ### Closing the connection of a stream
 
 `close_connection()` and `abort_connection()` on `ServerResponder`, `DetachedResponder` and
