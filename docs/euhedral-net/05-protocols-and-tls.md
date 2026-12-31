@@ -28,7 +28,7 @@ flowchart LR
 - **HPACK and Huffman:** Uses a 61-entry static table, a bounded `VecDeque` dynamic table, and canonical Huffman coding (rejecting invalid pad bits or in-data EOS with `COMPRESSION_ERROR`). Encodes sensitive headers as never-indexed literals.
 - **Multiplexing and flow control:** Stores active streams in `Slab<H2Stream>` indexed by `U32SlotMap` and schedules writes across an intrusive `ListHead` round-robin ring (`fair_quantum_bytes`). Uses signed `i32` send windows so `SETTINGS_INITIAL_WINDOW_SIZE` reductions can make open windows negative without underflow. Connection receive windows replenish at parse time (crediting `PADDED` padding immediately), while per-stream windows replenish only on `HttpFrame::do_finally` via `StreamCredit`, preventing one paused stream from stalling siblings. `H2FloodConfig` rejects rapid-reset, `PING`, `SETTINGS`, empty `DATA`, and `PRIORITY` floods with `GOAWAY(ENHANCE_YOUR_CALM)`.
 
-## HTTP/3 and QUIC engine (`proto/h3/`, `server/quic.rs`, `client/h3.rs`, feature `http3`)
+## HTTP/3 and QUIC engine (`proto/h3/`, `server/quic/mod.rs`, `client/h3.rs`, feature `http3`)
 
 - **Handle synchronization and endpoint pump:** `H3EndpointCore` stores connections in `Vec<Option<QuicConn>>` indexed directly by `quinn_proto::ConnectionHandle.0` and always drains `conn.poll_endpoint_events()` into `endpoint.handle_event(...)` so connection IDs rotate and closed slots reclaim in lockstep.
 - **UDP GRO/GSO and multiplexed timers:** Splits GRO receive trains by stride and sends GSO batches with automatic single-datagram fallback on `UdpGsoRejected`. Multiplexes all per-connection QUIC deadlines in one `IndexedHeap<Instant>` driving at most one armed timer in the endpoint source.

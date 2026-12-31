@@ -58,12 +58,12 @@ can block while canceling and reaping pending I/O. Request stop or detach and
 continue driving until completion for normal shutdown.
 
 Use `handle.detach(policy)` to stop intake while retaining the bound sockets.
-Keep driving the server or running its lattice until `completion.try_take()`
-returns the sockets or `completion.is_failed()` reports that the server closed
-before returning them all. Pass the sockets to `serve_manual_with_sockets` to
-serve again at the same addresses. If startup refuses the detached sockets or a
-pre-bound listener, it returns them with the error. On Windows, start with a
-dedicated server I/O engine to use detach.
+Keep driving the server or running its lattice until the detach completion
+returns the sockets through `try_take()`. Pass the sockets to
+`serve_manual_with_sockets` to serve again at the same addresses. If startup
+refuses the detached sockets or a pre-bound listener, it returns them with the
+error. If `is_failed()` becomes true, detach has failed and no sockets can be
+taken. On Windows, start with a dedicated server I/O engine to use detach.
 
 After the server retires, late stop and intake-closed callbacks run
 synchronously on the registering thread.

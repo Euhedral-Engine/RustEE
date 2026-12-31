@@ -1,5 +1,7 @@
+use super::super::StopBarrier;
+use euhedral_core::generics::LatticeSource;
 use euhedral_data_structures::queues::MpscQueue;
-use euhedral_io::AsyncIoOptions;
+use euhedral_io::{AsyncIo, AsyncIoOptions};
 
 use crate::station::timeout_tests::Capture;
 

@@ -1,9 +1,10 @@
+use std::net::TcpStream;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
-use euhedral_core::frames::FrameHeader;
+use euhedral_core::frames::{Frame, FrameError, FrameHeader};
 use euhedral_core::generics::AbstractExecutor;
 use euhedral_core::impls::DefaultExecutor;
 use euhedral_core::utils::spin_wait::await_while;

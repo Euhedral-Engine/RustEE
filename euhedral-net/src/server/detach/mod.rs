@@ -1,55 +1,21 @@
+//! Single-use completion for reclaiming a stopped server's sockets.
+
+mod handoff;
+
+#[cfg(feature = "http3")]
+pub(super) use handoff::BoundUdp;
+pub(super) use handoff::SocketHandoff;
+
 use std::fmt;
 use std::net::TcpListener;
 #[cfg(any(unix, feature = "http3"))]
 use std::net::UdpSocket;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 
-use euhedral_core::generics::{LatticeSource, SourceCell};
+use euhedral_core::generics::LatticeSource;
 
 use super::{StopBarrier, manual::ServerDriver};
-
-#[cfg(feature = "http3")]
-pub(super) type BoundUdp = (UdpSocket, euhedral_io::UdpCapabilities);
-
-#[derive(Default)]
-pub(super) struct SocketHandoff {
-    tcp: SourceCell<Option<TcpListener>>,
-    tcp_reclaimed: AtomicBool,
-    pub(super) driver: SourceCell<Option<Arc<ServerDriver>>>,
-    #[cfg(feature = "http3")]
-    udp: SourceCell<Option<BoundUdp>>,
-    #[cfg(feature = "http3")]
-    udp_reclaimed: AtomicBool,
-}
-
-impl SocketHandoff {
-    pub(super) fn save_tcp(&self, listener: TcpListener) {
-        *self.tcp.enter() = Some(listener);
-        self.tcp_reclaimed.store(true, Ordering::Release);
-    }
-
-    #[cfg(feature = "http3")]
-    pub(super) fn save_udp(&self, socket: BoundUdp) {
-        *self.udp.enter() = Some(socket);
-        self.udp_reclaimed.store(true, Ordering::Release);
-    }
-
-    pub(super) fn discard(&self) {
-        self.tcp.enter().take();
-        #[cfg(feature = "http3")]
-        self.udp.enter().take();
-    }
-
-    fn reclaimed(&self, expected_tcp: bool, expected_udp: bool) -> bool {
-        #[cfg(feature = "http3")]
-        let udp_reclaimed = self.udp_reclaimed.load(Ordering::Acquire);
-        #[cfg(not(feature = "http3"))]
-        let udp_reclaimed = false;
-
-        self.tcp_reclaimed.load(Ordering::Acquire) == expected_tcp && udp_reclaimed == expected_udp
-    }
-}
 
 /// A single-use completion for sockets reclaimed by an HTTP server detach.
 pub struct HttpServerDetach {

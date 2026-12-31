@@ -372,7 +372,7 @@ request-side drain may also run after its `pull` releases the queue, as Java's `
 | M2 | `euhedral-memory/src/cuda/copier.rs:41`, `cuda/backends.rs:175` | `cuStreamSynchronize` | `Drop` of the copier and of the stream pool. |
 | M3 | `euhedral-memory/src/planner.rs:1206`, `tiers.rs:1063` | set-once downstream (`OnceLock`) | Set at attach; `get` per request is a lock-free load. |
 | load | `euhedral-gpu/src/cuda/nvrtc.rs`, `euhedral-gpu/src/module_cache.rs` (`euhedral-gpu` is outside the audit's scope) | blocking file reads, directory listings and path resolution of kernel module loading | Build-time calls (compiler and cache loading), not reached per frame; their `allow`s say `LIFECYCLE(load)`. |
-| http-manual-drop | `euhedral-net/src/server/manual.rs` (`wait_for_shutdown_progress`) | Waits for canceled kernel I/O and server teardown. | Dropping an active caller-owned HTTP driver. |
+| http-manual-drop | `euhedral-net/src/server/manual/driver.rs` (`wait_for_shutdown_progress`) | Waits for canceled kernel I/O and server teardown. | Dropping an active caller-owned HTTP driver. |
 | deferred-wait | `euhedral-memory/src/deferred.rs` (`DeferredCalls::run_through`) | a yield loop that waits for the drain that holds the calls an allocation that ran out of memory needs | Build-time only: an owner that cannot go on without the memory calls it, never a lane or a frame; it returns `false` instead of waiting when called from inside a call. |
 
 `cuCtxSynchronize` and `cuEventSynchronize` are loaded (`euhedral-memory/src/cuda/mod.rs:145`, `:177`) but the
