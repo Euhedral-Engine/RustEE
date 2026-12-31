@@ -79,8 +79,9 @@ Server-generated 4xx and 5xx replies call `ErrorReplyFormatter` inside `catch_un
 
 ## Implementation anchors
 
-- [server mod](../../euhedral-net/src/server/mod.rs): `EuhedralHttpServer`, `HttpServerConfig`, `StopPolicy`, `StopBarrier`, and `HttpServerHandle`.
-- [listener](../../euhedral-net/src/server/listener/mod.rs): `TcpListenerSource<H>`, `AcceptIoFrame`, and `ListenerEvent::ReloadTls`.
+- [Server startup](../../euhedral-net/src/server/startup.rs) binds and attaches server sources. [Server configuration](../../euhedral-net/src/server/config.rs), [stop policy](../../euhedral-net/src/server/stop_policy.rs), and the [server handle](../../euhedral-net/src/server/handle.rs) expose the lifecycle controls.
+- The [stop barrier](../../euhedral-net/src/server/barrier.rs) collects intake and shutdown acknowledgments.
+- The [TCP listener](../../euhedral-net/src/server/listener/mod.rs) uses an [accept frame](../../euhedral-net/src/server/listener/accept_frame.rs) to receive socket acquisition results.
 - [tcp conn](../../euhedral-net/src/server/conn.rs): `TcpConnSource<H>`, `TcpConnState<H>`, `ConnControl`, and `ConnKeyFrame`.
 - [h1 server](../../euhedral-net/src/server/h1.rs): `H1Pipeline` (`Sequencer`), `H1SequencedOut`, and `DeferredH1Barrier`.
 - [h2 server](../../euhedral-net/src/server/h2.rs): HTTP/2 stream dispatch, flow-control credit replenishment, and outbound framing.

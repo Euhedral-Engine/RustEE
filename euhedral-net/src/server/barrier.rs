@@ -10,6 +10,10 @@ use euhedral_data_structures::sync::Callback;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 
+const RUNNING: u8 = 0;
+const STOPPING: u8 = 1;
+const DETACHING: u8 = 2;
+
 /// Lightweight shutdown and intake-closed barrier attached as a `LatticeSource` once per server.
 ///
 /// Holds registered `on_intake_closed` waiters until the listener socket drops and every active
@@ -18,10 +22,6 @@ use std::sync::{Arc, OnceLock, Weak};
 /// `LatticeSource`. Exposes both queues via `pull()` and `request()` (using
 /// `DownstreamSlot::fast_receiver()`), always draining intake waiters before stopped waiters, and
 /// completes cleanly once both queues drain after the last server handle drops.
-const RUNNING: u8 = 0;
-const STOPPING: u8 = 1;
-const DETACHING: u8 = 2;
-
 pub(crate) struct StopBarrier {
     dedicated: bool,
     sentinel_released: AtomicBool,

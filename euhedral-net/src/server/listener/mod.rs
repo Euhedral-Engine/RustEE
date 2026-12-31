@@ -1,8 +1,7 @@
 //! Non-blocking TCP listener `LatticeSource` for [`EuhedralHttpServer`](super::EuhedralHttpServer).
 //!
-//! Accepts connections via `AsyncIo::accept_frame_with`, applies `TCP_NODELAY`, enforces
-//! `max_connections`, and spawns + attaches one per-connection [`TcpConnSource`] directly to
-//! `ControlPlaneLattice`.
+//! Accepts connections via `AsyncIo::accept_frame_with`, applies `TCP_NODELAY`, and enforces
+//! `max_connections`. Registers each [`TcpConnSource`] with the server's driver or lattice.
 
 use euhedral_data_structures::sync::Callback;
 use std::io;

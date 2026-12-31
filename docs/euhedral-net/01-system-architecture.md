@@ -88,7 +88,7 @@ Solid double-headed arrows mark `LatticeSource::pull` and `LatticeSource::reques
 
 - [crate root](../../euhedral-net/src/lib.rs): public re-exports, `#![forbid(unsafe_code)]`, and README doctest harness.
 - [station](../../euhedral-net/src/station.rs): `ReadyQueue`, `WeakReadySink`, `Station<T>`, `Drive`, and `Post<T>`.
-- [server root](../../euhedral-net/src/server/mod.rs): `EuhedralHttpServer`, `HttpServerConfig`, `StopPolicy`, and `StopBarrier`.
+- The [server root](../../euhedral-net/src/server/mod.rs) exposes startup and lifecycle controls. The [stop barrier](../../euhedral-net/src/server/barrier.rs) collects shutdown acknowledgments.
 - [client coordinator](../../euhedral-net/src/client/coordinator.rs): `EuhedralHttpClient`, `ClientCoordinator`, and `ClientStopSource`.
 - [async resolver](../../euhedral-net/src/dns/async_resolver.rs): `AsyncDnsResolver` and `DnsActor`.
 
