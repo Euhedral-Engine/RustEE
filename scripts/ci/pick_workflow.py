@@ -14,6 +14,7 @@ CHECKED_PATHS = [
     "scripts/ci/digest.py", "scripts/ci/merge_push.py", "scripts/ci/pick.py",
     "scripts/ci/native_identity.py", "scripts/ci/pick_workflow.py", "scripts/ci/proof_digest.py",
     "scripts/ci/run_selected.py", "scripts/ci/run_miri_shard.py", "scripts/ci/select_checks.py",
+    "scripts/ci/windows_picker.py", "scripts/ci/run_windows_selected.sh",
 ]
 GROUPS = {
     "linux-tests": ("Linux Bazel checks", "Run Bazel tests"),
@@ -25,6 +26,7 @@ GROUPS = {
     "device": ("GPU device tests", "Run GPU device tests (gitea)"),
 }
 DIGEST = re.compile(r"[0-9a-f]{16}")
+MAX_OUTPUT_BYTES = 48 * 1024
 VERUS_ROWS = (
     ("weak", "euhedral-weak-memory"),
     ("structures", "euhedral-data-structures"),
@@ -153,16 +155,24 @@ def choose(env):
                 "--sha", git("rev-parse", "HEAD"), "--base-sha", base_sha,
                 "--before", env.get("BEFORE", ""), "--digests", packed(digests), "--keys", packed(keys),
                 "--groups", packed(groups), "--api-url", env["API_URL"], "--repository", env["REPOSITORY"],
+                "--windows-keys", packed(sorted(key for key in catalog if key.startswith("windows-"))),
             ], check=True, capture_output=True, text=True,
         )
-        selection = json.loads(picker.stdout)
+        result = json.loads(picker.stdout)
+        selection = result["selection"]
         from run_miri_shard import test_arguments
         from select_checks import load_shards
 
         shards = load_shards(Path("scripts/ci/miri-shards.json").read_text(encoding="utf-8"))
         matrix = json.loads(env["MIRI_MATRIX"]) if env.get("MIRI_MATRIX") else None
         schedule = remaining_work(selection, matrix, lambda row: test_arguments(row, shards))
-    return {"digests": digests, "selection": selection, "groups": groups, **schedule}
+    device_keys = {key for key in groups if key.startswith("device/")}
+    carried = selection["carried"].keys() | selection["merged"].keys()
+    schedule["device_run"] = not device_keys or not device_keys <= carried
+    return {
+        "digests": digests, "selection": selection, "groups": groups,
+        "windows_history": result["windows_history"], **schedule,
+    }
 
 
 def main():
@@ -171,9 +181,12 @@ def main():
     except (KeyError, ValueError, TypeError, OSError, subprocess.CalledProcessError) as error:
         print(f"Running all Bazel targets after {type(error).__name__}", file=sys.stderr)
         result = {}
+    lines = [f"{name}={packed(value)}\n" for name, value in result.items()]
+    if any(len(line.encode("utf-8")) > MAX_OUTPUT_BYTES for line in lines):
+        print("Picker output is too large; running all targets", file=sys.stderr)
+        return
     with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as output:
-        for name, value in result.items():
-            output.write(f"{name}={packed(value)}\n")
+        output.writelines(lines)
 
 
 if __name__ == "__main__":

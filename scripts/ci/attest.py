@@ -9,7 +9,7 @@ import sys
 
 from pick import (
     Doubt, FAILURES, Gitea, PREFIX, SHA, add_arguments, clean_merge, evidence,
-    check_execution, execution, group_step, merged_checks, run_jobs, target_evidence, valid_digests,
+    check_execution, execution, group_step, merged_checks, run_jobs, target_evidence, valid_digests, windows_group,
 )
 
 
@@ -47,6 +47,39 @@ def records(groups, jobs, digests, selection, standing, reported=None):
             continue
         if isinstance(base, str) and SHA.fullmatch(base):
             yield name, "success", f"carried from {base[:8]}; key {digests[name]}"
+
+
+def windows_results(raw_digests, raw_selection):
+    """Accept only keyed Windows results assigned a single execution decision."""
+    empty = {}, {}, {"selected": [], "carried": {}}
+    try:
+        values = json.loads(raw_digests)
+        selection = json.loads(raw_selection)
+        if not isinstance(values, dict) or not isinstance(selection, dict):
+            return empty
+        groups = {name: group for name in values if (group := windows_group(name))}
+        digests = valid_digests(values, groups)
+        chosen = selection["selected"]
+        carried = selection["carried"]
+        if not isinstance(chosen, list) or not isinstance(carried, dict) or selection.get("merged"):
+            return empty
+        selected = [name for name in chosen if isinstance(name, str) and name in digests]
+        carried = {
+            name: base for name, base in carried.items()
+            if name in digests and isinstance(base, str) and SHA.fullmatch(base) and name not in selected
+        }
+        return groups, digests, {"selected": selected, "carried": carried}
+    except (ValueError, KeyError, TypeError):
+        return empty
+
+
+def exact_tree_windows(proof):
+    if proof is None:
+        return {}, {}, {}
+    head, verified = proof
+    groups = {name: group for name in verified if (group := windows_group(name))}
+    digests = valid_digests(verified, groups)
+    return groups, digests, dict.fromkeys(digests, head)
 
 
 def main():
