@@ -1,13 +1,15 @@
 """Digest behavior across analysis roots, external inputs and execution options."""
 
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import tempfile
 import sys
+from threading import Event
 import unittest
 from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from action_graph import ActionGraph, SourceInputs
+from action_graph import ActionGraph, SourceInputs, file_key
 from catalog import NORMAL_TESTS, inventory
 from proof_digest import proof_inventory
 from digest import compact_catalog, compute, gpu_identity, main, metadata, test_settings
@@ -67,6 +69,43 @@ class DigestTests(unittest.TestCase):
         (self.workspace / "shared.rs").write_text("new shared")
         self.assertNotEqual(leaf, self.digest(graph, "//:leaf"))
         self.assertNotEqual(shared, self.digest(graph, "//:shared"))
+
+    def test_parallel_reads_preserve_serial_digests_and_reuse_each_source_across_roots(self):
+        graph = self.graph()
+        expected = {root: self.digest(graph, root) for root in ("//:leaf", "//:shared")}
+        leaf_started = Event()
+        shared_read = Event()
+
+        def read(path):
+            if path.name == "leaf.rs":
+                leaf_started.set()
+                self.assertTrue(shared_read.wait(10), "shared source never read while leaf was pending")
+                return file_key(path)
+            self.assertTrue(leaf_started.wait(10), "leaf source never started alongside shared source")
+            key = file_key(path)
+            shared_read.set()
+            return key
+
+        with ThreadPoolExecutor(max_workers=2) as pool, patch("action_graph.file_key", side_effect=read) as reads:
+            scheduler = Mock(wraps=pool)
+            sources = SourceInputs(self.workspace, self.workspace, scheduler)
+            for root in ("//:leaf", "//:shared", "//:leaf"):
+                self.assertEqual(graph.digest([root], sources, {}), expected[root])
+            names = ["leaf.rs", "shared.rs"]
+            self.assertCountEqual([call.args[1] for call in scheduler.submit.call_args_list], names)
+            self.assertCountEqual([call.args[0].name for call in reads.call_args_list], names)
+
+    def test_a_missing_parallel_input_affects_only_dependent_roots_and_can_be_read_again(self):
+        graph = self.graph()
+        leaf = self.workspace / "leaf.rs"
+        leaf.unlink()
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            sources = SourceInputs(self.workspace, self.workspace, pool)
+            with self.assertRaises(FileNotFoundError):
+                graph.digest(["//:leaf"], sources, {})
+            self.assertEqual(graph.digest(["//:shared"], sources, {}), self.digest(graph, "//:shared"))
+            leaf.write_text("recovered")
+            self.assertEqual(graph.digest(["//:leaf"], sources, {}), self.digest(graph, "//:leaf"))
 
     def test_non_test_root_is_rejected(self):
         with self.assertRaisesRegex(ValueError, "no TestRunner action"):

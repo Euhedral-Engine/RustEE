@@ -1,10 +1,12 @@
 """Canonical Bazel action and source inputs."""
 
 from collections import defaultdict, deque
+from concurrent.futures import wait
 from functools import cache
 import hashlib
 import json
 import re
+from time import perf_counter
 
 
 def content_key(value):
@@ -21,9 +23,28 @@ def label(name):
 
 
 class SourceInputs:
-    def __init__(self, workspace, output_base):
+    def __init__(self, workspace, output_base, pool=None):
         self._workspace = workspace
         self._output_base = output_base
+        self._pool = pool
+        self._scheduled = set()
+        self.read_seconds = 0.0
+
+    def ordered_keys(self, paths):
+        names = sorted(paths)
+        if self._pool is not None:
+            pending = [name for name in names if name not in self._scheduled]
+            if pending:
+                start = perf_counter()
+                futures = [self._pool.submit(self.digest, name) for name in pending]
+                # Finish all reads before the next root can reuse them, even on
+                # failure. Only successful digests are cached.
+                wait(futures)
+                self.read_seconds += perf_counter() - start
+                self._scheduled.update(pending)
+                for future in futures:
+                    future.result()
+        return [(name, self.digest(name)) for name in names]
 
     @cache
     def digest(self, name):
@@ -146,5 +167,5 @@ class ActionGraph:
         return content_key((
             metadata,
             sorted(self._action_key(index) for index in visited),
-            [(path, sources.digest(path)) for path in sorted(source_paths)],
+            sources.ordered_keys(source_paths),
         ))[:16]

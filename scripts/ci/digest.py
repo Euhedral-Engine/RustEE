@@ -12,6 +12,7 @@ import shlex
 import stat
 import subprocess
 import sys
+from time import perf_counter
 
 from action_graph import ActionGraph, MissingAction, SourceInputs, file_key, label
 from catalog import TESTS, WINDOWS, inventory
@@ -195,7 +196,7 @@ def metadata(workspace, row, image, hardware, settings=()):
     return result
 
 
-def compute(workspace, bazel, rows, image, device_identity=None):
+def compute(workspace, bazel, rows, image, device_identity=None, *, source_pool=None):
     if not re.search(r"@sha256:[0-9a-f]{64}$", image):
         raise ValueError("GATE_IMAGE must identify the pinned Bazel runner image")
     settings = {
@@ -220,7 +221,7 @@ def compute(workspace, bazel, rows, image, device_identity=None):
     if not ordinary:
         return digests
     resolved = validate_targets(bazel, ordinary, settings)
-    sources = SourceInputs(workspace, bazel.output_base())
+    sources = SourceInputs(workspace, bazel.output_base(), source_pool)
     groups = defaultdict(dict)
     hardware = device_identity
     # Ordinary Linux Bazel has no GPU, and Windows actions need the Windows execution host.
@@ -252,6 +253,8 @@ def compute(workspace, bazel, rows, image, device_identity=None):
             continue
         windows_wildcards = all(row["step"] in ("windows-clippy", "windows-tests") for row in group.values())
         analysis_flags = (*flags, "--skip_incompatible_explicit_targets") if windows_wildcards else flags
+        if source_pool is not None:
+            graph_start = perf_counter()
         try:
             graph = bazel.graph(analysis_flags, targets)
         except (OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
@@ -259,6 +262,9 @@ def compute(workspace, bazel, rows, image, device_identity=None):
                 print(f"Windows action graph unavailable for {flags}: {error}", file=sys.stderr)
                 continue
             raise ValueError(f"Bazel action graph unavailable for {flags}: {error}") from error
+        if source_pool is not None:
+            digest_start = perf_counter()
+            read_start = sources.read_seconds
         for name, extra in valid.items():
             row = group[name]
             expected = "TestRunner" if row["kind"] == "test" else "Clippy"
@@ -271,6 +277,10 @@ def compute(workspace, bazel, rows, image, device_identity=None):
             except (OSError, ValueError, KeyError) as error:
                 print(f"Digest unavailable for {name}: {error}", file=sys.stderr)
         graph.clear_cache()
+        if source_pool is not None:
+            print(f"Windows picker for {len(targets)} targets: graph {digest_start - graph_start:.2f}s, "
+                  f"digests {perf_counter() - digest_start:.2f}s "
+                  f"(including {sources.read_seconds - read_start:.2f}s reading sources)", file=sys.stderr)
     return digests
 
 
