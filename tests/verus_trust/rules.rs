@@ -396,6 +396,14 @@ pub(super) fn proven_problems(
                     name.as_str(),
                     "vstd::raw_ptr::PointsTo" | "vstd::raw_ptr::ptr_ref"
                 );
+            let frame_owner_client = path == "euhedral-core/tests/unit/frames/ownership_proofs.rs"
+                && matches!(
+                    name.as_str(),
+                    "vstd::raw_ptr::ptr_ref"
+                        | "vstd::std_specs::result::ResultAdditionalSpecFns"
+                        | "vstd::layout::align_of::<"
+                        | "vstd::layout::size_of::<"
+                );
             let chain_balance = path == "euhedral-core/src/ingest/pipeline_runner/admission.rs"
                 && matches!(
                     name.as_str(),
@@ -417,6 +425,7 @@ pub(super) fn proven_problems(
                 && !signal_history
                 && !signal_record
                 && !chain_balance
+                && !frame_owner_client
                 && !queue_raw_owner
                 && !bounded_head_permission
                 && !is_tagged_cell
@@ -1303,8 +1312,8 @@ fn compact_pointer_problems(path: &str, tokens: &[Token]) -> Vec<(usize, String)
                 "#[repr(transparent)] pub struct FrameBox {",
                 "ptr: NonNull<FrameHead>, }",
                 "unsafe impl CompactPointer for FrameBox {",
-                "let this = ManuallyDrop::new(self); this.ptr.as_ptr().cast::<u8>()",
-                "Self { ptr: unsafe { NonNull::new_unchecked(ptr.cast::<FrameHead>()) }, }",
+                "let this = ManuallyDrop::new(self); ownership::cast_pointer::<_, u8>(this.ptr.as_ptr())",
+                "Self { ptr: unsafe { NonNull::new_unchecked(ownership::cast_pointer::<_, FrameHead>(ptr)) }, }",
             ),
             (
                 "#[repr(transparent)] pub struct TypedFrame<F> {",
@@ -1353,6 +1362,20 @@ fn compact_pointer_problems(path: &str, tokens: &[Token]) -> Vec<(usize, String)
 
 pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usize, String)> {
     let mut problems = slot_word_problems(path, tokens);
+    if path == "euhedral-core/src/frames/ownership.rs" {
+        problems.extend(required_effects(
+            tokens,
+            &[
+                ("cast_pointer", "pointer as *mut U"),
+                (
+                    "transfer_pointer",
+                    "let output = cast_pointer(pointer); output",
+                ),
+            ],
+            "frame raw ownership transfer",
+        ));
+    }
+
     problems.extend(compact_pointer_problems(path, tokens));
     let Some(file) = path.strip_prefix("euhedral-data-structures/src/") else {
         return problems;

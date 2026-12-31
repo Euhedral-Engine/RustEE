@@ -8,6 +8,79 @@ use super::sha256::sha256;
 use super::tokens::{Token, tokens};
 use super::workspace::Source;
 
+const HEADER: &str = "3fce7fd11db87b261ed169b2c5ceb6da56c05dd4bfb7fa89a65cc985768c67e2";
+const ORIGIN: &str = "f4ed8327519662eb40458a6b501c56b4777a1456f3d3238ebb991d48f2e388a0";
+const PLACEMENT: &str = "a9be9542b1621d45b7205b1aacd5297f2f29037764b66d2eaf8d1ba1d3d01e58";
+const BOX_OWNER: &str = "a0bb5f4e12a0de2e0926e5b3db4505ba07ac7a9ebc206c377b2427c7d8a3cc3b";
+
+// These native items select the type, callback and allocation used by each proof.
+const OWNER_ITEMS: &[(&str, &str)] = &[
+    (
+        "impl Failure {",
+        "d1b2beb428a2e59a87352d7baf7b8ac4a4614c6137b670984fa066ed720f464f",
+    ),
+    (
+        "impl RawExecResult {",
+        "3d9fa2406854c4f72b660a1a080aa7f2e47a9c52fe63cfee79be0f0a49dba6a0",
+    ),
+    (
+        "impl Drop for RawExecResult {",
+        "649992a24d6a8a3fb180220b0e0fb36324be46b60745cedff93bf58f749a8f71",
+    ),
+    (
+        "pub trait Frame: Any + Send + Sized {",
+        "26962e71a1c9aa68b8063621d0af5375f82b4d484260df3ae952429d12c8ef86",
+    ),
+    (
+        "struct FrameVTable {",
+        "1d08b47875f859917d6943af142c1e718df294cb624a066b0b01bb3ed8d66524",
+    ),
+    (
+        "impl FrameVTable {",
+        "1ab37a70a6761023e0fd093ccf887a6546773751ca8d830bb50840e8ef17146d",
+    ),
+    (
+        "#[repr(C)]\npub(crate) struct FrameHead {",
+        "c40a166e59a1e01d0cab19bb2b57a945ceb8bfd03e0c3570ea46ec63629c9894",
+    ),
+    (
+        "#[repr(C)]\nstruct FrameInner<F> {",
+        "4513b7069ff411cbe59e27ff136b95570286dac1e6f4e94dec0f27fcb5ee40dc",
+    ),
+    (
+        "impl FrameBox {",
+        "93969d3032c48d433a44e1759ee12460ddf06645978b985b325f4b670e029237",
+    ),
+    (
+        "impl Drop for FrameBox {",
+        "9609531c6e46f02bda8fe621ff89e64de0dc6df87e418e69bd338b036e735e04",
+    ),
+    (
+        "impl<F: Frame> TypedFrame<F> {",
+        "fdd1a8166b887b7bf9fb4139c9932b27475ff44e465aca392a012877a08d605d",
+    ),
+    (
+        "#[allow(\n    clippy::disallowed_methods,\n    reason = \"EXECUTOR-LIFECYCLE: FrameBox vtable shim delegates to Frame::execute\"\n)]\nunsafe fn execute_erased<F: Frame>(ptr: NonNull<FrameHead>) -> RawExecResult {",
+        "659f6590f24c8b6e8232839b4e662fca1855cc520baf80a4bc2b86f3a3c22d31",
+    ),
+    (
+        "#[allow(\n    clippy::disallowed_methods,\n    reason = \"EXECUTOR-LIFECYCLE: FrameBox vtable shim delegates to Frame::do_finally\"\n)]\nunsafe fn do_finally_erased<F: Frame>(ptr: NonNull<FrameHead>) {",
+        "7995dc77b0e9d4ced5cc3b2cc12739e25d217d8472c8d1f9a64d5fe52d5d3c39",
+    ),
+    (
+        "#[allow(\n    clippy::disallowed_methods,\n    reason = \"EXECUTOR-LIFECYCLE: FrameBox vtable shim delegates to Frame::do_finally_with_error\"\n)]\nunsafe fn do_finally_with_error_erased<F: Frame>(ptr: NonNull<FrameHead>, error: FrameError) {",
+        "7801fb258fce4fbbcaf32a6cb12020e5a01080cb70470550b451a0d9981fd0e8",
+    ),
+    (
+        "#[allow(\n    clippy::disallowed_methods,\n    reason = \"EXECUTOR-LIFECYCLE: FrameBox vtable shim delegates to Frame::recycle\"\n)]\nunsafe fn recycle_erased<F: Frame>(ptr: NonNull<FrameHead>) {",
+        "cda5a48f1cbea090d1f2b6ef28aad3d5abcf23dacb0c6ab91dac84cc1e8f9e0f",
+    ),
+    (
+        "unsafe fn drop_erased<F: Frame>(ptr: NonNull<FrameHead>) {",
+        "feb1e777c68cbb5730812dd546ad36bbc2cf49d1828bcc4d25324d510d5ee47d",
+    ),
+];
+
 const BATCH: &str = "euhedral-core/src/frames/batch.rs";
 
 // The adapters bind imports, dispatch implementations, and callback effects.
@@ -115,6 +188,26 @@ pub(super) fn allows_batch_annotation(
     }
 }
 
+fn exact_item(source: &str, head: &str, expected: &str) -> bool {
+    let body = tokens(source);
+    let Some(start) = unconditional_item_start(&body, &tokens(head)) else {
+        return false;
+    };
+    let Some(implementation) = unique_item_body(&body, head) else {
+        return false;
+    };
+    let Some(last) = implementation.last() else {
+        return false;
+    };
+    let text = source
+        .lines()
+        .skip(body[start].line - 1)
+        .take(last.line - body[start].line + 1)
+        .collect::<Vec<_>>()
+        .join("\n");
+    sha256(text.as_bytes()) == expected
+}
+
 pub(super) fn problems(sources: &[Source]) -> Vec<String> {
     let source = |path: &str| sources.iter().find(|source| source.path == path);
     let mut problems = Vec::new();
@@ -135,6 +228,88 @@ pub(super) fn problems(sources: &[Source]) -> Vec<String> {
             ));
         }
     }
+    for (path, digest) in [
+        ("euhedral-core/src/control_plane/placement.rs", PLACEMENT),
+        ("euhedral-core/src/frames/box_owner.rs", BOX_OWNER),
+    ] {
+        if !source(path).is_some_and(|source| sha256(source.text.as_bytes()) == digest) {
+            problems.push(format!(
+                "{path}:1: trusted frame source differs from its reviewed effects"
+            ));
+        }
+    }
+    if !source("euhedral-core/src/verus/mod.rs").is_some_and(|source| {
+        let declaration = "#[path = \"../frames/box_owner.rs\"]\nmod box_owner;";
+        let body = tokens(&source.text);
+        unconditional_item_start(&body, &tokens(declaration)).is_some_and(|at| {
+            source
+                .text
+                .lines()
+                .skip(body[at].line - 1)
+                .take(2)
+                .eq(declaration.lines())
+        })
+    }) {
+        problems.push("euhedral-core/src/verus/mod.rs:1: the trusted Box operations must load from frames/box_owner.rs".to_owned());
+    }
+    let frame_path = "euhedral-core/src/frames/mod.rs";
+    if !source(frame_path).is_some_and(|source| {
+        let body = tokens(&source.text);
+        ["box_owner", "header_flags", "header_values", "ownership"]
+            .iter()
+            .all(|module| unconditional_private_module(&body, &format!("mod {module};")))
+    }) {
+        problems.push(format!("{frame_path}:1: frame ownership and header modules must be loaded by the native runtime"));
+    }
+    if let Some(source) = source(frame_path) {
+        for (head, digest) in OWNER_ITEMS {
+            if !exact_item(&source.text, head, digest) {
+                problems.push(format!(
+                    "{frame_path}:1: native owner dispatch differs from reviewed item `{head}`"
+                ));
+            }
+        }
+    }
+    if !source(frame_path).is_some_and(|source| {
+        let body = tokens(&source.text);
+        unconditional_item_start(&body, &tokens("use euhedral_hashing::hasher_api;")).is_some()
+            && [
+                ("impl FrameHeader {", HEADER),
+                ("impl CompactOrigin {", ORIGIN),
+            ]
+            .iter()
+            .all(|(head, digest)| exact_item(&source.text, head, digest))
+            && unconditional_module_item(
+                &tokens(&source.text),
+                "fn randomized_hash(id_hash: u64, seed: u64) -> u64 {",
+                "header_values::route_with_mix(id_hash, hasher_api::mix_with_zero_check(seed)) }",
+            )
+    }) {
+        problems.push(format!(
+            "{frame_path}:1: header must forward original placement, switch and routing inputs"
+        ));
+    }
+    if !source("euhedral-hashing/src/hasher_api.rs").is_some_and(|source| {
+        let body = tokens(&source.text);
+        unconditional_item_start(
+            &body,
+            &tokens("pub use crate::primitives::{BASE_SEED, BASE_SEED32, combine};"),
+        )
+        .is_some()
+            && unconditional_module_item(
+                &body,
+                "#[inline] pub fn mix_with_zero_check(hash: u64) -> u64 {",
+                "match mix(hash) { 0 => BASE_SEED, mixed => mixed, } }",
+            )
+    }) || !source("euhedral-hashing/src/primitives.rs").is_some_and(|source| {
+        unconditional_item_start(
+            &tokens(&source.text),
+            &tokens("pub const BASE_SEED: u64 = 0x9e37_79b9_7f4a_7c15;"),
+        )
+        .is_some()
+    }) {
+        problems.push("euhedral-hashing:1: frame routing requires a nonzero hash mix".to_owned());
+    }
     if !source("euhedral-core/src/frames/mod.rs").is_some_and(|source| {
         let body = tokens(&source.text);
         ADAPTERS.iter().all(|(file, _)| {
@@ -145,7 +320,7 @@ pub(super) fn problems(sources: &[Source]) -> Vec<String> {
             && unconditional_module_item(
                 &body,
                 "#[allow(clippy::disallowed_methods, reason = \"EXECUTOR-LIFECYCLE: batch Frame::execute helper for ArrayFrame and CollectionFrame\")] fn execute_all<'a>(frames: impl IntoIterator<Item = &'a mut FrameBox>) -> Result<(), FrameError> {",
-                "batch::execute(frames.into_iter(), |frame| { batch::execute_live(frame, |frame| frame.is_alive(), |frame| frame.execute()) }).0 }",
+                "batch::execute(frames.into_iter(), |frame| { batch::execute_live(frame, |frame| FrameBox::is_alive(frame), FrameBox::execute) }).0 }",
             )
     }) {
         problems.push("euhedral-core/src/frames/mod.rs:1: execute_all must dispatch live frames through batch".to_owned());
@@ -172,13 +347,72 @@ fn native_frame_bindings_reject_missing_or_redirected_calls() {
     let (_, _, mut sources) = super::read_workspace();
     assert!(problems(&sources).is_empty(), "{:?}", problems(&sources));
     for (file, before, after) in [
+        (
+            "mod.rs",
+            "hasher_api::mix_with_zero_check(seed)",
+            "hasher_api::mix(seed)",
+        ),
+        ("mod.rs", "mark.owner_policy.level(),", "policy.level(),"),
+        ("mod.rs", "origin(owner_cpu)", "origin(0)"),
+        (
+            "box_owner.rs",
+            "Box::into_raw(owner)",
+            "Box::into_raw(Box::new(*owner))",
+        ),
+        (
+            "box_owner.rs",
+            "Box::from_raw(pointer)",
+            "Box::from_raw(pointer.add(1))",
+        ),
+        ("mod.rs", "TypeId::of::<F>()", "TypeId::of::<DummyFrame>()"),
+        (
+            "mod.rs",
+            "self.vtable().type_id == TypeId::of::<F>()",
+            "true",
+        ),
+        (
+            "mod.rs",
+            "ownership::select_owner(self, matches)",
+            "ownership::select_owner(self, true)",
+        ),
+        (
+            "mod.rs",
+            "F::do_finally_with_error(frame, error);",
+            "F::do_finally_with_error(frame, FrameError::Cancelled);",
+        ),
+        (
+            "mod.rs",
+            "ownership::Terminal::Recycle",
+            "ownership::Terminal::Finally",
+        ),
+        (
+            "mod.rs",
+            "ownership::dispatch_owner(frame, Self::recycle);",
+            "drop(frame);",
+        ),
+        (
+            "mod.rs",
+            "ownership::drop_failure(self.0,",
+            "ownership::drop_failure(Self::CANCELLED,",
+        ),
+        (
+            "mod.rs",
+            "ownership::decode_result(raw, Self::decode_error)",
+            "ownership::decode_result(Self::OK, Self::decode_error)",
+        ),
+        (
+            "mod.rs",
+            "pub fn into_box(self) -> FrameBox {",
+            "pub fn replaced_box(self) -> FrameBox {",
+        ),
         ("array.rs", "execute_all(self.frames.iter_mut())", "Ok(())"),
         (
             "collection.rs",
             "execute_all(&mut self.frames)",
             "execute_all(&mut [])",
         ),
-        ("mod.rs", "frame.execute()", "Ok(())"),
+        ("mod.rs", "FrameBox::execute)", "|_| Ok(()))"),
+        ("mod.rs", "FrameBox::is_alive(frame)", "frame.is_alive()"),
         (
             "mod.rs",
             "pub mod array;",

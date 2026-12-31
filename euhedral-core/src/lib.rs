@@ -66,6 +66,6 @@ use vstd::prelude::*;
 #[cfg(verus_keep_ghost)]
 #[allow(
     dead_code,
-    reason = "native adapters call the shared ingest operations"
+    reason = "native adapters call the shared ingest and frame operations"
 )]
 mod verus;

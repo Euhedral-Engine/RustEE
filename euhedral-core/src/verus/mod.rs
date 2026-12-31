@@ -12,6 +12,8 @@ mod admission;
 mod batch;
 #[path = "../frames/benchmark/routing.rs"]
 mod benchmark_routing;
+#[path = "../frames/box_owner.rs"]
+mod box_owner;
 #[path = "../frames/callback/result.rs"]
 mod callback_result;
 #[path = "../ingest/pipeline_runner/cancellation.rs"]
@@ -26,6 +28,16 @@ mod demand;
 mod dispatch;
 #[path = "../frames/batch.rs"]
 mod frame_batch;
+#[path = "../frames/ownership.rs"]
+mod frame_ownership;
+#[path = "../../tests/unit/frames/ownership_proofs.rs"]
+mod frame_ownership_client;
+#[path = "../frames/header_flags.rs"]
+mod header_flags;
+#[path = "../../tests/unit/frames/header_proof.rs"]
+mod header_proof;
+#[path = "../frames/header_values.rs"]
+mod header_values;
 #[path = "../frames/once/continuation.rs"]
 mod once_continuation;
 #[path = "../ingest/pipeline_runner/outcome.rs"]

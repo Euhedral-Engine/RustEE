@@ -85,7 +85,6 @@ proof fn route_downcast<F, Requested, H>(
     }
 }
 
-
 pub(super) fn consume_result<T>(pointer: *mut T) -> (effect: Result<(), Option<*mut T>>)
     ensures
         pointer.addr() == 0 ==> effect == Ok(()),

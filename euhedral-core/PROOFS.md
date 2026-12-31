@@ -2,8 +2,8 @@
 
 [Verus](https://github.com/verus-lang/verus) checks release ingest and frame operations
 and selected callers. The [proof index](proofs/README.md) links to the
-guarantees for queue ingest, single-use sources, fixed batches, dead letters
-pipeline runners and frame forms.
+guarantees for queue ingest, single-use sources, fixed batches, dead letters,
+pipeline runners, frame forms, frame ownership and frame headers.
 
 ## Boundaries
 

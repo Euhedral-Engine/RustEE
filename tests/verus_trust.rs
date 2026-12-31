@@ -2942,8 +2942,20 @@ fn compact_slots_borrow_only_their_existing_words() {
             "compact pointer storage: drop_payload_if_full",
         ),
         (
+            "euhedral-core/src/frames/ownership.rs",
+            "pointer as *mut U",
+            "pointer.wrapping_add(1) as *mut U",
+            "frame raw ownership transfer: cast_pointer",
+        ),
+        (
+            "euhedral-core/src/frames/ownership.rs",
+            "let output = cast_pointer(pointer);",
+            "let output = cast_pointer(pointer.wrapping_add(1));",
+            "frame raw ownership transfer: transfer_pointer",
+        ),
+        (
             "euhedral-core/src/frames/mod.rs",
-            "this.ptr.as_ptr().cast::<u8>()",
+            "ownership::cast_pointer::<_, u8>(this.ptr.as_ptr())",
             "panic!()",
             "compact pointer conversions: into_raw",
         ),

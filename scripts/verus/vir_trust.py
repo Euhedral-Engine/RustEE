@@ -24,6 +24,7 @@ Usage: vir_trust.py <log dir> [weak|structures|core]. A single root also require
 
 from collections import Counter, defaultdict
 from dataclasses import dataclass
+from hashlib import sha256
 import pathlib
 import posixpath
 import re
@@ -45,9 +46,16 @@ PROOF_CLIENTS = "tests/unit/"
 CORE = "euhedral-core"
 INGEST_CLIENTS = PROOF_CLIENTS + "ingest/"
 FRAME_BATCH = "src/frames/batch.rs"
-FRAME_CLIENT = PROOF_CLIENTS + "frames/pipeline_proof.rs"
+FRAME_CLIENTS = {
+    PROOF_CLIENTS + "frames/header_proof.rs": "header_proof",
+    PROOF_CLIENTS + "frames/ownership_proofs.rs": "frame_ownership_client",
+    PROOF_CLIENTS + "frames/pipeline_proof.rs": "pipeline_proof",
+}
 FRAME_MODULES = {
     FRAME_BATCH: "frame_batch",
+    "src/frames/header_flags.rs": "header_flags",
+    "src/frames/header_values.rs": "header_values",
+    "src/frames/ownership.rs": "frame_ownership",
     "src/frames/benchmark/routing.rs": "benchmark_routing",
     "src/frames/callback/result.rs": "callback_result",
     "src/frames/once/continuation.rs": "once_continuation",
@@ -78,6 +86,57 @@ ORDERING = "core::t%sync::t%atomic::t%Ordering"
 TOKEN = re.compile(r'"(?:[^"\\]|\\.)*"|[()"]|[^\s()"]+')
 STUB = "_VERUS_VERIFIED_"
 INFERRED_SPEC_READ = ["UnfinalizedReadKind", ":preliminary_kind", ["ReadKind", "Spec"], ":id", "18446744073709551615"]
+# The pinned Verus build emits these inferred enum resolutions for frame
+# moves. Fingerprints cover the whole VIR node, with expression spans erased
+# and local numbers canonicalized. Scrutinees, projections, inferred read
+# IDs, types, local kinds and repeated references must all match.
+# The audit requires the exact multiset per function.
+FRAME_ENUM_RESOLUTIONS = {
+    "euhedral_core::verus::frame_batch::cursor::impl&%0::advance": (
+        "b4d9d5685c4adde4c0a75f1292ff32a8e6f4866815c9d2f2940b00ef75770f14",
+        "073035b70d55013bfba0c29ee2a9d22eba937d71e6b72e4ee74b103fc2e311a6",
+    ),
+    "euhedral_core::verus::frame_batch::execute": (
+        "07990395287ad4e7a048df6dd1a4015763ccef2d4c7c85bf93ff42402d11dcab",
+    ),
+    "euhedral_core::verus::once_continuation::complete": (
+        "17a2154779b15c95a611c7ee0123999772d3bcab7c9fc603bcc152523d799a1e",
+    ),
+    "euhedral_core::verus::pipeline_payload::filter_input": (
+        "5e830c11a8822d6d9ab59d69d461c693f3da47c781a3da77db90179b9cd8ca4f",
+    ),
+    "euhedral_core::verus::pipeline_payload::passed_previous": (
+        "c3873670a3326ef35871409f00e0105e107b8269a9e24033cd2e864e50c00dc9",
+    ),
+    "euhedral_core::verus::pipeline_payload::transform": (
+        "74d1ffd2b19208eaaed0137bdc983b86d40d4acd7495767e6965436a35c108a7",
+        "b7034c680d763563ebdf5d5f7cd86ac91f3126e48efc72f465ed0f905351b6eb",
+        "032f0605a0836019fba04217d844599a3d7c47498af621f4df80ff7472325d93",
+    ),
+    "euhedral_core::verus::pipeline_report::report": (
+        "1f85895a467d5dee81b27fbb97eedd74c6f2245f667ebed584ffb94e0e3fa62d",
+        "017cb90102077ae68eb7463b5ff6397f02570fdba107d0a1894fc7dd5dfeceba",
+    ),
+    "euhedral_core::verus::pipeline_routing::placement": (
+        "3d360cfb788fe9aa930780f20fc87c5de8e536c46da1f31455f6e856ecb62715",
+        "101dc67fb03eb8688d58b123405a609c021bbaa3f13c53574fa3da74161ea163",
+    ),
+    "euhedral_core::verus::pipeline_routing::stage_placement": (
+        "56d638f20c8944ea46c9d87930cf64f663eda778e08bdb69e48c4fd60ef7fc6b",
+    ),
+    "euhedral_core::verus::step_transfer::dispatch": (
+        "ee01f062db453ca137fb02e394907c052e7398f645d07d039f63fe4918c84f19",
+        "f0e0f6a854c55b961efa619b4b286a328ce24ee256a9e4b6295be204df6a1822",
+        "aae785a05646c3257cb580995f5a0a88fb4f3f303a8747b4babeaf95370cd4a9",
+        "f0e0f6a854c55b961efa619b4b286a328ce24ee256a9e4b6295be204df6a1822",
+        "aae785a05646c3257cb580995f5a0a88fb4f3f303a8747b4babeaf95370cd4a9",
+        "ee01f062db453ca137fb02e394907c052e7398f645d07d039f63fe4918c84f19",
+    ),
+    "euhedral_core::verus::step_transfer::settle_offer": (
+        "68011692bed86024515c2233d51b6ae6e2757f12beca0357ee0e7abc5afbf429",
+    ),
+}
+
 # Each row pins the method's VIR impl and the origin of its enum scrutinee.
 # None is a verifier-created temporary. A string is a named Rust local.
 SCOPED_ENUM_MOVES = {
@@ -359,15 +418,46 @@ def is_has_resolved(assumption, scoped_moves=()):
             return False
 
 
+def frame_resolution_shape(node, local_ids):
+    if not isinstance(node, list):
+        return node
+    if node and node[0] == "@@":
+        return ["@@", "_", *(frame_resolution_shape(child, local_ids) for child in node[2:])]
+    if (len(node) == 3 and node[0] == "VarIdentDisambiguate"
+            and node[1] in ("RustcId", "ResInfTemp")
+            and isinstance(node[2], str) and re.fullmatch(r"0|[1-9][0-9]{0,19}", node[2])):
+        key = tuple(node[1:])
+        return [*node[:2], str(local_ids.setdefault(key, len(local_ids)))]
+    return [frame_resolution_shape(child, local_ids) for child in node]
+
+def frame_resolution_fingerprint(assumption):
+    expr = field(assumption, ":expr")
+    if not isinstance(expr, list) or len(expr) != 4 or expr[0] != "@@":
+        return None
+    logic = expr[2]
+    if not isinstance(logic, list) or logic[:3] != [">", "Logical", ["LogicalOp", "Implies"]]:
+        return None
+    nodes = [node for node in walk(expr) if isinstance(node, list)]
+    reads = [node for node in nodes if node[:2] == [">", "ReadPlace"]]
+    if not reads or any(node[-1] != INFERRED_SPEC_READ for node in reads):
+        return None
+    if not any(node[:2] == ["UnaryOpr", "HasResolved"] for node in nodes):
+        return None
+    return sha256(repr(frame_resolution_shape(assumption, {})).encode()).hexdigest()
+
+
 def uses_in_body(function, views):
     """The trust-adding uses inside one function's specification and body: pattern -> count."""
     found = {}
     module = field(function, ":owning_module")
     path = fun_path(field(function, ":name"))
     scoped_moves = ()
+    expected_frame_moves = Counter()
+    frame_moves = Counter()
     if isinstance(module, str) and path is not None:
         owner = module_name(module)
         if module_name(path).startswith(owner + "::"):
+            expected_frame_moves = Counter(FRAME_ENUM_RESOLUTIONS.get(module_name(path), ()))
             scoped_moves = SCOPED_ENUM_MOVES.get(owner, {}).get(within(path, module), ())
 
     def add(pattern):
@@ -378,7 +468,11 @@ def uses_in_body(function, views):
             continue
         if node[0] == ">" and node[1] == "AssertAssume" and field(node, ":is_assume") == "true":
             if not is_has_resolved(node, scoped_moves):
-                add("assume")
+                fingerprint = frame_resolution_fingerprint(node) if expected_frame_moves else None
+                if fingerprint in expected_frame_moves:
+                    frame_moves[fingerprint] += 1
+                else:
+                    add("assume")
         if node[0] == ">" and node[1] == "Call":
             target = field(node, ":target")
             if isinstance(target, list):
@@ -396,6 +490,8 @@ def uses_in_body(function, views):
         if node[0] == "Pattern" and len(node) >= 4 and node[1] == "Constructor":
             if node[2] == ["Dt", "Path", ORDERING] and node[3] == '"Relaxed"':
                 add("relaxed")
+    if frame_moves != expected_frame_moves:
+        add("assume")
     return found
 
 
@@ -559,15 +655,15 @@ def read_proven(root, *, only=None):
         member_dir = (root / member).resolve()
         production = {}
         if member == CORE:
-            missing = (FRAME_MODULES.keys() | {FRAME_CLIENT}) - set(proven)
+            missing = (FRAME_MODULES.keys() | FRAME_CLIENTS.keys()) - set(proven)
             if missing:
                 raise ValueError(f"{CORE}: missing frame proof sources: {sorted(missing)}")
         for relative in proven:
             if member == CORE:
                 if relative in FRAME_MODULES:
                     production[relative] = FRAME_MODULES[relative]
-                elif relative == FRAME_CLIENT:
-                    production[relative] = "pipeline_proof"
+                elif relative in FRAME_CLIENTS:
+                    production[relative] = FRAME_CLIENTS[relative]
                 elif not relative.startswith(("src/ingest/", INGEST_CLIENTS)):
                     raise ValueError(f"{member}/{relative}: expected an ingest or frame source or proof client")
                 elif relative.startswith("src/ingest/") and "/verus/" not in relative:

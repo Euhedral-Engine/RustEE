@@ -1097,11 +1097,7 @@ mod batch;
 )]
 fn execute_all<'a>(frames: impl IntoIterator<Item = &'a mut FrameBox>) -> Result<(), FrameError> {
     batch::execute(frames.into_iter(), |frame| {
-        batch::execute_live(
-            frame,
-            |frame| FrameBox::is_alive(&**frame),
-            FrameBox::execute,
-        )
+        batch::execute_live(frame, |frame| FrameBox::is_alive(frame), FrameBox::execute)
     })
     .0
 }

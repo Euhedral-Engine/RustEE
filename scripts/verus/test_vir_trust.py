@@ -473,7 +473,7 @@ class RootAudit(unittest.TestCase):
         self.assertNotEqual(self.audit(), 0)
 
 
-class ProductionIngest(unittest.TestCase):
+class ProductionCore(unittest.TestCase):
     def setUp(self):
         self.root = pathlib.Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.core = self.root / "euhedral-core"
@@ -489,7 +489,7 @@ class ProductionIngest(unittest.TestCase):
         self.lib.write_text('#[path = "../ingest/slot.rs"] mod slot;')
         (self.root / "Cargo.toml").write_text('[workspace]\nmembers = ["euhedral-core"]')
 
-        self.frame_paths = [*vir_trust.FRAME_MODULES, vir_trust.FRAME_CLIENT]
+        self.frame_paths = [*vir_trust.FRAME_MODULES, *vir_trust.FRAME_CLIENTS]
         for relative in self.frame_paths:
             source = self.core / relative
             source.parent.mkdir(parents=True, exist_ok=True)
@@ -498,7 +498,9 @@ class ProductionIngest(unittest.TestCase):
             relative: ("../" + relative.removeprefix("src/"), module)
             for relative, module in vir_trust.FRAME_MODULES.items()
         }
-        self.mounts[vir_trust.FRAME_CLIENT] = ("../../" + vir_trust.FRAME_CLIENT, "pipeline_proof")
+        self.mounts.update(
+            (path, ("../../" + path, module)) for path, module in vir_trust.FRAME_CLIENTS.items()
+        )
         self.frame_declarations = "".join(
             f'#[path = "{path}"] mod {module};' for path, module in self.mounts.values()
         )
@@ -537,6 +539,13 @@ class ProductionIngest(unittest.TestCase):
                     with self.assertRaises(ValueError):
                         vir_trust.read_proven(self.root)
                 self.lib.write_text(original)
+                manifest = self.core / "verus-files.toml"
+                listed = manifest.read_text()
+                remaining = [other for other in self.frame_paths if other != path]
+                manifest.write_text("proven = " + repr(["src/ingest/slot.rs", *remaining]))
+                with self.assertRaisesRegex(ValueError, "missing frame proof sources"):
+                    vir_trust.read_proven(self.root)
+                manifest.write_text(listed)
         self.list_sources()
         with self.assertRaisesRegex(ValueError, "no proven production ingest sources"):
             vir_trust.read_proven(self.root)
@@ -1690,6 +1699,45 @@ class VirTrust(unittest.TestCase):
         self.assertEqual(found, {("c::m", "external_fn"): 1, ("c::m::inner", "external_fn"): 1})
         self.assertEqual(by_item[("c::m", "external_fn")], {"impl&%1::drop": 1})
         self.assertEqual(by_item[("c::m::inner", "external_fn")], {"sneak": 1})
+
+
+class FrameResolutionReceipts(unittest.TestCase):
+    def test_only_the_exact_inferred_move_is_accepted_once_at_its_owner(self):
+        receipt = r"""
+(> AssertAssume :is_assume true :expr (@@ _ (> Logical (LogicalOp Implies) (@@ _ (> UnaryOpr (UnaryOpr
+IsVariant :datatype (Dt Path core::t%option::t%Option) :variant "Some") (@@ _ (> ReadPlace (@@ _ (Place
+Local (VarIdent "tmp" (VarIdentDisambiguate ResInfTemp 0))) (Typ Datatype (Dt Path
+core::t%option::t%Option) ((Typ TypParam "F")) ())) (UnfinalizedReadKind :preliminary_kind (ReadKind
+Spec) :id 18446744073709551615)) (Typ Datatype (Dt Path core::t%option::t%Option) ((Typ TypParam "F"))
+()))) (Typ Bool)) (@@ _ (> UnaryOpr (UnaryOpr HasResolved (Typ TypParam "F")) (@@ _ (> ReadPlace (@@ _
+(Place Field (FieldOpr :datatype (Dt Path core::t%option::t%Option) :variant "Some" :field "0"
+:get_variant false :check (VariantCheck None)) (@@ _ (Place Local (VarIdent "tmp" (VarIdentDisambiguate
+ResInfTemp 0))) (Typ Datatype (Dt Path core::t%option::t%Option) ((Typ TypParam "F")) ()))) (Typ
+TypParam "F")) (UnfinalizedReadKind :preliminary_kind (ReadKind Spec) :id 18446744073709551615)) (Typ
+TypParam "F"))) (Typ Bool))) (Typ Bool)) :msg None)
+"""
+        owner = "euhedral_core::t%verus::t%once_continuation"
+
+        def uses(body, path=owner + "::complete"):
+            vir = function(path, owner, body=f"(Block {body})")
+            item, = vir_trust.parse(vir)
+            return vir_trust.uses_in_body(vir_trust.spanned(item, "Function"), set())
+
+        self.assertEqual(uses(receipt), {})
+        relocated = receipt.replace('@@ _', '@@ "elsewhere"').replace("ResInfTemp 0", "ResInfTemp 19")
+        self.assertEqual(uses(relocated), {})
+        for changed in (
+            "",
+            receipt + receipt,
+            receipt.replace("Spec) :id 18446744073709551615", "Spec) :id 0"),
+            receipt.replace("ResInfTemp 0", "RustcId 0"),
+            receipt.replace("ResInfTemp 0", "ResInfTemp bogus"),
+            receipt.replace("ResInfTemp 0", "ResInfTemp 1", 1),
+            receipt.replace(':variant "Some"', ':variant "None"'),
+            receipt + "(> AssertAssume :is_assume true :expr (False) :msg None)",
+        ):
+            self.assertIn("assume", uses(changed))
+        self.assertIn("assume", uses(receipt, owner + "::other"))
 
 
 if __name__ == "__main__":
