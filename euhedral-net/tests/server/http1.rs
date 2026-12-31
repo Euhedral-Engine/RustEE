@@ -31,7 +31,6 @@ use euhedral_net::server::EuhedralHttpServer;
 use euhedral_net::server::StopPolicy;
 #[cfg(feature = "tls")]
 use euhedral_net::tls::{AlpnProtocol, TlsOffloadMode};
-use std::io;
 use std::io::{Read, Write};
 use std::net::{Shutdown, TcpStream};
 use std::sync::{Arc, mpsc};

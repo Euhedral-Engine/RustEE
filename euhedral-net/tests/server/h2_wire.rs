@@ -35,7 +35,7 @@ pub(super) enum H2DrainOutcome {
 pub(super) struct H2LoopbackClient<S: Read + Write> {
     pub(super) stream: S,
     pub(super) h2: H2Conn,
-    events: Vec<H2Event>,
+    pub(super) events: Vec<H2Event>,
     pub(super) streams: HashMap<u32, H2StreamState>,
     pub(super) goaway_seen: bool,
 }
@@ -180,7 +180,7 @@ impl<S: Read + Write> H2LoopbackClient<S> {
         }
     }
 
-    fn drive_while_progressing(
+    pub(super) fn drive_while_progressing(
         &mut self,
         what: &str,
         pred: impl Fn(&Self) -> bool,

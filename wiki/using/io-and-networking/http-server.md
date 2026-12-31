@@ -53,7 +53,9 @@ Start with `serve_manual` and advance the server on the caller's thread with
 pre-bound listener, start with `serve_manual_with_listener`, and pass the
 accepted stream to `adopt_tcp`. The driver has one owner and its handle is safe
 to share across threads. Attach the driver to a running lattice to move live
-connections and their work to lattice workers.
+connections and their work to lattice workers. Dropping an active manual driver
+can block while canceling and reaping pending I/O. Request stop or detach and
+continue driving until completion for normal shutdown.
 
 Use `handle.detach(policy)` to stop intake while retaining the bound sockets.
 Keep driving the server or running its lattice until the detach completion
