@@ -4,6 +4,9 @@ use crate::impls::Recycler;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
+#[path = "callback/result.rs"]
+mod result;
+
 /// The function a [`CallbackFrame`] applies, shareable between the frames of one pool.
 pub type Callback<T, R> = Arc<dyn Fn(&T) -> R + Send + Sync>;
 
@@ -65,17 +68,17 @@ impl<T: Send + 'static, R: Send + 'static> CallbackFrame<T, R> {
     }
 
     pub fn take_ret_val(&mut self) -> Option<R> {
-        self.ret_val.take()
+        result::take(&mut self.ret_val)
     }
 
     /// Puts in a new payload and clears the last result, handing back the old payload.
     pub fn replace(&mut self, payload: T) -> T {
-        self.ret_val = None;
+        result::clear(&mut self.ret_val);
         std::mem::replace(&mut self.payload, payload)
     }
 
     fn return_to_pool(mut frame: TypedFrame<Self>) {
-        frame.ret_val = None;
+        result::clear(&mut frame.ret_val);
         Recycler::recycle_owned(frame, |frame| frame.recycler.as_ref());
     }
 }
@@ -86,18 +89,23 @@ where
     R: Send + 'static,
 {
     fn execute(&mut self, _header: &mut FrameHeader) -> Result<(), FrameError> {
-        self.ret_val = Some((self.function)(&self.payload));
+        result::apply(&self.payload, &mut self.ret_val, |payload| {
+            (self.function)(payload)
+        });
         Ok(())
     }
 
     /// Hands a frame that ran to the receiver; returns one that did not to its pool.
     fn do_finally(frame: TypedFrame<Self>) {
-        if frame.ret_val.is_some() {
-            let receiver = Arc::clone(&frame.receiver);
-            receiver.push(frame);
-        } else {
-            Self::return_to_pool(frame);
-        }
+        result::finalize(
+            frame,
+            |frame| frame.ret_val.is_some(),
+            |frame| {
+                let receiver = Arc::clone(&frame.receiver);
+                receiver.push(frame);
+            },
+            Self::return_to_pool,
+        );
     }
 
     /// Clears the result and returns the frame to its pool, if it has one.

@@ -3,6 +3,9 @@ use crate::utils::random;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
+#[path = "benchmark/routing.rs"]
+mod routing;
+
 /// A frame that does nothing, for measuring the cost of scheduling itself.
 #[derive(Debug, Default)]
 pub struct BenchmarkFrame;
@@ -34,10 +37,8 @@ impl BenchmarkFrame {
         (0..count as u64)
             .map(|i| {
                 let mut frame = Self::new(id_hash, kill_switch.clone());
-                if !ordered {
-                    frame
-                        .header_mut()
-                        .randomize_hash(routing_seed.wrapping_add(i));
+                if let Some(seed) = routing::seed(ordered, routing_seed, i) {
+                    frame.header_mut().randomize_hash(seed);
                 }
                 frame
             })

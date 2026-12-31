@@ -1,5 +1,8 @@
 use super::{Frame, FrameError, FrameHeader, TypedFrame};
 
+#[path = "once/continuation.rs"]
+mod continuation;
+
 /// A frame that calls a continuation at most once and says whether the frame ran.
 ///
 /// The continuation gets `true` when the frame executes, and `false`, once, when
@@ -40,12 +43,7 @@ impl<F: FnOnce(bool) + Send + 'static> OnceFrame<F> {
     /// Returns `true` if the continuation ran, or `false` if it had already executed or been
     /// canceled.
     pub fn cancel(&mut self) -> bool {
-        if let Some(run) = self.run.take() {
-            run(false);
-            true
-        } else {
-            false
-        }
+        continuation::complete(&mut self.run, false, |run, ran| run(ran))
     }
 }
 
@@ -59,9 +57,7 @@ impl<F: FnOnce(bool) + Send + 'static> std::fmt::Debug for OnceFrame<F> {
 
 impl<F: FnOnce(bool) + Send + 'static> Frame for OnceFrame<F> {
     fn execute(&mut self, _header: &mut FrameHeader) -> Result<(), FrameError> {
-        if let Some(run) = self.run.take() {
-            run(true);
-        }
+        continuation::complete(&mut self.run, true, |run, ran| run(ran));
         Ok(())
     }
 

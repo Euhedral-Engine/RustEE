@@ -3,6 +3,9 @@ use crate::impls::Recycler;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
+#[path = "runnable/task.rs"]
+mod task;
+
 /// The task a [`RunnableFrame`] runs, shareable between the frames of one pool.
 pub type Task = Arc<dyn Fn() + Send + Sync>;
 
@@ -34,7 +37,7 @@ impl RunnableFrame {
 
 impl Frame for RunnableFrame {
     fn execute(&mut self, _header: &mut FrameHeader) -> Result<(), FrameError> {
-        (self.task)();
+        task::run(|| (self.task)());
         Ok(())
     }
 
