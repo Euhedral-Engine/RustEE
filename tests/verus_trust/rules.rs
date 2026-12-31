@@ -396,7 +396,7 @@ pub(super) fn proven_problems(
                     name.as_str(),
                     "vstd::raw_ptr::PointsTo" | "vstd::raw_ptr::ptr_ref"
                 );
-            let frame_owner_client = path == "euhedral-core/tests/unit/frames/ownership_proofs.rs"
+            let frame_owner_client = path == "euhedral-core/src/frames/verus/ownership.rs"
                 && matches!(
                     name.as_str(),
                     "vstd::raw_ptr::ptr_ref"
@@ -1362,7 +1362,7 @@ fn compact_pointer_problems(path: &str, tokens: &[Token]) -> Vec<(usize, String)
 
 pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usize, String)> {
     let mut problems = slot_word_problems(path, tokens);
-    if path == "euhedral-core/src/frames/header_values.rs" {
+    if path == "euhedral-core/src/frames/base/header_values.rs" {
         problems.extend(required_effects(
             tokens,
             &[
@@ -1407,7 +1407,7 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
             "pipeline seed ordering",
         ));
     }
-    if path == "euhedral-core/src/frames/ownership.rs" {
+    if path == "euhedral-core/src/frames/base/ownership.rs" {
         problems.extend(required_effects(
             tokens,
             &[

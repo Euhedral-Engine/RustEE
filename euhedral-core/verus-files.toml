@@ -2,21 +2,25 @@
 # the workspace trust check. Set VERUS_FILES_UPDATE=1 when running it to rewrite this file.
 # A proven file is checked by Verus; a trusted file is reviewed by hand, pinned here by its SHA-256.
 proven = [
-    "src/frames/batch.rs",
-    "src/frames/benchmark/routing.rs",
-    "src/frames/callback/result.rs",
-    "src/frames/header_flags.rs",
-    "src/frames/header_values.rs",
-    "src/frames/once/continuation.rs",
-    "src/frames/ownership.rs",
+    "src/frames/base/batch.rs",
+    "src/frames/base/benchmark/routing.rs",
+    "src/frames/base/callback/result.rs",
+    "src/frames/base/header_flags.rs",
+    "src/frames/base/header_values.rs",
+    "src/frames/base/once/continuation.rs",
+    "src/frames/base/ownership.rs",
+    "src/frames/base/runnable/task.rs",
     "src/frames/pipeline/payload.rs",
     "src/frames/pipeline/report.rs",
     "src/frames/pipeline/routing.rs",
     "src/frames/pipeline/transition.rs",
-    "src/frames/runnable/task.rs",
     "src/frames/step/terminal.rs",
     "src/frames/step/transfer.rs",
+    "src/frames/verus/defaults.rs",
+    "src/frames/verus/header.rs",
     "src/frames/verus/ordering.rs",
+    "src/frames/verus/ordering_client.rs",
+    "src/frames/verus/ownership.rs",
     "src/ingest/array/batch.rs",
     "src/ingest/cell.rs",
     "src/ingest/dead_letter/dispatch.rs",
@@ -32,17 +36,13 @@ proven = [
     "src/ingest/queue/verus/history.rs",
     "src/ingest/queue/verus/mod.rs",
     "src/ingest/single_use/slot.rs",
-    "tests/unit/frames/defaults_proof.rs",
-    "tests/unit/frames/header_proof.rs",
-    "tests/unit/frames/ordering_proof.rs",
-    "tests/unit/frames/ownership_proofs.rs",
     "tests/unit/ingest/pipeline_runner/submission.rs",
     "tests/unit/ingest/queue/admission.rs",
     "tests/unit/ingest/single_use/dispatch.rs",
 ]
 
 [trusted]
-"src/frames/box_owner.rs" = "b0bf0f0bac42198b396feb64d0e69314da4988e156bf64ed8144f108959bdfa1"
+"src/frames/base/box_owner.rs" = "b0bf0f0bac42198b396feb64d0e69314da4988e156bf64ed8144f108959bdfa1"
 "src/ingest/access.rs" = "edb3bf40b7857a71248ba533827f8bc6e3c59f2516e57612458e1cdeeae98dc1"
 "src/lib.rs" = "22ac99cab53b45f55adc1ffff9295478ec2e4a244133bd6df78ab356c6f6af63"
-"src/verus/mod.rs" = "453c7b32d84bbef60cb6bc3fe70f814efa7a80669daaca8b60917d13b343f959"
+"src/verus/mod.rs" = "c4911060ddb54660cab48cc209aa35ec8feada5ea9a3c878661190cab894e9f6"

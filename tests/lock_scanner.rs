@@ -796,8 +796,8 @@ fn executor_lifecycle_allow_is_scoped_to_methods_and_allowlisted_files() {
     }
     for rejected in [
         "euhedral-core/tests/unit/frames.rs",
-        "euhedral-core/src/frames/callback.rs",
-        "euhedral-core/src/frames/once.rs",
+        "euhedral-core/src/frames/base/callback.rs",
+        "euhedral-core/src/frames/base/once.rs",
         "euhedral-core/src/ingest/queue.rs",
         "euhedral-core/src/control_plane/cache.rs",
         "euhedral-core/src/flow_control/vertex.rs",

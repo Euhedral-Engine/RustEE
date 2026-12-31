@@ -45,27 +45,27 @@ FILE_LIST = "verus-files.toml"
 PROOF_CLIENTS = "tests/unit/"
 CORE = "euhedral-core"
 INGEST_CLIENTS = PROOF_CLIENTS + "ingest/"
-FRAME_BATCH = "src/frames/batch.rs"
+FRAME_BATCH = "src/frames/base/batch.rs"
 FRAME_CLIENTS = {
-    PROOF_CLIENTS + "frames/header_proof.rs": "header_proof",
-    PROOF_CLIENTS + "frames/ownership_proofs.rs": "frame_ownership_client",
-    PROOF_CLIENTS + "frames/ordering_proof.rs": "frame_ordering_client",
-    PROOF_CLIENTS + "frames/defaults_proof.rs": "frame_defaults",
+    "src/frames/verus/header.rs": "header_proof",
+    "src/frames/verus/ownership.rs": "frame_ownership_client",
+    "src/frames/verus/ordering_client.rs": "frame_ordering_client",
+    "src/frames/verus/defaults.rs": "frame_defaults",
 }
 FRAME_MODULES = {
     FRAME_BATCH: "frame_batch",
-    "src/frames/header_flags.rs": "header_flags",
-    "src/frames/header_values.rs": "header_values",
-    "src/frames/ownership.rs": "frame_ownership",
+    "src/frames/base/header_flags.rs": "header_flags",
+    "src/frames/base/header_values.rs": "header_values",
+    "src/frames/base/ownership.rs": "frame_ownership",
     "src/frames/verus/ordering.rs": "frame_ordering_receipts",
-    "src/frames/benchmark/routing.rs": "benchmark_routing",
-    "src/frames/callback/result.rs": "callback_result",
-    "src/frames/once/continuation.rs": "once_continuation",
+    "src/frames/base/benchmark/routing.rs": "benchmark_routing",
+    "src/frames/base/callback/result.rs": "callback_result",
+    "src/frames/base/once/continuation.rs": "once_continuation",
     "src/frames/pipeline/payload.rs": "pipeline_payload",
     "src/frames/pipeline/report.rs": "pipeline_report",
     "src/frames/pipeline/routing.rs": "pipeline_routing",
     "src/frames/pipeline/transition.rs": "pipeline_transition",
-    "src/frames/runnable/task.rs": "runnable_task",
+    "src/frames/base/runnable/task.rs": "runnable_task",
     "src/frames/step/terminal.rs": "step_terminal",
     "src/frames/step/transfer.rs": "step_transfer",
 }

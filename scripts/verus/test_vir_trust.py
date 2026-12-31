@@ -496,11 +496,8 @@ class ProductionCore(unittest.TestCase):
             source.write_text("fn f() {}")
         self.mounts = {
             relative: ("../" + relative.removeprefix("src/"), module)
-            for relative, module in vir_trust.FRAME_MODULES.items()
+            for relative, module in (vir_trust.FRAME_MODULES | vir_trust.FRAME_CLIENTS).items()
         }
-        self.mounts.update(
-            (path, ("../../" + path, module)) for path, module in vir_trust.FRAME_CLIENTS.items()
-        )
         self.frame_declarations = "".join(
             f'#[path = "{path}"] mod {module};' for path, module in self.mounts.values()
         )

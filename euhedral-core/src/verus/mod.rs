@@ -10,11 +10,11 @@ mod access;
 mod admission;
 #[path = "../ingest/array/batch.rs"]
 mod batch;
-#[path = "../frames/benchmark/routing.rs"]
+#[path = "../frames/base/benchmark/routing.rs"]
 mod benchmark_routing;
-#[path = "../frames/box_owner.rs"]
+#[path = "../frames/base/box_owner.rs"]
 mod box_owner;
-#[path = "../frames/callback/result.rs"]
+#[path = "../frames/base/callback/result.rs"]
 mod callback_result;
 #[path = "../ingest/pipeline_runner/cancellation.rs"]
 mod cancellation;
@@ -26,25 +26,25 @@ mod contracts;
 mod demand;
 #[path = "../ingest/dead_letter/dispatch.rs"]
 mod dispatch;
-#[path = "../frames/batch.rs"]
+#[path = "../frames/base/batch.rs"]
 mod frame_batch;
-#[path = "../../tests/unit/frames/defaults_proof.rs"]
+#[path = "../frames/verus/defaults.rs"]
 mod frame_defaults;
-#[path = "../../tests/unit/frames/ordering_proof.rs"]
+#[path = "../frames/verus/ordering_client.rs"]
 mod frame_ordering_client;
 #[path = "../frames/verus/ordering.rs"]
 pub(crate) mod frame_ordering_receipts;
-#[path = "../frames/ownership.rs"]
+#[path = "../frames/base/ownership.rs"]
 mod frame_ownership;
-#[path = "../../tests/unit/frames/ownership_proofs.rs"]
+#[path = "../frames/verus/ownership.rs"]
 mod frame_ownership_client;
-#[path = "../frames/header_flags.rs"]
+#[path = "../frames/base/header_flags.rs"]
 mod header_flags;
-#[path = "../../tests/unit/frames/header_proof.rs"]
+#[path = "../frames/verus/header.rs"]
 mod header_proof;
-#[path = "../frames/header_values.rs"]
+#[path = "../frames/base/header_values.rs"]
 pub(crate) mod header_values;
-#[path = "../frames/once/continuation.rs"]
+#[path = "../frames/base/once/continuation.rs"]
 mod once_continuation;
 #[path = "../ingest/pipeline_runner/outcome.rs"]
 mod outcome;
@@ -56,7 +56,7 @@ mod pipeline_report;
 pub(crate) mod pipeline_routing;
 #[path = "../frames/pipeline/transition.rs"]
 mod pipeline_transition;
-#[path = "../frames/runnable/task.rs"]
+#[path = "../frames/base/runnable/task.rs"]
 mod runnable_task;
 #[path = "../ingest/queue/signal.rs"]
 mod signal;

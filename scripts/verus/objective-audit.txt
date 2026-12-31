@@ -1,4 +1,4 @@
-euhedral-core/src/frames/box_owner.rs BoxOwner contains-negative
+euhedral-core/src/frames/base/box_owner.rs BoxOwner contains-negative
 euhedral-core/src/frames/verus/ordering.rs SwitchRead objective
 euhedral-core/src/frames/verus/ordering.rs SwitchWrite objective
 euhedral-core/src/frames/verus/ordering.rs SeedDraw objective

@@ -84,7 +84,7 @@ const OWNER_ITEMS: &[(&str, &str)] = &[
 // Both build modes must bind the same native atomic and proof authority.
 const ORDERING_LEAVES: &[(&str, &str)] = &[
     (
-        "euhedral-core/src/frames/header_values.rs",
+        "euhedral-core/src/frames/base/header_values.rs",
         "de6f76bc1dea653284219a8c77f2fbcd3fbbe709193e19bb0e7f252ff440a52d",
     ),
     (
@@ -93,7 +93,7 @@ const ORDERING_LEAVES: &[(&str, &str)] = &[
     ),
 ];
 
-const BATCH: &str = "euhedral-core/src/frames/batch.rs";
+const BATCH: &str = "euhedral-core/src/frames/base/batch.rs";
 
 // The adapters bind imports, dispatch implementations, and callback effects.
 const ADAPTERS: &[(&str, &str)] = &[
@@ -106,20 +106,20 @@ const ADAPTERS: &[(&str, &str)] = &[
         "5072529e1844b2734baddb5807240dc871e4b6786c5a0478625fc5a947ce616d",
     ),
     (
-        "benchmark.rs",
-        "87f490dcdb9b330f1b36518d3d78d0d92eeb8915a51ab94da9b06e4328c7b59b",
+        "base/benchmark.rs",
+        "b1bd2f258aa7a9d6d32f53f0838e82a524059d13ebf93109eded53c4a85abb69",
     ),
     (
-        "callback.rs",
-        "5a5bc0dfbe41ac0c48bbe8597e344ecfe3b8a2357843cf251aba20a0e96a112e",
+        "base/callback.rs",
+        "7af4b9f60e6b60334a45540dc975a36bfb2cf834a79ea9ae848306ed97013a64",
     ),
     (
-        "once.rs",
-        "3a27fa4bf736a6b80371792042c0416b5ebef4d93d022ab8208e4a4d4f702803",
+        "base/once.rs",
+        "315847cb4dfd2b2fe5cec55528f70bdeb119d25946faab961c736bbb781edebd",
     ),
     (
-        "runnable.rs",
-        "cc948ff602237449fd02f852bb3d8eaaf2e19fec407d49556f23001b640c0d72",
+        "base/runnable.rs",
+        "838f4615e2f006c22f1c03013c8fa9466f3673ca4ee515a6bbb89cdaa5c56728",
     ),
     (
         "pipeline.rs",
@@ -220,6 +220,19 @@ fn exact_item(source: &str, head: &str, expected: &str) -> bool {
     sha256(text.as_bytes()) == expected
 }
 
+fn has_base_mount(source: &str, body: &[Token], module: &str, public: bool) -> bool {
+    let visibility = if public { "pub " } else { "" };
+    let declaration = format!("#[path = \"base/{module}.rs\"]\n{visibility}mod {module};");
+    unconditional_item_start(body, &tokens(&declaration)).is_some_and(|at| {
+        source
+            .lines()
+            .skip(body[at].line - 1)
+            .take(2)
+            .eq(declaration.lines())
+            && (public || unconditional_private_module(body, &declaration))
+    })
+}
+
 pub(super) fn problems(sources: &[Source]) -> Vec<String> {
     let source = |path: &str| sources.iter().find(|source| source.path == path);
     let mut problems = Vec::new();
@@ -242,7 +255,7 @@ pub(super) fn problems(sources: &[Source]) -> Vec<String> {
     }
     for (path, digest) in [
         ("euhedral-core/src/control_plane/placement.rs", PLACEMENT),
-        ("euhedral-core/src/frames/box_owner.rs", BOX_OWNER),
+        ("euhedral-core/src/frames/base/box_owner.rs", BOX_OWNER),
     ] {
         if !source(path).is_some_and(|source| sha256(source.text.as_bytes()) == digest) {
             problems.push(format!(
@@ -251,7 +264,7 @@ pub(super) fn problems(sources: &[Source]) -> Vec<String> {
         }
     }
     if !source("euhedral-core/src/verus/mod.rs").is_some_and(|source| {
-        let declaration = "#[path = \"../frames/box_owner.rs\"]\nmod box_owner;";
+        let declaration = "#[path = \"../frames/base/box_owner.rs\"]\nmod box_owner;";
         let body = tokens(&source.text);
         unconditional_item_start(&body, &tokens(declaration)).is_some_and(|at| {
             source
@@ -262,7 +275,7 @@ pub(super) fn problems(sources: &[Source]) -> Vec<String> {
                 .eq(declaration.lines())
         })
     }) {
-        problems.push("euhedral-core/src/verus/mod.rs:1: the trusted Box operations must load from frames/box_owner.rs".to_owned());
+        problems.push("euhedral-core/src/verus/mod.rs:1: the trusted Box operations must load from frames/base/box_owner.rs".to_owned());
     }
     for (path, digest) in ORDERING_LEAVES {
         if !source(path).is_some_and(|source| sha256(source.text.as_bytes()) == *digest) {
@@ -312,24 +325,82 @@ pub(super) fn problems(sources: &[Source]) -> Vec<String> {
     let frame_path = "euhedral-core/src/frames/mod.rs";
     if !source(frame_path).is_some_and(|source| {
         let body = tokens(&source.text);
-        ["box_owner", "header_flags", "header_values", "ownership"]
+        [
+            "box_owner",
+            "header_flags",
+            "header_values",
+            "ownership",
+            "header",
+            "error",
+        ]
+        .iter()
+        .all(|module| has_base_mount(&source.text, &body, module, false))
+            && [
+                "pub use error::{Failure, FrameError};",
+                "pub use header::FrameHeader;",
+                "pub(crate) use error::RawExecResult;",
+                "pub(crate) use header::PlacementMark;",
+                "use header::randomized_hash;",
+            ]
             .iter()
-            .all(|module| unconditional_private_module(&body, &format!("mod {module};")))
+            .all(|binding| unconditional_item_start(&body, &tokens(binding)).is_some())
     }) {
         problems.push(format!("{frame_path}:1: frame ownership and header modules must be loaded by the native runtime"));
     }
-    if let Some(source) = source(frame_path) {
-        for (head, digest) in OWNER_ITEMS {
-            if !exact_item(&source.text, head, digest) {
-                problems.push(format!(
-                    "{frame_path}:1: native owner dispatch differs from reviewed item `{head}`"
-                ));
+    let error_path = "euhedral-core/src/frames/base/error.rs";
+    if !source(error_path).is_some_and(|source| {
+        unconditional_item_start(
+            &tokens(&source.text),
+            &tokens("use super::{box_owner, ownership};"),
+        )
+        .is_some()
+    }) {
+        problems.push(format!(
+            "{error_path}:1: result operations must bind the audited Box and ownership modules"
+        ));
+    }
+    for (head, digest) in OWNER_ITEMS {
+        let path = match *head {
+            "impl Failure {" | "impl RawExecResult {" | "impl Drop for RawExecResult {" => {
+                error_path
             }
+            _ => frame_path,
+        };
+        if !source(path).is_some_and(|source| exact_item(&source.text, head, digest)) {
+            problems.push(format!(
+                "{path}:1: native owner dispatch differs from reviewed item `{head}`"
+            ));
         }
     }
-    if !source(frame_path).is_some_and(|source| {
+    let owner_path = "euhedral-core/src/frames/base/ownership.rs";
+    if !source(owner_path).is_some_and(|source| {
+        exact_item(
+            &source.text,
+            "#[verus_verify]
+#[inline(always)]
+#[verus_spec(owner =>
+    with Tracked(custody): Tracked<BoxOwner<T>>
+    requires
+        custody.is_init(),
+        custody.ptr() == pointer,
+        pointer.addr() != 0,
+        pointer.addr() != CANCELLED_ADDRESS,
+    ensures *owner == custody.value(),
+)]
+pub(super) unsafe fn recover_failure<T>(pointer: *mut T) -> Box<T> {",
+            "2f42317610ec9161523e78d12bf8fb8d498ea0b904e73b0eab1c64f760b7b54e",
+        )
+    }) {
+        problems.push(format!(
+            "{owner_path}:1: failure recovery must consume the exact live allocation permission"
+        ));
+    }
+    let header_path = "euhedral-core/src/frames/base/header.rs";
+    if !source(header_path).is_some_and(|source| {
         let body = tokens(&source.text);
         unconditional_item_start(&body, &tokens("use euhedral_hashing::hasher_api;")).is_some()
+            && unconditional_item_start(&body, &tokens("use super::{header_flags, header_values};"))
+                .is_some()
             && [
                 ("impl FrameHeader {", HEADER),
                 ("impl CompactOrigin {", ORIGIN),
@@ -338,15 +409,15 @@ pub(super) fn problems(sources: &[Source]) -> Vec<String> {
             .all(|(head, digest)| exact_item(&source.text, head, digest))
             && unconditional_module_item(
                 &tokens(&source.text),
-                "fn randomized_hash(id_hash: u64, seed: u64) -> u64 {",
+                "pub(super) fn randomized_hash(id_hash: u64, seed: u64) -> u64 {",
                 "header_values::route_with_mix(id_hash, hasher_api::mix_with_zero_check(seed)) }",
             )
     }) {
         problems.push(format!(
-            "{frame_path}:1: header must forward original placement, switch and routing inputs"
+            "{header_path}:1: header must forward original placement, switch and routing inputs"
         ));
     }
-    if !source(frame_path).is_some_and(|source| {
+    if !source(header_path).is_some_and(|source| {
         let body = tokens(&source.text);
         unconditional_module_item(
             &body,
@@ -365,7 +436,7 @@ pub(super) fn problems(sources: &[Source]) -> Vec<String> {
             && unconditional_item_start(&body, &tokens("use header_flags::POLICY_MASK;")).is_some()
     }) {
         problems.push(format!(
-            "{frame_path}:1: header adapters must use the verified origin sentinel and decode routing levels"
+            "{header_path}:1: header adapters must use the verified origin sentinel and decode routing levels"
         ));
     }
     let policy_path = "euhedral-core/src/flow_control/mod.rs";
@@ -410,10 +481,15 @@ pub(super) fn problems(sources: &[Source]) -> Vec<String> {
     if !source("euhedral-core/src/frames/mod.rs").is_some_and(|source| {
         let body = tokens(&source.text);
         ADAPTERS.iter().all(|(file, _)| {
-            let module = file.trim_end_matches(".rs");
-            unconditional_item_start(&body, &tokens(&format!("pub mod {module};"))).is_some()
+            if let Some(file) = file.strip_prefix("base/") {
+                has_base_mount(&source.text, &body, file.trim_end_matches(".rs"), true)
+            } else {
+                let module = file.trim_end_matches(".rs");
+                unconditional_item_start(&body, &tokens(&format!("pub mod {module};"))).is_some()
+            }
         })
-            && unconditional_private_module(&body, "mod batch;")
+            && has_base_mount(&source.text, &body, "dummy", true)
+            && has_base_mount(&source.text, &body, "batch", false)
             && unconditional_module_item(
                 &body,
                 "#[allow(clippy::disallowed_methods, reason = \"EXECUTOR-LIFECYCLE: batch Frame::execute helper for ArrayFrame and CollectionFrame\")] fn execute_all<'a>(frames: impl IntoIterator<Item = &'a mut FrameBox>) -> Result<(), FrameError> {",
@@ -444,20 +520,61 @@ fn native_frame_bindings_reject_missing_or_redirected_calls() {
     let (_, _, mut sources) = super::read_workspace();
     assert!(problems(&sources).is_empty(), "{:?}", problems(&sources));
     for (file, before, after) in [
+        ("mod.rs", "base/box_owner.rs", "base/alternate.rs"),
+        ("mod.rs", "base/benchmark.rs", "base/alternate.rs"),
         (
             "mod.rs",
+            "use header::randomized_hash;",
+            "use alternate::randomized_hash;",
+        ),
+        (
+            "mod.rs",
+            "pub(crate) use header::PlacementMark;",
+            "pub(crate) use alternate::PlacementMark;",
+        ),
+        (
+            "mod.rs",
+            "pub(crate) use error::RawExecResult;",
+            "pub(crate) use alternate::RawExecResult;",
+        ),
+        (
+            "mod.rs",
+            "pub use header::FrameHeader;",
+            "pub use alternate::FrameHeader;",
+        ),
+        (
+            "mod.rs",
+            "pub use error::{Failure, FrameError};",
+            "pub use alternate::{Failure, FrameError};",
+        ),
+        (
+            "base/header.rs",
+            "use super::{header_flags, header_values};",
+            "use super::{header_flags, alternate as header_values};",
+        ),
+        (
+            "base/error.rs",
+            "use super::{box_owner, ownership};",
+            "use super::{box_owner, alternate as ownership};",
+        ),
+        (
+            "base/header.rs",
             "hasher_api::mix_with_zero_check(seed)",
             "hasher_api::mix(seed)",
         ),
-        ("mod.rs", "mark.owner_policy.level(),", "policy.level(),"),
-        ("mod.rs", "origin(owner_cpu)", "origin(0)"),
         (
-            "box_owner.rs",
+            "base/header.rs",
+            "mark.owner_policy.level(),",
+            "policy.level(),",
+        ),
+        ("base/header.rs", "origin(owner_cpu)", "origin(0)"),
+        (
+            "base/box_owner.rs",
             "Box::into_raw(owner)",
             "Box::into_raw(Box::new(*owner))",
         ),
         (
-            "box_owner.rs",
+            "base/box_owner.rs",
             "Box::from_raw(pointer)",
             "Box::from_raw(pointer.add(1))",
         ),
@@ -488,12 +605,12 @@ fn native_frame_bindings_reject_missing_or_redirected_calls() {
             "drop(frame);",
         ),
         (
-            "mod.rs",
+            "base/error.rs",
             "ownership::drop_failure(self.0,",
             "ownership::drop_failure(Self::CANCELLED,",
         ),
         (
-            "mod.rs",
+            "base/error.rs",
             "ownership::decode_result(raw, Self::decode_error)",
             "ownership::decode_result(Self::OK, Self::decode_error)",
         ),
@@ -532,25 +649,29 @@ fn native_frame_bindings_reject_missing_or_redirected_calls() {
             "ownership::discard(frame);",
             "std::mem::forget(frame);",
         ),
-        ("ownership.rs", "    dispatch(owner)", "    panic!()"),
+        ("base/ownership.rs", "    dispatch(owner)", "    panic!()"),
         (
-            "ownership.rs",
+            "base/ownership.rs",
             "    let _ = value;",
             "    core::mem::forget(value);",
         ),
-        ("ownership.rs", "    let _ = error;", "    drop(error);"),
         (
-            "mod.rs",
+            "base/ownership.rs",
+            "    let _ = error;",
+            "    drop(error);",
+        ),
+        (
+            "base/header.rs",
             "header_values::sample_liveness(self.kill_switch.as_deref())",
             "header_values::sample_liveness(None)",
         ),
         (
-            "mod.rs",
+            "base/header.rs",
             "Arc::new(header_values::new_stopped_switch())",
             "Arc::new(AtomicBool::new(true))",
         ),
         (
-            "mod.rs",
+            "base/header.rs",
             "header_values::stop_shared(self.kill_switch.as_deref());",
             "header_values::stop_shared(None);",
         ),
@@ -560,12 +681,12 @@ fn native_frame_bindings_reject_missing_or_redirected_calls() {
             "draw_seed(&replace_seeds, span)",
         ),
         (
-            "header_values.rs",
+            "base/header_values.rs",
             "load_bool(switch, Ordering::Acquire)",
             "load_bool(switch, Ordering::Relaxed)",
         ),
         (
-            "header_values.rs",
+            "base/header_values.rs",
             "store_bool(switch, true, Ordering::Release)",
             "store_bool(switch, false, Ordering::Relaxed)",
         ),
@@ -596,17 +717,17 @@ fn native_frame_bindings_reject_missing_or_redirected_calls() {
         ("pipeline.rs", "report(", "discard("),
         ("step.rs", "retire(", "drop("),
         (
-            "batch.rs",
+            "base/batch.rs",
             "let next = self.iter.next();",
             "self.iter.next(); let next = self.iter.next();",
         ),
         (
-            "batch.rs",
+            "base/batch.rs",
             "let result = (self.step)(frame);",
             "(self.step)(frame); let result = (self.step)(frame);",
         ),
         (
-            "batch.rs",
+            "base/batch.rs",
             "let next = self.iter.next();",
             "let next = None;",
         ),
@@ -621,7 +742,7 @@ fn native_frame_bindings_reject_missing_or_redirected_calls() {
         let saved = std::mem::replace(&mut target.text, altered);
         let issues = if matches!(
             file,
-            "ownership.rs" | "header_values.rs" | "pipeline/routing.rs"
+            "base/ownership.rs" | "base/header_values.rs" | "pipeline/routing.rs"
         ) {
             let altered = sources.iter().find(|source| source.path == path).unwrap();
             !super::rules::cleanup_effect_problems(&path, &tokens(&altered.text)).is_empty()
@@ -635,6 +756,25 @@ fn native_frame_bindings_reject_missing_or_redirected_calls() {
             .unwrap()
             .text = saved;
     }
+}
+
+#[test]
+fn failure_recovery_preserves_the_owned_value() {
+    let (_, _, mut sources) = super::read_workspace();
+    let path = "euhedral-core/src/frames/base/ownership.rs";
+    let source = sources
+        .iter_mut()
+        .find(|source| source.path == path)
+        .unwrap();
+    let guarantee = "ensures *owner == custody.value(),";
+    assert_eq!(source.text.matches(guarantee).count(), 1);
+    source.text = source.text.replace(guarantee, "ensures true,");
+    assert!(problems(&sources).iter().any(|problem| {
+        problem
+            == &format!(
+                "{path}:1: failure recovery must consume the exact live allocation permission"
+            )
+    }));
 }
 
 #[test]
@@ -669,13 +809,13 @@ fn header_inputs_reject_divergent_sentinels_and_policy_levels() {
     let (_, _, mut sources) = super::read_workspace();
     for (path, before, after, diagnostic) in [
         (
-            "euhedral-core/src/frames/mod.rs",
+            "euhedral-core/src/frames/base/header.rs",
             "const NO_CPU: u16 = header_values::NO_CPU;",
             "const NO_CPU: u16 = u16::MAX - 1;",
             "verified origin sentinel",
         ),
         (
-            "euhedral-core/src/frames/mod.rs",
+            "euhedral-core/src/frames/base/header.rs",
             "1 => RoutingPolicy::SocketLocal,",
             "1 => RoutingPolicy::CacheLocal,",
             "decode routing levels",
@@ -710,13 +850,13 @@ fn frame_ordering_rejects_redirected_bindings_and_private_exports() {
     assert!(problems(&sources).is_empty(), "{:?}", problems(&sources));
     for (path, before, after, diagnostic) in [
         (
-            "euhedral-core/src/frames/header_values.rs",
+            "euhedral-core/src/frames/base/header_values.rs",
             "std_bool::{AtomicBool, load_bool, new_bool, store_bool}",
             "std_bool::{AtomicBool, other_load as load_bool, new_bool, store_bool}",
             "native and proof atomic bindings",
         ),
         (
-            "euhedral-core/src/frames/header_values.rs",
+            "euhedral-core/src/frames/base/header_values.rs",
             "_VERUS_VERIFIED_load_bool,",
             "_VERUS_VERIFIED_other_load as _VERUS_VERIFIED_load_bool,",
             "native and proof atomic bindings",

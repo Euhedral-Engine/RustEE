@@ -40,7 +40,7 @@ QUEUE_PROBE_SOURCES = {
     (f"{QUEUE_CHUNK}/tagged_payload.rs", "ReadableValue"): f"{QUEUE_CHUNK}/tagged_payload/drop.rs",
 }
 
-FRAME_BOX_OWNER = ("euhedral-core/src/frames/box_owner.rs", "BoxOwner")
+FRAME_BOX_OWNER = ("euhedral-core/src/frames/base/box_owner.rs", "BoxOwner")
 
 CORE_STORAGE_PROBE = "euhedral-data-structures/src/queues/mod.rs"
 CORE_STORAGE_TYPES = {
