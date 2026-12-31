@@ -348,7 +348,8 @@ so the caller can keep driving it. A refused `adopt_tcp` returns the client stre
 Call `handle.detach(policy)` to stop intake and drain or cancel connections under
 `StopPolicy` while keeping the bound TCP and UDP sockets. Continue driving a
 manual server or keep the source lattice running until `completion.try_take()`
-returns the sockets. The sockets can then start a new caller-driven server with
+returns the sockets. If `completion.is_failed()` becomes true, the server closed
+before it could return all bound sockets. The sockets can then start a new caller-driven server with
 `serve_manual_with_sockets`, using a configuration without bind addresses. On
 Linux and Android, `into_std` returns the standard-library sockets. If startup
 refuses a pre-bound listener or detached sockets, it returns them with the error.
