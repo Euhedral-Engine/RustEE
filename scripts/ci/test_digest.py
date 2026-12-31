@@ -9,6 +9,7 @@ from unittest.mock import Mock, patch
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from action_graph import ActionGraph, SourceInputs
 from catalog import NORMAL_TESTS, inventory
+from proof_digest import proof_inventory
 from digest import compute, gpu_identity, main, metadata, test_settings
 
 
@@ -211,6 +212,45 @@ class DigestTests(unittest.TestCase):
         for name in (linux, miri):
             self.assertNotEqual(before[name], metadata(self.workspace, rows[name], "image", None))
         self.assertEqual(before[windows], metadata(self.workspace, rows[windows], "image", None))
+
+    def test_verus_roots_run_in_the_staged_workspace_and_fail_safe(self):
+        bazel = Mock()
+        image = "test@sha256:" + "a" * 64
+        for row in proof_inventory().values():
+            for name in (*row["harness"], ".bazelversion"):
+                path = self.workspace / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.touch()
+        rows = proof_inventory()
+        with patch("digest.proof_digests", return_value={}) as staged:
+            self.assertEqual({}, compute(self.workspace, bazel, rows, image))
+        sent = staged.call_args.args[2]
+        self.assertEqual({name: roots for name, (roots, _) in sent.items()}, {
+            "verus/euhedral-weak-memory": ["//:weak"],
+            "verus/euhedral-data-structures": ["//:structures"],
+            "verus/euhedral-core": ["//:core"],
+        })
+        self.assertIn("scripts/verus/probes.py", sent["verus/euhedral-weak-memory"][1]["harness"])
+        self.assertNotIn("scripts/verus/probes.py", sent["verus/euhedral-core"][1]["harness"])
+        bazel.graph.assert_not_called()
+
+    def test_probe_driver_mode_changes_weak_proof_execution_identity(self):
+        from proof_digest import PROBE_DRIVER, proof_inventory
+
+        rows = proof_inventory()
+        weak = rows["verus/euhedral-weak-memory"]
+        core = rows["verus/euhedral-core"]
+        for name in (*weak["harness"], ".bazelversion"):
+            path = self.workspace / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("unchanged input")
+        driver = self.workspace / PROBE_DRIVER
+        driver.chmod(0o644)
+        before = metadata(self.workspace, weak, "image", None)
+        core_before = metadata(self.workspace, core, "image", None)
+        driver.chmod(0o755)
+        self.assertNotEqual(before, metadata(self.workspace, weak, "image", None))
+        self.assertEqual(core_before, metadata(self.workspace, core, "image", None))
 
     def test_sizing_changes_do_not_change_execution_identity(self):
         (self.workspace / ".bazelrc").touch()

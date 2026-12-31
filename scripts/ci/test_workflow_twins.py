@@ -133,10 +133,6 @@ def shared(doc, job):
         for s in steps(doc, job)
         if "uses" not in s and not forge_only(s)
     ]
-    if doc is GITEA and job == "miri":
-        for step in result:
-            if step.get("name") == "Run the Miri shard" and step.get("if") == "steps.carried.outputs.skip != 'true'":
-                step.pop("if")
     return result
 
 
@@ -218,7 +214,7 @@ class Twins(unittest.TestCase):
             self.assertIn(job, GITHUB["jobs"])
 
     def test_the_jobs_that_exist_in_one_file_only(self):
-        self.assertEqual(set(GITEA["jobs"]) - set(GITHUB["jobs"]), {"workflows", "check-repo", "device-bazel", "windows-bazel", "digest", "pick", "attest"})
+        self.assertEqual(set(GITEA["jobs"]) - set(GITHUB["jobs"]), {"workflows", "check-repo", "device-bazel", "device-digest", "windows-bazel", "digest", "pick", "attest"})
         self.assertEqual(set(GITHUB["jobs"]) - set(GITEA["jobs"]), {"bazel-windows"})
 
     def test_a_forge_only_step_is_in_its_own_forge(self):
@@ -234,7 +230,8 @@ class Twins(unittest.TestCase):
             self.assertNotIn(banned, text)
 
     def test_the_changes_outputs_are_the_same_set_and_every_use_is_declared(self):
-        self.assertEqual(set(GITEA["jobs"]["changes"]["outputs"]), set(GITHUB["jobs"]["changes"]["outputs"]))
+        self.assertEqual(set(GITEA["jobs"]["changes"]["outputs"]) - {"verified_merge"},
+                         set(GITHUB["jobs"]["changes"]["outputs"]))
         for doc in (GITEA, GITHUB):
             declared = set(doc["jobs"]["changes"]["outputs"])
             used = set(CHANGES_OUTPUT.findall(json.dumps(doc["jobs"])))
@@ -257,7 +254,7 @@ class Twins(unittest.TestCase):
     def test_the_script_tests_run_in_both_files(self):
         for doc in (GITEA, GITHUB):
             text = "\n".join(runs(doc, "changes"))
-            for test in ["test_select_checks", "test_digest", "test_pick", "test_layering", "test_miri_build", "test_workflow_twins", "test_changelog_index",
+            for test in ["test_select_checks", "test_digest", "test_pick", "test_native_identity", "test_windows_picker", "test_layering", "test_miri_build", "test_workflow_twins", "test_changelog_index",
                          "test_check_vendored_module", "test_publish_wiki", "test_merge_push"]:
                 self.assertIn(f"scripts/ci/{test}.py", text)
             for removed in ("test_device_check", "test_device_binaries"):
@@ -294,7 +291,8 @@ class Twins(unittest.TestCase):
         for doc in (GITEA, GITHUB):
             miri = doc["jobs"]["miri"]
             self.assertEqual(miri["strategy"], {
-                "matrix": "${{ fromJSON(needs.changes.outputs.miri_matrix) }}",
+                "matrix": ("${{ fromJSON(needs.pick.outputs.miri_matrix || needs.changes.outputs.miri_matrix) }}"
+                           if doc is GITEA else "${{ fromJSON(needs.changes.outputs.miri_matrix) }}"),
             })
             self.assertIn("needs.changes.outputs.miri == 'true'", miri["if"])
             self.assertEqual(miri["needs"], ["changes", "pick"] if doc is GITEA else "changes")
@@ -303,10 +301,8 @@ class Twins(unittest.TestCase):
             run = step(doc, "miri", "Run the Miri shard")
             self.assertEqual(run["env"]["MIRI_ROW"], "${{ toJSON(matrix) }}")
             if doc is GITEA:
-                check = step(doc, "miri", "Check for a carried Miri pass (gitea)")
-                self.assertEqual(check["env"]["BAZEL_SELECTION"], "${{ needs.pick.outputs.selection }}")
-                self.assertTrue(check["run"].endswith(" --check-carried"))
-                self.assertEqual(run["if"], "steps.carried.outputs.skip != 'true'")
+                self.assertIn("needs.pick.outputs.miri_run != 'false'", miri["if"])
+            self.assertNotIn("if", run)
             self.assertIn('runpy.run_path("scripts/ci/run_miri_shard.py"', run["run"])
             self.assertNotIn("${{", run["run"])
             self.assertNotIn("artifact", json.dumps(miri))
@@ -326,7 +322,10 @@ class Gitea(unittest.TestCase):
             job = GITEA["jobs"][name]
             self.assertEqual(job["needs"], ["changes", "pick"])
             self.assertIn("!cancelled()", job["if"])
-            self.assertNotIn("needs.pick.", job["if"])
+            if name == "bazel":
+                self.assertNotIn("needs.pick.", job["if"])
+            else:
+                self.assertIn("needs.pick.outputs.release_run != 'false'", job["if"])
             self.assertEqual(job["env"]["BAZEL_SELECTION"], "${{ needs.pick.outputs.selection }}")
             self.assertIn(name, GITEA["jobs"]["ci-ok"]["needs"])
         self.assertEqual(GITEA["jobs"]["digest"]["env"]["FORGE_NO_CANCEL_ON_FAILURE"], "true")
@@ -358,7 +357,7 @@ class Gitea(unittest.TestCase):
                 continue
             last = body["steps"][-1]
             self.assertEqual(last["name"], CANCEL_STEP[0], job)
-            self.assertEqual(last.get("if"), "failure()", job)
+            self.assertEqual(last.get("if"), "failure() && (github.event_name != 'push' || github.ref != 'refs/heads/main')", job)
             self.assertEqual(last["env"]["GITEA_TOKEN"], "${{ github.token }}", job)
             self.assertEqual(last["env"]["RUN_URL"], url, job)
             self.assertRegex(last["run"], r'curl -fsS --max-time 30 -X POST -H "Authorization: token \$GITEA_TOKEN" "\$RUN_URL/cancel"\s*$', job)
@@ -381,6 +380,7 @@ class Gitea(unittest.TestCase):
         keys = {
             "changes": {"runs-on", "defaults", "env", "outputs", "steps"},
             "digest": {"if", "runs-on", "defaults", "env", "outputs", "steps"},
+            "device-digest": {"if", "runs-on", "defaults", "env", "outputs", "steps"},
             "pick": {"needs", "if", "runs-on", "permissions", "defaults", "env", "outputs", "steps"},
             "attest": {"needs", "if", "runs-on", "defaults", "env", "steps"},
             "workflows": {"if", "runs-on", "env", "steps"},
@@ -388,10 +388,10 @@ class Gitea(unittest.TestCase):
             "check-repo": {"needs", "if", "runs-on", "defaults", "env", "steps"},
             "bazel": {"needs", "if", "runs-on", "defaults", "env", "outputs", "steps"},
             "bazel-release": {"needs", "if", "runs-on", "defaults", "env", "outputs", "steps"},
-            "device-bazel": {"needs", "if", "runs-on", "defaults", "env", "steps"},
+            "device-bazel": {"needs", "if", "runs-on", "defaults", "env", "outputs", "steps"},
             "miri": {"name", "needs", "if", "strategy", "runs-on", "defaults", "env", "steps"},
             "verus": {"name", "needs", "if", "strategy", "runs-on", "defaults", "env", "steps"},
-            "windows-bazel": {"needs", "if", "runs-on", "defaults", "steps"},
+            "windows-bazel": {"needs", "if", "runs-on", "defaults", "env", "outputs", "steps"},
             "ci-ok": {"needs", "if", "runs-on", "env", "steps"},
         }
         display_names = set(GITEA["jobs"]) - {"ci-ok"}
@@ -403,14 +403,15 @@ class Gitea(unittest.TestCase):
             "cargo-checks": ANY_OR_LINT,
             "check-repo": "needs.changes.outputs.any == 'true'",
             "bazel": f"!cancelled() && needs.changes.result == 'success' && ({ANY_OR_LINT})",
-            "bazel-release": f"!cancelled() && needs.changes.result == 'success' && ({BAZEL_RELEASE_IF})",
+            "bazel-release": f"!cancelled() && needs.changes.result == 'success' && ({BAZEL_RELEASE_IF}) && needs.pick.outputs.release_run != 'false'",
             "digest": "github.event_name != 'workflow_dispatch'",
-            "pick": "!cancelled() && needs.digest.result == 'success'",
+            "device-digest": "github.event_name != 'workflow_dispatch'",
+            "pick": "!cancelled() && needs.changes.result == 'success' && needs.digest.result == 'success'",
             "attest": "!cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.pick.outputs.selection != ''",
-            "device-bazel": "needs.changes.outputs.euhedral_memory == 'true' || needs.changes.outputs.euhedral_gpu == 'true' || needs.changes.outputs.euhedral_media == 'true'",
-            "miri": "!cancelled() && needs.changes.result == 'success' && needs.changes.outputs.miri == 'true'",
-            "verus": "needs.changes.outputs.proofs == 'true'",
-            "windows-bazel": ANY_OR_LINT,
+            "device-bazel": "!cancelled() && needs.changes.result == 'success' && needs.changes.outputs.verified_merge != 'true' && needs.pick.outputs.device_run != 'false'",
+            "miri": "!cancelled() && needs.changes.result == 'success' && needs.changes.outputs.miri == 'true' && needs.pick.outputs.miri_run != 'false'",
+            "verus": "!cancelled() && needs.changes.result == 'success' && needs.changes.outputs.proofs == 'true' && needs.pick.outputs.verus_run != 'false'",
+            "windows-bazel": "!cancelled() && needs.changes.outputs.verified_merge != 'true'",
             "ci-ok": "always()",
         }
         self.assertEqual({j: b["if"] for j, b in GITEA["jobs"].items() if "if" in b}, conditions)
@@ -436,6 +437,8 @@ class Gitea(unittest.TestCase):
         for name, value in GITEA["jobs"]["changes"]["outputs"].items():
             if name == "proofs":
                 self.assertEqual(value, "${{ steps.merge.outputs.euhedral_core || steps.affected.outputs.euhedral_core }}")
+            elif name == "verified_merge":
+                self.assertEqual(value, "${{ steps.merge.outputs.skip }}")
             else:
                 self.assertEqual(value, f"${{{{ steps.merge.outputs.{name} || steps.affected.outputs.{name} }}}}")
         self.assertNotIn("steps.merge", json.dumps(GITHUB["jobs"]["changes"]))
@@ -452,7 +455,7 @@ class Gitea(unittest.TestCase):
     def test_a_change_that_affects_nothing_still_passes(self):
         # Every job but the first and the gate is gated on what `changes` found (or is the workflow lint).
         for job, body in GITEA["jobs"].items():
-            if job in ("changes", "ci-ok", "digest", "pick", "attest"):
+            if job in ("changes", "ci-ok", "digest", "device-digest", "pick", "attest"):
                 continue
             if job == "workflows":
                 self.assertEqual(body["if"], "github.event_name == 'pull_request'")
@@ -461,7 +464,7 @@ class Gitea(unittest.TestCase):
                 self.assertIn("changes", body["needs"], job)
         ok = GITEA["jobs"]["ci-ok"]
         self.assertEqual(ok["if"], "always()")
-        self.assertEqual(set(ok["needs"]), set(GITEA["jobs"]) - {"ci-ok", "digest", "pick", "attest"})
+        self.assertEqual(set(ok["needs"]), set(GITEA["jobs"]) - {"ci-ok", "digest", "device-digest", "pick", "attest"})
 
     def test_ci_ok_fails_on_failure_or_cancelled_only(self):
         step = steps(GITEA, "ci-ok")[0]
@@ -540,13 +543,16 @@ class Gitea(unittest.TestCase):
         self.assertNotIn("device", GITEA["jobs"])
         device = GITEA["jobs"]["device-bazel"]
         self.assertEqual(device["runs-on"], "arbiter-gpu-bazel")
-        self.assertEqual(device["needs"], ["changes"])
+        self.assertEqual(device["needs"], ["changes", "pick", "device-digest"])
         self.assertEqual(device["env"]["ARBITER_ARGS"], "--threads 8 --mem 8G --gpu shared:4")
         self.assertEqual(device["env"]["ARBITER_EST"], "600")
         self.assertEqual(device["env"]["EUHEDRAL_NVRTC_DIR"], "${{ vars.EUHEDRAL_NVRTC_DIR }}")
-        self.assertEqual(device["env"]["MEMORY"], "${{ needs.changes.outputs.euhedral_memory }}")
-        self.assertEqual(device["env"]["GPU"], "${{ needs.changes.outputs.euhedral_gpu }}")
-        self.assertEqual(device["env"]["MEDIA"], "${{ needs.changes.outputs.euhedral_media }}")
+        analysis = GITEA["jobs"]["device-digest"]
+        self.assertEqual(analysis["runs-on"], "arbiter-gpu-bazel")
+        self.assertEqual(analysis["env"]["FORGE_NO_CANCEL_ON_FAILURE"], "true")
+        self.assertNotIn("permissions", analysis)
+        self.assertIsNone(FORGE_TOKEN.search(json.dumps(analysis)))
+        self.assertIn("needs.device-digest.outputs.identity", device["env"]["DEVICE_IDENTITY"])
         self.assertNotIn("device", GITHUB["jobs"])
         self.assertNotIn("device-bazel", GITHUB["jobs"])
         # Runs on arbiter-gpu-bazel with no token, no secret, no actions, and no Cargo/mise/rustup.
@@ -564,6 +570,7 @@ class Gitea(unittest.TestCase):
                 "Copy the runner's checkout (gitea)",
                 "Set the NVRTC library path (gitea)",
                 "Run GPU device tests (gitea)",
+                "Report device target results (gitea)",
                 "Stop the Bazel server (gitea)",
             ],
         )
@@ -573,12 +580,11 @@ class Gitea(unittest.TestCase):
         self.assertIn('echo "EUHEDRAL_NVRTC=$EUHEDRAL_NVRTC_DIR/libnvrtc.so.13" >> "$GITHUB_ENV"', nvrtc)
         self.assertIn('echo "LD_LIBRARY_PATH=$EUHEDRAL_NVRTC_DIR${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" >> "$GITHUB_ENV"', nvrtc)
         dev_run = device["steps"][2]["run"]
-        self.assertIn('if [ "$MEMORY" = true ]; then targets+=(//euhedral-memory/...); fi', dev_run)
-        self.assertIn('if [ "$GPU" = true ]; then targets+=(//euhedral-gpu/...); fi', dev_run)
-        self.assertIn('if [ "$MEDIA" = true ]; then targets+=(//euhedral-media/...); fi', dev_run)
-        self.assertIn('test "${#targets[@]}" -gt 0 ||', dev_run)
-        self.assertIn('bazel test "${targets[@]}" --config=ci --config=gpu --local_test_jobs=1', dev_run)
-        self.assertEqual(device["steps"][3], {"name": "Stop the Bazel server (gitea)", "if": "always()", "run": "bazel shutdown"})
+        self.assertIn('[ "$current" = "$DEVICE_IDENTITY" ]', dev_run)
+        self.assertIn('unset BAZEL_SELECTION', dev_run)
+        self.assertIn('run_selected.py device test //euhedral-memory/... //euhedral-gpu/... //euhedral-media/...', dev_run)
+        self.assertIn('--config=ci --config=gpu --local_test_jobs=1', dev_run)
+        self.assertEqual(device["steps"][-1], {"name": "Stop the Bazel server (gitea)", "if": "always()", "run": "bazel shutdown"})
         # `.bazelrc` enforces that skips fail closed under `--config=gpu`.
         with open(os.path.join(ROOT, ".bazelrc")) as f:
             bazelrc = f.read()
@@ -591,10 +597,10 @@ class Gitea(unittest.TestCase):
         self.assertIn("build:gpu --test_env=VK_DRIVER_FILES", bazelrc)
         self.assertIn("build:gpu --test_arg=--test-threads=1", bazelrc)
 
-    def test_no_device_crate_no_device_job(self):
+    def test_device_job_uses_verified_merge_and_complete_digest_coverage(self):
         condition = GITEA["jobs"]["device-bazel"]["if"]
-        self.assertEqual(sorted(CHANGES_OUTPUT.findall(condition)), ["euhedral_gpu", "euhedral_media", "euhedral_memory"])
-        self.assertNotIn("&&", condition)
+        self.assertEqual(CHANGES_OUTPUT.findall(condition), ["verified_merge"])
+        self.assertIn("needs.pick.outputs.device_run != 'false'", condition)
 
     def test_every_docker_job_asks_for_what_it_uses(self):
         for job, body in local_jobs(GITEA).items():
@@ -618,7 +624,7 @@ class Gitea(unittest.TestCase):
         expected = {
             "changes": "arbiter-docker", "workflows": "arbiter-docker", "ci-ok": "arbiter-docker",
             "cargo-checks": "arbiter-docker",
-            "miri": "arbiter-docker-bazel",
+            "miri": "arbiter-docker-bazel", "device-digest": "arbiter-gpu-bazel",
             "verus": "arbiter-docker-bazel", "device-bazel": "arbiter-gpu-bazel",
             "check-repo": "arbiter-docker", "bazel": "arbiter-docker-bazel",
             "bazel-release": "arbiter-docker-bazel",
@@ -651,18 +657,24 @@ class Gitea(unittest.TestCase):
             self.assertIn("runs-on", body, job)
 
     def test_verus_jobs_display_the_crate_for_each_proof_root(self):
+        expected = {"include": [
+            {"root": "weak", "crate": "euhedral-weak-memory"},
+            {"root": "structures", "crate": "euhedral-data-structures"},
+            {"root": "core", "crate": "euhedral-core"},
+        ]}
         for doc in (GITEA, GITHUB):
             job = doc["jobs"]["verus"]
             self.assertEqual(job.get("name"), "verus (${{ matrix.crate }})")
-            self.assertEqual(job["strategy"], {"matrix": {"include": [
-                {"root": "weak", "crate": "euhedral-weak-memory"},
-                {"root": "structures", "crate": "euhedral-data-structures"},
-                {"root": "core", "crate": "euhedral-core"},
-            ]}})
+            matrix = job["strategy"]["matrix"]
+            if doc is GITEA:
+                prefix = "${{ fromJSON(needs.pick.outputs.verus_matrix || '"
+                self.assertTrue(matrix.startswith(prefix))
+                matrix = json.loads(matrix.removeprefix(prefix).removesuffix("') }}"))
+            self.assertEqual(matrix, expected)
 
     def test_a_failed_proof_fails_the_run(self):
         for doc in (GITEA, GITHUB):
-            self.assertEqual(doc["jobs"]["verus"]["if"], "needs.changes.outputs.proofs == 'true'")
+            self.assertIn("needs.changes.outputs.proofs == 'true'", doc["jobs"]["verus"]["if"])
             self.assertIn("steps.affected.outputs.euhedral_core", doc["jobs"]["changes"]["outputs"]["proofs"])
             commands = [step.get("run") for step in steps(doc, "verus")]
             self.assertIn('/usr/bin/python3 -I scripts/verus/measure_step.py release /usr/bin/bash scripts/verus/release.sh "$PROOF_ROOT"',
@@ -672,13 +684,24 @@ class Gitea(unittest.TestCase):
                 '/usr/bin/python3 -I scripts/verus/post_checks.py "$RUNNER_TEMP/verus-out/vir" "$PROOF_ROOT"', commands)
             self.assertIn("verus", doc["jobs"]["ci-ok"]["needs"])
             for check in ("release.sh", "post_checks.py"):
-                step, = [step for step in steps(doc, "verus") if check in step.get("run", "")]
-                self.assertNotIn("if", step)
-                self.assertEqual(step["env"], {"PROOF_ROOT": "${{ matrix.root }}"})
-            objective, = [s for s in steps(doc, "verus") if "objective_audit.py" in s.get("run", "")]
-            self.assertEqual(objective["if"], "matrix.root == 'weak'")
-        self.assertEqual(steps(GITEA, "verus")[0]["run"], "cp -a /checkout/. .")
+                proof_step, = [step for step in steps(doc, "verus") if check in step.get("run", "")]
+                self.assertNotIn("if", proof_step)
+                self.assertEqual(proof_step["env"], {"PROOF_ROOT": "${{ matrix.root }}"})
+            workspace = step(doc, "cargo-checks", "Audit the proof workspace")
+            self.assertIn("vir_trust.py --check-inventory", workspace["run"])
+            self.assertIn("cargo metadata --locked", workspace["run"])
+            self.assertIn("objective_audit.py", workspace["run"])
+            self.assertNotIn("if", workspace)
+        self.assertEqual(step(GITEA, "verus", "Copy the runner's checkout (gitea)")["run"], "cp -a /checkout/. .")
         self.assertFalse(any("uses" in step for step in steps(GITEA, "verus")))
+
+    def test_carried_verus_rows_are_removed_before_runner_allocation(self):
+        job = GITEA["jobs"]["verus"]
+        self.assertEqual(job["needs"], ["changes", "pick"])
+        self.assertIn("needs.pick.outputs.verus_run != 'false'", job["if"])
+        self.assertIn("needs.pick.outputs.verus_matrix || ", job["strategy"]["matrix"])
+        self.assertEqual(job["env"]["ARBITER_ARGS"], "--threads 8 --mem 32G")
+        self.assertEqual(job["env"]["FORGE_NO_CANCEL_ON_FAILURE"], "true")
 
     def test_only_release_inputs_and_mounted_proof_clients_invalidate_structure_proofs(self):
         pack = os.path.join(ROOT, "scripts/verus/pack_inputs.sh")
@@ -937,13 +960,27 @@ class Gitea(unittest.TestCase):
         self.assertEqual(steps(GITHUB, "bazel-windows")[0], CHECKOUT)
         self.assertIn("bazel-windows", GITHUB["jobs"]["ci-ok"]["needs"])
 
-    def test_the_windows_bazel_job_runs_the_github_jobs_steps(self):
-        # The same checkout and commands as GitHub's `bazel-windows`: only the `(github)` steps change their suffix.
-        def renamed(s):
-            return {**s, "name": s["name"].replace("(github)", "(gitea)")} if "name" in s else s
-
-        self.assertEqual(steps(GITEA, "windows-bazel"), [renamed(s) for s in steps(GITHUB, "bazel-windows")])
-        self.assertNotIn("env", GITEA["jobs"]["windows-bazel"])
+    def test_windows_uses_same_vm_analysis_and_preserves_every_existing_suite(self):
+        job = GITEA["jobs"]["windows-bazel"]
+        self.assertEqual(job["needs"], ["changes", "pick"])
+        self.assertIn("needs.changes.outputs.verified_merge != 'true'", job["if"])
+        analyze = step(GITEA, "windows-bazel", "Analyze Windows Bazel targets")
+        self.assertEqual(analyze["env"], {"WINDOWS_HISTORY": "${{ needs.pick.outputs.windows_history }}"})
+        self.assertIn("FORGE_WINDOWS_IMAGE", analyze["run"])
+        self.assertNotIn("TOKEN", json.dumps(analyze))
+        for name, selector in (
+            ("Run Clippy on Windows", "windows-clippy build"),
+            ("Run Bazel tests on Windows", "windows-tests test"),
+            ("Report Windows IoRing capabilities", "windows-ioring test"),
+            ("CUDA unit tests (euhedral-memory)", "windows-cuda test"),
+            ("CUDA unit tests (euhedral-gpu)", "windows-cuda test"),
+            ("CUDA unit tests (euhedral-media)", "windows-cuda test"),
+        ):
+            command = step(GITEA, "windows-bazel", name)
+            self.assertIn(f"run_windows_selected.sh {selector}", command["run"])
+            self.assertNotIn("if", command)
+        self.assertEqual(job["env"]["FORGE_NO_CANCEL_ON_FAILURE"], "true")
+        self.assertIn("windows-bazel", GITEA["jobs"]["attest"]["needs"])
 
     def test_the_windows_path_flags_are_in_bazelrc(self):
         # The Windows job's only machine-layer line is the output base; the rest of the path budget is the repository's.
@@ -999,8 +1036,12 @@ class Gitea(unittest.TestCase):
             linux_clippy = step(doc, "bazel", "Run Clippy with Bazel")
             self.assertEqual(linux_clippy["run"], BAZEL_CLIPPY_RUN)
             win_clippy = step(doc, win_job, "Run Clippy on Windows")
-            self.assertEqual(win_clippy["run"], BAZEL_WINDOWS_CLIPPY_RUN)
-            self.assertEqual(win_clippy["env"]["MSYS_NO_PATHCONV"], "1")
+            if doc is GITHUB:
+                self.assertEqual(win_clippy["run"], BAZEL_WINDOWS_CLIPPY_RUN)
+                self.assertEqual(win_clippy["env"]["MSYS_NO_PATHCONV"], "1")
+            else:
+                self.assertIn("run_windows_selected.sh windows-clippy build", win_clippy["run"])
+                self.assertEqual(doc["jobs"][win_job]["env"]["MSYS_NO_PATHCONV"], "1")
 
     def test_the_changes_job_starts_no_action_and_no_tool_by_a_relative_name(self):
         # An action starts `node` by name, and the default shell is `bash` by name, from a PATH earlier jobs can write.
@@ -1127,7 +1168,7 @@ class Gitea(unittest.TestCase):
             for line in run.splitlines():
                 if line.lstrip().startswith("#"):
                     continue
-                for found in re.finditer(r"(\S*)python3(\S*)\s*(\S*)", line):
+                for found in re.finditer(r"([^\s(]*)python3(\S*)\s*(\S*)", line):
                     seen += 1
                     self.assertEqual(found.groups(), ("/usr/bin/", "", "-I"), f"{path}: {line}")
         self.assertGreaterEqual(seen, 20)

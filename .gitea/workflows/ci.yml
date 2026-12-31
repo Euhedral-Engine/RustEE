@@ -58,6 +58,7 @@ jobs:
       ARBITER_ARGS: "--threads 2 --mem 2G"
       ARBITER_EST: "120"
     outputs:
+      verified_merge: ${{ steps.merge.outputs.skip }}
       # A skipped merge push publishes what a change that affects nothing does (the `merge` step writes it).
       any: ${{ steps.merge.outputs.any || steps.affected.outputs.any }}
       everything: ${{ steps.merge.outputs.everything || steps.affected.outputs.everything }}
@@ -177,6 +178,8 @@ jobs:
           /usr/bin/python3 -I scripts/ci/test_select_checks.py
           /usr/bin/python3 -I scripts/ci/test_digest.py
           /usr/bin/python3 -I scripts/ci/test_pick.py
+          /usr/bin/python3 -I scripts/ci/test_native_identity.py
+          /usr/bin/python3 -I scripts/ci/test_windows_picker.py
           /usr/bin/python3 -I scripts/ci/test_layering.py
           /usr/bin/python3 -I scripts/ci/test_miri_build.py
           /usr/bin/python3 -I scripts/ci/test_workflow_twins.py
@@ -267,8 +270,8 @@ jobs:
 
   pick:
     name: Pick Bazel targets (gitea)
-    needs: [digest, device-digest]
-    if: "!cancelled() && needs.digest.result == 'success'"
+    needs: [changes, digest, device-digest]
+    if: "!cancelled() && needs.changes.result == 'success' && needs.digest.result == 'success'"
     runs-on: arbiter-docker
     permissions:
       contents: read
@@ -283,6 +286,13 @@ jobs:
       FORGE_NO_CANCEL_ON_FAILURE: "true"
     outputs:
       selection: ${{ steps.pick.outputs.selection }}
+      miri_matrix: ${{ steps.pick.outputs.miri_matrix }}
+      miri_run: ${{ steps.pick.outputs.miri_run }}
+      verus_matrix: ${{ steps.pick.outputs.verus_matrix }}
+      verus_run: ${{ steps.pick.outputs.verus_run }}
+      release_run: ${{ steps.pick.outputs.release_run }}
+      device_run: ${{ steps.pick.outputs.device_run }}
+      windows_history: ${{ steps.pick.outputs.windows_history }}
       groups: ${{ steps.pick.outputs.groups }}
       digests: ${{ steps.pick.outputs.digests }}
     steps:
@@ -318,6 +328,7 @@ jobs:
           DIGESTS: ${{ needs.digest.outputs.digests }}
           DEVICE_DIGESTS: ${{ needs.device-digest.result == 'success' && needs.device-digest.outputs.digests || '' }}
           CATALOG: ${{ needs.digest.outputs.catalog }}
+          MIRI_MATRIX: ${{ needs.changes.outputs.miri_matrix }}
         run: |
           if [ "$EVENT" = pull_request ]; then
             trusted=$(mktemp -d)
@@ -395,6 +406,12 @@ jobs:
 
       - name: Check workspace layering, toolchain, locks and Verus trust
         run: /usr/bin/bash scripts/ci/workspace_checks.sh
+
+      - name: Audit the proof workspace
+        run: |
+          /usr/bin/python3 -I scripts/verus/vir_trust.py --check-inventory
+          cargo metadata --locked --format-version 1 --filter-platform x86_64-unknown-linux-gnu >/dev/null
+          /usr/bin/python3 -I scripts/verus/measure_step.py objective /usr/bin/python3 -I scripts/verus/objective_audit.py
 
       - name: Add the Android target (gitea)
         if: needs.changes.outputs.euhedral_net == 'true' || contains(format(' {0} ', needs.changes.outputs.lint_crates), ' euhedral-net ')
@@ -480,8 +497,8 @@ jobs:
   # with no token or secret.
   device-bazel:
     name: GPU device tests
-    needs: [pick, device-digest]
-    if: "!cancelled()"
+    needs: [changes, pick, device-digest]
+    if: "!cancelled() && needs.changes.result == 'success' && needs.changes.outputs.verified_merge != 'true' && needs.pick.outputs.device_run != 'false'"
     runs-on: arbiter-gpu-bazel
     defaults:
       run:
@@ -489,6 +506,7 @@ jobs:
     env:
       ARBITER_ARGS: "--threads 8 --mem 8G --gpu shared:4"
       ARBITER_EST: "600"
+      FORGE_NO_CANCEL_ON_FAILURE: "true"
       EUHEDRAL_NVRTC_DIR: ${{ vars.EUHEDRAL_NVRTC_DIR }}
       GATE_IMAGE: local/ci-bazel@sha256:bd4b43f1a8ef694465116b38467d7447c675545e82098b8fcf25c84a27f3aecf
       DEVICE_IDENTITY: ${{ needs.device-digest.result == 'success' && needs.device-digest.outputs.identity || '' }}
@@ -536,9 +554,9 @@ jobs:
   miri:
     name: Miri (${{ matrix.name }})
     needs: [changes, pick]
-    if: "!cancelled() && needs.changes.result == 'success' && needs.changes.outputs.miri == 'true'"
+    if: "!cancelled() && needs.changes.result == 'success' && needs.changes.outputs.miri == 'true' && needs.pick.outputs.miri_run != 'false'"
     strategy:
-      matrix: ${{ fromJSON(needs.changes.outputs.miri_matrix) }}
+      matrix: ${{ fromJSON(needs.pick.outputs.miri_matrix || needs.changes.outputs.miri_matrix) }}
     runs-on: arbiter-docker-bazel
     env:
       # The migration PR still uses the old selector, whose existing shards all request 2G.
@@ -556,15 +574,7 @@ jobs:
       - name: Check the pinned Bazel version
         run: test "$(bazel --version)" = "bazel $(cat .bazelversion)"
 
-      - name: Check for a carried Miri pass (gitea)
-        id: carried
-        env:
-          BAZEL_SELECTION: ${{ needs.pick.outputs.selection }}
-          MIRI_ROW: ${{ toJSON(matrix) }}
-        run: /usr/bin/python3 -I -c 'import runpy, sys; sys.path.insert(0, "scripts/ci"); runpy.run_path("scripts/ci/run_miri_shard.py", run_name="__main__")' --check-carried
-
       - name: Run the Miri shard
-        if: steps.carried.outputs.skip != 'true'
         env:
           MIRI_ROW: ${{ toJSON(matrix) }}
         run: /usr/bin/python3 -I -c 'import runpy, sys; sys.path.insert(0, "scripts/ci"); runpy.run_path("scripts/ci/run_miri_shard.py", run_name="__main__")'
@@ -577,17 +587,10 @@ jobs:
   # each crate's VIR from that build. Separate probes exercise the weak-memory rules.
   verus:
     name: verus (${{ matrix.crate }})
-    needs: changes
+    needs: [changes, pick]
     strategy:
-      matrix:
-        include:
-          - root: weak
-            crate: euhedral-weak-memory
-          - root: structures
-            crate: euhedral-data-structures
-          - root: core
-            crate: euhedral-core
-    if: needs.changes.outputs.proofs == 'true'
+      matrix: ${{ fromJSON(needs.pick.outputs.verus_matrix || '{"include":[{"root":"weak","crate":"euhedral-weak-memory"},{"root":"structures","crate":"euhedral-data-structures"},{"root":"core","crate":"euhedral-core"}]}') }}
+    if: "!cancelled() && needs.changes.result == 'success' && needs.changes.outputs.proofs == 'true' && needs.pick.outputs.verus_run != 'false'"
     runs-on: arbiter-docker-bazel
     defaults:
       run:
@@ -595,6 +598,7 @@ jobs:
     env:
       ARBITER_ARGS: "--threads 8 --mem 32G"
       ARBITER_EST: "600"
+      FORGE_NO_CANCEL_ON_FAILURE: "true"
     steps:
       - name: Copy the runner's checkout (gitea)
         run: cp -a /checkout/. .
@@ -656,11 +660,6 @@ jobs:
         env:
           PROOF_ROOT: ${{ matrix.root }}
         run: /usr/bin/python3 -I scripts/verus/measure_step.py post-verify /usr/bin/python3 -I scripts/verus/post_checks.py "$RUNNER_TEMP/verus-out/vir" "$PROOF_ROOT"
-
-      # Every type that can hold a permission or a view is classified, so a new one cannot become objective unseen.
-      - name: Audit Objective classifications
-        if: matrix.root == 'weak'
-        run: /usr/bin/python3 -I scripts/verus/measure_step.py objective /usr/bin/python3 -I scripts/verus/objective_audit.py
 
   # forge's conformance check of the build contracts (build/CONTRACTS.md), from forge's main, never from this checkout: the
   # code under test does not supply its own checker. The bazel label's jobs get no token, so this job, which has one,
@@ -900,7 +899,7 @@ jobs:
   bazel-release:
     name: Release stress and replay tests
     needs: [changes, pick]
-    if: "!cancelled() && needs.changes.result == 'success' && (needs.changes.outputs.any == 'true' && (needs.changes.outputs.euhedral_core == 'true' || needs.changes.outputs.euhedral_graph == 'true' || needs.changes.outputs.euhedral_gpu == 'true'))"
+    if: "!cancelled() && needs.changes.result == 'success' && (needs.changes.outputs.any == 'true' && (needs.changes.outputs.euhedral_core == 'true' || needs.changes.outputs.euhedral_graph == 'true' || needs.changes.outputs.euhedral_gpu == 'true')) && needs.pick.outputs.release_run != 'false'"
     runs-on: arbiter-docker-bazel
     defaults:
       run:
@@ -1041,13 +1040,23 @@ jobs:
             if [ -f "$results" ]; then
               targets=$(sort -u "$results" | paste -sd ',' -)
               rm -f "$results"
-              printf 'targets=%s\n' "$targets" >> "$GITHUB_OUTPUT"
+              if [ "${#targets}" -le 24576 ]; then
+                printf 'targets=%s\n' "$targets" >> "$GITHUB_OUTPUT"
+              fi
             fi
           fi
 
       - name: Stop the Bazel server
         if: always()
         run: bazel shutdown
+
+      - name: Cancel the run (gitea)
+        if: failure() && (github.event_name != 'push' || github.ref != 'refs/heads/main')
+        env:
+          GITEA_TOKEN: ${{ github.token }}
+          RUN_URL: ${{ github.server_url }}/api/v1/repos/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          curl -fsS --max-time 30 -X POST -H "Authorization: token $GITEA_TOKEN" "$RUN_URL/cancel"
 
   # Always runs, and fails only if a job failed or was cancelled: a job skipped because no crate it covers was affected
   # counts as success. This is the one check to require on a branch.
@@ -1079,13 +1088,17 @@ jobs:
           BAZEL_EVIDENCE: ${{ needs.bazel.outputs.evidence }}
           RELEASE_EVIDENCE: ${{ needs.bazel-release.outputs.evidence }}
           DEVICE_EVIDENCE: ${{ needs.device-bazel.outputs.evidence }}
+          WINDOWS_EVIDENCE: ${{ needs.windows-bazel.outputs.evidence }}
+          WINDOWS_DIGESTS: ${{ needs.windows-bazel.outputs.digests }}
         run: |
+          printf 'rustee-windows-evidence-v1 %s\n' "$WINDOWS_EVIDENCE"
+          printf 'rustee-windows-digests-v1 %s\n' "$WINDOWS_DIGESTS"
           printf 'rustee-bazel-evidence-v1 %s,%s,%s\n' "$BAZEL_EVIDENCE" "$RELEASE_EVIDENCE" "$DEVICE_EVIDENCE"
           printf 'rustee-bazel-digests-v1 %s\n' "$BAZEL_DIGESTS"
 
   attest:
     name: Attest Bazel target results (gitea)
-    needs: [pick, bazel, bazel-release, device-bazel, ci-ok]
+    needs: [pick, bazel, bazel-release, device-bazel, windows-bazel, ci-ok]
     if: "!cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.pick.outputs.selection != ''"
     runs-on: arbiter-host-homelab
     defaults:
@@ -1124,6 +1137,9 @@ jobs:
           BAZEL_EVIDENCE: ${{ needs.bazel.outputs.evidence }}
           RELEASE_EVIDENCE: ${{ needs.bazel-release.outputs.evidence }}
           DEVICE_EVIDENCE: ${{ needs.device-bazel.outputs.evidence }}
+          WINDOWS_EVIDENCE: ${{ needs.windows-bazel.outputs.evidence }}
+          WINDOWS_DIGESTS: ${{ needs.windows-bazel.outputs.digests }}
+          WINDOWS_SELECTION: ${{ needs.windows-bazel.outputs.selection }}
           BEFORE: ${{ github.event.before }}
         run: |
           if [ -z "${FORGE_CI_SECRETS:-}" ] || [ ! -r "$FORGE_CI_SECRETS/gate.token" ]; then

@@ -6,6 +6,7 @@ import tomllib
 
 from action_graph import label
 from run_miri_shard import test_arguments
+from proof_digest import proof_inventory
 
 WINDOWS = "--platforms=@euhedral_build//platforms:windows_x86_64"
 TESTS = "kind('.*_test rule', //...)"
@@ -108,7 +109,7 @@ def inventory(workspace, query, *, windows_only=False):
             [target] = test_arguments(row, shards)
             add("miri", target, "--test_tag_filters=miri", miri_row=row,
                 harness=("scripts/ci/run_miri_shard.py", TARGET_WRAPPER))
-    return rows
+    return rows | proof_inventory()
 
 
 if __name__ == "__main__":

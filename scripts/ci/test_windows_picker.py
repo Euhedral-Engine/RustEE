@@ -2,9 +2,11 @@
 
 import json
 from pathlib import Path
+import sys
 from tempfile import TemporaryDirectory
 import unittest
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 from catalog import NORMAL_TESTS, WINDOWS, inventory
 from windows_picker import carried_targets, plan
 
@@ -47,3 +49,7 @@ class WindowsPickerTest(unittest.TestCase):
             self.assertTrue(all(row["job"] == "windows-bazel" for row in rows.values()))
             self.assertEqual({"windows-tests", "windows-clippy", "windows-ioring", "windows-cuda"},
                              {row["step"] for row in rows.values()})
+
+
+if __name__ == "__main__":
+    unittest.main()

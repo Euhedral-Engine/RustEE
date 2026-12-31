@@ -18,6 +18,12 @@ GATE_USER = "gate-rustee"
 RUN_STEP = "Run selected targets"
 REPORT_STEP = "Report Bazel target evidence (gitea)"
 FAILURES = frozenset(("failure", "error"))
+WINDOWS_HISTORY_LIMIT = 24 * 1024
+WINDOWS_STEPS = {
+    "windows-tests": "Run Bazel tests on Windows",
+    "windows-clippy": "Run Clippy on Windows",
+}
+WINDOWS_LABEL = re.compile(r"[a-zA-Z0-9._+/:@=-]+")
 
 
 class NoRedirect(HTTPRedirectHandler):
@@ -32,6 +38,7 @@ class Gitea:
         self.base = f"{url.rstrip('/')}/repos/{repository}"
         self.token = token
         self.opener = build_opener(NoRedirect())
+        self._status_cache = {}
 
     def request(self, path, body=None):
         headers = {"Authorization": f"token {self.token}"} if self.token else {}
@@ -76,7 +83,9 @@ class Gitea:
         raise ValueError("Record pagination limit reached")
 
     def statuses(self, sha):
-        return self.pages(f"/commits/{sha}/statuses")
+        if sha not in self._status_cache:
+            self._status_cache[sha] = self.pages(f"/commits/{sha}/statuses")
+        return self._status_cache[sha]
 
 
 def evidence(statuses, digests):
@@ -123,6 +132,65 @@ def match_history(digests, shas, api):
     return carried, blocked
 
 
+def windows_group(key):
+    if not isinstance(key, str):
+        return None
+    prefix, _, label = key.partition("/")
+    if not WINDOWS_LABEL.fullmatch(label):
+        return None
+    step = WINDOWS_STEPS.get(prefix)
+    return {"job": "Windows Bazel checks", "step": step} if step else None
+
+
+def windows_history(names, shas, api, limit=WINDOWS_HISTORY_LIMIT):
+    """Keep an ordered prefix of trusted history, discarding duplicates by target and digest."""
+    names = {name for name in names if windows_group(name)}
+    history = {}
+    seen = set()
+    barriers = set()
+    size = 2
+    for sha in shas:
+        if not names or names <= barriers:
+            break
+        try:
+            statuses = sorted(api.statuses(sha), key=lambda item: item["id"], reverse=True)
+            for status in statuses:
+                creator = status.get("creator")
+                if not isinstance(creator, dict) or creator.get("login") != GATE_USER:
+                    continue
+                context = status.get("context")
+                if not isinstance(context, str) or not context.startswith(PREFIX):
+                    continue
+                name = context.removeprefix(PREFIX)
+                if name not in names or name in barriers:
+                    continue
+                state = status.get("status") or status.get("state")
+                if state != "success" and state not in FAILURES:
+                    continue
+                match = DESCRIPTION.search(status.get("description") or "")
+                digest = match[1] if match else ""
+                if not digest and state == "success":
+                    continue
+                association = name, digest
+                if association in seen:
+                    continue
+                row = [digest, state, sha]
+                # Account for both the per-key JSON and record delimiters using the wire encoding.
+                extra = len(json.dumps(row, separators=(",", ":"))) + 1
+                if name not in history:
+                    extra += len(json.dumps(name)) + 3
+                if size + extra > limit:
+                    return history
+                size += extra
+                history.setdefault(name, []).append(row)
+                seen.add(association)
+                if not digest:
+                    barriers.add(name)
+        except (OSError, ValueError, KeyError, TypeError):
+            break
+    return history
+
+
 def run_jobs(api, run_id, sha):
     jobs = {}
     for job in api.pages(f"/actions/runs/{run_id}/jobs", "jobs"):
@@ -159,22 +227,36 @@ def target_evidence(value):
 
 
 def exact_tree_evidence(logs, jobs=None, groups=None):
-    markers = {"rustee-bazel-evidence-v1": [], "rustee-bazel-digests-v1": []}
+    markers = {name: [] for name in (
+        "rustee-bazel-evidence-v1", "rustee-bazel-digests-v1",
+        "rustee-windows-evidence-v1", "rustee-windows-digests-v1",
+    )}
     for line in logs.splitlines():
         line = re.sub(r"^\d{4}-\d{2}-\d{2}T\S+ +", "", line)
         marker, _, value = line.partition(" ")
         if marker in markers:
             markers[marker].append(value)
-    reports, digests = markers.values()
+    reports, digests, windows_reports, windows_digests = markers.values()
     if len(reports) != 1 or len(digests) != 1:
         return {}
     passed = {name for name, result in target_evidence(reports[0]).items() if result == "success"}
     for name, group in (groups or {}).items():
-        if name.startswith("miri/"):
-            job, step = group_step(group)
-            if execution((jobs or {}).get(job, {}), step) == "success":
-                passed.add(name)
-    return valid_digests(json.loads(digests[0]), passed)
+        if name.startswith(("miri/", "verus/")) and check_execution(group, jobs or {}) == "success":
+            passed.add(name)
+    verified = valid_digests(json.loads(digests[0] or "{}"), (
+        name for name in passed if not windows_group(name)
+    ))
+    if len(windows_reports) == len(windows_digests) == 1:
+        observed = {}
+        for name, result in target_evidence(windows_reports[0]).items():
+            group = windows_group(name)
+            if result == "success" and group and check_execution(group, jobs or {}) == "success":
+                observed[name] = group
+        try:
+            verified.update(valid_digests(json.loads(windows_digests[0] or "{}"), observed))
+        except ValueError:
+            pass
+    return verified
 
 
 def clean_merge(api, sha, before, groups=None):
@@ -221,6 +303,19 @@ def group_step(group):
     return group["job"], group["step"]
 
 
+def check_execution(group, jobs):
+    """Pass only when every required step ran, and fail only on an observed required step."""
+    job, step = group_step(group)
+    record = jobs.get(job, {})
+    required = group.get("required_steps", (step,)) if isinstance(group, dict) else (step,)
+    results = [execution(record, name) for name in required]
+    if results and all(result == "success" for result in results):
+        return "success"
+    if any(result in FAILURES for result in results):
+        return "failure"
+    return None
+
+
 def merged_checks(digests, proof):
     if proof is None:
         return {}
@@ -263,6 +358,7 @@ def main():
     parser.add_argument("--base-sha", default="")
     parser.add_argument("--keys", type=json.loads, required=True)
     parser.add_argument("--digests", default="")
+    parser.add_argument("--windows-keys", type=json.loads)
     args = parser.parse_args()
     try:
         digests = valid_digests(json.loads(args.digests), args.keys)
@@ -276,7 +372,18 @@ def main():
             api = Gitea(args.api_url, args.repository, token)
         except ValueError:
             print("Invalid Gitea API configuration", file=sys.stderr)
-    print(json.dumps(plan(args.keys, digests, args.event, args.sha, args.base_sha, api, args.before, args.groups)))
+    selection = plan(args.keys, digests, args.event, args.sha, args.base_sha, api, args.before, args.groups)
+    if args.windows_keys is not None:
+        history = {}
+        start = args.sha if args.event == "push" else args.base_sha if args.event == "pull_request" else ""
+        if api and SHA.fullmatch(start):
+            try:
+                shas = run_git("rev-list", "--first-parent", "--max-count=50", start).splitlines()
+                history = windows_history(args.windows_keys, shas, api)
+            except (Doubt, OSError, subprocess.CalledProcessError, ValueError, KeyError, TypeError):
+                pass
+        selection = {"selection": selection, "windows_history": history}
+    print(json.dumps(selection))
 
 
 if __name__ == "__main__":
