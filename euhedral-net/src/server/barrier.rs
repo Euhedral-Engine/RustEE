@@ -1,20 +1,29 @@
 //! Collects intake and stop acknowledgments from transport sources.
 
-use super::SocketHandoff;
+use super::{SocketHandoff, StopPolicy, manual::AttachedDriver};
 use crate::station::ReadyQueue;
 use euhedral_core::frames::FrameBox;
-use euhedral_core::generics::{AbstractExecutor, DownstreamSlot, LatticeReceiver, LatticeSource};
+use euhedral_core::generics::{
+    AbstractExecutor, DownstreamSlot, LatticeReceiver, LatticeSource, SourceCell,
+};
 use euhedral_core::impls::DefaultExecutor;
 use euhedral_core::ingest::{DeadLetterReason, give_up};
 use euhedral_data_structures::atomics::{ClosableCount, Leaving};
 use euhedral_data_structures::sync::Callback;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
+use std::time::Instant;
 
 const RUNNING: u8 = 0;
 const STOPPING: u8 = 1;
 const DETACHING: u8 = 2;
 const HARD_CLOSED: u8 = 3;
+
+struct Detach {
+    sockets: Weak<SocketHandoff>,
+    policy: StopPolicy,
+    started: Instant,
+}
 
 /// Lightweight shutdown and intake-closed barrier attached as a `LatticeSource` once per server.
 ///
@@ -26,11 +35,12 @@ const HARD_CLOSED: u8 = 3;
 /// completes cleanly once both queues drain after the last server handle drops.
 pub(crate) struct StopBarrier {
     dedicated: bool,
+    pub(super) live: SourceCell<Weak<AttachedDriver>>,
     sentinel_released: AtomicBool,
     pending_components: AtomicUsize,
     pending_intake: AtomicUsize,
     stop_mode: AtomicU8,
-    sockets: OnceLock<Weak<SocketHandoff>>,
+    detach: OnceLock<Detach>,
     retired: AtomicBool,
     pub(super) forced_closed: AtomicBool,
     intake_closed: AtomicBool,
@@ -54,10 +64,11 @@ impl StopBarrier {
             // premature completion during dynamic per-connection churn.
             pending_components: AtomicUsize::new(initial_components + 1),
             dedicated,
+            live: SourceCell::default(),
             pending_intake: AtomicUsize::new(initial_components + 1),
             stop_mode: AtomicU8::new(RUNNING),
             sentinel_released: AtomicBool::new(false),
-            sockets: OnceLock::new(),
+            detach: OnceLock::new(),
             retired: AtomicBool::new(false),
             forced_closed: AtomicBool::new(false),
             intake_closed: AtomicBool::new(false),
@@ -147,16 +158,39 @@ impl StopBarrier {
         self.stop_mode.load(Ordering::Acquire) == DETACHING
     }
 
+    fn sockets(&self) -> Option<Arc<SocketHandoff>> {
+        self.detach.get()?.sockets.upgrade()
+    }
+
     pub(super) fn handoff(&self) -> Option<Arc<SocketHandoff>> {
         if self.detaching() && !self.forced_closed.load(Ordering::Acquire) {
-            self.sockets.get().and_then(Weak::upgrade)
+            self.sockets()
         } else {
             None
         }
     }
 
-    pub(super) fn begin_detach(&self, sockets: &Arc<SocketHandoff>) -> bool {
-        if self.sockets.set(Arc::downgrade(sockets)).is_err() {
+    pub(super) fn detach_policy(&self) -> Option<(StopPolicy, Instant)> {
+        if !self.detaching() {
+            return None;
+        }
+        self.detach
+            .get()
+            .map(|detach| (detach.policy, detach.started))
+    }
+
+    pub(super) fn begin_detach(
+        &self,
+        sockets: &Arc<SocketHandoff>,
+        policy: StopPolicy,
+        started: Instant,
+    ) -> bool {
+        let detach = Detach {
+            sockets: Arc::downgrade(sockets),
+            policy,
+            started,
+        };
+        if self.detach.set(detach).is_err() {
             return false;
         }
         self.stop_mode
@@ -213,7 +247,7 @@ impl StopBarrier {
 
     pub(super) fn abandon(&self) {
         self.forced_closed.store(true, Ordering::SeqCst);
-        if let Some(sockets) = self.sockets.get().and_then(Weak::upgrade) {
+        if let Some(sockets) = self.sockets() {
             sockets.discard();
         }
         if self.done.load(Ordering::SeqCst) {
@@ -241,7 +275,6 @@ impl StopBarrier {
         self.retired.load(Ordering::Acquire)
     }
 
-    #[cfg(windows)]
     pub(super) fn is_dedicated(&self) -> bool {
         self.dedicated
     }
@@ -317,7 +350,7 @@ impl LatticeSource for StopBarrier {
         self.callbacks.close();
         self.intake_waiters.close_now();
         self.waiters.close_now();
-        if let Some(sockets) = self.sockets.get().and_then(Weak::upgrade) {
+        if let Some(sockets) = self.sockets() {
             sockets.discard();
         }
         self.discard_closed_callbacks();

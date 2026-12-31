@@ -17,13 +17,30 @@ use crate::proto::h3::{H3EndpointEvent, H3Event};
 use euhedral_core::generics::{FrameSink, LatticeReceiver, LatticeSource};
 use euhedral_hashing::hasher_api::mix_with_zero_check;
 use quinn_proto::ConnectionHandle;
-use std::collections::VecDeque;
+use std::collections::{VecDeque, hash_map::Entry};
 use std::mem::take;
 use std::num::{NonZeroU32, NonZeroUsize};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 impl<H: HttpService> QuicEndpointSource<H> {
+    // A 0-RTT request can arrive before Connected. Both paths claim the
+    // same handle and ConnectionDrained returns its one reservation.
+    fn admit_connection(state: &mut QuicState<H>, handle: ConnectionHandle) -> bool {
+        let Entry::Vacant(slot) = state.live_conns.entry(handle.0) else {
+            return true;
+        };
+        if !state.counters.try_reserve_quic_connection() {
+            return false;
+        }
+        slot.insert(LiveConn {
+            first_gen: state.next_stream_gen,
+            closed: false,
+        });
+        state.counters.inc_accepted();
+        true
+    }
+
     pub(super) fn process_endpoint_events(
         self: &Arc<Self>,
         state: &mut QuicState<H>,
@@ -32,15 +49,7 @@ impl<H: HttpService> QuicEndpointSource<H> {
         for ev in events.drain(..) {
             match ev {
                 H3EndpointEvent::Connected { handle } => {
-                    state.live_conns.insert(
-                        handle.0,
-                        LiveConn {
-                            first_gen: state.next_stream_gen,
-                            closed: false,
-                        },
-                    );
-                    state.counters.inc_accepted();
-                    state.counters.inc_quic_connection();
+                    Self::admit_connection(state, handle);
                 }
                 H3EndpointEvent::ConnectionLost { handle, .. } => {
                     self.abort_connection_streams(state, handle, StreamAbortReason::PeerClosed);
@@ -144,6 +153,9 @@ impl<H: HttpService> QuicEndpointSource<H> {
     ) {
         match event {
             H3Event::RequestHeaders { stream_id, head } => {
+                if !Self::admit_connection(state, handle) {
+                    return;
+                }
                 state.counters.inc_requests();
                 let Some(service) = state.service.as_ref() else {
                     return;

@@ -1,8 +1,8 @@
 //! Socket slots written only after the owning transport finishes its I/O.
 
-use std::net::TcpListener;
 #[cfg(feature = "http3")]
 use std::net::UdpSocket;
+use std::net::{TcpListener, TcpStream};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
@@ -22,6 +22,7 @@ pub(in crate::server) struct SocketHandoff {
     state: AtomicU8,
     pub(super) tcp: SourceCell<Option<TcpListener>>,
     tcp_reclaimed: AtomicBool,
+    pub(super) accepted_tcp: SourceCell<Option<TcpStream>>,
     pub(in crate::server) driver: SourceCell<Option<Arc<ServerDriver>>>,
     #[cfg(feature = "http3")]
     pub(super) udp: SourceCell<Option<BoundUdp>>,
@@ -30,6 +31,10 @@ pub(in crate::server) struct SocketHandoff {
 }
 
 impl SocketHandoff {
+    pub(in crate::server) fn save_accepted_tcp(&self, client: TcpStream) {
+        self.save(&self.accepted_tcp, client);
+    }
+
     pub(in crate::server) fn save_tcp(&self, listener: TcpListener) {
         if self.save(&self.tcp, listener) {
             self.tcp_reclaimed.store(true, Ordering::Release);
@@ -75,6 +80,7 @@ impl SocketHandoff {
             return;
         }
         Self::discard_slot(&self.tcp);
+        Self::discard_slot(&self.accepted_tcp);
         #[cfg(feature = "http3")]
         Self::discard_slot(&self.udp);
     }

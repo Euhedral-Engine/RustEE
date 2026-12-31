@@ -8,12 +8,14 @@ use super::{HttpServerCounters, HttpServerDetach, SocketHandoff, StopBarrier, St
 use crate::tls::TlsServerConfig;
 use euhedral_core::frames::FrameBox;
 use euhedral_core::generics::LatticeSource;
+use euhedral_graph::clock::Clock;
 use std::sync::Arc;
 use std::{fmt, io, net::SocketAddr, time::Duration};
 
 pub(super) struct HandleInner {
     pub(super) tcp_addr: Option<SocketAddr>,
     pub(super) udp_addr: Option<SocketAddr>,
+    pub(super) clock: Clock,
     pub(super) counters: Arc<HttpServerCounters>,
     pub(super) default_stop_policy: StopPolicy,
     pub(super) barrier: Arc<StopBarrier>,
@@ -114,10 +116,42 @@ impl HttpServerHandle {
 
     /// Stops the server under `policy` and reserves the bound sockets for reuse.
     ///
+    /// A TCP accept that completes during detach transfers its unread client
+    /// with the listener, even for an immediate policy. The policy applies to
+    /// connections already admitted by the listener.
+    ///
+    /// An admitted TCP client can start its first request within the original
+    /// drain limit. Activity does not extend the deadline. An immediate detach
+    /// allows no wait. Live streams stay on this server.
+    ///
     /// May be called once across all handle clones. A preceding stop or detach is refused.
     /// Keep the lattice running until the detach completion returns its sockets or reports failure.
     /// On Windows, use a server started with dedicated I/O through the manual API.
     pub fn detach(&self, policy: StopPolicy) -> io::Result<HttpServerDetach> {
+        self.check_detach()?;
+        self.start_detach(policy)
+    }
+
+    /// Starts [`detach`](Self::detach) only when no TCP or QUIC connection is open
+    /// or being admitted. A busy server returns [`io::ErrorKind::WouldBlock`]
+    /// without stopping intake. The caller may retry after the clients leave.
+    /// A quiet bidirectional stream keeps its connection open. QUIC admission
+    /// begins at Connected or the first early request, whichever arrives first.
+    /// A partial handshake alone does not prevent detach.
+    pub fn try_detach(&self, policy: StopPolicy) -> io::Result<HttpServerDetach> {
+        self.check_detach()?;
+        if self.inner.barrier.stop_started() {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "HTTP server shutdown has started",
+            ));
+        }
+        self.inner.counters.close_idle_admissions()?;
+        // Only a competing shutdown can now win the server's stop transition.
+        self.start_detach(policy)
+    }
+
+    fn check_detach(&self) -> io::Result<()> {
         if self.inner.barrier.is_complete() {
             return Err(io::Error::new(
                 io::ErrorKind::NotConnected,
@@ -131,8 +165,16 @@ impl HttpServerHandle {
                 "Windows HTTP detach requires a server started with dedicated I/O",
             ));
         }
+        Ok(())
+    }
+
+    fn start_detach(&self, policy: StopPolicy) -> io::Result<HttpServerDetach> {
         let sockets = Arc::new(SocketHandoff::default());
-        if !self.inner.barrier.begin_detach(&sockets) {
+        if !self
+            .inner
+            .barrier
+            .begin_detach(&sockets, policy, self.inner.clock.now())
+        {
             return Err(io::Error::new(
                 io::ErrorKind::AlreadyExists,
                 "HTTP server shutdown has started",

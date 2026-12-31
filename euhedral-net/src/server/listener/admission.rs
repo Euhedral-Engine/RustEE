@@ -24,12 +24,14 @@ impl<H: HttpService> TcpListenerSource<H> {
         if state.barrier.stop_started() || state.completed {
             return Err((io::Error::from(io::ErrorKind::NotConnected), stream));
         }
-        if !state
+        if let Err(kind) = state
             .counters
             .try_reserve_tcp_connection(state.config.max_connections)
         {
-            state.counters.inc_rejected_at_cap();
-            return Err((io::Error::from(io::ErrorKind::WouldBlock), stream));
+            if kind == io::ErrorKind::WouldBlock {
+                state.counters.inc_rejected_at_cap();
+            }
+            return Err((io::Error::from(kind), stream));
         }
         let result = self.prepare_connection(&mut state).and_then(|conn| {
             stream.set_nonblocking(true)?;

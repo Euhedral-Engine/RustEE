@@ -1,3 +1,4 @@
+use std::net::{TcpListener, TcpStream};
 use std::sync::OnceLock;
 use std::sync::atomic::AtomicU32;
 
@@ -13,8 +14,8 @@ use crate::frame::{
 use crate::message::RequestHead;
 use crate::station::timeout_tests::Capture;
 
-use super::super::HttpServerConfigError;
 use super::super::test_support::FailReposter;
+use super::super::{HttpServerConfigError, SocketHandoff};
 use super::*;
 
 #[derive(Clone)]
@@ -67,6 +68,10 @@ impl<S: HttpService> Rig<S> {
         let barrier = StopBarrier::new(1);
         #[cfg(feature = "tls")]
         let current_tls = config.tls.clone();
+        let counters = Arc::new(HttpServerCounters::new());
+        counters
+            .try_reserve_tcp_connection(config.max_connections)
+            .unwrap();
         let source = TcpConnSource::new(
             1,
             Arc::new(config),
@@ -75,7 +80,7 @@ impl<S: HttpService> Rig<S> {
             service,
             io,
             Clock::stepped(Arc::clone(&clock)),
-            Arc::new(HttpServerCounters::new()),
+            counters,
             Arc::clone(&barrier),
         )
         .unwrap();
@@ -3251,4 +3256,184 @@ fn h2_conn_intake_closes_on_ping_ack_or_goaway_grace_and_refuses_later_streams()
             "H2 intake must close immediately when goaway_rtt_grace is zero"
         );
     }
+}
+
+fn detach_before_first_request(rig: &Rig, policy: StopPolicy) -> (TcpStream, Arc<SocketHandoff>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let (accepted, _) = listener.accept().unwrap();
+    let mut state = rig.source.state.enter();
+    assert!(rig.source.on_accept_socket(&mut state, accepted.into()));
+    let sockets = Arc::new(SocketHandoff::default());
+    assert!(
+        rig.barrier
+            .begin_detach(&sockets, policy, state.clock.now())
+    );
+    rig.barrier.release_start_sentinel();
+
+    (client, sockets)
+}
+
+#[test]
+fn detach_refuses_the_first_request_at_the_drain_deadline() {
+    let io = AsyncIo::unattached(AsyncIoOptions::default()).unwrap();
+    let mut rig = Rig::with_io(Arc::downgrade(&io));
+    let policy = StopPolicy::default();
+    let (_client, _sockets) = detach_before_first_request(&rig, policy);
+    rig.source
+        .on_drain_or_stop(&mut rig.source.state.enter(), policy);
+    assert!(!rig.barrier.is_intake_closed());
+    rig.clock.advance_by(policy.drain_limit.unwrap());
+    post_request(&rig.source);
+    run_visit_and_ready_frames(&mut rig);
+    assert_eq!(rig.source.state.enter().counters.requests(), 0);
+    assert!(rig.barrier.is_intake_closed());
+}
+
+#[cfg(feature = "http2")]
+#[test]
+fn detach_limits_coalesced_http2_streams_to_the_first_request() {
+    use crate::message::{Authority, Method, Scheme};
+    use crate::proto::h2::H2Config;
+
+    let io = AsyncIo::unattached(AsyncIoOptions::default()).unwrap();
+    let mut cfg = HttpServerConfig::default();
+    cfg.h2.enable_h2c_prior_knowledge = true;
+    let rig = Rig::with_config(NoService, Arc::downgrade(&io), cfg);
+    let (_client, _sockets) = detach_before_first_request(&rig, StopPolicy::default());
+    let mut state = rig.source.state.enter();
+    let mut h2 = H2Conn::new(H2Role::Client, H2Config::default()).unwrap();
+    let request = RequestHead::new(Method::Get, Piece::from_static(b"/"))
+        .with_scheme(Scheme::Http)
+        .with_authority(Authority::parse_static("localhost").unwrap());
+    let first = h2.open_request(&request, true).unwrap();
+    let second = h2.open_request(&request, true).unwrap();
+    let mut chain = PieceChain::empty();
+    h2.poll_write(&mut chain, usize::MAX);
+    let wire: Vec<u8> = chain
+        .iter()
+        .flat_map(|part| part.as_slice().iter().copied())
+        .collect();
+    rig.source.feed_plaintext(&mut state, Piece::from(wire));
+
+    assert_eq!(state.counters.requests(), 1);
+    assert!(rig.barrier.is_intake_closed());
+    let conn = state.conn.as_ref().unwrap();
+    assert!(conn.h2_id_to_gen.contains_key(&first));
+    assert!(!conn.h2_id_to_gen.contains_key(&second));
+    assert!(
+        conn.streams
+            .values()
+            .next()
+            .unwrap()
+            .drain_handle
+            .is_draining()
+    );
+    let ConnProto::Http2(h2) = &conn.proto else {
+        panic!("HTTP/2 not negotiated")
+    };
+    assert!(h2.is_goaway_finalized());
+    assert_eq!(h2.last_peer_stream_id(), first);
+}
+
+#[test]
+fn detach_limits_the_first_request_before_the_listener_forwards_stop() {
+    let io = AsyncIo::unattached(AsyncIoOptions::default()).unwrap();
+    let rig = Rig::with_io(Arc::downgrade(&io));
+    let (_client, _sockets) = detach_before_first_request(&rig, StopPolicy::default());
+    let mut state = rig.source.state.enter();
+    rig.source
+        .feed_plaintext(&mut state, Piece::from(REQUEST.repeat(2)));
+    assert_eq!(state.counters.requests(), 1);
+    assert!(rig.barrier.is_intake_closed());
+}
+
+#[test]
+fn an_idle_connection_enforces_detach_before_the_listener_forwards_stop() {
+    let io = AsyncIo::unattached(AsyncIoOptions::default()).unwrap();
+    let mut rig = Rig::with_io(Arc::downgrade(&io));
+    let policy = StopPolicy::default();
+    let (_client, sockets) = detach_before_first_request(&rig, policy);
+    drop(sockets);
+    rig.clock.advance_by(policy.drain_limit.unwrap());
+    run_visit_and_ready_frames(&mut rig);
+    assert!(rig.barrier.is_intake_closed());
+    assert!(rig.source.is_complete());
+}
+
+#[test]
+fn h1_discards_later_input_while_the_final_response_is_pending() {
+    let io = AsyncIo::unattached(AsyncIoOptions::default()).unwrap();
+    let rig = Rig::with_io(Arc::downgrade(&io));
+    let (_client, _sockets) = detach_before_first_request(&rig, StopPolicy::default());
+    let mut state = rig.source.state.enter();
+    rig.source.feed_plaintext(
+        &mut state,
+        Piece::from_static(b"POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 4\r\n\r\nab"),
+    );
+    assert!(state.conn.as_ref().unwrap().h1_reading_body_gen.is_some());
+    rig.source.feed_plaintext(
+        &mut state,
+        Piece::from_static(b"cdGET /extra HTTP/1.1\r\nHost: x\r\n\r\n"),
+    );
+    let conn = state.conn.as_ref().unwrap();
+    let stream = conn.streams.values().next().unwrap();
+    assert!(stream.request_ended);
+    assert!(!stream.response_done);
+    assert!(
+        conn.rx_leftover.is_empty(),
+        "bytes after the final body were retained"
+    );
+    let peer = stream.peer_eof_handle.clone();
+
+    let extra = Piece::from(REQUEST.to_vec());
+    for _ in 0..4 {
+        rig.source.feed_plaintext(&mut state, extra.clone());
+        assert!(extra.as_bytes().is_unique(), "a later read was retained");
+    }
+    assert_eq!(state.counters.requests(), 1);
+    rig.source.on_recv_done(
+        &mut state,
+        IoDone {
+            result: Ok(0),
+            buf: IoBuf::default(),
+        },
+    );
+    assert!(peer.is_peer_eof());
+    assert!(!state.conn.as_ref().unwrap().abort_now);
+}
+
+#[test]
+fn h1_keeps_pipelined_bytes_until_shutdown_closes_intake() {
+    let io = AsyncIo::unattached(AsyncIoOptions::default()).unwrap();
+    let cfg = HttpServerConfig {
+        max_h1_pipelined_requests: 1,
+        ..HttpServerConfig::default()
+    };
+    let rig = Rig::with_config(NoService, Arc::downgrade(&io), cfg);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let _client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let (accepted, _) = listener.accept().unwrap();
+    let mut state = rig.source.state.enter();
+    assert!(rig.source.on_accept_socket(&mut state, accepted.into()));
+    rig.source
+        .feed_plaintext(&mut state, Piece::from(REQUEST.repeat(2)));
+    assert_eq!(state.counters.requests(), 1);
+    assert_eq!(
+        state
+            .conn
+            .as_ref()
+            .unwrap()
+            .rx_leftover
+            .front()
+            .unwrap()
+            .as_slice(),
+        REQUEST
+    );
+
+    assert!(rig.barrier.begin_stop());
+    rig.source
+        .on_drain_or_stop(&mut state, StopPolicy::default());
+    assert!(state.conn.as_ref().unwrap().rx_leftover.is_empty());
+    assert_eq!(state.counters.requests(), 1);
 }

@@ -57,6 +57,38 @@ connections and their work to lattice workers. Dropping an active manual driver
 can block while canceling and reaping pending I/O. Request stop or detach and
 continue driving until completion for normal shutdown.
 
+### Move a live server between exchanges
+
+Choose `driver.attach_live(&lattice)` to move a running server back to the
+caller later. This requires dedicated I/O. Custom lattice executors receive
+a pooled wrapper that runs the original frame with `DefaultExecutor`.
+With standard worker timing enabled, service-time metrics record both the
+frame body and the wrapper, which includes the frame's finalization.
+Ordinary `attach` dispatches frames directly and does not allow live detach.
+
+1. Finish the current application exchange, including work held by detached
+   responders and independent stream subgraphs. A bidirectional stream can
+   stay open between messages.
+2. Call `handle.detach_live()`. One handle clone can pause dispatch at a time.
+   Keep the old lattice running through finalization of all frames the server
+   dispatched. Poll `completion.try_take()` and `completion.is_failed()`.
+3. On success, drive the returned `ManualHttpServer` or call `attach_live`
+   again. Connections, protocol state, queued frames and pending I/O move
+   with it. Timeouts keep running during the handoff.
+
+Shutdown can preempt the handoff. Losing a dispatched frame can also cause
+failure. Dropping the completion before taking the server resumes the old
+attachment if still paused. If shutdown starts after transfer, keep driving
+or reattach to complete it.
+
+### Reuse bound sockets after shutdown
+
+Use `handle.try_detach(policy)` for idle-only handoff. While any connection
+is open or being admitted, it returns `WouldBlock` and the server keeps
+serving. Retry once clients leave. A quiet bidirectional stream keeps its
+connection open. For QUIC, either `Connected` or an early request starts
+admission. A partial handshake alone does not prevent handoff.
+
 Use `handle.detach(policy)` to stop intake while retaining the bound sockets.
 Keep driving the server or running its lattice until the detach completion
 returns the sockets through `try_take()`. Pass the sockets to
@@ -64,6 +96,22 @@ returns the sockets through `try_take()`. Pass the sockets to
 refuses the detached sockets or a pre-bound listener, it returns them with the
 error. If `is_failed()` becomes true, detach has failed and no sockets can be
 taken. On Windows, start with a dedicated server I/O engine to use detach.
+
+During `detach`, a TCP connection admitted without its first request can
+start one before the original drain deadline. Activity does not reset the
+deadline. Immediate detach allows no wait, and `drain_limit: None` leaves
+the wait unbounded. Live bidirectional sessions stay on the old server.
+This first-request window applies only to detach.
+
+After HTTP/1.1 intake closes, the server still accepts the last admitted
+request body. It discards later input, including pipelined requests beyond
+that body, while the final response drains.
+
+The listener has one accept in flight. If detach wins admission, a successful
+accept transfers its client with the listener, including under an immediate
+policy. Restart admits this client automatically unless the caller has taken
+it with `take_accepted_tcp()`. On Unix, take the client before calling
+`into_std()` to keep it.
 
 Detach retires the server's lattice sources while earlier handles remain safe
 to use. Close the lattice after the stop or detach completes. After orderly

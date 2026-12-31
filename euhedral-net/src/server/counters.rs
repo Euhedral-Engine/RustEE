@@ -1,11 +1,15 @@
 //! Telemetry shared by all server transports.
 
-use euhedral_data_structures::atomics::CachePadded;
+use euhedral_data_structures::atomics::{CachePadded, ClosableCount};
 use std::fmt;
+use std::io;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Lock-free atomic server telemetry counters shared across TCP connections and the QUIC endpoint.
 pub struct HttpServerCounters {
+    // Only try_detach closes this count. Transport reservations keep it open
+    // from the start of admission until the connection releases its slot.
+    admissions: ClosableCount,
     accepted: CachePadded<AtomicU64>,
     active_tcp_connections: CachePadded<AtomicU64>,
     active_quic_connections: CachePadded<AtomicU64>,
@@ -29,6 +33,7 @@ impl HttpServerCounters {
     /// Creates zero-initialized counters.
     pub fn new() -> Self {
         Self {
+            admissions: ClosableCount::new(),
             accepted: CachePadded::new(AtomicU64::new(0)),
             active_tcp_connections: CachePadded::new(AtomicU64::new(0)),
             active_quic_connections: CachePadded::new(AtomicU64::new(0)),
@@ -109,31 +114,71 @@ impl HttpServerCounters {
         self.accepted.fetch_add(1, Ordering::Relaxed);
     }
 
+    pub(super) fn close_idle_admissions(&self) -> io::Result<()> {
+        if self.admissions.close_if_empty() {
+            return Ok(());
+        }
+        if self.admissions.is_closed() {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "HTTP detach has started",
+            ));
+        }
+        Err(io::Error::new(
+            io::ErrorKind::WouldBlock,
+            "HTTP connections are still open",
+        ))
+    }
+
+    fn reserve_connection(&self) -> bool {
+        if self.admissions.enter() {
+            return true;
+        }
+        self.admissions.leave(1);
+        false
+    }
+
     #[inline]
-    pub(crate) fn try_reserve_tcp_connection(&self, max_connections: usize) -> bool {
+    pub(crate) fn try_reserve_tcp_connection(
+        &self,
+        max_connections: usize,
+    ) -> Result<(), io::ErrorKind> {
+        if !self.reserve_connection() {
+            return Err(io::ErrorKind::NotConnected);
+        }
         let cap = max_connections as u64;
         self.active_tcp_connections
             .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
                 if cur < cap { Some(cur + 1) } else { None }
             })
-            .is_ok()
+            .map(|_| ())
+            .map_err(|_| {
+                self.admissions.leave(1);
+                io::ErrorKind::WouldBlock
+            })
     }
 
     #[inline]
     pub(crate) fn release_tcp_connection(&self) {
         self.active_tcp_connections.fetch_sub(1, Ordering::AcqRel);
+        self.admissions.leave(1);
     }
 
     #[cfg(feature = "http3")]
     #[inline]
-    pub(crate) fn inc_quic_connection(&self) -> u64 {
-        self.active_quic_connections.fetch_add(1, Ordering::AcqRel) + 1
+    pub(crate) fn try_reserve_quic_connection(&self) -> bool {
+        if !self.reserve_connection() {
+            return false;
+        }
+        self.active_quic_connections.fetch_add(1, Ordering::AcqRel);
+        true
     }
 
     #[cfg(feature = "http3")]
     #[inline]
     pub(crate) fn dec_quic_connection(&self) {
         self.active_quic_connections.fetch_sub(1, Ordering::AcqRel);
+        self.admissions.leave(1);
     }
 
     #[inline]

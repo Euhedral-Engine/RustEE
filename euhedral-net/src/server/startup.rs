@@ -21,7 +21,10 @@ use euhedral_graph::clock::Clock;
 use euhedral_io::{AsyncIo, AsyncIoOptions};
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, OnceLock, Weak};
-use std::{io, net::TcpListener};
+use std::{
+    io,
+    net::{TcpListener, TcpStream},
+};
 
 /// Entry point for starting a multi-protocol HTTP/1.1, HTTP/2, and HTTP/3 lattice server.
 #[derive(Debug)]
@@ -42,6 +45,7 @@ impl EuhedralHttpServer {
     ) -> io::Result<HttpServerHandle> {
         Self::serve_inner(
             config,
+            &mut None,
             &mut None,
             #[cfg(feature = "http3")]
             &mut None,
@@ -71,6 +75,7 @@ impl EuhedralHttpServer {
         Self::serve_inner(
             config,
             &mut Some(listener),
+            &mut None,
             #[cfg(feature = "http3")]
             &mut None,
             Some(lattice),
@@ -115,6 +120,7 @@ impl EuhedralHttpServer {
         let handle = Self::serve_inner(
             config,
             listener,
+            &mut None,
             #[cfg(feature = "http3")]
             &mut None,
             None,
@@ -132,6 +138,8 @@ impl EuhedralHttpServer {
     /// Starts a caller-driven server on sockets returned by a completed detach.
     ///
     /// Leave the matching bind addresses unset in `config` to reuse the sockets.
+    /// Admits any client retained during detach before accepting new connections.
+    /// On refusal, the returned sockets still include that client.
     pub fn serve_manual_with_sockets<H: HttpService>(
         config: HttpServerConfig,
         mut sockets: HttpServerSockets,
@@ -148,6 +156,7 @@ impl EuhedralHttpServer {
         match Self::serve_inner(
             config,
             &mut sockets.tcp,
+            &mut sockets.accepted_tcp,
             #[cfg(feature = "http3")]
             &mut sockets.udp,
             None,
@@ -168,6 +177,7 @@ impl EuhedralHttpServer {
     fn serve_inner<H: HttpService>(
         config: HttpServerConfig,
         prebound_listener: &mut Option<TcpListener>,
+        accepted_tcp: &mut Option<TcpStream>,
         #[cfg(feature = "http3")] prebound_udp: &mut Option<BoundUdp>,
         lattice: Option<&Arc<ControlPlaneLattice>>,
         driver: Option<&Arc<ServerDriver>>,
@@ -250,6 +260,7 @@ impl EuhedralHttpServer {
         let listener = if has_prebound {
             TcpListenerSource::from_listener(
                 prebound_listener,
+                accepted_tcp,
                 Arc::clone(&shared_config),
                 service.clone(),
                 lattice.map_or_else(Weak::new, Arc::downgrade),
@@ -355,6 +366,7 @@ impl EuhedralHttpServer {
                 tcp_addr,
                 udp_addr,
                 counters,
+                clock,
                 default_stop_policy,
                 barrier,
                 control,

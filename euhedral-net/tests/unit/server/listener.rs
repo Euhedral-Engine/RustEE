@@ -1,8 +1,10 @@
+use crate::server::EuhedralHttpServer;
 use std::net::TcpStream;
 use std::net::{Ipv4Addr, SocketAddr};
+use std::num::NonZeroU64;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use euhedral_core::frames::{Frame, FrameError, FrameHeader};
 use euhedral_core::generics::AbstractExecutor;
@@ -12,33 +14,121 @@ use euhedral_data_structures::queues::{MpscQueue, Multi, Producer};
 use euhedral_graph::testing::StepClock;
 use euhedral_io::AsyncIoOptions;
 
-use crate::frame::{CommunicationMethod, RouteDecision, ServerInbound, ServerResponder};
-use crate::message::RequestHead;
+use crate::server::test_support::NoService;
 use crate::station::timeout_tests::Capture;
 
 use super::*;
 
-#[derive(Clone)]
-struct NoService;
+#[test]
+fn detach_retains_the_client_when_stop_precedes_a_successful_accept_completion() {
+    let mut server = EuhedralHttpServer::serve_manual(
+        HttpServerConfig {
+            tcp_bind: Some(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))),
+            ..HttpServerConfig::default()
+        },
+        AsyncIoOptions::default(),
+        Clock::wall(),
+        NoService,
+    )
+    .unwrap();
+    let handle = server.handle().clone();
+    let budget = NonZeroU64::new(16).unwrap();
+    server.drive(budget);
+    let io = Arc::clone(server.driver.as_ref().unwrap().io());
+    assert_eq!(io.pending(), 1);
+    let _client = TcpStream::connect(handle.tcp_addr().unwrap()).unwrap();
 
-impl HttpService for NoService {
-    fn classify(&self, _head: &RequestHead) -> RouteDecision {
-        RouteDecision::Handle {
-            method: CommunicationMethod::SingleResponse,
-            ordered: true,
-            max_body_bytes: None,
+    // Hold the completed accept outside the driver until the listener runs Stop.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    await_while(|| {
+        assert!(Instant::now() < deadline, "accept was never reaped");
+        io.reap() == 0
+    });
+    let mut held = None;
+    io.pull(&mut |frame| held = Some(frame), &mut |_| false, 1);
+    let held = held.expect("the completed accept was not queued");
+    assert!(held.downcast_ref::<AcceptIoFrame<NoService>>().is_some());
+    let mut completion = handle.detach(StopPolicy::default()).unwrap();
+    assert_eq!(server.drive(budget), 1);
+    assert!(!handle.is_intake_closed());
+    DefaultExecutor::new().run(held);
+
+    let sockets = loop {
+        server.drive(budget);
+        if let Some(sockets) = completion.try_take() {
+            break sockets;
         }
-    }
+        assert!(
+            Instant::now() < deadline,
+            "detach never returned the listener"
+        );
+    };
+    assert!(handle.is_intake_closed());
+    assert_eq!(handle.counters().accepted(), 0);
+    let restarted = EuhedralHttpServer::serve_manual_with_sockets(
+        HttpServerConfig::default(),
+        sockets,
+        Clock::wall(),
+        NoService,
+    )
+    .unwrap();
+    assert_eq!(restarted.handle().counters().active_tcp_connections(), 1);
+}
 
-    fn execute_frame(
-        &self,
-        _header: &mut FrameHeader,
-        _method: CommunicationMethod,
-        _inbound: &mut ServerInbound,
-        _responder: &mut ServerResponder,
-    ) -> Result<(), FrameError> {
-        Ok(())
-    }
+#[test]
+fn closing_idle_admission_keeps_a_racing_accept_and_returns_a_racing_adoption() {
+    let mut server = EuhedralHttpServer::serve_manual(
+        HttpServerConfig {
+            tcp_bind: Some(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))),
+            ..HttpServerConfig::default()
+        },
+        AsyncIoOptions::default(),
+        Clock::wall(),
+        NoService,
+    )
+    .unwrap();
+    let handle = server.handle().clone();
+    let budget = NonZeroU64::new(16).unwrap();
+    server.drive(budget);
+    let io = Arc::clone(server.driver.as_ref().unwrap().io());
+    let peer = TcpStream::connect(handle.tcp_addr().unwrap()).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    await_while(|| {
+        assert!(Instant::now() < deadline, "accept was never reaped");
+        io.reap() == 0
+    });
+
+    // Step between the idle claim and publication of the stop event.
+    handle.counters().close_idle_admissions().unwrap();
+    let other = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let other_peer = TcpStream::connect(other.local_addr().unwrap()).unwrap();
+    let (adopted, _) = other.accept().unwrap();
+    let (error, returned) = server.adopt_tcp(adopted).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::NotConnected);
+    assert_eq!(
+        returned.peer_addr().unwrap(),
+        other_peer.local_addr().unwrap()
+    );
+    server.drive(budget);
+    assert_eq!(io.pending(), 0, "the listener submitted another accept");
+    assert_eq!(handle.counters().accepted(), 0);
+    assert_eq!(handle.counters().rejected_at_cap(), 0);
+
+    let mut completion = handle.detach(StopPolicy::immediate()).unwrap();
+    let mut sockets = loop {
+        server.drive(budget);
+        if let Some(sockets) = completion.try_take() {
+            break sockets;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "detach never returned the racing client"
+        );
+    };
+    assert_eq!(
+        sockets.take_accepted_tcp().unwrap().peer_addr().unwrap(),
+        peer.local_addr().unwrap()
+    );
 }
 
 #[test]

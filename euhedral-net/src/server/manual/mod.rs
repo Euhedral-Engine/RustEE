@@ -2,17 +2,18 @@
 
 mod driver;
 
-use std::sync::atomic::{AtomicU8, Ordering};
-use std::{fmt, io, net::TcpStream, num::NonZeroU64, sync::Arc};
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Weak};
+use std::{fmt, io, net::TcpStream, num::NonZeroU64};
 
 use euhedral_core::control_plane::ControlPlaneLattice;
-use euhedral_core::generics::{AbstractExecutor, DownstreamSlot};
+use euhedral_core::generics::AbstractExecutor;
 use euhedral_core::impls::DefaultExecutor;
 use euhedral_core::ingest::{DeadLetterReason, give_up};
 
-use super::HttpServerHandle;
-pub(super) use driver::ServerDriver;
-use driver::{ATTACHED, AttachedDriver, REGISTERING, wait_for_shutdown_progress};
+use super::{HttpServerHandle, StopBarrier};
+use driver::{ATTACHED, REGISTERING, wait_for_shutdown_progress};
+pub(super) use driver::{AttachedDriver, ServerDriver};
 
 /// Owns the caller-thread driver of a running HTTP server.
 ///
@@ -100,8 +101,32 @@ impl ManualHttpServer {
     ///
     /// On refusal, returns the driver for continued manual use.
     pub fn attach(
+        self,
+        lattice: &Arc<ControlPlaneLattice>,
+    ) -> Result<HttpServerHandle, (io::Error, Self)> {
+        self.register(lattice, AttachedDriver::fixed)
+    }
+
+    /// Attaches this driver with support for [live detach](HttpServerHandle::detach_live).
+    ///
+    /// Preserves open connections and pending operations. Every dispatched frame travels
+    /// in a pooled envelope with its original routing and cancellation header. Custom
+    /// lattice executors see the envelope, which runs the payload using the default
+    /// executor. With worker service timing enabled, normal execution records both
+    /// the payload and the envelope. The latter includes payload finalization.
+    /// Use [attach](Self::attach) for direct dispatch of the original frames. On
+    /// refusal, the returned manual server retains the driver.
+    pub fn attach_live(
+        self,
+        lattice: &Arc<ControlPlaneLattice>,
+    ) -> Result<HttpServerHandle, (io::Error, Self)> {
+        self.register(lattice, AttachedDriver::live)
+    }
+
+    fn register(
         mut self,
         lattice: &Arc<ControlPlaneLattice>,
+        attach: fn(Arc<ServerDriver>, Arc<StopBarrier>) -> AttachedDriver,
     ) -> Result<HttpServerHandle, (io::Error, Self)> {
         let Some(driver) = &self.driver else {
             return Err((
@@ -109,12 +134,14 @@ impl ManualHttpServer {
                 self,
             ));
         };
-        let source = Arc::new(AttachedDriver {
-            driver: Arc::clone(driver),
-            barrier: self.handle.inner.barrier.clone(),
-            downstream: DownstreamSlot::new(),
-            state: AtomicU8::new(REGISTERING),
-        });
+        let barrier = self.handle.inner.barrier.clone();
+        let source = Arc::new(attach(Arc::clone(driver), barrier.clone()));
+        if source.supports_live_detach() {
+            let Some(mut slot) = barrier.live.try_enter() else {
+                return Err((io::Error::from(io::ErrorKind::WouldBlock), self));
+            };
+            *slot = Arc::downgrade(&source);
+        }
         if let Err(error) = lattice.add_upstream(source.clone()) {
             return Err((io::Error::other(error), self));
         }
@@ -130,6 +157,90 @@ impl ManualHttpServer {
         }
         self.driver = None;
         Ok(self.handle.clone())
+    }
+}
+
+impl HttpServerHandle {
+    /// Pauses dispatch from the current [live attachment](ManualHttpServer::attach_live).
+    ///
+    /// Thread safe. One handle wins across all clones. A manual server without a live
+    /// attachment, shared I/O, a pending live detach or shutdown refuses this operation.
+    /// Keep the lattice running until [try_take](HttpServerLiveDetach::try_take) succeeds
+    /// or [is_failed](HttpServerLiveDetach::is_failed) reports failure.
+    ///
+    /// Settle application exchanges first. The handoff waits for the old driver's
+    /// dispatched frames in both directions through finalization. It cannot track
+    /// application-owned work such as detached responders or independent subgraphs.
+    /// Unread data, pending reads and writes, and queued frames stay with the server.
+    /// Timeouts keep using its clock. A stop or socket detach can interrupt a
+    /// pending live detach. The lattice then drives the shutdown.
+    pub fn detach_live(&self) -> io::Result<HttpServerLiveDetach> {
+        let barrier = &self.inner.barrier;
+        if !barrier.is_dedicated() {
+            return Err(io::Error::from(io::ErrorKind::Unsupported));
+        }
+        let source = barrier
+            .live
+            .try_enter()
+            .ok_or(io::ErrorKind::WouldBlock)?
+            .upgrade()
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::NotConnected, "no live HTTP attachment")
+            })?;
+        if !source.pause() {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "HTTP attachment is closing or paused",
+            ));
+        }
+        Ok(HttpServerLiveDetach {
+            pending: Some((Arc::downgrade(&source), self.clone())),
+        })
+    }
+}
+
+/// Single-use handoff from a lattice to the caller. Dropping it before taking the
+/// driver resumes the same attachment unless the lattice has closed it.
+pub struct HttpServerLiveDetach {
+    pending: Option<(Weak<AttachedDriver>, HttpServerHandle)>,
+}
+
+impl fmt::Debug for HttpServerLiveDetach {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HttpServerLiveDetach")
+            .finish_non_exhaustive()
+    }
+}
+
+impl HttpServerLiveDetach {
+    /// Returns true if the attachment went away, shutdown started or a dispatch was lost.
+    pub fn is_failed(&self) -> bool {
+        self.pending
+            .as_ref()
+            .is_some_and(|(source, _)| source.upgrade().is_none_or(|source| source.interrupted()))
+    }
+
+    /// Takes the same running server once the attachment is idle. Returns None
+    /// while work is outstanding, on failure, or after the server has been taken.
+    /// Drive or reattach the returned server to resume processing, including any
+    /// shutdown requested after the transfer.
+    pub fn try_take(&mut self) -> Option<ManualHttpServer> {
+        let driver = self.pending.as_ref()?.0.upgrade()?.reclaim()?;
+        let (_, handle) = self.pending.take()?;
+        Some(ManualHttpServer {
+            handle,
+            driver: Some(driver),
+        })
+    }
+}
+
+impl Drop for HttpServerLiveDetach {
+    fn drop(&mut self) {
+        if let Some((source, _)) = &self.pending
+            && let Some(source) = source.upgrade()
+        {
+            source.resume();
+        }
     }
 }
 

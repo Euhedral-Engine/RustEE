@@ -5,7 +5,7 @@
 
 use euhedral_data_structures::sync::Callback;
 use std::io;
-use std::net::{SocketAddr, TcpListener};
+use std::net::{SocketAddr, TcpListener, TcpStream};
 #[cfg(unix)]
 use std::os::fd::AsRawFd;
 #[cfg(windows)]
@@ -72,6 +72,7 @@ struct ListenerState<H: HttpService> {
     conns: Vec<Weak<TcpConnSource<H>>>,
     next_conn_id: u32,
     accept_op: Option<OpId>,
+    pending_handoff: Option<TcpStream>,
     /// The generation of the armed back-off.
     backoff: Option<u64>,
     stop_policy: Option<StopPolicy>,
@@ -105,6 +106,7 @@ impl<H: HttpService> TcpListenerSource<H> {
         let mut listener = Some(TcpListener::bind(bind_addr)?);
         Self::from_listener(
             &mut listener,
+            &mut None,
             config,
             service,
             lattice,
@@ -121,6 +123,7 @@ impl<H: HttpService> TcpListenerSource<H> {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn from_listener(
         listener: &mut Option<TcpListener>,
+        accepted_tcp: &mut Option<TcpStream>,
         config: Arc<HttpServerConfig>,
         service: H,
         lattice: Weak<ControlPlaneLattice>,
@@ -137,7 +140,7 @@ impl<H: HttpService> TcpListenerSource<H> {
             .ok_or(io::ErrorKind::InvalidInput)?
             .local_addr()?;
         let timeouts = Timeouts::with_capacity(1).map_err(io::Error::other)?;
-        let listener = listener.take();
+        let bound_listener = listener.take();
         #[cfg(feature = "tls")]
         let current_tls = config.tls.clone();
 
@@ -146,7 +149,7 @@ impl<H: HttpService> TcpListenerSource<H> {
             final_conns,
             escalated_flag,
             state: SourceCell::new(ListenerState {
-                listener,
+                listener: bound_listener,
                 config,
                 #[cfg(feature = "tls")]
                 current_tls,
@@ -160,6 +163,7 @@ impl<H: HttpService> TcpListenerSource<H> {
                 conns: Vec::new(),
                 next_conn_id: 1,
                 accept_op: None,
+                pending_handoff: None,
                 backoff: None,
                 stop_policy: None,
                 escalated: false,
@@ -168,6 +172,15 @@ impl<H: HttpService> TcpListenerSource<H> {
             station: Station::with_timeouts(me.clone(), clock, timeouts),
         });
 
+        // Restart admits the saved client before intake starts. On refusal the
+        // caller keeps both sockets and can retry with the same driver.
+        if let Some(client) = accepted_tcp.take()
+            && let Err((error, client)) = source.adopt_tcp(client)
+        {
+            *accepted_tcp = Some(client);
+            *listener = source.state.enter().listener.take();
+            return Err(error);
+        }
         Ok((source, local_addr))
     }
 
@@ -189,7 +202,12 @@ impl<H: HttpService> TcpListenerSource<H> {
     }
 
     fn arm_accept(self: &Arc<Self>, state: &mut ListenerState<H>) {
-        if state.stop_policy.is_some() || state.accept_op.is_some() || state.backoff.is_some() {
+        if state.barrier.detaching()
+            || state.stop_policy.is_some()
+            || state.pending_handoff.is_some()
+            || state.accept_op.is_some()
+            || state.backoff.is_some()
+        {
             return;
         }
         let Some(listener) = state.listener.as_ref() else {
@@ -233,6 +251,20 @@ impl<H: HttpService> TcpListenerSource<H> {
 
     fn on_accepted(self: &Arc<Self>, state: &mut ListenerState<H>, result: io::Result<OwnedSock>) {
         state.accept_op = None;
+        // Detach claims intake before it posts Stop. A completion already queued
+        // at that point also belongs to the next owner. Wait for Stop's policy
+        // before draining any previously admitted connections.
+        if state.barrier.detaching() {
+            if let Ok(sock) = result
+                && let Some(sockets) = state.barrier.handoff()
+            {
+                sockets.save_accepted_tcp(sock.into());
+            }
+            if state.stop_policy.is_some() {
+                self.finish_stop(state);
+            }
+            return;
+        }
         if state.stop_policy.is_some() {
             if let Ok(sock) = result
                 && let Some(io) = state.io.upgrade()
@@ -245,10 +277,16 @@ impl<H: HttpService> TcpListenerSource<H> {
 
         match result {
             Ok(sock) => {
-                if !state
+                if let Err(kind) = state
                     .counters
                     .try_reserve_tcp_connection(state.config.max_connections)
                 {
+                    if kind == io::ErrorKind::NotConnected {
+                        // try_detach closed admission before publishing the handoff.
+                        // Stop will tell us whether to transfer or close this client.
+                        state.pending_handoff = Some(sock.into());
+                        return;
+                    }
                     state.counters.inc_rejected_at_cap();
                     if let Some(io) = state.io.upgrade() {
                         io.forget_socket(raw_sock(&sock));

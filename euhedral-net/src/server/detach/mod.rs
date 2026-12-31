@@ -7,9 +7,9 @@ pub(super) use handoff::BoundUdp;
 pub(super) use handoff::SocketHandoff;
 
 use std::fmt;
-use std::net::TcpListener;
 #[cfg(unix)]
 use std::net::UdpSocket;
+use std::net::{TcpListener, TcpStream};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
@@ -63,6 +63,7 @@ impl HttpServerDetach {
         }
         Some(HttpServerSockets {
             tcp,
+            accepted_tcp: self.sockets.accepted_tcp.enter().take(),
             #[cfg(feature = "http3")]
             udp,
             driver: self.sockets.driver.enter().take(),
@@ -70,9 +71,10 @@ impl HttpServerDetach {
     }
 }
 
-/// Bound HTTP server sockets whose former server has stopped using them.
+/// Bound server sockets and any client accepted as the former server detached.
 pub struct HttpServerSockets {
     pub(super) tcp: Option<TcpListener>,
+    pub(super) accepted_tcp: Option<TcpStream>,
     #[cfg(feature = "http3")]
     pub(super) udp: Option<BoundUdp>,
     pub(super) driver: Option<Arc<ServerDriver>>,
@@ -82,12 +84,24 @@ impl fmt::Debug for HttpServerSockets {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("HttpServerSockets")
             .field("tcp", &self.tcp)
+            .field("accepted_tcp", &self.accepted_tcp)
             .finish_non_exhaustive()
     }
 }
 
 impl HttpServerSockets {
-    /// Returns the original sockets for use outside this HTTP server.
+    /// Takes the one client, if any, accepted during detach before HTTP admission.
+    ///
+    /// Its first bytes remain unread. Leave it here for automatic admission by
+    /// [`serve_manual_with_sockets`](super::EuhedralHttpServer::serve_manual_with_sockets).
+    pub fn take_accepted_tcp(&mut self) -> Option<TcpStream> {
+        self.accepted_tcp.take()
+    }
+
+    /// Returns the bound sockets for use outside this HTTP server.
+    ///
+    /// Call [`take_accepted_tcp`](Self::take_accepted_tcp) first to keep the client.
+    /// Consuming the sockets here closes any client still held.
     #[cfg(unix)]
     pub fn into_std(self) -> (Option<TcpListener>, Option<UdpSocket>) {
         #[cfg(feature = "http3")]

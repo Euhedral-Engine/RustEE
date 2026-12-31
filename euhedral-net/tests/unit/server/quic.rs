@@ -4,7 +4,7 @@ use crate::frame::ServerInbound;
 use crate::frame::ServerResponder;
 use crate::message::KnownHeader;
 use crate::message::Version;
-use crate::proto::h3::H3Role;
+use crate::proto::h3::{H3Event, H3Role};
 use bytes::Bytes;
 use bytes::BytesMut;
 use euhedral_core::frames::FrameBox;
@@ -744,6 +744,51 @@ fn quic_escalate_now_before_drain_or_stop_closes_intake_and_ignores_racing_initi
         st.pending_sends.is_empty(),
         "racing Initial datagram after EscalateNow must not queue UDP transmits"
     );
+}
+
+#[test]
+fn early_quic_headers_and_connected_share_one_reservation_until_drain() {
+    let rig = Rig::connect(HttpServerConfig::default());
+    let mut state = rig.source.state.enter();
+    let mut drained = state
+        .live_conns
+        .keys()
+        .map(|&id| H3EndpointEvent::ConnectionDrained {
+            handle: ConnectionHandle(id),
+        })
+        .collect();
+    rig.source.process_endpoint_events(&mut state, &mut drained);
+    let handle = ConnectionHandle(1);
+    let early_request = || {
+        let mut head = RequestHead::new(Method::Get, Piece::from_static(b"/early"))
+            .with_version(Version::Http3)
+            .with_scheme(Scheme::Https);
+        head.early_data = true;
+        H3EndpointEvent::H3 {
+            handle,
+            event: H3Event::RequestHeaders { stream_id: 0, head },
+        }
+    };
+    rig.source
+        .process_endpoint_events(&mut state, &mut vec![early_request()]);
+    assert_eq!(
+        state.counters.close_idle_admissions().unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
+    rig.source
+        .process_endpoint_events(&mut state, &mut vec![H3EndpointEvent::Connected { handle }]);
+    assert_eq!(state.counters.active_quic_connections(), 1);
+    rig.source.process_endpoint_events(
+        &mut state,
+        &mut vec![H3EndpointEvent::ConnectionDrained { handle }],
+    );
+    state.counters.close_idle_admissions().unwrap();
+    rig.source.process_endpoint_events(
+        &mut state,
+        &mut vec![early_request(), H3EndpointEvent::Connected { handle }],
+    );
+    assert_eq!(state.counters.active_quic_connections(), 0);
+    assert_eq!(rig.service.classified.load(Ordering::Relaxed), 1);
 }
 
 #[test]

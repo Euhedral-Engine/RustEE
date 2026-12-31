@@ -14,8 +14,8 @@ use euhedral_hashing::hasher_api::mix_with_zero_check;
 
 use crate::error::{ErrorReply, ServerErrorOrigin, StreamAbortReason};
 use crate::frame::{
-    CancelHandle, CommunicationMethod, DrainHandle, HttpService, OutboundCmd, PeerEofHandle,
-    RouteDecision, ServerInbound, ServerResponder, StreamSourceHandle, StreamToken, StreamTxBudget,
+    CancelHandle, CommunicationMethod, HttpService, OutboundCmd, PeerEofHandle, RouteDecision,
+    ServerInbound, ServerResponder, StreamSourceHandle, StreamToken, StreamTxBudget,
 };
 use crate::message::{KnownHeader, Method, RequestHead, ResponseHead, Version};
 use crate::piece::{Piece, PieceChain};
@@ -152,11 +152,30 @@ fn cleanup_h1_stream(conn: &mut TcpConn, gen_id: u32, force_cancel: bool) {
     }
 }
 
+impl TcpConn {
+    fn h1_input_finished(&self) -> bool {
+        self.h1_pipeline_stopped && self.h1_reading_body_gen.is_none()
+    }
+
+    pub(super) fn stop_h1_intake(&mut self) {
+        self.h1_pipeline_stopped = true;
+        self.h1_deferred_barrier = None;
+        if self.h1_input_finished() {
+            self.rx_leftover.clear();
+        }
+    }
+}
+
 impl<H: HttpService> TcpConnSource<H> {
     pub(crate) fn feed_h1_piece(&self, state: &mut TcpConnState<H>, piece: Piece) {
-        if let Some(conn) = state.conn.as_mut() {
-            conn.rx_leftover.push_back(piece);
+        let Some(conn) = state.conn.as_mut() else {
+            return;
+        };
+        // Continue reading for peer EOF, but drop bytes beyond the final body.
+        if conn.h1_input_finished() {
+            return;
         }
+        conn.rx_leftover.push_back(piece);
         self.pump_h1_rx(state);
     }
 
@@ -230,7 +249,7 @@ impl<H: HttpService> TcpConnSource<H> {
                             None,
                         );
                         let sequenced = if let Some(conn) = state.conn.as_mut() {
-                            conn.h1_pipeline_stopped = true;
+                            conn.stop_h1_intake();
                             if conn.h1_pending_pipeline() > 0 {
                                 let slot = ensure_h1_pipeline(conn, max_pipelined).register();
                                 slot.complete(H1SequencedOut::Error {
@@ -260,10 +279,12 @@ impl<H: HttpService> TcpConnSource<H> {
                         let _ = cur.split_to(used);
                         let pause_after = self.handle_h1_event(state, ev, !cur.is_empty());
                         if pause_after {
-                            if let Some(conn) = state.conn.as_mut()
-                                && !cur.is_empty()
-                            {
-                                conn.rx_leftover.push_front(cur);
+                            if let Some(conn) = state.conn.as_mut() {
+                                if conn.h1_input_finished() {
+                                    conn.rx_leftover.clear();
+                                } else if !cur.is_empty() {
+                                    conn.rx_leftover.push_front(cur);
+                                }
                             }
                             return;
                         }
@@ -293,19 +314,25 @@ impl<H: HttpService> TcpConnSource<H> {
                 expect_continue,
                 end_stream,
             } => {
-                if state.stop_policy.is_some()
-                    || state.conn.as_ref().is_some_and(|c| c.h1_pipeline_stopped)
-                {
-                    if let Some(conn) = state.conn.as_mut() {
-                        conn.h1_pipeline_stopped = true;
-                        if conn.streams.is_empty() && conn.h1_pending_pipeline() == 0 {
-                            conn.closing_after_tx = true;
-                        }
+                let draining_first = state.draining_first_request();
+                let Some(conn) = state.conn.as_mut() else {
+                    return true;
+                };
+                if conn.h1_pipeline_stopped {
+                    if conn.streams.is_empty() && conn.h1_pending_pipeline() == 0 {
+                        conn.closing_after_tx = true;
                     }
                     return true;
                 }
-
-                state.counters.inc_requests();
+                if draining_first {
+                    conn.h1_pipeline_stopped = true;
+                    if let Some(h1) = conn.proto.h1_mut() {
+                        h1.mark_closing();
+                    }
+                    self.notify_intake_done();
+                }
+                let keep_alive = keep_alive && !draining_first;
+                state.record_request();
                 let Some(service) = state.service.as_ref() else {
                     return true;
                 };
@@ -719,7 +746,6 @@ impl<H: HttpService> TcpConnSource<H> {
             mix_with_zero_check(token.as_u64() ^ ((u64::from(self.conn_id()) << 32) | 0x4831_0001));
         let ready_sink: Arc<dyn FrameSink> = self.ready_sink();
         let kill_switch = Arc::new(AtomicBool::new(false));
-        let draining = Arc::new(AtomicBool::new(false));
         let cancel_handle = CancelHandle::with_control(
             token,
             Arc::clone(&kill_switch),
@@ -727,7 +753,7 @@ impl<H: HttpService> TcpConnSource<H> {
             Some(self.wake_handle()),
             Some(Arc::clone(&ready_sink)),
         );
-        let drain_handle = DrainHandle::new(Arc::clone(&draining), Some(Arc::clone(&ready_sink)));
+        let drain_handle = state.drain_handle(&ready_sink);
         let peer_eof_handle = PeerEofHandle::new(Some(Arc::clone(&ready_sink)));
         if state.conn.as_ref().is_some_and(|c| c.peer_eof) {
             peer_eof_handle.mark_peer_eof();
@@ -830,7 +856,6 @@ impl<H: HttpService> TcpConnSource<H> {
             mix_with_zero_check(token.as_u64() ^ ((u64::from(self.conn_id()) << 32) | 0x4831_0001));
         let ready_sink: Arc<dyn FrameSink> = self.ready_sink();
         let kill_switch = Arc::new(AtomicBool::new(false));
-        let draining = Arc::new(AtomicBool::new(false));
         let cancel_handle = CancelHandle::with_control(
             token,
             Arc::clone(&kill_switch),
@@ -838,7 +863,7 @@ impl<H: HttpService> TcpConnSource<H> {
             Some(self.wake_handle()),
             Some(Arc::clone(&ready_sink)),
         );
-        let drain_handle = DrainHandle::new(Arc::clone(&draining), Some(Arc::clone(&ready_sink)));
+        let drain_handle = state.drain_handle(&ready_sink);
         let peer_eof_handle = PeerEofHandle::new(Some(Arc::clone(&ready_sink)));
         if state.conn.as_ref().is_some_and(|c| c.peer_eof) {
             peer_eof_handle.mark_peer_eof();
@@ -900,6 +925,9 @@ impl<H: HttpService> TcpConnSource<H> {
         if let Some(conn) = state.conn.as_mut() {
             conn.h1_barrier_gen = Some(gen_id);
             conn.h1_reading_body_gen = (!end_stream).then_some(gen_id);
+            if !keep_alive {
+                conn.stop_h1_intake();
+            }
             conn.h1_chunked_response = false;
             conn.streams.insert(gen_id, stream);
         }
