@@ -13,6 +13,7 @@ from tempfile import TemporaryDirectory
 LABEL = re.compile(r"//[a-zA-Z0-9._+/-]*:[a-zA-Z0-9._+/@=-]+")
 ANCESTOR = re.compile(r"[0-9a-f]{40}")
 TEST_RULES = r'kind(".*_test rule", {pattern}) except attr(tags, "(\[|, )(manual|gpu|exclusive)(,|\])", {pattern})'
+DEVICE_RULES = r'kind(".*_test rule", {pattern}) intersect attr(tags, "(\[|, )gpu(,|\])", {pattern}) except attr(tags, "(\[|, )manual(,|\])", {pattern})'
 BUILD_RULES = r'kind(".* rule", {pattern}) except attr(tags, "(\[|, )manual(,|\])", {pattern})'
 
 
@@ -48,7 +49,7 @@ def targets_to_run(
         if LABEL.fullmatch(target) and not target.endswith(":all"):
             candidates = [target]
         else:
-            expression = TEST_RULES if kind == "test" else BUILD_RULES
+            expression = DEVICE_RULES if step == "device" else TEST_RULES if kind == "test" else BUILD_RULES
             try:
                 candidates = discover(expression.format(pattern=target))
             except subprocess.CalledProcessError:

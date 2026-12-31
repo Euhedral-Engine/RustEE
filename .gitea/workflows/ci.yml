@@ -217,9 +217,57 @@ jobs:
         if: always()
         run: bazel shutdown
 
+  device-digest:
+    name: GPU device action digests (gitea)
+    if: github.event_name != 'workflow_dispatch'
+    runs-on: arbiter-gpu-bazel
+    defaults:
+      run:
+        shell: bash
+    env:
+      ARBITER_ARGS: "--threads 4 --mem 8G --gpu shared:4"
+      ARBITER_EST: "600"
+      FORGE_NO_CANCEL_ON_FAILURE: "true"
+      GATE_IMAGE: local/ci-bazel@sha256:bd4b43f1a8ef694465116b38467d7447c675545e82098b8fcf25c84a27f3aecf
+      EUHEDRAL_NVRTC_DIR: ${{ vars.EUHEDRAL_NVRTC_DIR }}
+    outputs:
+      digests: ${{ steps.digest.outputs.digests }}
+      identity: ${{ steps.digest.outputs.identity }}
+    steps:
+      - name: Copy the runner's checkout (gitea)
+        run: cp -a /checkout/. .
+
+      - name: Analyze GPU device actions (gitea)
+        id: digest
+        run: |
+          test -n "$EUHEDRAL_NVRTC_DIR" || exit 0
+          export EUHEDRAL_NVRTC="$EUHEDRAL_NVRTC_DIR/libnvrtc.so.13"
+          export LD_LIBRARY_PATH="$EUHEDRAL_NVRTC_DIR${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+          DEVICE_IDENTITY=$(/usr/bin/python3 -I scripts/ci/native_identity.py) || exit 0
+          export DEVICE_IDENTITY
+          /usr/bin/python3 -I - <<'PYTHON'
+          import os
+          from pathlib import Path
+          import sys
+          sys.path.insert(0, "scripts/ci")
+          from digest import Bazel, compute, emit, inventory
+
+          workspace = Path.cwd()
+          bazel = Bazel(workspace)
+          rows = {key: row for key, row in inventory(workspace, bazel.query).items() if row["step"] == "device"}
+          identity = os.environ["DEVICE_IDENTITY"]
+          emit("digests", compute(workspace, bazel, rows, os.environ["GATE_IMAGE"], device_identity=identity))
+          with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as output:
+              output.write(f"identity={identity}\n")
+          PYTHON
+
+      - name: Stop the Bazel server (gitea)
+        if: always()
+        run: bazel shutdown
+
   pick:
     name: Pick Bazel targets (gitea)
-    needs: [changes, digest]
+    needs: [changes, digest, device-digest]
     if: "!cancelled() && needs.changes.result == 'success' && needs.digest.result == 'success'"
     runs-on: arbiter-docker
     permissions:
@@ -273,6 +321,7 @@ jobs:
           PICK_READ_TOKEN: ${{ github.token }}
           DIGEST_RESULT: ${{ needs.digest.result }}
           DIGESTS: ${{ needs.digest.outputs.digests }}
+          DEVICE_DIGESTS: ${{ needs.device-digest.result == 'success' && needs.device-digest.outputs.digests || '' }}
           CATALOG: ${{ needs.digest.outputs.catalog }}
           MIRI_MATRIX: ${{ needs.changes.outputs.miri_matrix }}
         run: |
@@ -443,8 +492,8 @@ jobs:
   # with no token or secret.
   device-bazel:
     name: GPU device tests
-    needs: [changes]
-    if: needs.changes.outputs.euhedral_memory == 'true' || needs.changes.outputs.euhedral_gpu == 'true' || needs.changes.outputs.euhedral_media == 'true'
+    needs: [pick, device-digest]
+    if: "!cancelled()"
     runs-on: arbiter-gpu-bazel
     defaults:
       run:
@@ -453,9 +502,12 @@ jobs:
       ARBITER_ARGS: "--threads 8 --mem 8G --gpu shared:4"
       ARBITER_EST: "600"
       EUHEDRAL_NVRTC_DIR: ${{ vars.EUHEDRAL_NVRTC_DIR }}
-      MEMORY: ${{ needs.changes.outputs.euhedral_memory }}
-      GPU: ${{ needs.changes.outputs.euhedral_gpu }}
-      MEDIA: ${{ needs.changes.outputs.euhedral_media }}
+      GATE_IMAGE: local/ci-bazel@sha256:bd4b43f1a8ef694465116b38467d7447c675545e82098b8fcf25c84a27f3aecf
+      DEVICE_IDENTITY: ${{ needs.device-digest.result == 'success' && needs.device-digest.outputs.identity || '' }}
+      BAZEL_SELECTION: ${{ needs.pick.outputs.selection }}
+    outputs:
+      evidence: ${{ steps.evidence.outputs.targets }}
+      digests: ${{ needs.pick.outputs.digests }}
     steps:
       - name: Copy the runner's checkout (gitea)
         run: cp -a /checkout/. .
@@ -468,12 +520,25 @@ jobs:
 
       - name: Run GPU device tests (gitea)
         run: |
-          targets=()
-          if [ "$MEMORY" = true ]; then targets+=(//euhedral-memory/...); fi
-          if [ "$GPU" = true ]; then targets+=(//euhedral-gpu/...); fi
-          if [ "$MEDIA" = true ]; then targets+=(//euhedral-media/...); fi
-          test "${#targets[@]}" -gt 0 || { echo "no device crate selected"; exit 1; }
-          bazel test "${targets[@]}" --config=ci --config=gpu --local_test_jobs=1
+          if [ -n "$DEVICE_IDENTITY" ] && current=$(/usr/bin/python3 -I scripts/ci/native_identity.py) && [ "$current" = "$DEVICE_IDENTITY" ]; then
+            export BAZEL_RESULTS
+            BAZEL_RESULTS=$(mktemp "$RUNNER_TEMP/device-targets.XXXXXXXX")
+            echo "BAZEL_RESULTS=$BAZEL_RESULTS" >> "$GITHUB_ENV"
+          else
+            unset BAZEL_SELECTION
+          fi
+          /usr/bin/python3 -I scripts/ci/run_selected.py device test //euhedral-memory/... //euhedral-gpu/... //euhedral-media/... -- \
+            --config=ci --config=gpu --local_test_jobs=1
+
+      - name: Report device target results (gitea)
+        if: "!cancelled()"
+        id: evidence
+        run: |
+          if [ -n "${BAZEL_RESULTS:-}" ] && [ -f "$BAZEL_RESULTS" ]; then
+            targets=$(sort -u "$BAZEL_RESULTS" | paste -sd ',' -)
+            rm -f "$BAZEL_RESULTS"
+            printf 'targets=%s\n' "$targets" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Stop the Bazel server (gitea)
         if: always()
@@ -997,16 +1062,17 @@ jobs:
       - name: Report Bazel target evidence (gitea)
         if: "!cancelled()"
         env:
-          BAZEL_DIGESTS: ${{ needs.bazel.outputs.digests || needs.bazel-release.outputs.digests }}
+          BAZEL_DIGESTS: ${{ needs.bazel.outputs.digests || needs.bazel-release.outputs.digests || needs.device-bazel.outputs.digests }}
           BAZEL_EVIDENCE: ${{ needs.bazel.outputs.evidence }}
           RELEASE_EVIDENCE: ${{ needs.bazel-release.outputs.evidence }}
+          DEVICE_EVIDENCE: ${{ needs.device-bazel.outputs.evidence }}
         run: |
-          printf 'rustee-bazel-evidence-v1 %s,%s\n' "$BAZEL_EVIDENCE" "$RELEASE_EVIDENCE"
+          printf 'rustee-bazel-evidence-v1 %s,%s,%s\n' "$BAZEL_EVIDENCE" "$RELEASE_EVIDENCE" "$DEVICE_EVIDENCE"
           printf 'rustee-bazel-digests-v1 %s\n' "$BAZEL_DIGESTS"
 
   attest:
     name: Attest Bazel target results (gitea)
-    needs: [pick, bazel, bazel-release, ci-ok]
+    needs: [pick, bazel, bazel-release, device-bazel, ci-ok]
     if: "!cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.pick.outputs.selection != ''"
     runs-on: arbiter-host-homelab
     defaults:
@@ -1044,6 +1110,7 @@ jobs:
           GROUPS: ${{ needs.pick.outputs.groups }}
           BAZEL_EVIDENCE: ${{ needs.bazel.outputs.evidence }}
           RELEASE_EVIDENCE: ${{ needs.bazel-release.outputs.evidence }}
+          DEVICE_EVIDENCE: ${{ needs.device-bazel.outputs.evidence }}
           BEFORE: ${{ github.event.before }}
         run: |
           if [ -z "${FORGE_CI_SECRETS:-}" ] || [ ! -r "$FORGE_CI_SECRETS/gate.token" ]; then
