@@ -1718,14 +1718,31 @@ TypParam "F"))) (Typ Bool))) (Typ Bool)) :msg None)
 """
         owner = "euhedral_core::t%verus::t%once_continuation"
 
-        def uses(body, path=owner + "::complete"):
-            vir = function(path, owner, body=f"(Block {body})")
+        earlier = """
+(Param :name (VarIdent "slot" (VarIdentDisambiguate RustcId 2)))
+(Param :name (VarIdent "ran" (VarIdentDisambiguate RustcId 4)))
+(Param :name (VarIdent "invoke" (VarIdentDisambiguate RustcId 6)))
+(PatternBinding :name (VarIdent "called" (VarIdentDisambiguate RustcId 49)))
+(PatternBinding :name (VarIdent "f" (VarIdentDisambiguate RustcId 19)))
+(PatternBinding :name (VarIdent "f" (VarIdentDisambiguate RustcId 99)))
+"""
+        binding = '(PatternBinding :name (VarIdent "tmp" (VarIdentDisambiguate ResInfTemp 0)))'
+        read = '(Place Local (VarIdent "tmp" (VarIdentDisambiguate ResInfTemp 0)))'
+
+        def uses(body, path=owner + "::complete", local_forms=binding + read):
+            vir = function(path, owner, body=f"(Block {earlier} {local_forms} {body})")
             item, = vir_trust.parse(vir)
             return vir_trust.uses_in_body(vir_trust.spanned(item, "Function"), set())
 
         self.assertEqual(uses(receipt), {})
         relocated = receipt.replace('@@ _', '@@ "elsewhere"').replace("ResInfTemp 0", "ResInfTemp 19")
-        self.assertEqual(uses(relocated), {})
+        renamed_read = read.replace("ResInfTemp 0", "ResInfTemp 19")
+        renamed_binding = binding.replace("ResInfTemp 0", "ResInfTemp 19")
+        self.assertEqual(uses(relocated, local_forms=renamed_binding + renamed_read), {})
+        self.assertIn("assume", uses(relocated))
+        self.assertIn("assume", uses(relocated, local_forms=binding + renamed_read))
+        self.assertIn("assume", uses(receipt, local_forms=read))
+        self.assertIn("assume", uses(relocated, local_forms=binding + renamed_binding + read))
         for changed in (
             "",
             receipt + receipt,

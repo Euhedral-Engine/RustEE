@@ -449,9 +449,9 @@ and argument bindings reviewed for the proof. The release audit compares the
 pinned verifier's inferred enum-field resolutions in frame operations with
 the reviewed function paths, expression shapes and counts. These resolutions
 use the compiler's synthesized spec reads. The comparison ignores expression
-locations and renumbers local identifiers while retaining their kinds and
-identity across reads. Missing, duplicate or altered
-resolutions and explicit source assumptions fail the audit.
+locations and renumbers local identifiers by declaration order while
+retaining their kinds and binding identity across the function. Missing,
+duplicate or altered resolutions and explicit source assumptions fail the audit.
 Each Bazel action includes the locked sources of its dependencies and
 builds their specifications. Each job checks the verification counts and
 audits its compressed VIR even on cache hits. The weak-memory job also

@@ -88,49 +88,49 @@ STUB = "_VERUS_VERIFIED_"
 INFERRED_SPEC_READ = ["UnfinalizedReadKind", ":preliminary_kind", ["ReadKind", "Spec"], ":id", "18446744073709551615"]
 # The pinned Verus build emits these inferred enum resolutions for frame
 # moves. Fingerprints cover the whole VIR node, with expression spans erased
-# and local numbers canonicalized. Scrutinees, projections, inferred read
-# IDs, types, local kinds and repeated references must all match.
+# and local numbers canonicalized by function binding order. Scrutinees,
+# projections, inferred read IDs, types, local kinds and references must match.
 # The audit requires the exact multiset per function.
 FRAME_ENUM_RESOLUTIONS = {
     "euhedral_core::verus::frame_batch::cursor::impl&%0::advance": (
-        "b4d9d5685c4adde4c0a75f1292ff32a8e6f4866815c9d2f2940b00ef75770f14",
-        "073035b70d55013bfba0c29ee2a9d22eba937d71e6b72e4ee74b103fc2e311a6",
+        "d734de68ce8c939b686a6a792f6f4b20fcdf6ab7114b619a3637dee70ab87ab2",
+        "248fa3f9fe2ce8022c611ac431e806cb8d985f70f6da03840fa11cae409ff07c",
     ),
     "euhedral_core::verus::frame_batch::execute": (
-        "07990395287ad4e7a048df6dd1a4015763ccef2d4c7c85bf93ff42402d11dcab",
+        "44ee6802e8f6d1eb8032ce04a9dca2de62a3eded282a90decf43bc9216e8f78f",
     ),
     "euhedral_core::verus::once_continuation::complete": (
-        "17a2154779b15c95a611c7ee0123999772d3bcab7c9fc603bcc152523d799a1e",
+        "97693edfc9a520482a572018403e636841ddaa59b0547d03aff25084d421c0dd",
     ),
     "euhedral_core::verus::pipeline_payload::filter_input": (
-        "5e830c11a8822d6d9ab59d69d461c693f3da47c781a3da77db90179b9cd8ca4f",
+        "56aef5af537dc135bba7fb04358be75779b43f45b8207d3905c982619ae2ac00",
     ),
     "euhedral_core::verus::pipeline_payload::passed_previous": (
-        "c3873670a3326ef35871409f00e0105e107b8269a9e24033cd2e864e50c00dc9",
+        "964a95f87baeb15fbd5c27edb7400e8f5f4728914292792f65b1bedb12ea1f8c",
     ),
     "euhedral_core::verus::pipeline_payload::transform": (
         "74d1ffd2b19208eaaed0137bdc983b86d40d4acd7495767e6965436a35c108a7",
-        "b7034c680d763563ebdf5d5f7cd86ac91f3126e48efc72f465ed0f905351b6eb",
-        "032f0605a0836019fba04217d844599a3d7c47498af621f4df80ff7472325d93",
+        "00f34214a4dfbd0af4e65884316e78a853f8fdeb88a1b1f1cf5e19473a7354da",
+        "6dadb560a6bd26a33407c04930f30c71292250a2e9aba2b32b4422a79f2406b9",
     ),
     "euhedral_core::verus::pipeline_report::report": (
-        "1f85895a467d5dee81b27fbb97eedd74c6f2245f667ebed584ffb94e0e3fa62d",
-        "017cb90102077ae68eb7463b5ff6397f02570fdba107d0a1894fc7dd5dfeceba",
+        "172cbdb19271aad5f71f79876f8dedd0da34526a2632248921ec10515e85b1c4",
+        "ba2746ac8e5e56d5f2ff70913c51d5f40e5a9d50e7f72588ea398a5378057c1e",
     ),
     "euhedral_core::verus::pipeline_routing::placement": (
         "3d360cfb788fe9aa930780f20fc87c5de8e536c46da1f31455f6e856ecb62715",
-        "101dc67fb03eb8688d58b123405a609c021bbaa3f13c53574fa3da74161ea163",
+        "a8e4f3b5fc0c5a66c44f5c4dbe13e934ffaad00ee4506fb0ac65cb5d1e64bf74",
     ),
     "euhedral_core::verus::pipeline_routing::stage_placement": (
         "56d638f20c8944ea46c9d87930cf64f663eda778e08bdb69e48c4fd60ef7fc6b",
     ),
     "euhedral_core::verus::step_transfer::dispatch": (
-        "ee01f062db453ca137fb02e394907c052e7398f645d07d039f63fe4918c84f19",
-        "f0e0f6a854c55b961efa619b4b286a328ce24ee256a9e4b6295be204df6a1822",
-        "aae785a05646c3257cb580995f5a0a88fb4f3f303a8747b4babeaf95370cd4a9",
-        "f0e0f6a854c55b961efa619b4b286a328ce24ee256a9e4b6295be204df6a1822",
-        "aae785a05646c3257cb580995f5a0a88fb4f3f303a8747b4babeaf95370cd4a9",
-        "ee01f062db453ca137fb02e394907c052e7398f645d07d039f63fe4918c84f19",
+        "b5167d403fd51130dbf996e0a218e66ebfe168cfbee009441ce1920c6ac0e223",
+        "1a77f8f723b1d8735160ec0a1f9743b379417f39d703515047c1b2aa14d772c2",
+        "89c965682bd10252ea1b63332f8e1715c75c55272a0512d0f8dae0073ed8efc7",
+        "1a77f8f723b1d8735160ec0a1f9743b379417f39d703515047c1b2aa14d772c2",
+        "89c965682bd10252ea1b63332f8e1715c75c55272a0512d0f8dae0073ed8efc7",
+        "b5167d403fd51130dbf996e0a218e66ebfe168cfbee009441ce1920c6ac0e223",
     ),
     "euhedral_core::verus::step_transfer::settle_offer": (
         "68011692bed86024515c2233d51b6ae6e2757f12beca0357ee0e7abc5afbf429",
@@ -418,19 +418,43 @@ def is_has_resolved(assumption, scoped_moves=()):
             return False
 
 
-def frame_resolution_shape(node, local_ids):
+def frame_local_identity(node):
+    match node:
+        case ["VarIdent", str(name), ["VarIdentDisambiguate", kind, str(number)]] if (
+            kind in ("RustcId", "ResInfTemp") and re.fullmatch(r"0|[1-9][0-9]{0,19}", number)
+        ):
+            return name, kind, number
+        case _:
+            return None
+
+
+def frame_local_bindings(function):
+    """Assign stable local numbers from function parameters and pattern bindings."""
+    bindings = {}
+    for node in walk(function):
+        if not isinstance(node, list) or not node or node[0] not in ("Param", "PatternBinding"):
+            continue
+        identity = frame_local_identity(field(node, ":name"))
+        if identity is not None and identity not in bindings:
+            bindings[identity] = str(len(bindings))
+    return bindings
+
+
+def frame_resolution_shape(node, bindings):
     if not isinstance(node, list):
         return node
     if node and node[0] == "@@":
-        return ["@@", "_", *(frame_resolution_shape(child, local_ids) for child in node[2:])]
-    if (len(node) == 3 and node[0] == "VarIdentDisambiguate"
-            and node[1] in ("RustcId", "ResInfTemp")
-            and isinstance(node[2], str) and re.fullmatch(r"0|[1-9][0-9]{0,19}", node[2])):
-        key = tuple(node[1:])
-        return [*node[:2], str(local_ids.setdefault(key, len(local_ids)))]
-    return [frame_resolution_shape(child, local_ids) for child in node]
+        return ["@@", "_", *(frame_resolution_shape(child, bindings) for child in node[2:])]
+    identity = frame_local_identity(node)
+    if identity is not None:
+        name, kind, _ = identity
+        return ["VarIdent", name, ["VarIdentDisambiguate", kind, bindings[identity]]]
+    return [frame_resolution_shape(child, bindings) for child in node]
 
-def frame_resolution_fingerprint(assumption):
+
+def frame_resolution_fingerprint(assumption, bindings):
+    if len(assumption) != 8 or field(assumption, ":msg") != "None":
+        return None
     expr = field(assumption, ":expr")
     if not isinstance(expr, list) or len(expr) != 4 or expr[0] != "@@":
         return None
@@ -443,7 +467,10 @@ def frame_resolution_fingerprint(assumption):
         return None
     if not any(node[:2] == ["UnaryOpr", "HasResolved"] for node in nodes):
         return None
-    return sha256(repr(frame_resolution_shape(assumption, {})).encode()).hexdigest()
+    identities = {identity for node in nodes if (identity := frame_local_identity(node)) is not None}
+    if not identities or not identities.issubset(bindings):
+        return None
+    return sha256(repr(frame_resolution_shape(assumption, bindings)).encode()).hexdigest()
 
 
 def uses_in_body(function, views):
@@ -460,6 +487,8 @@ def uses_in_body(function, views):
             expected_frame_moves = Counter(FRAME_ENUM_RESOLUTIONS.get(module_name(path), ()))
             scoped_moves = SCOPED_ENUM_MOVES.get(owner, {}).get(within(path, module), ())
 
+    bindings = frame_local_bindings(function) if expected_frame_moves else {}
+
     def add(pattern):
         found[pattern] = found.get(pattern, 0) + 1
 
@@ -468,7 +497,7 @@ def uses_in_body(function, views):
             continue
         if node[0] == ">" and node[1] == "AssertAssume" and field(node, ":is_assume") == "true":
             if not is_has_resolved(node, scoped_moves):
-                fingerprint = frame_resolution_fingerprint(node) if expected_frame_moves else None
+                fingerprint = frame_resolution_fingerprint(node, bindings) if expected_frame_moves else None
                 if fingerprint in expected_frame_moves:
                     frame_moves[fingerprint] += 1
                 else:
