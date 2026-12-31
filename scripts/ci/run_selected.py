@@ -114,12 +114,21 @@ def run(step, kind, selected, flags):
         return result
 
 
+def selection_input(step):
+    if step.startswith("windows-") and (path := os.environ.get("BAZEL_SELECTION_FILE")):
+        try:
+            return Path(path).read_text(encoding="ascii")
+        except (OSError, ValueError):
+            return None
+    return os.environ.get("BAZEL_SELECTION")
+
+
 def main():
     step, kind, *arguments = sys.argv[1:]
     separator = arguments.index("--")
     targets = arguments[:separator]
     flags = arguments[separator + 1:]
-    carried = carried_keys(os.environ.get("BAZEL_SELECTION"))
+    carried = carried_keys(selection_input(step))
     selected = targets_to_run(step, kind, targets, carried, discover)
     if not selected:
         print(f"Reused passes for all {step} targets")

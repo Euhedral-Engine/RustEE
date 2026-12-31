@@ -964,7 +964,7 @@ jobs:
         shell: bash
     env:
       MSYS_NO_PATHCONV: "1" # Keep Bazel labels intact in Git Bash.
-      MSYS2_ENV_CONV_EXCL: WINDOWS_HISTORY;BAZEL_SELECTION
+      MSYS2_ENV_CONV_EXCL: WINDOWS_HISTORY
       FORGE_NO_CANCEL_ON_FAILURE: "true"
     outputs:
       digests: ${{ steps.digest.outputs.digests }}
@@ -1032,19 +1032,9 @@ jobs:
         run: bash scripts/ci/run_windows_selected.sh windows-cuda test //euhedral-media:unit_cuda_test -- --config=ci --platforms=@euhedral_build//platforms:windows_x86_64 --test_tag_filters=gpu
 
       - name: Report Windows target results
-        if: "!cancelled()"
+        if: "!cancelled() && env.WINDOWS_PICKER_PYTHON != '' && env.BAZEL_RESULTS != ''"
         id: evidence
-        run: |
-          if [ -n "${BAZEL_RESULTS:-}" ]; then
-            results=$(cygpath -u "$BAZEL_RESULTS")
-            if [ -f "$results" ]; then
-              targets=$(sort -u "$results" | paste -sd ',' -)
-              rm -f "$results"
-              if [ "${#targets}" -le 24576 ]; then
-                printf 'targets=%s\n' "$targets" >> "$GITHUB_OUTPUT"
-              fi
-            fi
-          fi
+        run: '"$WINDOWS_PICKER_PYTHON" -I scripts/ci/windows_wire.py'
 
       - name: Stop the Bazel server
         if: always()

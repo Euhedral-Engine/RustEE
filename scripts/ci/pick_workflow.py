@@ -14,7 +14,7 @@ CHECKED_PATHS = [
     "scripts/ci/digest.py", "scripts/ci/merge_push.py", "scripts/ci/pick.py",
     "scripts/ci/native_identity.py", "scripts/ci/pick_workflow.py", "scripts/ci/proof_digest.py",
     "scripts/ci/run_selected.py", "scripts/ci/run_miri_shard.py", "scripts/ci/select_checks.py",
-    "scripts/ci/windows_picker.py", "scripts/ci/run_windows_selected.sh",
+    "scripts/ci/windows_picker.py", "scripts/ci/run_windows_selected.sh", "scripts/ci/windows_wire.py",
 ]
 GROUPS = {
     "linux-tests": ("Linux Bazel checks", "Run Bazel tests"),
@@ -173,7 +173,7 @@ def choose(env):
     revision = base_sha if env["EVENT"] == "pull_request" else "HEAD"
     with TemporaryDirectory() as directory:
         trusted = Path(directory)
-        for script in ("pick.py", "merge_push.py", "select_checks.py", "run_miri_shard.py", "run_selected.py"):
+        for script in ("pick.py", "merge_push.py", "select_checks.py", "run_miri_shard.py", "run_selected.py", "windows_wire.py"):
             (trusted / script).write_text(git("show", f"{revision}:scripts/ci/{script}") + "\n", encoding="utf-8")
         groups.update(miri_groups(trusted, catalog))
         groups.update(verus_groups(catalog))
@@ -212,7 +212,9 @@ def main():
     except (KeyError, ValueError, TypeError, OSError, subprocess.CalledProcessError) as error:
         print(f"Running all Bazel targets after {type(error).__name__}", file=sys.stderr)
         result = {}
-    lines = [f"{name}={packed(value)}\n" for name, value in result.items()]
+    lines = [
+        f"{name}={value if name == 'windows_history' else packed(value)}\n" for name, value in result.items()
+    ]
     if any(len(line.encode("utf-8")) > MAX_OUTPUT_BYTES for line in lines):
         print("Picker output is too large; running all targets", file=sys.stderr)
         return
