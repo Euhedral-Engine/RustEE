@@ -2,7 +2,8 @@
 
 use super::box_owner::BoxOwner;
 use super::frame_ownership::{
-    CANCELLED_ADDRESS, cast_pointer, decode_error, decode_result, drop_failure,
+    CANCELLED_ADDRESS, Terminal, cast_pointer, decode_error, decode_result, drop_failure,
+    select_owner,
 };
 use vstd::prelude::*;
 use vstd::raw_ptr::ptr_ref;
@@ -12,9 +13,10 @@ use vstd::std_specs::result::ResultAdditionalSpecFns;
 #[verus_spec(typed =>
     with Tracked(custody): Tracked<BoxOwner<F>> -> transferred: Tracked<BoxOwner<F>>
     requires custody.ptr() == pointer, custody.is_init(), pointer.addr() != 0,
+        vstd::layout::size_of::<F>() != vstd::layout::size_of::<Rejected>(),
     ensures typed == pointer, transferred@ == custody,
 )]
-pub(super) fn exercise_downcasts<F, H>(pointer: *mut F) -> *mut F {
+pub(super) fn exercise_downcasts<F, H, Rejected>(pointer: *mut F) -> *mut F {
     proof_decl! { let tracked erased_custody; }
     let erased = {
         proof_with! { Tracked(custody) => Tracked(erased_custody) }
@@ -22,23 +24,21 @@ pub(super) fn exercise_downcasts<F, H>(pointer: *mut F) -> *mut F {
     };
     let compact = cast_pointer::<H, u8>(erased);
     let recovered = cast_pointer::<u8, H>(compact);
-    proof_decl! { let tracked declined; }
-    let result = {
-        proof_with! { Tracked(erased_custody) => Tracked(declined) }
-        super::frame_ownership::downcast_owner::<F, _, _>(recovered, recovered, false)
-    };
+    let result = select_owner(recovered, false);
+    proof_decl! {
+        let tracked declined = route_downcast::<F, Rejected, H>(erased_custody, recovered, result, false);
+    }
     let refused = match result {
         Ok(_) => unreached(),
         Err(owner) => owner,
     };
     proof_decl! {
         let tracked refused_custody = declined.tracked_unwrap_err();
-        let tracked matched;
     }
-    let result = {
-        proof_with! { Tracked(refused_custody) => Tracked(matched) }
-        super::frame_ownership::downcast_owner::<F, _, _>(refused, refused, true)
-    };
+    let result = select_owner(refused, true);
+    proof_decl! {
+        let tracked matched = route_downcast::<F, F, H>(refused_custody, refused, result, true);
+    }
     let accepted = match result {
         Ok(owner) => owner,
         Err(_) => unreached(),
@@ -52,10 +52,9 @@ pub(super) fn exercise_downcasts<F, H>(pointer: *mut F) -> *mut F {
         super::frame_ownership::transfer_pointer::<F, H, F>(accepted)
     };
     proof! {
-            broadcast use vstd::raw_ptr::ptrs_mut_eq_sized;
-    use vstd::std_specs::result::ResultAdditionalSpecFns;
-            assert(typed == pointer);
-        }
+        broadcast use vstd::raw_ptr::ptrs_mut_eq_sized;
+        assert(typed == pointer);
+    }
     proof_decl! { let tracked permission = typed_custody.readable(); }
     let payload = verus_exec_expr! { ptr_ref(typed, Tracked(permission)) };
     proof! { assert(*payload == typed_custody.value()); }
@@ -64,6 +63,28 @@ pub(super) fn exercise_downcasts<F, H>(pointer: *mut F) -> *mut F {
 }
 
 verus! {
+
+proof fn route_downcast<F, Requested, H>(
+    tracked custody: BoxOwner<F>,
+    pointer: *mut H,
+    branch: Result<*mut H, *mut H>,
+    matches: bool,
+) -> (tracked transferred: Result<BoxOwner<F>, BoxOwner<F>>)
+    requires
+        custody.is_init(),
+        custody.ptr().addr() == pointer.addr(),
+        custody.ptr()@.provenance == pointer@.provenance,
+        branch == if matches { Ok(pointer) } else { Err(pointer) },
+        matches ==> vstd::layout::size_of::<F>() == vstd::layout::size_of::<Requested>(),
+    ensures transferred == if branch.is_ok() { Ok(custody) } else { Err(custody) },
+{
+    if branch.is_ok() {
+        Ok(custody)
+    } else {
+        Err(custody)
+    }
+}
+
 
 pub(super) fn consume_result<T>(pointer: *mut T) -> (effect: Result<(), Option<*mut T>>)
     ensures
@@ -97,8 +118,11 @@ pub(super) fn discard_result<T>(pointer: *mut T) -> (effect: Option<*mut T>)
 } // verus!
 
 #[verus_verify]
-#[verus_spec(out => ensures *out == *original)]
-pub(super) fn exercise_terminal<F>(original: Box<F>) -> Box<F> {
+#[verus_spec(out =>
+    requires vstd::layout::size_of::<F>() != vstd::layout::size_of::<Rejected>(),
+    ensures *out == *original,
+)]
+pub(super) fn exercise_terminal<F, Rejected>(original: Box<F>) -> Box<F> {
     proof_decl! { let tracked exposed; }
     let pointer = {
         proof_with! { => Tracked(exposed) }
@@ -107,7 +131,7 @@ pub(super) fn exercise_terminal<F>(original: Box<F>) -> Box<F> {
     proof_decl! { let tracked recovered; }
     let typed = {
         proof_with! { Tracked(exposed) => Tracked(recovered) }
-        exercise_downcasts::<F, u8>(pointer)
+        exercise_downcasts::<F, u8, Rejected>(pointer)
     };
     // SAFETY: The original allocation is owned by the recovered permission.
     unsafe {
@@ -162,32 +186,64 @@ pub(super) fn exercise_failure<F>(original: Box<F>, dispose: bool) -> Result<Box
 }
 
 #[verus_verify]
+#[verus_spec(out => ensures *out.0 == *original, out.1 == terminal)]
+pub(super) fn receive_finalization<F>(original: Box<F>, terminal: Terminal) -> (Box<F>, Terminal) {
+    proof_decl! { let tracked exposed; }
+    let pointer = {
+        proof_with! { => Tracked(exposed) }
+        super::box_owner::into_raw(original)
+    };
+    proof_decl! { let tracked received; }
+    let (pointer, operation) = {
+        proof_with! { Tracked(exposed) => Tracked(received) }
+        super::frame_ownership::finish_frame::<F, _>(pointer, terminal)
+    };
+    // SAFETY: This recipient owns the allocation passed in the terminal handoff.
+    let owner = unsafe {
+        proof_with! { Tracked(received) }
+        super::box_owner::from_raw(pointer)
+    };
+    (owner, operation)
+}
+
+#[verus_verify]
+#[verus_spec(out => ensures *out.0 == *original, out.1 == error)]
+pub(super) fn receive_error_finalization<F, E>(original: Box<F>, error: E) -> (Box<F>, E) {
+    proof_decl! { let tracked exposed; }
+    let pointer = {
+        proof_with! { => Tracked(exposed) }
+        super::box_owner::into_raw(original)
+    };
+    proof_decl! { let tracked received; }
+    let (pointer, error) = {
+        proof_with! { Tracked(exposed) => Tracked(received) }
+        super::frame_ownership::finish_frame_with_error::<F, _, _>(pointer, error)
+    };
+    // SAFETY: This recipient owns the allocation passed in the error handoff.
+    let owner = unsafe {
+        proof_with! { Tracked(received) }
+        super::box_owner::from_raw(pointer)
+    };
+    (owner, error)
+}
+
+#[verus_verify]
+#[verus_spec(out => ensures *out == *original)]
+pub(super) fn refuse_u8_from_u16(original: Box<u16>) -> Box<u16> {
+    exercise_terminal::<u16, u8>(original)
+}
+
+#[verus_verify]
 #[verus_spec(out =>
-    with Tracked(custody): Tracked<BoxOwner<F>>
-    requires custody.ptr() == pointer, custody.is_init(), pointer.addr() != 0,
-    ensures out == (pointer, error),
+    ensures *out.0.0 == *finished, out.0.1 == Terminal::Finally,
+        *out.1.0 == *recycled, out.1.1 == Terminal::Recycle,
 )]
-pub(super) fn exercise_error_finalization<F, E>(pointer: *mut F, error: E) -> (*mut F, E) {
-    proof_decl! { let tracked erased_custody; }
-    let erased = {
-        proof_with! { Tracked(custody) => Tracked(erased_custody) }
-        super::frame_ownership::transfer_pointer::<F, F, u8>(pointer)
-    };
-    let effect = {
-        proof_with! { Tracked(erased_custody) }
-        super::frame_ownership::finish_frame_with_error::<F, _, _, _>(
-            erased,
-            error,
-            verus_exec_expr! { |received: *mut u8, error: E| -> (out: (*mut u8, E))
-                ensures out == (received, error),
-                { (received, error) }
-            },
-        )
-    };
-    let typed = cast_pointer::<u8, F>(effect.0);
-    proof! {
-        broadcast use vstd::raw_ptr::ptrs_mut_eq_sized;
-        assert(typed == pointer);
-    }
-    (typed, effect.1)
+pub(super) fn receive_normal_and_recycle<F, R>(
+    finished: Box<F>,
+    recycled: Box<R>,
+) -> ((Box<F>, Terminal), (Box<R>, Terminal)) {
+    (
+        receive_finalization(finished, Terminal::Finally),
+        receive_finalization(recycled, Terminal::Recycle),
+    )
 }

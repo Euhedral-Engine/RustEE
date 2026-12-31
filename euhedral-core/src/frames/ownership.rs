@@ -6,6 +6,18 @@ use vstd::prelude::*;
 
 verus! {
 
+pub(super) enum Terminal {
+    Finally,
+    Recycle,
+}
+
+#[inline]
+pub(super) fn select_owner<T>(owner: T, matches: bool) -> (out: Result<T, T>)
+    ensures out == if matches { Ok(owner) } else { Err(owner) },
+{
+    if matches { Ok(owner) } else { Err(owner) }
+}
+
 pub(super) const CANCELLED_ADDRESS: usize = 1;
 
 #[inline]
@@ -139,34 +151,6 @@ pub(super) fn transfer_pointer<A, T, U>(pointer: *mut T) -> *mut U {
 }
 
 #[verus_verify]
-#[inline]
-#[verus_spec(out =>
-    with Tracked(custody): Tracked<BoxOwner<A>>
-        -> transferred: Tracked<Result<BoxOwner<A>, BoxOwner<A>>>
-    requires
-        custody.is_init(),
-        custody.ptr().addr() == pointer.addr(),
-        custody.ptr()@.provenance == pointer@.provenance,
-    ensures
-        out == if matches { Ok(owner) } else { Err(owner) },
-        transferred@ == if matches { Ok(custody) } else { Err(custody) },
-)]
-#[allow(
-    clippy::extra_unused_type_parameters,
-    reason = "the allocation type is carried by the erased proof permission"
-)]
-pub(super) fn downcast_owner<A, T, P>(owner: T, pointer: *mut P, matches: bool) -> Result<T, T> {
-    let _ = pointer;
-    if matches {
-        proof_with! { |= Tracked(Ok(custody)) }
-        Ok(owner)
-    } else {
-        proof_with! { |= Tracked(Err(custody)) }
-        Err(owner)
-    }
-}
-
-#[verus_verify]
 #[inline(always)]
 #[verus_spec(owner =>
     with Tracked(custody): Tracked<BoxOwner<T>>
@@ -189,42 +173,40 @@ pub(super) unsafe fn recover_failure<T>(pointer: *mut T) -> Box<T> {
 #[inline(always)]
 #[verus_spec(out =>
     with Tracked(custody): Tracked<BoxOwner<A>>
+        -> handoff: Tracked<BoxOwner<A>>
     requires
         custody.is_init(),
         pointer.addr() != 0,
         custody.ptr().addr() == pointer.addr(),
         custody.ptr()@.provenance == pointer@.provenance,
-        finish.requires((pointer,)),
-    ensures finish.ensures((pointer,), out),
+    ensures handoff@ == custody, out == (pointer, terminal),
 )]
 #[allow(
     clippy::extra_unused_type_parameters,
     reason = "the concrete allocation type is carried by the erased proof permission"
 )]
-pub(super) fn finish_frame<A, H, R>(pointer: *mut H, finish: impl FnOnce(*mut H) -> R) -> R {
-    finish(pointer)
+pub(super) fn finish_frame<A, H>(pointer: *mut H, terminal: Terminal) -> (*mut H, Terminal) {
+    proof_with! { |= Tracked(custody) }
+    (pointer, terminal)
 }
 
 #[verus_verify]
 #[inline(always)]
 #[verus_spec(out =>
     with Tracked(custody): Tracked<BoxOwner<A>>
+        -> handoff: Tracked<BoxOwner<A>>
     requires
         custody.is_init(),
         pointer.addr() != 0,
         custody.ptr().addr() == pointer.addr(),
         custody.ptr()@.provenance == pointer@.provenance,
-        finish.requires((pointer, error)),
-    ensures finish.ensures((pointer, error), out),
+    ensures handoff@ == custody, out == (pointer, error),
 )]
 #[allow(
     clippy::extra_unused_type_parameters,
     reason = "the concrete allocation type is carried by the erased proof permission"
 )]
-pub(super) fn finish_frame_with_error<A, H, E, R>(
-    pointer: *mut H,
-    error: E,
-    finish: impl FnOnce(*mut H, E) -> R,
-) -> R {
-    finish(pointer, error)
+pub(super) fn finish_frame_with_error<A, H, E>(pointer: *mut H, error: E) -> (*mut H, E) {
+    proof_with! { |= Tracked(custody) }
+    (pointer, error)
 }
