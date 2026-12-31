@@ -123,7 +123,7 @@ impl CacheDirectory {
         );
     }
 
-    /// Rebuild the routes off the worker path. Retry if another cache changed the directory.
+    /// Rebuild the routes at registration or withdrawal. Retry if another cache changed the directory.
     #[cold]
     fn publish(
         &self,
