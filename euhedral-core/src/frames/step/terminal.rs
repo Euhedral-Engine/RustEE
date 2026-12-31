@@ -9,20 +9,24 @@ pub(super) fn retire<F, T, A, P>(
     frame: F,
     terminal: T,
     take: impl FnOnce(F, T) -> (F, A),
-    recycle: impl FnOnce(F) -> Result<(), P>,
+    recycle: impl FnOnce(F, A) -> (Result<(), P>, A),
     report: impl FnOnce(A),
 ) -> (result: Result<(), P>)
     requires
         take.requires((frame, terminal)),
         forall|ready: F, after: A| #[trigger] take.ensures((frame, terminal), (ready, after)) ==>
-            recycle.requires((ready,)) && report.requires((after,)),
+            recycle.requires((ready, after)),
+        forall|ready: F, after: A, outcome: Result<(), P>, receipt: A|
+            take.ensures((frame, terminal), (ready, after)) &&
+                #[trigger] recycle.ensures((ready, after), (outcome, receipt)) ==>
+                receipt == after && report.requires((receipt,)),
     ensures
         exists|ready: F, after: A| #[trigger] take.ensures((frame, terminal), (ready, after))
-            && recycle.ensures((ready,), result) && report.ensures((after,), ()),
+            && recycle.ensures((ready, after), (result, after)) && report.ensures((after,), ()),
 {
     let (ready, after) = take(frame, terminal);
-    let recycled = recycle(ready);
-    report(after);
+    let (recycled, receipt) = recycle(ready, after);
+    report(receipt);
     recycled
 }
 

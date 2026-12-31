@@ -1,4 +1,6 @@
 use super::super::pipeline_payload::{filter_input, transform};
+use super::super::pipeline_report::report;
+use super::super::step_terminal::retire;
 use super::{Transition, transition};
 use vstd::prelude::*;
 
@@ -45,6 +47,35 @@ fn a_two_stage_pipeline_carries_output_into_its_successful_consumer() {
         assert(consumed == Some(()));
         assert(decision is Success);
     }
+}
+
+fn a_recycle_panic_still_delivers_the_report_payload() {
+    let recycled = retire(
+        1u64,
+        9u64,
+        |frame: u64, terminal: u64| -> (ready: (u64, u64))
+            ensures ready == (frame, terminal),
+        { (frame, terminal) },
+        |frame: u64, after: u64| -> (receipt: (Result<(), u64>, u64))
+            requires frame == 1 && after == 9,
+            ensures receipt == (Err(7), after),
+        { (Err(7), after) },
+        |receipt: u64| requires receipt == 9 {},
+    );
+    proof! { assert(recycled == Err(7)); }
+}
+
+fn completion_runs_without_a_slot() {
+    report(
+        (),
+        None::<()>,
+        Some(9u64),
+        |slot: (), outcome: (), completion: Option<u64>| -> (receipt: Option<u64>)
+            requires false,
+            ensures receipt == completion,
+        { completion },
+        |callback: u64| requires callback == 9 {},
+    );
 }
 
 } // verus!

@@ -141,7 +141,10 @@ impl<S: Stepper> StepFrame<S> {
                 let after = frame.stepper.take_terminal(terminal);
                 (frame, after)
             },
-            |frame| panic::catch_unwind(AssertUnwindSafe(|| Self::recycle(frame))),
+            |frame, after| {
+                let recycled = panic::catch_unwind(AssertUnwindSafe(|| Self::recycle(frame)));
+                (recycled, after)
+            },
             S::after_recycle,
         );
         if let Err(payload) = recycled {

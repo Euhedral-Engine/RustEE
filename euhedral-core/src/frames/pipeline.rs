@@ -413,7 +413,10 @@ impl<I, C> PipelineStepper<I, C> {
             outcome,
             slot,
             completion,
-            |slot, outcome| slot.finish(outcome),
+            |slot, outcome, completion| {
+                slot.finish(outcome);
+                completion
+            },
             |completion| completion(),
         );
     }
