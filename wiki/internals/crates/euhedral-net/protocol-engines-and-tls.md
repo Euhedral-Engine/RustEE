@@ -28,7 +28,7 @@ Every wire codec under [`euhedral-net/src/proto/`](../../../../euhedral-net/src/
 
 ---
 
-## 3. HTTP/3 + QPACK Engine over `quinn-proto` (`proto/h3/`, `server/quic.rs`, `client/h3.rs`, feature `http3`)
+## 3. HTTP/3 + QPACK Engine over `quinn-proto` (`proto/h3/`, `server/quic/mod.rs`, `client/h3.rs`, feature `http3`)
 
 - **Exact `ConnectionHandle` indexing & endpoint event pump:** `H3EndpointCore` (`QuicEndpointSource` / `ClientQuicSource`) stores connections in `Vec<Option<QuicConn>>` indexed directly by `quinn_proto::ConnectionHandle(usize).0` (never a separate `Slab`, whose indices would drift from `Endpoint`'s internal slab!) and **always** pumps `conn.poll_endpoint_events()` -> `endpoint.handle_event(handle, ep_ev)` so connection IDs rotate and drained slots reclaim in lockstep.
 - **Zero-allocation multiplexed deadline heap:** Rather than arming a timeout per connection per packet, `H3EndpointCore` maintains an endpoint-local `IndexedHeap<Instant>` (`O(log N)` in-place `update`) driving at most **one** endpoint timeout in the source's own heap, re-armed only when `peek_min` moves earlier.

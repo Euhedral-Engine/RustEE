@@ -679,3 +679,55 @@ impl<T: Drive> Station<T> {
         self.inbox.enter().events.poll()
     }
 }
+
+#[test]
+fn closing_a_ready_queue_disposes_a_frame_published_after_the_last_poll() {
+    let queue = ReadyQueue::new();
+    assert!(queue.entries.enter());
+    queue.close_now();
+
+    let mut closer = queue.frames.enter();
+    assert!(closer.rx.poll().is_none());
+    assert!(queue.tx.offer(ordered_frame(7)).is_ok());
+    queue.discard_items(&mut |_| panic!("publisher cannot claim the closer's consumer"));
+
+    let mut discarded = Vec::new();
+    if queue.release_discard_claim(closer) {
+        queue.discard_items(&mut |frame| discarded.push(frame.header().id_hash()));
+    }
+
+    assert_eq!(discarded, [7]);
+    assert_eq!(queue.entries.count(), 0);
+}
+
+#[test]
+fn a_closed_admission_gate_returns_the_original_frame_without_changing_the_count() {
+    let queue = ReadyQueue::new();
+    assert!(queue.offer(ordered_frame(1)).is_ok());
+    // The gate can close after an offer reads the fast finishing flag.
+    queue.entries.close();
+
+    let drops = Arc::new(AtomicUsize::new(0));
+    let finalized = Arc::new(AtomicUsize::new(0));
+    let frame = FrameBox::new(
+        FrameHeader::new(7),
+        DropCountFrame {
+            drops: drops.clone(),
+            finalized: finalized.clone(),
+        },
+    );
+    let original = std::ptr::from_ref(frame.downcast_ref::<DropCountFrame>().unwrap());
+    let count = queue.entries.count();
+
+    let returned = queue.offer(frame).expect_err("admission gate is closed");
+
+    assert_eq!(
+        std::ptr::from_ref(returned.downcast_ref::<DropCountFrame>().unwrap()),
+        original
+    );
+    assert_eq!(returned.header().id_hash(), 7);
+    assert!(returned.is_alive());
+    assert_eq!(drops.load(Ordering::Relaxed), 0);
+    assert_eq!(finalized.load(Ordering::Relaxed), 0);
+    assert_eq!(queue.entries.count(), count);
+}

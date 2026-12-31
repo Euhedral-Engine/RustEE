@@ -1,0 +1,551 @@
+use super::h1_wire::{h1_read_exact_body, h1_read_head};
+#[cfg(feature = "http3")]
+use super::h3_wire::H3LoopbackClient;
+use super::rig::ServerRig;
+use super::service::TestService;
+#[cfg(feature = "http3")]
+use super::support::udp_config;
+use super::support::{
+    PATIENCE, SignalFrame, loopback_ephemeral, recv_patience, start_lattice, tcp_config,
+    write_all_eintr,
+};
+#[cfg(feature = "http3")]
+use super::test_certs::make_test_ca_and_leaf_cert;
+#[cfg(feature = "http3")]
+use super::tls::make_quic_tls_server_config;
+use euhedral_core::frames::{Frame, FrameBox, FrameError, FrameHeader};
+use euhedral_graph::clock::Clock;
+use euhedral_io::AsyncIoOptions;
+use euhedral_net::ManualHttpServer;
+#[cfg(feature = "http3")]
+use euhedral_net::message::Method;
+use euhedral_net::message::ResponseHead;
+use euhedral_net::piece::{Piece, PieceChain};
+use euhedral_net::server::{EuhedralHttpServer, HttpServerConfig, StopPolicy};
+use std::io;
+use std::io::Read;
+use std::net::{TcpListener, TcpStream};
+use std::num::NonZeroU64;
+#[cfg(feature = "http3")]
+use std::sync::Arc;
+use std::sync::mpsc;
+use std::thread::{self, ThreadId};
+use std::time::{Duration, Instant};
+
+fn drive_http_until<T>(
+    server: &mut ManualHttpServer,
+    what: &str,
+    mut ready: impl FnMut() -> Option<T>,
+) -> T {
+    let deadline = Instant::now() + PATIENCE;
+    let budget = NonZeroU64::MIN;
+    loop {
+        if let Some(value) = ready() {
+            return value;
+        }
+        assert!(Instant::now() < deadline, "{what}");
+        assert!(server.drive(budget) <= budget.get());
+    }
+}
+
+const GATED_REQUEST: &[u8] = b"GET /gated-detached HTTP/1.1\r\nHost: localhost\r\n\r\n";
+
+fn assert_handoff_response(client: &mut TcpStream) {
+    let mut buf = Vec::new();
+    let response = h1_read_head(client, &mut buf);
+    assert_eq!(response.status, 200);
+    assert_eq!(h1_read_exact_body(client, &mut buf, 6), b"unary:");
+}
+
+#[test]
+fn attach_then_detach_retires_its_sources_before_the_lattice_closes() {
+    let lattice = start_lattice();
+    let before_attach = lattice.registry().upstream_handle_count();
+    let server = EuhedralHttpServer::serve_manual(
+        tcp_config(loopback_ephemeral()),
+        AsyncIoOptions::default(),
+        Clock::wall(),
+        TestService::new(),
+    )
+    .unwrap();
+    let handle = server.attach(&lattice).unwrap();
+    let kept_handle = handle.clone();
+    let addr = kept_handle.tcp_addr().unwrap();
+    assert_eq!(
+        lattice.registry().upstream_handle_count(),
+        before_attach + 1
+    );
+
+    let mut completion = handle.detach(StopPolicy::immediate()).unwrap();
+    let deadline = Instant::now() + PATIENCE;
+    let sockets = loop {
+        if let Some(sockets) = completion.try_take() {
+            break sockets;
+        }
+        assert!(
+            !completion.is_failed(),
+            "the live lattice interrupted detach"
+        );
+        assert!(
+            Instant::now() < deadline,
+            "detach did not retire its sources"
+        );
+        std::thread::yield_now();
+    };
+
+    assert!(kept_handle.is_intake_closed());
+    assert_eq!(lattice.registry().upstream_handle_count(), before_attach);
+    assert!(lattice.start().is_ok());
+    let restarted = EuhedralHttpServer::serve_manual_with_sockets(
+        HttpServerConfig::default(),
+        sockets,
+        Clock::wall(),
+        TestService::new(),
+    )
+    .unwrap();
+    assert_eq!(restarted.handle().tcp_addr(), Some(addr));
+    lattice.close().wait();
+}
+
+#[test]
+fn live_manual_connections_survive_attach_refusal_and_lattice_handoff() {
+    let listener = TcpListener::bind(loopback_ephemeral()).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let mut client = TcpStream::connect(addr).unwrap();
+    client.set_read_timeout(Some(PATIENCE)).unwrap();
+    let (stream, _) = listener.accept().unwrap();
+    let service = TestService::new();
+    let gate = service.set_detached_gate();
+    let (error, listener) = EuhedralHttpServer::serve_manual_with_listener(
+        tcp_config(loopback_ephemeral()),
+        listener,
+        AsyncIoOptions::default(),
+        Clock::wall(),
+        service.clone(),
+    )
+    .expect_err("a bind address conflicts with a pre-bound listener");
+    assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+    assert_eq!(listener.local_addr().unwrap(), addr);
+    let mut server = EuhedralHttpServer::serve_manual_with_listener(
+        HttpServerConfig::default(),
+        listener,
+        AsyncIoOptions::default(),
+        Clock::wall(),
+        service.clone(),
+    )
+    .unwrap();
+    server.adopt_tcp(stream).expect("adopt the accepted client");
+    write_all_eintr(&mut client, GATED_REQUEST).unwrap();
+    let adopted_responder = drive_http_until(
+        &mut server,
+        "adopted request did not reach the service",
+        || gate.try_recv().ok(),
+    );
+
+    let gate = service.set_detached_gate();
+    let mut listener_client = TcpStream::connect(addr).unwrap();
+    listener_client.set_read_timeout(Some(PATIENCE)).unwrap();
+    write_all_eintr(&mut listener_client, GATED_REQUEST).unwrap();
+    let listener_responder = drive_http_until(
+        &mut server,
+        "listener-accepted request did not reach the service",
+        || gate.try_recv().ok(),
+    );
+
+    let closed = start_lattice();
+    closed.close().wait();
+    let server = match server.attach(&closed) {
+        Err((_, server)) => server,
+        Ok(_) => panic!("closed lattice accepted the live server"),
+    };
+    assert_eq!(server.handle().tcp_addr(), Some(addr));
+
+    let lattice = start_lattice();
+    let handle = match server.attach(&lattice) {
+        Ok(handle) => handle,
+        Err((err, _)) => panic!("attach to running lattice failed: {err}"),
+    };
+    for (mut responder, client) in [
+        (adopted_responder, &mut client),
+        (listener_responder, &mut listener_client),
+    ] {
+        responder
+            .respond(
+                ResponseHead::new(200),
+                PieceChain::single(Piece::from_static(b"unary:")),
+            )
+            .unwrap();
+        assert_handoff_response(client);
+    }
+
+    write_all_eintr(
+        &mut client,
+        b"GET /unary HTTP/1.1\r\nHost: localhost\r\n\r\n",
+    )
+    .unwrap();
+    assert_handoff_response(&mut client);
+    let (stopped, rx) = SignalFrame::pair();
+    handle.stop_now(stopped);
+    assert!(handle.detach(StopPolicy::immediate()).is_err());
+    recv_patience(&rx, "attached server stopped");
+    lattice.close().wait();
+}
+
+struct LateCallback {
+    intake: bool,
+    tx: mpsc::Sender<(bool, ThreadId)>,
+}
+
+impl Frame for LateCallback {
+    fn execute(&mut self, _header: &mut FrameHeader) -> Result<(), FrameError> {
+        self.tx.send((self.intake, thread::current().id())).unwrap();
+        Ok(())
+    }
+}
+
+#[test]
+fn detached_listener_restarts_after_the_old_lattice_closes() {
+    let service = TestService::new();
+    let gate = service.set_detached_gate();
+    let server = EuhedralHttpServer::serve_manual(
+        tcp_config(loopback_ephemeral()),
+        AsyncIoOptions::default(),
+        Clock::wall(),
+        service,
+    )
+    .unwrap();
+    let lattice = start_lattice();
+    let handle = match server.attach(&lattice) {
+        Ok(handle) => handle,
+        Err((err, _)) => panic!("attach to running lattice failed: {err}"),
+    };
+    let clone = handle.clone();
+    let addr = handle.tcp_addr().unwrap();
+    let mut client = TcpStream::connect(addr).unwrap();
+    client.set_read_timeout(Some(PATIENCE)).unwrap();
+    write_all_eintr(&mut client, GATED_REQUEST).unwrap();
+    let mut responder = recv_patience(&gate, "request held during detach");
+
+    let policy = StopPolicy {
+        drain_limit: None,
+        goaway_rtt_grace: Duration::ZERO,
+        stop_linger_limit: Duration::ZERO,
+        signal_active_streams: true,
+    };
+    let (intake_closed, intake_rx) = SignalFrame::pair();
+    handle.on_intake_closed(intake_closed);
+    let mut completion = clone.detach(policy).expect("detach bound listener");
+    recv_patience(&intake_rx, "detach closed intake");
+    assert!(
+        handle.detach(policy).is_err(),
+        "second detach claimed the listener"
+    );
+    assert!(
+        completion.try_take().is_none(),
+        "detach released an active request"
+    );
+    let (stopped, stopped_rx) = SignalFrame::pair();
+    handle.stop_with(policy, stopped);
+    responder
+        .respond(
+            ResponseHead::new(200),
+            PieceChain::single(Piece::from_static(b"unary:")),
+        )
+        .unwrap();
+    assert_handoff_response(&mut client);
+    recv_patience(&stopped_rx, "detaching server stopped");
+    let deadline = Instant::now() + PATIENCE;
+    let sockets = loop {
+        if let Some(sockets) = completion.try_take() {
+            break sockets;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "detached listener did not become available"
+        );
+        std::thread::yield_now();
+    };
+    assert!(
+        completion.try_take().is_none(),
+        "detached listener was returned twice"
+    );
+    lattice.close().wait();
+
+    let registering_thread = thread::current().id();
+    let (tx, rx) = mpsc::channel();
+    clone.on_intake_closed(FrameBox::new(
+        FrameHeader::new(7),
+        LateCallback {
+            intake: true,
+            tx: tx.clone(),
+        },
+    ));
+    assert_eq!(rx.try_recv().unwrap(), (true, registering_thread));
+    handle.stop_now(FrameBox::new(
+        FrameHeader::new(7),
+        LateCallback {
+            intake: false,
+            tx: tx.clone(),
+        },
+    ));
+    assert_eq!(rx.try_recv().unwrap(), (false, registering_thread));
+    assert_eq!(rx.try_recv(), Err(mpsc::TryRecvError::Empty));
+
+    let service = TestService::new();
+    let gate = service.set_detached_gate();
+    let (error, sockets) = EuhedralHttpServer::serve_manual_with_sockets(
+        tcp_config(loopback_ephemeral()),
+        sockets,
+        Clock::wall(),
+        service.clone(),
+    )
+    .expect_err("a bind address conflicts with detached sockets");
+    assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+    let mut client = TcpStream::connect(addr).unwrap();
+    write_all_eintr(&mut client, GATED_REQUEST).unwrap();
+
+    let mut server = EuhedralHttpServer::serve_manual_with_sockets(
+        HttpServerConfig::default(),
+        sockets,
+        Clock::wall(),
+        service,
+    )
+    .unwrap();
+    assert_eq!(server.handle().tcp_addr(), Some(addr));
+    let responder = drive_http_until(
+        &mut server,
+        "restarted listener did not serve the client",
+        || gate.try_recv().ok(),
+    );
+    let handle = server.handle().clone();
+    let mut completion = handle.detach(StopPolicy::immediate()).unwrap();
+    let sockets = drive_http_until(
+        &mut server,
+        "immediate detach did not release the listener",
+        || completion.try_take(),
+    );
+    assert!(responder.is_canceled());
+
+    let refusal_listener = TcpListener::bind(loopback_ephemeral()).unwrap();
+    let mut peer = TcpStream::connect(refusal_listener.local_addr().unwrap()).unwrap();
+    let (stream, _) = refusal_listener.accept().unwrap();
+    stream.set_read_timeout(Some(PATIENCE)).unwrap();
+    let (_, mut returned) = server
+        .adopt_tcp(stream)
+        .expect_err("a detaching server must refuse a new connection");
+    write_all_eintr(&mut peer, b"owner").unwrap();
+    let mut payload = [0; 5];
+    returned.read_exact(&mut payload).unwrap();
+    assert_eq!(&payload, b"owner");
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        let (tcp, udp) = sockets.into_std();
+        assert_eq!(tcp.unwrap().local_addr().unwrap(), addr);
+        assert!(udp.is_none());
+    }
+    #[cfg(windows)]
+    drop(sockets);
+}
+
+#[test]
+fn manual_drop_cancels_active_responders_and_closes_queued_requests() {
+    let service = TestService::new();
+    let gate = service.set_detached_gate();
+    let mut server = EuhedralHttpServer::serve_manual(
+        tcp_config(loopback_ephemeral()),
+        AsyncIoOptions::default(),
+        Clock::wall(),
+        service,
+    )
+    .unwrap();
+    let handle = server.handle().clone();
+    let addr = handle.tcp_addr().unwrap();
+    let mut first = TcpStream::connect(addr).unwrap();
+    write_all_eintr(&mut first, GATED_REQUEST).unwrap();
+    let responder = drive_http_until(&mut server, "first handler held its response", || {
+        gate.try_recv().ok()
+    });
+    assert!(!responder.is_canceled());
+
+    let mut second = TcpStream::connect(addr).unwrap();
+    write_all_eintr(&mut second, GATED_REQUEST).unwrap();
+    drive_http_until(
+        &mut server,
+        "second request reached the ready queue",
+        || (handle.counters().requests() == 2).then_some(()),
+    );
+    assert!(
+        gate.try_recv().is_err(),
+        "the second handler has not executed"
+    );
+    assert_eq!(handle.counters().active_tcp_connections(), 2);
+    drop(server);
+
+    assert!(responder.is_canceled());
+    assert!(
+        gate.try_recv().is_err(),
+        "drop did not execute the queued handler"
+    );
+    assert!(handle.is_intake_closed());
+    assert_eq!(handle.counters().active_tcp_connections(), 0);
+}
+
+#[cfg(feature = "http3")]
+#[test]
+fn detached_http3_socket_restarts_on_its_bound_address() {
+    let (ca, leaf, key) =
+        make_test_ca_and_leaf_cert([0x91; 32], [0x92; 32], b"EuhedralTestCA-Detach");
+    let tls = make_quic_tls_server_config(ca.clone(), leaf, key);
+    let mut server = EuhedralHttpServer::serve_manual(
+        udp_config(loopback_ephemeral(), Arc::clone(&tls)),
+        AsyncIoOptions::default(),
+        Clock::wall(),
+        TestService::new(),
+    )
+    .unwrap();
+    let addr = server.handle().udp_addr().unwrap();
+    let mut completion = server.handle().detach(StopPolicy::immediate()).unwrap();
+    let sockets = drive_http_until(
+        &mut server,
+        "detach did not release the QUIC socket",
+        || completion.try_take(),
+    );
+    let config = HttpServerConfig {
+        quic_tls: Some(tls),
+        ..HttpServerConfig::default()
+    };
+    let server = EuhedralHttpServer::serve_manual_with_sockets(
+        config,
+        sockets,
+        Clock::wall(),
+        TestService::new(),
+    )
+    .unwrap();
+    assert_eq!(server.handle().udp_addr(), Some(addr));
+    let lattice = start_lattice();
+    let handle = match server.attach(&lattice) {
+        Ok(handle) => handle,
+        Err((err, _)) => panic!("attach to running lattice failed: {err}"),
+    };
+    let mut client = H3LoopbackClient::connect(addr, ca);
+    let stream = client.send_request(Method::Get, "/unary", true);
+    client.drive_until(
+        "restarted QUIC socket did not serve the request",
+        |client| client.streams.get(&stream).is_some_and(|state| state.ended),
+    );
+    assert_eq!(client.streams[&stream].status, Some(200));
+    assert_eq!(client.streams[&stream].body, b"unary:");
+    let (stopped, rx) = SignalFrame::pair();
+    handle.stop_now(stopped);
+    recv_patience(&rx, "restarted HTTP/3 server stopped");
+    lattice.close().wait();
+}
+
+#[cfg(feature = "http3")]
+#[test]
+fn immediate_http3_stop_cancels_open_streams_and_releases_active_connections() {
+    let (ca, leaf, key) =
+        make_test_ca_and_leaf_cert([0x97; 32], [0x98; 32], b"EuhedralTestCA-StopCount");
+    let tls = make_quic_tls_server_config(ca.clone(), leaf, key);
+    let service = TestService::new();
+    let gate = service.set_detached_gate();
+    let clock = euhedral_graph::testing::StepClock::new();
+    let rig = ServerRig::start_stepped(udp_config(loopback_ephemeral(), tls), service, clock);
+    let mut client = H3LoopbackClient::connect(rig.udp_addr(), ca);
+    client.send_request(Method::Get, "/gated-detached", true);
+    let responder = recv_patience(&gate, "HTTP/3 handler held the response");
+    assert_eq!(rig.handle.counters().active_quic_connections(), 1);
+
+    let (stopped, stopped_rx) = SignalFrame::pair();
+    rig.handle.stop_now(stopped);
+    recv_patience(&stopped_rx, "HTTP/3 server stopped with an open stream");
+    assert!(responder.is_canceled());
+    assert_eq!(rig.handle.counters().active_quic_connections(), 0);
+    rig.teardown_after_stopped();
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+#[test]
+fn legacy_detach_preserves_the_listener_and_a_client_queued_before_restart() {
+    use std::io::Cursor;
+
+    let rig = ServerRig::start(tcp_config(loopback_ephemeral()), TestService::new());
+    let addr = rig.tcp_addr();
+    let mut completion = rig.handle.detach(StopPolicy::immediate()).unwrap();
+    let deadline = Instant::now() + PATIENCE;
+    let sockets = loop {
+        if let Some(sockets) = completion.try_take() {
+            break sockets;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "legacy listener was not released"
+        );
+        std::thread::yield_now();
+    };
+    rig.teardown_after_stopped();
+
+    // A connection queued before restart can only be served by the original listener.
+    let mut client = TcpStream::connect(addr).unwrap();
+    write_all_eintr(
+        &mut client,
+        b"GET /unary HTTP/1.1\r\nHost: localhost\r\n\r\n",
+    )
+    .unwrap();
+    client.set_nonblocking(true).unwrap();
+    let mut server = EuhedralHttpServer::serve_manual_with_sockets(
+        HttpServerConfig::default(),
+        sockets,
+        Clock::wall(),
+        TestService::new(),
+    )
+    .unwrap();
+    let mut response = Vec::new();
+    drive_http_until(
+        &mut server,
+        "manual server did not finish the response",
+        || {
+            let mut chunk = [0; 512];
+            match client.read(&mut chunk) {
+                Ok(0) => panic!("manual server closed before completing the response"),
+                Ok(n) => response.extend_from_slice(&chunk[..n]),
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                    ) => {}
+                Err(err) => panic!("reading manual server response failed: {err}"),
+            }
+            response.ends_with(b"\r\n\r\nunary:").then_some(())
+        },
+    );
+    let mut response = Cursor::new(response);
+    let mut buf = Vec::new();
+    assert_eq!(h1_read_head(&mut response, &mut buf).status, 200);
+    assert_eq!(h1_read_exact_body(&mut response, &mut buf, 6), b"unary:");
+    let (stopped, rx) = SignalFrame::pair();
+    server.handle().stop_now(stopped);
+    drive_http_until(&mut server, "manual server did not stop", || {
+        rx.try_recv().ok()
+    });
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_legacy_detach_refusal_leaves_the_server_running() {
+    let rig = ServerRig::start(tcp_config(loopback_ephemeral()), TestService::new());
+    assert!(rig.handle.detach(StopPolicy::immediate()).is_err());
+    let mut client = TcpStream::connect(rig.tcp_addr()).unwrap();
+    client.set_read_timeout(Some(PATIENCE)).unwrap();
+    write_all_eintr(
+        &mut client,
+        b"GET /unary HTTP/1.1\r\nHost: localhost\r\n\r\n",
+    )
+    .unwrap();
+    assert_handoff_response(&mut client);
+    let (stopped, rx) = SignalFrame::pair();
+    rig.handle.stop_now(stopped);
+    recv_patience(&rx, "legacy server stopped");
+    rig.teardown_after_stopped();
+}

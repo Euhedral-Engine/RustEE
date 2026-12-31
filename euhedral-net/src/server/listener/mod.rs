@@ -1,25 +1,23 @@
 //! Non-blocking TCP listener `LatticeSource` for [`EuhedralHttpServer`](super::EuhedralHttpServer).
 //!
-//! Accepts connections via `AsyncIo::accept_frame_with`, applies `TCP_NODELAY`, enforces
-//! `max_connections`, and spawns + attaches one per-connection [`TcpConnSource`] directly to
-//! `ControlPlaneLattice`.
+//! Accepts connections via `AsyncIo::accept_frame_with`, applies `TCP_NODELAY`, and enforces
+//! `max_connections`. Registers each [`TcpConnSource`] with the server's driver or lattice.
 
 use euhedral_data_structures::sync::Callback;
 use std::io;
-use std::mem::take;
 use std::net::{SocketAddr, TcpListener};
 #[cfg(unix)]
 use std::os::fd::AsRawFd;
 #[cfg(windows)]
 use std::os::windows::io::AsRawSocket;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering, fence};
+use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::sync::{Arc, OnceLock, Weak};
 
 use euhedral_core::control_plane::ControlPlaneLattice;
-use euhedral_core::frames::{Frame, FrameBox, FrameError, FrameHeader, TypedFrame};
+use euhedral_core::frames::FrameBox;
 use euhedral_core::generics::{LatticeReceiver, LatticeSource, SourceCell};
 use euhedral_graph::clock::Clock;
-use euhedral_io::{AsyncIo, Cancelled, IoFrame, OpId, OpOptions, OwnedSock, RawSock};
+use euhedral_io::{AsyncIo, Cancelled, OpId, OpOptions, OwnedSock, RawSock};
 
 use crate::frame::HttpService;
 use crate::station::{Drive, Station};
@@ -27,7 +25,13 @@ use crate::timeouts::Timeouts;
 #[cfg(feature = "tls")]
 use crate::tls::TlsServerConfig;
 
+mod accept_frame;
+mod admission;
+mod shutdown;
+use accept_frame::AcceptIoFrame;
+
 use super::conn::{ConnControl, TcpConnSource};
+use super::manual::ServerDriver;
 use super::tls_io::raw_sock;
 use super::{HttpServerConfig, HttpServerCounters, StopBarrier, StopPolicy};
 
@@ -41,66 +45,6 @@ fn raw_listener(listener: &TcpListener) -> RawSock {
 #[inline]
 fn raw_listener(listener: &TcpListener) -> RawSock {
     listener.as_raw_socket()
-}
-
-struct AcceptIoFrame<H: HttpService> {
-    owner: Arc<TcpListenerSource<H>>,
-    outcome: Option<io::Result<OwnedSock>>,
-    delivered: bool,
-}
-
-impl<H: HttpService> AcceptIoFrame<H> {
-    fn new(owner: &Arc<TcpListenerSource<H>>) -> TypedFrame<Self> {
-        let mut header = FrameHeader::new(0x4854_5450_4143_4350);
-        let seed = owner.frame_seed.fetch_add(1, Ordering::Relaxed);
-        header.randomize_hash(seed.wrapping_add(1));
-        TypedFrame::new(
-            header,
-            Self {
-                owner: Arc::clone(owner),
-                outcome: None,
-                delivered: false,
-            },
-        )
-    }
-
-    fn disarm(&mut self) {
-        self.delivered = true;
-        self.outcome = None;
-    }
-
-    fn deliver(&mut self) {
-        if self.delivered {
-            return;
-        }
-        self.delivered = true;
-        let result = self.outcome.take().unwrap_or_else(|| {
-            Err(io::Error::new(
-                io::ErrorKind::BrokenPipe,
-                "accept abandoned",
-            ))
-        });
-        self.owner.station.post(ListenerEvent::Accepted(result));
-    }
-}
-
-impl<H: HttpService> IoFrame<io::Result<OwnedSock>> for AcceptIoFrame<H> {
-    fn complete_io(&mut self, _header: &mut FrameHeader, outcome: io::Result<OwnedSock>) {
-        self.outcome = Some(outcome);
-    }
-}
-
-impl<H: HttpService> Frame for AcceptIoFrame<H> {
-    fn execute(&mut self, _header: &mut FrameHeader) -> Result<(), FrameError> {
-        self.deliver();
-        Ok(())
-    }
-}
-
-impl<H: HttpService> Drop for AcceptIoFrame<H> {
-    fn drop(&mut self) {
-        self.deliver();
-    }
 }
 
 pub(crate) enum ListenerEvent {
@@ -120,6 +64,7 @@ struct ListenerState<H: HttpService> {
     current_tls: Option<Arc<TlsServerConfig>>,
     service: Option<H>,
     lattice: Weak<ControlPlaneLattice>,
+    driver: Weak<ServerDriver>,
     io: Weak<AsyncIo>,
     clock: Clock,
     counters: Arc<HttpServerCounters>,
@@ -149,6 +94,7 @@ impl<H: HttpService> TcpListenerSource<H> {
         config: Arc<HttpServerConfig>,
         service: H,
         lattice: Weak<ControlPlaneLattice>,
+        driver: Weak<ServerDriver>,
         io: Weak<AsyncIo>,
         clock: Clock,
         counters: Arc<HttpServerCounters>,
@@ -156,12 +102,13 @@ impl<H: HttpService> TcpListenerSource<H> {
         final_conns: Arc<OnceLock<Vec<Weak<TcpConnSource<H>>>>>,
         escalated_flag: Arc<AtomicBool>,
     ) -> io::Result<(Arc<Self>, SocketAddr)> {
-        let listener = TcpListener::bind(bind_addr)?;
+        let mut listener = Some(TcpListener::bind(bind_addr)?);
         Self::from_listener(
-            listener,
+            &mut listener,
             config,
             service,
             lattice,
+            driver,
             io,
             clock,
             counters,
@@ -173,10 +120,11 @@ impl<H: HttpService> TcpListenerSource<H> {
 
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn from_listener(
-        listener: TcpListener,
+        listener: &mut Option<TcpListener>,
         config: Arc<HttpServerConfig>,
         service: H,
         lattice: Weak<ControlPlaneLattice>,
+        driver: Weak<ServerDriver>,
         io: Weak<AsyncIo>,
         clock: Clock,
         counters: Arc<HttpServerCounters>,
@@ -184,8 +132,12 @@ impl<H: HttpService> TcpListenerSource<H> {
         final_conns: Arc<OnceLock<Vec<Weak<TcpConnSource<H>>>>>,
         escalated_flag: Arc<AtomicBool>,
     ) -> io::Result<(Arc<Self>, SocketAddr)> {
-        let local_addr = listener.local_addr()?;
+        let local_addr = listener
+            .as_ref()
+            .ok_or(io::ErrorKind::InvalidInput)?
+            .local_addr()?;
         let timeouts = Timeouts::with_capacity(1).map_err(io::Error::other)?;
+        let listener = listener.take();
         #[cfg(feature = "tls")]
         let current_tls = config.tls.clone();
 
@@ -194,12 +146,13 @@ impl<H: HttpService> TcpListenerSource<H> {
             final_conns,
             escalated_flag,
             state: SourceCell::new(ListenerState {
-                listener: Some(listener),
+                listener,
                 config,
                 #[cfg(feature = "tls")]
                 current_tls,
                 service: Some(service),
                 lattice,
+                driver,
                 io,
                 clock: clock.clone(),
                 counters,
@@ -302,13 +255,11 @@ impl<H: HttpService> TcpListenerSource<H> {
                     }
                     drop(sock);
                 } else {
-                    state.counters.inc_accepted();
-                    if state.config.tcp_nodelay
+                    if let Err((_, sock)) = self.dispatch_socket(state, sock)
                         && let Some(io) = state.io.upgrade()
                     {
-                        let _ = io.set_tcp_nodelay(raw_sock(&sock), true);
+                        io.forget_socket(raw_sock(&sock));
                     }
-                    self.dispatch_socket(state, sock);
                 }
                 self.arm_accept(state);
             }
@@ -319,95 +270,6 @@ impl<H: HttpService> TcpListenerSource<H> {
                 self.schedule_backoff(state);
             }
         }
-    }
-
-    fn dispatch_socket(&self, state: &mut ListenerState<H>, sock: OwnedSock) {
-        // Prune dead weak handles first so memory scales only with live connections.
-        state.conns.retain(|w| w.strong_count() > 0);
-        let (Some(lattice), Some(service)) = (state.lattice.upgrade(), state.service.clone())
-        else {
-            if let Some(io) = state.io.upgrade() {
-                io.forget_socket(raw_sock(&sock));
-            }
-            state.counters.release_tcp_connection();
-            return;
-        };
-
-        let conn_id = state.next_conn_id;
-        let Ok(conn) = TcpConnSource::new(
-            conn_id,
-            Arc::clone(&state.config),
-            #[cfg(feature = "tls")]
-            state.current_tls.clone(),
-            service,
-            state.io.clone(),
-            state.clock.clone(),
-            Arc::clone(&state.counters),
-            Arc::clone(&state.barrier),
-        ) else {
-            if let Some(io) = state.io.upgrade() {
-                io.forget_socket(raw_sock(&sock));
-            }
-            state.counters.release_tcp_connection();
-            return;
-        };
-        state.next_conn_id = conn_id.wrapping_add(1);
-        state.barrier.add_intake();
-        state.barrier.add_component();
-        if lattice.add_upstream(conn.clone()).is_err() {
-            if let Some(io) = state.io.upgrade() {
-                io.forget_socket(raw_sock(&sock));
-            }
-            state.counters.release_tcp_connection();
-            state.barrier.intake_done();
-            state.barrier.component_done();
-            return;
-        }
-        conn.post_control(ConnControl::AcceptSocket(sock));
-        state.conns.push(Arc::downgrade(&conn));
-    }
-
-    fn finish_stop(&self, state: &mut ListenerState<H>) {
-        if state.completed || state.accept_op.is_some() {
-            return;
-        }
-        state.completed = true;
-        state.backoff = None;
-        if let Some(listener) = state.listener.take() {
-            if let Some(io) = state.io.upgrade() {
-                io.forget_socket(raw_listener(&listener));
-            }
-            drop(listener);
-        }
-
-        let policy = state.stop_policy.unwrap_or_else(StopPolicy::immediate);
-        state.conns.retain(|w| w.strong_count() > 0);
-        let conns = take(&mut state.conns);
-        for weak_conn in &conns {
-            if let Some(conn) = weak_conn.upgrade() {
-                conn.post_control(ConnControl::DrainOrStop(policy));
-            }
-        }
-        let _ = self.final_conns.set(conns);
-        // Symmetric Dekker pair with `ServerControlImpl::escalate_now` (`escalated_flag.store`,
-        // `fence(SeqCst)`, `final_conns.get()`).
-        fence(Ordering::SeqCst);
-        if (state.escalated || self.escalated_flag.load(Ordering::SeqCst))
-            && let Some(frozen) = self.final_conns.get()
-        {
-            for weak_conn in frozen {
-                if let Some(conn) = weak_conn.upgrade() {
-                    conn.post_control(ConnControl::EscalateNow);
-                }
-            }
-        }
-
-        state.service = None;
-        state.io = Weak::new();
-        state.lattice = Weak::new();
-        self.station.complete();
-        state.barrier.intake_done();
-        state.barrier.component_done();
     }
 }
 
@@ -497,5 +359,5 @@ impl<H: HttpService> LatticeSource for TcpListenerSource<H> {
 }
 
 #[cfg(test)]
-#[path = "../../tests/unit/server_listener.rs"]
+#[path = "../../../tests/unit/server/listener.rs"]
 mod tests;

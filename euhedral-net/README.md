@@ -179,7 +179,8 @@ be overlapped (`std::net::TcpListener::bind` creates overlapped sockets by defau
 `stop_now` to shut down gracefully or immediately, and register `on_intake_closed` (or poll
 `is_intake_closed`) to observe the point when the listener socket has closed and every open
 HTTP/1.1, HTTP/2, and HTTP/3 connection refuses new requests and streams while in-flight streams
-continue draining.
+continue draining. After the server retires, stop and intake-closed callbacks
+registered on a retained handle run synchronously on the registering thread.
 
 Key `HttpServerConfig` defaults (all validated at startup, returning `HttpServerConfigError` on
 zero or invalid bounds):
@@ -298,6 +299,65 @@ fn start_server(
     Ok(())
 }
 ```
+
+### Caller-driven serving and socket handoff
+
+Use `serve_manual` to run HTTP on the caller's thread with a dedicated I/O engine.
+Call `drive(budget)` repeatedly to advance I/O and run up to that many frames.
+A return of zero can mean the server is waiting for I/O. The driver has one owner.
+Its cloned `HttpServerHandle` can be shared across threads. Dropping an active
+manual driver can block while canceling and reaping its pending I/O. For normal
+shutdown, request stop or detach and keep calling `drive` until completion.
+
+With a pre-bound listener, the caller can block in `accept` while idle, then start
+the server and give it the first client. Pass the stream directly from `accept` so
+the server receives the client's first bytes, including any TLS handshake.
+
+```no_run
+use std::io;
+use std::net::TcpListener;
+use std::num::NonZeroU64;
+
+use euhedral_graph::clock::Clock;
+use euhedral_io::AsyncIoOptions;
+use euhedral_net::{EuhedralHttpServer, HttpServerConfig, HttpService, ManualHttpServer};
+
+fn start_on_first_client(
+    listener: TcpListener,
+    service: impl HttpService,
+) -> io::Result<ManualHttpServer> {
+    let (client, _) = listener.accept()?;
+    let mut server = EuhedralHttpServer::serve_manual_with_listener(
+        HttpServerConfig::default(),
+        listener,
+        AsyncIoOptions::default(),
+        Clock::wall(),
+        service,
+    )
+    .map_err(|(error, _listener)| error)?;
+    server.adopt_tcp(client).map_err(|(error, _client)| error)?;
+    server.drive(NonZeroU64::MIN);
+    Ok(server)
+}
+```
+
+Call `driver.attach(&lattice)` to move serving to lattice workers, including open
+connections and pending work. If attachment fails, the error returns the driver
+so the caller can keep driving it. A refused `adopt_tcp` returns the client stream.
+
+Call `handle.detach(policy)` to stop intake and drain or cancel connections under
+`StopPolicy` while keeping the bound TCP and UDP sockets. Continue driving a
+manual server or keep the source lattice running until `completion.try_take()`
+returns the sockets. Pass them to `serve_manual_with_sockets` to start a new
+caller-driven server at the same addresses. Leave those bind addresses unset in
+the new configuration. On Linux and Android, `into_std` returns the standard-library
+sockets. If startup refuses a pre-bound listener or detached sockets, it returns
+them with the error.
+
+If `completion.is_failed()` becomes true, detach has failed and no sockets can be
+taken. On Windows, a server started with dedicated I/O supports detach. A server
+started with a caller-supplied lattice-bound `AsyncIo` rejects detach and keeps
+serving.
 
 ### Closing the connection of a stream
 

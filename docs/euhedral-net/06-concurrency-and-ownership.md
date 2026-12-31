@@ -75,7 +75,7 @@ Closing a connection never drops an in-flight `AsyncIo` operation or strands a c
 - [station](../../euhedral-net/src/station.rs): `ReadyQueue`, `WeakReadySink`, `Station<T>`, `Key<T>::execute`, and `Post<T>`.
 - [timeouts](../../euhedral-net/src/timeouts.rs): `Timeouts<E>` and `Timer`.
 - [frame](../../euhedral-net/src/frame.rs): `FrameNotifySlot`, `StreamTxBudget`, `StreamCredit`, and `StreamSourceHandle`.
-- [server conn](../../euhedral-net/src/server/conn.rs) and [server mod](../../euhedral-net/src/server/mod.rs): `TcpConnSource<H>` single-writer loop and `StopBarrier`.
+- [server conn](../../euhedral-net/src/server/conn.rs) and [stop barrier](../../euhedral-net/src/server/barrier.rs): `TcpConnSource<H>` single-writer loop and `StopBarrier`.
 - [client conn](../../euhedral-net/src/client/conn.rs) and [client coordinator](../../euhedral-net/src/client/coordinator.rs): two-phase `TcpConnExited` / `ConnEvent::Finish` / `SourceFinishAck` detach handshake and `ClientStopSource`.
 
 This page omits public API defaults and protocol-specific wire validation rules. See [system architecture](01-system-architecture.md), [data model and frames](02-data-model-and-frames.md), and [protocols and TLS](05-protocols-and-tls.md).
