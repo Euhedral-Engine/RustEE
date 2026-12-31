@@ -7,7 +7,7 @@ use euhedral_data_structures::sync::Callback;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io;
 use std::mem::take;
-use std::net::{SocketAddr, UdpSocket};
+use std::net::SocketAddr;
 use std::num::{NonZeroU16, NonZeroU32, NonZeroUsize};
 #[cfg(unix)]
 use std::os::fd::AsRawFd;
@@ -457,9 +457,40 @@ pub(crate) struct QuicEndpointSource<H: HttpService> {
 }
 
 impl<H: HttpService> QuicEndpointSource<H> {
+    pub(super) fn bind_socket(io: &AsyncIo, bind_addr: SocketAddr) -> io::Result<super::BoundUdp> {
+        let udp_opts = UdpSocketOptions {
+            dual_stack: false,
+            broadcast: false,
+            reuse_addr: false,
+            recv_buf_bytes: None,
+            send_buf_bytes: None,
+            dont_fragment: false,
+            enable_pktinfo: true,
+            enable_ecn: true,
+            enable_gro: true,
+        };
+        let (socket, capabilities) = io.udp_socket_bind(bind_addr, udp_opts)?;
+        Ok((socket.into(), capabilities))
+    }
+
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn bind_and_start(
         bind_addr: SocketAddr,
+        config: Arc<HttpServerConfig>,
+        service: H,
+        io: &Arc<AsyncIo>,
+        clock: Clock,
+        counters: Arc<HttpServerCounters>,
+        barrier: Arc<StopBarrier>,
+    ) -> io::Result<(Arc<Self>, SocketAddr)> {
+        let socket = Self::bind_socket(io, bind_addr)?;
+        Self::from_socket(socket, config, service, io, clock, counters, barrier)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn from_socket(
+        socket: super::BoundUdp,
         config: Arc<HttpServerConfig>,
         service: H,
         io: &Arc<AsyncIo>,
@@ -488,23 +519,10 @@ impl<H: HttpService> QuicEndpointSource<H> {
         )
         .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?;
 
-        let udp_opts = UdpSocketOptions {
-            dual_stack: false,
-            broadcast: false,
-            reuse_addr: false,
-            recv_buf_bytes: None,
-            send_buf_bytes: None,
-            dont_fragment: false,
-            enable_pktinfo: true,
-            enable_ecn: true,
-            enable_gro: true,
-        };
         let timeouts = Timeouts::with_capacity(3).map_err(io::Error::other)?;
-        let (owned_sock, udp_caps) = io.udp_socket_bind(bind_addr, udp_opts)?;
-        // Query bound ephemeral port safely without unsafe code.
-        let std_udp: UdpSocket = owned_sock.into();
-        let local_addr = std_udp.local_addr()?;
-        let owned_sock: OwnedSock = std_udp.into();
+        let (socket, udp_caps) = socket;
+        let local_addr = socket.local_addr()?;
+        let owned_sock: OwnedSock = socket.into();
 
         let (_, control_q_producer, control_q_consumer) =
             MpscQueue::<QuicControl>::with_pool_and_handles(32, 2);
@@ -2105,10 +2123,15 @@ impl<H: HttpService> QuicEndpointSource<H> {
         state.completed = true;
         self.notify_intake_done();
         if let Some(sock) = state.udp_sock.take() {
-            if let Some(io) = state.io.upgrade() {
+            if let Some(sockets) = self.barrier.handoff() {
+                #[cfg(unix)]
+                if let Some(io) = state.io.upgrade() {
+                    io.forget_socket(raw_sock(&sock));
+                }
+                *sockets.udp.enter() = Some((sock.into(), state.udp_caps));
+            } else if let Some(io) = state.io.upgrade() {
                 io.forget_socket(raw_sock(&sock));
             }
-            drop(sock);
         }
         state.service = None;
         state.io = Weak::new();

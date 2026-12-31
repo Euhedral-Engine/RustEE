@@ -16,8 +16,8 @@ use euhedral_data_structures::sync::Callback;
 use std::error::Error;
 use std::fmt;
 use std::io;
-use std::net::{SocketAddr, TcpListener};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering, fence};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering, fence};
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::Duration;
 
@@ -26,7 +26,7 @@ use euhedral_core::frames::FrameBox;
 use euhedral_core::generics::{DownstreamSlot, LatticeReceiver, LatticeSource};
 use euhedral_data_structures::atomics::CachePadded;
 use euhedral_graph::clock::Clock;
-use euhedral_io::AsyncIo;
+use euhedral_io::{AsyncIo, AsyncIoOptions};
 
 use crate::error::{DefaultErrorReplyFormatter, ErrorReplyFormatter};
 use crate::frame::HttpService;
@@ -41,10 +41,19 @@ use crate::station::ReadyQueue;
 use crate::tls::TlsServerConfig;
 
 mod conn;
+mod detach;
 mod h1;
 #[cfg(feature = "http2")]
 mod h2;
 mod listener;
+mod manual;
+
+#[cfg(feature = "http3")]
+use detach::BoundUdp;
+use detach::SocketHandoff;
+pub use detach::{HttpServerDetach, HttpServerSockets};
+pub use manual::ManualHttpServer;
+use manual::ServerDriver;
 #[cfg(feature = "http3")]
 mod quic;
 #[cfg(test)]
@@ -286,18 +295,19 @@ impl Default for HttpServerConfig {
 impl HttpServerConfig {
     /// Validates every configuration bound at entry (`ES-5`, `ES-11`).
     pub fn validate(&self) -> Result<(), HttpServerConfigError> {
-        self.validate_with_listener(false)
+        self.validate_with_sockets(false, false)
     }
 
-    pub(crate) fn validate_with_listener(
+    pub(crate) fn validate_with_sockets(
         &self,
         has_tcp_listener: bool,
+        has_udp_socket: bool,
     ) -> Result<(), HttpServerConfigError> {
         if has_tcp_listener {
             if self.tcp_bind.is_some() {
                 return Err(HttpServerConfigError::ConflictingTcpBind);
             }
-        } else if self.tcp_bind.is_none() && self.udp_bind.is_none() {
+        } else if self.tcp_bind.is_none() && self.udp_bind.is_none() && !has_udp_socket {
             return Err(HttpServerConfigError::NoBindAddress);
         }
         if self.max_connections == 0 {
@@ -330,7 +340,7 @@ impl HttpServerConfig {
             self.h3
                 .validate()
                 .map_err(HttpServerConfigError::InvalidH3Config)?;
-            if self.udp_bind.is_some() {
+            if self.udp_bind.is_some() || has_udp_socket {
                 let effective = self.quic_tls.as_ref().or(self.tls.as_ref());
                 let Some(tls_cfg) = effective else {
                     return Err(HttpServerConfigError::MissingQuicTlsConfig);
@@ -571,10 +581,17 @@ impl fmt::Debug for HttpServerCounters {
 /// `LatticeSource`. Exposes both queues via `pull()` and `request()` (using
 /// `DownstreamSlot::fast_receiver()`), always draining intake waiters before stopped waiters, and
 /// completes cleanly once both queues drain after the last [`HttpServerHandle`] drops.
+const RUNNING: u8 = 0;
+const STOPPING: u8 = 1;
+const DETACHING: u8 = 2;
+
 pub(crate) struct StopBarrier {
     pending_components: AtomicUsize,
     pending_intake: AtomicUsize,
-    stop_started: AtomicBool,
+    stop_mode: AtomicU8,
+    sockets: OnceLock<Weak<SocketHandoff>>,
+    driver_retired: AtomicBool,
+    forced_closed: AtomicBool,
     intake_closed: AtomicBool,
     done: AtomicBool,
     handle_dropped: AtomicBool,
@@ -591,7 +608,10 @@ impl StopBarrier {
             // premature completion during dynamic per-connection churn.
             pending_components: AtomicUsize::new(initial_components + 1),
             pending_intake: AtomicUsize::new(initial_components + 1),
-            stop_started: AtomicBool::new(false),
+            stop_mode: AtomicU8::new(RUNNING),
+            sockets: OnceLock::new(),
+            driver_retired: AtomicBool::new(false),
+            forced_closed: AtomicBool::new(false),
             intake_closed: AtomicBool::new(false),
             done: AtomicBool::new(false),
             handle_dropped: AtomicBool::new(false),
@@ -627,11 +647,34 @@ impl StopBarrier {
 
     /// Whether a stop has begun; connection sources arm their stop timeouts only after it.
     pub(crate) fn stop_started(&self) -> bool {
-        self.stop_started.load(Ordering::Acquire)
+        self.stop_mode.load(Ordering::Acquire) != RUNNING
     }
 
     pub(crate) fn begin_stop(&self) -> bool {
-        !self.stop_started.swap(true, Ordering::AcqRel)
+        self.stop_mode
+            .compare_exchange(RUNNING, STOPPING, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    }
+
+    pub(super) fn detaching(&self) -> bool {
+        self.stop_mode.load(Ordering::Acquire) == DETACHING
+    }
+
+    fn handoff(&self) -> Option<Arc<SocketHandoff>> {
+        if self.detaching() {
+            self.sockets.get().and_then(Weak::upgrade)
+        } else {
+            None
+        }
+    }
+
+    fn begin_detach(&self, sockets: &Arc<SocketHandoff>) -> bool {
+        if self.sockets.set(Arc::downgrade(sockets)).is_err() {
+            return false;
+        }
+        self.stop_mode
+            .compare_exchange(RUNNING, DETACHING, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
     }
 
     /// Signals that one component has closed intake. Every component must call this before
@@ -649,7 +692,7 @@ impl StopBarrier {
             // Dekker handoff with `mark_handle_dropped`: whichever sees both flags true starts
             // graceful drain-before-complete on both waiter queues.
             self.done.store(true, Ordering::SeqCst);
-            if self.handle_dropped.load(Ordering::SeqCst) {
+            if self.handle_dropped.load(Ordering::SeqCst) || self.detaching() {
                 self.begin_closing();
             }
         }
@@ -740,6 +783,7 @@ impl LatticeSource for StopBarrier {
     }
 
     fn complete(&self) {
+        self.forced_closed.store(true, Ordering::Release);
         self.intake_waiters.close_now();
         self.waiters.close_now();
         self.downstream.complete_and_fire();
@@ -756,6 +800,7 @@ impl LatticeSource for StopBarrier {
 
 /// Type-erased control dispatch held by [`HttpServerHandle`] so the handle does not carry `<H>`.
 trait ServerControl: Send + Sync {
+    fn adopt_tcp(&self, stream: TcpStream) -> Result<(), (io::Error, TcpStream)>;
     #[cfg(feature = "tls")]
     fn reload_tls(&self, config: Arc<TlsServerConfig>);
     #[cfg(feature = "http3")]
@@ -765,40 +810,47 @@ trait ServerControl: Send + Sync {
 }
 
 struct ServerControlImpl<H: HttpService> {
-    listener: Option<Arc<TcpListenerSource<H>>>,
+    listener: Weak<TcpListenerSource<H>>,
     /// Snapshot of live TCP connections published when `TcpListenerSource::finish_stop` completes,
     /// so a later `escalate_now()` still reaches active connections after the listener detaches.
     final_conns: Arc<OnceLock<Vec<Weak<TcpConnSource<H>>>>>,
     escalated_flag: Arc<AtomicBool>,
     #[cfg(feature = "http3")]
-    quic: Option<Arc<QuicEndpointSource<H>>>,
+    quic: Weak<QuicEndpointSource<H>>,
 }
 
 impl<H: HttpService> ServerControl for ServerControlImpl<H> {
+    fn adopt_tcp(&self, stream: TcpStream) -> Result<(), (io::Error, TcpStream)> {
+        match self.listener.upgrade() {
+            Some(listener) => listener.adopt_tcp(stream),
+            None => Err((io::Error::from(io::ErrorKind::Unsupported), stream)),
+        }
+    }
+
     #[cfg(feature = "tls")]
     fn reload_tls(&self, config: Arc<TlsServerConfig>) {
-        if let Some(listener) = &self.listener {
+        if let Some(listener) = self.listener.upgrade() {
             listener.reload_tls(Arc::clone(&config));
         }
         #[cfg(feature = "http3")]
-        if let Some(quic) = &self.quic {
+        if let Some(quic) = self.quic.upgrade() {
             quic.post_control(QuicControl::ReloadTls(config));
         }
     }
 
     #[cfg(feature = "http3")]
     fn reload_quic_tls(&self, config: Arc<TlsServerConfig>) {
-        if let Some(quic) = &self.quic {
+        if let Some(quic) = self.quic.upgrade() {
             quic.post_control(QuicControl::ReloadTls(config));
         }
     }
 
     fn initiate_stop(&self, policy: StopPolicy) {
-        if let Some(listener) = &self.listener {
+        if let Some(listener) = self.listener.upgrade() {
             listener.stop_with(policy);
         }
         #[cfg(feature = "http3")]
-        if let Some(quic) = &self.quic {
+        if let Some(quic) = self.quic.upgrade() {
             quic.post_control(QuicControl::DrainOrStop(policy));
         }
     }
@@ -809,7 +861,7 @@ impl<H: HttpService> ServerControl for ServerControlImpl<H> {
         // `fence(SeqCst)`, `escalated_flag.load(SeqCst)`): `OnceLock::get` is Acquire, not
         // SeqCst, so this fence is required to forbid both sides missing each other's write.
         fence(Ordering::SeqCst);
-        if let Some(listener) = &self.listener {
+        if let Some(listener) = self.listener.upgrade() {
             listener.escalate_now();
         }
         if let Some(conns) = self.final_conns.get() {
@@ -820,7 +872,7 @@ impl<H: HttpService> ServerControl for ServerControlImpl<H> {
             }
         }
         #[cfg(feature = "http3")]
-        if let Some(quic) = &self.quic {
+        if let Some(quic) = self.quic.upgrade() {
             quic.post_control(QuicControl::EscalateNow);
         }
     }
@@ -833,6 +885,7 @@ struct HandleInner {
     default_stop_policy: StopPolicy,
     barrier: Arc<StopBarrier>,
     control: Box<dyn ServerControl>,
+    driver: Weak<ServerDriver>,
 }
 
 impl Drop for HandleInner {
@@ -926,6 +979,42 @@ impl HttpServerHandle {
         }
     }
 
+    /// Stops the server under `policy` and reserves the bound sockets for reuse.
+    ///
+    /// May be called once across all handle clones. A preceding stop or detach is refused.
+    /// On Windows, use a server started with dedicated I/O through the manual API.
+    pub fn detach(&self, policy: StopPolicy) -> io::Result<HttpServerDetach> {
+        if self.inner.barrier.is_complete() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotConnected,
+                "the HTTP server has closed",
+            ));
+        }
+        let driver = self.inner.driver.upgrade();
+        #[cfg(windows)]
+        if driver.is_none() {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "Windows HTTP detach requires a server started with dedicated I/O",
+            ));
+        }
+        let sockets = Arc::new(SocketHandoff::default());
+        if !self.inner.barrier.begin_detach(&sockets) {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "HTTP server shutdown has started",
+            ));
+        }
+        self.inner.control.initiate_stop(policy);
+        self.inner.barrier.intake_done();
+        self.inner.barrier.component_done();
+        Ok(HttpServerDetach {
+            barrier: self.inner.barrier.clone(),
+            sockets,
+            dedicated: driver.is_some(),
+        })
+    }
+
     /// Immediately stops the server (`drain_limit = Some(Duration::ZERO)`) and delivers `stopped`
     /// once every `AsyncIo` operation has reaped and every source has completed.
     pub fn stop_now(&self, stopped: FrameBox) {
@@ -969,7 +1058,17 @@ impl EuhedralHttpServer {
         clock: Clock,
         service: H,
     ) -> io::Result<HttpServerHandle> {
-        Self::serve_inner(config, None, lattice, io, clock, service)
+        Self::serve_inner(
+            config,
+            None,
+            #[cfg(feature = "http3")]
+            None,
+            Some(lattice),
+            None,
+            io,
+            clock,
+            service,
+        )
     }
 
     /// Validates `config`, adopts a caller-supplied pre-bound TCP `listener` (along with any
@@ -987,20 +1086,121 @@ impl EuhedralHttpServer {
         clock: Clock,
         service: H,
     ) -> io::Result<HttpServerHandle> {
-        Self::serve_inner(config, Some(listener), lattice, io, clock, service)
+        Self::serve_inner(
+            config,
+            Some(listener),
+            #[cfg(feature = "http3")]
+            None,
+            Some(lattice),
+            None,
+            io,
+            clock,
+            service,
+        )
     }
 
+    /// Binds a server that the caller drives on its own thread.
+    pub fn serve_manual<H: HttpService>(
+        config: HttpServerConfig,
+        options: AsyncIoOptions,
+        clock: Clock,
+        service: H,
+    ) -> io::Result<ManualHttpServer> {
+        Self::start_manual(config, None, options, clock, service)
+    }
+
+    /// Starts a caller-driven server with a prebound TCP listener.
+    pub fn serve_manual_with_listener<H: HttpService>(
+        config: HttpServerConfig,
+        listener: TcpListener,
+        options: AsyncIoOptions,
+        clock: Clock,
+        service: H,
+    ) -> io::Result<ManualHttpServer> {
+        Self::start_manual(config, Some(listener), options, clock, service)
+    }
+
+    fn start_manual<H: HttpService>(
+        config: HttpServerConfig,
+        listener: Option<TcpListener>,
+        options: AsyncIoOptions,
+        clock: Clock,
+        service: H,
+    ) -> io::Result<ManualHttpServer> {
+        let driver = ServerDriver::new(AsyncIo::unattached(options)?);
+        let handle = Self::serve_inner(
+            config,
+            listener,
+            #[cfg(feature = "http3")]
+            None,
+            None,
+            Some(&driver),
+            driver.io(),
+            clock,
+            service,
+        )?;
+        Ok(ManualHttpServer {
+            handle,
+            driver,
+            driving: true,
+        })
+    }
+
+    /// Starts a caller-driven server on sockets returned by a completed detach.
+    ///
+    /// Leave the matching bind addresses unset in `config` to reuse the sockets.
+    pub fn serve_manual_with_sockets<H: HttpService>(
+        config: HttpServerConfig,
+        sockets: HttpServerSockets,
+        clock: Clock,
+        service: H,
+    ) -> io::Result<ManualHttpServer> {
+        let driver = match sockets.driver {
+            Some(driver) => driver,
+            None => ServerDriver::new(AsyncIo::unattached(AsyncIoOptions::default())?),
+        };
+        let handle = Self::serve_inner(
+            config,
+            sockets.tcp,
+            #[cfg(feature = "http3")]
+            sockets.udp,
+            None,
+            Some(&driver),
+            driver.io(),
+            clock,
+            service,
+        )?;
+        Ok(ManualHttpServer {
+            handle,
+            driver,
+            driving: true,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn serve_inner<H: HttpService>(
         config: HttpServerConfig,
         prebound_listener: Option<TcpListener>,
-        lattice: &Arc<ControlPlaneLattice>,
+        #[cfg(feature = "http3")] prebound_udp: Option<BoundUdp>,
+        lattice: Option<&Arc<ControlPlaneLattice>>,
+        driver: Option<&Arc<ServerDriver>>,
         io: &Arc<AsyncIo>,
         clock: Clock,
         service: H,
     ) -> io::Result<HttpServerHandle> {
         let has_prebound = prebound_listener.is_some();
+        #[cfg(feature = "http3")]
+        let has_prebound_udp = prebound_udp.is_some();
+        #[cfg(not(feature = "http3"))]
+        let has_prebound_udp = false;
+        if has_prebound_udp && config.udp_bind.is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "udp_bind conflicts with the prebound UDP socket",
+            ));
+        }
         config
-            .validate_with_listener(has_prebound)
+            .validate_with_sockets(has_prebound, has_prebound_udp)
             .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?;
 
         if clock.now().checked_add(config.accept_backoff).is_none() {
@@ -1015,7 +1215,7 @@ impl EuhedralHttpServer {
 
         let has_tcp = has_prebound || shared_config.tcp_bind.is_some();
         #[cfg(feature = "http3")]
-        let has_udp = shared_config.udp_bind.is_some();
+        let has_udp = shared_config.udp_bind.is_some() || has_prebound_udp;
         #[cfg(not(feature = "http3"))]
         let has_udp = false;
 
@@ -1031,7 +1231,8 @@ impl EuhedralHttpServer {
                 std_listener,
                 Arc::clone(&shared_config),
                 service.clone(),
-                Arc::downgrade(lattice),
+                lattice.map_or_else(Weak::new, Arc::downgrade),
+                driver.map_or_else(Weak::new, Arc::downgrade),
                 Arc::downgrade(io),
                 clock.clone(),
                 Arc::clone(&counters),
@@ -1045,7 +1246,8 @@ impl EuhedralHttpServer {
                 bind_addr,
                 Arc::clone(&shared_config),
                 service.clone(),
-                Arc::downgrade(lattice),
+                lattice.map_or_else(Weak::new, Arc::downgrade),
+                driver.map_or_else(Weak::new, Arc::downgrade),
                 Arc::downgrade(io),
                 clock.clone(),
                 Arc::clone(&counters),
@@ -1059,9 +1261,15 @@ impl EuhedralHttpServer {
         };
 
         #[cfg(feature = "http3")]
-        let (quic, udp_addr) = if let Some(bind_addr) = shared_config.udp_bind {
-            let (src, local_addr) = QuicEndpointSource::bind_and_start(
-                bind_addr,
+        let udp = match (prebound_udp, shared_config.udp_bind) {
+            (Some(socket), _) => Some(socket),
+            (None, Some(addr)) => Some(QuicEndpointSource::<H>::bind_socket(io, addr)?),
+            (None, None) => None,
+        };
+        #[cfg(feature = "http3")]
+        let (quic, udp_addr) = if let Some(socket) = udp {
+            let (src, local_addr) = QuicEndpointSource::from_socket(
+                socket,
                 Arc::clone(&shared_config),
                 service,
                 io,
@@ -1079,31 +1287,42 @@ impl EuhedralHttpServer {
 
         // 2. Attach sources to the lattice; on any error, cleanly stop/detach already-attached
         //    sources before returning `Err`.
-        lattice
-            .add_upstream(barrier.clone())
-            .map_err(|err| io::Error::other(format!("attach server stop barrier: {err}")))?;
+        if let Some(driver) = driver {
+            driver.add(barrier.clone());
+            if let Some(src) = &listener {
+                driver.add(src.clone());
+            }
+            #[cfg(feature = "http3")]
+            if let Some(src) = &quic {
+                driver.add(src.clone());
+            }
+        } else if let Some(lattice) = lattice {
+            lattice
+                .add_upstream(barrier.clone())
+                .map_err(|err| io::Error::other(format!("attach server stop barrier: {err}")))?;
 
-        let mut listener_attached = false;
-        if let Some(src) = &listener {
-            if let Err(err) = lattice.add_upstream(src.clone()) {
+            let mut listener_attached = false;
+            if let Some(src) = &listener {
+                if let Err(err) = lattice.add_upstream(src.clone()) {
+                    barrier.complete();
+                    return Err(io::Error::other(format!("attach TCP listener: {err}")));
+                }
+                listener_attached = true;
+            }
+
+            #[cfg(feature = "http3")]
+            if let Some(src) = &quic
+                && let Err(err) = lattice.add_upstream(src.clone())
+            {
+                if listener_attached && let Some(l) = &listener {
+                    l.stop_with(StopPolicy::immediate());
+                }
                 barrier.complete();
-                return Err(io::Error::other(format!("attach TCP listener: {err}")));
+                return Err(io::Error::other(format!("attach QUIC endpoint: {err}")));
             }
-            listener_attached = true;
+            #[cfg(not(feature = "http3"))]
+            let _ = listener_attached;
         }
-
-        #[cfg(feature = "http3")]
-        if let Some(src) = &quic
-            && let Err(err) = lattice.add_upstream(src.clone())
-        {
-            if listener_attached && let Some(l) = &listener {
-                l.stop_with(StopPolicy::immediate());
-            }
-            barrier.complete();
-            return Err(io::Error::other(format!("attach QUIC endpoint: {err}")));
-        }
-        #[cfg(not(feature = "http3"))]
-        let _ = listener_attached;
 
         // 3. All binds and attachments succeeded: start accept/recv loops now.
         if let Some(src) = &listener {
@@ -1116,11 +1335,11 @@ impl EuhedralHttpServer {
 
         let default_stop_policy = shared_config.stop_policy;
         let control = Box::new(ServerControlImpl {
-            listener,
+            listener: listener.as_ref().map_or_else(Weak::new, Arc::downgrade),
             final_conns,
             escalated_flag,
             #[cfg(feature = "http3")]
-            quic,
+            quic: quic.as_ref().map_or_else(Weak::new, Arc::downgrade),
         });
 
         Ok(HttpServerHandle {
@@ -1131,6 +1350,7 @@ impl EuhedralHttpServer {
                 default_stop_policy,
                 barrier,
                 control,
+                driver: driver.map_or_else(Weak::new, Arc::downgrade),
             }),
         })
     }

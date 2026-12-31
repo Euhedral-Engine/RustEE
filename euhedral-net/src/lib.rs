@@ -60,7 +60,8 @@ pub use piece::{BufferPool, Piece, PieceChain};
 #[cfg(any(target_os = "linux", target_os = "android", windows))]
 pub use server::{
     EuhedralHttpServer, HttpServerConfig, HttpServerConfigError, HttpServerCounters,
-    HttpServerHandle, ServerConfig, ServerCounters, ServerHandle, StopPolicy,
+    HttpServerDetach, HttpServerHandle, HttpServerSockets, ManualHttpServer, ServerConfig,
+    ServerCounters, ServerHandle, StopPolicy,
 };
 pub use station::{Drive, Post, ReadyQueue, Station, WeakReadySink};
 pub use timeouts::{TimeoutCapacityError, Timeouts, Timer};

@@ -53,6 +53,7 @@ fn the_accept_backoff_ends_at_its_deadline_and_not_before() {
         config,
         NoService,
         Weak::new(),
+        Weak::new(),
         Arc::downgrade(&io),
         Clock::stepped(Arc::clone(&clock)),
         Arc::new(HttpServerCounters::new()),
@@ -85,4 +86,46 @@ fn the_accept_backoff_ends_at_its_deadline_and_not_before() {
     clock.advance_by(Duration::from_millis(1));
     visit();
     assert!(accepting(), "never accepted again after the back-off");
+}
+
+#[test]
+fn refusing_a_connection_keeps_shutdown_pending_until_the_listener_finishes() {
+    for completed_during_ingest in [false, true] {
+        let barrier = StopBarrier::new(1);
+        let counters = Arc::new(HttpServerCounters::new());
+        let conn = TcpConnSource::new(
+            0,
+            Arc::new(HttpServerConfig::default()),
+            #[cfg(feature = "tls")]
+            None,
+            NoService,
+            Weak::new(),
+            Clock::wall(),
+            counters,
+            barrier.clone(),
+        )
+        .expect("prepare refused connection");
+        barrier.add_component();
+        barrier.add_intake();
+        if completed_during_ingest {
+            conn.complete();
+        }
+
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let _client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (stream, _) = listener.accept().unwrap();
+        let (_, returned) = TcpListenerSource::refuse_connection(&conn, stream.into()).unwrap_err();
+        assert!(TcpStream::from(returned).peer_addr().is_ok());
+
+        assert!(barrier.begin_stop());
+        barrier.intake_done();
+        barrier.component_done();
+        assert!(
+            !barrier.is_intake_closed(),
+            "the listener still owns its intake unit"
+        );
+        barrier.intake_done();
+        barrier.component_done();
+        assert!(barrier.is_intake_closed());
+    }
 }

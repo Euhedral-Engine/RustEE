@@ -7,7 +7,7 @@
 use euhedral_data_structures::sync::Callback;
 use std::io;
 use std::mem::take;
-use std::net::{SocketAddr, TcpListener};
+use std::net::{SocketAddr, TcpListener, TcpStream};
 #[cfg(unix)]
 use std::os::fd::AsRawFd;
 #[cfg(windows)]
@@ -120,6 +120,7 @@ struct ListenerState<H: HttpService> {
     current_tls: Option<Arc<TlsServerConfig>>,
     service: Option<H>,
     lattice: Weak<ControlPlaneLattice>,
+    driver: Weak<super::ServerDriver>,
     io: Weak<AsyncIo>,
     clock: Clock,
     counters: Arc<HttpServerCounters>,
@@ -149,6 +150,7 @@ impl<H: HttpService> TcpListenerSource<H> {
         config: Arc<HttpServerConfig>,
         service: H,
         lattice: Weak<ControlPlaneLattice>,
+        driver: Weak<super::ServerDriver>,
         io: Weak<AsyncIo>,
         clock: Clock,
         counters: Arc<HttpServerCounters>,
@@ -162,6 +164,7 @@ impl<H: HttpService> TcpListenerSource<H> {
             config,
             service,
             lattice,
+            driver,
             io,
             clock,
             counters,
@@ -177,6 +180,7 @@ impl<H: HttpService> TcpListenerSource<H> {
         config: Arc<HttpServerConfig>,
         service: H,
         lattice: Weak<ControlPlaneLattice>,
+        driver: Weak<super::ServerDriver>,
         io: Weak<AsyncIo>,
         clock: Clock,
         counters: Arc<HttpServerCounters>,
@@ -200,6 +204,7 @@ impl<H: HttpService> TcpListenerSource<H> {
                 current_tls,
                 service: Some(service),
                 lattice,
+                driver,
                 io,
                 clock: clock.clone(),
                 counters,
@@ -302,13 +307,11 @@ impl<H: HttpService> TcpListenerSource<H> {
                     }
                     drop(sock);
                 } else {
-                    state.counters.inc_accepted();
-                    if state.config.tcp_nodelay
-                        && let Some(io) = state.io.upgrade()
-                    {
-                        let _ = io.set_tcp_nodelay(raw_sock(&sock), true);
+                    if let Err((_, sock)) = self.dispatch_socket(state, sock) {
+                        if let Some(io) = state.io.upgrade() {
+                            io.forget_socket(raw_sock(&sock));
+                        }
                     }
-                    self.dispatch_socket(state, sock);
                 }
                 self.arm_accept(state);
             }
@@ -321,21 +324,58 @@ impl<H: HttpService> TcpListenerSource<H> {
         }
     }
 
-    fn dispatch_socket(&self, state: &mut ListenerState<H>, sock: OwnedSock) {
-        // Prune dead weak handles first so memory scales only with live connections.
-        state.conns.retain(|w| w.strong_count() > 0);
-        let (Some(lattice), Some(service)) = (state.lattice.upgrade(), state.service.clone())
-        else {
-            if let Some(io) = state.io.upgrade() {
-                io.forget_socket(raw_sock(&sock));
-            }
-            state.counters.release_tcp_connection();
-            return;
+    pub(super) fn adopt_tcp(&self, stream: TcpStream) -> Result<(), (io::Error, TcpStream)> {
+        let Some(mut state) = self.state.try_enter() else {
+            return Err((io::Error::from(io::ErrorKind::WouldBlock), stream));
         };
+        if state.barrier.stop_started() || state.completed {
+            return Err((io::Error::from(io::ErrorKind::NotConnected), stream));
+        }
+        if !state
+            .counters
+            .try_reserve_tcp_connection(state.config.max_connections)
+        {
+            state.counters.inc_rejected_at_cap();
+            return Err((io::Error::from(io::ErrorKind::WouldBlock), stream));
+        }
+        let result = self.prepare_connection(&mut state).and_then(|conn| {
+            stream.set_nonblocking(true)?;
+            Ok(conn)
+        });
+        let conn = match result {
+            Ok(conn) => conn,
+            Err(error) => {
+                state.counters.release_tcp_connection();
+                return Err((error, stream));
+            }
+        };
+        self.dispatch_connection(&mut state, conn, stream.into())
+            .map_err(|(error, owned)| (error, TcpStream::from(owned)))
+    }
 
-        let conn_id = state.next_conn_id;
-        let Ok(conn) = TcpConnSource::new(
-            conn_id,
+    fn dispatch_socket(
+        &self,
+        state: &mut ListenerState<H>,
+        sock: OwnedSock,
+    ) -> Result<(), (io::Error, OwnedSock)> {
+        let conn = match self.prepare_connection(state) {
+            Ok(conn) => conn,
+            Err(error) => {
+                state.counters.release_tcp_connection();
+                return Err((error, sock));
+            }
+        };
+        self.dispatch_connection(state, conn, sock)
+    }
+
+    fn prepare_connection(
+        &self,
+        state: &mut ListenerState<H>,
+    ) -> io::Result<Arc<TcpConnSource<H>>> {
+        state.conns.retain(|w| w.strong_count() > 0);
+        let service = state.service.clone().ok_or(io::ErrorKind::NotConnected)?;
+        TcpConnSource::new(
+            state.next_conn_id,
             Arc::clone(&state.config),
             #[cfg(feature = "tls")]
             state.current_tls.clone(),
@@ -344,27 +384,51 @@ impl<H: HttpService> TcpListenerSource<H> {
             state.clock.clone(),
             Arc::clone(&state.counters),
             Arc::clone(&state.barrier),
-        ) else {
-            if let Some(io) = state.io.upgrade() {
-                io.forget_socket(raw_sock(&sock));
-            }
-            state.counters.release_tcp_connection();
-            return;
-        };
-        state.next_conn_id = conn_id.wrapping_add(1);
+        )
+        .map_err(io::Error::other)
+    }
+
+    fn dispatch_connection(
+        &self,
+        state: &mut ListenerState<H>,
+        conn: Arc<TcpConnSource<H>>,
+        sock: OwnedSock,
+    ) -> Result<(), (io::Error, OwnedSock)> {
+        state.next_conn_id = state.next_conn_id.wrapping_add(1);
         state.barrier.add_intake();
         state.barrier.add_component();
-        if lattice.add_upstream(conn.clone()).is_err() {
-            if let Some(io) = state.io.upgrade() {
-                io.forget_socket(raw_sock(&sock));
-            }
+        let attached = if let Some(driver) = state.driver.upgrade() {
+            driver.add(conn.clone());
+            true
+        } else {
+            state
+                .lattice
+                .upgrade()
+                .is_some_and(|lattice| lattice.add_upstream(conn.clone()).is_ok())
+        };
+        if !attached {
             state.counters.release_tcp_connection();
-            state.barrier.intake_done();
-            state.barrier.component_done();
-            return;
+            return Self::refuse_connection(&conn, sock);
         }
+
+        if state.config.tcp_nodelay
+            && let Some(io) = state.io.upgrade()
+        {
+            let _ = io.set_tcp_nodelay(raw_sock(&sock), true);
+        }
+        state.counters.inc_accepted();
         conn.post_control(ConnControl::AcceptSocket(sock));
         state.conns.push(Arc::downgrade(&conn));
+        Ok(())
+    }
+
+    fn refuse_connection(
+        conn: &TcpConnSource<H>,
+        sock: OwnedSock,
+    ) -> Result<(), (io::Error, OwnedSock)> {
+        // The lattice may have already completed the refused source.
+        conn.complete();
+        Err((io::Error::from(io::ErrorKind::NotConnected), sock))
     }
 
     fn finish_stop(&self, state: &mut ListenerState<H>) {
@@ -374,10 +438,15 @@ impl<H: HttpService> TcpListenerSource<H> {
         state.completed = true;
         state.backoff = None;
         if let Some(listener) = state.listener.take() {
-            if let Some(io) = state.io.upgrade() {
+            if let Some(sockets) = state.barrier.handoff() {
+                #[cfg(unix)]
+                if let Some(io) = state.io.upgrade() {
+                    io.forget_socket(raw_listener(&listener));
+                }
+                *sockets.tcp.enter() = Some(listener);
+            } else if let Some(io) = state.io.upgrade() {
                 io.forget_socket(raw_listener(&listener));
             }
-            drop(listener);
         }
 
         let policy = state.stop_policy.unwrap_or_else(StopPolicy::immediate);
