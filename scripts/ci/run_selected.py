@@ -106,7 +106,7 @@ def run(step, kind, selected, flags):
         try:
             with path.open(encoding="utf-8") as events:
                 report = target_results(events, step, kind)
-            with Path(output).open("a", encoding="utf-8") as file:
+            with Path(output).open("a", encoding="utf-8", newline="\n") as file:
                 for key, status in sorted(report.items()):
                     file.write(f"{key} {status}\n")
         except (OSError, ValueError, TypeError, AttributeError) as error:

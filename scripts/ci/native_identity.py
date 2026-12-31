@@ -22,7 +22,7 @@ DRIVER = re.compile(r"[0-9]+(?:\.[0-9]+)+")
 
 def proc_devices(proc):
     version = (proc / "version").read_text(encoding="ascii").splitlines()[0]
-    driver = re.search(r"Kernel Module\s+([0-9.]+)\b", version)
+    driver = re.search(r"Kernel Module(?: for [A-Za-z0-9_-]+)?\s+([0-9.]+)\b", version)
     if driver is None:
         raise ValueError("NVIDIA kernel module version is missing")
     devices = []
