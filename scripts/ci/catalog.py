@@ -34,11 +34,15 @@ def key(step, target):
     return f"{step}/{label(target).removeprefix('//')}"
 
 
-def inventory(workspace, query):
+def inventory(workspace, query, *, windows_only=False):
     rows = {}
 
     def add(step, target, *flags, kind="test", **details):
-        if step.startswith(("linux-", "release-")):
+        if windows_only and not step.startswith("windows-"):
+            return
+        if windows_only:
+            details["harness"] = (TARGET_WRAPPER, "scripts/ci/windows_picker.py", "scripts/ci/run_windows_selected.sh")
+        elif step.startswith(("linux-", "release-")):
             details["harness"] = (TARGET_WRAPPER,)
         elif step == "device":
             details["harness"] = (TARGET_WRAPPER, "scripts/ci/native_identity.py", ".gitea/workflows/ci.yml")
@@ -79,6 +83,9 @@ def inventory(workspace, query):
     for crate, args in (("memory", ("--test_arg=loader::tests",)),
                         ("gpu", ("--test_arg=cuda::",)), ("media", ())):
         add("windows-cuda", f"//euhedral-{crate}:unit_cuda_test", WINDOWS, "--test_tag_filters=gpu", *args)
+
+    if windows_only:
+        return rows
 
     device = "set(//euhedral-memory/... //euhedral-gpu/... //euhedral-media/...)"
     for target in query(f"({TESTS} intersect {GPU} intersect {device}) except {MANUAL}"):
