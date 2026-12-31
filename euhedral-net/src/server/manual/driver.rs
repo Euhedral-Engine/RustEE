@@ -1,15 +1,15 @@
 //! Visits registered sources and translates lattice demand into driver visits.
 
-use euhedral_core::{generics::AbstractExecutor, impls::DefaultExecutor};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
-use euhedral_core::frames::{Failure, FrameBox};
+use euhedral_core::frames::{Failure, Frame, FrameBox, FrameError, FrameHeader, TypedFrame};
 use euhedral_core::generics::{
-    DownstreamSlot, LatticeReceiver, LatticeSource, LatticeTerminal, SourceCell,
+    AbstractExecutor, DownstreamSlot, LatticeReceiver, LatticeSource, LatticeTerminal, SourceCell,
 };
+use euhedral_core::impls::{DefaultExecutor, FrameManager, Recycler};
 use euhedral_core::ingest::{DeadLetterReason, give_up};
 use euhedral_data_structures::queues::{Consumer, MpscQueue, Multi, Producer, Single};
 use euhedral_data_structures::sync::Callback;
@@ -135,7 +135,16 @@ impl ServerDriver {
     }
 
     pub(super) fn visit(&self, budget: u64, emit: &mut dyn FnMut(FrameBox)) -> u64 {
-        let mut count = self.pull_ready(emit, &mut |_| false, budget);
+        self.visit_while(budget, emit, || true)
+    }
+
+    fn visit_while(
+        &self,
+        budget: u64,
+        emit: &mut dyn FnMut(FrameBox),
+        active: impl Fn() -> bool,
+    ) -> u64 {
+        let mut count = self.pull_ready(emit, &mut |_| !active(), budget);
         let Some(mut sources) = self.sources.try_enter() else {
             return count;
         };
@@ -147,7 +156,7 @@ impl ServerDriver {
         }
         let rounds = sources.live.len();
         for _ in (0..rounds).take(usize::try_from(budget).unwrap_or(usize::MAX)) {
-            if count == budget {
+            if count == budget || !active() {
                 break;
             }
             let source = sources.live.pop_front().expect("one visit per source");
@@ -162,7 +171,7 @@ impl ServerDriver {
                     sources.live.push_back(None);
                 }
             }
-            count += self.pull_ready(emit, &mut |_| false, budget - count);
+            count += self.pull_ready(emit, &mut |_| !active(), budget - count);
         }
         count
     }
@@ -195,12 +204,153 @@ pub(super) const REGISTERING: u8 = 0;
 pub(super) const ATTACHED: u8 = 1;
 const COMPLETE: u8 = 2;
 const RETIRED: u8 = 3;
+const PAUSED: u8 = 4;
 
-pub(super) struct AttachedDriver {
-    pub(super) driver: Arc<ServerDriver>,
-    pub(super) barrier: Arc<StopBarrier>,
-    pub(super) downstream: DownstreamSlot,
+// Only this attachment's visits can issue dispatches. A claim excludes the last
+// visit from reclaim, and a shared reference outlives each payload's finalizer.
+#[derive(Default)]
+struct Dispatch {
+    pool: FrameManager<(), Delivery>,
+    lost: Arc<AtomicBool>,
+}
+
+impl Dispatch {
+    fn wrap(&mut self, mut payload: FrameBox) -> FrameBox {
+        let mut frame = self.pool.get().unwrap_or_else(|| {
+            TypedFrame::new(
+                FrameHeader::new(0),
+                Delivery {
+                    payload: None,
+                    lost: None,
+                    recycler: self.pool.recycler(),
+                },
+            )
+        });
+        std::mem::swap(frame.header_mut(), payload.header_mut());
+        frame.payload = Some(payload);
+        frame.lost = Some(self.lost.clone());
+        frame.into_box()
+    }
+}
+
+struct Delivery {
+    payload: Option<FrameBox>,
+    lost: Option<Arc<AtomicBool>>,
+    recycler: Recycler<Self>,
+}
+
+impl Drop for Delivery {
+    fn drop(&mut self) {
+        // A hard lattice clear can discard a staged frame without any finalizer.
+        if let Some(lost) = &self.lost {
+            lost.store(true, Ordering::Release);
+        }
+    }
+}
+
+impl Delivery {
+    fn run(&mut self, header: &mut FrameHeader) {
+        let mut payload = self.payload.take().expect("one payload per dispatch");
+        std::mem::swap(payload.header_mut(), header);
+        DefaultExecutor::new().run(payload);
+    }
+}
+
+impl Frame for Delivery {
+    fn execute(&mut self, header: &mut FrameHeader) -> Result<(), FrameError> {
+        self.run(header);
+        Ok(())
+    }
+
+    fn do_finally(mut frame: TypedFrame<Self>) {
+        let (header, delivery) = frame.parts_mut();
+        if delivery.payload.is_some() {
+            // A dead envelope skipped execution. Restore the original kill switch
+            // so the executor finalizes the dead payload without executing it.
+            if header.is_alive() {
+                return;
+            }
+            delivery.run(header);
+        }
+        let flight = delivery.lost.take();
+        Recycler::recycle_owned(frame, |frame| Some(&frame.recycler));
+        drop(flight);
+    }
+}
+
+pub(in crate::server) struct AttachedDriver {
+    driver: Arc<ServerDriver>,
+    barrier: Arc<StopBarrier>,
+    downstream: DownstreamSlot,
     pub(super) state: AtomicU8,
+    dispatch: Option<SourceCell<Dispatch>>,
+}
+
+impl AttachedDriver {
+    pub(super) fn fixed(driver: Arc<ServerDriver>, barrier: Arc<StopBarrier>) -> Self {
+        Self {
+            driver,
+            barrier,
+            downstream: DownstreamSlot::new(),
+            state: AtomicU8::new(REGISTERING),
+            dispatch: None,
+        }
+    }
+
+    pub(super) fn live(driver: Arc<ServerDriver>, barrier: Arc<StopBarrier>) -> Self {
+        Self {
+            dispatch: Some(SourceCell::default()),
+            ..Self::fixed(driver, barrier)
+        }
+    }
+
+    pub(super) fn supports_live_detach(&self) -> bool {
+        self.dispatch.is_some()
+    }
+
+    pub(super) fn pause(&self) -> bool {
+        !self.barrier.stop_started()
+            && self
+                .state
+                .compare_exchange(ATTACHED, PAUSED, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+    }
+
+    pub(super) fn resume(&self) {
+        let _ = self
+            .state
+            .compare_exchange(PAUSED, ATTACHED, Ordering::AcqRel, Ordering::Acquire);
+    }
+
+    pub(super) fn interrupted(&self) -> bool {
+        self.state.load(Ordering::Acquire) != PAUSED
+            || self.barrier.stop_started()
+            || self
+                .dispatch
+                .as_ref()
+                .and_then(SourceCell::try_enter)
+                .is_some_and(|dispatch| dispatch.lost.load(Ordering::Acquire))
+    }
+
+    pub(super) fn reclaim(&self) -> Option<Arc<ServerDriver>> {
+        let mut dispatch = self.dispatch.as_ref()?.try_enter()?;
+        // Only a visit can clone this reference. Exclusive access proves that
+        // every dispatched payload has finished or was dropped by the lattice.
+        let lost = Arc::get_mut(&mut dispatch.lost)?;
+        if *lost.get_mut() || self.barrier.stop_started() {
+            return None;
+        }
+        self.state
+            .compare_exchange(PAUSED, RETIRED, Ordering::AcqRel, Ordering::Acquire)
+            .ok()?;
+        drop(dispatch);
+        self.downstream.complete_and_fire();
+        Some(self.driver.clone())
+    }
+
+    fn active(&self) -> bool {
+        self.state.load(Ordering::Acquire) == ATTACHED
+    }
 }
 
 impl LatticeSource for AttachedDriver {
@@ -214,39 +364,77 @@ impl LatticeSource for AttachedDriver {
         stop: &mut dyn FnMut(&FrameBox) -> bool,
         demand: u64,
     ) -> u64 {
-        if self.state.load(Ordering::Acquire) != ATTACHED {
+        if !self.active() {
             return 0;
         }
-        self.driver.pull_ready(consumer, stop, demand)
+        let Some(dispatch) = &self.dispatch else {
+            return self.driver.pull_ready(consumer, stop, demand);
+        };
+        let Some(mut visit) = dispatch.try_enter() else {
+            return 0;
+        };
+        if !self.active() {
+            return 0;
+        }
+        self.driver.pull_ready(
+            &mut |frame| consumer(visit.wrap(frame)),
+            &mut |frame| !self.active() || stop(frame) || !self.active(),
+            demand,
+        )
     }
 
     fn request(&self, demand: u64) {
-        if demand > 0
-            && self.state.load(Ordering::Acquire) == ATTACHED
-            && let Some(receiver) = self.downstream.fast_receiver()
-        {
-            self.driver.visit(demand, &mut |frame| receiver.push(frame));
-            if self.driver.can_retire(&self.barrier)
-                && self
-                    .state
-                    .compare_exchange(ATTACHED, RETIRED, Ordering::AcqRel, Ordering::Acquire)
-                    .is_ok()
-            {
-                self.downstream.complete_and_fire();
-                self.driver.retire(&self.barrier);
-            }
+        if demand == 0 {
+            return;
         }
+        match self.state.load(Ordering::Acquire) {
+            ATTACHED => {}
+            PAUSED if self.barrier.stop_started() => self.resume(),
+            _ => return,
+        }
+        let Some(receiver) = self.downstream.fast_receiver() else {
+            return;
+        };
+        // Hold the visit through the retirement check. A worker that observed
+        // ATTACHED just before the pause must recheck it under this claim.
+        let mut visit = None;
+        if let Some(dispatch) = &self.dispatch {
+            let Some(claim) = dispatch.try_enter() else {
+                return;
+            };
+            if !self.active() {
+                return;
+            }
+            let dispatch = visit.insert(claim);
+            self.driver.visit_while(
+                demand,
+                &mut |frame| receiver.push(dispatch.wrap(frame)),
+                || self.active(),
+            );
+        } else {
+            self.driver.visit(demand, &mut |frame| receiver.push(frame));
+        }
+        if self.driver.can_retire(&self.barrier)
+            && self
+                .state
+                .compare_exchange(ATTACHED, RETIRED, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+        {
+            self.downstream.complete_and_fire();
+            self.driver.retire(&self.barrier);
+        }
+        drop(visit);
     }
 
     fn complete(&self) {
         let closing =
             self.state
                 .try_update(Ordering::AcqRel, Ordering::Acquire, |state| match state {
-                    REGISTERING | ATTACHED => Some(COMPLETE),
+                    REGISTERING | ATTACHED | PAUSED => Some(COMPLETE),
                     _ => None,
                 });
         match closing {
-            Ok(ATTACHED) => {
+            Ok(ATTACHED | PAUSED) => {
                 self.driver.close_relay();
                 self.barrier.complete();
                 self.driver.discard_relay();

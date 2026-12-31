@@ -40,7 +40,7 @@ pub use config::{
 pub use counters::HttpServerCounters;
 pub use detach::{HttpServerDetach, HttpServerSockets};
 pub use handle::HttpServerHandle;
-pub use manual::ManualHttpServer;
+pub use manual::{HttpServerLiveDetach, ManualHttpServer};
 pub use startup::EuhedralHttpServer;
 pub use stop_policy::StopPolicy;
 

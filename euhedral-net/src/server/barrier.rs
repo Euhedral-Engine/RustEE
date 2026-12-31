@@ -1,9 +1,11 @@
 //! Collects intake and stop acknowledgments from transport sources.
 
-use super::{SocketHandoff, StopPolicy};
+use super::{SocketHandoff, StopPolicy, manual::AttachedDriver};
 use crate::station::ReadyQueue;
 use euhedral_core::frames::FrameBox;
-use euhedral_core::generics::{AbstractExecutor, DownstreamSlot, LatticeReceiver, LatticeSource};
+use euhedral_core::generics::{
+    AbstractExecutor, DownstreamSlot, LatticeReceiver, LatticeSource, SourceCell,
+};
 use euhedral_core::impls::DefaultExecutor;
 use euhedral_core::ingest::{DeadLetterReason, give_up};
 use euhedral_data_structures::atomics::{ClosableCount, Leaving};
@@ -33,6 +35,7 @@ struct Detach {
 /// completes cleanly once both queues drain after the last server handle drops.
 pub(crate) struct StopBarrier {
     dedicated: bool,
+    pub(super) live: SourceCell<Weak<AttachedDriver>>,
     sentinel_released: AtomicBool,
     pending_components: AtomicUsize,
     pending_intake: AtomicUsize,
@@ -61,6 +64,7 @@ impl StopBarrier {
             // premature completion during dynamic per-connection churn.
             pending_components: AtomicUsize::new(initial_components + 1),
             dedicated,
+            live: SourceCell::default(),
             pending_intake: AtomicUsize::new(initial_components + 1),
             stop_mode: AtomicU8::new(RUNNING),
             sentinel_released: AtomicBool::new(false),
@@ -271,7 +275,6 @@ impl StopBarrier {
         self.retired.load(Ordering::Acquire)
     }
 
-    #[cfg(windows)]
     pub(super) fn is_dedicated(&self) -> bool {
         self.dedicated
     }
