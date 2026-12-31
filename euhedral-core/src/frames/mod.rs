@@ -58,17 +58,12 @@
 //! [`abandoned`](Stepper::abandoned) terminal. [`PipelineFrame`] is a `StepFrame` over [`PipelineStepper`].
 
 pub mod array;
-#[path = "base/benchmark.rs"]
 pub mod benchmark;
-#[path = "base/callback.rs"]
 pub mod callback;
 pub mod collection;
-#[path = "base/dummy.rs"]
 pub mod dummy;
-#[path = "base/once.rs"]
 pub mod once;
 pub mod pipeline;
-#[path = "base/runnable.rs"]
 pub mod runnable;
 pub mod step;
 

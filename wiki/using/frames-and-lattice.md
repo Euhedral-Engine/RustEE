@@ -42,7 +42,7 @@ Allocate frames through a single-owner [`FrameManager`](../../euhedral-core/src/
 
 `FrameFactory` re-randomizes a recycled frame that was ever unordered. When one `FrameManager` serves both ordered and unordered streams, check out with `FrameManager::get()`, overwrite the header with `FrameHeader::new(...)` (or `with_kill_switch`), and call `randomize_hash` only for unordered streams.
 
-Stock frames in [`euhedral-core::frames`](../../euhedral-core/src/frames/mod.rs) cover common cases without custom types: `RunnableFrame`, `CallbackFrame`, `ArrayFrame`, `CollectionFrame`, `PipelineFrame`, `DummyFrame`, and `BenchmarkFrame`.
+Stock frames in [`euhedral-core::frames`](../../euhedral-core/src/frames/mod.rs) cover common cases without custom types: `RunnableFrame`, `OnceFrame`, `CallbackFrame`, `ArrayFrame`, `CollectionFrame`, `PipelineFrame`, `DummyFrame`, and `BenchmarkFrame`.
 
 The executor catches and logs an unwinding panic in either finalizer and continues with later work.
 See [Finalizer Panics](execution-model.md#finalizer-panics) for cleanup, direct calls and shutdown.

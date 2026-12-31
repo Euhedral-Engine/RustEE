@@ -106,20 +106,20 @@ const ADAPTERS: &[(&str, &str)] = &[
         "5072529e1844b2734baddb5807240dc871e4b6786c5a0478625fc5a947ce616d",
     ),
     (
-        "base/benchmark.rs",
-        "b1bd2f258aa7a9d6d32f53f0838e82a524059d13ebf93109eded53c4a85abb69",
+        "benchmark.rs",
+        "87f490dcdb9b330f1b36518d3d78d0d92eeb8915a51ab94da9b06e4328c7b59b",
     ),
     (
-        "base/callback.rs",
-        "7af4b9f60e6b60334a45540dc975a36bfb2cf834a79ea9ae848306ed97013a64",
+        "callback.rs",
+        "5a5bc0dfbe41ac0c48bbe8597e344ecfe3b8a2357843cf251aba20a0e96a112e",
     ),
     (
-        "base/once.rs",
-        "315847cb4dfd2b2fe5cec55528f70bdeb119d25946faab961c736bbb781edebd",
+        "once.rs",
+        "3a27fa4bf736a6b80371792042c0416b5ebef4d93d022ab8208e4a4d4f702803",
     ),
     (
-        "base/runnable.rs",
-        "838f4615e2f006c22f1c03013c8fa9466f3673ca4ee515a6bbb89cdaa5c56728",
+        "runnable.rs",
+        "cc948ff602237449fd02f852bb3d8eaaf2e19fec407d49556f23001b640c0d72",
     ),
     (
         "pipeline.rs",
@@ -481,14 +481,10 @@ pub(super) unsafe fn recover_failure<T>(pointer: *mut T) -> Box<T> {",
     if !source("euhedral-core/src/frames/mod.rs").is_some_and(|source| {
         let body = tokens(&source.text);
         ADAPTERS.iter().all(|(file, _)| {
-            if let Some(file) = file.strip_prefix("base/") {
-                has_base_mount(&source.text, &body, file.trim_end_matches(".rs"), true)
-            } else {
-                let module = file.trim_end_matches(".rs");
-                unconditional_item_start(&body, &tokens(&format!("pub mod {module};"))).is_some()
-            }
+            let module = file.trim_end_matches(".rs");
+            unconditional_item_start(&body, &tokens(&format!("pub mod {module};"))).is_some()
         })
-            && has_base_mount(&source.text, &body, "dummy", true)
+            && unconditional_item_start(&body, &tokens("pub mod dummy;")).is_some()
             && has_base_mount(&source.text, &body, "batch", false)
             && unconditional_module_item(
                 &body,
@@ -521,7 +517,7 @@ fn native_frame_bindings_reject_missing_or_redirected_calls() {
     assert!(problems(&sources).is_empty(), "{:?}", problems(&sources));
     for (file, before, after) in [
         ("mod.rs", "base/box_owner.rs", "base/alternate.rs"),
-        ("mod.rs", "base/benchmark.rs", "base/alternate.rs"),
+        ("mod.rs", "pub mod benchmark;", "pub mod alternate;"),
         (
             "mod.rs",
             "use header::randomized_hash;",

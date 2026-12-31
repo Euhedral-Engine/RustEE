@@ -67,5 +67,5 @@ impl<F: FnOnce(bool) + Send + 'static> Frame for OnceFrame<F> {
 }
 
 #[cfg(test)]
-#[path = "../../../tests/unit/frames/once.rs"]
+#[path = "../../tests/unit/frames/once.rs"]
 mod tests;
