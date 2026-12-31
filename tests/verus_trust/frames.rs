@@ -289,6 +289,46 @@ pub(super) fn problems(sources: &[Source]) -> Vec<String> {
             "{frame_path}:1: header must forward original placement, switch and routing inputs"
         ));
     }
+    if !source(frame_path).is_some_and(|source| {
+        let body = tokens(&source.text);
+        unconditional_module_item(
+            &body,
+            "impl PlacementMark {",
+            "pub(crate) const NO_CPU: u16 = header_values::NO_CPU; }",
+        ) && unconditional_module_item(
+            &body,
+            "#[inline] const fn routing_policy_from_bits(bits: u8) -> RoutingPolicy {",
+            "match bits & POLICY_MASK {
+                1 => RoutingPolicy::SocketLocal,
+                2 => RoutingPolicy::CacheLocal,
+                _ => RoutingPolicy::Anywhere,
+            } }",
+        ) && unconditional_item_start(&body, &tokens("use crate::flow_control::RoutingPolicy;"))
+            .is_some()
+            && unconditional_item_start(&body, &tokens("use header_flags::POLICY_MASK;")).is_some()
+    }) {
+        problems.push(format!(
+            "{frame_path}:1: header adapters must use the verified origin sentinel and decode routing levels"
+        ));
+    }
+    let policy_path = "euhedral-core/src/flow_control/mod.rs";
+    if !source(policy_path).is_some_and(|source| {
+        unconditional_module_item(
+            &tokens(&source.text),
+            "impl RoutingPolicy {",
+            "pub const fn level(self) -> u8 {
+                match self {
+                    Self::Anywhere => 0,
+                    Self::SocketLocal => 1,
+                    Self::CacheLocal => 2,
+                }
+            } }",
+        )
+    }) {
+        problems.push(format!(
+            "{policy_path}:1: routing levels must encode the three verified header policy values"
+        ));
+    }
     if !source("euhedral-hashing/src/hasher_api.rs").is_some_and(|source| {
         let body = tokens(&source.text);
         unconditional_item_start(
@@ -479,4 +519,44 @@ fn frame_batch_annotations_belong_only_to_the_original_declarations() {
         let issues = super::rules::proven_problems(BATCH, &tokens(&changed), false, true, None);
         assert!(issues.iter().any(|(_, issue)| issue.contains(attribute)));
     }
+}
+
+#[test]
+fn header_inputs_reject_divergent_sentinels_and_policy_levels() {
+    let (_, _, mut sources) = super::read_workspace();
+    for (path, before, after, diagnostic) in [
+        (
+            "euhedral-core/src/frames/mod.rs",
+            "const NO_CPU: u16 = header_values::NO_CPU;",
+            "const NO_CPU: u16 = u16::MAX - 1;",
+            "verified origin sentinel",
+        ),
+        (
+            "euhedral-core/src/frames/mod.rs",
+            "1 => RoutingPolicy::SocketLocal,",
+            "1 => RoutingPolicy::CacheLocal,",
+            "decode routing levels",
+        ),
+        (
+            "euhedral-core/src/flow_control/mod.rs",
+            "Self::CacheLocal => 2,",
+            "Self::CacheLocal => 4,",
+            "three verified header policy values",
+        ),
+    ] {
+        let index = sources
+            .iter()
+            .position(|source| source.path == path)
+            .unwrap();
+        let original = sources[index].text.clone();
+        assert!(original.contains(before), "{path}: {before}");
+        sources[index].text = original.replace(before, after);
+        assert!(
+            problems(&sources)
+                .iter()
+                .any(|problem| problem.contains(diagnostic))
+        );
+        sources[index].text = original;
+    }
+    assert!(problems(&sources).is_empty());
 }
