@@ -10,17 +10,14 @@
 
 ## Frames
 
-- [Ownership](frames/ownership.md) follows frame and failure allocations through erasure, recovery and terminal handoff.
-- [Headers](frames/header.md) track routing, placement marks and lent kill switches.
-
-### Frame forms
-
-- Array and collection frames share batch execution. An iterator advance takes one item, runs the step at most once, and stops the batch on the first execution error. Input order follows the Verus standard library iterator contract when the iterator obeys its prophetic laws.
-- Runnable and once frames invoke their task or continuation. Callback frames track the result through execution and finalization.
-- Benchmark and pipeline frames preserve their seed and placement rules. Pipeline operations track payload transformation and disposition through filtering, cancellation and outcome reporting.
-- Step frame operations track the frame through transfer, refusal, retirement and recycling.
-
-The frame proofs check normal returns under the supplied callback contracts. User callbacks, native frame storage, iterator implementations and scheduler dispatch remain trusted boundaries.
+- [Ownership and defaults](frames/ownership.md) cover exclusive moves,
+  downcast refusal, compact results and the four default methods of `Frame`.
+- [Headers](frames/header.md) cover placement restoration, routing hashes,
+  origin encoding and kill switches.
+- [Frame forms](frames/forms.md) cover batch iteration, task invocation,
+  one-shot continuations, callback results and benchmark seeds.
+- [Step and pipeline frames](frames/pipeline.md) cover action selection,
+  payload updates, stage transitions, routing and reporting arguments.
 
 ## Verification scope
 
@@ -38,7 +35,13 @@ require review.
 
 ## Runtime coverage
 
-Proof results concern normal returns. The frame operations check ownership, disposition and header updates under their contracts. Rust supplies the vtable identity, storage layout, raw Box conversions, Arc lifetime and memory ordering. The source audit checks how those native operations are called. Dynamic receiver dispatch, downstream completion and callback registration remain native. Tests cover concrete dispatch,
+Proof results concern normal returns. Frame proofs cover the local effects
+of each operation under its callback contracts. Native source checks guard
+the calls to these operations. Layout, concrete type checks, vtable selection,
+reference counting, atomics and destructor effects remain native.
+
+For ingest, dynamic receiver dispatch, downstream completion and callback
+registration remain native. Tests cover concrete dispatch,
 reentrancy, destructor behavior and panic containment. Scheduling, completion
 of user callbacks and eventual execution of queued letters are outside the
 proof scope.

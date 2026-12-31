@@ -1,9 +1,11 @@
 # Proofs for euhedral-core
 
-[Verus](https://github.com/verus-lang/verus) checks release ingest and frame operations
-and selected callers. The [proof index](proofs/README.md) links to the
-guarantees for queue ingest, single-use sources, fixed batches, dead letters,
-pipeline runners, frame forms, frame ownership and frame headers.
+[Verus](https://github.com/verus-lang/verus) checks the release operations
+for [ingest](proofs/README.md#ingest) and selected ingest callers.
+
+The [frame proofs](proofs/README.md#frames) cover exclusive ownership,
+the [default Frame methods](proofs/frames/ownership.md#default-frame-methods),
+header updates and the local behavior of each frame form.
 
 ## Boundaries
 

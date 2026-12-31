@@ -1,35 +1,49 @@
 # Step and pipeline frames
 
-A worker owns a step frame while deciding its next action. An accepted offer transfers
-that ownership to the sink. Refusal returns ownership to the current worker, which
-classifies the abandonment and retires the frame.
+## Step frame
 
-| Production operation | Release-used proof and guarantee |
-| --- | --- |
-| `StepFrame::do_finally` | `step/transfer.rs::dispatch` transfers the dead frame to abandonment or uses the live decision's returned frame and payload for the chosen advance, park or finish callback. |
-| `StepFrame::advance` | `step/transfer.rs::settle_offer` passes the value carried by `Err` to the refusal handler. The `Ok` branch returns directly. |
-| `StepFrame::finish` and `recycle` | `step/terminal.rs` passes the terminal value through extraction, calls recycle with the resulting frame, and delivers the extracted report payload after either represented recycle result. The native recycle callback yields the report payload together with the recycle result, including a caught panic. Recycle passes the reset callback's output to the pool callback. |
-| `ChainStep::run` and `passes` | `pipeline/payload.rs` propagates a predecessor's error or rejection. It consults the receiving filter at the adjacent stage, passes present values to their filter, and passes the extracted input to the transform. A transform writes its successful output and leaves the output slot unchanged on a missing input or an error. |
-| `PipelineStepper::next_step` | `pipeline/transition.rs::transition` prioritizes cancellation over filtering. An unfiltered, uncanceled final stage succeeds. An advance increments the stage once and stays in bounds. |
-| `PipelineStepper::next_step`, `routing_hash_of`, `reset` and `PipelineBuilder::append` / `compose_reading` | `pipeline/routing.rs` preserves an explicit target policy, uses the default when leaving a routed stage, and maps a routed builder stage to unordered. Stage and builder seeds use wrapping offsets. Rewind calls the root-policy callback only away from stage zero, resets the stage, and returns the saved first hash. |
-| `PipelineStepper::abandon` and `after_recycle` | `pipeline/report.rs::report` invokes completion using the receipt returned by publication. With no slot, completion uses the original value directly. Native abandonment supplies cancellation. |
-| `PipelineStepper::reset` | The native path abandons any outstanding report, restores routing and clears the chain before `pipeline/transition.rs::clear_disposition` clears both flags. |
+Execution returns the result of `execute_step`. On normal finalization,
+the [action selector](../../src/frames/step/transfer.rs) uses the sampled
+liveness value. A dead frame goes directly to the abandonment callback.
+For a live frame, the selector passes the frame and action data returned
+by the decision callback to the matching advance, park or finish callback.
+The refusal check passes the exact value in `Err` to the refusal callback.
+It returns directly for `Ok`.
 
-The transition requires an in-bounds current stage. Composition appends a consumer
-stage, construction starts at stage zero, and reuse rewinds to zero. The Verus client
-in `tests/unit/frames/pipeline_proof.rs` composes release-used operations across two
-stages, checking payload transformation, filtering, bounded advance and final success.
-Other clients check a represented recycle panic and completion without an outcome slot.
+Error finalization passes the supplied error to `failed` and uses its
+return value to finish the step. The
+[finish operation](../../src/frames/step/terminal.rs) extracts the frame
+and report data, calls the recycling callback and passes the returned
+report data to the reporting callback. It returns the recycling result
+unchanged. Recycling passes the result of reset to the recycle callback.
 
-Reporting requires the receipt from the recycle or publication callback. Reversing
-either order fails the receiving callback's precondition even when the test payload
-implements `Copy`. When there is no outcome slot, the original completion satisfies
-that precondition without a publication receipt.
+## Pipeline frame
 
-Callback contracts cover sequencing through normal callback returns. Native boundaries
-include erased sink calls and downcasts, user stage and callback bodies, recursive
-chain access and clearing, header setters, hash mixing, topology reads, reporter and
-pool internals, and unwind catching and resumption. The sink contract supplies refused
-frame identity. The downcast checks the type. The native adapters supply the callbacks
-that implement these effects. Their wiring is outside the
-Verus root.
+- [Payload](../../src/frames/pipeline/payload.rs) operations propagate an
+  earlier error or rejection. Only an adjacent successful step consults
+  the next filter. A missing input or predicate passes the filter. A
+  transform requires input to succeed. Missing input and transform errors
+  leave the output slot unchanged. Success stores the transformed value.
+- [Stage selection](../../src/frames/pipeline/transition.rs) requires a
+  valid current stage. Cancellation takes precedence over filtering.
+  Otherwise the last stage succeeds and any earlier stage advances by
+  one within bounds. Reset clears both disposition flags.
+- [Placement](../../src/frames/pipeline/routing.rs) uses an explicit next
+  policy when present. Without one, it selects the default if the previous
+  stage had a policy and leaves placement unchanged otherwise. A routed
+  stage is unordered. Stage and builder seeds use wrapping addition.
+  Rewind from a nonzero stage resets the index to zero and returns the
+  root policy result and saved first hash. At zero it returns no update.
+- [Reporting](../../src/frames/pipeline/report.rs) passes the outcome to
+  the publication callback when a slot is present. It uses the optional
+  completion returned by that call, or the original option when there is
+  no slot. It invokes the callback only for a present value.
+
+## Native boundaries
+
+The checks describe individual operations on normal return. The
+[step](../../src/frames/step.rs) and [pipeline](../../src/frames/pipeline.rs)
+adapters supply the callback arguments and implement the trait methods.
+The checks assume the callback contracts, including preservation of report
+data and the optional completion. Stage code, chain access, header writes,
+hash mixing, recycling internals and panic handling remain native.

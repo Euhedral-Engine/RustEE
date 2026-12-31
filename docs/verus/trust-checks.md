@@ -445,7 +445,13 @@ core independently. The [core proof module](../../euhedral-core/src/verus/mod.rs
 loads production ingest and frame operations by path. These sources must
 appear in the core file list and supply checked bodies at their production
 paths. Frame adapters and the batch cursor are pinned to the native calls
-and argument bindings reviewed for the proof. The release audit compares the
+and argument bindings reviewed for the proof. For the
+[default frame methods](../../euhedral-core/proofs/frames/ownership.md#default-frame-methods),
+the source checks tie the trait bodies to the checked operations for success,
+forwarding and consumption. The effects of a recycle override and native
+destructors remain outside the proof.
+
+The release audit compares the
 pinned verifier's inferred enum-field resolutions in frame operations with
 the reviewed function paths, expression shapes and counts. These resolutions
 use the compiler's synthesized spec reads. The comparison ignores expression
