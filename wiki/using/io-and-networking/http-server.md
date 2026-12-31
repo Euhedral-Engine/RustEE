@@ -1,6 +1,6 @@
 # Multi-Protocol HTTP Server and Codecs (`euhedral-net`)
 
-[`EuhedralHttpServer`](../../../euhedral-net/src/server/mod.rs) serves HTTP/1.1 (cleartext, TLS, and Linux kTLS), HTTP/2 (`h2` ALPN and `h2c` prior knowledge), and HTTP/3 (QUIC over UDP) on a `ControlPlaneLattice`.
+[`EuhedralHttpServer`](../../../euhedral-net/src/server/mod.rs) serves HTTP/1.1 (cleartext, TLS, and Linux kTLS), HTTP/2 (`h2` ALPN and `h2c` prior knowledge), and HTTP/3 (QUIC over UDP) on a `ControlPlaneLattice` or on the caller's thread.
 
 ## Zero-Copy Message Bodies and Headers
 
@@ -45,6 +45,23 @@ Start the server with `EuhedralHttpServer::serve(config, &lattice, &io, Clock::w
   2. Tells peers to stop (HTTP/1.1 `Connection: close`, HTTP/2 and HTTP/3 `GOAWAY`) and signals `DrainHandle` on active streams (`StopPolicy::signal_active_streams`).
   3. After `goaway_rtt_grace` (default `250 ms`), sends the final `GOAWAY` and waits up to `drain_limit` (default `Some(30 s)`) for streams to finish. Once listeners are closed and every open HTTP/1.1, HTTP/2, and HTTP/3 connection refuses new requests and streams, `handle.is_intake_closed()` becomes `true` and any frames registered with `handle.on_intake_closed(frame)` are delivered (before `stopped_frame`, while in-flight streams continue draining). Both `on_intake_closed` and `is_intake_closed` are thread safe and may be called before or after `stop`.
   4. When `drain_limit` expires (or on `stop_now`), resets the remaining streams and closes sockets (bounded by `stop_linger_limit`). Then it offers `stopped_frame`.
+
+## Caller-Driven Serving and Socket Handoff
+
+Start with `serve_manual` and advance the server on the caller's thread with
+`drive`. To wait for the first client before starting the server, block on a
+pre-bound listener, start with `serve_manual_with_listener`, and pass the
+accepted stream to `adopt_tcp`. The driver has one owner and its handle is safe
+to share across threads. Attach the driver to a running lattice to move live
+connections and their work to lattice workers.
+
+Use `handle.detach(policy)` to stop intake while retaining the bound sockets.
+Keep driving the server or running its lattice until the detach completion
+returns the sockets. Pass them to `serve_manual_with_sockets` to serve again
+at the same addresses. On Windows, start with a dedicated server I/O engine
+to use detach.
+
+[Caller-driven startup example](../../../euhedral-net/README.md#caller-driven-serving-and-socket-handoff)
 
 ## Standalone Sans-IO Codecs
 
