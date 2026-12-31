@@ -21,7 +21,6 @@ use super::{StopBarrier, manual::ServerDriver};
 pub struct HttpServerDetach {
     pub(super) barrier: Arc<StopBarrier>,
     pub(super) sockets: Arc<SocketHandoff>,
-    pub(super) dedicated: bool,
     pub(super) expected_tcp: bool,
     pub(super) expected_udp: bool,
 }
@@ -39,18 +38,14 @@ impl HttpServerDetach {
             return false;
         }
         self.barrier.forced_closed.load(Ordering::Acquire)
-            || (self.driver_finished()
+            || (self.barrier.is_retired()
                 && !self.sockets.reclaimed(self.expected_tcp, self.expected_udp))
-    }
-
-    fn driver_finished(&self) -> bool {
-        !self.dedicated || self.barrier.driver_retired.load(Ordering::Acquire)
     }
 
     /// Takes the reclaimed sockets once the former server has drained and stopped driving them.
     pub fn try_take(&mut self) -> Option<HttpServerSockets> {
         if !self.barrier.is_complete()
-            || !self.driver_finished()
+            || !self.barrier.is_retired()
             || self.is_failed()
             || !self.sockets.claim_sockets()
         {

@@ -96,7 +96,7 @@ impl ServerDriver {
         } else {
             self.io.complete();
         }
-        barrier.driver_retired.store(true, Ordering::Release);
+        barrier.mark_retired();
     }
 
     fn close_relay(&self) {

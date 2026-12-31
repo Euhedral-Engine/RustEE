@@ -1,6 +1,6 @@
-use super::super::StopBarrier;
-use euhedral_core::frames::{Frame, FrameBox, FrameError, FrameHeader};
-use euhedral_core::generics::LatticeSource;
+use super::super::{HttpServerDetach, SocketHandoff, StopBarrier};
+use euhedral_core::frames::{Failure, Frame, FrameBox, FrameError, FrameHeader};
+use euhedral_core::generics::{LatticeReceiver, LatticeSource, LatticeTerminal, SourceCell};
 use euhedral_data_structures::queues::MpscQueue;
 use euhedral_io::{AsyncIo, AsyncIoOptions};
 use std::sync::Weak;
@@ -182,4 +182,69 @@ fn reentrant_completion_waits_for_the_hard_close_owner_to_finish() {
 
     assert!(!premature.load(Ordering::Relaxed));
     assert!(source.is_complete());
+}
+
+struct RetirementObserver {
+    completion: SourceCell<Option<HttpServerDetach>>,
+    reclaimed_in_notification: AtomicBool,
+}
+
+impl LatticeTerminal for RetirementObserver {
+    fn add_upstream(&self, _source: Arc<dyn LatticeSource>) {}
+}
+
+impl LatticeReceiver for RetirementObserver {
+    fn push(&self, _frame: FrameBox) {}
+
+    fn on_error(&self, _error: Failure) {}
+
+    fn on_complete(&self) {
+        let reclaimed = self
+            .completion
+            .enter()
+            .as_mut()
+            .unwrap()
+            .try_take()
+            .is_some();
+        self.reclaimed_in_notification
+            .store(reclaimed, Ordering::Relaxed);
+    }
+}
+
+#[test]
+fn reclaiming_a_legacy_listener_waits_for_downstream_retirement() {
+    for hard_close in [false, true] {
+        let barrier = StopBarrier::new(0);
+        let sockets = Arc::new(SocketHandoff::default());
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        sockets.save_tcp(listener);
+        assert!(barrier.begin_detach(&sockets));
+
+        let observer = Arc::new(RetirementObserver {
+            completion: SourceCell::new(Some(HttpServerDetach {
+                barrier: barrier.clone(),
+                sockets,
+                expected_tcp: true,
+                expected_udp: false,
+            })),
+            reclaimed_in_notification: AtomicBool::new(true),
+        });
+        barrier.clone().add_downstream(observer.clone());
+        if hard_close {
+            barrier.complete();
+        } else {
+            barrier.release_start_sentinel();
+        }
+
+        let mut completion = observer.completion.enter().take().unwrap();
+        assert!(!observer.reclaimed_in_notification.load(Ordering::Relaxed));
+        assert_eq!(completion.is_failed(), hard_close);
+        if hard_close {
+            assert!(completion.try_take().is_none());
+        } else {
+            let reclaimed = completion.try_take().unwrap();
+            assert_eq!(reclaimed.tcp.unwrap().local_addr().unwrap(), addr);
+        }
+    }
 }

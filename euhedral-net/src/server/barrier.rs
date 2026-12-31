@@ -31,7 +31,7 @@ pub(crate) struct StopBarrier {
     pending_intake: AtomicUsize,
     stop_mode: AtomicU8,
     sockets: OnceLock<Weak<SocketHandoff>>,
-    pub(super) driver_retired: AtomicBool,
+    retired: AtomicBool,
     pub(super) forced_closed: AtomicBool,
     intake_closed: AtomicBool,
     done: AtomicBool,
@@ -58,7 +58,7 @@ impl StopBarrier {
             stop_mode: AtomicU8::new(RUNNING),
             sentinel_released: AtomicBool::new(false),
             sockets: OnceLock::new(),
-            driver_retired: AtomicBool::new(false),
+            retired: AtomicBool::new(false),
             forced_closed: AtomicBool::new(false),
             intake_closed: AtomicBool::new(false),
             done: AtomicBool::new(false),
@@ -91,6 +91,7 @@ impl StopBarrier {
 
     fn register(&self, queue: &ReadyQueue, frame: FrameBox) {
         if !self.callbacks.enter() {
+            self.callbacks.leave(1);
             self.finish_late_callback(frame);
             return;
         }
@@ -222,8 +223,27 @@ impl StopBarrier {
 
     pub(super) fn try_complete(&self) {
         if self.callbacks.close_if_empty() {
-            self.downstream.complete_and_fire();
+            self.complete_downstream();
         }
+    }
+
+    fn complete_downstream(&self) {
+        if self.downstream.complete_and_fire() && !self.dedicated {
+            self.mark_retired();
+        }
+    }
+
+    pub(super) fn mark_retired(&self) {
+        self.retired.store(true, Ordering::Release);
+    }
+
+    pub(super) fn is_retired(&self) -> bool {
+        self.retired.load(Ordering::Acquire)
+    }
+
+    #[cfg(windows)]
+    pub(super) fn is_dedicated(&self) -> bool {
+        self.dedicated
     }
 
     fn drain(
@@ -301,7 +321,7 @@ impl LatticeSource for StopBarrier {
             sockets.discard();
         }
         self.discard_closed_callbacks();
-        self.downstream.complete_and_fire();
+        self.complete_downstream();
     }
 
     fn is_complete(&self) -> bool {

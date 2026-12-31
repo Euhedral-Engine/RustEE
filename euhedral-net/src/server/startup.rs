@@ -358,7 +358,6 @@ impl EuhedralHttpServer {
                 default_stop_policy,
                 barrier,
                 control,
-                driver: driver.map_or_else(Weak::new, Arc::downgrade),
             }),
         })
     }

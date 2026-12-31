@@ -95,6 +95,7 @@ fn attach_then_detach_retires_its_sources_before_the_lattice_closes() {
 
     assert!(kept_handle.is_intake_closed());
     assert_eq!(lattice.registry().upstream_handle_count(), before_attach);
+    assert!(lattice.start().is_ok());
     let restarted = EuhedralHttpServer::serve_manual_with_sockets(
         HttpServerConfig::default(),
         sockets,

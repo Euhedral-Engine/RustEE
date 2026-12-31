@@ -2,13 +2,13 @@
 
 #[cfg(doc)]
 use super::EuhedralHttpServer;
+use super::control::ServerControl;
 use super::{HttpServerCounters, HttpServerDetach, SocketHandoff, StopBarrier, StopPolicy};
-use super::{control::ServerControl, manual::ServerDriver};
 #[cfg(feature = "tls")]
 use crate::tls::TlsServerConfig;
 use euhedral_core::frames::FrameBox;
 use euhedral_core::generics::LatticeSource;
-use std::sync::{Arc, Weak};
+use std::sync::Arc;
 use std::{fmt, io, net::SocketAddr, time::Duration};
 
 pub(super) struct HandleInner {
@@ -18,7 +18,6 @@ pub(super) struct HandleInner {
     pub(super) default_stop_policy: StopPolicy,
     pub(super) barrier: Arc<StopBarrier>,
     pub(super) control: Box<dyn ServerControl>,
-    pub(super) driver: Weak<ServerDriver>,
 }
 
 impl Drop for HandleInner {
@@ -125,9 +124,8 @@ impl HttpServerHandle {
                 "the HTTP server has closed",
             ));
         }
-        let driver = self.inner.driver.upgrade();
         #[cfg(windows)]
-        if driver.is_none() {
+        if !self.inner.barrier.is_dedicated() {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
                 "Windows HTTP detach requires a server started with dedicated I/O",
@@ -145,7 +143,6 @@ impl HttpServerHandle {
         Ok(HttpServerDetach {
             barrier: self.inner.barrier.clone(),
             sockets,
-            dedicated: driver.is_some(),
             expected_tcp: self.inner.tcp_addr.is_some(),
             expected_udp: self.inner.udp_addr.is_some(),
         })
