@@ -80,11 +80,11 @@ Server-generated 4xx and 5xx replies call `ErrorReplyFormatter` inside `catch_un
 ## Implementation anchors
 
 - [server mod](../../euhedral-net/src/server/mod.rs): `EuhedralHttpServer`, `HttpServerConfig`, `StopPolicy`, `StopBarrier`, and `HttpServerHandle`.
-- [listener](../../euhedral-net/src/server/listener.rs): `TcpListenerSource<H>`, `AcceptIoFrame`, and `ListenerEvent::ReloadTls`.
+- [listener](../../euhedral-net/src/server/listener/mod.rs): `TcpListenerSource<H>`, `AcceptIoFrame`, and `ListenerEvent::ReloadTls`.
 - [tcp conn](../../euhedral-net/src/server/conn.rs): `TcpConnSource<H>`, `TcpConnState<H>`, `ConnControl`, and `ConnKeyFrame`.
 - [h1 server](../../euhedral-net/src/server/h1.rs): `H1Pipeline` (`Sequencer`), `H1SequencedOut`, and `DeferredH1Barrier`.
 - [h2 server](../../euhedral-net/src/server/h2.rs): HTTP/2 stream dispatch, flow-control credit replenishment, and outbound framing.
 - [server tls io](../../euhedral-net/src/server/tls_io.rs): `ConnRecvIoFrame`, `ConnSendVecIoFrame`, `ConnRecvTlsIoFrame`, `ConnSendControlIoFrame`, and `TcpTransport`.
-- [quic server](../../euhedral-net/src/server/quic.rs): `QuicEndpointSource<H>`, `QuicControl`, and `QuicKeyFrame`.
+- [quic server](../../euhedral-net/src/server/quic/mod.rs): `QuicEndpointSource<H>`, `QuicControl`, and `QuicKeyFrame`.
 
 This page omits client connection pooling, sans-IO codec internals, and detailed ownership contracts. See [client architecture](04-client-architecture.md), [protocols and TLS](05-protocols-and-tls.md), and [concurrency and ownership](06-concurrency-and-ownership.md).

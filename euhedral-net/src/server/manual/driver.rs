@@ -1,25 +1,22 @@
+//! Visits registered sources and translates lattice demand into driver visits.
+
+use euhedral_core::{generics::AbstractExecutor, impls::DefaultExecutor};
 use std::collections::VecDeque;
-use std::fmt;
-use std::io;
-use std::net::TcpStream;
-use std::num::NonZeroU64;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
-use euhedral_core::control_plane::ControlPlaneLattice;
 use euhedral_core::frames::{Failure, FrameBox};
 use euhedral_core::generics::{
-    AbstractExecutor, DownstreamSlot, LatticeReceiver, LatticeSource, LatticeTerminal, SourceCell,
+    DownstreamSlot, LatticeReceiver, LatticeSource, LatticeTerminal, SourceCell,
 };
-use euhedral_core::impls::DefaultExecutor;
 use euhedral_data_structures::queues::{Consumer, MpscQueue, Multi, Producer, Single};
 use euhedral_data_structures::sync::Callback;
 use euhedral_io::AsyncIo;
 
 use crate::station::ReadyQueue;
 
-use super::{HttpServerHandle, StopBarrier};
+use super::super::StopBarrier;
 
 type Source = Arc<dyn LatticeSource>;
 
@@ -28,16 +25,16 @@ struct Sources {
     live: VecDeque<Option<Source>>,
 }
 
-pub(super) struct ServerDriver {
+pub(in crate::server) struct ServerDriver {
     // Drop the dedicated engine before its listeners and connections.
-    io: Arc<AsyncIo>,
+    pub(super) io: Arc<AsyncIo>,
     register: Producer<Source, Multi>,
     sources: SourceCell<Sources>,
     ready: ReadyQueue,
 }
 
 impl ServerDriver {
-    pub(super) fn new(io: Arc<AsyncIo>) -> Arc<Self> {
+    pub(in crate::server) fn new(io: Arc<AsyncIo>) -> Arc<Self> {
         let (_, register, arrived) = MpscQueue::with_pool_and_handles(16, 2);
         let driver = Arc::new(Self {
             io,
@@ -55,18 +52,22 @@ impl ServerDriver {
         driver
     }
 
-    pub(super) fn io(&self) -> &Arc<AsyncIo> {
+    pub(in crate::server) fn io(&self) -> &Arc<AsyncIo> {
         &self.io
     }
 
-    pub(super) fn add(self: &Arc<Self>, source: Source) {
+    pub(in crate::server) fn add(self: &Arc<Self>, source: Source) {
         source
             .clone()
             .add_downstream(Arc::new(DriverReceiver(Arc::downgrade(self))));
         let _ = self.register.offer(source);
     }
 
-    fn cancel_and_reap(&self) {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "LIFECYCLE: manual driver drop waits for kernel cancellation"
+    )]
+    pub(super) fn cancel_and_reap(&self) {
         self.io.kill_all_and_complete();
         let executor = DefaultExecutor::new();
         while !self.io.is_complete() {
@@ -80,11 +81,11 @@ impl ServerDriver {
         }
     }
 
-    fn can_retire(&self, barrier: &StopBarrier) -> bool {
+    pub(super) fn can_retire(&self, barrier: &StopBarrier) -> bool {
         barrier.is_complete() && !self.ready.has_ready() && self.io.pending() == 0
     }
 
-    fn retire(self: &Arc<Self>, barrier: &StopBarrier) {
+    pub(super) fn retire(self: &Arc<Self>, barrier: &StopBarrier) {
         if let Some(sockets) = barrier.handoff() {
             *sockets.driver.enter() = Some(Arc::clone(self));
         } else {
@@ -93,7 +94,7 @@ impl ServerDriver {
         barrier.driver_retired.store(true, Ordering::Release);
     }
 
-    fn visit(&self, budget: u64, emit: &mut dyn FnMut(FrameBox)) -> u64 {
+    pub(super) fn visit(&self, budget: u64, emit: &mut dyn FnMut(FrameBox)) -> u64 {
         let mut count = self.ready.pull_items(emit, &mut |_| false, budget);
         let Some(mut sources) = self.sources.try_enter() else {
             return count;
@@ -145,16 +146,16 @@ impl LatticeReceiver for DriverReceiver {
     fn on_error(&self, _error: Failure) {}
 }
 
-const REGISTERING: u8 = 0;
-const ATTACHED: u8 = 1;
+pub(super) const REGISTERING: u8 = 0;
+pub(super) const ATTACHED: u8 = 1;
 const COMPLETE: u8 = 2;
 const RETIRED: u8 = 3;
 
-struct AttachedDriver {
-    driver: Arc<ServerDriver>,
-    barrier: Arc<StopBarrier>,
-    downstream: DownstreamSlot,
-    state: AtomicU8,
+pub(super) struct AttachedDriver {
+    pub(super) driver: Arc<ServerDriver>,
+    pub(super) barrier: Arc<StopBarrier>,
+    pub(super) downstream: DownstreamSlot,
+    pub(super) state: AtomicU8,
 }
 
 impl LatticeSource for AttachedDriver {
@@ -208,102 +209,3 @@ impl LatticeSource for AttachedDriver {
         self.downstream.on_complete(callback)
     }
 }
-
-/// Owns the caller-thread driver of a running HTTP server.
-///
-/// Dropping an active driver can block until its pending kernel operations have been canceled and
-/// reaped. Use the server handle and keep driving for a graceful stop or socket detach.
-pub struct ManualHttpServer {
-    pub(super) handle: HttpServerHandle,
-    pub(super) driver: Option<Arc<ServerDriver>>,
-}
-
-impl fmt::Debug for ManualHttpServer {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("ManualHttpServer")
-            .field("handle", &self.handle)
-            .finish_non_exhaustive()
-    }
-}
-
-impl Drop for ManualHttpServer {
-    fn drop(&mut self) {
-        if let Some(driver) = self.driver.take() {
-            driver.cancel_and_reap();
-            drop(driver);
-            self.handle.inner.barrier.complete();
-        }
-    }
-}
-
-impl ManualHttpServer {
-    /// Returns the thread-safe server handle.
-    pub fn handle(&self) -> &HttpServerHandle {
-        &self.handle
-    }
-
-    /// Visits the server sources and runs at most `budget` frames on the calling thread.
-    ///
-    /// An empty visit can occur while operations or deadlines are pending. The caller
-    /// schedules the next visit.
-    pub fn drive(&mut self, budget: NonZeroU64) -> u64 {
-        let Some(driver) = &self.driver else {
-            return 0;
-        };
-        let barrier = &self.handle.inner.barrier;
-        let executor = DefaultExecutor::new();
-        let count = driver.visit(budget.get(), &mut |frame| executor.run(frame));
-        if driver.can_retire(barrier) {
-            driver.retire(barrier);
-            self.driver = None;
-        }
-        count
-    }
-
-    /// Adopts an already-connected TCP stream using this server's TCP configuration.
-    ///
-    /// Returns the socket to the caller if admission is refused.
-    pub fn adopt_tcp(&mut self, stream: TcpStream) -> Result<(), (io::Error, TcpStream)> {
-        self.handle.inner.control.adopt_tcp(stream)
-    }
-
-    /// Gives this server's drive to `lattice`, preserving its sockets and pending work.
-    ///
-    /// On refusal, returns the driver for continued manual use.
-    pub fn attach(
-        mut self,
-        lattice: &Arc<ControlPlaneLattice>,
-    ) -> Result<HttpServerHandle, (io::Error, Self)> {
-        let Some(driver) = &self.driver else {
-            return Err((
-                io::Error::new(io::ErrorKind::NotConnected, "the HTTP server has detached"),
-                self,
-            ));
-        };
-        let source = Arc::new(AttachedDriver {
-            driver: Arc::clone(driver),
-            barrier: self.handle.inner.barrier.clone(),
-            downstream: DownstreamSlot::new(),
-            state: AtomicU8::new(REGISTERING),
-        });
-        if let Err(error) = lattice.add_upstream(source.clone()) {
-            return Err((io::Error::other(error), self));
-        }
-        if source
-            .state
-            .compare_exchange(REGISTERING, ATTACHED, Ordering::AcqRel, Ordering::Acquire)
-            .is_err()
-        {
-            return Err((
-                io::Error::other("the lattice closed during attachment"),
-                self,
-            ));
-        }
-        self.driver = None;
-        Ok(self.handle.clone())
-    }
-}
-
-#[cfg(test)]
-#[path = "../../tests/unit/server_manual.rs"]
-mod tests;

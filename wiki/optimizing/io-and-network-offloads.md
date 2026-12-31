@@ -29,7 +29,7 @@ Always inspect `io.backend()` ([`IoBackend`](../../euhedral-io/src/lib.rs)) at p
 
 ## UDP Offloads for QUIC / HTTP/3 (`GSO`, `GRO`, `ECN`, `PKTINFO`)
 
-High-throughput QUIC in [`euhedral-net/src/server/quic.rs`](../../euhedral-net/src/server/quic.rs) and `EuhedralHttpClient` relies on [`UdpSocketOptions`](../../euhedral-io/src/udp.rs) configured at `AsyncIo::udp_socket_bind`:
+High-throughput QUIC in [`euhedral-net/src/server/quic/mod.rs`](../../euhedral-net/src/server/quic/mod.rs) and `EuhedralHttpClient` relies on [`UdpSocketOptions`](../../euhedral-io/src/udp.rs) configured at `AsyncIo::udp_socket_bind`:
 
 - **Generic Segmentation Offload (`gso_stride` / `UDP_SEGMENT` / Windows `USO`):** Batches up to `UdpCapabilities::max_gso_segments` coalesced QUIC datagrams into a single `sendmsg` / `WSASendMsg` kernel transition. If a virtual NIC or route change mid-process rejects GSO (`EIO`/`EINVAL` -> [`UdpGsoRejected`](../../euhedral-io/src/udp.rs)), the QUIC driver latches GSO off for that socket and retransmits single datagrams without dropping connections.
 - **Generic Receive Offload (`enable_gro: true` / `UDP_GRO` / Windows `URO`):** Coalesces bursts of inbound UDP packets from one peer into a single receive buffer annotated with `UdpRecvMeta::gro_stride`, slashing per-packet CQE and `HttpFrame` overhead.
@@ -38,4 +38,4 @@ High-throughput QUIC in [`euhedral-net/src/server/quic.rs`](../../euhedral-net/s
 
 ## Eliminating TCP Nagle + Delayed-ACK Stalls
 
-Both [`HttpServerConfig::tcp_nodelay`](../../euhedral-net/src/server/mod.rs) and [`ClientConfig::tcp_nodelay`](../../euhedral-net/src/client/mod.rs) default to `true` (calling [`AsyncIo::set_tcp_nodelay`](../../euhedral-io/src/lib.rs)). Leave `tcp_nodelay: true` whenever streaming chunked HTTP/1.1 pieces, small unary responses, or multiplexed HTTP/2 frames; disabling it introduces 40 ms to 200 ms tail-latency spikes when sub-MSS trailing chunks interact with peer TCP delayed ACKs, while `PieceChain` + `VectoredBuf` already coalesce headers and body slices before hitting the socket.
+Both [`HttpServerConfig::tcp_nodelay`](../../euhedral-net/src/server/config.rs) and [`ClientConfig::tcp_nodelay`](../../euhedral-net/src/client/mod.rs) default to `true` (calling [`AsyncIo::set_tcp_nodelay`](../../euhedral-io/src/lib.rs)). Leave `tcp_nodelay: true` whenever streaming chunked HTTP/1.1 pieces, small unary responses, or multiplexed HTTP/2 frames; disabling it introduces 40 ms to 200 ms tail-latency spikes when sub-MSS trailing chunks interact with peer TCP delayed ACKs, while `PieceChain` + `VectoredBuf` already coalesce headers and body slices before hitting the socket.

@@ -1,0 +1,228 @@
+//! Collects intake and stop acknowledgments from transport sources.
+
+use super::SocketHandoff;
+use crate::station::ReadyQueue;
+use euhedral_core::frames::FrameBox;
+use euhedral_core::generics::{AbstractExecutor, DownstreamSlot, LatticeReceiver, LatticeSource};
+use euhedral_core::impls::DefaultExecutor;
+use euhedral_data_structures::atomics::ClosableCount;
+use euhedral_data_structures::sync::Callback;
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock, Weak};
+
+/// Lightweight shutdown and intake-closed barrier attached as a `LatticeSource` once per server.
+///
+/// Holds registered `on_intake_closed` waiters until the listener socket drops and every active
+/// connection refuses new requests and streams, and holds `stopped` waiters until every listener,
+/// TCP connection source, and QUIC endpoint has reaped all `AsyncIo` ops and completed its
+/// `LatticeSource`. Exposes both queues via `pull()` and `request()` (using
+/// `DownstreamSlot::fast_receiver()`), always draining intake waiters before stopped waiters, and
+/// completes cleanly once both queues drain after the last server handle drops.
+const RUNNING: u8 = 0;
+const STOPPING: u8 = 1;
+const DETACHING: u8 = 2;
+
+pub(crate) struct StopBarrier {
+    pending_components: AtomicUsize,
+    pending_intake: AtomicUsize,
+    stop_mode: AtomicU8,
+    sockets: OnceLock<Weak<SocketHandoff>>,
+    pub(super) driver_retired: AtomicBool,
+    pub(super) forced_closed: AtomicBool,
+    intake_closed: AtomicBool,
+    done: AtomicBool,
+    handle_dropped: AtomicBool,
+    closing: AtomicBool,
+    callbacks: ClosableCount,
+    downstream: DownstreamSlot,
+    intake_waiters: ReadyQueue,
+    waiters: ReadyQueue,
+}
+
+impl StopBarrier {
+    pub(crate) fn new(initial_components: usize) -> Arc<Self> {
+        Arc::new(Self {
+            // +1 sentinel on both counts released when stop is first initiated, preventing
+            // premature completion during dynamic per-connection churn.
+            pending_components: AtomicUsize::new(initial_components + 1),
+            pending_intake: AtomicUsize::new(initial_components + 1),
+            stop_mode: AtomicU8::new(RUNNING),
+            sockets: OnceLock::new(),
+            driver_retired: AtomicBool::new(false),
+            forced_closed: AtomicBool::new(false),
+            intake_closed: AtomicBool::new(false),
+            done: AtomicBool::new(false),
+            handle_dropped: AtomicBool::new(false),
+            closing: AtomicBool::new(false),
+            callbacks: ClosableCount::new(),
+            downstream: DownstreamSlot::new(),
+            intake_waiters: ReadyQueue::with_pool(8, 2),
+            waiters: ReadyQueue::with_pool(8, 2),
+        })
+    }
+
+    #[inline]
+    pub(crate) fn add_component(&self) {
+        self.pending_components.fetch_add(1, Ordering::AcqRel);
+    }
+
+    #[inline]
+    pub(crate) fn add_intake(&self) {
+        self.pending_intake.fetch_add(1, Ordering::AcqRel);
+    }
+
+    pub(crate) fn register_intake_waiter(&self, intake_closed: FrameBox) {
+        self.register(&self.intake_waiters, intake_closed);
+    }
+
+    pub(crate) fn register_waiter(&self, stopped: FrameBox) {
+        self.register(&self.waiters, stopped);
+    }
+
+    fn register(&self, queue: &ReadyQueue, frame: FrameBox) {
+        if !self.callbacks.enter() {
+            DefaultExecutor::new().run(frame);
+            return;
+        }
+        if let Err(frame) = queue.offer(frame) {
+            self.callbacks.leave(1);
+            DefaultExecutor::new().run(frame);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn is_intake_closed(&self) -> bool {
+        self.intake_closed.load(Ordering::Acquire)
+    }
+
+    /// Whether a stop has begun; connection sources arm their stop timeouts only after it.
+    pub(crate) fn stop_started(&self) -> bool {
+        self.stop_mode.load(Ordering::Acquire) != RUNNING
+    }
+
+    pub(crate) fn begin_stop(&self) -> bool {
+        self.stop_mode
+            .compare_exchange(RUNNING, STOPPING, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    }
+
+    pub(in crate::server) fn detaching(&self) -> bool {
+        self.stop_mode.load(Ordering::Acquire) == DETACHING
+    }
+
+    pub(super) fn handoff(&self) -> Option<Arc<SocketHandoff>> {
+        if self.detaching() {
+            self.sockets.get().and_then(Weak::upgrade)
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn begin_detach(&self, sockets: &Arc<SocketHandoff>) -> bool {
+        if self.sockets.set(Arc::downgrade(sockets)).is_err() {
+            return false;
+        }
+        self.stop_mode
+            .compare_exchange(RUNNING, DETACHING, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    }
+
+    /// Signals that one component has closed intake. Every component must call this before
+    /// [`component_done`](Self::component_done) so `intake_closed` is published before `done`.
+    pub(crate) fn intake_done(&self) {
+        let prev = self.pending_intake.fetch_sub(1, Ordering::AcqRel);
+        if prev == 1 {
+            self.intake_closed.store(true, Ordering::Release);
+        }
+    }
+
+    pub(crate) fn component_done(&self) {
+        let prev = self.pending_components.fetch_sub(1, Ordering::AcqRel);
+        if prev == 1 {
+            // Dekker handoff with `mark_handle_dropped`: whichever sees both flags true starts
+            // graceful drain-before-complete on both waiter queues.
+            self.done.store(true, Ordering::SeqCst);
+            if self.handle_dropped.load(Ordering::SeqCst) || self.detaching() {
+                self.begin_closing();
+            }
+        }
+    }
+
+    /// Called once when the last server handle drops; allows the barrier source to complete
+    /// once `done == true` and all registered intake and stop waiters have drained.
+    pub(crate) fn mark_handle_dropped(&self) {
+        self.handle_dropped.store(true, Ordering::SeqCst);
+        if self.done.load(Ordering::SeqCst) {
+            self.begin_closing();
+        }
+    }
+
+    fn begin_closing(&self) {
+        self.closing.store(true, Ordering::SeqCst);
+        self.try_complete();
+    }
+
+    fn try_complete(&self) {
+        if self.callbacks.close_if_empty() {
+            self.downstream.complete_and_fire();
+        }
+    }
+
+    fn drain(
+        &self,
+        consumer: &mut dyn FnMut(FrameBox),
+        stop: &mut dyn FnMut(&FrameBox) -> bool,
+        demand: u64,
+    ) -> u64 {
+        if demand == 0 || !self.is_intake_closed() || self.downstream.is_complete() {
+            return 0;
+        }
+        let mut count = self.intake_waiters.pull_items(consumer, stop, demand);
+        let remaining = demand.saturating_sub(count);
+        if remaining > 0 && self.done.load(Ordering::Acquire) && !self.intake_waiters.has_ready() {
+            count += self.waiters.pull_items(consumer, stop, remaining);
+        }
+        self.callbacks.leave(count);
+        if self.closing.load(Ordering::SeqCst) {
+            self.try_complete();
+        }
+        count
+    }
+}
+
+impl LatticeSource for StopBarrier {
+    fn add_downstream(self: Arc<Self>, downstream: Arc<dyn LatticeReceiver>) {
+        self.downstream.attach(self.clone(), downstream);
+    }
+
+    fn pull(
+        &self,
+        consumer: &mut dyn FnMut(FrameBox),
+        stop: &mut dyn FnMut(&FrameBox) -> bool,
+        demand: u64,
+    ) -> u64 {
+        self.drain(consumer, stop, demand)
+    }
+
+    fn request(&self, demand: u64) {
+        if let Some(downstream) = self.downstream.fast_receiver() {
+            self.drain(&mut |frame| downstream.push(frame), &mut |_| false, demand);
+        }
+    }
+
+    fn complete(&self) {
+        self.forced_closed.store(true, Ordering::Release);
+        self.callbacks.close();
+        self.intake_waiters.close_now();
+        self.waiters.close_now();
+        self.downstream.complete_and_fire();
+    }
+
+    fn is_complete(&self) -> bool {
+        self.downstream.is_complete()
+    }
+
+    fn on_complete(&self, callback: Callback) -> Result<(), Callback> {
+        self.downstream.on_complete(callback)
+    }
+}
