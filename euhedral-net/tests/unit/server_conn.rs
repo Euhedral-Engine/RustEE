@@ -3356,3 +3356,80 @@ fn an_idle_connection_enforces_detach_before_the_listener_forwards_stop() {
     assert!(rig.barrier.is_intake_closed());
     assert!(rig.source.is_complete());
 }
+
+#[test]
+fn h1_discards_later_input_while_the_final_response_is_pending() {
+    let io = AsyncIo::unattached(AsyncIoOptions::default()).unwrap();
+    let rig = Rig::with_io(Arc::downgrade(&io));
+    let (_client, _sockets) = detach_before_first_request(&rig, StopPolicy::default());
+    let mut state = rig.source.state.enter();
+    rig.source.feed_plaintext(
+        &mut state,
+        Piece::from_static(b"POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 4\r\n\r\nab"),
+    );
+    assert!(state.conn.as_ref().unwrap().h1_reading_body_gen.is_some());
+    rig.source.feed_plaintext(
+        &mut state,
+        Piece::from_static(b"cdGET /extra HTTP/1.1\r\nHost: x\r\n\r\n"),
+    );
+    let conn = state.conn.as_ref().unwrap();
+    let stream = conn.streams.values().next().unwrap();
+    assert!(stream.request_ended);
+    assert!(!stream.response_done);
+    assert!(
+        conn.rx_leftover.is_empty(),
+        "bytes after the final body were retained"
+    );
+    let peer = stream.peer_eof_handle.clone();
+
+    let extra = Piece::from(REQUEST.to_vec());
+    for _ in 0..4 {
+        rig.source.feed_plaintext(&mut state, extra.clone());
+        assert!(extra.as_bytes().is_unique(), "a later read was retained");
+    }
+    assert_eq!(state.counters.requests(), 1);
+    rig.source.on_recv_done(
+        &mut state,
+        IoDone {
+            result: Ok(0),
+            buf: IoBuf::default(),
+        },
+    );
+    assert!(peer.is_peer_eof());
+    assert!(!state.conn.as_ref().unwrap().abort_now);
+}
+
+#[test]
+fn h1_keeps_pipelined_bytes_until_shutdown_closes_intake() {
+    let io = AsyncIo::unattached(AsyncIoOptions::default()).unwrap();
+    let cfg = HttpServerConfig {
+        max_h1_pipelined_requests: 1,
+        ..HttpServerConfig::default()
+    };
+    let rig = Rig::with_config(NoService, Arc::downgrade(&io), cfg);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let _client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let (accepted, _) = listener.accept().unwrap();
+    let mut state = rig.source.state.enter();
+    assert!(rig.source.on_accept_socket(&mut state, accepted.into()));
+    rig.source
+        .feed_plaintext(&mut state, Piece::from(REQUEST.repeat(2)));
+    assert_eq!(state.counters.requests(), 1);
+    assert_eq!(
+        state
+            .conn
+            .as_ref()
+            .unwrap()
+            .rx_leftover
+            .front()
+            .unwrap()
+            .as_slice(),
+        REQUEST
+    );
+
+    assert!(rig.barrier.begin_stop());
+    rig.source
+        .on_drain_or_stop(&mut state, StopPolicy::default());
+    assert!(state.conn.as_ref().unwrap().rx_leftover.is_empty());
+    assert_eq!(state.counters.requests(), 1);
+}

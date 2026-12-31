@@ -819,8 +819,7 @@ impl<H: HttpService> TcpConnSource<H> {
         let io = state.io.upgrade();
 
         if let Some(conn) = state.conn.as_mut() {
-            conn.h1_pipeline_stopped = true;
-            conn.h1_deferred_barrier = None;
+            conn.stop_h1_intake();
 
             if policy.signal_active_streams {
                 for stream in conn.streams.values() {
@@ -1005,8 +1004,7 @@ impl<H: HttpService> TcpConnSource<H> {
                     && driver.phase() == TlsPhase::KernelOffload
                     && driver.record_tx_sent(1)
                 {
-                    conn.h1_pipeline_stopped = true;
-                    conn.h1_deferred_barrier = None;
+                    conn.stop_h1_intake();
                     match &mut conn.proto {
                         ConnProto::Http1(h1) => h1.mark_closing(),
                         #[cfg(feature = "http2")]

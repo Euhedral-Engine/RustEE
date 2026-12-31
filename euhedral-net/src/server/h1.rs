@@ -152,11 +152,30 @@ fn cleanup_h1_stream(conn: &mut TcpConn, gen_id: u32, force_cancel: bool) {
     }
 }
 
+impl TcpConn {
+    fn h1_input_finished(&self) -> bool {
+        self.h1_pipeline_stopped && self.h1_reading_body_gen.is_none()
+    }
+
+    pub(super) fn stop_h1_intake(&mut self) {
+        self.h1_pipeline_stopped = true;
+        self.h1_deferred_barrier = None;
+        if self.h1_input_finished() {
+            self.rx_leftover.clear();
+        }
+    }
+}
+
 impl<H: HttpService> TcpConnSource<H> {
     pub(crate) fn feed_h1_piece(&self, state: &mut TcpConnState<H>, piece: Piece) {
-        if let Some(conn) = state.conn.as_mut() {
-            conn.rx_leftover.push_back(piece);
+        let Some(conn) = state.conn.as_mut() else {
+            return;
+        };
+        // Continue reading for peer EOF, but drop bytes beyond the final body.
+        if conn.h1_input_finished() {
+            return;
         }
+        conn.rx_leftover.push_back(piece);
         self.pump_h1_rx(state);
     }
 
@@ -230,7 +249,7 @@ impl<H: HttpService> TcpConnSource<H> {
                             None,
                         );
                         let sequenced = if let Some(conn) = state.conn.as_mut() {
-                            conn.h1_pipeline_stopped = true;
+                            conn.stop_h1_intake();
                             if conn.h1_pending_pipeline() > 0 {
                                 let slot = ensure_h1_pipeline(conn, max_pipelined).register();
                                 slot.complete(H1SequencedOut::Error {
@@ -260,10 +279,12 @@ impl<H: HttpService> TcpConnSource<H> {
                         let _ = cur.split_to(used);
                         let pause_after = self.handle_h1_event(state, ev, !cur.is_empty());
                         if pause_after {
-                            if let Some(conn) = state.conn.as_mut()
-                                && !cur.is_empty()
-                            {
-                                conn.rx_leftover.push_front(cur);
+                            if let Some(conn) = state.conn.as_mut() {
+                                if conn.h1_input_finished() {
+                                    conn.rx_leftover.clear();
+                                } else if !cur.is_empty() {
+                                    conn.rx_leftover.push_front(cur);
+                                }
                             }
                             return;
                         }
@@ -904,6 +925,9 @@ impl<H: HttpService> TcpConnSource<H> {
         if let Some(conn) = state.conn.as_mut() {
             conn.h1_barrier_gen = Some(gen_id);
             conn.h1_reading_body_gen = (!end_stream).then_some(gen_id);
+            if !keep_alive {
+                conn.stop_h1_intake();
+            }
             conn.h1_chunked_response = false;
             conn.streams.insert(gen_id, stream);
         }
