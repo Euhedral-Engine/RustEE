@@ -69,3 +69,17 @@ use vstd::prelude::*;
     reason = "native adapters call the shared ingest and frame operations"
 )]
 mod verus;
+
+#[cfg(verus_keep_ghost)]
+pub mod frame_ordering {
+    pub use crate::verus::frame_ordering_receipts::{
+        SeedDraw, SwitchRead, SwitchWrite, acquire_observes_release,
+    };
+    pub use crate::verus::header_values::{
+        _VERUS_VERIFIED_new_stopped_switch as new_stopped_switch,
+        _VERUS_VERIFIED_sample_liveness as sample_liveness,
+        _VERUS_VERIFIED_stop_shared as stop_shared,
+    };
+    pub use crate::verus::pipeline_routing::{_VERUS_VERIFIED_draw_seed as draw_seed, new_seed};
+    pub use euhedral_weak_memory::thread_view::ViewSeen;
+}

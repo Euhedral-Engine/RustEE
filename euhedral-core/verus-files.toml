@@ -16,6 +16,7 @@ proven = [
     "src/frames/runnable/task.rs",
     "src/frames/step/terminal.rs",
     "src/frames/step/transfer.rs",
+    "src/frames/verus/ordering.rs",
     "src/ingest/array/batch.rs",
     "src/ingest/cell.rs",
     "src/ingest/dead_letter/dispatch.rs",
@@ -33,6 +34,7 @@ proven = [
     "src/ingest/single_use/slot.rs",
     "tests/unit/frames/defaults_proof.rs",
     "tests/unit/frames/header_proof.rs",
+    "tests/unit/frames/ordering_proof.rs",
     "tests/unit/frames/ownership_proofs.rs",
     "tests/unit/ingest/pipeline_runner/submission.rs",
     "tests/unit/ingest/queue/admission.rs",
@@ -42,5 +44,5 @@ proven = [
 [trusted]
 "src/frames/box_owner.rs" = "b0bf0f0bac42198b396feb64d0e69314da4988e156bf64ed8144f108959bdfa1"
 "src/ingest/access.rs" = "edb3bf40b7857a71248ba533827f8bc6e3c59f2516e57612458e1cdeeae98dc1"
-"src/lib.rs" = "d3197225e981bd2670f7ee7a03995b7437feec3a9a8eec12798e902354ebc1c3"
-"src/verus/mod.rs" = "9d01bffbe87e1889e569c605a6e24eb8f948e4dbb56ec58828afa3af7a17e297"
+"src/lib.rs" = "22ac99cab53b45f55adc1ffff9295478ec2e4a244133bd6df78ab356c6f6af63"
+"src/verus/mod.rs" = "453c7b32d84bbef60cb6bc3fe70f814efa7a80669daaca8b60917d13b343f959"

@@ -1362,6 +1362,51 @@ fn compact_pointer_problems(path: &str, tokens: &[Token]) -> Vec<(usize, String)
 
 pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usize, String)> {
     let mut problems = slot_word_problems(path, tokens);
+    if path == "euhedral-core/src/frames/header_values.rs" {
+        problems.extend(required_effects(
+            tokens,
+            &[
+                (
+                    "new_stopped_switch",
+                    "let switch = { new_bool(true) }; switch",
+                ),
+                (
+                    "sample_liveness",
+                    "if let Some(switch) = switch {
+                    let stopped = { load_bool(switch, Ordering::Acquire) }; !stopped
+                } else { true }",
+                ),
+                (
+                    "stop_shared",
+                    "if let Some(switch) = switch {
+                    { store_bool(switch, true, Ordering::Release); }
+                    ()
+                } else { () }",
+                ),
+            ],
+            "frame kill switch ordering",
+        ));
+    }
+    if path == "euhedral-core/src/frames/pipeline/routing.rs" {
+        problems.extend(required_effects(
+            tokens,
+            &[
+                ("new_seed", "PAtomicWeakU64::new(value)"),
+                (
+                    "draw_seed",
+                    "let (seed, _load) = verus_exec_expr! {
+                     seeds.load(Ordering::Relaxed, Tracked(view), Tracked(&*points))
+                 };
+                 let inserted = next_seed(seed, span);
+                 let _store = verus_exec_expr! {
+                     seeds.store(inserted, Ordering::Relaxed, Tracked(view), Tracked(points))
+                 };
+                 seed",
+                ),
+            ],
+            "pipeline seed ordering",
+        ));
+    }
     if path == "euhedral-core/src/frames/ownership.rs" {
         problems.extend(required_effects(
             tokens,
@@ -4062,6 +4107,23 @@ pub(super) fn unconditional_module_item(tokens: &[Token], head: &str, body: &str
     let head = super::tokens::tokens(head);
     unconditional_item_start(tokens, &head)
         .is_some_and(|start| item_body_matches(tokens, start + head.len() - 1, body))
+}
+
+pub(super) fn can_introduce_module_macro(tokens: &[Token]) -> bool {
+    let mut at = 0;
+    while let Some(token) = tokens.get(at) {
+        if token.text == "macro"
+            || tokens.get(at + 1).is_some_and(|next| next.text == "!") && token.text != "#"
+        {
+            return true;
+        }
+        at = if matches!(token.text.as_str(), "(" | "[" | "{") {
+            close_of(tokens, at) + 1
+        } else {
+            at + 1
+        };
+    }
+    false
 }
 
 pub(super) fn unconditional_item_start(tokens: &[Token], head: &[Token]) -> Option<usize> {

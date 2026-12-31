@@ -36,14 +36,38 @@ slot and clears the bit. Returning any other slot leaves it unchanged.
 Detaching replaces a lent switch and clears the bit. These operations
 preserve all other flags.
 
-An absent switch means the frame is alive. With a switch, liveness is the
-negation of the sampled stop bit. The stop operation for a shared switch
-passes that switch to the store callback when present.
+An absent switch means the frame is alive and causes no atomic load or
+store. With a switch, liveness is the negation of its sampled bit from one
+Acquire load. Killing a frame with a present nonlent switch makes one
+Release store of `true`. Killing a frame with a lent switch installs a
+fresh switch initialized to `true` and leaves the old atomic untouched.
+
+## Ordering proof handles
+
+Verus callers import `euhedral_core::frame_ordering::{sample_liveness,
+stop_shared, new_stopped_switch, SwitchRead, SwitchWrite,
+acquire_observes_release, ViewSeen}`. The native methods call these same
+checked leaves. An absent switch yields no receipt and preserves the
+thread view and any supplied history permission. Construction yields the
+new location's history authority, initialization timestamp, and initial
+view. Reading or writing a supplied switch requires a caller-provided
+`AtomicPointsTo<bool>` for that location and the caller's `ViewSeen`.
+Pass a tracked optional history reference to `sample_liveness` and a
+tracked mutable optional history to `stop_shared`. Any other writes to the
+switch must be accounted for in that history. Receipt values describe an
+operation. They do not grant access to the history or a thread view.
+
+`SwitchRead` and `SwitchWrite` expose location, timestamp, message view,
+exact ordering, and the thread views before and after the operation.
+`acquire_observes_release` establishes visibility of the released view when
+the Acquire read observes the Release write. The receipts must refer to the same location
+and timestamp in a common history that still records the write. Other
+writes may appear in that history. Reading the same Boolean value alone
+does not identify the write or imply freshness.
 
 ## Native boundaries
 
 The [header methods](../../src/frames/mod.rs) supply topology lookup,
 policy conversion, field assignments and hash mixing. Debug builds check
 the origin range before encoding. Killing a frame with a lent switch
-installs a separate stopped switch. Allocation, reference counting and
-the acquire load and release store remain native.
+installs a separate stopped switch. Allocation and reference counting remain native. The weak-memory Boolean bridge binds the checked effects to the standard atomic calls.

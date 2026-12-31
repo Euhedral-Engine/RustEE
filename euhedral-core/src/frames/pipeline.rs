@@ -12,7 +12,7 @@ use std::convert::Infallible;
 use std::fmt;
 use std::marker::PhantomData;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::AtomicBool;
 
 /// Keeps a value when true.
 type Filter<T> = Arc<dyn Fn(&T) -> bool + Send + Sync>;
@@ -24,7 +24,9 @@ mod transition;
 
 use payload::{filter_input, passed_previous, transform};
 use report::report;
-use routing::{StagePlacement, next_seed, placement, rewind, stage_placement, stage_seed};
+use routing::{
+    StagePlacement, draw_seed, new_seed, placement, rewind, stage_placement, stage_seed,
+};
 use transition::{Transition, clear_disposition, transition};
 
 /// Reads the topology record of the calling thread's CPU; tests inject a fixed one.
@@ -712,17 +714,10 @@ impl<C: Chain> PipelineBuilder<C> {
             )
             .chain;
 
-        // Each chain draws one seed per stage after the first, so no two chains share a stage seed.
+        // Each draw advances the sampled seed by the stage span with wrapping addition.
         let span = (C::STAGES as u64).max(1);
-        let create_seeds = Arc::new(AtomicU64::new(random::next_u64()));
+        let create_seeds = Arc::new(new_seed(random::next_u64()).0);
         let replace_seeds = Arc::clone(&create_seeds);
-        // The manager's owner calls both closures, one at a time, so a draw is a load and a store.
-        fn draw(seeds: &AtomicU64, span: u64) -> u64 {
-            let seed = seeds.load(Ordering::Relaxed);
-            seeds.store(next_seed(seed, span), Ordering::Relaxed);
-            seed
-        }
-
         let mut manager = FrameManager::new();
         let recycler = manager.recycler();
         let factory = FrameFactory::with_origin(
@@ -735,12 +730,12 @@ impl<C: Chain> PipelineBuilder<C> {
                     Arc::clone(&sink),
                     recycler.clone(),
                     Arc::clone(&kill_switch),
-                    draw(&create_seeds, span),
+                    draw_seed(&create_seeds, span),
                     cpu,
                 )
             },
             move |input, frame: &mut TypedFrame<PipelineFrame<C::Input, _>>| {
-                frame.stepper.refill(input, draw(&replace_seeds, span));
+                frame.stepper.refill(input, draw_seed(&replace_seeds, span));
             },
         );
         manager

@@ -31,13 +31,28 @@ unchanged. Recycling passes the result of reset to the recycle callback.
 - [Placement](../../src/frames/pipeline/routing.rs) uses an explicit next
   policy when present. Without one, it selects the default if the previous
   stage had a policy and leaves placement unchanged otherwise. A routed
-  stage is unordered. Stage and builder seeds use wrapping addition.
+  stage is unordered. Stage offsets use wrapping addition.
   Rewind from a nonzero stage resets the index to zero and returns the
   root policy result and saved first hash. At zero it returns no update.
 - [Reporting](../../src/frames/pipeline/report.rs) passes the outcome to
   the publication callback when a slot is present. It uses the optional
   completion returned by that call, or the original option when there is
   no slot. It invokes the callback only for a present value.
+
+## Seed ordering proof handles
+
+Verus callers import `euhedral_core::frame_ordering::{new_seed, draw_seed,
+SeedDraw, ViewSeen}`. Initialization returns the initial timestamp and
+history permission for the new seed word. A draw requires a matching
+`AtomicPointsTo<u64>` and the caller's `ViewSeen`. It returns the sampled
+seed and records a Relaxed load followed by a separate Relaxed store of
+that sample plus the span, with wrapping addition.
+
+`SeedDraw` records the location, the two timestamps and message views,
+the sampled and stored values, and the thread views before, between, and
+after the operations. The read and write are separate atomic accesses.
+The receipt describes the accesses without granting history or view authority.
+A draw makes no read-modify-write or seed uniqueness guarantee.
 
 ## Native boundaries
 

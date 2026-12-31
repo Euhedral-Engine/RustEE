@@ -10,7 +10,7 @@ use euhedral_data_structures::pool::SinglePool;
 use euhedral_hardware_utils::topology::CpuInfo;
 use std::collections::{HashSet, VecDeque};
 use std::sync::Mutex;
-use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 

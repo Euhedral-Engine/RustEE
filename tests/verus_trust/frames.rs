@@ -8,7 +8,7 @@ use super::sha256::sha256;
 use super::tokens::{Token, tokens};
 use super::workspace::Source;
 
-const HEADER: &str = "3fce7fd11db87b261ed169b2c5ceb6da56c05dd4bfb7fa89a65cc985768c67e2";
+const HEADER: &str = "5885b340206407e94ef25db467a16962c856bae8e3c92096a91143354d1a0686";
 const ORIGIN: &str = "f4ed8327519662eb40458a6b501c56b4777a1456f3d3238ebb991d48f2e388a0";
 const PLACEMENT: &str = "a9be9542b1621d45b7205b1aacd5297f2f29037764b66d2eaf8d1ba1d3d01e58";
 const BOX_OWNER: &str = "b0bf0f0bac42198b396feb64d0e69314da4988e156bf64ed8144f108959bdfa1";
@@ -81,6 +81,18 @@ const OWNER_ITEMS: &[(&str, &str)] = &[
     ),
 ];
 
+// Both build modes must bind the same native atomic and proof authority.
+const ORDERING_LEAVES: &[(&str, &str)] = &[
+    (
+        "euhedral-core/src/frames/header_values.rs",
+        "de6f76bc1dea653284219a8c77f2fbcd3fbbe709193e19bb0e7f252ff440a52d",
+    ),
+    (
+        "euhedral-core/src/frames/pipeline/routing.rs",
+        "1639e75daa2fb30f051da806687db2c7a29329293a4de5c1ec08720677b71975",
+    ),
+];
+
 const BATCH: &str = "euhedral-core/src/frames/batch.rs";
 
 // The adapters bind imports, dispatch implementations, and callback effects.
@@ -111,7 +123,7 @@ const ADAPTERS: &[(&str, &str)] = &[
     ),
     (
         "pipeline.rs",
-        "0010b8ae9e1c4e91586ea4bd576002f77cf9c77fe84929daf761ec0b30570786",
+        "9103bb7db1de35bba01a8df06240af6c660faf51a0883b068a67e175bbe1dac9",
     ),
     (
         "step.rs",
@@ -251,6 +263,51 @@ pub(super) fn problems(sources: &[Source]) -> Vec<String> {
         })
     }) {
         problems.push("euhedral-core/src/verus/mod.rs:1: the trusted Box operations must load from frames/box_owner.rs".to_owned());
+    }
+    for (path, digest) in ORDERING_LEAVES {
+        if !source(path).is_some_and(|source| sha256(source.text.as_bytes()) == *digest) {
+            problems.push(format!(
+                "{path}:1: native and proof atomic bindings differ from the reviewed source"
+            ));
+        }
+    }
+    for path in [
+        "euhedral-core/src/lib.rs",
+        "euhedral-core/src/frames/mod.rs",
+        "euhedral-core/src/frames/pipeline.rs",
+        "euhedral-core/src/verus/mod.rs",
+    ] {
+        if !source(path).is_some_and(|source| {
+            let body = tokens(&source.text);
+            !body.iter().any(|token| token.text == "macro_use")
+                && !super::rules::can_introduce_module_macro(&body)
+        }) {
+            problems.push(format!(
+                "{path}:1: frame ordering proof macros must resolve to the reviewed prelude"
+            ));
+        }
+    }
+    if !source("euhedral-core/src/lib.rs").is_some_and(|source| {
+        let body = tokens(&source.text);
+        let Some(root) = unique_item_start(&body, &tokens("mod verus;")) else {
+            return false;
+        };
+        unconditional_module_item(
+            &body[root..],
+            "#[cfg(verus_keep_ghost)] pub mod frame_ordering {",
+            "pub use crate::verus::frame_ordering_receipts::{
+                SeedDraw, SwitchRead, SwitchWrite, acquire_observes_release,
+            };
+            pub use crate::verus::header_values::{
+                _VERUS_VERIFIED_new_stopped_switch as new_stopped_switch,
+                _VERUS_VERIFIED_sample_liveness as sample_liveness,
+                _VERUS_VERIFIED_stop_shared as stop_shared,
+            };
+            pub use crate::verus::pipeline_routing::{_VERUS_VERIFIED_draw_seed as draw_seed, new_seed};
+            pub use euhedral_weak_memory::thread_view::ViewSeen; }",
+        )
+    }) {
+        problems.push("euhedral-core/src/lib.rs:1: frame_ordering must re-export the exact public proof handles".to_owned());
     }
     let frame_path = "euhedral-core/src/frames/mod.rs";
     if !source(frame_path).is_some_and(|source| {
@@ -482,6 +539,46 @@ fn native_frame_bindings_reject_missing_or_redirected_calls() {
             "    core::mem::forget(value);",
         ),
         ("ownership.rs", "    let _ = error;", "    drop(error);"),
+        (
+            "mod.rs",
+            "header_values::sample_liveness(self.kill_switch.as_deref())",
+            "header_values::sample_liveness(None)",
+        ),
+        (
+            "mod.rs",
+            "Arc::new(header_values::new_stopped_switch())",
+            "Arc::new(AtomicBool::new(true))",
+        ),
+        (
+            "mod.rs",
+            "header_values::stop_shared(self.kill_switch.as_deref());",
+            "header_values::stop_shared(None);",
+        ),
+        (
+            "pipeline.rs",
+            "draw_seed(&create_seeds, span)",
+            "draw_seed(&replace_seeds, span)",
+        ),
+        (
+            "header_values.rs",
+            "load_bool(switch, Ordering::Acquire)",
+            "load_bool(switch, Ordering::Relaxed)",
+        ),
+        (
+            "header_values.rs",
+            "store_bool(switch, true, Ordering::Release)",
+            "store_bool(switch, false, Ordering::Relaxed)",
+        ),
+        (
+            "pipeline/routing.rs",
+            "seeds.load(Ordering::Relaxed,",
+            "seeds.load(Ordering::Acquire,",
+        ),
+        (
+            "pipeline/routing.rs",
+            "seeds.store(inserted, Ordering::Relaxed,",
+            "seeds.store(seed, Ordering::Relaxed,",
+        ),
         ("array.rs", "execute_all(self.frames.iter_mut())", "Ok(())"),
         (
             "collection.rs",
@@ -522,7 +619,10 @@ fn native_frame_bindings_reject_missing_or_redirected_calls() {
         assert!(target.text.contains(before), "{path}: {before}");
         let altered = target.text.replace(before, after);
         let saved = std::mem::replace(&mut target.text, altered);
-        let issues = if file == "ownership.rs" {
+        let issues = if matches!(
+            file,
+            "ownership.rs" | "header_values.rs" | "pipeline/routing.rs"
+        ) {
             let altered = sources.iter().find(|source| source.path == path).unwrap();
             !super::rules::cleanup_effect_problems(&path, &tokens(&altered.text)).is_empty()
         } else {
@@ -602,4 +702,93 @@ fn header_inputs_reject_divergent_sentinels_and_policy_levels() {
         sources[index].text = original;
     }
     assert!(problems(&sources).is_empty());
+}
+
+#[test]
+fn frame_ordering_rejects_redirected_bindings_and_private_exports() {
+    let (_, _, mut sources) = super::read_workspace();
+    assert!(problems(&sources).is_empty(), "{:?}", problems(&sources));
+    for (path, before, after, diagnostic) in [
+        (
+            "euhedral-core/src/frames/header_values.rs",
+            "std_bool::{AtomicBool, load_bool, new_bool, store_bool}",
+            "std_bool::{AtomicBool, other_load as load_bool, new_bool, store_bool}",
+            "native and proof atomic bindings",
+        ),
+        (
+            "euhedral-core/src/frames/header_values.rs",
+            "_VERUS_VERIFIED_load_bool,",
+            "_VERUS_VERIFIED_other_load as _VERUS_VERIFIED_load_bool,",
+            "native and proof atomic bindings",
+        ),
+        (
+            "euhedral-core/src/frames/pipeline/routing.rs",
+            "AtomicPointsTo, PAtomicWeakU64",
+            "AtomicPointsTo, PAtomicWeakUsize as PAtomicWeakU64",
+            "native and proof atomic bindings",
+        ),
+        (
+            "euhedral-core/src/frames/mod.rs",
+            "pub mod pipeline;",
+            "macro_rules! verus_exec_expr { ($($t:tt)*) => { panic!() }; } pub mod pipeline;",
+            "proof macros must resolve",
+        ),
+        (
+            "euhedral-core/src/frames/mod.rs",
+            "pub mod pipeline;",
+            "macro_rules! proof_decl { ($($t:tt)*) => {}; } pub mod pipeline;",
+            "proof macros must resolve",
+        ),
+        (
+            "euhedral-core/src/lib.rs",
+            "pub mod frames;",
+            "macro_rules! proof_with { ($($t:tt)*) => {}; } pub mod frames;",
+            "proof macros must resolve",
+        ),
+        (
+            "euhedral-core/src/frames/mod.rs",
+            "pub mod pipeline;",
+            "macro_rules! define { ($name:ident) => { macro_rules! $name { () => { panic!() }; } }; }
+             define!(verus_exec_expr); pub mod pipeline;",
+            "proof macros must resolve",
+        ),
+        (
+            "euhedral-core/src/frames/mod.rs",
+            "pub mod pipeline;",
+            "crate::macros::define!(verus_exec_expr); pub mod pipeline;",
+            "proof macros must resolve",
+        ),
+        (
+            "euhedral-core/src/frames/mod.rs",
+            "pub mod pipeline;",
+            "#[macro_use] pub mod pipeline;",
+            "proof macros must resolve",
+        ),
+        (
+            "euhedral-core/src/lib.rs",
+            "pub mod frame_ordering {",
+            "pub(crate) mod frame_ordering {",
+            "exact public proof handles",
+        ),
+        (
+            "euhedral-core/src/lib.rs",
+            "_VERUS_VERIFIED_draw_seed as draw_seed",
+            "_VERUS_VERIFIED_other_seed as draw_seed",
+            "exact public proof handles",
+        ),
+    ] {
+        let index = sources
+            .iter()
+            .position(|source| source.path == path)
+            .unwrap();
+        let original = sources[index].text.clone();
+        assert!(original.contains(before), "{path}: {before}");
+        sources[index].text = original.replace(before, after);
+        assert!(
+            problems(&sources)
+                .iter()
+                .any(|problem| problem.contains(diagnostic))
+        );
+        sources[index].text = original;
+    }
 }

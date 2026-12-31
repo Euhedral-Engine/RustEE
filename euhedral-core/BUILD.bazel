@@ -80,6 +80,7 @@ rust_library(
             "tests/unit/frames/defaults_proof.rs",
             "tests/unit/frames/header_proof.rs",
             "tests/unit/frames/once.rs",
+            "tests/unit/frames/ordering_proof.rs",
             "tests/unit/frames/ownership_proofs.rs",
             "tests/unit/frames/pipeline.rs",
             "tests/unit/frames/runnable.rs",

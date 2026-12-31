@@ -95,7 +95,7 @@ use std::mem::{ManuallyDrop, offset_of};
 use std::ops::{Deref, DerefMut};
 use std::ptr::{self, NonNull};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 
 type FailureInner = Box<dyn Error + Send + Sync + 'static>;
 
@@ -507,9 +507,7 @@ impl FrameHeader {
     /// False once the kill switch is set. A frame without one is always alive.
     #[inline]
     pub fn is_alive(&self) -> bool {
-        header_values::sample_liveness(self.kill_switch.as_ref(), |switch| {
-            switch.load(Ordering::Acquire)
-        })
+        header_values::sample_liveness(self.kill_switch.as_deref())
     }
 
     /// Sets the kill switch, stopping this frame and every frame sharing the switch. Does nothing
@@ -520,12 +518,10 @@ impl FrameHeader {
             header_flags::detach_switch(
                 &mut self.flags,
                 &mut self.kill_switch,
-                Arc::new(AtomicBool::new(true)),
+                Arc::new(header_values::new_stopped_switch()),
             );
         } else {
-            header_values::stop_shared(self.kill_switch.as_ref(), |switch| {
-                switch.store(true, Ordering::Release);
-            });
+            header_values::stop_shared(self.kill_switch.as_deref());
         }
     }
 }

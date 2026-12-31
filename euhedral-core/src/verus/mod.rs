@@ -30,6 +30,10 @@ mod dispatch;
 mod frame_batch;
 #[path = "../../tests/unit/frames/defaults_proof.rs"]
 mod frame_defaults;
+#[path = "../../tests/unit/frames/ordering_proof.rs"]
+mod frame_ordering_client;
+#[path = "../frames/verus/ordering.rs"]
+pub(crate) mod frame_ordering_receipts;
 #[path = "../frames/ownership.rs"]
 mod frame_ownership;
 #[path = "../../tests/unit/frames/ownership_proofs.rs"]
@@ -39,7 +43,7 @@ mod header_flags;
 #[path = "../../tests/unit/frames/header_proof.rs"]
 mod header_proof;
 #[path = "../frames/header_values.rs"]
-mod header_values;
+pub(crate) mod header_values;
 #[path = "../frames/once/continuation.rs"]
 mod once_continuation;
 #[path = "../ingest/pipeline_runner/outcome.rs"]
@@ -49,7 +53,7 @@ mod pipeline_payload;
 #[path = "../frames/pipeline/report.rs"]
 mod pipeline_report;
 #[path = "../frames/pipeline/routing.rs"]
-mod pipeline_routing;
+pub(crate) mod pipeline_routing;
 #[path = "../frames/pipeline/transition.rs"]
 mod pipeline_transition;
 #[path = "../frames/runnable/task.rs"]

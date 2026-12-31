@@ -2,6 +2,7 @@ use super::*;
 use crate::generics::AbstractExecutor;
 use crate::impls::DefaultExecutor;
 use euhedral_hashing::hasher_api::mix;
+use std::sync::atomic::Ordering;
 
 struct TestFrame {
     executed: bool,

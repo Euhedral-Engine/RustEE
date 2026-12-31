@@ -1,5 +1,12 @@
 // verus: proven
 
+#[cfg(verus_keep_ghost)]
+use super::frame_ordering_receipts::SeedDraw;
+use core::sync::atomic::Ordering;
+use euhedral_weak_memory::atomic_weak::{AtomicPointsTo, PAtomicWeakU64};
+#[cfg(verus_keep_ghost)]
+use euhedral_weak_memory::atomic_weak::{load_relaxed, store_relaxed};
+use euhedral_weak_memory::thread_view::ViewSeen;
 use vstd::prelude::*;
 
 verus! {
@@ -47,6 +54,17 @@ pub(super) fn next_seed(base: u64, span: u64) -> (seed: u64)
     base.wrapping_add(span)
 }
 
+#[inline]
+pub fn new_seed(value: u64) -> (out: (
+    PAtomicWeakU64, Tracked<AtomicPointsTo<u64>>, Tracked<ViewSeen>, Ghost<nat>,
+))
+    ensures out.0.loc() == out.1@.loc(),
+        out.1@.hist().is_singleton(out.3@, (value, out.2@@)),
+        out.1@.get_timestamp(out.2@@) == Some(out.3@),
+{
+    PAtomicWeakU64::new(value)
+}
+
 pub(super) enum StagePlacement<P> {
     Unrouted { ordered: bool },
     Routed(P),
@@ -87,3 +105,40 @@ pub(super) fn rewind<P>(
 }
 
 } // verus!
+
+#[verus_verify]
+#[inline]
+#[verus_spec(seed =>
+    with Tracked(view): Tracked<&mut ViewSeen>, Tracked(points): Tracked<&mut AtomicPointsTo<u64>>
+        -> receipt: Ghost<SeedDraw>
+    requires seeds.loc() == old(points).loc(),
+    ensures
+        receipt@.location == seeds.loc(),
+        receipt@.sampled == seed,
+        receipt@.inserted as int == (seed as int + span as int) % 0x1_0000_0000_0000_0000,
+        receipt@.before == old(view)@, receipt@.after_store == final(view)@,
+        receipt@.load.order == Ordering::Relaxed, receipt@.store.order == Ordering::Relaxed,
+        load_relaxed(*old(points), old(view)@, receipt@.after_load, seed,
+            receipt@.load.timestamp, receipt@.load.message_view),
+        store_relaxed(*old(points), *final(points), receipt@.after_load, final(view)@,
+            receipt@.inserted, receipt@.store.timestamp, receipt@.store.message_view),
+)]
+pub fn draw_seed(seeds: &PAtomicWeakU64, span: u64) -> u64 {
+    proof_decl! { let ghost before = view@; }
+    let (seed, _load) = verus_exec_expr! {
+        seeds.load(Ordering::Relaxed, Tracked(view), Tracked(&*points))
+    };
+    proof_decl! { let ghost after_load = view@; }
+    let inserted = next_seed(seed, span);
+    let _store = verus_exec_expr! {
+        seeds.store(inserted, Ordering::Relaxed, Tracked(view), Tracked(points))
+    };
+    proof_decl! {
+        let ghost draw = SeedDraw {
+            location: seeds.loc(), sampled: seed, inserted, before,
+            after_load, after_store: view@, load: _load@, store: _store@,
+        };
+    }
+    proof_with! { |= Ghost(draw) }
+    seed
+}

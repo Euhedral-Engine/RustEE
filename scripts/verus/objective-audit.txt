@@ -1,4 +1,7 @@
 euhedral-core/src/frames/box_owner.rs BoxOwner contains-negative
+euhedral-core/src/frames/verus/ordering.rs SwitchRead objective
+euhedral-core/src/frames/verus/ordering.rs SwitchWrite objective
+euhedral-core/src/frames/verus/ordering.rs SeedDraw objective
 euhedral-core/src/ingest/queue/signal.rs Ledger objective
 euhedral-data-structures/src/atomics/atomic_double.rs FloatAddWitness objective
 euhedral-data-structures/src/atomics/atomic_double.rs FloatCallbackWitness objective
