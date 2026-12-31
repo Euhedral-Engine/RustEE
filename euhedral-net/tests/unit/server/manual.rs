@@ -3,12 +3,15 @@ use euhedral_core::flow_control::LatticeHotSource;
 use euhedral_core::frames::{Failure, Frame, FrameBox, FrameError, FrameHeader, TypedFrame};
 use euhedral_core::generics::{LatticeReceiver, LatticeSource, LatticeTerminal, SourceCell};
 use euhedral_data_structures::queues::MpscQueue;
+use euhedral_graph::clock::Clock;
 use euhedral_io::{AsyncIo, AsyncIoOptions};
 use std::net::TcpListener;
 use std::sync::Weak;
 use std::sync::atomic::{AtomicBool, AtomicUsize};
 use std::time::{Duration, Instant};
 
+use crate::server::test_support::NoService;
+use crate::server::{EuhedralHttpServer, HttpServerConfig};
 use crate::station::timeout_tests::Capture;
 
 use super::*;
@@ -449,4 +452,36 @@ fn live_detach_yields_to_lattice_close_while_paused() {
     assert!(source.interrupted());
     assert!(source.reclaim().is_none());
     assert!(source.is_complete());
+}
+
+#[test]
+fn a_failed_live_detach_releases_the_listener_while_the_completion_is_retained() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let mut server = EuhedralHttpServer::serve_manual_with_listener(
+        HttpServerConfig::default(),
+        listener,
+        AsyncIoOptions::default(),
+        Clock::wall(),
+        NoService,
+    )
+    .unwrap();
+    let barrier = server.handle.inner.barrier.clone();
+    let source = Arc::new(AttachedDriver::live(
+        server.driver.take().unwrap(),
+        barrier.clone(),
+    ));
+    *barrier.live.enter() = Arc::downgrade(&source);
+    source.state.store(ATTACHED, Ordering::Release);
+
+    let mut completion = server.handle().detach_live().unwrap();
+    assert!(!completion.is_failed());
+    source.complete();
+    assert!(completion.is_failed());
+    drop(source);
+
+    let rebound = TcpListener::bind(addr).expect("hard close must release the listener");
+    assert_eq!(rebound.local_addr().unwrap(), addr);
+    assert!(completion.is_failed());
+    assert!(completion.try_take().is_none());
 }

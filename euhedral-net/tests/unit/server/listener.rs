@@ -14,34 +14,10 @@ use euhedral_data_structures::queues::{MpscQueue, Multi, Producer};
 use euhedral_graph::testing::StepClock;
 use euhedral_io::AsyncIoOptions;
 
-use crate::frame::{CommunicationMethod, RouteDecision, ServerInbound, ServerResponder};
-use crate::message::RequestHead;
+use crate::server::test_support::NoService;
 use crate::station::timeout_tests::Capture;
 
 use super::*;
-
-#[derive(Clone)]
-struct NoService;
-
-impl HttpService for NoService {
-    fn classify(&self, _head: &RequestHead) -> RouteDecision {
-        RouteDecision::Handle {
-            method: CommunicationMethod::SingleResponse,
-            ordered: true,
-            max_body_bytes: None,
-        }
-    }
-
-    fn execute_frame(
-        &self,
-        _header: &mut FrameHeader,
-        _method: CommunicationMethod,
-        _inbound: &mut ServerInbound,
-        _responder: &mut ServerResponder,
-    ) -> Result<(), FrameError> {
-        Ok(())
-    }
-}
 
 #[test]
 fn detach_retains_the_client_when_stop_precedes_a_successful_accept_completion() {

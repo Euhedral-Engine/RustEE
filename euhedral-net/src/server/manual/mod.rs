@@ -3,7 +3,8 @@
 mod driver;
 
 use std::sync::atomic::Ordering;
-use std::{fmt, io, net::TcpStream, num::NonZeroU64, sync::Arc};
+use std::sync::{Arc, Weak};
+use std::{fmt, io, net::TcpStream, num::NonZeroU64};
 
 use euhedral_core::control_plane::ControlPlaneLattice;
 use euhedral_core::generics::AbstractExecutor;
@@ -193,7 +194,7 @@ impl HttpServerHandle {
             ));
         }
         Ok(HttpServerLiveDetach {
-            pending: Some((source, self.clone())),
+            pending: Some((Arc::downgrade(&source), self.clone())),
         })
     }
 }
@@ -201,7 +202,7 @@ impl HttpServerHandle {
 /// Single-use handoff from a lattice to the caller. Dropping it before taking the
 /// driver resumes the same attachment unless the lattice has closed it.
 pub struct HttpServerLiveDetach {
-    pending: Option<(Arc<AttachedDriver>, HttpServerHandle)>,
+    pending: Option<(Weak<AttachedDriver>, HttpServerHandle)>,
 }
 
 impl fmt::Debug for HttpServerLiveDetach {
@@ -212,11 +213,11 @@ impl fmt::Debug for HttpServerLiveDetach {
 }
 
 impl HttpServerLiveDetach {
-    /// Returns true if shutdown or a lost dispatch prevented live handoff.
+    /// Returns true if the attachment went away, shutdown started or a dispatch was lost.
     pub fn is_failed(&self) -> bool {
         self.pending
             .as_ref()
-            .is_some_and(|(source, _)| source.interrupted())
+            .is_some_and(|(source, _)| source.upgrade().is_none_or(|source| source.interrupted()))
     }
 
     /// Takes the same running server once the attachment is idle. Returns None
@@ -224,7 +225,7 @@ impl HttpServerLiveDetach {
     /// Drive or reattach the returned server to resume processing, including any
     /// shutdown requested after the transfer.
     pub fn try_take(&mut self) -> Option<ManualHttpServer> {
-        let driver = self.pending.as_ref()?.0.reclaim()?;
+        let driver = self.pending.as_ref()?.0.upgrade()?.reclaim()?;
         let (_, handle) = self.pending.take()?;
         Some(ManualHttpServer {
             handle,
@@ -235,7 +236,9 @@ impl HttpServerLiveDetach {
 
 impl Drop for HttpServerLiveDetach {
     fn drop(&mut self) {
-        if let Some((source, _)) = &self.pending {
+        if let Some((source, _)) = &self.pending
+            && let Some(source) = source.upgrade()
+        {
             source.resume();
         }
     }

@@ -1,10 +1,38 @@
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, OnceLock};
 
+use euhedral_core::frames::{FrameError, FrameHeader};
 use euhedral_data_structures::queues::{Multi, Producer};
 
 use crate::error::{ErrorReply, ErrorReplyContext, ErrorReplyFormatter, ServerErrorOrigin};
-use crate::frame::{ControlEvent, StreamToken};
+use crate::frame::{
+    CommunicationMethod, ControlEvent, HttpService, RouteDecision, ServerInbound, ServerResponder,
+    StreamToken,
+};
+use crate::message::RequestHead;
+
+#[derive(Clone)]
+pub(super) struct NoService;
+
+impl HttpService for NoService {
+    fn classify(&self, _head: &RequestHead) -> RouteDecision {
+        RouteDecision::Handle {
+            method: CommunicationMethod::SingleResponse,
+            ordered: true,
+            max_body_bytes: None,
+        }
+    }
+
+    fn execute_frame(
+        &self,
+        _header: &mut FrameHeader,
+        _method: CommunicationMethod,
+        _inbound: &mut ServerInbound,
+        _responder: &mut ServerResponder,
+    ) -> Result<(), FrameError> {
+        Ok(())
+    }
+}
 
 /// An error formatter that offers a failure for the next stream every time it runs, as a stream of failing
 /// handlers would.
