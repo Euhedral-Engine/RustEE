@@ -425,7 +425,14 @@ class RootAudit(unittest.TestCase):
         self.files = {name: [vir_trust.ProvenFile(f"{name}/src/m.rs", f"{name}::m", "fn f() {}")]
                       for name in self.crates}
         self.enterContext(patch.object(vir_trust, "verified_members", return_value=self.crates))
-        self.enterContext(patch.object(vir_trust, "read_proven", return_value=(self.files, {})))
+        self.enterContext(patch.object(vir_trust, "proof_lists", side_effect=lambda root: [
+            (crate, crate, ["proven.rs"]) for crate in sorted(self.crates)
+        ]))
+        self.read_proven = self.enterContext(patch.object(
+            vir_trust, "read_proven", side_effect=lambda root, only=None: (
+                {crate: files for crate, files in self.files.items() if only is None or crate in only}, {},
+            ),
+        ))
         self.crate = "euhedral_data_structures"
         self.log = self.directory / self.crate / "crate.vir"
         self.log.parent.mkdir()
@@ -436,8 +443,16 @@ class RootAudit(unittest.TestCase):
     def audit(self, root="structures"):
         return vir_trust.main([str(self.directory), root])
 
+    def test_missing_global_proof_list_fails_before_parsing_the_selected_crate(self):
+        with patch.object(vir_trust, "proof_lists", return_value=[
+            ("structures", self.crate, ["proven.rs"]),
+        ]):
+            self.assertNotEqual(0, self.audit())
+        self.read_proven.assert_not_called()
+
     def test_only_the_selected_root_can_supply_the_cached_body(self):
         self.assertEqual(self.audit(), 0)
+        self.read_proven.assert_called_once_with(vir_trust.ROOT, only={self.crate})
         self.assertNotEqual(self.audit("core"), 0)
         self.assertNotEqual(self.audit("unknown"), 0)
         foreign = root_function("euhedral_weak_memory", "Exec", BODY)
@@ -473,6 +488,19 @@ class ProductionIngest(unittest.TestCase):
         self.lib.parent.mkdir()
         self.lib.write_text('#[path = "../ingest/slot.rs"] mod slot;')
         (self.root / "Cargo.toml").write_text('[workspace]\nmembers = ["euhedral-core"]')
+
+    def test_scoped_production_loading_does_not_parse_other_crates(self):
+        weak = self.root / "euhedral-weak-memory"
+        (weak / "src").mkdir(parents=True)
+        (weak / "Cargo.toml").write_text('[package]\nname = "euhedral-weak-memory"')
+        (weak / "src/lib.rs").write_text("proof fn weak() {}")
+        (weak / "verus-files.toml").write_text('proven = ["src/lib.rs"]')
+        (self.root / "Cargo.toml").write_text('[workspace]\nmembers = ["euhedral-core", "euhedral-weak-memory"]')
+        self.source.unlink()
+        files, sources = vir_trust.read_proven(self.root, only={"euhedral_weak_memory"})
+        self.assertEqual(set(files), {"euhedral_weak_memory"})
+        self.assertEqual(set(sources), {"euhedral_weak_memory"})
+        self.assertEqual(files["euhedral_weak_memory"][0].path, "euhedral-weak-memory/src/lib.rs")
 
     def test_only_the_production_body_satisfies_the_mount(self):
         files, sourced = vir_trust.read_proven(self.root)

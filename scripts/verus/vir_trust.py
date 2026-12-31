@@ -512,22 +512,35 @@ class ProvenFile:
         return None
 
 
-def read_proven(root):
-    """crate -> [ProvenFile] from each member's file list, and crate -> the modules of all its `src/` files."""
+def proof_lists(root):
     workspace = tomllib.loads((root / "Cargo.toml").read_text())["workspace"]
-    found, sourced = {}, {}
-    members = workspace.get("members", [])
-    for member in members:
+    for member in workspace.get("members", []):
         listed = root / member / FILE_LIST
         if not listed.is_file():
             if member == CORE:
                 raise ValueError(f"{CORE}: missing production proof file list")
             continue
         crate = tomllib.loads((root / member / "Cargo.toml").read_text())["package"]["name"].replace("-", "_")
+        yield member, crate, tomllib.loads(listed.read_text()).get("proven", [])
+
+
+def check_inventory(root):
+    required = set(ROOTS.values())
+    verified = verified_members(root)
+    listed = {crate for _, crate, proven in proof_lists(root) if proven}
+    if verified != required or listed != required:
+        raise ValueError(f"expected {sorted(required)}, verified {sorted(verified)}, proven {sorted(listed)}")
+
+
+def read_proven(root, *, only=None):
+    """Read the proven files and declaration modules for the requested crates."""
+    found, sourced = {}, {}
+    for member, crate, proven in proof_lists(root):
+        if only is not None and crate not in only:
+            continue
         texts = {
             path.relative_to(root / member).as_posix(): path.read_text() for path in (root / member / "src").rglob("*.rs")
         }
-        proven = tomllib.loads(listed.read_text()).get("proven", [])
         member_dir = (root / member).resolve()
         production = set()
         for relative in proven:
@@ -923,31 +936,35 @@ def check(logs, proven, crates=(), sourced=None):
 
 
 def main(argv):
-    if len(argv) not in (1, 2):
-        raise SystemExit(__doc__)
-    directory = pathlib.Path(argv[0])
     try:
-        proven, sourced = read_proven(ROOT)
+        if argv == ["--check-inventory"]:
+            check_inventory(ROOT)
+            return 0
+        if len(argv) not in (1, 2):
+            raise SystemExit(__doc__)
+        directory = pathlib.Path(argv[0])
+        layer = argv[1] if len(argv) == 2 else None
+        if layer is not None and layer not in ROOTS:
+            raise ValueError(f"unknown proof layer: {layer}")
+        if layer is not None:
+            check_inventory(ROOT)
+        crate = ROOTS.get(layer)
+        proven, sourced = read_proven(ROOT, only={crate} if crate else None)
     except ValueError as error:
         print(f"FAIL {error}")
         return 1
-    crates = verified_members(ROOT)
+    crates = {crate} if crate else verified_members(ROOT)
     logged = {path.name for path in directory.iterdir() if path.is_dir()} if directory.is_dir() else set()
-    if len(argv) == 2:
-        layer = argv[1]
-        required = set(ROOTS.values())
-        if layer not in ROOTS or crates != required or set(proven) != required:
-            print(f"FAIL {layer}: expected {sorted(required)}, verified {sorted(crates)}, proven {sorted(proven)}")
+    if layer is not None:
+        if set(proven) != {crate}:
+            print(f"FAIL {layer}: no proven files for {crate}")
             return 1
-        crate = ROOTS[layer]
         if logged != {crate}:
             print(f"FAIL {layer}: expected only {crate} VIR, got {sorted(logged)}")
             return 1
         counts = (["vstd"] if layer == "weak" else []) + [crate.replace("_", "-")]
         if check_verified.main(["check_verified", directory / "verify.log", *counts]):
             return 1
-        crates = {crate}
-        proven = {crate: proven[crate]}
     logs = {}
     paths = {}
     for crate in sorted(set(proven) | logged | crates):
