@@ -176,12 +176,13 @@ impl ReadyQueue {
     /// Releases queued frames after `close_now`. A producer that entered before close and a
     /// consumer that overlapped close also call this after publishing or releasing their claim.
     pub(crate) fn discard_items(&self, consumer: &mut dyn FnMut(FrameBox)) {
-        self.discard_pending.store(true, Ordering::SeqCst);
+        self.discard_pending.swap(true, Ordering::SeqCst);
         loop {
             let Some(mut ready) = self.frames.try_enter() else {
                 return;
             };
-            self.discard_pending.store(false, Ordering::SeqCst);
+            // Acquire publications whose callers found this consumer held.
+            self.discard_pending.swap(false, Ordering::SeqCst);
             let removed = Leaving::new(&self.entries);
             if let Some(frame) = ready.peeked.take() {
                 self.has_peeked.store(false, Ordering::Release);
