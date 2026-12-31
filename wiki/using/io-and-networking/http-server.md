@@ -60,8 +60,10 @@ continue driving until completion for normal shutdown.
 Use `handle.detach(policy)` to stop intake while retaining the bound sockets.
 Keep driving the server or running its lattice until the detach completion
 returns the sockets. After the server retires, late stop and intake-closed
-callbacks run on the registering thread. Pass them to `serve_manual_with_sockets` to serve again
-at the same addresses. On Windows, start with a dedicated server I/O engine
+callbacks run synchronously on the registering thread. Pass them to `serve_manual_with_sockets` to serve again
+at the same addresses. If startup refuses the detached sockets or a pre-bound
+listener, it returns them with the error. On Windows, start with a dedicated
+server I/O engine
 to use detach.
 
 [Caller-driven startup example](../../../euhedral-net/README.md#caller-driven-serving-and-socket-handoff)
