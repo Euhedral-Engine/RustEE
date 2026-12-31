@@ -353,9 +353,16 @@ class Gitea(unittest.TestCase):
         )
 
     def test_a_failed_job_cancels_the_run(self):
-        # The runner cancels a failed run from the host, so no Linux job of the Gitea file has a cancel step of its own.
-        # The Windows jobs keep theirs until their VM image is rebuilt. `ci-ok` still reports the cancelled run as failed
-        # (`test_ci_ok_fails_on_failure_or_cancelled_only`).
+        # Required Linux jobs use the runner's fail-fast path. Windows cancels outside protected main
+        # after collecting evidence so protected-main failures can still be reported.
+        required_jobs = set(GITEA["jobs"]["ci-ok"]["needs"]) | {"ci-ok"}
+        for job in required_jobs - {"windows-bazel"}:
+            body = GITEA["jobs"][job]
+            self.assertNotIn("FORGE_NO_CANCEL_ON_FAILURE", body.get("env", {}), job)
+            self.assertIsNot(body.get("strategy", {}).get("fail-fast"), False, job)
+        self.assertNotIn("FORGE_NO_CANCEL_ON_FAILURE", GITEA.get("env", {}))
+        for job in ("digest", "device-digest", "pick", "attest", "windows-bazel"):
+            self.assertEqual(GITEA["jobs"][job]["env"]["FORGE_NO_CANCEL_ON_FAILURE"], "true", job)
         url = "${{ github.server_url }}/api/v1/repos/${{ github.repository }}/actions/runs/${{ github.run_id }}"
         for job, body in GITEA["jobs"].items():
             if body["runs-on"] != WINDOWS_LABEL:
@@ -378,6 +385,16 @@ class Gitea(unittest.TestCase):
             self.assertEqual(last["run"], 'gh run cancel "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY"', job)
         for doc in (GITEA, GITHUB):
             self.assertEqual(doc["permissions"], {"contents": "read", "actions": "write"})
+
+    def test_only_protected_attestation_can_read_results_after_run_cancellation(self):
+        attest = GITEA["jobs"]["attest"]
+        condition = attest["if"]
+        self.assertIn("always()", condition)
+        self.assertNotIn("cancelled()", condition)
+        self.assertIn("github.ref == 'refs/heads/main'", condition)
+        self.assertIn("github.event_name == 'push' || github.event_name == 'workflow_dispatch'", condition)
+        self.assertIn("needs.changes.result == 'success'", condition)
+        self.assertIn("ci-ok", attest["needs"])
 
     def test_no_job_or_step_may_fail_without_failing_the_run(self):
         self.assertNotIn("continue-on-error", json.dumps(GITEA))
@@ -413,7 +430,7 @@ class Gitea(unittest.TestCase):
             "digest": "!cancelled()",
             "device-digest": "!cancelled()",
             "pick": "!cancelled() && needs.changes.result == 'success' && needs.digest.result == 'success'",
-            "attest": "!cancelled() && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main' && needs.changes.result == 'success' && (needs.pick.outputs.selection != '' || needs.windows-bazel.outputs.digests != '')",
+            "attest": "always() && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main' && needs.changes.result == 'success' && (needs.pick.outputs.selection != '' || needs.windows-bazel.outputs.digests != '')",
             "device-bazel": "!cancelled() && needs.changes.result == 'success' && needs.changes.outputs.verified_merge != 'true' && needs.pick.outputs.device_run != 'false'",
             "miri": "!cancelled() && needs.changes.result == 'success' && needs.changes.outputs.miri == 'true' && needs.pick.outputs.miri_run != 'false'",
             "verus": "!cancelled() && needs.changes.result == 'success' && needs.changes.outputs.proofs == 'true' && needs.pick.outputs.verus_run != 'false'",
@@ -475,7 +492,7 @@ class Gitea(unittest.TestCase):
         self.assertEqual(set(ok["needs"]), set(GITEA["jobs"]) - {"ci-ok", "digest", "device-digest", "pick", "attest"})
 
     def test_ci_ok_fails_on_failure_or_cancelled_only(self):
-        self.assertEqual(GITEA["jobs"]["ci-ok"]["env"]["FORGE_NO_CANCEL_ON_FAILURE"], "true")
+        self.assertNotIn("FORGE_NO_CANCEL_ON_FAILURE", GITEA["jobs"]["ci-ok"]["env"])
         self.assertIn("ci-ok", GITEA["jobs"]["attest"]["needs"])
         step = steps(GITEA, "ci-ok")[0]
         self.assertEqual(step["env"]["RESULTS"], "${{ join(needs.*.result, ' ') }}")
@@ -736,7 +753,7 @@ class Gitea(unittest.TestCase):
         self.assertIn("needs.pick.outputs.verus_run != 'false'", job["if"])
         self.assertIn("needs.pick.outputs.verus_matrix || ", job["strategy"]["matrix"])
         self.assertEqual(job["env"]["ARBITER_ARGS"], "--threads 8 --mem ${{ matrix.memory_gib }}G")
-        self.assertEqual(job["env"]["FORGE_NO_CANCEL_ON_FAILURE"], "true")
+        self.assertNotIn("FORGE_NO_CANCEL_ON_FAILURE", job["env"])
 
     def test_verus_release_uses_seventy_percent_of_the_lease_for_bazel(self):
         release = os.path.join(ROOT, "scripts", "verus", "release.sh")

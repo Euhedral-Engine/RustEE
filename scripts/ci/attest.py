@@ -48,6 +48,10 @@ def records(groups, jobs, digests, selection, standing, reported=None):
     for name, base in (selection["carried"] | selection.get("merged", {})).items():
         if name in selected or name in fresh or name not in digests or standing.get(name) in FAILURES:
             continue
+        job, _ = group_step(groups[name])
+        record = jobs.get(job, {})
+        if "cancelled" in (record.get("status"), record.get("conclusion")):
+            continue
         if isinstance(base, str) and SHA.fullmatch(base):
             yield name, "success", f"carried from {base[:8]}; key {digests[name]}"
 

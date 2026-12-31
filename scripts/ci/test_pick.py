@@ -367,6 +367,20 @@ class AttestTests(unittest.TestCase):
         job_steps[-1]["conclusion"] = "skipped"
         self.assertEqual(exact_tree_evidence(logs, jobs, groups), {})
 
+    def test_cancelled_jobs_cannot_publish_carried_or_merged_results(self):
+        selection = {"selected": [], "carried": {"test": BASE}, "merged": {"lint": BASE}}
+        for cancelled in (job("cancelled"), {"status": "cancelled", "conclusion": "success"}):
+            with self.subTest(cancelled=cancelled):
+                self.assertEqual(list(records(
+                    self.groups, {"bazel": cancelled}, self.digests, selection, {}, {"test": "failure"},
+                )), [])
+        self.assertEqual(list(records(
+            self.groups, {"bazel": job("skipped")}, self.digests, selection, {},
+        )), [
+            ("test", "success", f"carried from {BASE[:8]}; key {KEY}"),
+            ("lint", "success", f"carried from {BASE[:8]}; key {KEY}"),
+        ])
+
     def test_carry_never_overwrites_a_standing_failure(self):
         selection = {"selected": [], "carried": {"test": BASE, "lint": BASE}}
         self.assertEqual(list(records(

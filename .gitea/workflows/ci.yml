@@ -510,7 +510,6 @@ jobs:
     env:
       ARBITER_ARGS: "--threads 8 --mem 8G --gpu shared:4"
       ARBITER_EST: "600"
-      FORGE_NO_CANCEL_ON_FAILURE: "true"
       EUHEDRAL_NVRTC_DIR: ${{ vars.EUHEDRAL_NVRTC_DIR }}
       GATE_IMAGE: local/ci-bazel@sha256:bd4b43f1a8ef694465116b38467d7447c675545e82098b8fcf25c84a27f3aecf
       DEVICE_IDENTITY: ${{ needs.device-digest.result == 'success' && needs.device-digest.outputs.identity || '' }}
@@ -570,7 +569,6 @@ jobs:
       # The migration PR still uses the old selector, whose existing shards all request 2G.
       ARBITER_ARGS: "--threads 8 --mem ${{ matrix.bazel_mem || '4096M' }}"
       ARBITER_EST: "360"
-      FORGE_NO_CANCEL_ON_FAILURE: "true"
       MIRI_BAZEL_CI: "true"
     defaults:
       run:
@@ -606,7 +604,6 @@ jobs:
     env:
       ARBITER_ARGS: "--threads 8 --mem ${{ matrix.memory_gib }}G"
       ARBITER_EST: "600"
-      FORGE_NO_CANCEL_ON_FAILURE: "true"
     steps:
       - name: Copy the runner's checkout (gitea)
         run: cp -a /checkout/. .
@@ -798,7 +795,6 @@ jobs:
     env:
       ARBITER_ARGS: "--threads 8 --mem 8G"
       ARBITER_EST: "600"
-      FORGE_NO_CANCEL_ON_FAILURE: "true"
       BAZEL_SELECTION: ${{ needs.pick.outputs.selection }}
     outputs:
       evidence: ${{ steps.evidence.outputs.targets }}
@@ -916,7 +912,6 @@ jobs:
     env:
       ARBITER_ARGS: "--threads 8 --mem 8G"
       ARBITER_EST: "600"
-      FORGE_NO_CANCEL_ON_FAILURE: "true"
       BAZEL_SELECTION: ${{ needs.pick.outputs.selection }}
     outputs:
       evidence: ${{ steps.evidence.outputs.targets }}
@@ -974,6 +969,7 @@ jobs:
     env:
       MSYS_NO_PATHCONV: "1" # Keep Bazel labels intact in Git Bash.
       MSYS2_ENV_CONV_EXCL: WINDOWS_HISTORY
+      # Cancel outside protected main in the final step so protected failures keep their evidence.
       FORGE_NO_CANCEL_ON_FAILURE: "true"
     outputs:
       digests: ${{ steps.digest.outputs.digests }}
@@ -1066,8 +1062,6 @@ jobs:
     env:
       ARBITER_ARGS: "--threads 1 --mem 1G"
       ARBITER_EST: "30"
-      # The required check still fails. The protected attester runs after completed jobs report results.
-      FORGE_NO_CANCEL_ON_FAILURE: "true"
     steps:
       - name: Check job results
         env:
@@ -1103,7 +1097,8 @@ jobs:
   attest:
     name: Attest Bazel target results (gitea)
     needs: [changes, pick, bazel, bazel-release, device-digest, device-bazel, windows-bazel, ci-ok]
-    if: "!cancelled() && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main' && needs.changes.result == 'success' && (needs.pick.outputs.selection != '' || needs.windows-bazel.outputs.digests != '')"
+    # The runner can cancel after reporting failure. Only protected-main evidence remains eligible.
+    if: "always() && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main' && needs.changes.result == 'success' && (needs.pick.outputs.selection != '' || needs.windows-bazel.outputs.digests != '')"
     runs-on: arbiter-host-homelab
     defaults:
       run:
