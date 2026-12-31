@@ -7,6 +7,12 @@ use std::fmt;
 use std::panic::{self, AssertUnwindSafe};
 use std::sync::Arc;
 
+mod terminal;
+mod transfer;
+
+use terminal::{reset_and_recycle, retire};
+use transfer::{Action, dispatch, settle_offer};
+
 /// What a stepped frame does after its current step.
 pub enum NextStep<S: Stepper> {
     /// Re-offer the frame to the stepper's sink with `routing_hash` in its header.
@@ -112,15 +118,14 @@ impl<S: Stepper> StepFrame<S> {
             header.set_origin(origin);
         }
         let sink = frame.stepper.sink();
-        let Err(rejected) = sink.offer(frame.into_box()) else {
-            return;
-        };
-        let mut frame = rejected.downcast::<Self>().unwrap_or_else(|_| {
-            panic!("a FrameSink handed back a different frame than it was offered")
+        settle_offer(sink.offer(frame.into_box()), |rejected| {
+            let mut frame = rejected.downcast::<Self>().unwrap_or_else(|_| {
+                panic!("a FrameSink handed back a different frame than it was offered")
+            });
+            let alive = frame.is_alive();
+            let terminal = frame.stepper.abandoned(alive);
+            Self::finish(frame, terminal);
         });
-        let alive = frame.is_alive();
-        let terminal = frame.stepper.abandoned(alive);
-        Self::finish(frame, terminal);
     }
 
     /// Returns the frame to its pool, then reports `terminal`, also when returning it panics.
@@ -128,10 +133,20 @@ impl<S: Stepper> StepFrame<S> {
         clippy::disallowed_methods,
         reason = "EXECUTOR-LIFECYCLE: StepFrame finishes and recycles its Stepper"
     )]
-    fn finish(mut frame: TypedFrame<Self>, terminal: S::Terminal) {
-        let after = frame.stepper.take_terminal(terminal);
-        let recycled = panic::catch_unwind(AssertUnwindSafe(|| Self::recycle(frame)));
-        S::after_recycle(after);
+    fn finish(frame: TypedFrame<Self>, terminal: S::Terminal) {
+        let recycled = retire(
+            frame,
+            terminal,
+            |mut frame, terminal| {
+                let after = frame.stepper.take_terminal(terminal);
+                (frame, after)
+            },
+            |frame, after| {
+                let recycled = panic::catch_unwind(AssertUnwindSafe(|| Self::recycle(frame)));
+                (recycled, after)
+            },
+            S::after_recycle,
+        );
         if let Err(payload) = recycled {
             panic::resume_unwind(payload);
         }
@@ -151,20 +166,31 @@ impl<S: Stepper> Frame for StepFrame<S> {
         clippy::disallowed_methods,
         reason = "EXECUTOR-LIFECYCLE: StepFrame::do_finally drives Stepper transitions"
     )]
-    fn do_finally(mut frame: TypedFrame<Self>) {
-        if !frame.is_alive() {
-            let terminal = frame.stepper.abandoned(false);
-            return Self::finish(frame, terminal);
-        }
-        let (header, body) = frame.parts_mut();
-        match body.stepper.next_step(header) {
-            NextStep::Advance {
-                routing_hash,
-                placement,
-            } => Self::advance(frame, routing_hash, placement),
-            NextStep::Park(parker) => S::park(frame, parker),
-            NextStep::Finish(terminal) => Self::finish(frame, terminal),
-        }
+    fn do_finally(frame: TypedFrame<Self>) {
+        let alive = frame.is_alive();
+        dispatch(
+            frame,
+            alive,
+            |mut frame| {
+                let (header, body) = frame.parts_mut();
+                let action = match body.stepper.next_step(header) {
+                    NextStep::Advance {
+                        routing_hash,
+                        placement,
+                    } => Action::Advance((routing_hash, placement)),
+                    NextStep::Park(parker) => Action::Park(parker),
+                    NextStep::Finish(terminal) => Action::Finish(terminal),
+                };
+                (frame, action)
+            },
+            |mut frame| {
+                let terminal = frame.stepper.abandoned(false);
+                Self::finish(frame, terminal);
+            },
+            |frame, (routing_hash, placement)| Self::advance(frame, routing_hash, placement),
+            S::park,
+            Self::finish,
+        );
     }
 
     #[allow(
@@ -180,10 +206,18 @@ impl<S: Stepper> Frame for StepFrame<S> {
         clippy::disallowed_methods,
         reason = "EXECUTOR-LIFECYCLE: StepFrame::recycle delegates to Stepper::reset"
     )]
-    fn recycle(mut frame: TypedFrame<Self>) {
-        let (header, body) = frame.parts_mut();
-        body.stepper.reset(header);
-        Recycler::recycle_owned(frame, |step| step.recycler.as_ref());
+    fn recycle(frame: TypedFrame<Self>) {
+        reset_and_recycle(
+            frame,
+            |mut frame| {
+                let (header, body) = frame.parts_mut();
+                body.stepper.reset(header);
+                frame
+            },
+            |frame| {
+                Recycler::recycle_owned(frame, |step| step.recycler.as_ref());
+            },
+        );
     }
 }
 
