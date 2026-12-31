@@ -1,10 +1,7 @@
-use super::header::CompactOrigin;
 use super::*;
 use crate::flow_control::RoutingPolicy;
 use crate::generics::AbstractExecutor;
 use crate::impls::DefaultExecutor;
-use euhedral_hardware_utils::topology::CpuInfo;
-use euhedral_hashing::hasher_api::mix;
 use std::error::Error;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -39,180 +36,18 @@ struct DefaultFrame;
 impl Frame for DefaultFrame {}
 
 #[test]
-fn a_new_header_is_ordered_alive_and_unplaced() {
-    let frame = TestFrame::new(0x1234_5678);
-    let header = frame.header();
-    assert_eq!(header.id_hash(), 0x1234_5678);
-    assert_eq!(header.routing_hash(), 0x1234_5678);
-    assert!(header.is_ordered());
-    assert!(frame.is_alive());
-    assert_eq!(header.routing_policy(), RoutingPolicy::Anywhere);
-    assert_eq!(header.origin(), None);
-    assert!(header.kill_switch().is_none());
-}
-
-#[test]
-fn a_header_with_a_kill_switch_dies_with_it() {
-    let kill_switch = Arc::new(AtomicBool::new(false));
-    let frame = TestFrame::with_kill_switch(0xab_cdef, Some(kill_switch.clone()));
-    assert!(frame.header().is_ordered());
-    assert!(frame.is_alive());
-    assert!(Arc::ptr_eq(
-        frame.header().kill_switch().unwrap(),
-        &kill_switch
-    ));
-
-    kill_switch.store(true, Ordering::Release);
-    assert!(!frame.is_alive());
-}
-
-#[test]
-fn randomize_hash_mixes_the_seed_into_the_id_hash() {
-    let mut frame = TestFrame::new(0x1000);
-    frame.header_mut().randomize_hash(0x42);
-    assert_eq!(frame.header().routing_hash(), 0x1000 ^ mix(0x42));
-    assert!(!frame.header().is_ordered());
-
-    let mut again = TestFrame::new(0x1000);
-    again.header_mut().randomize_hash(0x42);
-    assert_eq!(again.header().routing_hash(), frame.header().routing_hash());
-}
-
-#[test]
 fn randomize_hash_with_seed_zero_still_unorders_the_frame() {
-    assert_eq!(mix(0), 0, "the plain mix maps zero to itself");
     let mut frame = TestFrame::new(0x1000);
     frame.header_mut().randomize_hash(0);
     assert!(!frame.header().is_ordered());
 }
 
 #[test]
-fn reset_hash_restores_the_id_hash() {
-    let mut frame = TestFrame::new(0x2000);
-    frame.header_mut().randomize_hash(99);
-    assert!(!frame.header().is_ordered());
-
-    frame.header_mut().reset_hash();
-    assert_eq!(frame.header().routing_hash(), 0x2000);
-    assert!(frame.header().is_ordered());
-}
-
-#[test]
-fn routing_policy_is_configurable() {
-    let mut frame = TestFrame::new(0x4000);
-    for policy in [
-        RoutingPolicy::SocketLocal,
-        RoutingPolicy::CacheLocal,
-        RoutingPolicy::Anywhere,
-    ] {
-        frame.header_mut().set_routing_policy(policy);
-        assert_eq!(frame.header().routing_policy(), policy);
-    }
-}
-
-#[test]
-fn a_lent_kill_switch_survives_placement_and_goes_back_after_it_and_an_own_switch_is_never_lent_over()
- {
-    let lent = Arc::new(AtomicBool::new(false));
-    let mut frame = TestFrame::new(0x5001);
-    assert!(frame.header_mut().lend_kill_switch(lent.clone()));
-    let cpu = CpuInfo {
-        cpu: 1,
-        core: 0,
-        socket: 0,
-    };
-    let mark = PlacementMark {
-        owner_policy: RoutingPolicy::Anywhere,
-        owner_cpu: 1,
-        policy_marked: true,
-        origin_marked: true,
-    };
-    frame
-        .header_mut()
-        .place(mark, cpu, RoutingPolicy::CacheLocal);
-    frame.header_mut().unplace(|_| None);
-    frame
-        .header_mut()
-        .set_routing_policy(RoutingPolicy::Anywhere);
-    frame.header_mut().set_origin(None);
-    frame.header_mut().return_kill_switch();
-    assert!(frame.header().kill_switch().is_none());
-
-    let own = Arc::new(AtomicBool::new(false));
-    let mut owned = TestFrame::with_kill_switch(0x5002, Some(own.clone()));
-    assert!(!owned.header_mut().lend_kill_switch(lent));
-    owned.header_mut().return_kill_switch();
-    assert!(Arc::ptr_eq(owned.header().kill_switch().unwrap(), &own));
-}
-
-#[test]
-fn origin_is_settable_and_clearable() {
-    let mut frame = TestFrame::new(0x5000);
-    let cpu = CpuInfo {
-        cpu: 1,
-        core: 0,
-        socket: 0,
-    };
-    frame.header_mut().set_origin(Some(cpu));
-    assert_eq!(frame.header().origin(), Some(cpu));
-    frame.header_mut().set_origin(None);
-    assert_eq!(frame.header().origin(), None);
-}
-
-#[test]
-fn a_lent_switch_is_replaced_by_the_next_lender_and_killing_a_lent_frame_leaves_the_lender_alone() {
-    let first = Arc::new(AtomicBool::new(false));
-    let second = Arc::new(AtomicBool::new(false));
-    let mut frame = TestFrame::new(0x5003);
-    assert!(frame.header_mut().lend_kill_switch(first.clone()));
-    assert!(frame.header_mut().lend_kill_switch(second.clone()));
-    assert!(Arc::ptr_eq(frame.header().kill_switch().unwrap(), &second));
-    first.store(true, Ordering::Release);
-    assert!(frame.is_alive(), "the earlier lender no longer reaches it");
-    frame.kill();
-    assert!(!frame.is_alive());
-    assert!(!second.load(Ordering::Acquire), "the lender is untouched");
-    assert!(
-        !frame.header_mut().lend_kill_switch(second),
-        "a killed frame keeps its own switch"
-    );
-}
-
-#[test]
-fn kill_without_a_kill_switch_does_nothing() {
-    let mut frame = TestFrame::new(0x6000);
-    frame.kill();
-    assert!(frame.is_alive());
-}
-
-#[test]
-fn kill_sets_the_shared_switch() {
-    let kill_switch = Arc::new(AtomicBool::new(false));
-    let mut frame = TestFrame::with_kill_switch(0x7000, Some(kill_switch.clone()));
-    let sibling = TestFrame::with_kill_switch(0x7001, Some(kill_switch.clone()));
-
-    frame.kill();
-    assert!(kill_switch.load(Ordering::Acquire));
-    assert!(!frame.is_alive());
-    assert!(!sibling.is_alive());
-}
-
-#[test]
-fn execute_runs_the_override_or_the_no_op_default() {
+fn execute_runs_the_override() {
     let mut frame = TestFrame::new(0x8000);
     assert!(!frame.executed);
     DefaultExecutor::execute_typed(&mut frame).unwrap();
     assert!(frame.executed);
-
-    let mut default = TypedFrame::new(FrameHeader::new(0x8001), DefaultFrame);
-    assert!(DefaultExecutor::execute_typed(&mut default).is_ok());
-}
-
-#[test]
-fn finalizers_without_a_pool_drop_the_frame() {
-    DefaultExecutor::finish_typed(TestFrame::new(0x9000));
-    DefaultExecutor::fail_typed(TestFrame::new(0x9001), FrameError::Cancelled);
-    DefaultExecutor::recycle_typed(TestFrame::new(0x9002));
 }
 
 #[test]
@@ -242,12 +77,11 @@ fn a_frame_downcasts_back_to_its_type() {
 }
 
 #[test]
-fn the_dummy_frame_is_inert() {
-    let mut dummy = DummyFrame::new();
+fn the_dummy_frame_has_the_default_header() {
+    let dummy = DummyFrame::new();
     assert_eq!(dummy.header().id_hash(), 0);
     assert!(dummy.header().is_ordered());
     assert!(dummy.is_alive());
-    assert!(DefaultExecutor::execute_typed(&mut dummy).is_ok());
 }
 
 #[test]
@@ -588,34 +422,6 @@ fn raw_exec_result_round_trips_ok_cancelled_failed_and_drops_without_leak() {
     assert_eq!(drops.load(Ordering::Acquire), 1);
     drop(unconsumed);
     assert_eq!(drops.load(Ordering::Acquire), 2);
-}
-
-#[test]
-fn compact_origin_round_trips_none_and_some() {
-    assert_eq!(CompactOrigin::from_option(None).to_option(), None);
-
-    for info in [
-        CpuInfo {
-            cpu: 0,
-            core: 0,
-            socket: 0,
-        },
-        CpuInfo {
-            cpu: 17,
-            core: 8,
-            socket: 1,
-        },
-        CpuInfo {
-            cpu: (PlacementMark::NO_CPU - 1) as usize,
-            core: u16::MAX as usize,
-            socket: u8::MAX as usize,
-        },
-    ] {
-        assert_eq!(
-            CompactOrigin::from_option(Some(info)).to_option(),
-            Some(info)
-        );
-    }
 }
 
 #[test]

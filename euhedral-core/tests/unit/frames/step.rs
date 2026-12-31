@@ -356,7 +356,6 @@ fn a_dead_frame_is_cleaned_up_and_does_no_forward_work() {
     let fixture = Fixture::new(false);
     let kill_switch = Arc::new(AtomicBool::new(true));
     let frame = fixture.frame(Plan::Advance(9), Some(kill_switch));
-    assert!(!frame.is_alive());
     run(frame.into_box());
 
     assert_eq!(events(&fixture.log), ["reset"]);

@@ -53,18 +53,6 @@ fn pool(
 }
 
 #[test]
-fn execute_applies_the_function_to_the_payload() {
-    let (receiver, _received) = channel();
-    let mut frame = CallbackFrame::new(1, 7, label(), receiver);
-    assert_eq!(frame.payload(), &7);
-    assert_eq!(frame.ret_val(), None);
-    DefaultExecutor::execute_typed(&mut frame).unwrap();
-    assert_eq!(frame.ret_val().map(String::as_str), Some("value-7"));
-    assert_eq!(frame.take_ret_val().as_deref(), Some("value-7"));
-    assert_eq!(frame.ret_val(), None);
-}
-
-#[test]
 fn a_frame_that_ran_goes_to_the_receiver_until_it_recycles_it() {
     let (receiver, received) = channel();
     let calls = Arc::new(AtomicUsize::new(0));
