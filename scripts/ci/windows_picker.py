@@ -6,24 +6,23 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+from tempfile import NamedTemporaryFile
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from catalog import inventory
-from digest import Bazel, compute, emit
+from digest import Bazel, compute
+from windows_wire import pack, unpack
 
 IMAGE = re.compile(r"sha256:[0-9a-f]{64}")
 DIGEST = re.compile(r"[0-9a-f]{16}")
 SHA = re.compile(r"[0-9a-f]{40}")
-HISTORY_LIMIT = 24 * 1024
 
 
 def carried_targets(digests, raw_history):
     """Select the closest trusted pass that has no intervening revocation."""
-    if len(raw_history.encode("utf-8")) > HISTORY_LIMIT:
-        return {}
     try:
-        history = json.loads(raw_history)
+        history = unpack(raw_history)
         carried = {}
         for key, digest in digests.items():
             records = history.get(key, [])
@@ -50,10 +49,24 @@ def carried_targets(digests, raw_history):
 
 def plan(digests, raw_history, event):
     carried = carried_targets(digests, raw_history) if event in {"push", "pull_request"} else {}
-    selection = {"selected": sorted(digests.keys() - carried.keys()), "carried": carried}
-    if len(json.dumps(selection, separators=(",", ":")).encode("utf-8")) > HISTORY_LIMIT:
-        return {"selected": sorted(digests), "carried": {}}
-    return selection
+    return {"selected": sorted(digests.keys() - carried.keys()), "carried": carried}
+
+
+def emit_selection(digests, selection, env):
+    # Compute both frames before publishing a decision workers could act on.
+    packed_digests = pack(digests)
+    try:
+        packed_selection = pack(selection)
+    except ValueError:
+        selection = {"selected": sorted(digests), "carried": {}}
+        packed_selection = pack(selection)
+    with Path(env["GITHUB_OUTPUT"]).open("a", encoding="ascii", newline="\n") as output:
+        output.write(f"digests={packed_digests}\nselection={packed_selection}\n")
+    if selection["carried"]:
+        with NamedTemporaryFile(mode="w", encoding="ascii", dir=env["RUNNER_TEMP"], delete=False) as local:
+            json.dump(selection, local, separators=(",", ":"))
+        with Path(env["GITHUB_ENV"]).open("a", encoding="utf-8") as stream:
+            stream.write(f"BAZEL_SELECTION_FILE={local.name}\n")
 
 
 def main():
@@ -71,16 +84,10 @@ def main():
         print(f"Running all Windows targets after {type(error).__name__}: {error}", file=sys.stderr)
         return
     selection = plan(digests, os.environ.get("WINDOWS_HISTORY") or "{}", os.environ.get("GITHUB_EVENT_NAME"))
-    packed_selection = json.dumps(selection, separators=(",", ":"))
-    packed_digests = json.dumps(digests, separators=(",", ":"))
-    if max(len(packed_selection.encode("utf-8")), len(packed_digests.encode("utf-8"))) > HISTORY_LIMIT:
+    try:
+        emit_selection(digests, selection, os.environ)
+    except ValueError:
         print("Windows evidence exceeds the transport limit. Running all Windows targets.", file=sys.stderr)
-        return
-    emit("digests", digests)
-    emit("selection", selection)
-    if selection["carried"]:
-        with Path(os.environ["GITHUB_ENV"]).open("a", encoding="utf-8") as stream:
-            stream.write(f"BAZEL_SELECTION={packed_selection}\n")
 
 
 if __name__ == "__main__":

@@ -10,6 +10,8 @@ import sys
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 from merge_push import Doubt, REPO, SHA, check_history, merged_pull_request, run_git
+from windows_wire import MAX_JSON_BYTES, PREFIX as WINDOWS_WIRE_PREFIX
+from windows_wire import pack as pack_windows, unpack as unpack_windows
 
 DIGEST = re.compile(r"[0-9a-f]{16}")
 DESCRIPTION = re.compile(r"(?:^| )key ([0-9a-f]{16})$")
@@ -18,7 +20,6 @@ GATE_USER = "gate-rustee"
 RUN_STEP = "Run selected targets"
 REPORT_STEP = "Report Bazel target evidence (gitea)"
 FAILURES = frozenset(("failure", "error"))
-WINDOWS_HISTORY_LIMIT = 24 * 1024
 WINDOWS_STEPS = {
     "windows-tests": "Run Bazel tests on Windows",
     "windows-clippy": "Run Clippy on Windows",
@@ -142,13 +143,14 @@ def windows_group(key):
     return {"job": "Windows Bazel checks", "step": step} if step else None
 
 
-def windows_history(names, shas, api, limit=WINDOWS_HISTORY_LIMIT):
-    """Keep an ordered prefix of trusted history, discarding duplicates by target and digest."""
+def windows_history(names, shas, api, limit=MAX_JSON_BYTES):
+    """Keep the newest complete ancestor batches that fit the trusted snapshot."""
     names = {name for name in names if windows_group(name)}
     history = {}
     seen = set()
     barriers = set()
     size = 2
+    accepted = pack_windows(history)
     for sha in shas:
         if not names or names <= barriers:
             break
@@ -180,15 +182,16 @@ def windows_history(names, shas, api, limit=WINDOWS_HISTORY_LIMIT):
                 if name not in history:
                     extra += len(json.dumps(name)) + 3
                 if size + extra > limit:
-                    return history
+                    return unpack_windows(accepted)
                 size += extra
                 history.setdefault(name, []).append(row)
                 seen.add(association)
                 if not digest:
                     barriers.add(name)
+            accepted = pack_windows(history)
         except (OSError, ValueError, KeyError, TypeError):
             break
-    return history
+    return unpack_windows(accepted)
 
 
 def run_jobs(api, run_id, sha):
@@ -248,12 +251,17 @@ def exact_tree_evidence(logs, jobs=None, groups=None):
     ))
     if len(windows_reports) == len(windows_digests) == 1:
         observed = {}
-        for name, result in target_evidence(windows_reports[0]).items():
-            group = windows_group(name)
-            if result == "success" and group and check_execution(group, jobs or {}) == "success":
-                observed[name] = group
         try:
-            verified.update(valid_digests(json.loads(windows_digests[0] or "{}"), observed))
+            evidence = windows_reports[0]
+            if evidence.startswith(WINDOWS_WIRE_PREFIX):
+                evidence = unpack_windows(evidence)
+            if not isinstance(evidence, str):
+                return verified
+            for name, result in target_evidence(evidence).items():
+                group = windows_group(name)
+                if result == "success" and group and check_execution(group, jobs or {}) == "success":
+                    observed[name] = group
+            verified.update(valid_digests(unpack_windows(windows_digests[0] or "{}"), observed))
         except ValueError:
             pass
     return verified
@@ -382,7 +390,7 @@ def main():
                 history = windows_history(args.windows_keys, shas, api)
             except (Doubt, OSError, subprocess.CalledProcessError, ValueError, KeyError, TypeError):
                 pass
-        selection = {"selection": selection, "windows_history": history}
+        selection = {"selection": selection, "windows_history": pack_windows(history)}
     print(json.dumps(selection))
 
 
