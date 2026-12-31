@@ -4,7 +4,7 @@ use super::h2_wire::H2LoopbackClient;
 #[cfg(feature = "http3")]
 use super::h3_wire::H3LoopbackClient;
 use super::rig::ServerRig;
-use super::service::{AsyncDetachedOp, TestService, head_path, piece_from_vec};
+use super::service::{AsyncDetachedOp, TestService, chain_to_vec, head_path, piece_from_vec};
 #[cfg(feature = "http3")]
 use super::support::udp_config;
 use super::support::{
@@ -48,9 +48,8 @@ use std::net::{Shutdown, TcpStream};
 #[cfg(feature = "http2")]
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
-use std::time::Duration;
-#[cfg(feature = "http2")]
-use std::time::Instant;
+use std::thread::{self, ThreadId};
+use std::time::{Duration, Instant};
 
 #[cfg(feature = "http2")]
 #[test]
@@ -1779,4 +1778,183 @@ fn h3_unanswered_sync_server_stream_and_ordered_bidi_emit_responder_dropped() {
     recv_patience(&stopped_rx, "h3 graceful stop after unanswered streams");
     drop(client);
     rig.teardown_after_stopped();
+}
+
+#[derive(Clone)]
+struct BidiEcho {
+    service: TestService,
+    received: mpsc::Sender<(Vec<u8>, ThreadId)>,
+}
+
+impl HttpService for BidiEcho {
+    fn classify(&self, head: &RequestHead) -> RouteDecision {
+        self.service.classify(head)
+    }
+
+    fn execute_frame(
+        &self,
+        header: &mut FrameHeader,
+        method: CommunicationMethod,
+        inbound: &mut ServerInbound,
+        responder: &mut ServerResponder,
+    ) -> Result<(), FrameError> {
+        if let ServerInbound::StreamData { pieces, .. } = inbound
+            && !pieces.is_empty()
+        {
+            let _ = self
+                .received
+                .send((chain_to_vec(pieces), thread::current().id()));
+        }
+        self.service
+            .execute_frame(header, method, inbound, responder)
+    }
+}
+
+#[test]
+fn live_detach_keeps_bidi_messages_in_order_across_manual_drive_and_reattachment() {
+    use std::num::NonZeroU64;
+
+    let lattice = start_lattice();
+    let before = lattice.registry().upstream_handle_count();
+    let (tx, rx) = mpsc::channel();
+    let manual = EuhedralHttpServer::serve_manual(
+        tcp_config(loopback_ephemeral()),
+        AsyncIoOptions::default(),
+        Clock::wall(),
+        BidiEcho {
+            service: TestService::new(),
+            received: tx,
+        },
+    )
+    .unwrap();
+    let original = manual.handle().clone();
+    assert!(original.detach_live().is_err());
+    let handle = manual.attach_live(&lattice).unwrap();
+    let mut client = TcpStream::connect(handle.tcp_addr().unwrap()).unwrap();
+    client.set_read_timeout(Some(PATIENCE)).unwrap();
+    client.set_write_timeout(Some(PATIENCE)).unwrap();
+    let mut buf = Vec::new();
+    write_all_eintr(
+        &mut client,
+        b"POST /bidi HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n1\r\na\r\n",
+    )
+    .unwrap();
+    assert_eq!(h1_read_head(&mut client, &mut buf).status, 200);
+    assert_eq!(
+        h1_read_next_chunk(&mut client, &mut buf).0.unwrap(),
+        b"echo:a"
+    );
+    let caller = thread::current().id();
+    let (first, worker) = recv_patience(&rx, "first lattice echo");
+    assert_eq!(first, b"a");
+    assert_ne!(worker, caller);
+
+    let mut pending = original.detach_live().unwrap();
+    assert!(handle.detach_live().is_err());
+    write_all_eintr(&mut client, b"1\r\nb\r\n").unwrap();
+    let deadline = Instant::now() + PATIENCE;
+    let mut manual = loop {
+        if let Some(server) = pending.try_take() {
+            break server;
+        }
+        assert!(!pending.is_failed());
+        assert!(
+            Instant::now() < deadline,
+            "the lattice did not release the live driver"
+        );
+        std::thread::yield_now();
+    };
+    assert!(pending.try_take().is_none());
+    assert_eq!(lattice.registry().upstream_handle_count(), before);
+    assert!(Arc::ptr_eq(manual.handle().counters(), original.counters()));
+    assert_eq!(original.counters().active_tcp_connections(), 1);
+    assert!(!original.is_intake_closed());
+    assert!(matches!(rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
+    let deadline = Instant::now() + PATIENCE;
+    loop {
+        manual.drive(NonZeroU64::MIN);
+        if let Ok(event) = rx.try_recv() {
+            assert_eq!(event, (b"b".to_vec(), caller));
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "manual drive did not deliver the held byte"
+        );
+    }
+
+    // The reply is still queued when the next attachment takes over.
+    let reattached = manual.attach_live(&lattice).unwrap();
+    drop(pending);
+    assert_eq!(
+        h1_read_next_chunk(&mut client, &mut buf).0.unwrap(),
+        b"echo:b"
+    );
+    drop(original.detach_live().unwrap());
+    write_all_eintr(&mut client, b"1\r\nc\r\n0\r\n\r\n").unwrap();
+    assert_eq!(
+        h1_read_next_chunk(&mut client, &mut buf).0.unwrap(),
+        b"echo:c"
+    );
+    assert!(h1_read_next_chunk(&mut client, &mut buf).0.is_none());
+    let (last, worker) = recv_patience(&rx, "resumed lattice echo");
+    assert_eq!(last, b"c");
+    assert_ne!(worker, caller);
+    assert!(matches!(rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
+
+    let interrupted = reattached.detach_live().unwrap();
+    let (stopped, done) = SignalFrame::pair();
+    handle.stop_now(stopped);
+    recv_patience(&done, "shutdown to preempt a pending live detach");
+    assert!(interrupted.is_failed());
+    assert!(original.detach_live().is_err());
+    lattice.close().wait();
+}
+
+#[test]
+fn live_detach_refusal_keeps_shared_io_serving() {
+    let rig = ServerRig::start(tcp_config(loopback_ephemeral()), TestService::new());
+    assert!(rig.handle.detach_live().is_err());
+    let mut client = TcpStream::connect(rig.tcp_addr()).unwrap();
+    client.set_read_timeout(Some(PATIENCE)).unwrap();
+    let (_, reply) = h1_exchange_fixed(
+        &mut client,
+        &mut Vec::new(),
+        b"GET /unary HTTP/1.1\r\nHost: localhost\r\n\r\n",
+    );
+    assert_eq!(reply, b"unary:");
+    rig.stop_now_and_verify();
+}
+
+#[test]
+fn live_detach_refusal_preserves_an_ordinary_attachment_after_a_failed_live_attach() {
+    let server = EuhedralHttpServer::serve_manual(
+        tcp_config(loopback_ephemeral()),
+        AsyncIoOptions::default(),
+        Clock::wall(),
+        TestService::new(),
+    )
+    .unwrap();
+    let closed = start_lattice();
+    closed.close().wait();
+    let (_, server) = server.attach_live(&closed).unwrap_err();
+    assert!(server.handle().detach_live().is_err());
+    let lattice = start_lattice();
+    let handle = server.attach(&lattice).unwrap();
+    assert!(handle.detach_live().is_err());
+    let mut client = TcpStream::connect(handle.tcp_addr().unwrap()).unwrap();
+    client.set_read_timeout(Some(PATIENCE)).unwrap();
+    let (_, reply) = h1_exchange_fixed(
+        &mut client,
+        &mut Vec::new(),
+        b"GET /unary HTTP/1.1\r\nHost: localhost\r\n\r\n",
+    );
+    assert_eq!(reply, b"unary:");
+    let (stopped, done) = SignalFrame::pair();
+    handle.stop_now(stopped);
+    recv_patience(
+        &done,
+        "ordinary attachment to stop after live detach refusal",
+    );
+    lattice.close().wait();
 }
