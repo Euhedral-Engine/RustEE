@@ -1,8 +1,8 @@
 // verus: proven
-use super::super::pipeline_payload::{filter_input, transform};
-use super::super::pipeline_report::report;
-use super::super::step_terminal::retire;
-use super::{Transition, transition};
+use super::pipeline_payload::{filter_input, transform};
+use super::pipeline_report::report;
+use super::pipeline_transition::{Transition, transition};
+use super::step_terminal::retire;
 use vstd::prelude::*;
 
 verus! {
