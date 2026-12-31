@@ -334,6 +334,13 @@ impl TcpConn {
 // Single-Connection State & TcpConnSource<H>
 // ============================================================================
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FirstRequest {
+    Pending,
+    Received,
+    DrainOnDetach,
+}
+
 pub(crate) struct TcpConnState<H: HttpService> {
     pub(crate) config: Arc<HttpServerConfig>,
     #[cfg(feature = "tls")]
@@ -352,6 +359,7 @@ pub(crate) struct TcpConnState<H: HttpService> {
     rng_seed: u64,
     pub(crate) in_flight_ops: usize,
     ever_accepted: bool,
+    first_request: FirstRequest,
     pub(crate) stop_policy: Option<StopPolicy>,
     pub(crate) goaway_grace: Option<u64>,
     pub(crate) drain_limit: Option<u64>,
@@ -360,6 +368,25 @@ pub(crate) struct TcpConnState<H: HttpService> {
 }
 
 impl<H: HttpService> TcpConnState<H> {
+    pub(super) fn record_request(&mut self) {
+        self.counters.inc_requests();
+        if self.first_request == FirstRequest::Pending {
+            self.first_request = FirstRequest::Received;
+        }
+    }
+
+    pub(super) fn draining_first_request(&self) -> bool {
+        self.first_request == FirstRequest::DrainOnDetach
+    }
+
+    pub(super) fn drain_handle(&self, sink: &Arc<dyn FrameSink>) -> DrainHandle {
+        let draining = self.draining_first_request()
+            && self
+                .stop_policy
+                .is_some_and(|policy| policy.signal_active_streams);
+        DrainHandle::new(Arc::new(AtomicBool::new(draining)), Some(Arc::clone(sink)))
+    }
+
     #[inline]
     fn next_rng(&mut self) -> u64 {
         self.rng_seed = mix_with_zero_check(self.rng_seed.wrapping_add(0x9E37_79B9_7F4A_7C15));
@@ -504,6 +531,7 @@ impl<H: HttpService> TcpConnSource<H> {
                     rng_seed: seed,
                     in_flight_ops: 0,
                     ever_accepted: false,
+                    first_request: FirstRequest::Pending,
                     stop_policy: None,
                     goaway_grace: None,
                     drain_limit: None,
@@ -564,6 +592,10 @@ impl<H: HttpService> TcpConnSource<H> {
         // A visit takes the events queued when it starts and the timeouts due by then, so a
         // stream of posts cannot hold a timeout back.
         let started = state.clock.now();
+        // An expired first-request window must close before a queued read can open a stream.
+        if state.draining_first_request() {
+            self.fire_timeouts(&mut state, started);
+        }
         let mut control = QueuedBatch::of(&state.control_rx);
         let mut frame_control = QueuedBatch::of(&state.frame_control_rx);
 
@@ -734,6 +766,39 @@ impl<H: HttpService> TcpConnSource<H> {
         state.stop_policy = Some(policy);
         let now = state.clock.now();
 
+        if self.stop.detaching()
+            && policy.drain_limit != Some(Duration::ZERO)
+            && state.first_request == FirstRequest::Pending
+            && state
+                .conn
+                .as_ref()
+                .is_some_and(|c| !c.abort_now && !c.closing_after_tx)
+        {
+            state.first_request = FirstRequest::DrainOnDetach;
+        } else {
+            self.stop_intake(state, policy, now);
+        }
+
+        if let Some(limit) = policy.drain_limit {
+            if limit.is_zero() {
+                self.on_escalate_now(state);
+            } else if state.conn.is_some() {
+                debug_assert!(
+                    self.stop.stop_started(),
+                    "a timeout was armed before a stop began"
+                );
+                state.drain_limit = now
+                    .checked_add(limit)
+                    .and_then(|at| state.timeouts.arm_reserved(at, ConnTimer::DrainLimit).ok())
+                    .map(|timer| timer.generation);
+                if state.drain_limit.is_none() {
+                    self.on_escalate_now(state);
+                }
+            }
+        }
+    }
+
+    fn stop_intake(&self, state: &mut TcpConnState<H>, policy: StopPolicy, now: Instant) {
         #[cfg_attr(not(feature = "http2"), allow(unused_mut))]
         let mut h2_phase1 = false;
         let io = state.io.upgrade();
@@ -794,24 +859,6 @@ impl<H: HttpService> TcpConnSource<H> {
             }
         } else {
             self.notify_intake_done();
-        }
-
-        if let Some(limit) = policy.drain_limit {
-            if limit.is_zero() {
-                self.on_escalate_now(state);
-            } else if state.conn.is_some() {
-                debug_assert!(
-                    self.stop.stop_started(),
-                    "a timeout was armed before a stop began"
-                );
-                state.drain_limit = now
-                    .checked_add(limit)
-                    .and_then(|at| state.timeouts.arm_reserved(at, ConnTimer::DrainLimit).ok())
-                    .map(|timer| timer.generation);
-                if state.drain_limit.is_none() {
-                    self.on_escalate_now(state);
-                }
-            }
         }
     }
 

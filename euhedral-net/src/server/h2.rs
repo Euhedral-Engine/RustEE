@@ -11,9 +11,8 @@ use euhedral_hashing::hasher_api::mix_with_zero_check;
 
 use crate::error::{ErrorReply, ServerErrorOrigin, StreamAbortReason};
 use crate::frame::{
-    CancelHandle, CommunicationMethod, DrainHandle, HttpService, OutboundCmd, PeerEofHandle,
-    RouteDecision, ServerInbound, ServerResponder, StreamCredit, StreamSourceHandle, StreamToken,
-    StreamTxBudget,
+    CancelHandle, CommunicationMethod, HttpService, OutboundCmd, PeerEofHandle, RouteDecision,
+    ServerInbound, ServerResponder, StreamCredit, StreamSourceHandle, StreamToken, StreamTxBudget,
 };
 use crate::message::{KnownHeader, RequestHead, ResponseHead, Version};
 use crate::piece::{Piece, PieceChain};
@@ -26,6 +25,7 @@ use super::conn::{
 
 impl<H: HttpService> TcpConnSource<H> {
     pub(crate) fn feed_h2_piece(&self, state: &mut TcpConnState<H>, piece: Piece) {
+        let draining_first = state.draining_first_request();
         let (feed_res, events) = {
             let Some(conn) = state.conn.as_mut() else {
                 return;
@@ -34,6 +34,9 @@ impl<H: HttpService> TcpConnSource<H> {
             let ConnProto::Http2(h2) = &mut conn.proto else {
                 return;
             };
+            if draining_first {
+                h2.shutdown_after_next_request();
+            }
             let res = h2.feed(piece, &mut conn.h2_events_scratch);
             let evs = take(&mut conn.h2_events_scratch);
             (res, evs)
@@ -68,7 +71,7 @@ impl<H: HttpService> TcpConnSource<H> {
                 head,
                 end_stream,
             } => {
-                state.counters.inc_requests();
+                state.record_request();
                 let Some(service) = state.service.as_ref() else {
                     return;
                 };
@@ -446,7 +449,6 @@ impl<H: HttpService> TcpConnSource<H> {
         );
         let ready_sink: Arc<dyn FrameSink> = self.ready_sink();
         let kill_switch = Arc::new(AtomicBool::new(false));
-        let draining = Arc::new(AtomicBool::new(false));
         let cancel_handle = CancelHandle::with_control(
             token,
             Arc::clone(&kill_switch),
@@ -454,7 +456,7 @@ impl<H: HttpService> TcpConnSource<H> {
             Some(self.wake_handle()),
             Some(Arc::clone(&ready_sink)),
         );
-        let drain_handle = DrainHandle::new(Arc::clone(&draining), Some(Arc::clone(&ready_sink)));
+        let drain_handle = state.drain_handle(&ready_sink);
         let peer_eof_handle = PeerEofHandle::new(Some(Arc::clone(&ready_sink)));
         if state.conn.as_ref().is_some_and(|c| c.peer_eof) {
             peer_eof_handle.mark_peer_eof();

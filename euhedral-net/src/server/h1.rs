@@ -14,8 +14,8 @@ use euhedral_hashing::hasher_api::mix_with_zero_check;
 
 use crate::error::{ErrorReply, ServerErrorOrigin, StreamAbortReason};
 use crate::frame::{
-    CancelHandle, CommunicationMethod, DrainHandle, HttpService, OutboundCmd, PeerEofHandle,
-    RouteDecision, ServerInbound, ServerResponder, StreamSourceHandle, StreamToken, StreamTxBudget,
+    CancelHandle, CommunicationMethod, HttpService, OutboundCmd, PeerEofHandle, RouteDecision,
+    ServerInbound, ServerResponder, StreamSourceHandle, StreamToken, StreamTxBudget,
 };
 use crate::message::{KnownHeader, Method, RequestHead, ResponseHead, Version};
 use crate::piece::{Piece, PieceChain};
@@ -293,19 +293,25 @@ impl<H: HttpService> TcpConnSource<H> {
                 expect_continue,
                 end_stream,
             } => {
-                if state.stop_policy.is_some()
-                    || state.conn.as_ref().is_some_and(|c| c.h1_pipeline_stopped)
-                {
-                    if let Some(conn) = state.conn.as_mut() {
-                        conn.h1_pipeline_stopped = true;
-                        if conn.streams.is_empty() && conn.h1_pending_pipeline() == 0 {
-                            conn.closing_after_tx = true;
-                        }
+                let draining_first = state.draining_first_request();
+                let Some(conn) = state.conn.as_mut() else {
+                    return true;
+                };
+                if conn.h1_pipeline_stopped {
+                    if conn.streams.is_empty() && conn.h1_pending_pipeline() == 0 {
+                        conn.closing_after_tx = true;
                     }
                     return true;
                 }
-
-                state.counters.inc_requests();
+                if draining_first {
+                    conn.h1_pipeline_stopped = true;
+                    if let Some(h1) = conn.proto.h1_mut() {
+                        h1.mark_closing();
+                    }
+                    self.notify_intake_done();
+                }
+                let keep_alive = keep_alive && !draining_first;
+                state.record_request();
                 let Some(service) = state.service.as_ref() else {
                     return true;
                 };
@@ -719,7 +725,6 @@ impl<H: HttpService> TcpConnSource<H> {
             mix_with_zero_check(token.as_u64() ^ ((u64::from(self.conn_id()) << 32) | 0x4831_0001));
         let ready_sink: Arc<dyn FrameSink> = self.ready_sink();
         let kill_switch = Arc::new(AtomicBool::new(false));
-        let draining = Arc::new(AtomicBool::new(false));
         let cancel_handle = CancelHandle::with_control(
             token,
             Arc::clone(&kill_switch),
@@ -727,7 +732,7 @@ impl<H: HttpService> TcpConnSource<H> {
             Some(self.wake_handle()),
             Some(Arc::clone(&ready_sink)),
         );
-        let drain_handle = DrainHandle::new(Arc::clone(&draining), Some(Arc::clone(&ready_sink)));
+        let drain_handle = state.drain_handle(&ready_sink);
         let peer_eof_handle = PeerEofHandle::new(Some(Arc::clone(&ready_sink)));
         if state.conn.as_ref().is_some_and(|c| c.peer_eof) {
             peer_eof_handle.mark_peer_eof();
@@ -830,7 +835,6 @@ impl<H: HttpService> TcpConnSource<H> {
             mix_with_zero_check(token.as_u64() ^ ((u64::from(self.conn_id()) << 32) | 0x4831_0001));
         let ready_sink: Arc<dyn FrameSink> = self.ready_sink();
         let kill_switch = Arc::new(AtomicBool::new(false));
-        let draining = Arc::new(AtomicBool::new(false));
         let cancel_handle = CancelHandle::with_control(
             token,
             Arc::clone(&kill_switch),
@@ -838,7 +842,7 @@ impl<H: HttpService> TcpConnSource<H> {
             Some(self.wake_handle()),
             Some(Arc::clone(&ready_sink)),
         );
-        let drain_handle = DrainHandle::new(Arc::clone(&draining), Some(Arc::clone(&ready_sink)));
+        let drain_handle = state.drain_handle(&ready_sink);
         let peer_eof_handle = PeerEofHandle::new(Some(Arc::clone(&ready_sink)));
         if state.conn.as_ref().is_some_and(|c| c.peer_eof) {
             peer_eof_handle.mark_peer_eof();
