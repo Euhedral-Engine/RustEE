@@ -77,12 +77,15 @@ pub use pipeline::{Chain, Outcome, PipelineBuilder, PipelineFrame, PipelineStepp
 pub use runnable::{RunnableFrame, Task};
 pub use step::{NextStep, StepFrame, Stepper};
 
+mod header_flags;
+mod header_values;
 mod ownership;
 
 use crate::flow_control::RoutingPolicy;
 use euhedral_data_structures::queues::{CompactPointer, PointerSlot};
 use euhedral_hardware_utils::topology::CpuInfo;
 use euhedral_hashing::hasher_api;
+use header_flags::{ORIGIN_MARKED_BIT, POLICY_MASK};
 use std::any::{Any, TypeId};
 use std::error::Error;
 use std::fmt;
@@ -258,15 +261,6 @@ impl Error for FrameError {
     }
 }
 
-const POLICY_MASK: u8 = 0b0000_0011;
-const OWNER_POLICY_SHIFT: u8 = 2;
-const OWNER_POLICY_MASK: u8 = 0b0000_1100;
-const POLICY_MARKED_BIT: u8 = 0b0001_0000;
-const ORIGIN_MARKED_BIT: u8 = 0b0010_0000;
-/// Set while the kill switch was lent by a pool rather than carried by the frame itself.
-const KILL_SWITCH_LENT_BIT: u8 = 0b0100_0000;
-const PLACEMENT_MASK: u8 = OWNER_POLICY_MASK | POLICY_MARKED_BIT | ORIGIN_MARKED_BIT;
-
 #[inline]
 const fn routing_policy_from_bits(bits: u8) -> RoutingPolicy {
     match bits & POLICY_MASK {
@@ -314,25 +308,18 @@ impl CompactOrigin {
                     "origin socket {} exceeds CompactOrigin capacity",
                     info.socket
                 );
-                Self {
-                    cpu: info.cpu.min((PlacementMark::NO_CPU - 1) as usize) as u16,
-                    core: info.core.min(u16::MAX as usize) as u16,
-                    socket: info.socket.min(u8::MAX as usize) as u8,
-                }
+                let (cpu, core, socket) =
+                    header_values::encode_origin(info.cpu, info.core, info.socket);
+                Self { cpu, core, socket }
             }
         }
     }
 
     #[inline]
     pub(crate) const fn to_option(self) -> Option<CpuInfo> {
-        if self.cpu == PlacementMark::NO_CPU {
-            None
-        } else {
-            Some(CpuInfo {
-                cpu: self.cpu as usize,
-                core: self.core as usize,
-                socket: self.socket as usize,
-            })
+        match header_values::decode_origin(self.cpu, self.core, self.socket) {
+            None => None,
+            Some((cpu, core, socket)) => Some(CpuInfo { cpu, core, socket }),
         }
     }
 }
@@ -370,7 +357,7 @@ pub(crate) struct PlacementMark {
 
 impl PlacementMark {
     /// The `owner_cpu` of a frame with no origin.
-    pub(crate) const NO_CPU: u16 = u16::MAX;
+    pub(crate) const NO_CPU: u16 = header_values::NO_CPU;
 }
 
 impl FrameHeader {
@@ -450,7 +437,7 @@ impl FrameHeader {
         self.origin_cpu = compact.cpu;
         self.origin_core = compact.core;
         self.origin_socket = compact.socket;
-        self.flags &= !ORIGIN_MARKED_BIT;
+        self.flags = header_flags::write_origin(self.flags);
     }
 
     #[inline]
@@ -461,7 +448,7 @@ impl FrameHeader {
     /// Sets the routing policy as the owner's: a placement policy no longer treats it as its own mark.
     #[inline]
     pub fn set_routing_policy(&mut self, routing_policy: RoutingPolicy) {
-        self.flags = (self.flags & !(POLICY_MASK | POLICY_MARKED_BIT)) | routing_policy.level();
+        self.flags = header_flags::write_policy(self.flags, routing_policy.level());
     }
 
     /// Writes the fields a placement policy chose, keeping `mark` (what it overwrote) for the next placement.
@@ -472,35 +459,25 @@ impl FrameHeader {
         self.origin_core = compact.core;
         self.origin_socket = compact.socket;
         self.owner_cpu = mark.owner_cpu;
-        self.flags = (self.flags & KILL_SWITCH_LENT_BIT)
-            | policy.level()
-            | (mark.owner_policy.level() << OWNER_POLICY_SHIFT)
-            | if mark.policy_marked {
-                POLICY_MARKED_BIT
-            } else {
-                0
-            }
-            | if mark.origin_marked {
-                ORIGIN_MARKED_BIT
-            } else {
-                0
-            };
+        self.flags = header_flags::place(
+            self.flags,
+            policy.level(),
+            mark.owner_policy.level(),
+            mark.policy_marked,
+            mark.origin_marked,
+        );
     }
 
     /// Puts back the fields a placement policy marked, given the origin to restore.
     #[inline]
     pub(crate) fn unplace(&mut self, origin: impl FnOnce(u16) -> Option<CpuInfo>) {
         let flags = self.flags;
-        if flags & (POLICY_MARKED_BIT | ORIGIN_MARKED_BIT) == 0 {
+        if !header_flags::has_placement(flags) {
             return;
         }
         let owner_cpu = self.owner_cpu;
         self.owner_cpu = PlacementMark::NO_CPU;
-        self.flags &= !PLACEMENT_MASK;
-        if flags & POLICY_MARKED_BIT != 0 {
-            let owner_policy = (flags >> OWNER_POLICY_SHIFT) & POLICY_MASK;
-            self.flags = (self.flags & !POLICY_MASK) | owner_policy;
-        }
+        self.flags = header_flags::restore(flags);
         if flags & ORIGIN_MARKED_BIT != 0 {
             let compact = CompactOrigin::from_option(origin(owner_cpu));
             self.origin_cpu = compact.cpu;
@@ -518,40 +495,37 @@ impl FrameHeader {
     /// kept. Returns whether it was lent. [`return_kill_switch`](Self::return_kill_switch) takes a lent switch back.
     #[inline]
     pub fn lend_kill_switch(&mut self, kill_switch: Arc<AtomicBool>) -> bool {
-        if self.kill_switch.is_some() && self.flags & KILL_SWITCH_LENT_BIT == 0 {
-            return false;
-        }
-        self.kill_switch = Some(kill_switch);
-        self.flags |= KILL_SWITCH_LENT_BIT;
-        true
+        header_flags::lend_switch(&mut self.flags, &mut self.kill_switch, kill_switch)
     }
 
     /// Drops the kill switch if it was lent, so a frame reused for new work does not carry the old lender's switch.
     #[inline]
     pub fn return_kill_switch(&mut self) {
-        if self.flags & KILL_SWITCH_LENT_BIT != 0 {
-            self.kill_switch = None;
-            self.flags &= !KILL_SWITCH_LENT_BIT;
-        }
+        header_flags::return_switch(&mut self.flags, &mut self.kill_switch);
     }
 
     /// False once the kill switch is set. A frame without one is always alive.
     #[inline]
     pub fn is_alive(&self) -> bool {
-        self.kill_switch
-            .as_ref()
-            .is_none_or(|kill_switch| !kill_switch.load(Ordering::Acquire))
+        header_values::sample_liveness(self.kill_switch.as_ref(), |switch| {
+            switch.load(Ordering::Acquire)
+        })
     }
 
     /// Sets the kill switch, stopping this frame and every frame sharing the switch. Does nothing
     /// without one. A frame holding a lent switch is stopped alone: the lender's switch is left as it is.
     #[inline]
     pub fn kill(&mut self) {
-        if self.flags & KILL_SWITCH_LENT_BIT != 0 {
-            self.kill_switch = Some(Arc::new(AtomicBool::new(true)));
-            self.flags &= !KILL_SWITCH_LENT_BIT;
-        } else if let Some(kill_switch) = &self.kill_switch {
-            kill_switch.store(true, Ordering::Release);
+        if header_flags::is_lent(self.flags) {
+            header_flags::detach_switch(
+                &mut self.flags,
+                &mut self.kill_switch,
+                Arc::new(AtomicBool::new(true)),
+            );
+        } else {
+            header_values::stop_shared(self.kill_switch.as_ref(), |switch| {
+                switch.store(true, Ordering::Release);
+            });
         }
     }
 }
@@ -1094,7 +1068,7 @@ const _: () = {
 
 /// The routing hash [`FrameHeader::randomize_hash`] gives a frame with `id_hash` and `seed`.
 fn randomized_hash(id_hash: u64, seed: u64) -> u64 {
-    id_hash ^ hasher_api::mix_with_zero_check(seed)
+    header_values::route_with_mix(id_hash, hasher_api::mix_with_zero_check(seed))
 }
 
 /// Executes each live frame in turn, stopping at the first error.
