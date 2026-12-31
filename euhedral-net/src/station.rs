@@ -140,6 +140,7 @@ impl ReadyQueue {
             return Err(frame);
         }
         if !self.entries.enter() {
+            self.entries.leave(1);
             return Err(frame);
         }
         let entered = Leaving::new(&self.entries);
