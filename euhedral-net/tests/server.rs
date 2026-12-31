@@ -7320,7 +7320,7 @@ fn assert_handoff_response(client: &mut TcpStream) {
 }
 
 #[test]
-fn adopted_http_connection_survives_attach_refusal_and_lattice_handoff() {
+fn live_manual_connections_survive_attach_refusal_and_lattice_handoff() {
     let listener = TcpListener::bind(loopback_ephemeral()).unwrap();
     let addr = listener.local_addr().unwrap();
     let mut client = TcpStream::connect(addr).unwrap();
@@ -7333,14 +7333,24 @@ fn adopted_http_connection_survives_attach_refusal_and_lattice_handoff() {
         listener,
         AsyncIoOptions::default(),
         Clock::wall(),
-        service,
+        service.clone(),
     )
     .unwrap();
     server.adopt_tcp(stream).expect("adopt the accepted client");
     write_all_eintr(&mut client, GATED_REQUEST).unwrap();
-    let mut responder = drive_http_until(
+    let adopted_responder = drive_http_until(
         &mut server,
         "adopted request did not reach the service",
+        || gate.try_recv().ok(),
+    );
+
+    let gate = service.set_detached_gate();
+    let mut listener_client = TcpStream::connect(addr).unwrap();
+    listener_client.set_read_timeout(Some(PATIENCE)).unwrap();
+    write_all_eintr(&mut listener_client, GATED_REQUEST).unwrap();
+    let listener_responder = drive_http_until(
+        &mut server,
+        "listener-accepted request did not reach the service",
         || gate.try_recv().ok(),
     );
 
@@ -7357,13 +7367,18 @@ fn adopted_http_connection_survives_attach_refusal_and_lattice_handoff() {
         Ok(handle) => handle,
         Err((err, _)) => panic!("attach to running lattice failed: {err}"),
     };
-    responder
-        .respond(
-            ResponseHead::new(200),
-            PieceChain::single(Piece::from_static(b"unary:")),
-        )
-        .unwrap();
-    assert_handoff_response(&mut client);
+    for (mut responder, client) in [
+        (adopted_responder, &mut client),
+        (listener_responder, &mut listener_client),
+    ] {
+        responder
+            .respond(
+                ResponseHead::new(200),
+                PieceChain::single(Piece::from_static(b"unary:")),
+            )
+            .unwrap();
+        assert_handoff_response(client);
+    }
 
     write_all_eintr(
         &mut client,
@@ -7472,6 +7487,18 @@ fn detached_listener_restarts_after_the_old_lattice_closes() {
     );
     assert!(responder.is_canceled());
 
+    let refusal_listener = TcpListener::bind(loopback_ephemeral()).unwrap();
+    let mut peer = TcpStream::connect(refusal_listener.local_addr().unwrap()).unwrap();
+    let (stream, _) = refusal_listener.accept().unwrap();
+    stream.set_read_timeout(Some(PATIENCE)).unwrap();
+    let (_, mut returned) = server
+        .adopt_tcp(stream)
+        .expect_err("a detaching server must refuse a new connection");
+    write_all_eintr(&mut peer, b"owner").unwrap();
+    let mut payload = [0; 5];
+    returned.read_exact(&mut payload).unwrap();
+    assert_eq!(&payload, b"owner");
+
     #[cfg(any(target_os = "linux", target_os = "android"))]
     {
         let (tcp, udp) = sockets.into_std();
@@ -7531,6 +7558,75 @@ fn detached_http3_socket_restarts_on_its_bound_address() {
     handle.stop_now(stopped);
     recv_patience(&rx, "restarted HTTP/3 server stopped");
     lattice.close().wait();
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+#[test]
+fn legacy_detach_preserves_the_listener_and_a_client_queued_before_restart() {
+    use std::io::Cursor;
+
+    let rig = ServerRig::start(tcp_config(loopback_ephemeral()), TestService::new());
+    let addr = rig.tcp_addr();
+    let (stopped, stopped_rx) = SignalFrame::pair();
+    let mut completion = rig.handle.detach(StopPolicy::immediate()).unwrap();
+    rig.handle.stop_now(stopped);
+    recv_patience(&stopped_rx, "legacy server detached");
+    let deadline = Instant::now() + PATIENCE;
+    let sockets = loop {
+        if let Some(sockets) = completion.try_take() {
+            break sockets;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "legacy listener was not released"
+        );
+        std::thread::yield_now();
+    };
+    rig.teardown_after_stopped();
+
+    // A connection queued before restart can only be served by the original listener.
+    let mut client = TcpStream::connect(addr).unwrap();
+    write_all_eintr(
+        &mut client,
+        b"GET /unary HTTP/1.1\r\nHost: localhost\r\n\r\n",
+    )
+    .unwrap();
+    client.set_nonblocking(true).unwrap();
+    let mut server = EuhedralHttpServer::serve_manual_with_sockets(
+        HttpServerConfig::default(),
+        sockets,
+        Clock::wall(),
+        TestService::new(),
+    )
+    .unwrap();
+    let mut response = Vec::new();
+    drive_http_until(
+        &mut server,
+        "manual server did not finish the response",
+        || {
+            let mut chunk = [0; 512];
+            match client.read(&mut chunk) {
+                Ok(0) => panic!("manual server closed before completing the response"),
+                Ok(n) => response.extend_from_slice(&chunk[..n]),
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                    ) => {}
+                Err(err) => panic!("reading manual server response failed: {err}"),
+            }
+            response.ends_with(b"\r\n\r\nunary:").then_some(())
+        },
+    );
+    let mut response = Cursor::new(response);
+    let mut buf = Vec::new();
+    assert_eq!(h1_read_head(&mut response, &mut buf).status, 200);
+    assert_eq!(h1_read_exact_body(&mut response, &mut buf, 6), b"unary:");
+    let (stopped, rx) = SignalFrame::pair();
+    server.handle().stop_now(stopped);
+    drive_http_until(&mut server, "manual server did not stop", || {
+        rx.try_recv().ok()
+    });
 }
 
 #[cfg(windows)]
