@@ -619,15 +619,16 @@ unsafe fn execute_erased<F: Frame>(ptr: NonNull<FrameHead>) -> RawExecResult {
     reason = "EXECUTOR-LIFECYCLE: FrameBox vtable shim delegates to Frame::do_finally"
 )]
 unsafe fn do_finally_erased<F: Frame>(ptr: NonNull<FrameHead>) {
-    ownership::finish_frame::<FrameInner<F>, _, _>(ptr.as_ptr(), |pointer| {
-        let frame = TypedFrame::<F> {
-            raw: FrameBox {
-                ptr: unsafe { NonNull::new_unchecked(pointer) },
-            },
-            _marker: PhantomData,
-        };
-        F::do_finally(frame);
-    });
+    let (pointer, _) =
+        ownership::finish_frame::<FrameInner<F>, _>(ptr.as_ptr(), ownership::Terminal::Finally);
+    let frame = TypedFrame::<F> {
+        raw: FrameBox {
+            // SAFETY: The handoff retains the non-null pointer received by this shim.
+            ptr: unsafe { NonNull::new_unchecked(pointer) },
+        },
+        _marker: PhantomData,
+    };
+    F::do_finally(frame);
 }
 
 #[allow(
@@ -635,19 +636,16 @@ unsafe fn do_finally_erased<F: Frame>(ptr: NonNull<FrameHead>) {
     reason = "EXECUTOR-LIFECYCLE: FrameBox vtable shim delegates to Frame::do_finally_with_error"
 )]
 unsafe fn do_finally_with_error_erased<F: Frame>(ptr: NonNull<FrameHead>, error: FrameError) {
-    ownership::finish_frame_with_error::<FrameInner<F>, _, _, _>(
-        ptr.as_ptr(),
-        error,
-        |pointer, error| {
-            let frame = TypedFrame::<F> {
-                raw: FrameBox {
-                    ptr: unsafe { NonNull::new_unchecked(pointer) },
-                },
-                _marker: PhantomData,
-            };
-            F::do_finally_with_error(frame, error);
+    let (pointer, error) =
+        ownership::finish_frame_with_error::<FrameInner<F>, _, _>(ptr.as_ptr(), error);
+    let frame = TypedFrame::<F> {
+        raw: FrameBox {
+            // SAFETY: The handoff retains the non-null pointer received by this shim.
+            ptr: unsafe { NonNull::new_unchecked(pointer) },
         },
-    );
+        _marker: PhantomData,
+    };
+    F::do_finally_with_error(frame, error);
 }
 
 #[allow(
@@ -655,15 +653,16 @@ unsafe fn do_finally_with_error_erased<F: Frame>(ptr: NonNull<FrameHead>, error:
     reason = "EXECUTOR-LIFECYCLE: FrameBox vtable shim delegates to Frame::recycle"
 )]
 unsafe fn recycle_erased<F: Frame>(ptr: NonNull<FrameHead>) {
-    ownership::finish_frame::<FrameInner<F>, _, _>(ptr.as_ptr(), |pointer| {
-        let frame = TypedFrame::<F> {
-            raw: FrameBox {
-                ptr: unsafe { NonNull::new_unchecked(pointer) },
-            },
-            _marker: PhantomData,
-        };
-        F::recycle(frame);
-    });
+    let (pointer, _) =
+        ownership::finish_frame::<FrameInner<F>, _>(ptr.as_ptr(), ownership::Terminal::Recycle);
+    let frame = TypedFrame::<F> {
+        raw: FrameBox {
+            // SAFETY: The handoff retains the non-null pointer received by this shim.
+            ptr: unsafe { NonNull::new_unchecked(pointer) },
+        },
+        _marker: PhantomData,
+    };
+    F::recycle(frame);
 }
 
 unsafe fn drop_erased<F: Frame>(ptr: NonNull<FrameHead>) {
@@ -805,12 +804,9 @@ impl FrameBox {
     #[inline]
     pub fn downcast<F: Frame>(self) -> Result<TypedFrame<F>, Self> {
         let matches = self.is::<F>();
-        let pointer = self.ptr.as_ptr();
-        ownership::downcast_owner::<FrameInner<F>, _, _>(self, pointer, matches).map(|raw| {
-            TypedFrame {
-                raw,
-                _marker: PhantomData,
-            }
+        ownership::select_owner(self, matches).map(|raw| TypedFrame {
+            raw,
+            _marker: PhantomData,
         })
     }
 
