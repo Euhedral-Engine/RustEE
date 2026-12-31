@@ -21,7 +21,6 @@ use euhedral_net::message::Method;
 use euhedral_net::message::ResponseHead;
 use euhedral_net::piece::{Piece, PieceChain};
 use euhedral_net::server::{EuhedralHttpServer, HttpServerConfig, StopPolicy};
-#[cfg(any(target_os = "linux", target_os = "android"))]
 use std::io;
 use std::io::Read;
 use std::net::{TcpListener, TcpStream};
@@ -64,6 +63,16 @@ fn live_manual_connections_survive_attach_refusal_and_lattice_handoff() {
     let (stream, _) = listener.accept().unwrap();
     let service = TestService::new();
     let gate = service.set_detached_gate();
+    let (error, listener) = EuhedralHttpServer::serve_manual_with_listener(
+        tcp_config(loopback_ephemeral()),
+        listener,
+        AsyncIoOptions::default(),
+        Clock::wall(),
+        service.clone(),
+    )
+    .expect_err("a bind address conflicts with a pre-bound listener");
+    assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+    assert_eq!(listener.local_addr().unwrap(), addr);
     let mut server = EuhedralHttpServer::serve_manual_with_listener(
         HttpServerConfig::default(),
         listener,
@@ -199,6 +208,17 @@ fn detached_listener_restarts_after_the_old_lattice_closes() {
 
     let service = TestService::new();
     let gate = service.set_detached_gate();
+    let (error, sockets) = EuhedralHttpServer::serve_manual_with_sockets(
+        tcp_config(loopback_ephemeral()),
+        sockets,
+        Clock::wall(),
+        service.clone(),
+    )
+    .expect_err("a bind address conflicts with detached sockets");
+    assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+    let mut client = TcpStream::connect(addr).unwrap();
+    write_all_eintr(&mut client, GATED_REQUEST).unwrap();
+
     let mut server = EuhedralHttpServer::serve_manual_with_sockets(
         HttpServerConfig::default(),
         sockets,
@@ -207,8 +227,6 @@ fn detached_listener_restarts_after_the_old_lattice_closes() {
     )
     .unwrap();
     assert_eq!(server.handle().tcp_addr(), Some(addr));
-    let mut client = TcpStream::connect(addr).unwrap();
-    write_all_eintr(&mut client, GATED_REQUEST).unwrap();
     let responder = drive_http_until(
         &mut server,
         "restarted listener did not serve the client",
