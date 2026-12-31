@@ -3,8 +3,10 @@ use euhedral_core::frames::{Failure, Frame, FrameBox, FrameError, FrameHeader};
 use euhedral_core::generics::{LatticeReceiver, LatticeSource, LatticeTerminal, SourceCell};
 use euhedral_data_structures::queues::MpscQueue;
 use euhedral_io::{AsyncIo, AsyncIoOptions};
+use std::net::TcpListener;
 use std::sync::Weak;
 use std::sync::atomic::{AtomicBool, AtomicUsize};
+use std::time::Duration;
 
 use crate::station::timeout_tests::Capture;
 
@@ -216,8 +218,11 @@ fn reclaiming_a_legacy_listener_waits_for_downstream_retirement() {
     for hard_close in [false, true] {
         let barrier = StopBarrier::new(0);
         let sockets = Arc::new(SocketHandoff::default());
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
+        let peer = TcpStream::connect(addr).unwrap();
+        let (client, _) = listener.accept().unwrap();
+        sockets.save_accepted_tcp(client);
         sockets.save_tcp(listener);
         assert!(barrier.begin_detach(&sockets));
 
@@ -242,8 +247,17 @@ fn reclaiming_a_legacy_listener_waits_for_downstream_retirement() {
         assert_eq!(completion.is_failed(), hard_close);
         if hard_close {
             assert!(completion.try_take().is_none());
+            peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            assert_eq!(
+                peer.peek(&mut [0])
+                    .expect("hard close never released the accepted client"),
+                0
+            );
+            drop(completion);
         } else {
-            let reclaimed = completion.try_take().unwrap();
+            let mut reclaimed = completion.try_take().unwrap();
+            let saved = reclaimed.take_accepted_tcp().unwrap();
+            assert_eq!(saved.peer_addr().unwrap(), peer.local_addr().unwrap());
             assert_eq!(reclaimed.tcp.unwrap().local_addr().unwrap(), addr);
         }
     }
