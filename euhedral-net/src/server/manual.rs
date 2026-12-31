@@ -66,6 +66,10 @@ impl ServerDriver {
         let _ = self.register.offer(source);
     }
 
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "LIFECYCLE: manual driver drop waits for kernel cancellation"
+    )]
     fn cancel_and_reap(&self) {
         self.io.kill_all_and_complete();
         let executor = DefaultExecutor::new();

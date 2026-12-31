@@ -158,6 +158,10 @@ fn dropping_the_manual_driver_closes_its_listener_while_a_handle_remains() {
 }
 
 #[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "TEST: wait for a real kernel acknowledgment with a hang guard"
+)]
 fn a_retired_manual_owner_does_not_keep_the_restarted_listener() {
     let mut old = super::super::EuhedralHttpServer::serve_manual(
         HttpServerConfig {
@@ -198,6 +202,10 @@ fn a_retired_manual_owner_does_not_keep_the_restarted_listener() {
 }
 
 #[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "TEST: wait for a real kernel acknowledgment with a hang guard"
+)]
 fn detach_reports_failure_if_the_bound_listener_was_already_closed() {
     let mut server = super::super::EuhedralHttpServer::serve_manual(
         HttpServerConfig {
