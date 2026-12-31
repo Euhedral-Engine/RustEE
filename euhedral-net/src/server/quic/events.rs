@@ -46,9 +46,10 @@ impl<H: HttpService> QuicEndpointSource<H> {
                     self.abort_connection_streams(state, handle, StreamAbortReason::PeerClosed);
                 }
                 H3EndpointEvent::ConnectionDrained { handle } => {
-                    state.live_conns.remove(&handle.0);
+                    if state.live_conns.remove(&handle.0).is_some() {
+                        state.counters.dec_quic_connection();
+                    }
                     self.abort_connection_streams(state, handle, StreamAbortReason::PeerClosed);
-                    state.counters.dec_quic_connection();
                 }
                 H3EndpointEvent::H3 { handle, event } => {
                     self.handle_h3_event(state, handle, event);

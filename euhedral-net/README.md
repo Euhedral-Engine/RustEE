@@ -180,7 +180,7 @@ be overlapped (`std::net::TcpListener::bind` creates overlapped sockets by defau
 `is_intake_closed`) to observe the point when the listener socket has closed and every open
 HTTP/1.1, HTTP/2, and HTTP/3 connection refuses new requests and streams while in-flight streams
 continue draining. After the server retires, stop and intake-closed callbacks
-registered on a retained handle run on the registering thread.
+registered on a retained handle run synchronously on the registering thread.
 
 Key `HttpServerConfig` defaults (all validated at startup, returning `HttpServerConfigError` on
 zero or invalid bounds):
@@ -348,11 +348,14 @@ so the caller can keep driving it. A refused `adopt_tcp` returns the client stre
 Call `handle.detach(policy)` to stop intake and drain or cancel connections under
 `StopPolicy` while keeping the bound TCP and UDP sockets. Continue driving a
 manual server or keep the source lattice running until `completion.try_take()`
-returns the sockets. The sockets can then start a new caller-driven server with
-`serve_manual_with_sockets`, using a configuration without bind addresses. On
-Linux and Android, `into_std` returns the standard-library sockets. If startup
-refuses a pre-bound listener or detached sockets, it returns them with the error.
-On Windows, detach is available for servers started with a dedicated engine. A server
+returns the sockets. Pass them to `serve_manual_with_sockets` to start a new
+caller-driven server at the same addresses. Leave those bind addresses unset in
+the new configuration. On Linux and Android, `into_std` returns the standard-library
+sockets. If startup refuses a pre-bound listener or detached sockets, it returns
+them with the error.
+
+If `completion.is_failed()` becomes true, detach has failed and no sockets can be
+taken. On Windows, a server started with dedicated I/O supports detach. A server
 started with a caller-supplied lattice-bound `AsyncIo` rejects detach and keeps
 serving.
 

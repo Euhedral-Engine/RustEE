@@ -298,6 +298,49 @@ fn detached_listener_restarts_after_the_old_lattice_closes() {
     drop(sockets);
 }
 
+#[test]
+fn manual_drop_cancels_active_responders_and_closes_queued_requests() {
+    let service = TestService::new();
+    let gate = service.set_detached_gate();
+    let mut server = EuhedralHttpServer::serve_manual(
+        tcp_config(loopback_ephemeral()),
+        AsyncIoOptions::default(),
+        Clock::wall(),
+        service,
+    )
+    .unwrap();
+    let handle = server.handle().clone();
+    let addr = handle.tcp_addr().unwrap();
+    let mut first = TcpStream::connect(addr).unwrap();
+    write_all_eintr(&mut first, GATED_REQUEST).unwrap();
+    let responder = drive_http_until(&mut server, "first handler held its response", || {
+        gate.try_recv().ok()
+    });
+    assert!(!responder.is_canceled());
+
+    let mut second = TcpStream::connect(addr).unwrap();
+    write_all_eintr(&mut second, GATED_REQUEST).unwrap();
+    drive_http_until(
+        &mut server,
+        "second request reached the ready queue",
+        || (handle.counters().requests() == 2).then_some(()),
+    );
+    assert!(
+        gate.try_recv().is_err(),
+        "the second handler has not executed"
+    );
+    assert_eq!(handle.counters().active_tcp_connections(), 2);
+    drop(server);
+
+    assert!(responder.is_canceled());
+    assert!(
+        gate.try_recv().is_err(),
+        "drop did not execute the queued handler"
+    );
+    assert!(handle.is_intake_closed());
+    assert_eq!(handle.counters().active_tcp_connections(), 0);
+}
+
 #[cfg(feature = "http3")]
 #[test]
 fn detached_http3_socket_restarts_on_its_bound_address() {
@@ -347,6 +390,29 @@ fn detached_http3_socket_restarts_on_its_bound_address() {
     handle.stop_now(stopped);
     recv_patience(&rx, "restarted HTTP/3 server stopped");
     lattice.close().wait();
+}
+
+#[cfg(feature = "http3")]
+#[test]
+fn immediate_http3_stop_cancels_open_streams_and_releases_active_connections() {
+    let (ca, leaf, key) =
+        make_test_ca_and_leaf_cert([0x97; 32], [0x98; 32], b"EuhedralTestCA-StopCount");
+    let tls = make_quic_tls_server_config(ca.clone(), leaf, key);
+    let service = TestService::new();
+    let gate = service.set_detached_gate();
+    let clock = euhedral_graph::testing::StepClock::new();
+    let rig = ServerRig::start_stepped(udp_config(loopback_ephemeral(), tls), service, clock);
+    let mut client = H3LoopbackClient::connect(rig.udp_addr(), ca);
+    client.send_request(Method::Get, "/gated-detached", true);
+    let responder = recv_patience(&gate, "HTTP/3 handler held the response");
+    assert_eq!(rig.handle.counters().active_quic_connections(), 1);
+
+    let (stopped, stopped_rx) = SignalFrame::pair();
+    rig.handle.stop_now(stopped);
+    recv_patience(&stopped_rx, "HTTP/3 server stopped with an open stream");
+    assert!(responder.is_canceled());
+    assert_eq!(rig.handle.counters().active_quic_connections(), 0);
+    rig.teardown_after_stopped();
 }
 
 #[cfg(any(target_os = "linux", target_os = "android"))]

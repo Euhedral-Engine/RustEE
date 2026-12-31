@@ -23,6 +23,8 @@ const STOPPING: u8 = 1;
 const DETACHING: u8 = 2;
 
 pub(crate) struct StopBarrier {
+    dedicated: bool,
+    sentinel_released: AtomicBool,
     pending_components: AtomicUsize,
     pending_intake: AtomicUsize,
     stop_mode: AtomicU8,
@@ -32,7 +34,7 @@ pub(crate) struct StopBarrier {
     intake_closed: AtomicBool,
     done: AtomicBool,
     handle_dropped: AtomicBool,
-    closing: AtomicBool,
+    pub(super) closing: AtomicBool,
     callbacks: ClosableCount,
     downstream: DownstreamSlot,
     intake_waiters: ReadyQueue,
@@ -41,12 +43,18 @@ pub(crate) struct StopBarrier {
 
 impl StopBarrier {
     pub(crate) fn new(initial_components: usize) -> Arc<Self> {
+        Self::with_driver(initial_components, false)
+    }
+
+    pub(super) fn with_driver(initial_components: usize, dedicated: bool) -> Arc<Self> {
         Arc::new(Self {
             // +1 sentinel on both counts released when stop is first initiated, preventing
             // premature completion during dynamic per-connection churn.
             pending_components: AtomicUsize::new(initial_components + 1),
+            dedicated,
             pending_intake: AtomicUsize::new(initial_components + 1),
             stop_mode: AtomicU8::new(RUNNING),
+            sentinel_released: AtomicBool::new(false),
             sockets: OnceLock::new(),
             driver_retired: AtomicBool::new(false),
             forced_closed: AtomicBool::new(false),
@@ -111,7 +119,7 @@ impl StopBarrier {
     }
 
     pub(super) fn handoff(&self) -> Option<Arc<SocketHandoff>> {
-        if self.detaching() {
+        if self.detaching() && !self.forced_closed.load(Ordering::Acquire) {
             self.sockets.get().and_then(Weak::upgrade)
         } else {
             None
@@ -129,6 +137,13 @@ impl StopBarrier {
 
     /// Signals that one component has closed intake. Every component must call this before
     /// [`component_done`](Self::component_done) so `intake_closed` is published before `done`.
+    pub(super) fn release_start_sentinel(&self) {
+        if !self.sentinel_released.swap(true, Ordering::AcqRel) {
+            self.intake_done();
+            self.component_done();
+        }
+    }
+
     pub(crate) fn intake_done(&self) {
         let prev = self.pending_intake.fetch_sub(1, Ordering::AcqRel);
         if prev == 1 {
@@ -142,7 +157,10 @@ impl StopBarrier {
             // Dekker handoff with `mark_handle_dropped`: whichever sees both flags true starts
             // graceful drain-before-complete on both waiter queues.
             self.done.store(true, Ordering::SeqCst);
-            if self.handle_dropped.load(Ordering::SeqCst) || self.detaching() {
+            if self.handle_dropped.load(Ordering::SeqCst)
+                || self.detaching()
+                || self.forced_closed.load(Ordering::SeqCst)
+            {
                 self.begin_closing();
             }
         }
@@ -159,10 +177,22 @@ impl StopBarrier {
 
     fn begin_closing(&self) {
         self.closing.store(true, Ordering::SeqCst);
-        self.try_complete();
+        if !self.dedicated {
+            self.try_complete();
+        }
     }
 
-    fn try_complete(&self) {
+    pub(super) fn abandon(&self) {
+        self.forced_closed.store(true, Ordering::SeqCst);
+        if let Some(sockets) = self.sockets.get().and_then(Weak::upgrade) {
+            sockets.discard();
+        }
+        if self.done.load(Ordering::SeqCst) {
+            self.begin_closing();
+        }
+    }
+
+    pub(super) fn try_complete(&self) {
         if self.callbacks.close_if_empty() {
             self.downstream.complete_and_fire();
         }
@@ -174,7 +204,11 @@ impl StopBarrier {
         stop: &mut dyn FnMut(&FrameBox) -> bool,
         demand: u64,
     ) -> u64 {
-        if demand == 0 || !self.is_intake_closed() || self.downstream.is_complete() {
+        if demand == 0
+            || !self.is_intake_closed()
+            || self.downstream.is_complete()
+            || (self.forced_closed.load(Ordering::Acquire) && !self.done.load(Ordering::Acquire))
+        {
             return 0;
         }
         let mut count = self.intake_waiters.pull_items(consumer, stop, demand);
@@ -183,7 +217,7 @@ impl StopBarrier {
             count += self.waiters.pull_items(consumer, stop, remaining);
         }
         self.callbacks.leave(count);
-        if self.closing.load(Ordering::SeqCst) {
+        if !self.dedicated && self.closing.load(Ordering::SeqCst) {
             self.try_complete();
         }
         count

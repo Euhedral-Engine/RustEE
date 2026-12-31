@@ -25,8 +25,7 @@ impl Drop for HandleInner {
     fn drop(&mut self) {
         if self.barrier.begin_stop() {
             self.control.initiate_stop(StopPolicy::immediate());
-            self.barrier.intake_done();
-            self.barrier.component_done();
+            self.barrier.release_start_sentinel();
         }
         self.barrier.mark_handle_dropped();
     }
@@ -107,8 +106,7 @@ impl HttpServerHandle {
         self.inner.barrier.register_waiter(stopped);
         if self.inner.barrier.begin_stop() {
             self.inner.control.initiate_stop(policy);
-            self.inner.barrier.intake_done();
-            self.inner.barrier.component_done();
+            self.inner.barrier.release_start_sentinel();
         } else if policy.drain_limit == Some(Duration::ZERO) {
             self.inner.control.escalate_now();
         }
@@ -141,8 +139,7 @@ impl HttpServerHandle {
             ));
         }
         self.inner.control.initiate_stop(policy);
-        self.inner.barrier.intake_done();
-        self.inner.barrier.component_done();
+        self.inner.barrier.release_start_sentinel();
         Ok(HttpServerDetach {
             barrier: self.inner.barrier.clone(),
             sockets,

@@ -213,6 +213,9 @@ impl<H: HttpService> QuicEndpointSource<H> {
         }
 
         state.completed = true;
+        for _ in std::mem::take(&mut state.live_conns) {
+            state.counters.dec_quic_connection();
+        }
         self.notify_intake_done();
         if let Some(sock) = state.udp_sock.take() {
             if let Some(sockets) = self.barrier.handoff() {

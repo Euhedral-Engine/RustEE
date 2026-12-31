@@ -63,10 +63,6 @@ impl ServerDriver {
         let _ = self.register.offer(source);
     }
 
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "LIFECYCLE: manual driver drop waits for kernel cancellation"
-    )]
     pub(super) fn cancel_and_reap(&self) {
         self.io.kill_all_and_complete();
         let executor = DefaultExecutor::new();
@@ -76,13 +72,19 @@ impl ServerDriver {
                 self.io
                     .pull(&mut |frame| executor.run(frame), &mut |_| false, u64::MAX);
             if reaped == 0 && delivered == 0 && !self.io.is_complete() {
-                std::thread::sleep(Duration::from_millis(1));
+                wait_for_shutdown_progress();
             }
         }
     }
 
     pub(super) fn can_retire(&self, barrier: &StopBarrier) -> bool {
-        barrier.is_complete() && !self.ready.has_ready() && self.io.pending() == 0
+        if self.ready.has_ready() || self.io.pending() != 0 {
+            return false;
+        }
+        if barrier.closing.load(Ordering::SeqCst) {
+            barrier.try_complete();
+        }
+        barrier.is_complete()
     }
 
     pub(super) fn retire(self: &Arc<Self>, barrier: &StopBarrier) {
@@ -208,4 +210,12 @@ impl LatticeSource for AttachedDriver {
     fn on_complete(&self, callback: Callback) -> Result<(), Callback> {
         self.downstream.on_complete(callback)
     }
+}
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "LIFECYCLE(http-manual-drop): wait only during caller-owned shutdown"
+)]
+pub(super) fn wait_for_shutdown_progress() {
+    std::thread::sleep(Duration::from_millis(1));
 }

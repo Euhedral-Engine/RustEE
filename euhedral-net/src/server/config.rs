@@ -162,7 +162,7 @@ pub struct HttpServerConfig {
     pub quic_tls: Option<Arc<TlsServerConfig>>,
     /// Optional `Alt-Svc` header value injected onto HTTP/1.1 and HTTP/2 responses.
     pub alt_svc: Option<HeaderValue>,
-    /// Default graceful stop policy used by [`HttpServerHandle::stop`].
+    /// Default graceful stop policy used by [`super::HttpServerHandle::stop`].
     pub stop_policy: StopPolicy,
     /// Formatter invoked under `catch_unwind` for server-generated `4xx`/`5xx` replies.
     pub error_formatter: Arc<dyn ErrorReplyFormatter>,

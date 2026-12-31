@@ -9,15 +9,18 @@ use super::{
     conn::{ConnControl, TcpConnSource},
     listener::TcpListenerSource,
 };
-use crate::frame::HttpService;
+use crate::frame::{HttpFrame, HttpService};
 #[cfg(feature = "tls")]
 use crate::tls::TlsServerConfig;
+use euhedral_core::frames::FrameBox;
 use std::sync::atomic::{AtomicBool, Ordering, fence};
 use std::sync::{Arc, OnceLock, Weak};
 use std::{io, net::TcpStream};
 
 /// Type-erased control dispatch held by [`HttpServerHandle`] so the handle does not carry `<H>`.
 pub(super) trait ServerControl: Send + Sync {
+    fn stop_manual(&self);
+    fn is_request_frame(&self, frame: &FrameBox) -> bool;
     fn adopt_tcp(&self, stream: TcpStream) -> Result<(), (io::Error, TcpStream)>;
     #[cfg(feature = "tls")]
     fn reload_tls(&self, config: Arc<TlsServerConfig>);
@@ -38,6 +41,18 @@ pub(super) struct ServerControlImpl<H: HttpService> {
 }
 
 impl<H: HttpService> ServerControl for ServerControlImpl<H> {
+    fn stop_manual(&self) {
+        self.initiate_stop(StopPolicy::immediate());
+        self.escalate_now();
+        if let Some(listener) = self.listener.upgrade() {
+            listener.stop_manual_connections();
+        }
+    }
+
+    fn is_request_frame(&self, frame: &FrameBox) -> bool {
+        frame.downcast_ref::<HttpFrame<H>>().is_some()
+    }
+
     fn adopt_tcp(&self, stream: TcpStream) -> Result<(), (io::Error, TcpStream)> {
         match self.listener.upgrade() {
             Some(listener) => listener.adopt_tcp(stream),

@@ -207,7 +207,11 @@ impl EuhedralHttpServer {
         let has_udp = false;
 
         let initial_components = usize::from(has_tcp) + usize::from(has_udp);
-        let barrier = StopBarrier::new(initial_components);
+        let barrier = if driver.is_some() {
+            StopBarrier::with_driver(initial_components, true)
+        } else {
+            StopBarrier::new(initial_components)
+        };
         let final_conns: Arc<OnceLock<Vec<Weak<TcpConnSource<H>>>>> = Arc::new(OnceLock::new());
         let escalated_flag = Arc::new(AtomicBool::new(false));
 

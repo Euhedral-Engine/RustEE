@@ -6,12 +6,13 @@ use std::sync::atomic::{AtomicU8, Ordering};
 use std::{fmt, io, net::TcpStream, num::NonZeroU64, sync::Arc};
 
 use euhedral_core::control_plane::ControlPlaneLattice;
-use euhedral_core::generics::{AbstractExecutor, DownstreamSlot, LatticeSource};
+use euhedral_core::generics::{AbstractExecutor, DownstreamSlot};
 use euhedral_core::impls::DefaultExecutor;
+use euhedral_core::ingest::{DeadLetterReason, give_up};
 
 use super::HttpServerHandle;
 pub(super) use driver::ServerDriver;
-use driver::{ATTACHED, AttachedDriver, REGISTERING};
+use driver::{ATTACHED, AttachedDriver, REGISTERING, wait_for_shutdown_progress};
 
 /// Owns the caller-thread driver of a running HTTP server.
 ///
@@ -32,11 +33,35 @@ impl fmt::Debug for ManualHttpServer {
 
 impl Drop for ManualHttpServer {
     fn drop(&mut self) {
-        if let Some(driver) = self.driver.take() {
-            driver.cancel_and_reap();
-            drop(driver);
-            self.handle.inner.barrier.complete();
+        let Some(driver) = self.driver.take() else {
+            return;
+        };
+        let handle = &self.handle.inner;
+        let barrier = &handle.barrier;
+        barrier.abandon();
+        barrier.begin_stop();
+        handle.control.stop_manual();
+        barrier.release_start_sentinel();
+        driver.cancel_and_reap();
+
+        let executor = DefaultExecutor::new();
+        while !driver.can_retire(barrier) {
+            let driven = driver.visit(u64::MAX, &mut |frame| {
+                if handle.control.is_request_frame(&frame) {
+                    give_up(
+                        frame,
+                        driver.io.options().dead_letters.as_ref(),
+                        DeadLetterReason::SourceDropped,
+                    );
+                } else {
+                    executor.run(frame);
+                }
+            });
+            if driven == 0 && !driver.can_retire(barrier) {
+                wait_for_shutdown_progress();
+            }
         }
+        driver.retire(barrier);
     }
 }
 

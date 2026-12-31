@@ -11,6 +11,14 @@ use super::super::conn::ConnControl;
 use super::{ListenerState, TcpListenerSource, raw_listener};
 
 impl<H: HttpService> TcpListenerSource<H> {
+    pub(in crate::server) fn stop_manual_connections(&self) {
+        let state = self.state.enter();
+        for conn in state.conns.iter().filter_map(Weak::upgrade) {
+            conn.post_control(ConnControl::DrainOrStop(StopPolicy::immediate()));
+            conn.post_control(ConnControl::EscalateNow);
+        }
+    }
+
     pub(super) fn finish_stop(&self, state: &mut ListenerState<H>) {
         if state.completed || state.accept_op.is_some() {
             return;
