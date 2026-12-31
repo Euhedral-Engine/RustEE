@@ -57,6 +57,12 @@ connections and their work to lattice workers. Dropping an active manual driver
 can block while canceling and reaping pending I/O. Request stop or detach and
 continue driving until completion for normal shutdown.
 
+Use `handle.try_detach(policy)` for idle-only handoff. While any connection
+is open or being admitted, it returns `WouldBlock` and the server keeps
+serving. Retry once clients leave. A quiet bidirectional stream keeps its
+connection open. For QUIC, either `Connected` or an early request starts
+admission. A partial handshake alone does not prevent handoff.
+
 Use `handle.detach(policy)` to stop intake while retaining the bound sockets.
 Keep driving the server or running its lattice until the detach completion
 returns the sockets through `try_take()`. Pass the sockets to
@@ -64,6 +70,12 @@ returns the sockets through `try_take()`. Pass the sockets to
 refuses the detached sockets or a pre-bound listener, it returns them with the
 error. If `is_failed()` becomes true, detach has failed and no sockets can be
 taken. On Windows, start with a dedicated server I/O engine to use detach.
+
+During `detach`, a TCP connection admitted without its first request can
+start one before the original drain deadline. Activity does not reset the
+deadline. Immediate detach allows no wait, and `drain_limit: None` leaves
+the wait unbounded. Live bidirectional sessions stay on the old server.
+This first-request window applies only to detach.
 
 The listener has one accept in flight. If detach wins admission, a successful
 accept transfers its client with the listener, including under an immediate

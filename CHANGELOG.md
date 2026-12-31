@@ -149,6 +149,7 @@ Compact index of RustEE changes, newest first. Scan [Breaking Changes](#breaking
 
 | Date | Crates | Label | Upgrade Impact | Summary | Details |
 |---|---|---|---|---|---|
+| 2026-12-31 | net | `api` | Behavior | Detach an idle HTTP server or drain its connections | [Details](docs/changelog/2026-12.md#detach-an-idle-http-server-or-drain-its-connections-2026-12-31) |
 | 2026-12-31 | net | `fix` | Behavior | Preserve a TCP client accepted during HTTP detach | [Details](docs/changelog/2026-12.md#preserve-a-tcp-client-accepted-during-http-detach-2026-12-31) |
 | 2026-12-31 | net | `api` | Additive | Caller-driven HTTP serving and socket handoff | [Details](docs/changelog/2026-12.md#caller-driven-http-serving-and-socket-handoff-2026-12-31) |
 | 2026-12-31 | core | `tests` | None | Retire redundant frame tests | [Details](docs/changelog/2026-12.md#retire-redundant-frame-tests-2026-12-31) |

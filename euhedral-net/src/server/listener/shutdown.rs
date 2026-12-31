@@ -25,11 +25,15 @@ impl<H: HttpService> TcpListenerSource<H> {
         }
         state.completed = true;
         state.backoff = None;
+        let pending_client = state.pending_handoff.take();
         if let Some(listener) = state.listener.take() {
             if let Some(sockets) = state.barrier.handoff() {
                 #[cfg(unix)]
                 if let Some(io) = state.io.upgrade() {
                     io.forget_socket(raw_listener(&listener));
+                }
+                if let Some(client) = pending_client {
+                    sockets.save_accepted_tcp(client);
                 }
                 sockets.save_tcp(listener);
             } else if let Some(io) = state.io.upgrade() {

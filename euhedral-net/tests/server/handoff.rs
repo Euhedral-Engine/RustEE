@@ -1,4 +1,4 @@
-use super::h1_wire::{h1_read_exact_body, h1_read_head};
+use super::h1_wire::{h1_read_exact_body, h1_read_head, h1_read_next_chunk};
 #[cfg(feature = "http3")]
 use super::h3_wire::H3LoopbackClient;
 use super::rig::ServerRig;
@@ -166,6 +166,154 @@ fn a_restarted_listener_serves_the_client_accepted_during_detach() {
     drive_handoff_response(&mut restarted, &mut client);
     assert_eq!(restarted.handle().counters().accepted(), 1);
     assert_eq!(restarted.handle().counters().requests(), 1);
+}
+
+#[test]
+fn try_detach_keeps_an_adopted_connection_serving_and_can_be_retried() {
+    let listener = TcpListener::bind(loopback_ephemeral()).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let mut client = TcpStream::connect(addr).unwrap();
+    let (stream, _) = listener.accept().unwrap();
+    let mut server = EuhedralHttpServer::serve_manual_with_listener(
+        HttpServerConfig {
+            max_connections: 1,
+            ..HttpServerConfig::default()
+        },
+        listener,
+        AsyncIoOptions::default(),
+        Clock::wall(),
+        TestService::new(),
+    )
+    .unwrap();
+    let handle = server.handle().clone();
+    server.adopt_tcp(stream).unwrap();
+    let policy = StopPolicy::immediate();
+    assert_eq!(
+        handle.try_detach(policy).unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
+    assert!(!handle.is_intake_closed());
+
+    let extra = TcpListener::bind(loopback_ephemeral()).unwrap();
+    let _peer = TcpStream::connect(extra.local_addr().unwrap()).unwrap();
+    let (other, _) = extra.accept().unwrap();
+    assert_eq!(
+        server.adopt_tcp(other).unwrap_err().0.kind(),
+        io::ErrorKind::WouldBlock
+    );
+    assert_eq!(handle.counters().rejected_at_cap(), 1);
+    write_all_eintr(&mut client, UNARY_REQUEST).unwrap();
+    client.set_nonblocking(true).unwrap();
+    drive_handoff_response(&mut server, &mut client);
+    drop(client);
+    drive_http_until(&mut server, "the adopted connection never closed", || {
+        (handle.counters().active_connections() == 0).then_some(())
+    });
+
+    let mut completion = handle.try_detach(policy).unwrap();
+    assert!(handle.try_detach(policy).is_err());
+    assert!(handle.detach(policy).is_err());
+    let sockets = drive_http_until(&mut server, "idle retry never detached", || {
+        completion.try_take()
+    });
+    let restarted = EuhedralHttpServer::serve_manual_with_sockets(
+        HttpServerConfig::default(),
+        sockets,
+        Clock::wall(),
+        TestService::new(),
+    )
+    .unwrap();
+    assert_eq!(restarted.handle().tcp_addr(), Some(addr));
+    assert_eq!(restarted.handle().counters().accepted(), 0);
+}
+
+#[test]
+fn try_detach_leaves_a_quiet_bidi_stream_ready_for_its_next_message() {
+    let server = EuhedralHttpServer::serve_manual(
+        tcp_config(loopback_ephemeral()),
+        AsyncIoOptions::default(),
+        Clock::wall(),
+        TestService::new(),
+    )
+    .unwrap();
+    let lattice = start_lattice();
+    let handle = server.attach(&lattice).unwrap();
+    let mut client = TcpStream::connect(handle.tcp_addr().unwrap()).unwrap();
+    client.set_read_timeout(Some(PATIENCE)).unwrap();
+    write_all_eintr(
+        &mut client,
+        b"POST /bidi HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n1\r\na\r\n",
+    )
+    .unwrap();
+    let mut buf = Vec::new();
+    assert_eq!(h1_read_head(&mut client, &mut buf).status, 200);
+    assert_eq!(
+        h1_read_next_chunk(&mut client, &mut buf).0.as_deref(),
+        Some(b"echo:a".as_slice())
+    );
+
+    assert_eq!(
+        handle
+            .try_detach(StopPolicy::immediate())
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::WouldBlock
+    );
+    write_all_eintr(&mut client, b"1\r\nb\r\n0\r\n\r\n").unwrap();
+    assert_eq!(
+        h1_read_next_chunk(&mut client, &mut buf).0.as_deref(),
+        Some(b"echo:b".as_slice())
+    );
+    assert!(h1_read_next_chunk(&mut client, &mut buf).0.is_none());
+    let (stopped, rx) = SignalFrame::pair();
+    handle.stop_now(stopped);
+    recv_patience(&rx, "stop after busy detach refusal");
+    lattice.close().wait();
+}
+
+#[cfg(feature = "http3")]
+#[test]
+fn try_detach_keeps_a_quic_connection_available_for_another_request() {
+    let (ca, leaf, key) =
+        make_test_ca_and_leaf_cert([0x93; 32], [0x94; 32], b"EuhedralTestCA-TryDetach");
+    let tls = make_quic_tls_server_config(ca.clone(), leaf, key);
+    let server = EuhedralHttpServer::serve_manual(
+        udp_config(loopback_ephemeral(), tls),
+        AsyncIoOptions::default(),
+        Clock::wall(),
+        TestService::new(),
+    )
+    .unwrap();
+    let lattice = start_lattice();
+    let handle = server.attach(&lattice).unwrap();
+    let mut client = H3LoopbackClient::connect(handle.udp_addr().unwrap(), ca);
+    for _ in 0..2 {
+        let stream = client.send_request(Method::Get, "/unary", true);
+        client.drive_until("the QUIC peer never received its response", |client| {
+            client.streams.get(&stream).is_some_and(|s| s.ended)
+        });
+        assert_eq!(client.streams[&stream].body, b"unary:");
+        assert_eq!(handle.counters().active_quic_connections(), 1);
+        assert_eq!(
+            handle
+                .try_detach(StopPolicy::immediate())
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::WouldBlock
+        );
+    }
+    let mut completion = handle.detach(StopPolicy::immediate()).unwrap();
+    let deadline = Instant::now() + PATIENCE;
+    while completion.try_take().is_none() {
+        assert!(!completion.is_failed());
+        assert!(
+            Instant::now() < deadline,
+            "forced detach never returned the UDP socket"
+        );
+        thread::yield_now();
+    }
+    assert_eq!(handle.counters().active_quic_connections(), 0);
+    lattice.close().wait();
 }
 
 #[test]

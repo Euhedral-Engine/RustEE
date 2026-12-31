@@ -345,6 +345,13 @@ Call `driver.attach(&lattice)` to move serving to lattice workers, including ope
 connections and pending work. If attachment fails, the error returns the driver
 so the caller can keep driving it. A refused `adopt_tcp` returns the client stream.
 
+Use `handle.try_detach(policy)` to detach only when idle. It returns
+`WouldBlock` immediately while any TCP or QUIC connection is open or being
+admitted. The server keeps serving and you can retry. A quiet bidirectional
+stream still holds its connection. QUIC admission starts at `Connected` or
+the first early request, whichever comes first. A partial handshake alone
+does not block idle detach.
+
 Call `handle.detach(policy)` to stop intake and drain or cancel connections under
 `StopPolicy` while keeping the bound TCP and UDP sockets. Continue driving a
 manual server or keep the source lattice running until `completion.try_take()`
@@ -353,6 +360,12 @@ caller-driven server at the same addresses. Leave those bind addresses unset in
 the new configuration. On Linux and Android, `into_std` returns the standard-library
 sockets. If startup refuses a pre-bound listener or detached sockets, it returns
 them with the error.
+
+During `detach`, an admitted TCP client still waiting for its first request can
+start one before the original drain deadline. Activity never extends that
+deadline. An immediate policy gives it no time, and `drain_limit: None` sets
+no deadline. Live streams stay on the original server and cannot transfer
+through the socket handoff. Ordinary `stop_with` closes intake as before.
 
 A successful TCP accept can race with detach. If the listener has yet to admit
 the client when detach claims intake, the handoff keeps that one unread stream,

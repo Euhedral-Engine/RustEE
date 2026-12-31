@@ -100,6 +100,62 @@ fn detach_retains_the_client_when_stop_precedes_a_successful_accept_completion()
 }
 
 #[test]
+fn closing_idle_admission_keeps_a_racing_accept_and_returns_a_racing_adoption() {
+    let mut server = EuhedralHttpServer::serve_manual(
+        HttpServerConfig {
+            tcp_bind: Some(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))),
+            ..HttpServerConfig::default()
+        },
+        AsyncIoOptions::default(),
+        Clock::wall(),
+        NoService,
+    )
+    .unwrap();
+    let handle = server.handle().clone();
+    let budget = NonZeroU64::new(16).unwrap();
+    server.drive(budget);
+    let io = Arc::clone(server.driver.as_ref().unwrap().io());
+    let peer = TcpStream::connect(handle.tcp_addr().unwrap()).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    await_while(|| {
+        assert!(Instant::now() < deadline, "accept was never reaped");
+        io.reap() == 0
+    });
+
+    // Step between the idle claim and publication of the stop event.
+    handle.counters().close_idle_admissions().unwrap();
+    let other = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let other_peer = TcpStream::connect(other.local_addr().unwrap()).unwrap();
+    let (adopted, _) = other.accept().unwrap();
+    let (error, returned) = server.adopt_tcp(adopted).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::NotConnected);
+    assert_eq!(
+        returned.peer_addr().unwrap(),
+        other_peer.local_addr().unwrap()
+    );
+    server.drive(budget);
+    assert_eq!(io.pending(), 0, "the listener submitted another accept");
+    assert_eq!(handle.counters().accepted(), 0);
+    assert_eq!(handle.counters().rejected_at_cap(), 0);
+
+    let mut completion = handle.detach(StopPolicy::immediate()).unwrap();
+    let mut sockets = loop {
+        server.drive(budget);
+        if let Some(sockets) = completion.try_take() {
+            break sockets;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "detach never returned the racing client"
+        );
+    };
+    assert_eq!(
+        sockets.take_accepted_tcp().unwrap().peer_addr().unwrap(),
+        peer.local_addr().unwrap()
+    );
+}
+
+#[test]
 fn the_accept_backoff_ends_at_its_deadline_and_not_before() {
     const BACKOFF: Duration = Duration::from_millis(100);
     let clock = StepClock::new();

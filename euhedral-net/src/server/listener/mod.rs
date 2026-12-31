@@ -72,6 +72,7 @@ struct ListenerState<H: HttpService> {
     conns: Vec<Weak<TcpConnSource<H>>>,
     next_conn_id: u32,
     accept_op: Option<OpId>,
+    pending_handoff: Option<TcpStream>,
     /// The generation of the armed back-off.
     backoff: Option<u64>,
     stop_policy: Option<StopPolicy>,
@@ -162,6 +163,7 @@ impl<H: HttpService> TcpListenerSource<H> {
                 conns: Vec::new(),
                 next_conn_id: 1,
                 accept_op: None,
+                pending_handoff: None,
                 backoff: None,
                 stop_policy: None,
                 escalated: false,
@@ -202,6 +204,7 @@ impl<H: HttpService> TcpListenerSource<H> {
     fn arm_accept(self: &Arc<Self>, state: &mut ListenerState<H>) {
         if state.barrier.detaching()
             || state.stop_policy.is_some()
+            || state.pending_handoff.is_some()
             || state.accept_op.is_some()
             || state.backoff.is_some()
         {
@@ -274,10 +277,16 @@ impl<H: HttpService> TcpListenerSource<H> {
 
         match result {
             Ok(sock) => {
-                if !state
+                if let Err(kind) = state
                     .counters
                     .try_reserve_tcp_connection(state.config.max_connections)
                 {
+                    if kind == io::ErrorKind::NotConnected {
+                        // try_detach closed admission before publishing the handoff.
+                        // Stop will tell us whether to transfer or close this client.
+                        state.pending_handoff = Some(sock.into());
+                        return;
+                    }
                     state.counters.inc_rejected_at_cap();
                     if let Some(io) = state.io.upgrade() {
                         io.forget_socket(raw_sock(&sock));

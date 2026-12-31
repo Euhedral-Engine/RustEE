@@ -67,6 +67,10 @@ impl<S: HttpService> Rig<S> {
         let barrier = StopBarrier::new(1);
         #[cfg(feature = "tls")]
         let current_tls = config.tls.clone();
+        let counters = Arc::new(HttpServerCounters::new());
+        counters
+            .try_reserve_tcp_connection(config.max_connections)
+            .unwrap();
         let source = TcpConnSource::new(
             1,
             Arc::new(config),
@@ -75,7 +79,7 @@ impl<S: HttpService> Rig<S> {
             service,
             io,
             Clock::stepped(Arc::clone(&clock)),
-            Arc::new(HttpServerCounters::new()),
+            counters,
             Arc::clone(&barrier),
         )
         .unwrap();
