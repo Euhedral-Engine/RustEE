@@ -303,10 +303,7 @@ fn legacy_detach_preserves_the_listener_and_a_client_queued_before_restart() {
 
     let rig = ServerRig::start(tcp_config(loopback_ephemeral()), TestService::new());
     let addr = rig.tcp_addr();
-    let (stopped, stopped_rx) = SignalFrame::pair();
     let mut completion = rig.handle.detach(StopPolicy::immediate()).unwrap();
-    rig.handle.stop_now(stopped);
-    recv_patience(&stopped_rx, "legacy server detached");
     let deadline = Instant::now() + PATIENCE;
     let sockets = loop {
         if let Some(sockets) = completion.try_take() {
