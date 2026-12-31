@@ -178,6 +178,8 @@ jobs:
           /usr/bin/python3 -I scripts/ci/test_select_checks.py
           /usr/bin/python3 -I scripts/ci/test_digest.py
           /usr/bin/python3 -I scripts/ci/test_pick.py
+          /usr/bin/python3 -I scripts/ci/test_native_identity.py
+          /usr/bin/python3 -I scripts/ci/test_windows_picker.py
           /usr/bin/python3 -I scripts/ci/test_layering.py
           /usr/bin/python3 -I scripts/ci/test_miri_build.py
           /usr/bin/python3 -I scripts/ci/test_workflow_twins.py
@@ -1038,13 +1040,23 @@ jobs:
             if [ -f "$results" ]; then
               targets=$(sort -u "$results" | paste -sd ',' -)
               rm -f "$results"
-              printf 'targets=%s\n' "$targets" >> "$GITHUB_OUTPUT"
+              if [ "${#targets}" -le 24576 ]; then
+                printf 'targets=%s\n' "$targets" >> "$GITHUB_OUTPUT"
+              fi
             fi
           fi
 
       - name: Stop the Bazel server
         if: always()
         run: bazel shutdown
+
+      - name: Cancel the run (gitea)
+        if: failure() && (github.event_name != 'push' || github.ref != 'refs/heads/main')
+        env:
+          GITEA_TOKEN: ${{ github.token }}
+          RUN_URL: ${{ github.server_url }}/api/v1/repos/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          curl -fsS --max-time 30 -X POST -H "Authorization: token $GITEA_TOKEN" "$RUN_URL/cancel"
 
   # Always runs, and fails only if a job failed or was cancelled: a job skipped because no crate it covers was affected
   # counts as success. This is the one check to require on a branch.
@@ -1076,13 +1088,17 @@ jobs:
           BAZEL_EVIDENCE: ${{ needs.bazel.outputs.evidence }}
           RELEASE_EVIDENCE: ${{ needs.bazel-release.outputs.evidence }}
           DEVICE_EVIDENCE: ${{ needs.device-bazel.outputs.evidence }}
+          WINDOWS_EVIDENCE: ${{ needs.windows-bazel.outputs.evidence }}
+          WINDOWS_DIGESTS: ${{ needs.windows-bazel.outputs.digests }}
         run: |
+          printf 'rustee-windows-evidence-v1 %s\n' "$WINDOWS_EVIDENCE"
+          printf 'rustee-windows-digests-v1 %s\n' "$WINDOWS_DIGESTS"
           printf 'rustee-bazel-evidence-v1 %s,%s,%s\n' "$BAZEL_EVIDENCE" "$RELEASE_EVIDENCE" "$DEVICE_EVIDENCE"
           printf 'rustee-bazel-digests-v1 %s\n' "$BAZEL_DIGESTS"
 
   attest:
     name: Attest Bazel target results (gitea)
-    needs: [pick, bazel, bazel-release, device-bazel, ci-ok]
+    needs: [pick, bazel, bazel-release, device-bazel, windows-bazel, ci-ok]
     if: "!cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.pick.outputs.selection != ''"
     runs-on: arbiter-host-homelab
     defaults:
@@ -1121,6 +1137,9 @@ jobs:
           BAZEL_EVIDENCE: ${{ needs.bazel.outputs.evidence }}
           RELEASE_EVIDENCE: ${{ needs.bazel-release.outputs.evidence }}
           DEVICE_EVIDENCE: ${{ needs.device-bazel.outputs.evidence }}
+          WINDOWS_EVIDENCE: ${{ needs.windows-bazel.outputs.evidence }}
+          WINDOWS_DIGESTS: ${{ needs.windows-bazel.outputs.digests }}
+          WINDOWS_SELECTION: ${{ needs.windows-bazel.outputs.selection }}
           BEFORE: ${{ github.event.before }}
         run: |
           if [ -z "${FORGE_CI_SECRETS:-}" ] || [ ! -r "$FORGE_CI_SECRETS/gate.token" ]; then

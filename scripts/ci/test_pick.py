@@ -1,13 +1,14 @@
 """Behavioral checks for digest history and attestation."""
 
+import json
 from pathlib import Path
 import sys
 import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from attest import records
-from pick import Gitea, clean_merge, exact_tree_evidence, match_history, merged_checks, plan
+from attest import exact_tree_windows, records, windows_results
+from pick import Gitea, clean_merge, exact_tree_evidence, match_history, merged_checks, plan, windows_history
 from run_selected import target_results
 from pick_workflow import RELEASE_KEYS, VERUS_ROWS, remaining_work, verus_groups
 
@@ -76,6 +77,57 @@ class PickTests(unittest.TestCase):
             plan(["test", "lint"], {"test": KEY}, "workflow_dispatch", HEAD, BASE, History({})),
             {"selected": ["test", "lint"], "carried": {}, "merged": {}},
         )
+
+    def test_windows_history_keeps_revert_evidence_until_legacy_revocation(self):
+        windows = "windows-tests/euhedral-core:unit_test"
+        api = History({
+            HEAD: [status("failure", OTHER, check=windows), status("success", KEY, check=windows, login="not-the-bot")],
+            BASE: [status("success", KEY, check=windows, number=2), status("failure", "", check=windows)],
+        })
+        self.assertEqual(windows_history([windows], [HEAD, BASE], api), {
+            windows: [[OTHER, "failure", HEAD], [KEY, "success", BASE], ["", "failure", BASE]],
+        })
+
+    def test_windows_history_caps_size_without_exporting_an_older_pass(self):
+        windows = "windows-tests/euhedral-core:unit_test"
+        api = History({
+            HEAD: [status("failure", OTHER, check=windows)],
+            BASE: [status("success", KEY, check=windows)],
+        })
+        history = windows_history([windows], [HEAD, BASE], api, limit=125)
+        self.assertEqual(history, {windows: [[OTHER, "failure", HEAD]]})
+        self.assertLessEqual(len(json.dumps(history, separators=(",", ":")).encode()), 125)
+
+    def test_windows_merge_evidence_requires_an_observed_successful_windows_step(self):
+        windows = "windows-tests/euhedral-core:unit_test"
+        logs = (
+            "rustee-bazel-evidence-v1 ,\nrustee-bazel-digests-v1 {}\n"
+            f"rustee-windows-evidence-v1 {windows} success\n"
+            f'rustee-windows-digests-v1 {{"{windows}":"{KEY}"}}\n'
+        )
+        report_step = "Run Bazel tests on Windows"
+        jobs = {"Windows Bazel checks": job("success")}
+        self.assertEqual(exact_tree_evidence(logs, jobs), {})
+        jobs["Windows Bazel checks"]["steps"][0]["name"] = report_step
+        proof = BASE, exact_tree_evidence(logs, jobs)
+        self.assertEqual(exact_tree_windows(proof)[1:], ({windows: KEY}, {windows: BASE}))
+
+    def test_windows_receipts_cannot_select_an_unkeyed_or_non_windows_target(self):
+        windows = "windows-tests/euhedral-core:unit_test"
+        linux = "linux-tests/euhedral-core:unit_test"
+        groups, digests, selection = windows_results(
+            json.dumps({windows: KEY, linux: KEY}),
+            json.dumps({"selected": [windows, linux, "unkeyed"], "carried": {}}),
+        )
+        self.assertEqual(set(groups), {windows})
+        self.assertEqual(digests, {windows: KEY})
+        self.assertEqual(selection, {"selected": [windows], "carried": {}})
+
+    def test_windows_receipts_do_not_key_live_cuda_or_ioring_checks(self):
+        keys = ["windows-cuda/euhedral-gpu:unit_cuda_test", "windows-ioring/euhedral-io:unit_test"]
+        self.assertEqual(windows_results(
+            json.dumps(dict.fromkeys(keys, KEY)), json.dumps({"selected": keys, "carried": {}}),
+        ), ({}, {}, {"selected": [], "carried": {}}))
 
     def test_status_pagination_rejects_a_repeated_page(self):
         api = Gitea("https://example.invalid/api/v1", "owner/repo", "")

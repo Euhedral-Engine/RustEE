@@ -22,7 +22,6 @@ WINDOWS_HISTORY_LIMIT = 24 * 1024
 WINDOWS_STEPS = {
     "windows-tests": "Run Bazel tests on Windows",
     "windows-clippy": "Run Clippy on Windows",
-    "windows-ioring": "Report Windows IoRing capabilities",
 }
 WINDOWS_LABEL = re.compile(r"[a-zA-Z0-9._+/:@=-]+")
 
@@ -140,10 +139,6 @@ def windows_group(key):
     if not WINDOWS_LABEL.fullmatch(label):
         return None
     step = WINDOWS_STEPS.get(prefix)
-    if prefix == "windows-cuda":
-        crate, _, target = label.partition(":")
-        if crate in {"euhedral-memory", "euhedral-gpu", "euhedral-media"} and target == "unit_cuda_test":
-            step = f"CUDA unit tests ({crate})"
     return {"job": "Windows Bazel checks", "step": step} if step else None
 
 

@@ -19,6 +19,7 @@ PROOF_SCRIPTS = (
     "post_checks.py", "release.sh", "route_vir.py", "source_functions.py",
     "source_modules.py", "vir_trust.py",
 )
+PROBE_DRIVER = "scripts/verus/capture_probe.py"
 PINS = ("Cargo.lock", "mise.toml", "rust-toolchain.toml", "scripts/ci/verus-version")
 
 
@@ -28,7 +29,8 @@ def proof_inventory():
         f"verus/{crate}": {
             "job": "verus", "step": "verus", "kind": "build",
             "targets": [f"//:{layer}"], "flags": [],
-            "harness": common + (("scripts/verus/probes.py", "scripts/verus/capture_probe.py") if layer == "weak" else ()),
+            "harness": common + (("scripts/verus/probes.py", PROBE_DRIVER) if layer == "weak" else ()),
+            "executable_inputs": (PROBE_DRIVER,) if layer == "weak" else (),
         }
         for layer, crate in PROOF_CRATES.items()
     }

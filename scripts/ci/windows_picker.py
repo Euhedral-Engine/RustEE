@@ -64,16 +64,23 @@ def main():
     bazel = Bazel(workspace)
     try:
         rows = inventory(workspace, bazel.query, windows_only=True)
-        digests = compute(workspace, bazel, rows, f"windows-vm@{image}")
+        # CUDA and IoRing can vary with the VM's live runtime independently of the base image.
+        reusable = {key: row for key, row in rows.items() if row["step"] in {"windows-tests", "windows-clippy"}}
+        digests = compute(workspace, bazel, reusable, f"windows-vm@{image}")
     except (OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
         print(f"Running all Windows targets after {type(error).__name__}: {error}", file=sys.stderr)
         return
     selection = plan(digests, os.environ.get("WINDOWS_HISTORY") or "{}", os.environ.get("GITHUB_EVENT_NAME"))
+    packed_selection = json.dumps(selection, separators=(",", ":"))
+    packed_digests = json.dumps(digests, separators=(",", ":"))
+    if max(len(packed_selection.encode("utf-8")), len(packed_digests.encode("utf-8"))) > HISTORY_LIMIT:
+        print("Windows evidence exceeds the transport limit. Running all Windows targets.", file=sys.stderr)
+        return
     emit("digests", digests)
     emit("selection", selection)
-    with Path(os.environ["GITHUB_ENV"]).open("a", encoding="utf-8") as stream:
-        if selection["carried"]:
-            stream.write(f'BAZEL_SELECTION={json.dumps(selection, separators=(",", ":"))}\n')
+    if selection["carried"]:
+        with Path(os.environ["GITHUB_ENV"]).open("a", encoding="utf-8") as stream:
+            stream.write(f"BAZEL_SELECTION={packed_selection}\n")
 
 
 if __name__ == "__main__":

@@ -234,6 +234,24 @@ class DigestTests(unittest.TestCase):
         self.assertNotIn("scripts/verus/probes.py", sent["verus/euhedral-core"][1]["harness"])
         bazel.graph.assert_not_called()
 
+    def test_probe_driver_mode_changes_weak_proof_execution_identity(self):
+        from proof_digest import PROBE_DRIVER, proof_inventory
+
+        rows = proof_inventory()
+        weak = rows["verus/euhedral-weak-memory"]
+        core = rows["verus/euhedral-core"]
+        for name in (*weak["harness"], ".bazelversion"):
+            path = self.workspace / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("unchanged input")
+        driver = self.workspace / PROBE_DRIVER
+        driver.chmod(0o644)
+        before = metadata(self.workspace, weak, "image", None)
+        core_before = metadata(self.workspace, core, "image", None)
+        driver.chmod(0o755)
+        self.assertNotEqual(before, metadata(self.workspace, weak, "image", None))
+        self.assertEqual(core_before, metadata(self.workspace, core, "image", None))
+
     def test_sizing_changes_do_not_change_execution_identity(self):
         (self.workspace / ".bazelrc").touch()
         (self.workspace / ".bazelversion").touch()

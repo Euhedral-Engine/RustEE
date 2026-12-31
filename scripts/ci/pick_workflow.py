@@ -155,7 +155,7 @@ def choose(env):
                 "--sha", git("rev-parse", "HEAD"), "--base-sha", base_sha,
                 "--before", env.get("BEFORE", ""), "--digests", packed(digests), "--keys", packed(keys),
                 "--groups", packed(groups), "--api-url", env["API_URL"], "--repository", env["REPOSITORY"],
-                "--windows-keys", packed(sorted(key for key in catalog if key.startswith("windows-"))),
+                "--windows-keys", packed(sorted(key for key in catalog if key.startswith(("windows-tests/", "windows-clippy/")))),
             ], check=True, capture_output=True, text=True,
         )
         result = json.loads(picker.stdout)

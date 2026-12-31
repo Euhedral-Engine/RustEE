@@ -125,6 +125,8 @@ jobs:
           /usr/bin/python3 -I scripts/ci/test_select_checks.py
           /usr/bin/python3 -I scripts/ci/test_digest.py
           /usr/bin/python3 -I scripts/ci/test_pick.py
+          /usr/bin/python3 -I scripts/ci/test_native_identity.py
+          /usr/bin/python3 -I scripts/ci/test_windows_picker.py
           /usr/bin/python3 -I scripts/ci/test_layering.py
           /usr/bin/python3 -I scripts/ci/test_miri_build.py
           /usr/bin/python3 -I scripts/ci/test_workflow_twins.py

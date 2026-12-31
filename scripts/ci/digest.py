@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import re
 import shlex
+import stat
 import subprocess
 import sys
 
@@ -173,7 +174,7 @@ def test_tags(options):
 
 
 def metadata(workspace, row, image, hardware, settings=()):
-    return {
+    result = {
         "schema": 2,
         "image": image,
         "hardware": hardware,
@@ -188,6 +189,10 @@ def metadata(workspace, row, image, hardware, settings=()):
             for path in (*row.get("harness", ()), ".bazelversion")
         },
     }
+    if executables := row.get("executable_inputs"):
+        result["executable_inputs"] = {path: stat.S_IMODE((workspace / path).stat().st_mode) & 0o111
+                                       for path in executables}
+    return result
 
 
 def compute(workspace, bazel, rows, image, device_identity=None):
