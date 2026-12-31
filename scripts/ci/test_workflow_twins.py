@@ -135,8 +135,8 @@ def shared(doc, job):
     ]
     if doc is GITEA and job == "miri":
         for step in result:
-            if step.get("name") == "Run the Miri shard":
-                step["env"] = {k: v for k, v in step["env"].items() if k != "BAZEL_SELECTION"}
+            if step.get("name") == "Run the Miri shard" and step.get("if") == "steps.carried.outputs.skip != 'true'":
+                step.pop("if")
     return result
 
 
@@ -269,7 +269,8 @@ class Twins(unittest.TestCase):
             self.assertEqual(chosen["env"]["DEFAULT_BRANCH"], "${{ github.event.repository.default_branch }}")
             self.assertIn('git show "$base:scripts/ci/select_checks.py"', chosen["run"])
             self.assertIn('git show "$base:scripts/ci/affected.py"', chosen["run"])
-            self.assertIn('--root "$PWD" --base "$base" --merge-base', chosen["run"])
+            self.assertIn('git show "$base:scripts/ci/miri-shards.json"', chosen["run"])
+            self.assertIn('legacy["outputs"](graph, set(graph.dirs), True, "selector migration", selection)', chosen["run"])
             self.assertIn('--base "$BEFORE"', chosen["run"])
             self.assertNotIn("git diff", chosen["run"])
         self.assertIn('git show "refs/remotes/origin/$DEFAULT_BRANCH:scripts/ci/pick_workflow.py"',
@@ -302,7 +303,10 @@ class Twins(unittest.TestCase):
             run = step(doc, "miri", "Run the Miri shard")
             self.assertEqual(run["env"]["MIRI_ROW"], "${{ toJSON(matrix) }}")
             if doc is GITEA:
-                self.assertEqual(run["env"]["BAZEL_SELECTION"], "${{ needs.pick.outputs.selection }}")
+                check = step(doc, "miri", "Check for a carried Miri pass (gitea)")
+                self.assertEqual(check["env"]["BAZEL_SELECTION"], "${{ needs.pick.outputs.selection }}")
+                self.assertTrue(check["run"].endswith(" --check-carried"))
+                self.assertEqual(run["if"], "steps.carried.outputs.skip != 'true'")
             self.assertIn('runpy.run_path("scripts/ci/run_miri_shard.py"', run["run"])
             self.assertNotIn("${{", run["run"])
             self.assertNotIn("artifact", json.dumps(miri))

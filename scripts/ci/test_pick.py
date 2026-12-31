@@ -113,6 +113,25 @@ class PickTests(unittest.TestCase):
         self.assertEqual(merged_checks(checks, proof), {"linux-tests/foo:test": BASE})
         self.assertEqual(exact_tree_evidence(logs + logs), {})
 
+    def test_exact_tree_reuses_executed_miri_but_not_a_skipped_step(self):
+        groups = {name: {"job": name, "step": STEP} for name in ("miri/run", "miri/carried")}
+        jobs = {"miri/run": job("success"), "miri/carried": job("success", "skipped")}
+        logs = (
+            "rustee-bazel-evidence-v1 ,\n"
+            f'rustee-bazel-digests-v1 {{"miri/run":"{KEY}","miri/carried":"{KEY}"}}\n'
+        )
+        self.assertEqual(exact_tree_evidence(logs, jobs, groups), {"miri/run": KEY})
+
+    def test_clippy_counts_only_aspect_completions(self):
+        events = (
+            '{"id":{"targetCompleted":{"label":"//foo:unrun"}},"completed":{"success":true}}',
+            '{"id":{"targetCompleted":{"label":"//foo:pass","aspect":"@@rules_rust+//rust/private:clippy.bzl%rust_clippy_aspect"}},"completed":{"success":true}}',
+            '{"id":{"targetCompleted":{"label":"//foo:failed","aspect":"@@rules_rust+//rust/private:clippy.bzl%rust_clippy_aspect"}},"completed":{}}',
+        )
+        self.assertEqual(target_results(events, "linux-clippy", "build"), {
+            "linux-clippy/foo:pass": "success", "linux-clippy/foo:failed": "failure",
+        })
+
     def test_bazel_test_evidence_requires_a_completed_test_summary(self):
         results = target_results((
             '{"id":{"targetCompleted":{"label":"//foo:unrun"}},"completed":{"success":true}}',
@@ -143,6 +162,12 @@ class AttestTests(unittest.TestCase):
 
     def test_reported_target_failure_revokes_only_its_digest(self):
         selection = {"selected": ["test", "lint"], "carried": {}}
+        self.assertEqual(list(records(
+            self.groups, {"bazel": job("failure")}, self.digests, selection, {}, {"test": "failure"},
+        )), [("test", "failure", f"key {KEY}")])
+
+    def test_failure_observed_during_fallback_revokes_a_carried_pass(self):
+        selection = {"selected": ["lint"], "carried": {"test": BASE}}
         self.assertEqual(list(records(
             self.groups, {"bazel": job("failure")}, self.digests, selection, {}, {"test": "failure"},
         )), [("test", "failure", f"key {KEY}")])

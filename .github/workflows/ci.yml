@@ -83,8 +83,34 @@ jobs:
               /usr/bin/python3 -I "$trusted/select_checks.py" --base "$base" --github-output "$GITHUB_OUTPUT"
             else
               /usr/bin/git show "$base:scripts/ci/affected.py" > "$trusted/affected.py"
-              /usr/bin/python3 -I "$trusted/affected.py" --root "$PWD" --base "$base" --merge-base \
-                --miri-shards scripts/ci/miri-shards.json --github-output "$GITHUB_OUTPUT"
+              /usr/bin/git show "$base:scripts/ci/miri-shards.json" > "$trusted/base-shards.json"
+              /usr/bin/python3 -I - "$trusted" scripts/ci/miri-shards.json "$GITHUB_OUTPUT" <<'PYTHON'
+          import json
+          import os
+          from pathlib import Path
+          import runpy
+          import sys
+
+          trusted, current_file, output = map(Path, sys.argv[1:])
+          legacy = runpy.run_path(str(trusted / "affected.py"))
+          current = json.loads(current_file.read_text())
+          base = json.loads((trusted / "base-shards.json").read_text())
+          problems = legacy["shard_problems"](current)
+          if problems:
+              raise ValueError("; ".join(problems))
+          current_by_name = {row["name"]: row for row in current}
+          selection = [(row, "current definition") for row in current]
+          for row in base:
+              name = row["name"]
+              if current_by_name.get(name) != row:
+                  retained = dict(row, name=name + legacy["BASE_DEFINITION_TAG"]) if name in current_by_name else row
+                  selection.append((retained, "base definition changed or was removed"))
+          graph = legacy["Graph"].load(os.getcwd())
+          results = legacy["outputs"](graph, set(graph.dirs), True, "selector migration", selection)
+          with output.open("a", encoding="utf-8") as stream:
+              for key, value in results.items():
+                  stream.write(f"{key}={value}\n")
+          PYTHON
             fi
           elif [ "$EVENT" = push ] && [ -n "$BEFORE" ] && [ "${BEFORE#0000}" = "$BEFORE" ]; then
             /usr/bin/python3 -I scripts/ci/select_checks.py --base "$BEFORE" --github-output "$GITHUB_OUTPUT"

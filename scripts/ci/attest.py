@@ -15,7 +15,9 @@ from pick import (
 
 def outcomes(selected, groups, jobs, digests, reported):
     results = {}
-    for name in selected:
+    selected = set(selected)
+    observed_failures = {name for name, result in reported.items() if result == "failure"}
+    for name in sorted(selected | observed_failures):
         if name not in groups or name not in digests:
             continue
         job, step = group_step(groups[name])
@@ -26,7 +28,7 @@ def outcomes(selected, groups, jobs, digests, reported):
             result = reported.get(name)
         else:
             continue
-        if result == "success":
+        if result == "success" and name in selected:
             results[name] = "success"
         elif result in FAILURES:
             results[name] = "failure"
@@ -41,7 +43,7 @@ def records(groups, jobs, digests, selection, standing, reported=None):
 
     selected = set(selected)
     for name, base in (selection["carried"] | selection.get("merged", {})).items():
-        if name in selected or name not in digests or standing.get(name) in FAILURES:
+        if name in selected or name in fresh or name not in digests or standing.get(name) in FAILURES:
             continue
         if isinstance(base, str) and SHA.fullmatch(base):
             yield name, "success", f"carried from {base[:8]}; key {digests[name]}"
@@ -83,7 +85,7 @@ def main():
             if SHA.fullmatch(args.before):
                 verified = merged_checks(
                     {name: digests[name] for name in selection["merged"] if name in digests},
-                    clean_merge(api, args.sha, args.before),
+                    clean_merge(api, args.sha, args.before, args.groups),
                 )
             selection = selection | {"merged": verified}
         report = target_evidence(",".join(os.environ.get(name, "") for name in ("BAZEL_EVIDENCE", "RELEASE_EVIDENCE")))
