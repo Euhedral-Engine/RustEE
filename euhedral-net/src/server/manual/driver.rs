@@ -177,7 +177,7 @@ impl LatticeTerminal for DriverReceiver {
 impl LatticeReceiver for DriverReceiver {
     fn push(&self, frame: FrameBox) {
         if let Some(driver) = self.0.upgrade() {
-            if let Err(frame) = driver.ready.offer(frame) {
+            if let Err(frame) = driver.ready.offer_with_discard_handoff(frame) {
                 give_up(frame, None, DeadLetterReason::SourceDropped);
             }
             driver.discard_relay();

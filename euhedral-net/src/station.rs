@@ -150,6 +150,13 @@ impl ReadyQueue {
         Ok(())
     }
 
+    /// Publishes a frame before the caller checks whether hard-close disposal has begun.
+    pub(crate) fn offer_with_discard_handoff(&self, frame: FrameBox) -> Result<(), FrameBox> {
+        self.offer(frame)?;
+        self.discard_pending.swap(true, Ordering::SeqCst);
+        Ok(())
+    }
+
     /// Returns `true` when at least one ready frame is peeked or queued.
     #[inline]
     pub fn has_ready(&self) -> bool {

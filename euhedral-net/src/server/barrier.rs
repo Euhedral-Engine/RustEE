@@ -94,7 +94,7 @@ impl StopBarrier {
             self.finish_late_callback(frame);
             return;
         }
-        if let Err(frame) = queue.offer(frame) {
+        if let Err(frame) = queue.offer_with_discard_handoff(frame) {
             self.callbacks.leave(1);
             self.finish_late_callback(frame);
         }
