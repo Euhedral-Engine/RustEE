@@ -33,7 +33,8 @@ use std::time::Instant;
 
 use euhedral_core::frames::{Frame, FrameBox, FrameError, FrameHeader, TypedFrame};
 use euhedral_core::generics::{
-    DownstreamSlot, FastReceiverRef, FrameSink, KeySlot, LatticeReceiver, LatticeSource, SourceCell,
+    DownstreamSlot, FastReceiverRef, FrameSink, KeySlot, LatticeReceiver, LatticeSource,
+    SourceCell, SourceGuard,
 };
 use euhedral_data_structures::atomics::{ClosableCount, Leaving};
 use euhedral_data_structures::queues::{
@@ -85,6 +86,7 @@ pub struct ReadyQueue {
     tx: Producer<FrameBox, Multi, PointerSlot<FrameBox>>,
     frames: SourceCell<ReadyFrames>,
     has_peeked: AtomicBool,
+    discard_pending: AtomicBool,
     /// Offers entered and frames queued; closed once `finish` drains empty or `complete` runs.
     entries: ClosableCount,
     /// Set by `finish` or `complete`: refuses new offers and completes downstream once empty.
@@ -124,6 +126,7 @@ impl ReadyQueue {
                 peeked: None,
             }),
             has_peeked: AtomicBool::new(false),
+            discard_pending: AtomicBool::new(false),
             entries: ClosableCount::new(),
             finishing: AtomicBool::new(false),
         }
@@ -168,6 +171,38 @@ impl ReadyQueue {
     pub fn close_now(&self) {
         self.finishing.store(true, Ordering::Release);
         self.entries.close();
+    }
+
+    /// Releases queued frames after `close_now`. A producer that entered before close and a
+    /// consumer that overlapped close also call this after publishing or releasing their claim.
+    pub(crate) fn discard_items(&self, consumer: &mut dyn FnMut(FrameBox)) {
+        self.discard_pending.store(true, Ordering::SeqCst);
+        loop {
+            let Some(mut ready) = self.frames.try_enter() else {
+                return;
+            };
+            self.discard_pending.store(false, Ordering::SeqCst);
+            let removed = Leaving::new(&self.entries);
+            if let Some(frame) = ready.peeked.take() {
+                self.has_peeked.store(false, Ordering::Release);
+                removed.add(1);
+                consumer(frame);
+            }
+            while let Some(frame) = ready.rx.poll() {
+                removed.add(1);
+                consumer(frame);
+            }
+            removed.leave_now();
+            if !self.release_discard_claim(ready) {
+                return;
+            }
+        }
+    }
+
+    fn release_discard_claim(&self, ready: SourceGuard<'_, ReadyFrames>) -> bool {
+        ready.release_seq_cst();
+        // A publisher may have found the consumer still held after the last poll.
+        self.discard_pending.load(Ordering::SeqCst)
     }
 
     /// Closes `entries` once `finishing` is set and no ready frame is peeked, queued, or mid-offer.

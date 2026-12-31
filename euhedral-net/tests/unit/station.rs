@@ -679,3 +679,23 @@ impl<T: Drive> Station<T> {
         self.inbox.enter().events.poll()
     }
 }
+
+#[test]
+fn closing_a_ready_queue_disposes_a_frame_published_after_the_last_poll() {
+    let queue = ReadyQueue::new();
+    assert!(queue.entries.enter());
+    queue.close_now();
+
+    let mut closer = queue.frames.enter();
+    assert!(closer.rx.poll().is_none());
+    assert!(queue.tx.offer(ordered_frame(7)).is_ok());
+    queue.discard_items(&mut |_| panic!("publisher cannot claim the closer's consumer"));
+
+    let mut discarded = Vec::new();
+    if queue.release_discard_claim(closer) {
+        queue.discard_items(&mut |frame| discarded.push(frame.header().id_hash()));
+    }
+
+    assert_eq!(discarded, [7]);
+    assert_eq!(queue.entries.count(), 0);
+}

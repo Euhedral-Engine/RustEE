@@ -102,16 +102,12 @@ impl ServerDriver {
     fn close_relay(&self) {
         self.discarding.store(true, Ordering::SeqCst);
         self.ready.close_now();
-        self.discard_relay();
     }
 
     fn discard_relay(&self) {
         if self.discarding.load(Ordering::SeqCst) {
-            self.ready.pull_items(
-                &mut |frame| give_up(frame, None, DeadLetterReason::SourceDropped),
-                &mut |_| false,
-                u64::MAX,
-            );
+            self.ready
+                .discard_items(&mut |frame| give_up(frame, None, DeadLetterReason::SourceDropped));
         }
     }
 
@@ -243,10 +239,21 @@ impl LatticeSource for AttachedDriver {
     }
 
     fn complete(&self) {
-        if self.state.swap(COMPLETE, Ordering::AcqRel) == ATTACHED {
-            self.barrier.complete();
-            self.driver.close_relay();
-            self.driver.io.complete();
+        let closing =
+            self.state
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |state| match state {
+                    REGISTERING | ATTACHED => Some(COMPLETE),
+                    _ => None,
+                });
+        match closing {
+            Ok(ATTACHED) => {
+                self.driver.close_relay();
+                self.barrier.complete();
+                self.driver.discard_relay();
+                self.driver.io.complete();
+            }
+            Ok(REGISTERING) => {}
+            _ => return,
         }
         self.downstream.complete_and_fire();
     }

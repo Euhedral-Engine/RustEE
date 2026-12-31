@@ -122,10 +122,8 @@ impl StopBarrier {
             removed.add(1);
             give_up(frame, None, DeadLetterReason::SourceDropped);
         };
-        self.intake_waiters
-            .pull_items(&mut discard, &mut |_| false, u64::MAX);
-        self.waiters
-            .pull_items(&mut discard, &mut |_| false, u64::MAX);
+        self.intake_waiters.discard_items(&mut discard);
+        self.waiters.discard_items(&mut discard);
     }
 
     #[inline]
@@ -291,7 +289,9 @@ impl LatticeSource for StopBarrier {
     }
 
     fn complete(&self) {
-        self.stop_mode.store(HARD_CLOSED, Ordering::SeqCst);
+        if self.stop_mode.swap(HARD_CLOSED, Ordering::SeqCst) == HARD_CLOSED {
+            return;
+        }
         self.forced_closed.store(true, Ordering::Release);
         self.intake_closed.store(true, Ordering::Release);
         self.callbacks.close();
