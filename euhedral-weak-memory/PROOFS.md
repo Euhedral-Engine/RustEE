@@ -24,6 +24,32 @@ rules themselves need manual review.
   pair. Both methods open only the cell's namespace and cannot unwind, so the caller
   can keep an invariant in another namespace open during either call.
 
+## Standard Boolean atomics
+
+The [Boolean interface](src/atomic_weak/std_bool.rs) uses the standard
+`AtomicBool` in native builds. In proof builds its type is `PAtomicWeakBool`.
+Verus checks the three operations against the existing Boolean history rules.
+
+- `new_bool` starts a fresh location with a single write of the supplied value.
+  It returns the history permission, initial view and timestamp in the proof.
+- `load_bool` with `Acquire` borrows the matching history permission. Its
+  receipt identifies the observed timestamp and message view. The resulting
+  thread view includes both the previous view and the observed message.
+- `store_bool` with `Release` needs mutable access to that permission. It
+  records the value in the same history at a fresh timestamp and publishes
+  the resulting thread view.
+
+Each receipt records the exact ordering. To connect a read to a particular
+write, match the location and timestamp in the same history. Equal Boolean
+values alone do not identify a write.
+
+The correspondence between builds requires manual review. The source
+audit pins the type aliases, arguments and calls for both builds. A shared
+reference gives no history permission. A proof using an existing atomic must
+supply its matching permission and account for every write, including writes
+through other references. The interface gives no guarantee about untracked
+writes or when another thread will observe a change.
+
 ## What needs manual review
 
 **Atomic operations.** The [atomic specifications](src/atomic_weak.rs) define what each

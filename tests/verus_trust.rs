@@ -37,6 +37,8 @@ mod rules;
 mod sha256;
 #[path = "verus_trust/sink_dispatch.rs"]
 mod sink_dispatch;
+#[path = "verus_trust/std_bool.rs"]
+mod std_bool;
 #[path = "verus_trust/tokens.rs"]
 mod tokens;
 #[path = "verus_trust/workspace.rs"]
