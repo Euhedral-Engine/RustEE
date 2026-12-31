@@ -8,7 +8,7 @@ pub(super) use handoff::SocketHandoff;
 
 use std::fmt;
 use std::net::TcpListener;
-#[cfg(any(unix, feature = "http3"))]
+#[cfg(unix)]
 use std::net::UdpSocket;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
