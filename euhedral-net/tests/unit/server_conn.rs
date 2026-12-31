@@ -3261,9 +3261,11 @@ fn detach_before_first_request(rig: &Rig, policy: StopPolicy) -> (TcpStream, Arc
     let mut state = rig.source.state.enter();
     assert!(rig.source.on_accept_socket(&mut state, accepted.into()));
     let sockets = Arc::new(SocketHandoff::default());
-    assert!(rig.barrier.begin_detach(&sockets));
+    assert!(
+        rig.barrier
+            .begin_detach(&sockets, policy, state.clock.now())
+    );
     rig.barrier.release_start_sentinel();
-    rig.source.on_drain_or_stop(&mut state, policy);
 
     (client, sockets)
 }
@@ -3274,6 +3276,8 @@ fn detach_refuses_the_first_request_at_the_drain_deadline() {
     let mut rig = Rig::with_io(Arc::downgrade(&io));
     let policy = StopPolicy::default();
     let (_client, _sockets) = detach_before_first_request(&rig, policy);
+    rig.source
+        .on_drain_or_stop(&mut rig.source.state.enter(), policy);
     assert!(!rig.barrier.is_intake_closed());
     rig.clock.advance_by(policy.drain_limit.unwrap());
     post_request(&rig.source);
@@ -3326,4 +3330,29 @@ fn detach_limits_coalesced_http2_streams_to_the_first_request() {
     };
     assert!(h2.is_goaway_finalized());
     assert_eq!(h2.last_peer_stream_id(), first);
+}
+
+#[test]
+fn detach_limits_the_first_request_before_the_listener_forwards_stop() {
+    let io = AsyncIo::unattached(AsyncIoOptions::default()).unwrap();
+    let rig = Rig::with_io(Arc::downgrade(&io));
+    let (_client, _sockets) = detach_before_first_request(&rig, StopPolicy::default());
+    let mut state = rig.source.state.enter();
+    rig.source
+        .feed_plaintext(&mut state, Piece::from(REQUEST.repeat(2)));
+    assert_eq!(state.counters.requests(), 1);
+    assert!(rig.barrier.is_intake_closed());
+}
+
+#[test]
+fn an_idle_connection_enforces_detach_before_the_listener_forwards_stop() {
+    let io = AsyncIo::unattached(AsyncIoOptions::default()).unwrap();
+    let mut rig = Rig::with_io(Arc::downgrade(&io));
+    let policy = StopPolicy::default();
+    let (_client, sockets) = detach_before_first_request(&rig, policy);
+    drop(sockets);
+    rig.clock.advance_by(policy.drain_limit.unwrap());
+    run_visit_and_ready_frames(&mut rig);
+    assert!(rig.barrier.is_intake_closed());
+    assert!(rig.source.is_complete());
 }

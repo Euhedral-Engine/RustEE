@@ -366,6 +366,7 @@ impl EuhedralHttpServer {
                 tcp_addr,
                 udp_addr,
                 counters,
+                clock,
                 default_stop_policy,
                 barrier,
                 control,

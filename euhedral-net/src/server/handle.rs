@@ -8,12 +8,14 @@ use super::{HttpServerCounters, HttpServerDetach, SocketHandoff, StopBarrier, St
 use crate::tls::TlsServerConfig;
 use euhedral_core::frames::FrameBox;
 use euhedral_core::generics::LatticeSource;
+use euhedral_graph::clock::Clock;
 use std::sync::Arc;
 use std::{fmt, io, net::SocketAddr, time::Duration};
 
 pub(super) struct HandleInner {
     pub(super) tcp_addr: Option<SocketAddr>,
     pub(super) udp_addr: Option<SocketAddr>,
+    pub(super) clock: Clock,
     pub(super) counters: Arc<HttpServerCounters>,
     pub(super) default_stop_policy: StopPolicy,
     pub(super) barrier: Arc<StopBarrier>,
@@ -136,7 +138,11 @@ impl HttpServerHandle {
             ));
         }
         let sockets = Arc::new(SocketHandoff::default());
-        if !self.inner.barrier.begin_detach(&sockets) {
+        if !self
+            .inner
+            .barrier
+            .begin_detach(&sockets, policy, self.inner.clock.now())
+        {
             return Err(io::Error::new(
                 io::ErrorKind::AlreadyExists,
                 "HTTP server shutdown has started",

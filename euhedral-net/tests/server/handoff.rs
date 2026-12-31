@@ -658,7 +658,10 @@ fn detach_admitted_client(server: &mut ManualHttpServer, policy: StopPolicy) -> 
 
 #[test]
 fn detach_serves_the_first_request_and_closes_before_the_next() {
-    let (mut server, mut client) = admitted_client(HttpServerConfig::default(), Clock::wall());
+    let (mut server, mut client) = admitted_client(
+        HttpServerConfig::default(),
+        Clock::stepped(StepClock::new()),
+    );
     let handle = server.handle().clone();
     let mut completion = detach_admitted_client(&mut server, StopPolicy::default());
     assert!(completion.try_take().is_none());
@@ -816,7 +819,7 @@ fn detach_allows_tls_negotiation_and_the_first_http2_response() {
         )),
         ..HttpServerConfig::default()
     };
-    let (mut server, client) = admitted_client(cfg, Clock::wall());
+    let (mut server, client) = admitted_client(cfg, Clock::stepped(StepClock::new()));
     let mut completion = detach_admitted_client(
         &mut server,
         StopPolicy {
@@ -850,4 +853,29 @@ fn detach_allows_tls_negotiation_and_the_first_http2_response() {
     }
     assert!(handle.is_intake_closed());
     lattice.close().wait();
+}
+
+#[test]
+fn detach_counts_time_before_the_first_drive_against_the_drain_limit() {
+    let clock = StepClock::new();
+    let (mut server, _client) =
+        admitted_client(HttpServerConfig::default(), Clock::stepped(clock.clone()));
+    let handle = server.handle().clone();
+    let limit = Duration::from_secs(1);
+    let mut completion = handle
+        .detach(StopPolicy {
+            drain_limit: Some(limit),
+            ..StopPolicy::default()
+        })
+        .unwrap();
+    clock.advance_by(limit);
+    server.drive(NonZeroU64::MAX);
+    server.drive(NonZeroU64::MAX);
+    assert!(handle.is_intake_closed());
+    drive_http_until(
+        &mut server,
+        "idle client received a fresh drain interval",
+        || completion.try_take(),
+    );
+    assert_eq!(handle.counters().active_tcp_connections(), 0);
 }

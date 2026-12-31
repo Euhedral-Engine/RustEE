@@ -1,4 +1,4 @@
-use super::super::{HttpServerDetach, SocketHandoff, StopBarrier};
+use super::super::{HttpServerDetach, SocketHandoff, StopBarrier, StopPolicy};
 use euhedral_core::frames::{Failure, Frame, FrameBox, FrameError, FrameHeader};
 use euhedral_core::generics::{LatticeReceiver, LatticeSource, LatticeTerminal, SourceCell};
 use euhedral_data_structures::queues::MpscQueue;
@@ -6,7 +6,7 @@ use euhedral_io::{AsyncIo, AsyncIoOptions};
 use std::net::TcpListener;
 use std::sync::Weak;
 use std::sync::atomic::{AtomicBool, AtomicUsize};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::station::timeout_tests::Capture;
 
@@ -224,7 +224,7 @@ fn reclaiming_a_legacy_listener_waits_for_downstream_retirement() {
         let (client, _) = listener.accept().unwrap();
         sockets.save_accepted_tcp(client);
         sockets.save_tcp(listener);
-        assert!(barrier.begin_detach(&sockets));
+        assert!(barrier.begin_detach(&sockets, StopPolicy::default(), Instant::now()));
 
         let observer = Arc::new(RetirementObserver {
             completion: SourceCell::new(Some(HttpServerDetach {

@@ -592,6 +592,7 @@ impl<H: HttpService> TcpConnSource<H> {
         // A visit takes the events queued when it starts and the timeouts due by then, so a
         // stream of posts cannot hold a timeout back.
         let started = state.clock.now();
+        self.observe_detach(&mut state);
         // An expired first-request window must close before a queued read can open a stream.
         if state.draining_first_request() {
             self.fire_timeouts(&mut state, started);
@@ -753,7 +754,18 @@ impl<H: HttpService> TcpConnSource<H> {
             #[cfg(feature = "http2")]
             h2_events_scratch: Vec::with_capacity(8),
         });
+        self.observe_detach(state);
         true
+    }
+
+    // A listener still reaping its accept may not have forwarded the stop yet.
+    fn observe_detach(&self, state: &mut TcpConnState<H>) {
+        if state.stop_policy.is_none()
+            && state.conn.is_some()
+            && let Some((policy, _)) = self.stop.detach_policy()
+        {
+            self.on_drain_or_stop(state, policy);
+        }
     }
 
     pub(crate) fn on_drain_or_stop(&self, state: &mut TcpConnState<H>, policy: StopPolicy) {
@@ -766,7 +778,8 @@ impl<H: HttpService> TcpConnSource<H> {
         state.stop_policy = Some(policy);
         let now = state.clock.now();
 
-        if self.stop.detaching()
+        let detach = self.stop.detach_policy();
+        if detach.is_some()
             && policy.drain_limit != Some(Duration::ZERO)
             && state.first_request == FirstRequest::Pending
             && state
@@ -787,8 +800,10 @@ impl<H: HttpService> TcpConnSource<H> {
                     self.stop.stop_started(),
                     "a timeout was armed before a stop began"
                 );
-                state.drain_limit = now
+                let started = detach.map_or(now, |(_, started)| started);
+                state.drain_limit = started
                     .checked_add(limit)
+                    .filter(|&at| at > now)
                     .and_then(|at| state.timeouts.arm_reserved(at, ConnTimer::DrainLimit).ok())
                     .map(|timer| timer.generation);
                 if state.drain_limit.is_none() {
@@ -1150,6 +1165,7 @@ impl<H: HttpService> TcpConnSource<H> {
 
     #[cfg_attr(not(feature = "http2"), allow(unused_mut))]
     pub(crate) fn feed_plaintext(&self, state: &mut TcpConnState<H>, mut piece: Piece) {
+        self.observe_detach(state);
         if piece.is_empty()
             || state
                 .conn
@@ -1505,13 +1521,14 @@ impl<H: HttpService> TcpConnSource<H> {
             && self.outbound_tx.is_empty()
     }
 
-    /// Whether a timeout is due. The caller holds the key, so no `pump` is inside the state.
-    fn deadline_passed(&self) -> bool {
+    /// The caller holds the key, so no `pump` is inside the state.
+    fn stop_visit_due(&self) -> bool {
         let state = self.state.enter();
-        state
-            .timeouts
-            .next_deadline()
-            .is_some_and(|at| at <= state.clock.now())
+        (state.stop_policy.is_none() && state.conn.is_some() && self.stop.detaching())
+            || state
+                .timeouts
+                .next_deadline()
+                .is_some_and(|at| at <= state.clock.now())
     }
 }
 
@@ -1564,7 +1581,7 @@ impl<H: HttpService> LatticeSource for TcpConnSource<H> {
             }
             return;
         }
-        if self.idle() && !self.deadline_passed() {
+        if self.idle() && !self.stop_visit_due() {
             self.key.home(key);
             return;
         }
