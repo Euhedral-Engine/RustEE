@@ -65,8 +65,10 @@ refuses the detached sockets or a pre-bound listener, it returns them with the
 error. If `is_failed()` becomes true, detach has failed and no sockets can be
 taken. On Windows, start with a dedicated server I/O engine to use detach.
 
-After the server retires, late stop and intake-closed callbacks run
-synchronously on the registering thread.
+Detach retires the server's lattice sources while earlier handles remain safe
+to use. Close the lattice after the stop or detach completes. After orderly
+retirement, late stop and intake-closed callbacks run synchronously on the
+registering thread.
 
 [Caller-driven startup example](../../../euhedral-net/README.md#caller-driven-serving-and-socket-handoff)
 

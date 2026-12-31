@@ -58,6 +58,55 @@ fn assert_handoff_response(client: &mut TcpStream) {
 }
 
 #[test]
+fn attach_then_detach_retires_its_sources_before_the_lattice_closes() {
+    let lattice = start_lattice();
+    let before_attach = lattice.registry().upstream_handle_count();
+    let server = EuhedralHttpServer::serve_manual(
+        tcp_config(loopback_ephemeral()),
+        AsyncIoOptions::default(),
+        Clock::wall(),
+        TestService::new(),
+    )
+    .unwrap();
+    let handle = server.attach(&lattice).unwrap();
+    let kept_handle = handle.clone();
+    let addr = kept_handle.tcp_addr().unwrap();
+    assert_eq!(
+        lattice.registry().upstream_handle_count(),
+        before_attach + 1
+    );
+
+    let mut completion = handle.detach(StopPolicy::immediate()).unwrap();
+    let deadline = Instant::now() + PATIENCE;
+    let sockets = loop {
+        if let Some(sockets) = completion.try_take() {
+            break sockets;
+        }
+        assert!(
+            !completion.is_failed(),
+            "the live lattice interrupted detach"
+        );
+        assert!(
+            Instant::now() < deadline,
+            "detach did not retire its sources"
+        );
+        std::thread::yield_now();
+    };
+
+    assert!(kept_handle.is_intake_closed());
+    assert_eq!(lattice.registry().upstream_handle_count(), before_attach);
+    let restarted = EuhedralHttpServer::serve_manual_with_sockets(
+        HttpServerConfig::default(),
+        sockets,
+        Clock::wall(),
+        TestService::new(),
+    )
+    .unwrap();
+    assert_eq!(restarted.handle().tcp_addr(), Some(addr));
+    lattice.close().wait();
+}
+
+#[test]
 fn live_manual_connections_survive_attach_refusal_and_lattice_handoff() {
     let listener = TcpListener::bind(loopback_ephemeral()).unwrap();
     let addr = listener.local_addr().unwrap();
