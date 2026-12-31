@@ -2,7 +2,7 @@
 
 use euhedral_core::{generics::AbstractExecutor, impls::DefaultExecutor};
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
@@ -10,6 +10,7 @@ use euhedral_core::frames::{Failure, FrameBox};
 use euhedral_core::generics::{
     DownstreamSlot, LatticeReceiver, LatticeSource, LatticeTerminal, SourceCell,
 };
+use euhedral_core::ingest::{DeadLetterReason, give_up};
 use euhedral_data_structures::queues::{Consumer, MpscQueue, Multi, Producer, Single};
 use euhedral_data_structures::sync::Callback;
 use euhedral_io::AsyncIo;
@@ -31,6 +32,7 @@ pub(in crate::server) struct ServerDriver {
     register: Producer<Source, Multi>,
     sources: SourceCell<Sources>,
     ready: ReadyQueue,
+    discarding: AtomicBool,
 }
 
 impl ServerDriver {
@@ -44,6 +46,7 @@ impl ServerDriver {
                 live: VecDeque::from([None]),
             }),
             ready: ReadyQueue::new(),
+            discarding: AtomicBool::new(false),
         });
         driver
             .io
@@ -96,8 +99,47 @@ impl ServerDriver {
         barrier.driver_retired.store(true, Ordering::Release);
     }
 
+    fn close_relay(&self) {
+        self.discarding.store(true, Ordering::SeqCst);
+        self.ready.close_now();
+        self.discard_relay();
+    }
+
+    fn discard_relay(&self) {
+        if self.discarding.load(Ordering::SeqCst) {
+            self.ready.pull_items(
+                &mut |frame| give_up(frame, None, DeadLetterReason::SourceDropped),
+                &mut |_| false,
+                u64::MAX,
+            );
+        }
+    }
+
+    fn pull_ready(
+        &self,
+        consumer: &mut dyn FnMut(FrameBox),
+        stop: &mut dyn FnMut(&FrameBox) -> bool,
+        demand: u64,
+    ) -> u64 {
+        let mut delivered = 0;
+        self.ready.pull_items(
+            &mut |frame| {
+                if self.discarding.load(Ordering::SeqCst) {
+                    give_up(frame, None, DeadLetterReason::SourceDropped);
+                } else {
+                    consumer(frame);
+                    delivered += 1;
+                }
+            },
+            &mut |frame| !self.discarding.load(Ordering::SeqCst) && stop(frame),
+            demand,
+        );
+        self.discard_relay();
+        delivered
+    }
+
     pub(super) fn visit(&self, budget: u64, emit: &mut dyn FnMut(FrameBox)) -> u64 {
-        let mut count = self.ready.pull_items(emit, &mut |_| false, budget);
+        let mut count = self.pull_ready(emit, &mut |_| false, budget);
         let Some(mut sources) = self.sources.try_enter() else {
             return count;
         };
@@ -124,7 +166,7 @@ impl ServerDriver {
                     sources.live.push_back(None);
                 }
             }
-            count += self.ready.pull_items(emit, &mut |_| false, budget - count);
+            count += self.pull_ready(emit, &mut |_| false, budget - count);
         }
         count
     }
@@ -139,7 +181,12 @@ impl LatticeTerminal for DriverReceiver {
 impl LatticeReceiver for DriverReceiver {
     fn push(&self, frame: FrameBox) {
         if let Some(driver) = self.0.upgrade() {
-            let _ = driver.ready.offer(frame);
+            if let Err(frame) = driver.ready.offer(frame) {
+                give_up(frame, None, DeadLetterReason::SourceDropped);
+            }
+            driver.discard_relay();
+        } else {
+            give_up(frame, None, DeadLetterReason::SourceDropped);
         }
     }
 
@@ -174,7 +221,7 @@ impl LatticeSource for AttachedDriver {
         if self.state.load(Ordering::Acquire) != ATTACHED {
             return 0;
         }
-        self.driver.ready.pull_items(consumer, stop, demand)
+        self.driver.pull_ready(consumer, stop, demand)
     }
 
     fn request(&self, demand: u64) {
@@ -197,8 +244,9 @@ impl LatticeSource for AttachedDriver {
 
     fn complete(&self) {
         if self.state.swap(COMPLETE, Ordering::AcqRel) == ATTACHED {
-            self.driver.io.complete();
             self.barrier.complete();
+            self.driver.close_relay();
+            self.driver.io.complete();
         }
         self.downstream.complete_and_fire();
     }

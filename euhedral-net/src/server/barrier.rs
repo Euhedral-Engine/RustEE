@@ -5,7 +5,8 @@ use crate::station::ReadyQueue;
 use euhedral_core::frames::FrameBox;
 use euhedral_core::generics::{AbstractExecutor, DownstreamSlot, LatticeReceiver, LatticeSource};
 use euhedral_core::impls::DefaultExecutor;
-use euhedral_data_structures::atomics::ClosableCount;
+use euhedral_core::ingest::{DeadLetterReason, give_up};
+use euhedral_data_structures::atomics::{ClosableCount, Leaving};
 use euhedral_data_structures::sync::Callback;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
@@ -13,6 +14,7 @@ use std::sync::{Arc, OnceLock, Weak};
 const RUNNING: u8 = 0;
 const STOPPING: u8 = 1;
 const DETACHING: u8 = 2;
+const HARD_CLOSED: u8 = 3;
 
 /// Lightweight shutdown and intake-closed barrier attached as a `LatticeSource` once per server.
 ///
@@ -89,13 +91,41 @@ impl StopBarrier {
 
     fn register(&self, queue: &ReadyQueue, frame: FrameBox) {
         if !self.callbacks.enter() {
-            DefaultExecutor::new().run(frame);
+            self.finish_late_callback(frame);
             return;
         }
         if let Err(frame) = queue.offer(frame) {
             self.callbacks.leave(1);
+            self.finish_late_callback(frame);
+        }
+        self.discard_closed_callbacks();
+    }
+
+    fn finish_late_callback(&self, frame: FrameBox) {
+        if self.is_hard_closed() {
+            give_up(frame, None, DeadLetterReason::SourceDropped);
+        } else {
             DefaultExecutor::new().run(frame);
         }
+    }
+
+    pub(super) fn is_hard_closed(&self) -> bool {
+        self.stop_mode.load(Ordering::SeqCst) == HARD_CLOSED
+    }
+
+    fn discard_closed_callbacks(&self) {
+        if !self.is_hard_closed() {
+            return;
+        }
+        let removed = Leaving::new(&self.callbacks);
+        let mut discard = |frame| {
+            removed.add(1);
+            give_up(frame, None, DeadLetterReason::SourceDropped);
+        };
+        self.intake_waiters
+            .pull_items(&mut discard, &mut |_| false, u64::MAX);
+        self.waiters
+            .pull_items(&mut discard, &mut |_| false, u64::MAX);
     }
 
     #[inline]
@@ -211,16 +241,32 @@ impl StopBarrier {
         {
             return 0;
         }
-        let mut count = self.intake_waiters.pull_items(consumer, stop, demand);
+        let removed = Leaving::new(&self.callbacks);
+        let mut delivered = 0;
+        let mut deliver = |frame| {
+            removed.add(1);
+            if self.is_hard_closed() {
+                give_up(frame, None, DeadLetterReason::SourceDropped);
+            } else {
+                consumer(frame);
+                delivered += 1;
+            }
+        };
+        let mut stop = |frame: &FrameBox| !self.is_hard_closed() && stop(frame);
+        let count = self
+            .intake_waiters
+            .pull_items(&mut deliver, &mut stop, demand);
         let remaining = demand.saturating_sub(count);
         if remaining > 0 && self.done.load(Ordering::Acquire) && !self.intake_waiters.has_ready() {
-            count += self.waiters.pull_items(consumer, stop, remaining);
+            self.waiters.pull_items(&mut deliver, &mut stop, remaining);
         }
-        self.callbacks.leave(count);
+        removed.leave_now();
+        // A closer may have found either consumer claim held by this visit.
+        self.discard_closed_callbacks();
         if !self.dedicated && self.closing.load(Ordering::SeqCst) {
             self.try_complete();
         }
-        count
+        delivered
     }
 }
 
@@ -245,10 +291,16 @@ impl LatticeSource for StopBarrier {
     }
 
     fn complete(&self) {
+        self.stop_mode.store(HARD_CLOSED, Ordering::SeqCst);
         self.forced_closed.store(true, Ordering::Release);
+        self.intake_closed.store(true, Ordering::Release);
         self.callbacks.close();
         self.intake_waiters.close_now();
         self.waiters.close_now();
+        if let Some(sockets) = self.sockets.get().and_then(Weak::upgrade) {
+            sockets.discard();
+        }
+        self.discard_closed_callbacks();
         self.downstream.complete_and_fire();
     }
 

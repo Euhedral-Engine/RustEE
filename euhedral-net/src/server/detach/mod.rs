@@ -49,7 +49,11 @@ impl HttpServerDetach {
 
     /// Takes the reclaimed sockets once the former server has drained and stopped driving them.
     pub fn try_take(&mut self) -> Option<HttpServerSockets> {
-        if !self.barrier.is_complete() || !self.driver_finished() || self.is_failed() {
+        if !self.barrier.is_complete()
+            || !self.driver_finished()
+            || self.is_failed()
+            || !self.sockets.claim_sockets()
+        {
             return None;
         }
         let tcp = self.sockets.tcp.enter().take();

@@ -80,7 +80,8 @@ impl HttpServerHandle {
     /// Delivered before `stopped` while in-flight requests and streams continue draining.
     /// May be called before or after `stop` / `stop_with` / `stop_now`; if intake is already
     /// closed, `intake_closed` is delivered on the next drive. After a completed detach, it
-    /// executes on the registering thread. Idempotent and thread safe.
+    /// executes on the registering thread. A hard lattice close releases pending and subsequent
+    /// callback frames without running them. Idempotent and thread safe.
     pub fn on_intake_closed(&self, intake_closed: FrameBox) {
         self.inner.barrier.register_intake_waiter(intake_closed);
     }
@@ -101,13 +102,15 @@ impl HttpServerHandle {
     /// Stops the server using an explicit `policy` override and delivers `stopped` once drained.
     /// Idempotent (`ES-6`); calling with `drain_limit = Some(Duration::ZERO)` escalates any
     /// already-running graceful drain immediately. After a completed detach, `stopped`
-    /// executes on the registering thread.
+    /// executes on the registering thread. A hard lattice close releases pending and subsequent
+    /// callback frames without running them.
     pub fn stop_with(&self, policy: StopPolicy, stopped: FrameBox) {
         self.inner.barrier.register_waiter(stopped);
         if self.inner.barrier.begin_stop() {
             self.inner.control.initiate_stop(policy);
             self.inner.barrier.release_start_sentinel();
-        } else if policy.drain_limit == Some(Duration::ZERO) {
+        } else if !self.inner.barrier.is_hard_closed() && policy.drain_limit == Some(Duration::ZERO)
+        {
             self.inner.control.escalate_now();
         }
     }
