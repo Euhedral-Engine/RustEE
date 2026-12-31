@@ -589,6 +589,7 @@ enum HandshakeState {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum GoAwayPhase {
     None,
+    AfterNextRequest,
     Phase1PingSent { ping_opaque: [u8; 8] },
     Phase2FinalSent { last_stream_id: u32 },
 }
@@ -1066,6 +1067,13 @@ impl H2Conn {
         self.goaway_phase = GoAwayPhase::Phase1PingSent {
             ping_opaque: GRACEFUL_SHUTDOWN_PING_OPAQUE,
         };
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android", windows))]
+    pub(crate) fn shutdown_after_next_request(&mut self) {
+        if self.goaway_phase == GoAwayPhase::None {
+            self.goaway_phase = GoAwayPhase::AfterNextRequest;
+        }
     }
 
     /// Completes Phase 2 of graceful `GOAWAY` shutdown (for example when `goaway_rtt_grace`
@@ -2206,6 +2214,10 @@ impl H2Conn {
             .insert(stream_id, slot)
             .expect("capacity checked above");
 
+        // Freeze the boundary before another HEADERS frame in this same feed.
+        if self.goaway_phase == GoAwayPhase::AfterNextRequest {
+            self.finalize_graceful_shutdown();
+        }
         events.push(H2Event::RequestHeaders {
             stream_id,
             head: validated.head,

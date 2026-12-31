@@ -621,8 +621,7 @@ impl<H: HttpService> TcpConnSource<H> {
             Ok(KtlsRecordAction::NewSessionTicket) => {}
             Ok(KtlsRecordAction::RetireOnKeyUpdate) => {
                 if let Some(conn) = state.conn.as_mut() {
-                    conn.h1_pipeline_stopped = true;
-                    conn.h1_deferred_barrier = None;
+                    conn.stop_h1_intake();
                     match &mut conn.proto {
                         ConnProto::Http1(h1) => {
                             h1.mark_closing();
