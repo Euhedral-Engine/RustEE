@@ -10,6 +10,11 @@
 
 ## Frames
 
+The [frame module](../src/frames/mod.rs) defines the generic frame and
+its handles. [Base operations](../src/frames/base) include the header,
+compact results and shared batch loop. The [Verus clients](../src/frames/verus)
+check default methods, ownership, placement and atomic ordering.
+
 - [Ownership and defaults](frames/ownership.md) cover exclusive moves,
   downcast refusal, compact results and the four default methods of `Frame`.
 - [Headers](frames/header.md) cover placement restoration, routing hashes,
@@ -18,6 +23,10 @@
   one-shot continuations, callback results and benchmark seeds.
 - [Step and pipeline frames](frames/pipeline.md) cover action selection,
   payload updates, stage transitions, routing and reporting arguments.
+
+The [switch](frames/header.md#ordering-proof-handles) and
+[seed](frames/pipeline.md#seed-ordering-proof-handles) proofs use the
+ordering handles exported by `euhedral_core::frame_ordering`.
 
 ## Verification scope
 
@@ -38,7 +47,8 @@ require review.
 Proof results concern normal returns. Frame proofs cover the local effects
 of each operation under its callback contracts. Native source checks guard
 the calls to these operations. Layout, concrete type checks, vtable selection,
-reference counting, atomics and destructor effects remain native.
+reference counting and destructor effects remain native. Atomic proofs
+use the [weak-memory rules](../../euhedral-weak-memory/PROOFS.md).
 
 For ingest, dynamic receiver dispatch, downstream completion and callback
 registration remain native. Tests cover concrete dispatch,

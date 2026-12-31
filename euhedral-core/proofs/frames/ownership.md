@@ -13,20 +13,20 @@ Borrowing the header or body leaves ownership with the frame handle.
 | `recycle` | Consumes the typed frame and lets Rust drop it. |
 
 Both default finalizers call the frame type's override of `recycle` if it
-has one. The [default method proofs](../../tests/unit/frames/defaults_proof.rs)
+has one. The [default method proofs](../../src/frames/verus/defaults.rs)
 check that the frame pointer and its exclusive permission move together
 into that call. The checks stop there. Rust supplies drop semantics.
 The proofs make no claim about the effects of a custom destructor.
 
 ## Moving a frame
 
-The [pointer operations](../../src/frames/ownership.rs) preserve address
+The [pointer operations](../../src/frames/base/ownership.rs) preserve address
 and provenance across type erasure, compact storage and typed recovery.
 Given the type match decision, an owning downcast returns the same frame
 in the success or refusal branch. Refusal preserves the permission for
 the original type, so a later matching downcast can recover the frame.
 
-The [proofs](../../tests/unit/frames/ownership_proofs.rs) track a single
+The [proofs](../../src/frames/verus/ownership.rs) track a single
 permission for the initialized allocation. Recovery requires that permission
 and the matching typed pointer. Recovery consumes the permission, so it
 cannot be used twice. The payload is preserved across moves with no
@@ -45,14 +45,14 @@ the cancellation address.
 
 ## Native boundaries
 
-The [Box adapter](../../src/frames/box_owner.rs) trusts `Box::into_raw` to
+The [Box adapter](../../src/frames/base/box_owner.rs) trusts `Box::into_raw` to
 produce a non-null, aligned pointer and an initialized permission for the
 boxed value. It trusts `Box::from_raw` to recover that value given the
 matching pointer and permission. The permission exposes only a shared read.
 
-The [native adapters](../../src/frames/mod.rs) supply the concrete type
+The [frame handles](../../src/frames/mod.rs) supply the concrete type
 check, vtable selection, layout, borrows and storage of the raw pointer.
-They also select between decoding and dropping a result and suppress
-destruction when moving a pointer out. Source checks guard these call
-sites. Verus does not prove the effects of native mutation, destruction
-or unwinding.
+The [compact result](../../src/frames/base/error.rs) selects between
+decoding and dropping a result. Both suppress destruction when moving a
+pointer out. Source checks guard these calls. Verus does not prove the
+effects of native mutation, destruction or unwinding.

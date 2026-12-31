@@ -4,7 +4,7 @@ Applications build on [`euhedral-core`](../../euhedral-core/src/lib.rs) by imple
 
 ## Frame Lifecycle and Routing
 
-Every frame pairs a payload implementing [`Frame`](../../euhedral-core/src/frames/mod.rs) with a [`FrameHeader`](../../euhedral-core/src/frames/mod.rs) inside a `FrameBox` (or `TypedFrame<F>` before type erasure).
+Every frame pairs a payload implementing [`Frame`](../../euhedral-core/src/frames/mod.rs) with a [`FrameHeader`](../../euhedral-core/src/frames/base/header.rs) inside a `FrameBox` (or `TypedFrame<F>` before type erasure).
 
 ### Header Configuration
 

@@ -48,9 +48,11 @@ history permission for the new seed word. A draw requires a matching
 seed and records a Relaxed load followed by a separate Relaxed store of
 that sample plus the span, with wrapping addition.
 
-`SeedDraw` records the location, the two timestamps and message views,
+The [`SeedDraw` receipt](../../src/frames/verus/ordering.rs) records the
+location, the two timestamps and message views,
 the sampled and stored values, and the thread views before, between, and
-after the operations. The read and write are separate atomic accesses.
+after the operations. The [ordering proof](../../src/frames/verus/ordering_client.rs)
+checks the read and write as separate atomic accesses.
 The receipt describes the accesses without granting history or view authority.
 A draw makes no read-modify-write or seed uniqueness guarantee.
 
