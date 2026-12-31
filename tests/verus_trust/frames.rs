@@ -11,7 +11,7 @@ use super::workspace::Source;
 const HEADER: &str = "3fce7fd11db87b261ed169b2c5ceb6da56c05dd4bfb7fa89a65cc985768c67e2";
 const ORIGIN: &str = "f4ed8327519662eb40458a6b501c56b4777a1456f3d3238ebb991d48f2e388a0";
 const PLACEMENT: &str = "a9be9542b1621d45b7205b1aacd5297f2f29037764b66d2eaf8d1ba1d3d01e58";
-const BOX_OWNER: &str = "a0bb5f4e12a0de2e0926e5b3db4505ba07ac7a9ebc206c377b2427c7d8a3cc3b";
+const BOX_OWNER: &str = "b0bf0f0bac42198b396feb64d0e69314da4988e156bf64ed8144f108959bdfa1";
 
 // These native items select the type, callback and allocation used by each proof.
 const OWNER_ITEMS: &[(&str, &str)] = &[

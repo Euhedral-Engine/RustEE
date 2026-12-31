@@ -40,7 +40,7 @@ proven = [
 ]
 
 [trusted]
-"src/frames/box_owner.rs" = "a0bb5f4e12a0de2e0926e5b3db4505ba07ac7a9ebc206c377b2427c7d8a3cc3b"
+"src/frames/box_owner.rs" = "b0bf0f0bac42198b396feb64d0e69314da4988e156bf64ed8144f108959bdfa1"
 "src/ingest/access.rs" = "edb3bf40b7857a71248ba533827f8bc6e3c59f2516e57612458e1cdeeae98dc1"
 "src/lib.rs" = "d3197225e981bd2670f7ee7a03995b7437feec3a9a8eec12798e902354ebc1c3"
 "src/verus/mod.rs" = "3c1b684499e4258b0ce079da00606b0ee2de2b4479bd9924c8272ee2f70c8f0f"

@@ -55,3 +55,17 @@ pub(super) unsafe fn from_raw<T>(pointer: *mut T) -> Box<T> {
     // SAFETY: The caller transfers the exact allocation previously exposed by into_raw.
     unsafe { Box::from_raw(pointer) }
 }
+
+#[cfg(verus_keep_ghost)]
+const _: fn() = || {
+    use euhedral_weak_memory::thread_view::Objective;
+
+    trait AmbiguousIfObjective<Marker> {
+        fn check() {}
+    }
+
+    impl<T> AmbiguousIfObjective<()> for T {}
+    impl<T: Objective> AmbiguousIfObjective<u8> for T {}
+
+    let _ = <crate::verus::box_owner::BoxOwner<u64> as AmbiguousIfObjective<_>>::check;
+};

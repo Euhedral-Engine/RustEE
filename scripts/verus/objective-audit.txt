@@ -1,3 +1,4 @@
+euhedral-core/src/frames/box_owner.rs BoxOwner contains-negative
 euhedral-core/src/ingest/queue/signal.rs Ledger objective
 euhedral-data-structures/src/atomics/atomic_double.rs FloatAddWitness objective
 euhedral-data-structures/src/atomics/atomic_double.rs FloatCallbackWitness objective

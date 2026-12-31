@@ -40,6 +40,8 @@ QUEUE_PROBE_SOURCES = {
     (f"{QUEUE_CHUNK}/tagged_payload.rs", "ReadableValue"): f"{QUEUE_CHUNK}/tagged_payload/drop.rs",
 }
 
+FRAME_BOX_OWNER = ("euhedral-core/src/frames/box_owner.rs", "BoxOwner")
+
 CORE_STORAGE_PROBE = "euhedral-data-structures/src/queues/mod.rs"
 CORE_STORAGE_TYPES = {
     "euhedral_data_structures::queues::verus::ownership::QueueRead": "",
@@ -223,7 +225,9 @@ def local_inherited_exclusions(found):
                 r"\blet\s+_\s*=\s*<(crate::[\w:]+)(<[\w\s:,<>]+>)?\s+as\s+AmbiguousIfObjective<_>>::check\s*;",
                 check["probes"],
             )
-            if file in QUEUE_PROBE_SOURCES.values():
+            if file == FRAME_BOX_OWNER[0] and len(probes) != 1:
+                continue
+            if file in QUEUE_PROBE_SOURCES.values() or file == FRAME_BOX_OWNER[0]:
                 if any(re.sub(r"\s+", "", witness) != "<u64>" for _, witness in probes):
                     continue
             elif file == CORE_STORAGE_PROBE:
@@ -243,6 +247,8 @@ def local_inherited_exclusions(found):
 
 def qualified_name(key):
     """Rust path for an inventory entry in the source layout."""
+    if key == FRAME_BOX_OWNER:
+        return "euhedral_core::verus::box_owner::BoxOwner"
     file, name = key
     scope, *modules, leaf = pathlib.PurePosixPath(file).with_suffix("").parts
     if modules and modules[0] == "src":
