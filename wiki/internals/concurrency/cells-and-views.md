@@ -1,6 +1,6 @@
 # Cells & Views
 
-Control-plane topology and routing structures -- a `LatticeVertex`'s `RoutingState`, a `LatticeEdge`'s `ParentRef`, a CPU's `CacheRef` in `CacheDirectory` -- are read by every worker on every frame and mutated only during cold lifecycle events (startup, topology rebalance, attach/detach, shutdown). In the upstream Java runtime, writers publish replacements with `setRelease` or `volatile` writes while the garbage collector keeps superseded objects alive for in-flight readers.
+Workers read routing state and edge parents as they route frames. Idle workers read the peer snapshot in `CacheDirectory` when stealing. These structures change during startup, topology rebalance, attachment, detachment and shutdown.
 
 RustEE replaces GC-backed volatile fields with **cells and views** ([`euhedral-core/src/flow_control/views.rs`](../../../euhedral-core/src/flow_control/views.rs); design rationale in [`docs/euhedral-core/cells-and-views.md`](../../../docs/euhedral-core/cells-and-views.md)): wherever threads meet to hand off changing state, a lock-free MPSC queue per reader carries the update into a thread-local view.
 
@@ -43,8 +43,8 @@ UpstreamRegistry::set_cell(&cell, val)               Start of worker cycle (`Vie
 
 1. **Nested `with_view` calls must never drain.** Draining replaces entries in `ViewState::values` and drops old `Arc`s. Draining inside a nested `with_view` would invalidate `&T` references borrowed from an outer `with_view` on the same stack. Only `ViewHandle::refresh()` (between worker cycles) and outermost `with_view` scopes drain the mailbox.
 2. **Same-thread write visibility.** When a thread calls `set_cell` and then immediately reads via `with_view` on the same thread, `dirty` was set `true` by `Store::replace`, so the outermost `with_view` drains its own mailbox immediately and observes its own write.
-3. **Breaking `Arc` reference cycles with `Weak` wrappers.** `CacheDirectory` (`CacheRef(Weak<ControlPlaneCache>)`) and `LatticeEdge` (`ParentRef(Weak<dyn LatticeNode>)`) intentionally store `Weak` inside `Cell` rather than strong `Arc`:
-   - `ControlPlaneCache` owns an `Arc<CacheDirectory>`; storing `Arc<ControlPlaneCache>` in the directory's cells would create an immortal cycle.
+3. **Breaking reference cycles.** The cache directory and lattice edges hold weak references.
+   - Each cache owns its directory. The directory publishes weak cache references and the CPU indexes used to select peers together. A worker upgrades one reference for the duration of a steal.
    - Parent `LatticeVertex` generations hold strong `Arc<dyn LatticeNode>` handles to child nodes; child edges storing strong `Arc`s back to parents would likewise leak both.
    - Climbing an edge or stealing from a peer cache therefore pays one `Weak::upgrade()` per hop, which happens only on cache misses/steals rather than per pushed frame.
 4. **Thread-exit destructor safety (`ReaderContext`).** When a thread exits and `ThreadView::drop` runs inside TLS teardown, it removes the reader from `Store::readers` and drops remaining `values` and `mailbox` updates inside `ReaderContext::enter()`. If dropping the last `Arc<RoutingState>` triggers deferred clone retirement (which waits for worker termination), `LatticeVertex` detects `ReaderContext` / frame-path execution and dispatches the blocking retirement onto a dedicated background thread rather than deadlocking TLS destruction or stalling a worker.

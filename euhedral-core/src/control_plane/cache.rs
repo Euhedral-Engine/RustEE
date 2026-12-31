@@ -31,26 +31,25 @@ const MIN_CAP_FACTOR: f64 = 0.15;
 /// How many times over [`ControlPlaneCache::first_touch`] fills each partition's chunks.
 const FIRST_TOUCH_ROUNDS: usize = 3;
 
-/// The [`ControlPlaneCache`]s of one lattice by the CPU they run on, which work stealing visits,
-/// with the upstream registry and topology they share.
-///
-/// Each CPU's slot is a weak reference to its cache in a cell of the registry: a cache publishes itself when it is
-/// built and withdraws when it closes, both lifecycle work, and a steal reads the slot from the worker's own view,
-/// which a change reaches through a queue. The directory does not own the caches: a cache lives as long as its owner
-/// holds it, and a stealer that found one holds it for the steal.
+/// The caches of one lattice, indexed by CPU for work stealing.
+/// Each worker reads a snapshot that holds only weak references to the caches.
 pub struct CacheDirectory {
     registry: Arc<UpstreamRegistry>,
     topology: Topology,
-    slots: Box<[Cell<CacheRef>]>,
+    slots: Cell<Vec<CacheSlot>>,
 }
 
-/// A cache, as a slot of the directory holds it.
-struct CacheRef(Weak<ControlPlaneCache>);
+#[derive(Clone, Default)]
+struct CacheSlot {
+    cache: Option<Weak<ControlPlaneCache>>,
+    /// First occupied CPU at or after this slot, wrapping over the CPU span.
+    next: usize,
+}
 
 impl fmt::Debug for CacheDirectory {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("CacheDirectory")
-            .field("cpu_span", &self.slots.len())
+            .field("cpu_span", &self.topology.cpu_span())
             .finish_non_exhaustive()
     }
 }
@@ -58,7 +57,11 @@ impl fmt::Debug for CacheDirectory {
 impl CacheDirectory {
     /// An empty directory with a slot for every CPU of `topology`.
     pub fn new(registry: Arc<UpstreamRegistry>, topology: Topology) -> Arc<Self> {
-        let slots = (0..topology.cpu_span()).map(|_| registry.cell()).collect();
+        let slots = registry.cell();
+        registry.set_cell(
+            &slots,
+            Some(Arc::new(vec![CacheSlot::default(); topology.cpu_span()])),
+        );
         Arc::new(Self {
             registry,
             topology,
@@ -74,33 +77,87 @@ impl CacheDirectory {
         &self.topology
     }
 
-    /// The live cache at `cursor`, wrapped over the CPU slots: a read of the calling thread's view and an upgrade of
-    /// the weak reference.
     fn cache_at(&self, cursor: usize) -> Option<Arc<ControlPlaneCache>> {
-        if self.slots.is_empty() {
-            return None;
-        }
-        let slot = &self.slots[cursor % self.slots.len()];
-        self.registry.with_view(|view| view.get(slot)?.0.upgrade())
+        self.registry.with_view(|view| {
+            let slots = view.get(&self.slots)?;
+            if slots.is_empty() {
+                return None;
+            }
+            slots[cursor % slots.len()].cache.as_ref()?.upgrade()
+        })
     }
 
-    /// Publishes `cache` at `cpu`, replacing the cache that was there.
+    fn neighbor(&self, cursor: &mut usize, thief: usize) -> Option<Arc<ControlPlaneCache>> {
+        self.registry.with_view(|view| {
+            let slots = view.get(&self.slots)?;
+            if slots.is_empty() {
+                return None;
+            }
+            let start = if *cursor < slots.len() {
+                *cursor
+            } else {
+                *cursor % slots.len()
+            };
+            let mut cpu = slots[start].next;
+            if cpu == thief {
+                cpu = slots.get(cpu + 1).unwrap_or(&slots[0]).next;
+                if cpu == thief {
+                    return None;
+                }
+            }
+            // An expired weak reference must not strand the cursor.
+            *cursor = cpu + 1;
+            slots[cpu].cache.as_ref()?.upgrade()
+        })
+    }
+
     fn claim(&self, cpu: usize, cache: Weak<ControlPlaneCache>) {
-        if let Some(slot) = self.slots.get(cpu) {
-            self.registry
-                .set_cell(slot, Some(Arc::new(CacheRef(cache))));
-        }
+        self.publish(cpu, |_| true, Some(cache));
     }
 
-    /// Empties `cpu`'s slot if `cache` still holds it (Java's compare-and-set to null). A slot that holds another
-    /// cache stays.
     fn withdraw(&self, cpu: usize, cache: &Weak<ControlPlaneCache>) {
-        if let Some(slot) = self.slots.get(cpu) {
-            self.registry.set_cell_if(
-                slot,
-                |held| held.is_some_and(|held| Weak::ptr_eq(&held.0, cache)),
-                None,
-            );
+        self.publish(
+            cpu,
+            |held| held.is_some_and(|held| Weak::ptr_eq(held, cache)),
+            None,
+        );
+    }
+
+    /// Rebuild the routes off the worker path. Retry if another cache changed the directory.
+    #[cold]
+    fn publish(
+        &self,
+        cpu: usize,
+        expected: impl Fn(Option<&Weak<ControlPlaneCache>>) -> bool,
+        cache: Option<Weak<ControlPlaneCache>>,
+    ) {
+        let span = self.topology.cpu_span();
+        if cpu >= span {
+            return;
+        }
+        while let Some(current) = self.registry.cell_value(&self.slots) {
+            if !expected(current[cpu].cache.as_ref()) {
+                return;
+            }
+            let mut slots = current.as_ref().clone();
+            slots[cpu].cache = cache.clone();
+            let mut next = slots
+                .iter()
+                .position(|slot| slot.cache.is_some())
+                .unwrap_or(0);
+            for (index, slot) in slots.iter_mut().enumerate().rev() {
+                if slot.cache.is_some() {
+                    next = index;
+                }
+                slot.next = next;
+            }
+            if self.registry.set_cell_if(
+                &self.slots,
+                |held| held.is_some_and(|held| ptr::eq(held, current.as_ref())),
+                Some(Arc::new(slots)),
+            ) {
+                return;
+            }
         }
     }
 }
@@ -538,11 +595,38 @@ impl ControlPlaneCache {
             return 0;
         }
         match self.directory.cache_at(cursor) {
-            Some(target) => {
-                let stop = self.steal_stop(&target);
-                target.greedy_while(consume, stop, limit)
-            }
+            Some(target) => self.steal_from::<false>(&target, consume, limit),
             None => 0,
+        }
+    }
+
+    /// Visits one peer, advancing past it even when it cannot give us work.
+    pub(super) fn steal_next<const POLLED: bool>(
+        &self,
+        consume: impl FnMut(FrameBox),
+        limit: u64,
+        cursor: &mut usize,
+    ) -> u64 {
+        if !self.config.work_steal() || limit == 0 {
+            return 0;
+        }
+        let Some(target) = self.directory.neighbor(cursor, self.cpu) else {
+            return 0;
+        };
+        self.steal_from::<POLLED>(&target, consume, limit)
+    }
+
+    fn steal_from<const POLLED: bool>(
+        &self,
+        target: &Self,
+        consume: impl FnMut(FrameBox),
+        limit: u64,
+    ) -> u64 {
+        let stop = self.steal_stop(target);
+        if POLLED {
+            target.poll_while(consume, stop, limit)
+        } else {
+            target.greedy_while(consume, stop, limit)
         }
     }
 
@@ -567,10 +651,7 @@ impl ControlPlaneCache {
             return 0;
         }
         match self.directory.cache_at(cursor) {
-            Some(target) => {
-                let stop = self.steal_stop(&target);
-                target.poll_while(consume, stop, limit)
-            }
+            Some(target) => self.steal_from::<true>(&target, consume, limit),
             None => 0,
         }
     }
@@ -694,6 +775,15 @@ impl ControlPlaneCache {
         lane.count.fetch_add(1, Ordering::AcqRel);
         if lane.producer.offer_to(partition, frame).is_err() {
             unreachable!("an unbounded partition takes every frame");
+        }
+    }
+}
+
+impl Drop for ControlPlaneCache {
+    fn drop(&mut self) {
+        // An owner may release its cache without closing it.
+        if !*self.retired.get_mut() {
+            self.directory.withdraw(self.cpu, &self.this);
         }
     }
 }

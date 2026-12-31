@@ -520,16 +520,18 @@ impl ControlPlaneFragment {
         }
 
         if run.processed == 0 {
-            let cursor = cycle.neighbor_cursor;
-            cycle.neighbor_cursor = cursor.wrapping_add(1);
+            let mut cursor = cycle.neighbor_cursor;
             self.timed(&mut run, cycle, policy, |policy, output| {
                 let mut accept = |frame| policy.timed_body(|| output.accept(frame));
                 if polls {
-                    self.cache.work_steal_polled(&mut accept, limit, cursor)
+                    self.cache
+                        .steal_next::<true>(&mut accept, limit, &mut cursor)
                 } else {
-                    self.cache.work_steal(&mut accept, limit, cursor)
+                    self.cache
+                        .steal_next::<false>(&mut accept, limit, &mut cursor)
                 }
             });
+            cycle.neighbor_cursor = cursor;
         }
 
         if run.processed == 0 {

@@ -36,9 +36,13 @@ replaced value alive for a reader that still holds it. Rust has no collector.
   sends about (edges + caches) x workers messages once.
 - A full reader that stops reading keeps what it last saw until it drains; a worker drains every cycle and its parks are
   timed.
-- `ParentRef` and `CacheRef` hold weak references (a strong one would form a cycle): the climb and the steal upgrade one
-  per hop, a reference-count update that a borrowed reference would avoid but only with a proof that the target outlives
-  the call, which a view cannot give.
+- Edges and the cache directory hold weak references to prevent ownership cycles. An edge upgrades one
+  reference per hop. A worker holds one peer cache for the duration of a steal. It releases the view before
+  running frames and advances past the selected CPU even if the weak reference has expired.
+- Cache registration and withdrawal rebuild the CPU index together with the weak references. Only the
+  current occupant can withdraw its entry. If an owner drops an unclosed cache during a steal, the
+  thief can release the last reference after consumption. That teardown includes directory withdrawal
+  and edge cleanup, both lifecycle work.
 - A light reader that finds its weak reference dead drains again: the update that replaced the value was queued before
   it died, so the newer value is there.
 

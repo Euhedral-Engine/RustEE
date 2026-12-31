@@ -21,8 +21,12 @@ const L2: u64 = 1024 * 1024;
 /// Socket 0 has eight cores, socket 1 two; core `c` has CPUs `2c` and `2c + 1`, which share a
 /// 32 KiB L1 and a 1 MiB L2.
 fn topology() -> Topology {
+    topology_with_cores(10)
+}
+
+fn topology_with_cores(cores: usize) -> Topology {
     let socket_of = |core: usize| if core < 8 { 0 } else { 1 };
-    let cpus = (0..20)
+    let cpus = (0..2 * cores)
         .map(|cpu| LogicalCpu {
             id: cpu,
             socket_key: format!("linux:package:{:010}", socket_of(cpu / 2)),
@@ -31,7 +35,7 @@ fn topology() -> Topology {
             kind: CoreKind::Unknown,
         })
         .collect();
-    let caches = (0..10)
+    let caches = (0..cores)
         .flat_map(|core| {
             let sharers = CpuSet::range(2 * core, 2 * core + 2);
             [(1, L1), (2, L2)].map(|(level, size_bytes)| CacheDomain {
@@ -653,6 +657,130 @@ fn upstream_pull_runs_a_frame_bound_to_its_own_core() {
 }
 
 #[test]
+fn each_sparse_cursor_reaches_the_only_peer_in_one_steal() {
+    for polls in [false, true] {
+        let directory = CacheDirectory::new(UpstreamRegistry::new(), topology_with_cores(16));
+        let thief = cache_on(&directory, &config(1), 0);
+        let victim = buddy_on(&directory, 0);
+        for id in 0..32 {
+            victim.push(unordered(id, 99));
+        }
+        let mut stolen = Vec::new();
+        for mut cursor in 0..32 {
+            let accept = |frame| stolen.push(frame);
+            if polls {
+                thief.steal_next::<true>(accept, 1, &mut cursor);
+            } else {
+                thief.steal_next::<false>(accept, 1, &mut cursor);
+            }
+        }
+        assert_eq!(ids(&stolen), (0..32).collect::<Vec<_>>());
+    }
+}
+
+#[test]
+fn the_next_steal_tracks_cache_replacement_and_retirement() {
+    let directory = directory();
+    let thief = cache_on(&directory, &config(1), 0);
+    thief.push(unordered(1, 99));
+    let mut cursor = 0;
+    assert_eq!(thief.steal_next::<true>(drop, 1, &mut cursor), 0);
+
+    let old = cache_on(&directory, &config(1), 2);
+    let second = cache_on(&directory, &config(1), 7);
+    let replacement = cache_on(&directory, &config(1), 2);
+    replacement.push(unordered(2, 99));
+    second.push(unordered(3, 99));
+    old.close();
+    let mut stolen = Vec::new();
+    let mut accept = |frame| stolen.push(frame);
+    assert_eq!(thief.steal_next::<false>(&mut accept, 0, &mut cursor), 0);
+    assert_eq!(thief.steal_next::<true>(&mut accept, 1, &mut cursor), 1);
+    second.close();
+    replacement.push(unordered(4, 99));
+    assert_eq!(thief.steal_next::<false>(&mut accept, 1, &mut cursor), 1);
+    let temporary = cache_on(&directory, &config(1), 3);
+    drop(temporary);
+    replacement.push(unordered(5, 99));
+    assert_eq!(thief.steal_next::<true>(&mut accept, 1, &mut cursor), 1);
+    assert_eq!(ids(&stolen), [2, 4, 5]);
+    assert_eq!(second.local_cache_count(), 1);
+    assert_eq!(thief.local_cache_count(), 1);
+}
+
+#[test]
+fn a_worker_reaches_the_live_peer_after_a_weak_reference_expires() {
+    for polls in [false, true] {
+        let directory = directory();
+        let thief = cache_on(&directory, &config(1), 0);
+        let first = cache_on(&directory, &config(1), 1);
+        let second = cache_on(&directory, &config(1), 2);
+        second.push(unordered(3, 99));
+        let detached = Arc::into_inner(first).unwrap();
+        let mut stolen = Vec::new();
+        let mut cursor = 1;
+        for _ in 0..2 {
+            let accept = |frame| stolen.push(frame);
+            if polls {
+                thief.steal_next::<true>(accept, 1, &mut cursor);
+            } else {
+                thief.steal_next::<false>(accept, 1, &mut cursor);
+            }
+        }
+        assert_eq!(ids(&stolen), [3]);
+        drop(detached);
+    }
+}
+
+#[test]
+fn a_steal_keeps_an_unclosed_cache_alive_until_consumption_ends() {
+    let directory = directory();
+    let thief = cache_on(&directory, &config(1), 0);
+    let victim = cache_on(&directory, &config(1), 1);
+    let weak = Arc::downgrade(&victim);
+    victim.push(unordered(1, 99));
+    let mut owner = Some(victim);
+    let other = cache_on(&directory, &config(1), 2);
+    let mut cursor = 1;
+    let taken = thief.steal_next::<true>(
+        |_| {
+            drop(owner.take());
+            assert!(weak.upgrade().is_some());
+            other.close();
+            assert!(directory.cache_at(other.cpu()).is_none());
+        },
+        1,
+        &mut cursor,
+    );
+    assert_eq!(taken, 1);
+    assert!(weak.upgrade().is_none());
+}
+
+#[test]
+fn a_refused_peer_keeps_its_work_and_yields_the_next_turn() {
+    let directory = directory();
+    let thief = cache_on(&directory, &config(1), 0);
+    let local_peer = cache_on(&directory, &config(1), 4);
+    let ordered_peer = cache_on(&directory, &config(1), 7);
+    let available = cache_on(&directory, &config(1), 8);
+    local_peer.push(local(1, RoutingPolicy::CacheLocal, 4, 0));
+    ordered_peer.push(ordered(2));
+    available.push(unordered(3, 99));
+
+    let mut cursor = directory.topology().cpu_span() + 1;
+    assert_eq!(thief.steal_next::<true>(drop, 1, &mut cursor), 0);
+    assert_eq!(thief.steal_next::<false>(drop, 1, &mut cursor), 0);
+    let mut stolen = Vec::new();
+    assert_eq!(
+        thief.steal_next::<true>(|frame| stolen.push(frame), 1, &mut cursor),
+        1
+    );
+    assert_eq!(ids(&stolen), [3]);
+    assert_eq!(local_peer.local_cache_count(), 1);
+    assert_eq!(ordered_peer.local_cache_count(), 1);
+}
+
+#[test]
 fn work_stealing_finds_nothing_at_an_empty_slot_or_when_off() {
     let directory = directory();
     let thief = cache_on(&directory, &config(1), 0);
@@ -661,6 +789,9 @@ fn work_stealing_finds_nothing_at_an_empty_slot_or_when_off() {
     assert_eq!(thief.work_steal(|_| panic!("nothing to steal"), 10, 5), 0);
 
     let honest = cache_on(&directory, &config(1).with_work_steal(false), 2);
+    let mut cursor = victim.cpu();
+    assert_eq!(honest.steal_next::<true>(drop, 1, &mut cursor), 0);
+    assert_eq!(honest.steal_next::<false>(drop, 1, &mut cursor), 0);
     assert_eq!(
         honest.work_steal(|_| panic!("stealing is off"), 10, victim.cpu()),
         0

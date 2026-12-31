@@ -149,6 +149,7 @@ Compact index of RustEE changes, newest first. Scan [Breaking Changes](#breaking
 
 | Date | Crates | Label | Upgrade Impact | Summary | Details |
 |---|---|---|---|---|---|
+| 2026-12-31 | core | `perf` | Behavior | Idle workers rotate through peer caches | [Details](docs/changelog/2026-12.md#idle-workers-rotate-through-peer-caches-euhedral-core-2026-12-31) |
 | 2026-12-31 | core | `tests` | None | Frame ownership and behavior proofs | [Details](docs/changelog/2026-12.md#frame-ownership-and-behavior-proofs-euhedral-core-2026-12-31) |
 | 2026-12-30 | data-structures | `api` | Additive | Counted partition offers | Existing offers are unchanged -- [Details](docs/changelog/2026-12.md#counted-partition-offers-euhedral-data-structures-2026-12-30) |
 | 2026-12-30 | core | `fix` | Behavior | Finish pipeline cancellation after the last handle leaves | [Details](docs/changelog/2026-12.md#finish-pipeline-cancellation-after-the-last-handle-leaves-euhedral-core-2026-12-30) |

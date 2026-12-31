@@ -7,7 +7,7 @@
 ```text
 ControlPlaneLattice (process / allowed_cpus)
   |-- TaskPool (lock-free MpscQueue + ClaimCell off-worker pool for socket ticks & shard drains)
-  |-- CacheDirectory (cpu_span cells of Weak<ControlPlaneCache> for work stealing)
+  |-- CacheDirectory (one snapshot of peer CPUs and weak cache references)
   +-- ControlPlaneShard [per active socket]
         +-- CloneableObject (BaseCloneableObject) [per active physical core]
               |-- ControlPlaneFragment (primary worker pinned to core's 1st CPU) -> ControlPlaneCache (even hashes + matching CacheLocal)
@@ -45,7 +45,7 @@ Each worker owns a [`ControlPlaneCache`](../../../../euhedral-core/src/control_p
   - `ControlPlaneFragment::batch_cap` starts at `min(max_batch_size, cache_frame_quota).max(2)` at zero pressure and falls linearly toward `2` as `CpuSnapshot::pressure` approaches `1.0`.
 - **Greedy mode (`max_batch_size > 2`, default `4,096`):** `ControlPlaneCache::greedy` holds a partition's `ClaimGuard` across the entire `execute` batch of frames drained from that partition. Minimizes atomic CAS overhead for short non-blocking frames, at the cost of head-of-line blocking within that partition if a frame stalls (stealers skip held partitions).
 - **Poll mode (`max_batch_size <= POLL_MODE_MAX_BATCH`, i.e., `<= 2`):** `ControlPlaneCache::poll` claims a partition only long enough to pop **one** `FrameBox`, releasing the `ClaimGuard` *before* calling `execute`. Idle workers can immediately steal unordered frames queued behind a slow or blocking frame in the same partition, while ordered frames remain strictly serialized because stealers halt at ordered frames.
-- **Work stealing (`work_steal` / `work_steal_polled`):** When a worker finds zero local and upstream work, it advances a round-robin cursor across `CacheDirectory` (`View` read + `Weak::upgrade`), tries `try_claim()` on each partition of the victim cache, and drains unordered frames from the front **stopping before** the first frame where `header.is_ordered()` is true or `locality_allows(header, thief_cpu_info, effective_topology)` is false.
+- **Work stealing**. Idle workers visit one peer per attempt in CPU order, skipping unassigned CPUs and their own CPU. An empty peer counts as a visit. A worker skips busy partitions and takes unordered frames up to the first ordered frame or locality restriction in each partition. Direct callers of `work_steal` and `work_steal_polled` choose a specific CPU, wrapping the cursor over the CPU span. An unassigned CPU returns zero.
 
 ---
 
