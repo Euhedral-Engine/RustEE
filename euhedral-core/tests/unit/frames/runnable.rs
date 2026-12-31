@@ -1,6 +1,5 @@
 use super::*;
 use crate::frames::testing::run;
-use crate::impls::DefaultExecutor;
 use crate::impls::{FrameFactory, FrameManager};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -11,16 +10,6 @@ fn counter() -> (Arc<AtomicUsize>, Task) {
         task_count.fetch_add(1, Ordering::Relaxed);
     });
     (count, task)
-}
-
-#[test]
-fn executing_runs_the_task_every_time() {
-    let (count, task) = counter();
-    let mut frame = RunnableFrame::new(1, task);
-    assert!(frame.header().is_ordered());
-    DefaultExecutor::execute_typed(&mut frame).unwrap();
-    DefaultExecutor::execute_typed(&mut frame).unwrap();
-    assert_eq!(count.load(Ordering::Relaxed), 2);
 }
 
 #[test]

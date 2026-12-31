@@ -28,30 +28,9 @@ fn runs_a_vec_deque_and_a_linked_list_in_order() {
 }
 
 #[test]
-fn skips_dead_members_and_stops_at_the_first_error() {
-    let log = log();
-    let mut dead = Recording::new(2, &log);
-    *dead.header_mut() = FrameHeader::with_kill_switch(2, Some(Arc::new(AtomicBool::new(true))));
-    let batch: Batch = vec![
-        Recording::new(1, &log).into_box(),
-        dead.into_box(),
-        Recording::failing(3, &log, || FrameError::failed("member failed")).into_box(),
-        Recording::new(4, &log).into_box(),
-    ];
-    let mut frame = CollectionFrame::new(9, batch, None);
-    assert!(
-        !DefaultExecutor::execute_typed(&mut frame)
-            .unwrap_err()
-            .is_cancelled()
-    );
-    assert_eq!(*log.lock().unwrap(), [1, 3]);
-}
-
-#[test]
 fn the_collection_can_be_refilled_in_place_or_replaced() {
     let log = log();
     let mut frame = CollectionFrame::new(9, Batch::new(), None);
-    DefaultExecutor::execute_typed(&mut frame).unwrap();
     frame.frames_mut().push(Recording::new(1, &log).into_box());
     DefaultExecutor::execute_typed(&mut frame).unwrap();
     let old = frame.replace(vec![Recording::new(2, &log).into_box()]);

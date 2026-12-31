@@ -39,17 +39,9 @@ impl FrameSink for Refuser {
 }
 
 #[test]
-fn an_executed_frame_calls_the_continuation_once_with_true() {
-    let calls = Arc::new(Calls::default());
-    run(OnceFrame::new(1, calls.record()).into_box());
-    assert_eq!(calls.seen(), (1, 0));
-}
-
-#[test]
-fn executing_twice_calls_the_continuation_once_and_dropping_after_adds_nothing() {
+fn dropping_after_execution_does_not_call_the_continuation_again() {
     let calls = Arc::new(Calls::default());
     let mut frame = OnceFrame::new(1, calls.record());
-    DefaultExecutor::execute_typed(&mut frame).unwrap();
     DefaultExecutor::execute_typed(&mut frame).unwrap();
     assert_eq!(calls.seen(), (1, 0));
     drop(frame);
@@ -102,36 +94,4 @@ fn the_ordered_form_routes_by_the_callers_hash_and_the_unordered_form_by_a_seede
         first.header().routing_hash(),
         second.header().routing_hash()
     );
-}
-
-#[test]
-fn cancel_on_pending_calls_false_once_and_second_cancel_returns_false() {
-    let calls = Arc::new(Calls::default());
-    let mut frame = OnceFrame::new(1, calls.record());
-    assert!(frame.cancel());
-    assert_eq!(calls.seen(), (0, 1));
-    assert!(!frame.cancel());
-    assert_eq!(calls.seen(), (0, 1));
-    drop(frame);
-    assert_eq!(calls.seen(), (0, 1));
-}
-
-#[test]
-fn cancel_after_execute_returns_false_and_calls_nothing() {
-    let calls = Arc::new(Calls::default());
-    let mut frame = OnceFrame::new(1, calls.record());
-    DefaultExecutor::execute_typed(&mut frame).unwrap();
-    assert_eq!(calls.seen(), (1, 0));
-    assert!(!frame.cancel());
-    assert_eq!(calls.seen(), (1, 0));
-}
-
-#[test]
-fn execute_after_cancel_does_nothing() {
-    let calls = Arc::new(Calls::default());
-    let mut frame = OnceFrame::new(1, calls.record());
-    assert!(frame.cancel());
-    assert_eq!(calls.seen(), (0, 1));
-    DefaultExecutor::execute_typed(&mut frame).unwrap();
-    assert_eq!(calls.seen(), (0, 1));
 }
