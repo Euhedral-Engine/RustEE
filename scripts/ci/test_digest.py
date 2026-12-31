@@ -233,6 +233,11 @@ class DigestTests(unittest.TestCase):
         })
         self.assertIn("scripts/verus/probes.py", sent["verus/euhedral-weak-memory"][1]["harness"])
         self.assertNotIn("scripts/verus/probes.py", sent["verus/euhedral-core"][1]["harness"])
+        for row in rows.values():
+            row["memory_gib"] = 4
+        with patch("digest.proof_digests", return_value={}) as resized:
+            self.assertEqual({}, compute(self.workspace, bazel, rows, image))
+        self.assertEqual(sent, resized.call_args.args[2])
         bazel.graph.assert_not_called()
 
     def test_probe_driver_mode_changes_weak_proof_execution_identity(self):

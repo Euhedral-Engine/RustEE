@@ -70,6 +70,7 @@ jobs:
       euhedral_hashing: ${{ steps.merge.outputs.euhedral_hashing || steps.affected.outputs.euhedral_hashing }}
       euhedral_hardware_utils: ${{ steps.merge.outputs.euhedral_hardware_utils || steps.affected.outputs.euhedral_hardware_utils }}
       proofs: ${{ steps.merge.outputs.euhedral_core || steps.affected.outputs.euhedral_core }}
+      verus_matrix: '{"include":[{"root":"weak","crate":"euhedral-weak-memory","memory_gib":4},{"root":"structures","crate":"euhedral-data-structures","memory_gib":32},{"root":"core","crate":"euhedral-core","memory_gib":13}]}'
       euhedral_core: ${{ steps.merge.outputs.euhedral_core || steps.affected.outputs.euhedral_core }}
       euhedral_graph: ${{ steps.merge.outputs.euhedral_graph || steps.affected.outputs.euhedral_graph }}
       euhedral_io: ${{ steps.merge.outputs.euhedral_io || steps.affected.outputs.euhedral_io }}
@@ -329,6 +330,7 @@ jobs:
           DEVICE_DIGESTS: ${{ needs.device-digest.result == 'success' && needs.device-digest.outputs.digests || '' }}
           CATALOG: ${{ needs.digest.outputs.catalog }}
           MIRI_MATRIX: ${{ needs.changes.outputs.miri_matrix }}
+          VERUS_MATRIX: ${{ needs.changes.outputs.verus_matrix }}
         run: |
           if [ "$EVENT" = pull_request ]; then
             trusted=$(mktemp -d)
@@ -595,14 +597,14 @@ jobs:
     name: verus (${{ matrix.crate }})
     needs: [changes, pick]
     strategy:
-      matrix: ${{ fromJSON(needs.pick.outputs.verus_matrix || '{"include":[{"root":"weak","crate":"euhedral-weak-memory"},{"root":"structures","crate":"euhedral-data-structures"},{"root":"core","crate":"euhedral-core"}]}') }}
+      matrix: ${{ fromJSON(needs.pick.outputs.verus_matrix || needs.changes.outputs.verus_matrix) }}
     if: "!cancelled() && needs.changes.result == 'success' && needs.changes.outputs.proofs == 'true' && needs.pick.outputs.verus_run != 'false'"
     runs-on: arbiter-docker-bazel
     defaults:
       run:
         shell: bash
     env:
-      ARBITER_ARGS: "--threads 8 --mem 32G"
+      ARBITER_ARGS: "--threads 8 --mem ${{ matrix.memory_gib }}G"
       ARBITER_EST: "600"
       FORGE_NO_CANCEL_ON_FAILURE: "true"
     steps:
@@ -650,6 +652,7 @@ jobs:
       - name: Verify release proofs
         env:
           PROOF_ROOT: ${{ matrix.root }}
+          VERUS_MEMORY_GIB: ${{ matrix.memory_gib }}
         run: /usr/bin/python3 -I scripts/verus/measure_step.py release /usr/bin/bash scripts/verus/release.sh "$PROOF_ROOT"
 
       - name: Stop the proof server

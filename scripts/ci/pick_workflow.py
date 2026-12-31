@@ -152,7 +152,17 @@ def verus_groups(catalog):
     return groups
 
 
-def remaining_work(selection, miri_matrix, miri_target):
+def remaining_verus_rows(matrix, carried):
+    rows = matrix["include"]
+    roots = {(row["root"], row["crate"]) for row in rows}
+    if len(rows) != len(VERUS_ROWS) or roots != set(VERUS_ROWS):
+        raise ValueError("Invalid Verus proof roots")
+    if any(type(row.get("memory_gib")) is not int or not 1 <= row["memory_gib"] <= 999999 for row in rows):
+        raise ValueError("Invalid Verus memory request")
+    return [row for row in rows if f'verus/{row["crate"]}' not in carried]
+
+
+def remaining_work(selection, miri_matrix, miri_target, verus_matrix=None):
     carried = selection["carried"].keys() | selection["merged"].keys()
     miri = []
     for row in (miri_matrix or {"include": []})["include"]:
@@ -160,17 +170,16 @@ def remaining_work(selection, miri_matrix, miri_target):
         key = "miri/" + arguments[0].rsplit(":", 1)[1]
         if len(arguments) != 1 or key not in carried:
             miri.append(row)
-    verus = [
-        {"root": root, "crate": crate}
-        for root, crate in VERUS_ROWS if f"verus/{crate}" not in carried
-    ]
-    schedule = {"verus_run": bool(verus), "release_run": not RELEASE_KEYS <= carried}
+    schedule = {"release_run": not RELEASE_KEYS <= carried}
     if miri_matrix is not None:
         schedule["miri_run"] = bool(miri)
     if miri:
         schedule["miri_matrix"] = {"include": miri}
-    if verus:
-        schedule["verus_matrix"] = {"include": verus}
+    if verus_matrix is not None:
+        verus = remaining_verus_rows(verus_matrix, carried)
+        schedule["verus_run"] = bool(verus)
+        if verus:
+            schedule["verus_matrix"] = {"include": verus}
     return schedule
 
 
@@ -214,7 +223,8 @@ def choose(env):
 
         shards = load_shards(Path("scripts/ci/miri-shards.json").read_text(encoding="utf-8"))
         matrix = json.loads(env["MIRI_MATRIX"]) if env.get("MIRI_MATRIX") else None
-        schedule = remaining_work(selection, matrix, lambda row: test_arguments(row, shards))
+        verus_matrix = json.loads(env["VERUS_MATRIX"]) if env.get("VERUS_MATRIX") else None
+        schedule = remaining_work(selection, matrix, lambda row: test_arguments(row, shards), verus_matrix)
     device_keys = {key for key in groups if key.startswith("device/")}
     carried = selection["carried"].keys() | selection["merged"].keys()
     schedule["device_run"] = not device_keys or not device_keys <= carried

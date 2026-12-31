@@ -21,6 +21,11 @@ OTHER = "b" * 16
 HEAD = "a" * 40
 BASE = "b" * 40
 STEP = "Run tests"
+VERUS_MATRIX = {"include": [
+    {"root": root, "crate": crate, "memory_gib": memory}
+    for (root, crate), memory in zip(VERUS_ROWS, (4, 32, 13), strict=True)
+]}
+
 
 
 def status(state, key, *, login="gate-rustee", number=1, check="test"):
@@ -321,19 +326,33 @@ class AttestTests(unittest.TestCase):
             {"target": ["@miri//:historical", "--test_arg=previous"]},
         ]
         carried = dict.fromkeys(("miri/carried", "verus/euhedral-weak-memory", *RELEASE_KEYS), BASE)
-        schedule = remaining_work({"carried": carried, "merged": {}}, {"include": rows}, lambda row: row["target"])
+        schedule = remaining_work(
+            {"carried": carried, "merged": {}}, {"include": rows}, lambda row: row["target"], VERUS_MATRIX,
+        )
         self.assertEqual(schedule["miri_matrix"], {"include": rows[1:]})
         self.assertEqual(schedule["verus_matrix"], {
-            "include": [{"root": root, "crate": crate} for root, crate in VERUS_ROWS[1:]],
+            "include": VERUS_MATRIX["include"][1:],
         })
         self.assertFalse(schedule["release_run"])
 
     def test_scheduling_skips_all_carried_matrices_and_leaves_absent_input_open(self):
         carried = dict.fromkeys(("miri/only", *(f"verus/{crate}" for _, crate in VERUS_ROWS)), BASE)
         selection = {"carried": {}, "merged": carried}
-        schedule = remaining_work(selection, {"include": [{"name": "only"}]}, lambda _: ["@miri//:only"])
+        schedule = remaining_work(selection, {"include": [{"name": "only"}]}, lambda _: ["@miri//:only"], VERUS_MATRIX)
         self.assertEqual(schedule, {"miri_run": False, "verus_run": False, "release_run": True})
         self.assertNotIn("miri_run", remaining_work(selection, None, lambda _: []))
+
+    def test_verus_dispatch_keeps_the_full_authoritative_memory_matrix(self):
+        selection = plan(["verus/euhedral-core"], {}, "workflow_dispatch", HEAD, BASE, History({}))
+        schedule = remaining_work(selection, None, lambda _: [], VERUS_MATRIX)
+        self.assertTrue(schedule["verus_run"])
+        self.assertEqual(schedule["verus_matrix"], VERUS_MATRIX)
+        fallback = remaining_work(selection, None, lambda _: [])
+        self.assertNotIn("verus_run", fallback)
+        self.assertNotIn("verus_matrix", fallback)
+        invalid = {"include": [VERUS_MATRIX["include"][0] | {"memory_gib": ""}, *VERUS_MATRIX["include"][1:]]}
+        with self.assertRaisesRegex(ValueError, "Invalid Verus memory request"):
+            remaining_work(selection, None, lambda _: [], invalid)
 
     def test_exact_tree_verus_pass_requires_the_same_digest_and_all_audits(self):
         key = "verus/euhedral-core"

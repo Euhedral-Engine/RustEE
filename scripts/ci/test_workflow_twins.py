@@ -133,6 +133,10 @@ def shared(doc, job):
         for s in steps(doc, job)
         if "uses" not in s and not forge_only(s)
     ]
+    if doc is GITEA and job == "verus":
+        for step in result:
+            if step.get("name") == "Verify release proofs":
+                step["env"] = {key: value for key, value in step["env"].items() if key != "VERUS_MEMORY_GIB"}
     return result
 
 
@@ -230,7 +234,7 @@ class Twins(unittest.TestCase):
             self.assertNotIn(banned, text)
 
     def test_the_changes_outputs_are_the_same_set_and_every_use_is_declared(self):
-        self.assertEqual(set(GITEA["jobs"]["changes"]["outputs"]) - {"verified_merge"},
+        self.assertEqual(set(GITEA["jobs"]["changes"]["outputs"]) - {"verified_merge", "verus_matrix"},
                          set(GITHUB["jobs"]["changes"]["outputs"]))
         for doc in (GITEA, GITHUB):
             declared = set(doc["jobs"]["changes"]["outputs"])
@@ -441,6 +445,8 @@ class Gitea(unittest.TestCase):
                 self.assertEqual(value, "${{ steps.merge.outputs.euhedral_core || steps.affected.outputs.euhedral_core }}")
             elif name == "verified_merge":
                 self.assertEqual(value, "${{ steps.merge.outputs.skip }}")
+            elif name == "verus_matrix":
+                self.assertEqual(len(json.loads(value)["include"]), 3)
             else:
                 self.assertEqual(value, f"${{{{ steps.merge.outputs.{name} || steps.affected.outputs.{name} }}}}")
         self.assertNotIn("steps.merge", json.dumps(GITHUB["jobs"]["changes"]))
@@ -631,6 +637,10 @@ class Gitea(unittest.TestCase):
                 self.assertEqual(env["ARBITER_ARGS"], "--threads 8 --mem ${{ matrix.bazel_mem || '4096M' }}")
                 self.assertEqual(env["MIRI_BAZEL_CI"], "true")
                 continue
+            if job == "verus":
+                self.assertEqual(env["ARBITER_ARGS"], "--threads 8 --mem ${{ matrix.memory_gib }}G")
+                self.assertEqual(env["ARBITER_EST"], "600")
+                continue
             self.assertRegex(env["ARBITER_ARGS"], r"^--threads \d+ --mem \d+[MG]( --gpu shared:\d+)?$", job)
             self.assertLessEqual(int(env["ARBITER_EST"]), 600, job)
 
@@ -683,9 +693,15 @@ class Gitea(unittest.TestCase):
             self.assertEqual(job.get("name"), "verus (${{ matrix.crate }})")
             matrix = job["strategy"]["matrix"]
             if doc is GITEA:
-                prefix = "${{ fromJSON(needs.pick.outputs.verus_matrix || '"
-                self.assertTrue(matrix.startswith(prefix))
-                matrix = json.loads(matrix.removeprefix(prefix).removesuffix("') }}"))
+                self.assertEqual(matrix, "${{ fromJSON(needs.pick.outputs.verus_matrix || needs.changes.outputs.verus_matrix) }}")
+                raw = GITEA["jobs"]["changes"]["outputs"]["verus_matrix"]
+                matrix = json.loads(raw)
+                self.assertEqual([row["memory_gib"] for row in matrix["include"]], [4, 32, 13])
+                self.assertEqual(
+                    step(GITEA, "pick", "Compare trusted job history (gitea)")["env"]["VERUS_MATRIX"],
+                    "${{ needs.changes.outputs.verus_matrix }}",
+                )
+                matrix = {"include": [{k: v for k, v in row.items() if k != "memory_gib"} for row in matrix["include"]]}
             self.assertEqual(matrix, expected)
 
     def test_a_failed_proof_fails_the_run(self):
@@ -702,7 +718,10 @@ class Gitea(unittest.TestCase):
             for check in ("release.sh", "post_checks.py"):
                 proof_step, = [step for step in steps(doc, "verus") if check in step.get("run", "")]
                 self.assertNotIn("if", proof_step)
-                self.assertEqual(proof_step["env"], {"PROOF_ROOT": "${{ matrix.root }}"})
+                expected_env = {"PROOF_ROOT": "${{ matrix.root }}"}
+                if doc is GITEA and check == "release.sh":
+                    expected_env["VERUS_MEMORY_GIB"] = "${{ matrix.memory_gib }}"
+                self.assertEqual(proof_step["env"], expected_env)
             workspace = step(doc, "cargo-checks", "Audit the proof workspace")
             self.assertIn("vir_trust.py --check-inventory", workspace["run"])
             self.assertIn("cargo metadata --locked", workspace["run"])
@@ -716,8 +735,50 @@ class Gitea(unittest.TestCase):
         self.assertEqual(job["needs"], ["changes", "pick"])
         self.assertIn("needs.pick.outputs.verus_run != 'false'", job["if"])
         self.assertIn("needs.pick.outputs.verus_matrix || ", job["strategy"]["matrix"])
-        self.assertEqual(job["env"]["ARBITER_ARGS"], "--threads 8 --mem 32G")
+        self.assertEqual(job["env"]["ARBITER_ARGS"], "--threads 8 --mem ${{ matrix.memory_gib }}G")
         self.assertEqual(job["env"]["FORGE_NO_CANCEL_ON_FAILURE"], "true")
+
+    def test_verus_release_uses_seventy_percent_of_the_lease_for_bazel(self):
+        release = os.path.join(ROOT, "scripts", "verus", "release.sh")
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+            bin_dir = root / "bin"
+            bin_dir.mkdir()
+            sysroot = root / "sysroot"
+            (sysroot / "bin").mkdir(parents=True)
+            (sysroot / "lib").mkdir()
+            commands = {
+                "bazel": 'printf "%s\\n" "$@"\nexit 77\n',
+                "cargo": "exit 0\n",
+                "rustup": "echo sample-toolchain\n",
+                "rustc": f'if [ "$1" = --print ]; then echo "{sysroot}"; fi\n',
+            }
+            for name, body in commands.items():
+                command = bin_dir / name
+                command.write_text("#!/usr/bin/bash\n" + body)
+                command.chmod(0o755)
+            scripts = root / "scripts" / "verus"
+            scripts.mkdir(parents=True)
+            for name in ("proofs.bazel.in", "verify.sh", "pack_inputs.sh"):
+                (scripts / name).touch()
+            (root / ".bazelversion").touch()
+            for memory, mib in ((None, 22937), ("4", 2867), ("13", 9318), ("32", 22937), ("", None)):
+                with self.subTest(memory=memory):
+                    runner_temp = root / f"runner-{memory}"
+                    (runner_temp / "verus" / "verus-x86-linux").mkdir(parents=True)
+                    env = {"PATH": f"{bin_dir}:/usr/bin:/bin", "RUNNER_TEMP": str(runner_temp),
+                           "RUSTUP_HOME": str(root), "CI_RUSTUP": str(bin_dir / "rustup")}
+                    if memory is not None:
+                        env["VERUS_MEMORY_GIB"] = memory
+                    result = subprocess.run(["/usr/bin/bash", release, "core"], cwd=root, env=env,
+                                            capture_output=True, text=True)
+                    if mib is None:
+                        self.assertEqual(result.returncode, 1)
+                        self.assertIn("positive whole GiB request", result.stderr)
+                        self.assertFalse((runner_temp / "verus-out").exists())
+                    else:
+                        self.assertEqual(result.returncode, 77, result.stderr)
+                        self.assertIn(f"--local_resources=memory={mib}", result.stdout.splitlines())
 
     def test_only_release_inputs_and_mounted_proof_clients_invalidate_structure_proofs(self):
         pack = os.path.join(ROOT, "scripts/verus/pack_inputs.sh")
