@@ -1,3 +1,4 @@
+// verus: proven
 use super::super::pipeline_payload::{filter_input, transform};
 use super::super::pipeline_report::report;
 use super::super::step_terminal::retire;

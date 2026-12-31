@@ -1,9 +1,9 @@
 # Proofs for euhedral-core
 
-[Verus](https://github.com/verus-lang/verus) checks release ingest operations
+[Verus](https://github.com/verus-lang/verus) checks release ingest and frame operations
 and selected callers. The [proof index](proofs/README.md) links to the
 guarantees for queue ingest, single-use sources, fixed batches, dead letters
-and pipeline runners.
+pipeline runners and frame forms.
 
 ## Boundaries
 

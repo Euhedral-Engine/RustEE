@@ -1096,18 +1096,18 @@ fn randomized_hash(id_hash: u64, seed: u64) -> u64 {
     id_hash ^ hasher_api::mix_with_zero_check(seed)
 }
 
+mod batch;
+
 /// Executes each live frame in turn, stopping at the first error.
 #[allow(
     clippy::disallowed_methods,
     reason = "EXECUTOR-LIFECYCLE: batch Frame::execute helper for ArrayFrame and CollectionFrame"
 )]
 fn execute_all<'a>(frames: impl IntoIterator<Item = &'a mut FrameBox>) -> Result<(), FrameError> {
-    for frame in frames {
-        if frame.is_alive() {
-            frame.execute()?;
-        }
-    }
-    Ok(())
+    batch::execute(frames.into_iter(), |frame| {
+        batch::execute_live(frame, |frame| frame.is_alive(), |frame| frame.execute())
+    })
+    .0
 }
 
 #[cfg(test)]

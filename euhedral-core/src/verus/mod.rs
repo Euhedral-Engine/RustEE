@@ -1,5 +1,5 @@
 // verus: trusted
-//! Checks the same operation bodies used by the core ingest adapters.
+//! Checks the operation bodies shared by core ingest adapters and frame forms.
 
 // The native runtime uses hardware utilities for placement outside the ingest proofs.
 use euhedral_hardware_utils as _;
@@ -10,6 +10,10 @@ mod access;
 mod admission;
 #[path = "../ingest/array/batch.rs"]
 mod batch;
+#[path = "../frames/benchmark/routing.rs"]
+mod benchmark_routing;
+#[path = "../frames/callback/result.rs"]
+mod callback_result;
 #[path = "../ingest/pipeline_runner/cancellation.rs"]
 mod cancellation;
 #[path = "../ingest/cell.rs"]
@@ -20,12 +24,30 @@ mod contracts;
 mod demand;
 #[path = "../ingest/dead_letter/dispatch.rs"]
 mod dispatch;
+#[path = "../frames/batch.rs"]
+mod frame_batch;
+#[path = "../frames/once/continuation.rs"]
+mod once_continuation;
 #[path = "../ingest/pipeline_runner/outcome.rs"]
 mod outcome;
+#[path = "../frames/pipeline/payload.rs"]
+mod pipeline_payload;
+#[path = "../frames/pipeline/report.rs"]
+mod pipeline_report;
+#[path = "../frames/pipeline/routing.rs"]
+mod pipeline_routing;
+#[path = "../frames/pipeline/transition.rs"]
+mod pipeline_transition;
+#[path = "../frames/runnable/task.rs"]
+mod runnable_task;
 #[path = "../ingest/queue/signal.rs"]
 mod signal;
 #[path = "../ingest/single_use/slot.rs"]
 mod slot;
+#[path = "../frames/step/terminal.rs"]
+mod step_terminal;
+#[path = "../frames/step/transfer.rs"]
+mod step_transfer;
 #[path = "../ingest/pipeline_runner/submission.rs"]
 mod submission;
 #[path = "../ingest/queue/transfer.rs"]

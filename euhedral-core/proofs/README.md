@@ -8,9 +8,18 @@
 - [Dead-letter delivery](ingest/dead-letters.md) returns the original frame on refusal.
 - [Pipeline runner](ingest/pipeline_runner.md) accounts for admitted chains through completion and cancellation.
 
+## Frame forms
+
+- Array and collection frames share batch execution. An iterator advance takes one item, runs the step at most once, and stops the batch on the first execution error. Input order follows the Verus standard library iterator contract when the iterator obeys its prophetic laws.
+- Runnable and once frames invoke their task or continuation. Callback frames track the result through execution and finalization.
+- Benchmark and pipeline frames preserve their seed and placement rules. Pipeline operations track payload transformation and disposition through filtering, cancellation and outcome reporting.
+- Step frame operations track the frame through transfer, refusal, retirement and recycling.
+
+The frame proofs check normal returns under the supplied callback contracts. User callbacks, native frame storage, iterator implementations and scheduler dispatch remain trusted boundaries.
+
 ## Verification scope
 
-The [core proof module](../src/verus/mod.rs) loads production ingest
+The [core proof module](../src/verus/mod.rs) loads production ingest and frame
 operations by path with ghost state enabled. Native builds load those
 operations through adapters. The [file manifest](../verus-files.toml) lists
 checked files and pins the erased permission alias, crate root and proof

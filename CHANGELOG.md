@@ -149,6 +149,7 @@ Compact index of RustEE changes, newest first. Scan [Breaking Changes](#breaking
 
 | Date | Crates | Label | Upgrade Impact | Summary | Details |
 |---|---|---|---|---|---|
+| 2026-12-31 | core | `tests` | None | Frame execution proofs | [Details](docs/changelog/2026-12.md#frame-execution-proofs-euhedral-core-2026-12-31) |
 | 2026-12-30 | data-structures | `api` | Additive | Counted partition offers | Existing offers are unchanged -- [Details](docs/changelog/2026-12.md#counted-partition-offers-euhedral-data-structures-2026-12-30) |
 | 2026-12-30 | core | `fix` | Behavior | Finish pipeline cancellation after the last handle leaves | [Details](docs/changelog/2026-12.md#finish-pipeline-cancellation-after-the-last-handle-leaves-euhedral-core-2026-12-30) |
 | 2026-12-30 | core | `fix` | Behavior | Reserve the single-use frame before completion notification | [Details](docs/changelog/2026-12.md#reserve-the-single-use-frame-before-completion-notification-euhedral-core-2026-12-30) |
