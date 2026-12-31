@@ -341,9 +341,33 @@ fn start_on_first_client(
 }
 ```
 
-Call `driver.attach(&lattice)` to move serving to lattice workers, including open
-connections and pending work. If attachment fails, the error returns the driver
-so the caller can keep driving it. A refused `adopt_tcp` returns the client stream.
+A refused `adopt_tcp` returns the client stream. Call `driver.attach(&lattice)`
+to move serving to lattice workers, including open connections and pending work.
+
+#### Moving a running server
+
+Use `driver.attach_live(&lattice)` if you want to take the same server back
+later, including open bidirectional streams. Custom lattice executors see a
+pooled wrapper that runs the original frame with `DefaultExecutor`. With
+standard worker timing enabled, service-time metrics record both the frame
+body and the wrapper, which includes the frame's finalization. Ordinary
+`attach` dispatches the original frames directly. Both methods return the
+driver on refusal.
+
+Between exchanges, settle application work such as detached responders and
+independent stream subgraphs. Call `handle.detach_live()` and keep the old
+lattice running until `completion.try_take()` returns a `ManualHttpServer`
+or `completion.is_failed()` reports failure. The handoff waits for the
+server's dispatched frames to finish finalization. Pending I/O, queued work,
+and protocol state stay with the server. Its timeouts continue to run.
+Call `drive` or reattach it to resume processing.
+
+Only one handle clone can start a live handoff at a time. Shutdown can
+preempt it, and a discarded dispatch can cause it to fail. Dropping the
+completion before taking the driver resumes the old attachment if it is
+still paused. After transfer, drive or reattach to process a pending stop.
+
+#### Reusing bound sockets
 
 Use `handle.try_detach(policy)` to detach only when idle. It returns
 `WouldBlock` immediately while any TCP or QUIC connection is open or being
@@ -366,6 +390,10 @@ start one before the original drain deadline. Activity never extends that
 deadline. An immediate policy gives it no time, and `drain_limit: None` sets
 no deadline. Live streams stay on the original server and cannot transfer
 through the socket handoff. Ordinary `stop_with` closes intake as before.
+
+When HTTP/1.1 intake closes, the server continues to read the final admitted
+request body and discards any input beyond it, even while the response is
+pending.
 
 A successful TCP accept can race with detach. If the listener has yet to admit
 the client when detach claims intake, the handoff keeps that one unread stream,
