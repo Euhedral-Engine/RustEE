@@ -14,6 +14,7 @@ import sys
 
 from action_graph import ActionGraph, MissingAction, SourceInputs, file_key, label
 from catalog import TESTS, WINDOWS, inventory
+from proof_digest import proof_digests
 
 
 class Bazel:
@@ -27,6 +28,20 @@ class Bazel:
             cwd=self._workspace, stdout=subprocess.PIPE, text=True, check=True, timeout=600,
         )
         return result.stdout
+
+    def for_proofs(self, package):
+        startup = []
+        for option in self._startup:
+            if option.startswith("--output_base="):
+                startup.append(option + "-verus")
+            else:
+                startup.append(option)
+        if not any(option.startswith("--output_base=") for option in startup):
+            startup.append(f"--output_base={package / '.bazel-output'}")
+        return Bazel(package, startup)
+
+    def shutdown(self):
+        self._run("shutdown")
 
     def query(self, expression):
         return [label(target) for target in self._run("query", "--consistent_labels", "--output=label", expression).splitlines()]
@@ -182,10 +197,26 @@ def compute(workspace, bazel, rows, image):
         flags: test_settings(workspace, flags)
         for flags in {tuple(row["flags"]) for row in rows.values() if row["kind"] == "test"}
     }
-    resolved = validate_targets(bazel, rows, settings)
+    ordinary = {name: row for name, row in rows.items() if row["step"] != "verus"}
+    proofs = {}
+    for name, row in rows.items():
+        if row["step"] != "verus":
+            continue
+        try:
+            proofs[name] = (row["targets"], metadata(workspace, row, image, None))
+        except OSError as error:
+            print(f"Digest unavailable for {name}: {error}", file=sys.stderr)
+    digests = {}
+    if proofs:
+        try:
+            digests.update(proof_digests(workspace, bazel, proofs))
+        except (OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
+            print(f"Verus digests unavailable: {error}", file=sys.stderr)
+    if not ordinary:
+        return digests
+    resolved = validate_targets(bazel, ordinary, settings)
     sources = SourceInputs(workspace, bazel.output_base())
     groups = defaultdict(dict)
-    digests = {}
     hardware = None
     # Ordinary Linux Bazel has no GPU, and Windows actions need the Windows execution host.
     if os.environ.get("CI_DIGEST_DEVICE") == "1":
@@ -193,7 +224,7 @@ def compute(workspace, bazel, rows, image):
             hardware = gpu_identity()
         except (OSError, subprocess.SubprocessError, ValueError) as error:
             print(f"Device digests unavailable: {error}", file=sys.stderr)
-    for name, row in rows.items():
+    for name, row in ordinary.items():
         flags = tuple(row["flags"])
         if WINDOWS in flags and os.name != "nt":
             continue
