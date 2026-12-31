@@ -10,7 +10,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from action_graph import ActionGraph, SourceInputs
 from catalog import NORMAL_TESTS, inventory
 from proof_digest import proof_inventory
-from digest import compute, gpu_identity, main, metadata, test_settings
+from digest import compact_catalog, compute, gpu_identity, main, metadata, test_settings
+from pick_workflow import catalog_names
 
 
 class DigestTests(unittest.TestCase):
@@ -178,7 +179,7 @@ class DigestTests(unittest.TestCase):
             main()
         self.assertEqual(1, error.exception.code)
         self.assertIn("release-core: missing test", stderr.write.call_args.args[0])
-        emit.assert_called_once_with("catalog", [])
+        emit.assert_called_once_with("catalog", {})
 
     def test_gpu_identity_is_bound_to_visible_device_order(self):
         first = "GPU-12345678-1234-1234-1234-123456789abc"
@@ -251,6 +252,14 @@ class DigestTests(unittest.TestCase):
         driver.chmod(0o755)
         self.assertNotEqual(before, metadata(self.workspace, weak, "image", None))
         self.assertEqual(core_before, metadata(self.workspace, core, "image", None))
+
+    def test_catalog_round_trips_with_shared_check_prefixes(self):
+        names = ["linux-tests/first:one", "linux-tests/first:two", "device/card:check"]
+        self.assertEqual(compact_catalog(names), {
+            "device": ["card:check"], "linux-tests": ["first:one", "first:two"],
+        })
+        self.assertEqual(catalog_names(compact_catalog(names)), sorted(names))
+        self.assertEqual(catalog_names(names), names)
 
     def test_sizing_changes_do_not_change_execution_identity(self):
         (self.workspace / ".bazelrc").touch()

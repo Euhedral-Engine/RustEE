@@ -45,6 +45,22 @@ def git(*args):
     ).stdout.strip()
 
 
+def catalog_names(value):
+    if isinstance(value, dict):
+        catalog = []
+        for step, targets in value.items():
+            if not re.fullmatch(r"[a-z0-9-]+", step) or not isinstance(targets, list):
+                raise ValueError("Invalid configured target catalog")
+            for target in targets:
+                if not isinstance(target, str) or not target:
+                    raise ValueError("Invalid configured target name")
+                catalog.append(f"{step}/{target}")
+        return catalog
+    if isinstance(value, list):
+        return value
+    raise ValueError("Invalid configured target catalog")
+
+
 def verified_inputs(env):
     event = env["EVENT"]
     if event not in {"push", "pull_request"} or env.get("DIGEST_RESULT") != "success":
@@ -56,8 +72,8 @@ def verified_inputs(env):
             if git("rev-parse", "--verify", f"{base_sha}:{path}") != git("rev-parse", "--verify", f"HEAD:{path}"):
                 return None
     digests = json.loads(env["DIGESTS"])
-    catalog = json.loads(env["CATALOG"])
-    if not isinstance(digests, dict) or not isinstance(catalog, list):
+    catalog = catalog_names(json.loads(env["CATALOG"]))
+    if not isinstance(digests, dict):
         return None
     if any(not isinstance(key, str) or "\n" in key for key in catalog):
         return None

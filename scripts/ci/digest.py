@@ -274,6 +274,14 @@ def compute(workspace, bazel, rows, image, device_identity=None):
     return digests
 
 
+def compact_catalog(keys):
+    by_step = defaultdict(list)
+    for key in sorted(keys):
+        step, _, target = key.partition("/")
+        by_step[step].append(target)
+    return dict(by_step)
+
+
 def emit(name, value):
     payload = json.dumps(value, sort_keys=True, separators=(",", ":"))
     if output := os.environ.get("GITHUB_OUTPUT"):
@@ -294,7 +302,7 @@ def main():
     workspace = Path.cwd()
     bazel = Bazel(workspace, flags)
     rows = inventory(workspace, bazel.query)
-    emit("catalog", sorted(rows))
+    emit("catalog", compact_catalog(rows))
     if args.only:
         rows = {name: rows[name] for name in args.only}
     try:
