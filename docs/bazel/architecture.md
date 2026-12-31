@@ -300,6 +300,11 @@ leaves checks eligible to run, and manual dispatch runs the full suite. The vend
 files, GPU tags, and proof workspace retain their own validations. Matching Miri and Verus rows are removed before the
 runner allocates workers.
 
+A pull request against a base without the trusted picker runs its full checks. A protected-main manual dispatch runs
+all checks and can seed later runs from keyed outcomes it observes. The publisher rechecks the first-parent status
+history before carrying a Windows pass. A merge can inherit prior PR evidence only when the tree and trusted CI
+inputs match.
+
 Device analysis uses the GPU runner and includes the card, driver, and runtime libraries. A scheduled device worker
 runs the full device selection when its runtime identity is unavailable or differs from analysis. Windows computes
 ordinary test and Clippy digests in the executing VM. The runner supplies `FORGE_WINDOWS_IMAGE` in the form

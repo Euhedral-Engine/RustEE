@@ -2,15 +2,19 @@
 
 import json
 from pathlib import Path
+from types import SimpleNamespace
 import sys
 import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from attest import exact_tree_windows, records, windows_results
-from pick import Gitea, clean_merge, decode_groups, exact_tree_evidence, match_history, merged_checks, plan, windows_history
+from attest import exact_tree_windows, prepare_records, records, windows_results
+from pick import DEVICE_JOB, DEVICE_STEP, Gitea, clean_merge, decode_groups, exact_tree_evidence, match_history, merged_checks, plan, windows_history
 from run_selected import target_results
 from pick_workflow import MAX_OUTPUT_BYTES, RELEASE_KEYS, VERUS_ROWS, bounded_selection, compact_groups, packed, remaining_work, verus_groups
+
+from selection_wire import decode as decode_selection, encode as encode_selection
+from windows_wire import pack as pack_windows
 
 KEY = "a" * 16
 OTHER = "b" * 16
@@ -98,6 +102,20 @@ class PickTests(unittest.TestCase):
         self.assertEqual(history, {windows: [[OTHER, "failure", HEAD]]})
         self.assertLessEqual(len(json.dumps(history, separators=(",", ":")).encode()), 125)
 
+    def test_exact_tree_gpu_evidence_requires_matching_fingerprints_and_real_execution(self):
+        key = "device/euhedral-gpu:device_test"
+        fingerprint = "d" * 64
+        report = f'rustee-bazel-evidence-v1 {key} success\nrustee-bazel-digests-v1 {{"{key}":"{KEY}"}}\n'
+        record = {"status": "completed", "conclusion": "success",
+                  "steps": [{"name": DEVICE_STEP, "conclusion": "success"}]}
+        jobs = {DEVICE_JOB: record}
+        self.assertEqual(exact_tree_evidence(report, jobs), {})
+        self.assertEqual(exact_tree_evidence(report + f"rustee-device-identity-v1 {fingerprint} unknown\n", jobs), {})
+        observed = report + f"rustee-device-identity-v1 {fingerprint} {fingerprint}\n"
+        self.assertEqual(exact_tree_evidence(observed, jobs), {key: KEY})
+        record["steps"][0]["conclusion"] = "skipped"
+        self.assertEqual(exact_tree_evidence(observed, jobs), {})
+
     def test_windows_merge_evidence_requires_an_observed_successful_windows_step(self):
         windows = "windows-tests/euhedral-core:unit_test"
         logs = (
@@ -128,6 +146,23 @@ class PickTests(unittest.TestCase):
         self.assertEqual(windows_results(
             json.dumps(dict.fromkeys(keys, KEY)), json.dumps({"selected": keys, "carried": {}}),
         ), ({}, {}, {"selected": [], "carried": {}}))
+
+    def test_null_status_creators_do_not_obscure_valid_bot_results(self):
+        null_creator = status("failure", KEY, number=2) | {"creator": None}
+        api = History({HEAD: [null_creator, status("success", KEY)]})
+        self.assertEqual(match_history({"test": KEY}, [HEAD], api), ({"test": HEAD}, set()))
+
+    def test_large_selection_round_trips_with_shared_ancestors(self):
+        keys = [f"linux-clippy/euhedral-data-structures:generated_rust_test_target_{index}" for index in range(573)]
+        raw = {"selected": keys[:1], "carried": dict.fromkeys(keys[1:]), "merged": {}}
+        for name in raw["carried"]:
+            raw["carried"][name] = BASE
+        encoded = packed(encode_selection(raw))
+        self.assertGreater(len(packed(raw)), MAX_OUTPUT_BYTES)
+        self.assertLess(len(encoded), MAX_OUTPUT_BYTES)
+        self.assertEqual(decode_selection(encoded), raw)
+        with self.assertRaises(ValueError):
+            decode_selection(json.dumps({"selected": keys[:1], "carried": [[BASE, keys[:1]]]}))
 
     def test_status_reader_keeps_trusted_results_past_a_thousand_statuses(self):
         api = Gitea("https://example.invalid/api/v1", "owner/repo", "")
@@ -318,6 +353,93 @@ class AttestTests(unittest.TestCase):
         self.assertEqual(list(records(
             self.groups, {}, self.digests, selection, {"test": "failure"},
         )), [("lint", "success", f"carried from {BASE[:8]}; key {KEY}")])
+
+
+class ProtectedNativeTests(unittest.TestCase):
+    DEVICE = "device/euhedral-gpu:device_test"
+    WIN = "windows-tests/euhedral-core:unit_test"
+    WIN_STEP = "Run Bazel tests on Windows"
+    GPU_ID = "d" * 64
+
+    def args(self, selected=(), carried=None, event="push"):
+        return SimpleNamespace(
+            groups={self.DEVICE: {"job": DEVICE_JOB, "step": DEVICE_STEP}}, digests={self.DEVICE: KEY},
+            selection={"selected": list(selected), "carried": carried or {}, "merged": {}},
+            event=event, sha=HEAD, before=BASE,
+        )
+
+    def test_gpu_mismatch_never_attests_execution_or_a_carried_pass(self):
+        args = self.args(carried={self.DEVICE: BASE})
+        api = History({HEAD: []})
+        jobs = {DEVICE_JOB: job("failure") | {"steps": [{"name": DEVICE_STEP, "conclusion": "failure"}]}}
+        env = {"DEVICE_EXPECTED": self.GPU_ID, "DEVICE_EVIDENCE": f"{self.DEVICE} failure"}
+        for actual in ("", "f" * 64):
+            self.assertEqual(list(prepare_records(api, args, jobs, env | {"DEVICE_EXECUTED": actual})), [])
+        matched = env | {"DEVICE_EXECUTED": self.GPU_ID}
+        self.assertEqual(list(prepare_records(api, args, jobs, matched)), [
+            (self.DEVICE, "failure", f"key {KEY}")
+        ])
+        jobs[DEVICE_JOB]["conclusion"] = "cancelled"
+        self.assertEqual(list(prepare_records(api, args, jobs, matched)), [])
+
+    def test_explicit_gpu_reuse_requires_available_and_consistent_analysis(self):
+        args = self.args(carried={self.DEVICE: BASE})
+        api = History({HEAD: []})
+        self.assertEqual(list(prepare_records(api, args, {}, {"DEVICE_SKIPPED": "true"})), [])
+        env = {"DEVICE_EXPECTED": self.GPU_ID, "DEVICE_SKIPPED": "true"}
+        self.assertEqual(list(prepare_records(api, args, {DEVICE_JOB: job("skipped")}, env)), [
+            (self.DEVICE, "success", f"carried from {BASE[:8]}; key {KEY}")
+        ])
+        self.assertEqual(list(prepare_records(api, args, {DEVICE_JOB: job("success")}, env)), [])
+
+    def test_windows_carry_rechecks_current_trusted_history(self):
+        args = self.args()
+        groups = {"Windows Bazel checks": job("success") | {
+            "steps": [{"name": self.WIN_STEP, "conclusion": "success"}],
+        }}
+        env = {
+            "WINDOWS_DIGESTS": pack_windows({self.WIN: KEY}),
+            "WINDOWS_SELECTION": pack_windows({"selected": [], "carried": {self.WIN: BASE}}),
+        }
+        prior = [status("success", KEY, check=self.WIN)]
+        with patch("attest.run_git", return_value=f"{HEAD}\n{BASE}\n"):
+            api = History({HEAD: [status("failure", OTHER, check=self.WIN)], BASE: prior})
+            self.assertEqual(list(prepare_records(api, args, groups, env)), [
+                (self.WIN, "success", f"carried from {BASE[:8]}; key {KEY}")
+            ])
+            api = History({HEAD: [status("failure", KEY, check=self.WIN)], BASE: prior})
+            self.assertEqual(list(prepare_records(api, args, groups, env)), [])
+            api = History({HEAD: [], BASE: OSError("missing ancestor status")})
+            self.assertEqual(list(prepare_records(api, args, groups, env)), [])
+
+    def test_manual_dispatch_can_publish_only_observed_keyed_results(self):
+        args = self.args(event="workflow_dispatch")
+        api = History({HEAD: []})
+        jobs = {"Windows Bazel checks": job("success") | {
+            "steps": [{"name": self.WIN_STEP, "conclusion": "success"}],
+        }}
+        env = {
+            "WINDOWS_DIGESTS": pack_windows({self.WIN: KEY}),
+            "WINDOWS_SELECTION": pack_windows({"selected": [self.WIN], "carried": {}}),
+            "WINDOWS_EVIDENCE": pack_windows(f"{self.WIN} success"),
+        }
+        self.assertEqual(list(prepare_records(api, args, jobs, env)), [(self.WIN, "success", f"key {KEY}")])
+        jobs["Windows Bazel checks"]["steps"][0]["conclusion"] = "skipped"
+        self.assertEqual(list(prepare_records(api, args, jobs, env)), [])
+        jobs["Windows Bazel checks"]["conclusion"] = "cancelled"
+        self.assertEqual(list(prepare_records(api, args, jobs, env)), [])
+
+    def test_windows_merge_seeding_requires_verified_merge_and_exact_observed_evidence(self):
+        args = self.args()
+        api = History({HEAD: []})
+        with patch("attest.clean_merge", return_value=(BASE, {self.WIN: KEY})) as proof:
+            self.assertEqual(list(prepare_records(api, args, {}, {})), [])
+            proof.assert_not_called()
+            self.assertEqual(list(prepare_records(api, args, {}, {"VERIFIED_MERGE": "true"})), [
+                (self.WIN, "success", f"carried from {BASE[:8]}; key {KEY}")
+            ])
+        with patch("attest.clean_merge", return_value=None):
+            self.assertEqual(list(prepare_records(api, args, {}, {"VERIFIED_MERGE": "true"})), [])
 
 
 if __name__ == "__main__":

@@ -10,6 +10,7 @@ import sys
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 from merge_push import Doubt, REPO, SHA, check_history, merged_pull_request, run_git
+from selection_wire import TRUSTED_PICK_PATHS
 from windows_wire import MAX_JSON_BYTES, PREFIX as WINDOWS_WIRE_PREFIX
 from windows_wire import pack as pack_windows, unpack as unpack_windows
 
@@ -20,6 +21,9 @@ GATE_USER = "gate-rustee"
 RUN_STEP = "Run selected targets"
 REPORT_STEP = "Report Bazel target evidence (gitea)"
 FAILURES = frozenset(("failure", "error"))
+DEVICE_FINGERPRINT = re.compile(r"[0-9a-f]{64}")
+DEVICE_JOB = "GPU device tests"
+DEVICE_STEP = "Run GPU device tests (gitea)"
 WINDOWS_STEPS = {
     "windows-tests": "Run Bazel tests on Windows",
     "windows-clippy": "Run Clippy on Windows",
@@ -229,20 +233,32 @@ def target_evidence(value):
     return results
 
 
+def device_runtime_matches(expected, executed):
+    return DEVICE_FINGERPRINT.fullmatch(expected) is not None and expected == executed
+
+
 def exact_tree_evidence(logs, jobs=None, groups=None):
     markers = {name: [] for name in (
         "rustee-bazel-evidence-v1", "rustee-bazel-digests-v1",
-        "rustee-windows-evidence-v1", "rustee-windows-digests-v1",
+        "rustee-windows-evidence-v1", "rustee-windows-digests-v1", "rustee-device-identity-v1",
     )}
     for line in logs.splitlines():
         line = re.sub(r"^\d{4}-\d{2}-\d{2}T\S+ +", "", line)
         marker, _, value = line.partition(" ")
         if marker in markers:
             markers[marker].append(value)
-    reports, digests, windows_reports, windows_digests = markers.values()
+    reports, digests, windows_reports, windows_digests, device_identities = markers.values()
     if len(reports) != 1 or len(digests) != 1:
         return {}
-    passed = {name for name, result in target_evidence(reports[0]).items() if result == "success"}
+    device_matches = False
+    if len(device_identities) == 1:
+        identities = device_identities[0].split()
+        if len(identities) == 2 and device_runtime_matches(*identities):
+            device_matches = execution((jobs or {}).get(DEVICE_JOB, {}), DEVICE_STEP) == "success"
+    passed = {
+        name for name, result in target_evidence(reports[0]).items()
+        if result == "success" and (not name.startswith("device/") or device_matches)
+    }
     for name, group in (groups or {}).items():
         if name.startswith(("miri/", "verus/")) and check_execution(group, jobs or {}) == "success":
             passed.add(name)
@@ -276,8 +292,9 @@ def clean_merge(api, sha, before, groups=None):
     check_history(sha, before, head, run_git)
     if run_git("rev-parse", f"{head}^{{tree}}") != run_git("rev-parse", f"{sha}^{{tree}}"):
         return None
-    path = ".gitea/workflows/ci.yml"
-    if run_git("rev-parse", f"{before}:{path}") != run_git("rev-parse", f"{head}:{path}"):
+    try:
+        run_git("diff", "--quiet", before, head, "--", *TRUSTED_PICK_PATHS)
+    except subprocess.CalledProcessError:
         return None
     runs = api.pages(f"/actions/runs?head_sha={head}&event=pull_request", "workflow_runs")
     matching = [

@@ -195,7 +195,7 @@ jobs:
 
   digest:
     name: Bazel action digests (gitea)
-    if: github.event_name != 'workflow_dispatch'
+    if: "!cancelled()"
     runs-on: arbiter-docker-bazel
     defaults:
       run:
@@ -222,7 +222,7 @@ jobs:
 
   device-digest:
     name: GPU device action digests (gitea)
-    if: github.event_name != 'workflow_dispatch'
+    if: "!cancelled()"
     runs-on: arbiter-gpu-bazel
     defaults:
       run:
@@ -332,7 +332,9 @@ jobs:
         run: |
           if [ "$EVENT" = pull_request ]; then
             trusted=$(mktemp -d)
-            if /usr/bin/git show "refs/remotes/origin/$DEFAULT_BRANCH:scripts/ci/pick_workflow.py" > "$trusted/pick_workflow.py"; then
+            base="refs/remotes/origin/$DEFAULT_BRANCH"
+            if /usr/bin/git show "$base:scripts/ci/pick_workflow.py" > "$trusted/pick_workflow.py" &&
+               /usr/bin/git show "$base:scripts/ci/selection_wire.py" > "$trusted/selection_wire.py"; then
               /usr/bin/python3 -I "$trusted/pick_workflow.py"
             fi
           else
@@ -513,6 +515,8 @@ jobs:
       BAZEL_SELECTION: ${{ needs.pick.outputs.selection }}
     outputs:
       evidence: ${{ steps.evidence.outputs.targets }}
+      expected_identity: ${{ needs.device-digest.result == 'success' && needs.device-digest.outputs.identity || '' }}
+      executed_identity: ${{ steps.tests.outputs.identity }}
       digests: ${{ needs.pick.outputs.digests }}
     steps:
       - name: Copy the runner's checkout (gitea)
@@ -525,13 +529,15 @@ jobs:
           echo "LD_LIBRARY_PATH=$EUHEDRAL_NVRTC_DIR${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" >> "$GITHUB_ENV"
 
       - name: Run GPU device tests (gitea)
+        id: tests
         run: |
-          if [ -n "$DEVICE_IDENTITY" ] && current=$(/usr/bin/python3 -I scripts/ci/native_identity.py) && [ "$current" = "$DEVICE_IDENTITY" ]; then
+          if [[ "$DEVICE_IDENTITY" =~ ^[0-9a-f]{64}$ ]] && current=$(/usr/bin/python3 -I scripts/ci/native_identity.py) && [ "$current" = "$DEVICE_IDENTITY" ]; then
             export BAZEL_RESULTS
             BAZEL_RESULTS=$(mktemp "$RUNNER_TEMP/device-targets.XXXXXXXX")
             echo "BAZEL_RESULTS=$BAZEL_RESULTS" >> "$GITHUB_ENV"
+            printf 'identity=%s\n' "$current" >> "$GITHUB_OUTPUT"
           else
-            unset BAZEL_SELECTION
+            unset BAZEL_SELECTION BAZEL_RESULTS
           fi
           /usr/bin/python3 -I scripts/ci/run_selected.py device test //euhedral-memory/... //euhedral-gpu/... //euhedral-media/... -- \
             --config=ci --config=gpu --local_test_jobs=1
@@ -1080,7 +1086,10 @@ jobs:
           DEVICE_EVIDENCE: ${{ needs.device-bazel.outputs.evidence }}
           WINDOWS_EVIDENCE: ${{ needs.windows-bazel.outputs.evidence }}
           WINDOWS_DIGESTS: ${{ needs.windows-bazel.outputs.digests }}
+          DEVICE_EXPECTED: ${{ needs.device-bazel.outputs.expected_identity }}
+          DEVICE_EXECUTED: ${{ needs.device-bazel.outputs.executed_identity }}
         run: |
+          printf 'rustee-device-identity-v1 %s %s\n' "$DEVICE_EXPECTED" "$DEVICE_EXECUTED"
           printf 'rustee-windows-evidence-v1 %s\n' "$WINDOWS_EVIDENCE"
           printf 'rustee-windows-digests-v1 %s\n' "$WINDOWS_DIGESTS"
           printf 'rustee-bazel-evidence-v1 %s,%s,%s\n' "$BAZEL_EVIDENCE" "$RELEASE_EVIDENCE" "$DEVICE_EVIDENCE"
@@ -1088,8 +1097,8 @@ jobs:
 
   attest:
     name: Attest Bazel target results (gitea)
-    needs: [pick, bazel, bazel-release, device-bazel, windows-bazel, ci-ok]
-    if: "!cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.pick.outputs.selection != ''"
+    needs: [changes, pick, bazel, bazel-release, device-digest, device-bazel, windows-bazel, ci-ok]
+    if: "!cancelled() && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main' && needs.changes.result == 'success' && (needs.pick.outputs.selection != '' || needs.windows-bazel.outputs.digests != '')"
     runs-on: arbiter-host-homelab
     defaults:
       run:
@@ -1121,15 +1130,19 @@ jobs:
         env:
           PATH: /usr/bin:/bin
           GITHUB_API_URL: ${{ github.server_url }}/api/v1
-          DIGESTS: ${{ needs.pick.outputs.digests }}
-          SELECTION: ${{ needs.pick.outputs.selection }}
-          GROUPS: ${{ needs.pick.outputs.groups }}
+          DIGESTS: ${{ needs.pick.outputs.digests || '{}' }}
+          SELECTION: ${{ needs.pick.outputs.selection || '{"selected":[],"carried":{},"merged":{}}' }}
+          GROUPS: ${{ needs.pick.outputs.groups || '{}' }}
           BAZEL_EVIDENCE: ${{ needs.bazel.outputs.evidence }}
           RELEASE_EVIDENCE: ${{ needs.bazel-release.outputs.evidence }}
           DEVICE_EVIDENCE: ${{ needs.device-bazel.outputs.evidence }}
           WINDOWS_EVIDENCE: ${{ needs.windows-bazel.outputs.evidence }}
           WINDOWS_DIGESTS: ${{ needs.windows-bazel.outputs.digests }}
           WINDOWS_SELECTION: ${{ needs.windows-bazel.outputs.selection }}
+          VERIFIED_MERGE: ${{ needs.changes.outputs.verified_merge }}
+          DEVICE_EXPECTED: ${{ needs.device-digest.result == 'success' && needs.device-digest.outputs.identity || '' }}
+          DEVICE_EXECUTED: ${{ needs.device-bazel.outputs.executed_identity }}
+          DEVICE_SKIPPED: ${{ needs.device-bazel.result == 'skipped' && (needs.pick.outputs.device_run == 'false' || needs.changes.outputs.verified_merge == 'true') }}
           BEFORE: ${{ github.event.before }}
         run: |
           if [ -z "${FORGE_CI_SECRETS:-}" ] || [ ! -r "$FORGE_CI_SECRETS/gate.token" ]; then

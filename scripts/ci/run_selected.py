@@ -10,8 +10,11 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from selection_wire import decode as decode_selection, decode_value as decode_selection_value
+from windows_wire import MAX_JSON_BYTES, PREFIX as WINDOWS_WIRE_PREFIX, unpack as unpack_windows
+
 LABEL = re.compile(r"//[a-zA-Z0-9._+/-]*:[a-zA-Z0-9._+/@=-]+")
-ANCESTOR = re.compile(r"[0-9a-f]{40}")
 TEST_RULES = r'kind(".*_test rule", {pattern}) except attr(tags, "(\[|, )(manual|gpu|exclusive)(,|\])", {pattern})'
 DEVICE_RULES = r'kind(".*_test rule", {pattern}) intersect attr(tags, "(\[|, )gpu(,|\])", {pattern}) except attr(tags, "(\[|, )manual(,|\])", {pattern})'
 BUILD_RULES = r'kind(".* rule", {pattern}) except attr(tags, "(\[|, )manual(,|\])", {pattern})'
@@ -19,21 +22,14 @@ BUILD_RULES = r'kind(".* rule", {pattern}) except attr(tags, "(\[|, )manual(,|\]
 
 def carried_keys(selection):
     try:
-        result = json.loads(selection)
-        carried = result["carried"]
-        selected = result["selected"]
-        merged = result.get("merged", {})
-        if not isinstance(carried, dict) or not isinstance(selected, list) or not isinstance(merged, dict):
-            return frozenset()
-        if set(merged) & set(carried):
-            return frozenset()
-        carried = carried | merged
-        if any(not isinstance(value, str) or not ANCESTOR.fullmatch(value) for value in carried.values()):
-            return frozenset()
-        if any(not isinstance(key, str) or key in carried for key in selected):
-            return frozenset()
-        return frozenset(carried)
-    except (KeyError, TypeError, ValueError):
+        if isinstance(selection, dict):
+            result = decode_selection_value(selection)
+        elif selection.startswith(WINDOWS_WIRE_PREFIX):
+            result = decode_selection_value(unpack_windows(selection))
+        else:
+            result = decode_selection(selection)
+        return frozenset(result["carried"] | result["merged"])
+    except (AttributeError, KeyError, TypeError, ValueError):
         return frozenset()
 
 
@@ -117,8 +113,12 @@ def run(step, kind, selected, flags):
 def selection_input(step):
     if step.startswith("windows-") and (path := os.environ.get("BAZEL_SELECTION_FILE")):
         try:
-            return Path(path).read_text(encoding="ascii")
-        except (OSError, ValueError):
+            with Path(path).open(encoding="ascii") as stream:
+                payload = stream.read(MAX_JSON_BYTES + 1)
+            if len(payload) <= MAX_JSON_BYTES:
+                return json.loads(payload)
+            return None
+        except (OSError, ValueError, RecursionError):
             return None
     return os.environ.get("BAZEL_SELECTION")
 

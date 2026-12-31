@@ -270,8 +270,10 @@ class Twins(unittest.TestCase):
             self.assertIn('legacy["outputs"](graph, set(graph.dirs), True, "selector migration", selection)', chosen["run"])
             self.assertIn('--base "$BEFORE"', chosen["run"])
             self.assertNotIn("git diff", chosen["run"])
-        self.assertIn('git show "refs/remotes/origin/$DEFAULT_BRANCH:scripts/ci/pick_workflow.py"',
-                      step(GITEA, "pick", "Compare trusted job history (gitea)")["run"])
+        trusted_pick = step(GITEA, "pick", "Compare trusted job history (gitea)")["run"]
+        self.assertIn('base="refs/remotes/origin/$DEFAULT_BRANCH"', trusted_pick)
+        self.assertIn('git show "$base:scripts/ci/pick_workflow.py"', trusted_pick)
+        self.assertIn('git show "$base:scripts/ci/selection_wire.py"', trusted_pick)
 
     def test_the_lock_scanner_runs_when_any_crate_changes_or_on_comment_only_changes(self):
         for doc in (GITEA, GITHUB):
@@ -404,10 +406,10 @@ class Gitea(unittest.TestCase):
             "check-repo": "needs.changes.outputs.any == 'true'",
             "bazel": f"!cancelled() && needs.changes.result == 'success' && ({ANY_OR_LINT})",
             "bazel-release": f"!cancelled() && needs.changes.result == 'success' && ({BAZEL_RELEASE_IF}) && needs.pick.outputs.release_run != 'false'",
-            "digest": "github.event_name != 'workflow_dispatch'",
-            "device-digest": "github.event_name != 'workflow_dispatch'",
+            "digest": "!cancelled()",
+            "device-digest": "!cancelled()",
             "pick": "!cancelled() && needs.changes.result == 'success' && needs.digest.result == 'success'",
-            "attest": "!cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.pick.outputs.selection != ''",
+            "attest": "!cancelled() && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main' && needs.changes.result == 'success' && (needs.pick.outputs.selection != '' || needs.windows-bazel.outputs.digests != '')",
             "device-bazel": "!cancelled() && needs.changes.result == 'success' && needs.changes.outputs.verified_merge != 'true' && needs.pick.outputs.device_run != 'false'",
             "miri": "!cancelled() && needs.changes.result == 'success' && needs.changes.outputs.miri == 'true' && needs.pick.outputs.miri_run != 'false'",
             "verus": "!cancelled() && needs.changes.result == 'success' && needs.changes.outputs.proofs == 'true' && needs.pick.outputs.verus_run != 'false'",
@@ -538,6 +540,18 @@ class Gitea(unittest.TestCase):
         self.assertIn("cargo doc --no-deps -p euhedral-memory -p euhedral-gpu --features cuda,vulkan", warm_text)
         self.assertIn("cargo doc --no-deps -p euhedral-media --features nvidia,fake", warm_text)
         self.assertIn("--cfg loom", warm_text)
+
+    def test_native_attestation_receives_expected_and_executed_identity(self):
+        gpu = GITEA["jobs"]["device-bazel"]
+        self.assertEqual(gpu["outputs"]["executed_identity"], "${{ steps.tests.outputs.identity }}")
+        command = step(GITEA, "device-bazel", "Run GPU device tests (gitea)")["run"]
+        self.assertIn("printf 'identity=%s\\n'", command)
+        self.assertIn("unset BAZEL_SELECTION BAZEL_RESULTS", command)
+        record = step(GITEA, "attest", "Record trusted target results (gitea)")["env"]
+        self.assertIn("needs.device-digest.outputs.identity", record["DEVICE_EXPECTED"])
+        self.assertEqual(record["DEVICE_EXECUTED"], "${{ needs.device-bazel.outputs.executed_identity }}")
+        self.assertEqual(record["WINDOWS_SELECTION"], "${{ needs.windows-bazel.outputs.selection }}")
+        self.assertEqual(record["VERIFIED_MERGE"], "${{ needs.changes.outputs.verified_merge }}")
 
     def test_the_device_job_runs_bazel_gpu_tests_on_a_shared_grant_of_the_card(self):
         self.assertNotIn("device", GITEA["jobs"])
