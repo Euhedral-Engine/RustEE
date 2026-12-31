@@ -220,16 +220,15 @@ fn exact_item(source: &str, head: &str, expected: &str) -> bool {
     sha256(text.as_bytes()) == expected
 }
 
-fn has_base_mount(source: &str, body: &[Token], module: &str, public: bool) -> bool {
-    let visibility = if public { "pub " } else { "" };
-    let declaration = format!("#[path = \"base/{module}.rs\"]\n{visibility}mod {module};");
+fn has_base_mount(source: &str, body: &[Token], module: &str) -> bool {
+    let declaration = format!("#[path = \"base/{module}.rs\"]\nmod {module};");
     unconditional_item_start(body, &tokens(&declaration)).is_some_and(|at| {
         source
             .lines()
             .skip(body[at].line - 1)
             .take(2)
             .eq(declaration.lines())
-            && (public || unconditional_private_module(body, &declaration))
+            && unconditional_private_module(body, &declaration)
     })
 }
 
@@ -334,7 +333,7 @@ pub(super) fn problems(sources: &[Source]) -> Vec<String> {
             "error",
         ]
         .iter()
-        .all(|module| has_base_mount(&source.text, &body, module, false))
+        .all(|module| has_base_mount(&source.text, &body, module))
             && [
                 "pub use error::{Failure, FrameError};",
                 "pub use header::FrameHeader;",
@@ -485,7 +484,7 @@ pub(super) unsafe fn recover_failure<T>(pointer: *mut T) -> Box<T> {",
             unconditional_item_start(&body, &tokens(&format!("pub mod {module};"))).is_some()
         })
             && unconditional_item_start(&body, &tokens("pub mod dummy;")).is_some()
-            && has_base_mount(&source.text, &body, "batch", false)
+            && has_base_mount(&source.text, &body, "batch")
             && unconditional_module_item(
                 &body,
                 "#[allow(clippy::disallowed_methods, reason = \"EXECUTOR-LIFECYCLE: batch Frame::execute helper for ArrayFrame and CollectionFrame\")] fn execute_all<'a>(frames: impl IntoIterator<Item = &'a mut FrameBox>) -> Result<(), FrameError> {",
