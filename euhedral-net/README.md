@@ -179,7 +179,8 @@ be overlapped (`std::net::TcpListener::bind` creates overlapped sockets by defau
 `stop_now` to shut down gracefully or immediately, and register `on_intake_closed` (or poll
 `is_intake_closed`) to observe the point when the listener socket has closed and every open
 HTTP/1.1, HTTP/2, and HTTP/3 connection refuses new requests and streams while in-flight streams
-continue draining.
+continue draining. After the server retires, stop and intake-closed callbacks
+registered on a retained handle run on the registering thread.
 
 Key `HttpServerConfig` defaults (all validated at startup, returning `HttpServerConfigError` on
 zero or invalid bounds):

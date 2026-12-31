@@ -13,6 +13,7 @@ use super::support::{
 use super::test_certs::make_test_ca_and_leaf_cert;
 #[cfg(feature = "http3")]
 use super::tls::make_quic_tls_server_config;
+use euhedral_core::frames::{Frame, FrameBox, FrameError, FrameHeader};
 use euhedral_graph::clock::Clock;
 use euhedral_io::AsyncIoOptions;
 use euhedral_net::ManualHttpServer;
@@ -27,6 +28,8 @@ use std::net::{TcpListener, TcpStream};
 use std::num::NonZeroU64;
 #[cfg(feature = "http3")]
 use std::sync::Arc;
+use std::sync::mpsc;
+use std::thread::{self, ThreadId};
 use std::time::{Duration, Instant};
 
 fn drive_http_until<T>(
@@ -138,6 +141,18 @@ fn live_manual_connections_survive_attach_refusal_and_lattice_handoff() {
     lattice.close().wait();
 }
 
+struct LateCallback {
+    intake: bool,
+    tx: mpsc::Sender<(bool, ThreadId)>,
+}
+
+impl Frame for LateCallback {
+    fn execute(&mut self, _header: &mut FrameHeader) -> Result<(), FrameError> {
+        self.tx.send((self.intake, thread::current().id())).unwrap();
+        Ok(())
+    }
+}
+
 #[test]
 fn detached_listener_restarts_after_the_old_lattice_closes() {
     let service = TestService::new();
@@ -205,6 +220,26 @@ fn detached_listener_restarts_after_the_old_lattice_closes() {
         "detached listener was returned twice"
     );
     lattice.close().wait();
+
+    let registering_thread = thread::current().id();
+    let (tx, rx) = mpsc::channel();
+    clone.on_intake_closed(FrameBox::new(
+        FrameHeader::new(7),
+        LateCallback {
+            intake: true,
+            tx: tx.clone(),
+        },
+    ));
+    assert_eq!(rx.try_recv().unwrap(), (true, registering_thread));
+    handle.stop_now(FrameBox::new(
+        FrameHeader::new(7),
+        LateCallback {
+            intake: false,
+            tx: tx.clone(),
+        },
+    ));
+    assert_eq!(rx.try_recv().unwrap(), (false, registering_thread));
+    assert_eq!(rx.try_recv(), Err(mpsc::TryRecvError::Empty));
 
     let service = TestService::new();
     let gate = service.set_detached_gate();
