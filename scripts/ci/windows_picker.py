@@ -1,5 +1,6 @@
 """Analyze and select Bazel targets inside the Windows execution VM."""
 
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
@@ -79,7 +80,8 @@ def main():
         rows = inventory(workspace, bazel.query, windows_only=True)
         # CUDA and IoRing can vary with the VM's live runtime independently of the base image.
         reusable = {key: row for key, row in rows.items() if row["step"] in {"windows-tests", "windows-clippy"}}
-        digests = compute(workspace, bazel, reusable, f"windows-vm@{image}")
+        with ThreadPoolExecutor(max_workers=min(4, os.cpu_count() or 1)) as pool:
+            digests = compute(workspace, bazel, reusable, f"windows-vm@{image}", source_pool=pool)
     except (OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
         print(f"Running all Windows targets after {type(error).__name__}: {error}", file=sys.stderr)
         return

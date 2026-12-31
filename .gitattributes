@@ -10,3 +10,6 @@ scripts/bazel/rules_cc_msvc_release_crt.patch text eol=lf
 cargo-bazel-lock.json text eol=lf
 Cargo.toml text eol=lf
 Cargo.lock text eol=lf
+
+# Git Bash requires LF in scripts checked out on Windows.
+scripts/ci/*.sh text eol=lf

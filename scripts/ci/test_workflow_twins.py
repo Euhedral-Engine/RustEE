@@ -99,12 +99,11 @@ BAZEL_CLIPPY_RUN = (
     '"--@rules_rust//rust/settings:clippy.toml=//:clippy.toml"\n'
     "fi\n"
 )
-BAZEL_WINDOWS_CLIPPY_RUN = BAZEL_CLIPPY_RUN.replace(
-    "/usr/bin/python3 -I scripts/ci/run_selected.py linux-clippy build ", "bazel build ",
-).replace(" -- --config=ci", " --config=ci").replace(
-    "--config=ci --config=clippy ",
-    "--config=ci --config=clippy --platforms=@euhedral_build//platforms:windows_x86_64 ",
-)
+WINDOWS_SHUTDOWN = {
+    "name": "Stop the Bazel server", "if": "always()",
+    "run": 'bazel --output_base=C:/l shutdown &\nsecondary=$!\nstatus=0\n'
+           'bazel shutdown || status=$?\nwait "$secondary" || status=$?\nexit "$status"\n',
+}
 
 
 CHECKOUT = {"uses": "actions/checkout@v4", "with": {"persist-credentials": False}}
@@ -1017,7 +1016,7 @@ class Gitea(unittest.TestCase):
                     "CRATES": "${{ needs.changes.outputs.crates }}",
                     "LINT_CRATES": "${{ needs.changes.outputs.lint_crates }}",
                 },
-                "run": BAZEL_WINDOWS_CLIPPY_RUN,
+                "run": "bash scripts/ci/windows_clippy.sh changed",
             },
             {
                 "name": "Run Bazel tests on Windows",
@@ -1049,7 +1048,7 @@ class Gitea(unittest.TestCase):
                 "env": {"MSYS_NO_PATHCONV": "1"},
                 "run": BAZEL_WINDOWS_MEDIA_CUDA_UNIT,
             },
-            {"name": "Stop the Bazel server", "if": "always()", "run": "bazel shutdown"},
+            WINDOWS_SHUTDOWN,
         ])
         self.assertEqual(steps(GITHUB, "bazel-windows")[0], CHECKOUT)
         self.assertIn("bazel-windows", GITHUB["jobs"]["ci-ok"]["needs"])
@@ -1060,10 +1059,11 @@ class Gitea(unittest.TestCase):
         self.assertIn("needs.changes.outputs.verified_merge != 'true'", job["if"])
         analyze = step(GITEA, "windows-bazel", "Analyze Windows Bazel targets")
         self.assertEqual(analyze["env"], {"WINDOWS_HISTORY": "${{ needs.pick.outputs.windows_history }}"})
-        self.assertIn("FORGE_WINDOWS_IMAGE", analyze["run"])
+        self.assertEqual(analyze["run"], "bash scripts/ci/analyze_windows.sh")
+        self.assertEqual(step(GITEA, "windows-bazel", "Stop the Bazel server"), WINDOWS_SHUTDOWN)
+        self.assertNotIn("if", step(GITEA, "windows-bazel", "Run Clippy on Windows"))
         self.assertNotIn("TOKEN", json.dumps(analyze))
         for name, selector in (
-            ("Run Clippy on Windows", "windows-clippy build"),
             ("Run Bazel tests on Windows", "windows-tests test"),
             ("Report Windows IoRing capabilities", "windows-ioring test"),
             ("CUDA unit tests (euhedral-memory)", "windows-cuda test"),
@@ -1131,10 +1131,10 @@ class Gitea(unittest.TestCase):
             self.assertEqual(linux_clippy["run"], BAZEL_CLIPPY_RUN)
             win_clippy = step(doc, win_job, "Run Clippy on Windows")
             if doc is GITHUB:
-                self.assertEqual(win_clippy["run"], BAZEL_WINDOWS_CLIPPY_RUN)
+                self.assertEqual(win_clippy["run"], "bash scripts/ci/windows_clippy.sh changed")
                 self.assertEqual(win_clippy["env"]["MSYS_NO_PATHCONV"], "1")
             else:
-                self.assertIn("run_windows_selected.sh windows-clippy build", win_clippy["run"])
+                self.assertEqual(win_clippy["run"], "bash scripts/ci/windows_clippy.sh all")
                 self.assertEqual(doc["jobs"][win_job]["env"]["MSYS_NO_PATHCONV"], "1")
 
     def test_the_changes_job_starts_no_action_and_no_tool_by_a_relative_name(self):
@@ -1513,6 +1513,137 @@ def render_forge_c7(lines):
     pattern = re.fullmatch(r"""tag\(\) \{ printf '(.*)' "\$1"; \}""", tag_line).group(1).replace("\\\\", "\\")
     query = re.fullmatch(r'query "(.*)"', query_line).group(1).replace('\\"', '"')
     return re.sub(r"\$\(tag ([\w-]+)\)", lambda m: pattern.replace("%s", m.group(1)), query)
+
+
+class WindowsWorkers(unittest.TestCase):
+    def setUp(self):
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        self.root = pathlib.Path(scratch.name)
+        self.scripts = self.root / "scripts/ci"
+        self.scripts.mkdir(parents=True)
+        for name in ("analyze_windows.sh", "windows_clippy.sh", "run_selected.py", "run_windows_selected.sh"):
+            source = pathlib.Path(HERE, name)
+            (self.scripts / name).symlink_to(source.resolve())
+        for crate in ("euhedral-core", "euhedral-data", "euhedral-gpu", "euhedral-io"):
+            package = self.root / crate
+            package.mkdir()
+            (package / "Cargo.toml").touch()
+            if crate in ("euhedral-gpu", "euhedral-io"):
+                (package / "clippy.toml").touch()
+        self.tool("cygpath", 'echo "$2"')
+        os.mkfifo(self.root / "gate")
+
+    def tool(self, name, script):
+        path = self.root / name
+        path.write_text("#!/usr/bin/bash\nset -euo pipefail\n" + script)
+        path.chmod(0o755)
+
+    def invoke(self, name, github=False, **env):
+        workflow, job = (GITHUB, "bazel-windows") if github else (GITEA, "windows-bazel")
+        command = step(workflow, job, name)["run"]
+        with subprocess.Popen(
+            ["/usr/bin/bash", "-eo", "pipefail", "-c", command], cwd=self.root,
+            env={"PATH": f"{self.root}:/usr/bin:/bin", "RUNNER_TEMP": str(self.root),
+                 "TMPDIR": str(self.root), "GITHUB_ENV": "environment", **env},
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, start_new_session=True,
+        ) as job:
+            try:
+                output, _ = job.communicate(timeout=10)
+            except subprocess.TimeoutExpired:
+                os.killpg(job.pid, signal.SIGKILL)
+                job.wait()
+                self.fail(f"{name} workers never met at the gate or failed to finish")
+        return job.returncode, output
+
+    def test_analysis_overlaps_setup_and_picker_with_optional_bazel_loading(self):
+        self.tool("mise", 'read -r query < gate\n[[ $query == query ]]\necho "$PWD/picker"')
+        self.tool("picker", 'read -r warmup < gate\n[[ $warmup == --output_base=C:/l ]]\ntouch analyzed')
+        self.tool("bazel", '''
+if [[ $1 != query ]]; then
+  [[ " $* " == *" --nobuild "* ]]
+fi
+echo "$1" > gate
+exit 1
+''')
+        status, output = self.invoke("Analyze Windows Bazel targets", FORGE_WINDOWS_IMAGE="sha256:" + "a" * 64)
+        self.assertEqual(status, 0, output)
+        self.assertTrue((self.root / "analyzed").exists(), output)
+        self.assertIn("BAZEL_RESULTS=", (self.root / "environment").read_text())
+
+    def test_clippy_runs_both_configurations_and_reports_every_selected_result_on_failure(self):
+        self.tool("bazel", r'''
+base=primary
+if [[ $1 == --output_base=C:/l ]]; then base=secondary; shift; fi
+if [[ $1 == query ]]; then
+  [[ $2 =~ (//euhedral-[a-z]+):all ]]
+  crate=${BASH_REMATCH[1]}
+  case "$crate" in
+    //euhedral-core|//euhedral-data) [[ $base == primary ]] ;;
+    *) [[ $base == secondary ]] ;;
+  esac
+  echo "$crate:cached"
+  echo "$crate:unit"
+  exit
+fi
+[[ $1 == build && $2 == //*:unit ]]
+[[ " $* " == *" --skip_incompatible_explicit_targets "* ]]
+[[ " $* " == *" --local_resources=cpu=4 "* && " $* " == *" --symlink_prefix=/ "* ]]
+if [[ $base == primary ]]; then
+  [[ $2 == //euhedral-core:unit && $3 == //euhedral-data:unit ]]
+  read -r peer < gate
+  [[ $peer == secondary ]]
+  config=//
+else
+  [[ $2 == //euhedral-gpu:unit || $2 == //euhedral-io:unit ]]
+  if [[ $2 == //euhedral-gpu:unit ]]; then echo "$base" > gate; fi
+  config=${2%:*}
+fi
+[[ " $* " == *" --@rules_rust//rust/settings:clippy.toml=$config:clippy.toml "* ]]
+event=${!#}
+success=true
+if [[ $2 == "$FAIL" ]]; then success=false; fi
+for label in "$@"; do
+  [[ $label == //* ]] || continue
+  printf '{"id":{"targetCompleted":{"label":"%s","aspect":"%%rust_clippy_aspect"}},"completed":{"success":%s}}\n' \
+    "$label" "$success" >> "${event#--build_event_json_file=}"
+done
+if [[ $success == false ]]; then exit 42; fi
+''')
+        labels = [f"euhedral-{name}" for name in ("core", "data", "gpu", "io")]
+        carried = {f"windows-clippy/{crate}:cached": "a" * 40 for crate in labels}
+        (self.root / "selection").write_text(json.dumps({"selected": [], "carried": carried}))
+        for fail in ("", "//euhedral-core:unit", "//euhedral-gpu:unit"):
+            with self.subTest(fail=fail):
+                results = self.root / "results"
+                results.write_text("")
+                status, output = self.invoke("Run Clippy on Windows", WINDOWS_PICKER_PYTHON=sys.executable,
+                                             BAZEL_RESULTS=str(results), BAZEL_SELECTION_FILE="selection", FAIL=fail)
+                self.assertEqual(status, 42 if fail else 0, output)
+                failed = {"euhedral-core", "euhedral-data"} if "core" in fail else {"euhedral-gpu"} if fail else set()
+                self.assertEqual(results.read_text().splitlines(), [
+                    f"windows-clippy/{crate}:unit " + ("failure" if crate in failed else "success")
+                    for crate in labels
+                ])
+
+    def test_unavailable_picker_runs_all_crates_and_github_keeps_its_own_selection(self):
+        self.tool("bazel", '''
+[[ " $* " == *" --config=ci --config=clippy --platforms=@euhedral_build//platforms:windows_x86_64 "* ]]
+for arg in "$@"; do
+  if [[ $arg == //* ]]; then echo "$arg"; fi
+done
+''')
+        status, output = self.invoke("Analyze Windows Bazel targets")
+        self.assertEqual(status, 0, output)
+        self.assertFalse((self.root / "environment").exists())
+        status, output = self.invoke("Run Clippy on Windows")
+        self.assertEqual(status, 0, output)
+        self.assertCountEqual(output.splitlines(), ["//euhedral-core:all", "//euhedral-data:all",
+                                                    "//euhedral-gpu:all", "//euhedral-io:all"])
+        status, output = self.invoke("Run Clippy on Windows", github=True, CRATES="euhedral-core euhedral-gpu",
+                                     LINT_CRATES="euhedral-gpu")
+        self.assertEqual(status, 0, output)
+        self.assertCountEqual(output.splitlines(), ["//euhedral-core:all", "//euhedral-gpu:all"])
 
 
 class Bazel(unittest.TestCase):
