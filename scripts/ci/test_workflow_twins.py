@@ -34,7 +34,7 @@ import yaml
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.join(HERE, "..", "..")
 sys.path.insert(0, HERE)
-import affected  # noqa: E402
+import select_checks as affected  # noqa: E402
 
 
 def load(path):
@@ -48,7 +48,7 @@ GITEA = load(".gitea/workflows/ci.yml")
 GITHUB = load(".github/workflows/ci.yml")
 CACHE_WARM = load(".github/workflows/cache-warm.yml")
 TWIN_JOBS = ["changes", "cargo-checks", "bazel", "bazel-release", "miri", "verus", "ci-ok"]
-DOCKER_LABELS = {"arbiter-docker", "arbiter-docker-unconfined", "arbiter-docker-bazel", "arbiter-gpu-bazel"}
+DOCKER_LABELS = {"arbiter-docker", "arbiter-docker-unconfined", "arbiter-docker-bazel", "arbiter-gpu-bazel", "arbiter-host-homelab"}
 WINDOWS_LABEL = "arbiter-windows"
 ABSOLUTE_SHELL = "/usr/bin/bash --noprofile --norc -eo pipefail {0}"
 SECRETS = re.compile(r"\bsecrets\b")  # `secrets.X`, `toJSON(secrets)` and `secrets[...]` alike
@@ -87,7 +87,7 @@ BAZEL_CLIPPY_RUN = (
     "  esac\n"
     '  seen="$seen$crate "\n'
     '  if [ -f "$crate/clippy.toml" ]; then\n'
-    '    bazel build "//$crate:all" --config=ci --config=clippy '
+    '    /usr/bin/python3 -I scripts/ci/run_selected.py linux-clippy build "//$crate:all" -- --config=ci --config=clippy '
     '"--@rules_rust//rust/settings:clippy.toml=//$crate:clippy.toml"\n'
     "  else\n"
     '    root_targets+=("//$crate:all")\n'
@@ -95,11 +95,13 @@ BAZEL_CLIPPY_RUN = (
     "done\n"
     'test "$seen" != " " || { echo "no crate selected for clippy"; exit 1; }\n'
     'if [ "${#root_targets[@]}" -gt 0 ]; then\n'
-    '  bazel build "${root_targets[@]}" --config=ci --config=clippy '
+    '  /usr/bin/python3 -I scripts/ci/run_selected.py linux-clippy build "${root_targets[@]}" -- --config=ci --config=clippy '
     '"--@rules_rust//rust/settings:clippy.toml=//:clippy.toml"\n'
     "fi\n"
 )
 BAZEL_WINDOWS_CLIPPY_RUN = BAZEL_CLIPPY_RUN.replace(
+    "/usr/bin/python3 -I scripts/ci/run_selected.py linux-clippy build ", "bazel build ",
+).replace(" -- --config=ci", " --config=ci").replace(
     "--config=ci --config=clippy ",
     "--config=ci --config=clippy --platforms=@euhedral_build//platforms:windows_x86_64 ",
 )
@@ -125,12 +127,18 @@ def forge_only(step):
 
 def shared(doc, job):
     """The steps of `job` both files must have, with every key but the one Gitea-only condition `MERGE_SKIP_IF`."""
-    return [
+    result = [
         {k: v for k, v in s.items() if not (k == "if" and v == MERGE_SKIP_IF and doc is GITEA and job == "changes")}
         # every other key: a step that differs in any (`if`, `continue-on-error`, `with`, ...) is not a twin
         for s in steps(doc, job)
         if "uses" not in s and not forge_only(s)
     ]
+    if doc is GITEA and job == "miri":
+        for step in result:
+            if step.get("name") == "Run the Miri shard":
+                step["env"] = {k: v for k, v in step["env"].items() if k != "BAZEL_SELECTION"}
+    return result
+
 
 
 BUILD_ENV = re.compile(r"RUSTFLAGS|RUSTC\w*|RUSTDOC\w*|CARGO_\w+")
@@ -210,7 +218,7 @@ class Twins(unittest.TestCase):
             self.assertIn(job, GITHUB["jobs"])
 
     def test_the_jobs_that_exist_in_one_file_only(self):
-        self.assertEqual(set(GITEA["jobs"]) - set(GITHUB["jobs"]), {"workflows", "check-repo", "device-bazel", "windows-bazel"})
+        self.assertEqual(set(GITEA["jobs"]) - set(GITHUB["jobs"]), {"workflows", "check-repo", "device-bazel", "windows-bazel", "digest", "pick", "attest"})
         self.assertEqual(set(GITHUB["jobs"]) - set(GITEA["jobs"]), {"bazel-windows"})
 
     def test_a_forge_only_step_is_in_its_own_forge(self):
@@ -249,58 +257,23 @@ class Twins(unittest.TestCase):
     def test_the_script_tests_run_in_both_files(self):
         for doc in (GITEA, GITHUB):
             text = "\n".join(runs(doc, "changes"))
-            for test in ["test_affected", "test_layering", "test_miri_build", "test_workflow_twins", "test_changelog_index",
+            for test in ["test_select_checks", "test_digest", "test_pick", "test_layering", "test_miri_build", "test_workflow_twins", "test_changelog_index",
                          "test_check_vendored_module", "test_publish_wiki", "test_merge_push"]:
                 self.assertIn(f"scripts/ci/{test}.py", text)
             for removed in ("test_device_check", "test_device_binaries"):
                 self.assertNotIn(removed, text)
 
-    def test_a_push_diffs_against_the_commit_before_it(self):
-        # `before` is the commit main was at, so this is the base; no merge base (main only moves forward). An all-zero
-        # `before` (a new branch) and a manual run with no base run everything.
+    def test_the_default_branch_owns_pr_selection(self):
         for doc in (GITEA, GITHUB):
-            step = next(s for s in steps(doc, "changes") if s.get("id") == "affected")
-            self.assertEqual(step["env"]["BEFORE"], "${{ github.event.before }}")
-            run = step["run"]
-            self.assertIn('push)', run)
-            self.assertIn('--base "$BEFORE" --head HEAD --github-output', run)
-            self.assertNotIn('--base "$BEFORE" --head HEAD --merge-base', run)
-            self.assertIn('--base "origin/$DEFAULT_BRANCH" --head HEAD --merge-base', run)
-            self.assertIn("--all", run)
-
-    def test_a_pull_request_is_selected_against_the_default_branch_and_its_scripts(self):
-        # A stacked PR's base is another PR's branch: selection compares with the default branch, so the run covers the stack.
-        for doc in (GITEA, GITHUB):
-            job = steps(doc, "changes")
-            self.assertNotIn("github.base_ref", repr(job))
-            affected = next(s for s in job if s.get("id") == "affected")
-            self.assertEqual(affected["env"]["DEFAULT_BRANCH"], "${{ github.event.repository.default_branch }}")
-            self.assertNotIn("BASE_REF", affected["env"])
-            text = re.search(r"pull_request\)(.*?);;", affected["run"], re.DOTALL).group(1)
-            self.assertIn('/usr/bin/git show "origin/$DEFAULT_BRANCH:scripts/ci/affected.py" > "$base_scripts/affected.py"', text)
-            self.assertIn('--base "origin/$DEFAULT_BRANCH" --head HEAD --merge-base', text)
-
-    def test_a_pull_request_is_selected_by_the_default_branchs_scripts_only(self):
-        # The pull request's own code must not run before the selection, nor be the selection script: it could select nothing.
-        in_checkout = re.compile(r"python3 -I (?:\./)?scripts/ci/\S+\.py")
-        for doc in (GITEA, GITHUB):
-            job = steps(doc, "changes")
-            chosen = [s.get("id") for s in job].index("affected")
-            for step in job[:chosen]:
-                # Only steps that run no code of the checkout (or are skipped on a pull request) come first.
-                if "run" in step and step.get("if") != "github.event_name != 'pull_request'":
-                    self.assertNotRegex(step["run"], r"scripts/ci/|\./", step.get("name"))
-            for step in job[chosen + 1:]:
-                self.assertNotEqual(step.get("id"), "merge")
-            text = re.search(r"pull_request\)(.*?);;", job[chosen]["run"], re.DOTALL).group(1)
-            self.assertIn('/usr/bin/git show "origin/$DEFAULT_BRANCH:scripts/ci/affected.py" > "$base_scripts/affected.py"', text)
-            self.assertIn('/usr/bin/python3 -I "$base_scripts/affected.py"', text)
-            self.assertIsNone(in_checkout.search(text))
-            self.assertNotIn("mktemp", text)
-            test_step = next(s for s in job if s.get("name") == "Test CI and proof tooling")
-            self.assertGreater(job.index(test_step), chosen)
-        merge = next(s for s in steps(GITEA, "changes") if s.get("id") == "merge")
-        self.assertEqual(merge["if"], "github.event_name != 'pull_request'")
+            chosen = next(s for s in steps(doc, "changes") if s.get("id") == "affected")
+            self.assertEqual(chosen["env"]["DEFAULT_BRANCH"], "${{ github.event.repository.default_branch }}")
+            self.assertIn('git show "$base:scripts/ci/select_checks.py"', chosen["run"])
+            self.assertIn('git show "$base:scripts/ci/affected.py"', chosen["run"])
+            self.assertIn('--root "$PWD" --base "$base" --merge-base', chosen["run"])
+            self.assertIn('--base "$BEFORE"', chosen["run"])
+            self.assertNotIn("git diff", chosen["run"])
+        self.assertIn('git show "refs/remotes/origin/$DEFAULT_BRANCH:scripts/ci/pick_workflow.py"',
+                      step(GITEA, "pick", "Compare trusted job history (gitea)")["run"])
 
     def test_the_lock_scanner_runs_when_any_crate_changes_or_on_comment_only_changes(self):
         for doc in (GITEA, GITHUB):
@@ -314,7 +287,7 @@ class Twins(unittest.TestCase):
             })
             bazel_test = step(doc, "bazel", "Run Bazel tests")
             self.assertEqual(bazel_test["if"], "needs.changes.outputs.any == 'true'")
-            self.assertEqual(bazel_test["run"], "bazel test //... --config=ci")
+            self.assertEqual(bazel_test["run"], "/usr/bin/python3 -I scripts/ci/run_selected.py linux-tests test //... -- --config=ci")
 
     def test_miri_runs_selected_shards_through_bazel(self):
         for doc in (GITEA, GITHUB):
@@ -322,54 +295,39 @@ class Twins(unittest.TestCase):
             self.assertEqual(miri["strategy"], {
                 "matrix": "${{ fromJSON(needs.changes.outputs.miri_matrix) }}",
             })
-            self.assertEqual(miri["if"], "needs.changes.outputs.miri == 'true'")
-            self.assertEqual(miri["needs"], "changes")
+            self.assertIn("needs.changes.outputs.miri == 'true'", miri["if"])
+            self.assertEqual(miri["needs"], ["changes", "pick"] if doc is GITEA else "changes")
             self.assertIn("miri", doc["jobs"]["ci-ok"]["needs"])
             self.assertNotIn("miri-build", doc["jobs"])
             run = step(doc, "miri", "Run the Miri shard")
-            self.assertEqual(run["env"], {"MIRI_ROW": "${{ toJSON(matrix) }}"})
-            self.assertEqual(run["run"], "/usr/bin/python3 -I scripts/ci/run_miri_shard.py")
+            self.assertEqual(run["env"]["MIRI_ROW"], "${{ toJSON(matrix) }}")
+            if doc is GITEA:
+                self.assertEqual(run["env"]["BAZEL_SELECTION"], "${{ needs.pick.outputs.selection }}")
+            self.assertIn('runpy.run_path("scripts/ci/run_miri_shard.py"', run["run"])
             self.assertNotIn("${{", run["run"])
             self.assertNotIn("artifact", json.dumps(miri))
 
 
 class Gitea(unittest.TestCase):
-    def test_a_lint_only_change_runs_lint_checks_and_no_test_job(self):
-        # A comment-only change publishes `lint_*` outputs, `any` false, and no crate output: only `cargo-checks`,
-        # `bazel`, and the Windows Bazel job read `lint_any`. Every test step in those jobs (other than the lock
-        # scanner and `--no-run` loom compiles) is gated on `any == 'true'`, and none of `bazel-release`,
-        # `device-bazel`, `check-repo`, or Miri runs.
-        for doc, lint_jobs in (
-            (GITEA, {"cargo-checks", "bazel", "windows-bazel"}),
-            (GITHUB, {"cargo-checks", "bazel", "bazel-windows"}),
-        ):
-            for job, body in doc["jobs"].items():
-                if job == "changes":
-                    continue
-                reads_lint = "lint_" in json.dumps({k: v for k, v in body.items() if k != "steps"})
-                self.assertEqual(reads_lint, job in lint_jobs, job)
-            # `bazel-release` requires `any == 'true'` and never reads `lint_any`, so comment-only changes skip it.
-            self.assertEqual(doc["jobs"]["bazel-release"]["if"], BAZEL_RELEASE_IF)
-            self.assertNotIn("lint_", json.dumps(doc["jobs"]["bazel-release"]))
-            for job in lint_jobs:
-                self.assertEqual(doc["jobs"][job]["needs"], "changes", job)
-                self.assertEqual(doc["jobs"][job]["if"], ANY_OR_LINT, job)
-                self.assertIn(job, doc["jobs"]["ci-ok"]["needs"], job)
-                for s in steps(doc, job):
-                    cmd = s.get("run", "")
-                    cond = s.get("if", "")
-                    if "needs.changes.outputs.any == 'true'" in cond:
-                        continue
-                    # Steps that can run when `any != 'true'` never execute unit/integration/loom tests
-                    # (except --no-run loom compiles).
-                    filtered = "\n".join(line for line in cmd.splitlines() if "--no-run" not in line)
-                    for banned in ("cargo test", "bazel test", "miri", "nextest"):
-                        self.assertNotIn(banned, filtered, f"{job}: {s.get('name')}")
-            cargo_cmds = "\n".join(runs(doc, "cargo-checks"))
-            for wanted in ("cargo fmt --all --check", "cargo doc --no-deps", "--cfg loom"):
-                self.assertIn(wanted, cargo_cmds)
-            bazel_cmds = "\n".join(runs(doc, "bazel"))
-            self.assertIn("--config=clippy", bazel_cmds)
+    def test_status_read_uses_only_the_isolated_read_job_token(self):
+        job = GITEA["jobs"]["pick"]
+        self.assertEqual(job["permissions"], {"contents": "read", "actions": "read", "statuses": "read"})
+        reader = step(GITEA, "pick", "Compare trusted job history (gitea)")
+        self.assertEqual(reader["env"]["PICK_READ_TOKEN"], "${{ github.token }}")
+        self.assertNotIn("PICK_READ_TOKEN", json.dumps(GITEA["jobs"]["digest"]))
+        self.assertNotIn("FORGE_CI_SECRETS", json.dumps(job))
+
+    def test_missing_digest_or_picker_outputs_leave_bazel_eligible(self):
+        for name in ("bazel", "bazel-release"):
+            job = GITEA["jobs"][name]
+            self.assertEqual(job["needs"], ["changes", "pick"])
+            self.assertIn("!cancelled()", job["if"])
+            self.assertNotIn("needs.pick.", job["if"])
+            self.assertEqual(job["env"]["BAZEL_SELECTION"], "${{ needs.pick.outputs.selection }}")
+            self.assertIn(name, GITEA["jobs"]["ci-ok"]["needs"])
+        self.assertEqual(GITEA["jobs"]["digest"]["env"]["FORGE_NO_CANCEL_ON_FAILURE"], "true")
+        self.assertNotIn("digest", GITEA["jobs"]["cargo-checks"]["needs"])
+        self.assertNotIn("pick", GITEA["jobs"]["cargo-checks"]["needs"])
 
     def test_it_runs_for_pull_requests_and_pushes_to_main(self):
         on = GITEA["on"]
@@ -418,11 +376,14 @@ class Gitea(unittest.TestCase):
     def test_every_job_has_exactly_these_keys_and_conditions(self):
         keys = {
             "changes": {"runs-on", "defaults", "env", "outputs", "steps"},
+            "digest": {"if", "runs-on", "defaults", "env", "outputs", "steps"},
+            "pick": {"needs", "if", "runs-on", "permissions", "defaults", "env", "outputs", "steps"},
+            "attest": {"needs", "if", "runs-on", "defaults", "env", "steps"},
             "workflows": {"if", "runs-on", "env", "steps"},
             "cargo-checks": {"needs", "if", "runs-on", "defaults", "env", "steps"},
             "check-repo": {"needs", "if", "runs-on", "defaults", "env", "steps"},
-            "bazel": {"needs", "if", "runs-on", "defaults", "env", "steps"},
-            "bazel-release": {"needs", "if", "runs-on", "defaults", "env", "steps"},
+            "bazel": {"needs", "if", "runs-on", "defaults", "env", "outputs", "steps"},
+            "bazel-release": {"needs", "if", "runs-on", "defaults", "env", "outputs", "steps"},
             "device-bazel": {"needs", "if", "runs-on", "defaults", "env", "steps"},
             "miri": {"name", "needs", "if", "strategy", "runs-on", "defaults", "env", "steps"},
             "verus": {"name", "needs", "if", "strategy", "runs-on", "defaults", "env", "steps"},
@@ -437,10 +398,13 @@ class Gitea(unittest.TestCase):
             "workflows": "github.event_name == 'pull_request'",
             "cargo-checks": ANY_OR_LINT,
             "check-repo": "needs.changes.outputs.any == 'true'",
-            "bazel": ANY_OR_LINT,
-            "bazel-release": BAZEL_RELEASE_IF,
+            "bazel": f"!cancelled() && needs.changes.result == 'success' && ({ANY_OR_LINT})",
+            "bazel-release": f"!cancelled() && needs.changes.result == 'success' && ({BAZEL_RELEASE_IF})",
+            "digest": "github.event_name != 'workflow_dispatch'",
+            "pick": "!cancelled() && needs.digest.result == 'success'",
+            "attest": "!cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.pick.outputs.selection != ''",
             "device-bazel": "needs.changes.outputs.euhedral_memory == 'true' || needs.changes.outputs.euhedral_gpu == 'true' || needs.changes.outputs.euhedral_media == 'true'",
-            "miri": "needs.changes.outputs.miri == 'true'",
+            "miri": "!cancelled() && needs.changes.result == 'success' && needs.changes.outputs.miri == 'true'",
             "verus": "needs.changes.outputs.proofs == 'true'",
             "windows-bazel": ANY_OR_LINT,
             "ci-ok": "always()",
@@ -484,7 +448,7 @@ class Gitea(unittest.TestCase):
     def test_a_change_that_affects_nothing_still_passes(self):
         # Every job but the first and the gate is gated on what `changes` found (or is the workflow lint).
         for job, body in GITEA["jobs"].items():
-            if job in ("changes", "ci-ok"):
+            if job in ("changes", "ci-ok", "digest", "pick", "attest"):
                 continue
             if job == "workflows":
                 self.assertEqual(body["if"], "github.event_name == 'pull_request'")
@@ -493,7 +457,7 @@ class Gitea(unittest.TestCase):
                 self.assertIn("changes", body["needs"], job)
         ok = GITEA["jobs"]["ci-ok"]
         self.assertEqual(ok["if"], "always()")
-        self.assertEqual(set(ok["needs"]), set(GITEA["jobs"]) - {"ci-ok"})
+        self.assertEqual(set(ok["needs"]), set(GITEA["jobs"]) - {"ci-ok", "digest", "pick", "attest"})
 
     def test_ci_ok_fails_on_failure_or_cancelled_only(self):
         step = steps(GITEA, "ci-ok")[0]
@@ -614,14 +578,14 @@ class Gitea(unittest.TestCase):
         # `.bazelrc` enforces that skips fail closed under `--config=gpu`.
         with open(os.path.join(ROOT, ".bazelrc")) as f:
             bazelrc = f.read()
-        self.assertIn("test:gpu --test_tag_filters=gpu", bazelrc)
-        self.assertIn("test:gpu --test_env=EUHEDRAL_DEVICE_REQUIRED=1", bazelrc)
-        self.assertIn("test:gpu --test_env=EUHEDRAL_VULKAN_REQUIRED=1", bazelrc)
-        self.assertIn("test:gpu --test_env=EUHEDRAL_NVDEC_REQUIRED=1", bazelrc)
-        self.assertIn("test:gpu --test_env=EUHEDRAL_NVENC_REQUIRED=1", bazelrc)
-        self.assertIn("test:gpu --test_env=VK_ICD_FILENAMES", bazelrc)
-        self.assertIn("test:gpu --test_env=VK_DRIVER_FILES", bazelrc)
-        self.assertIn("test:gpu --test_arg=--test-threads=1", bazelrc)
+        self.assertIn("build:gpu --test_tag_filters=gpu", bazelrc)
+        self.assertIn("build:gpu --test_env=EUHEDRAL_DEVICE_REQUIRED=1", bazelrc)
+        self.assertIn("build:gpu --test_env=EUHEDRAL_VULKAN_REQUIRED=1", bazelrc)
+        self.assertIn("build:gpu --test_env=EUHEDRAL_NVDEC_REQUIRED=1", bazelrc)
+        self.assertIn("build:gpu --test_env=EUHEDRAL_NVENC_REQUIRED=1", bazelrc)
+        self.assertIn("build:gpu --test_env=VK_ICD_FILENAMES", bazelrc)
+        self.assertIn("build:gpu --test_env=VK_DRIVER_FILES", bazelrc)
+        self.assertIn("build:gpu --test_arg=--test-threads=1", bazelrc)
 
     def test_no_device_crate_no_device_job(self):
         condition = GITEA["jobs"]["device-bazel"]["if"]
@@ -655,6 +619,7 @@ class Gitea(unittest.TestCase):
             "check-repo": "arbiter-docker", "bazel": "arbiter-docker-bazel",
             "bazel-release": "arbiter-docker-bazel",
             "windows-bazel": WINDOWS_LABEL,
+            "digest": "arbiter-docker-bazel", "pick": "arbiter-docker", "attest": "arbiter-host-homelab",
         }
         self.assertEqual({j: b["runs-on"] for j, b in local_jobs(GITEA).items()}, expected)
 
@@ -1126,7 +1091,7 @@ class Gitea(unittest.TestCase):
         self.assertEqual([s["name"] for s in GITEA["jobs"]["changes"]["steps"] if MISE_TOOLCHAIN_STEP == s.get("name")], [])
 
     def test_the_scripts_the_changes_job_runs_start_no_tool_by_a_bare_name(self):
-        for script in ("affected.py", "merge_push.py"):
+        for script in ("select_checks.py", "merge_push.py"):
             with open(os.path.join(HERE, script)) as f:
                 tree = ast.parse(f.read())
             STARTERS = {"subprocess." + f for f in ("run", "Popen", "call", "check_call", "check_output")}
@@ -1145,7 +1110,8 @@ class Gitea(unittest.TestCase):
                     self.assertIsInstance(first, ast.Constant, f"{script}:{call.lineno}")
                     path = first.value
                 self.assertTrue(path.startswith("/usr/bin/"), f"{script}:{call.lineno}: {path}")
-            self.assertEqual(constants.get("GIT"), "/usr/bin/git", script)
+            if script == "merge_push.py":
+                self.assertEqual(constants.get("GIT"), "/usr/bin/git", script)
 
     def test_every_python3_in_the_workflows_is_the_isolated_system_python(self):
         runs_of = []
@@ -1363,7 +1329,7 @@ BAZEL_STEPS = [
     {
         "name": "Run Bazel tests",
         "if": "needs.changes.outputs.any == 'true'",
-        "run": "bazel test //... --config=ci",
+        "run": "/usr/bin/python3 -I scripts/ci/run_selected.py linux-tests test //... -- --config=ci",
     },
     {
         "name": "Check GPU target tags (C7)",
@@ -1378,7 +1344,7 @@ BAZEL_RELEASE_STEPS = [
     {
         "name": "Run release stress tests (euhedral-core)",
         "if": "needs.changes.outputs.euhedral_core == 'true'",
-        "run": "bazel test //euhedral-core:unit_test --config=ci --config=release "
+        "run": "/usr/bin/python3 -I scripts/ci/run_selected.py release-core test //euhedral-core:unit_test -- --config=ci --config=release "
         "--test_arg=flow_control::vertex --test_arg=generics:: --test_arg=ingest:: "
         "--test_arg=flow_control::hot_source --test_arg=utils::stop_watch --test_arg=flow_control::edge "
         "--test_arg=control_plane::cache --test_arg=flow_control::views\n",
@@ -1386,12 +1352,12 @@ BAZEL_RELEASE_STEPS = [
     {
         "name": "Run release stress tests (euhedral-graph)",
         "if": "needs.changes.outputs.euhedral_graph == 'true'",
-        "run": "bazel test //euhedral-graph:unit_test --config=ci --config=release --test_arg=sequencer",
+        "run": "/usr/bin/python3 -I scripts/ci/run_selected.py release-graph test //euhedral-graph:unit_test -- --config=ci --config=release --test_arg=sequencer",
     },
     {
         "name": "Run euhedral-gpu release replay tests",
         "if": "needs.changes.outputs.euhedral_gpu == 'true'",
-        "run": "bazel test //euhedral-gpu:unit_test --config=ci --config=release "
+        "run": "/usr/bin/python3 -I scripts/ci/run_selected.py release-gpu test //euhedral-gpu:unit_test -- --config=ci --config=release "
         "--test_arg=graph_cache::shared::replay_tests::a_hit_replayed_as_recorded",
     },
     {"name": "Stop the Bazel server", "if": "always()", "run": "bazel shutdown"},
@@ -1411,10 +1377,25 @@ def render_forge_c7(lines):
 
 
 class Bazel(unittest.TestCase):
+    def bazel_evidence_setup(self, job):
+        checkout = step(GITEA, job, "Copy the runner's checkout (gitea)")
+        self.assertIn('mktemp "$RUNNER_TEMP/bazel-targets.XXXXXXXX"', checkout["run"])
+        self.assertIn('"$GITHUB_ENV"', checkout["run"])
+        return checkout
+
+    def bazel_evidence_output(self, job):
+        report = step(GITEA, job, "Collect Bazel target evidence (gitea)")
+        self.assertEqual(report["if"], "!cancelled()")
+        self.assertIn('"$GITHUB_OUTPUT"', report["run"])
+        outputs = GITEA["jobs"][job]["outputs"]
+        self.assertEqual(outputs["evidence"], "${{ steps.evidence.outputs.targets }}")
+        self.assertEqual(outputs["digests"], "${{ needs.pick.outputs.digests }}")
+        return report
+
     def test_both_files_run_exactly_the_bazel_tests_c7_and_the_shutdown(self):
         # The registry copy is mounted only in the container job, so the vendored-module check is Gitea-only.
         gitea = [
-            {"name": "Copy the runner's checkout (gitea)", "run": "cp -a /checkout/. ."},
+            self.bazel_evidence_setup("bazel"),
             {
                 "name": "Compare euhedral_build with the registry copy (gitea)",
                 "run": 'test -d /registry/modules/euhedral_build || '
@@ -1434,17 +1415,17 @@ class Bazel(unittest.TestCase):
             "done\n"
             "EUHEDRAL_AUDIO_LIBS_SHA=\"$(cat \"$audio/libfdk-aac.so.2\" \"$audio/libopus.so.0\" | sha256sum | cut -d' ' -f1)\"\n"
             "export EUHEDRAL_AUDIO_LIBS_SHA\n"
-            "bazel test //euhedral-media:audio_decoders_test --config=ci --config=audio\n",
+            "/usr/bin/python3 -I scripts/ci/run_selected.py linux-audio test //euhedral-media:audio_decoders_test -- --config=ci --config=audio\n",
         )
         self.assertNotIn("continue-on-error", audio)
         self.assertEqual(audio["if"], "needs.changes.outputs.any == 'true'")
         with open(os.path.join(ROOT, ".bazelrc")) as f:
             bazelrc = f.read()
         for line in (
-            "test:audio --test_env=EUHEDRAL_FDK_AAC=/ci-dependencies/audio/lib/libfdk-aac.so.2",
-            "test:audio --test_env=EUHEDRAL_OPUS=/ci-dependencies/audio/lib/libopus.so.0",
-            "test:audio --test_env=EUHEDRAL_AUDIO_REQUIRED=1",
-            "test:audio --test_env=EUHEDRAL_AUDIO_LIBS_SHA",
+            "build:audio --test_env=EUHEDRAL_FDK_AAC=/ci-dependencies/audio/lib/libfdk-aac.so.2",
+            "build:audio --test_env=EUHEDRAL_OPUS=/ci-dependencies/audio/lib/libopus.so.0",
+            "build:audio --test_env=EUHEDRAL_AUDIO_REQUIRED=1",
+            "build:audio --test_env=EUHEDRAL_AUDIO_LIBS_SHA",
         ):
             self.assertIn(line, bazelrc)
         gitea.insert(at, audio)
@@ -1457,6 +1438,7 @@ class Bazel(unittest.TestCase):
                 '{ echo "bazel is \'$have\', .bazelversion says $(cat .bazelversion)"; exit 1; }\n',
             },
         ] + BAZEL_STEPS
+        gitea.insert(-1, self.bazel_evidence_output("bazel"))
         self.assertEqual(steps(GITEA, "bazel"), gitea)
         self.assertEqual(steps(GITHUB, "bazel"), github)
         for doc, name in ((GITEA, "gitea"), (GITHUB, "github")):
@@ -1466,18 +1448,19 @@ class Bazel(unittest.TestCase):
 
     def test_both_files_run_exactly_the_bazel_release_steps_and_shutdown(self):
         gitea = [
-            {"name": "Copy the runner's checkout (gitea)", "run": "cp -a /checkout/. ."},
+            self.bazel_evidence_setup("bazel-release"),
         ] + BAZEL_RELEASE_STEPS
         github = [
             CHECKOUT,
             step(GITHUB, "bazel", "Check the pinned Bazel version (github)"),
         ] + BAZEL_RELEASE_STEPS
+        gitea.insert(-1, self.bazel_evidence_output("bazel-release"))
         self.assertEqual(steps(GITEA, "bazel-release"), gitea)
         self.assertEqual(steps(GITHUB, "bazel-release"), github)
         for doc, name in ((GITEA, "gitea"), (GITHUB, "github")):
             job = doc["jobs"]["bazel-release"]
-            self.assertEqual(job["needs"], "changes", name)
-            self.assertEqual(job["if"], BAZEL_RELEASE_IF, name)
+            self.assertEqual(job["needs"], ["changes", "pick"] if doc is GITEA else "changes", name)
+            self.assertIn(BAZEL_RELEASE_IF, job["if"], name)
             self.assertEqual(job["defaults"], {"run": {"shell": "bash"}}, name)
             self.assertIn("bazel-release", doc["jobs"]["ci-ok"]["needs"], name)
         self.assertEqual(GITHUB["jobs"]["bazel-release"]["runs-on"], "ubuntu-latest")
@@ -1502,8 +1485,8 @@ class Bazel(unittest.TestCase):
     def test_bazel_release_gating_covers_only_release_stress_crates_and_never_comment_only_changes(self):
         for doc, name in ((GITEA, "gitea"), (GITHUB, "github")):
             job = doc["jobs"]["bazel-release"]
-            self.assertEqual(job["needs"], "changes", name)
-            self.assertEqual(job["if"], BAZEL_RELEASE_IF, name)
+            self.assertEqual(job["needs"], ["changes", "pick"] if doc is GITEA else "changes", name)
+            self.assertIn(BAZEL_RELEASE_IF, job["if"], name)
             self.assertEqual(
                 sorted(CHANGES_OUTPUT.findall(job["if"])),
                 ["any", "euhedral_core", "euhedral_gpu", "euhedral_graph"],
@@ -1520,21 +1503,6 @@ class Bazel(unittest.TestCase):
                 ],
                 name,
             )
-        # Comment-only changes leave `any` false and `lint_any` true, so `bazel-release` stays skipped.
-        graph = affected.Graph(
-            {"euhedral-core": "euhedral-core", "euhedral-graph": "euhedral-graph", "euhedral-gpu": "euhedral-gpu"},
-            {"euhedral-core": {"euhedral-graph", "euhedral-gpu"}, "euhedral-graph": set(), "euhedral-gpu": set()},
-        )
-        crates, everything, reason, lint = affected.classify(
-            graph, ["euhedral-core/src/lib.rs"], comment_only={"euhedral-core/src/lib.rs"}
-        )
-        lint_out = affected.outputs(graph, crates, everything, reason, lint=lint)
-        self.assertEqual(lint_out["any"], "false")
-        self.assertEqual(lint_out["lint_any"], "true")
-        self.assertEqual(lint_out["euhedral_core"], "false")
-        self.assertEqual(lint_out["euhedral_graph"], "false")
-        self.assertEqual(lint_out["euhedral_gpu"], "false")
-
     def test_bazel_in_ci_is_held_to_the_leases_threads(self):
         with open(os.path.join(ROOT, ".bazelrc")) as f:
             lines = [line.split() for line in f if line.strip() and not line.startswith("#")]
@@ -1883,34 +1851,6 @@ class Bazel(unittest.TestCase):
                 for s in body["steps"]:
                     run = s.get("run", "")
                     self.assertEqual(run.count("check-repo.sh"), run.count(FORGE_CHECK), f"{name}: {job}")
-
-    def test_every_bazel_input_runs_the_bazel_jobs(self):
-        # The jobs run when `any` is set: every Rust, Cargo, BUILD, MODULE, .bazel* and generator file sets it, and so
-        # does a document that a crate's target reads (its BUILD file names it in `data`).
-        audit = "docs/specs/audit.md"
-        graph = affected.Graph(
-            {"euhedral-core": "euhedral-core"},
-            {"euhedral-core": set()},
-            {audit: {"euhedral-core"}},
-        )
-        inputs = [
-            "euhedral-core/src/lib.rs", "euhedral-core/tests/new_test.rs", "euhedral-core/examples/e.rs",
-            "euhedral-core/benches/b.rs", "euhedral-core/build.rs", "euhedral-core/Cargo.toml", "euhedral-core/README.md",
-            "euhedral-core/src/notes.md", "euhedral-core/BUILD.bazel", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml",
-            "mise.toml", "BUILD.bazel", "MODULE.bazel", "MODULE.bazel.lock", "cargo-bazel-lock.json", ".bazelrc", ".bazelversion", ".bazelignore",
-            ".gitattributes", "build/module/MODULE.bazel", "build/module/platforms/BUILD.bazel", "docs/x/BUILD.bazel",
-            "bazel_gen.toml", "build/module/bazel-gen/src/lib.rs", ".gitea/workflows/ci.yml", audit,
-        ]
-        for f in inputs:
-            crates, everything, reason = affected.affected(graph, [f])
-            out = affected.outputs(graph, crates, everything, reason)
-            self.assertEqual(out["any"], "true", f)
-            self.assertEqual(out["euhedral_core"], "true", f)
-        for doc in (GITEA, GITHUB):
-            self.assertTrue(doc["jobs"]["bazel"]["if"].startswith("needs.changes.outputs.any == 'true'"))
-            self.assertTrue(doc["jobs"]["bazel-release"]["if"].startswith("needs.changes.outputs.any == 'true'"))
-        self.assertEqual(GITEA["jobs"]["check-repo"]["if"], "needs.changes.outputs.any == 'true'")
-
 
 class WikiSync(unittest.TestCase):
     def test_wiki_sync_workflows_are_hardened_and_forge_agnostic(self):

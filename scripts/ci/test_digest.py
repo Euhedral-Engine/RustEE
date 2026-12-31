@@ -2,9 +2,11 @@
 
 from pathlib import Path
 import tempfile
+import sys
 import unittest
 from unittest.mock import Mock, patch
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 from action_graph import ActionGraph, SourceInputs
 from digest import compute, gpu_identity, main, metadata, test_settings
 
