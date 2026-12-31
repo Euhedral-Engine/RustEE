@@ -305,7 +305,9 @@ fn start_server(
 Use `serve_manual` to run HTTP on the caller's thread with a dedicated I/O engine.
 Call `drive(budget)` repeatedly to advance I/O and run up to that many frames.
 A return of zero can mean the server is waiting for I/O. The driver has one owner.
-Its cloned `HttpServerHandle` can be shared across threads.
+Its cloned `HttpServerHandle` can be shared across threads. Dropping an active
+manual driver can block while canceling and reaping its pending I/O. For normal
+shutdown, request stop or detach and keep calling `drive` until completion.
 
 With a pre-bound listener, the caller can block in `accept` while idle, then start
 the server and give it the first client. Pass the stream directly from `accept` so

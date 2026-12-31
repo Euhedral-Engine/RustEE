@@ -25,6 +25,7 @@ use bytes::Bytes;
 use euhedral_net::error::RefuseReason;
 #[cfg(any(feature = "http2", feature = "http3"))]
 use euhedral_net::error::{ProtocolError, StreamAbortReason};
+#[cfg(any(feature = "http2", feature = "http3"))]
 use euhedral_net::frame::ServerStreamSender;
 #[cfg(any(feature = "http2", feature = "http3"))]
 use euhedral_net::message::{Method, ResponseHead};
@@ -36,8 +37,6 @@ use euhedral_net::proto::h2::frame::H2ErrorCode;
 use euhedral_net::proto::h3::frame::H3ErrorCode;
 #[cfg(feature = "http2")]
 use euhedral_net::server::HttpServerConfig;
-#[cfg(feature = "http2")]
-use std::io;
 use std::net::TcpStream;
 #[cfg(feature = "http2")]
 use std::sync::mpsc;

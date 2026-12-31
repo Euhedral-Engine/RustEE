@@ -5,21 +5,20 @@ use super::service::TestService;
 use super::support::PATIENCE;
 use super::support::{SignalFrame, recv_patience, start_lattice};
 use euhedral_core::control_plane::ControlPlaneLattice;
-use euhedral_core::ingest::QueueIngestSink;
+use euhedral_core::ingest::{IngestSink, QueueIngestSink};
 use euhedral_graph::clock::Clock;
 use euhedral_graph::testing::StepClock;
 use euhedral_io::{AsyncIo, AsyncIoOptions};
 use euhedral_net::frame::HttpService;
 use euhedral_net::server::{EuhedralHttpServer, HttpServerConfig, HttpServerHandle};
-use std::io;
 use std::net::SocketAddr;
 #[cfg(feature = "http2")]
 use std::net::TcpStream;
 use std::sync::Arc;
 
 pub(super) struct ServerRig {
-    lattice: Arc<ControlPlaneLattice>,
-    io: Arc<AsyncIo>,
+    pub(super) lattice: Arc<ControlPlaneLattice>,
+    pub(super) io: Arc<AsyncIo>,
     pub(super) subgraph_sink: Arc<QueueIngestSink>,
     pub(super) handle: HttpServerHandle,
 }

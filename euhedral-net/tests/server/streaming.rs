@@ -42,7 +42,6 @@ use euhedral_net::server::HttpServerConfig;
 use euhedral_net::server::{EuhedralHttpServer, StopPolicy};
 #[cfg(feature = "http2")]
 use std::collections::HashMap;
-use std::io;
 #[cfg(feature = "http2")]
 use std::io::{Read, Write};
 use std::net::{Shutdown, TcpStream};

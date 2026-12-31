@@ -53,7 +53,6 @@ use quinn_proto::crypto::rustls::QuicClientConfig;
 use quinn_proto::{ClientConfig as QuinnClientConfig, EndpointConfig, TransportConfig};
 #[cfg(any(feature = "http2", feature = "http3"))]
 use std::collections::HashMap;
-use std::io;
 #[cfg(feature = "http2")]
 use std::io::Write;
 use std::net::TcpStream;
