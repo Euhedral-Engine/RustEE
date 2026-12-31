@@ -10,11 +10,11 @@ mod access;
 mod admission;
 #[path = "../ingest/array/batch.rs"]
 mod batch;
-#[path = "../frames/base/benchmark/routing.rs"]
+#[path = "../frames/benchmark/routing.rs"]
 mod benchmark_routing;
 #[path = "../frames/base/box_owner.rs"]
 mod box_owner;
-#[path = "../frames/base/callback/result.rs"]
+#[path = "../frames/callback/result.rs"]
 mod callback_result;
 #[path = "../ingest/pipeline_runner/cancellation.rs"]
 mod cancellation;
@@ -44,7 +44,7 @@ mod header_flags;
 mod header_proof;
 #[path = "../frames/base/header_values.rs"]
 pub(crate) mod header_values;
-#[path = "../frames/base/once/continuation.rs"]
+#[path = "../frames/once/continuation.rs"]
 mod once_continuation;
 #[path = "../ingest/pipeline_runner/outcome.rs"]
 mod outcome;
@@ -56,7 +56,7 @@ mod pipeline_report;
 pub(crate) mod pipeline_routing;
 #[path = "../frames/pipeline/transition.rs"]
 mod pipeline_transition;
-#[path = "../frames/base/runnable/task.rs"]
+#[path = "../frames/runnable/task.rs"]
 mod runnable_task;
 #[path = "../ingest/queue/signal.rs"]
 mod signal;
