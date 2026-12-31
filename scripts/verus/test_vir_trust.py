@@ -489,6 +489,76 @@ class ProductionIngest(unittest.TestCase):
         self.lib.write_text('#[path = "../ingest/slot.rs"] mod slot;')
         (self.root / "Cargo.toml").write_text('[workspace]\nmembers = ["euhedral-core"]')
 
+        self.frame_paths = [*vir_trust.FRAME_MODULES, vir_trust.FRAME_CLIENT]
+        for relative in self.frame_paths:
+            source = self.core / relative
+            source.parent.mkdir(parents=True, exist_ok=True)
+            source.write_text("fn f() {}")
+        self.mounts = {
+            relative: ("../" + relative.removeprefix("src/"), module)
+            for relative, module in vir_trust.FRAME_MODULES.items()
+        }
+        self.mounts[vir_trust.FRAME_CLIENT] = ("../../" + vir_trust.FRAME_CLIENT, "pipeline_proof")
+        self.frame_declarations = "".join(
+            f'#[path = "{path}"] mod {module};' for path, module in self.mounts.values()
+        )
+        self.lib.write_text(self.lib.read_text() + self.frame_declarations)
+        self.list_sources("src/ingest/slot.rs")
+
+    def list_sources(self, *ingest):
+        (self.core / "verus-files.toml").write_text("proven = " + repr([*ingest, *self.frame_paths]))
+
+    def frame_records(self):
+        crate = "euhedral_core"
+        for path, alias in self.mounts.values():
+            module = f"{crate}::t%verus::t%{alias}"
+            yield function(module + "::f", module, span="1:1: 1:10 (#0)").replace(
+                "c/src/m.rs", "euhedral-core/src/verus/" + path
+            )
+
+    def test_each_frame_root_and_body_is_required(self):
+        files, sourced = vir_trust.read_proven(self.root)
+        crate = "euhedral_core"
+        module = crate + "::t%verus::t%slot"
+        ingest = function(module + "::f", module, span="1:1: 1:10 (#0)").replace("c/src/m.rs", self.mounted)
+        frames = list(self.frame_records())
+        self.assertEqual(vir_trust.check({crate: ingest + "".join(frames)}, files, {crate}, sourced), [])
+        for index, path in enumerate(self.frame_paths):
+            with self.subTest(path=path):
+                incomplete = ingest + "".join(frames[:index] + frames[index + 1:])
+                self.assertTrue(any(path in problem for problem in vir_trust.check(
+                    {crate: incomplete}, files, {crate}, sourced,
+                )))
+                mount, alias = self.mounts[path]
+                original = self.lib.read_text()
+                declaration = f'#[path = "{mount}"] mod {alias};'
+                for replacement in ("", declaration.replace(f"mod {alias}", "mod redirected")):
+                    self.lib.write_text(original.replace(declaration, replacement))
+                    with self.assertRaises(ValueError):
+                        vir_trust.read_proven(self.root)
+                self.lib.write_text(original)
+        self.list_sources()
+        with self.assertRaisesRegex(ValueError, "no proven production ingest sources"):
+            vir_trust.read_proven(self.root)
+
+    def test_only_the_batch_cursor_can_supply_a_nested_production_body(self):
+        batch = vir_trust.FRAME_BATCH
+        (self.core / batch).write_text("mod cursor { fn f() {} }")
+        files, sourced = vir_trust.read_proven(self.root)
+        crate = "euhedral_core"
+        root = crate + "::t%verus"
+        ingest = function(root + "::t%slot::f", root + "::t%slot", span="1:1: 1:10 (#0)").replace(
+            "c/src/m.rs", self.mounted
+        )
+        mount, alias = self.mounts[batch]
+        owner = root + f"::t%{alias}::t%cursor"
+        cursor = function(owner + "::f", owner, span="1:14: 1:23 (#0)",
+                          body=block("1:21: 1:23 (#0)")).replace("c/src/m.rs", "euhedral-core/src/verus/" + mount)
+        other = "".join(record for path, record in zip(self.frame_paths, self.frame_records()) if path != batch)
+        self.assertEqual(vir_trust.check({crate: ingest + other + cursor}, files, {crate}, sourced), [])
+        wrong = cursor.replace("::t%cursor", "::t%alternate")
+        self.assertTrue(vir_trust.check({crate: ingest + other + wrong}, files, {crate}, sourced))
+
     def test_scoped_production_loading_does_not_parse_other_crates(self):
         weak = self.root / "euhedral-weak-memory"
         (weak / "src").mkdir(parents=True)
@@ -507,20 +577,20 @@ class ProductionIngest(unittest.TestCase):
         crate = "euhedral_core"
         module = crate + "::t%verus::t%slot"
         log = function(module + "::f", module, span="1:1: 1:10 (#0)").replace("c/src/m.rs", self.mounted)
-        self.assertEqual(vir_trust.check({crate: log}, files, {crate}, sourced), [])
+        self.assertEqual(vir_trust.check({crate: log + "".join(self.frame_records())}, files, {crate}, sourced), [])
         for altered in ("", log.replace(self.mounted, "euhedral-core/src/verus/slot.rs"),
                         log.replace("::t%slot", "::t%other"), log.replace("1:8: 1:10", "1:7: 1:10")):
             with self.subTest(log=altered):
-                self.assertTrue(vir_trust.check({crate: altered}, files, {crate}, sourced))
+                self.assertTrue(vir_trust.check({crate: altered + "".join(self.frame_records())}, files, {crate}, sourced))
 
     def test_a_local_copy_cannot_replace_a_declared_production_file(self):
-        self.lib.write_text("mod slot;")
+        self.lib.write_text("mod slot;" + self.frame_declarations)
         (self.lib.parent / "slot.rs").write_text(self.source.read_text())
         with self.assertRaisesRegex(ValueError, "no module in the proof build"):
             vir_trust.read_proven(self.root)
 
     def test_only_the_core_proof_module_can_own_the_production_operations(self):
-        self.lib.write_text('#[path = "../ingest/slot.rs"] mod alternate;')
+        self.lib.write_text('#[path = "../ingest/slot.rs"] mod alternate;' + self.frame_declarations)
         with self.assertRaisesRegex(ValueError, "expected production module"):
             vir_trust.read_proven(self.root)
 
@@ -539,17 +609,17 @@ class ProductionIngest(unittest.TestCase):
         path = self.core / client
         path.parent.mkdir(parents=True)
         path.write_text("proof fn client() {}")
-        (self.core / "verus-files.toml").write_text(f'proven = ["src/ingest/slot.rs", "{client}"]')
+        self.list_sources("src/ingest/slot.rs", client)
         self.source.write_text(f'fn f() {{}} #[path = "../../{client}"] mod admission;')
         files, sourced = vir_trust.read_proven(self.root)
         crate = "euhedral_core"
         module = crate + "::t%verus::t%slot"
         log = function(module + "::f", module, span="1:1: 1:10 (#0)").replace("c/src/m.rs", self.mounted)
-        self.assertTrue(any(client in problem for problem in vir_trust.check({crate: log}, files, {crate}, sourced)))
+        self.assertTrue(any(client in problem for problem in vir_trust.check({crate: log + "".join(self.frame_records())}, files, {crate}, sourced)))
         owner = module + "::t%admission"
         record = function(owner + "::client", owner, mode="Proof", span="1:1: 1:21 (#0)",
                           body=block("1:19: 1:21 (#0)")).replace("c/src/m.rs", "euhedral-core/" + client)
-        self.assertEqual(vir_trust.check({crate: log + record}, files, {crate}, sourced), [])
+        self.assertEqual(vir_trust.check({crate: log + record + "".join(self.frame_records())}, files, {crate}, sourced), [])
         path.rename(path.with_name("copy.rs"))
         with self.assertRaises(ValueError):
             vir_trust.read_proven(self.root)

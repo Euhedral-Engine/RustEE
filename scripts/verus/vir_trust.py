@@ -44,6 +44,21 @@ FILE_LIST = "verus-files.toml"
 PROOF_CLIENTS = "tests/unit/"
 CORE = "euhedral-core"
 INGEST_CLIENTS = PROOF_CLIENTS + "ingest/"
+FRAME_BATCH = "src/frames/batch.rs"
+FRAME_CLIENT = PROOF_CLIENTS + "frames/pipeline_proof.rs"
+FRAME_MODULES = {
+    FRAME_BATCH: "frame_batch",
+    "src/frames/benchmark/routing.rs": "benchmark_routing",
+    "src/frames/callback/result.rs": "callback_result",
+    "src/frames/once/continuation.rs": "once_continuation",
+    "src/frames/pipeline/payload.rs": "pipeline_payload",
+    "src/frames/pipeline/report.rs": "pipeline_report",
+    "src/frames/pipeline/routing.rs": "pipeline_routing",
+    "src/frames/pipeline/transition.rs": "pipeline_transition",
+    "src/frames/runnable/task.rs": "runnable_task",
+    "src/frames/step/terminal.rs": "step_terminal",
+    "src/frames/step/transfer.rs": "step_transfer",
+}
 PATTERNS = (
     "external_body",
     "fn_specification",
@@ -542,23 +557,31 @@ def read_proven(root, *, only=None):
             path.relative_to(root / member).as_posix(): path.read_text() for path in (root / member / "src").rglob("*.rs")
         }
         member_dir = (root / member).resolve()
-        production = set()
+        production = {}
+        if member == CORE:
+            missing = (FRAME_MODULES.keys() | {FRAME_CLIENT}) - set(proven)
+            if missing:
+                raise ValueError(f"{CORE}: missing frame proof sources: {sorted(missing)}")
         for relative in proven:
             if member == CORE:
-                if not relative.startswith(("src/ingest/", INGEST_CLIENTS)):
-                    raise ValueError(f"{member}/{relative}: expected an ingest source or proof client")
-                if relative.startswith("src/ingest/") and "/verus/" not in relative:
-                    production.add(relative)
+                if relative in FRAME_MODULES:
+                    production[relative] = FRAME_MODULES[relative]
+                elif relative == FRAME_CLIENT:
+                    production[relative] = "pipeline_proof"
+                elif not relative.startswith(("src/ingest/", INGEST_CLIENTS)):
+                    raise ValueError(f"{member}/{relative}: expected an ingest or frame source or proof client")
+                elif relative.startswith("src/ingest/") and "/verus/" not in relative:
+                    production[relative] = pathlib.PurePosixPath(relative).stem
             elif not relative.startswith(PROOF_CLIENTS):
                 continue
             path = pathlib.PurePosixPath(relative)
             source = member_dir / path
             if (path.as_posix() != relative or ".." in path.parts or path.suffix != ".rs"
                     or source.resolve() != source or not source.is_file()):
-                kind = "ingest input" if member == CORE else f"proof client beneath {PROOF_CLIENTS}"
+                kind = "core proof input" if member == CORE else f"proof client beneath {PROOF_CLIENTS}"
                 raise ValueError(f"{member}/{relative}: expected a regular {kind}")
             texts[relative] = source.read_text()
-        if member == CORE and not production:
+        if member == CORE and not any(path.startswith("src/ingest/") for path in production):
             raise ValueError(f"{CORE}: no proven production ingest sources")
         rules = {}
         modules = modules_of(crate, texts, inherited_rules=rules)
@@ -568,7 +591,7 @@ def read_proven(root, *, only=None):
             if relative not in modules:
                 raise ValueError(f"{member}/{relative}: proven, but no module in the proof build declares this file")
             if relative in production:
-                expected = f"{crate}::verus::{pathlib.PurePosixPath(relative).stem}"
+                expected = f"{crate}::verus::{production[relative]}"
                 if modules[relative] != expected:
                     raise ValueError(f"{member}/{relative}: expected production module {expected}")
             found.setdefault(crate, []).append(ProvenFile(
@@ -719,10 +742,13 @@ def check_clients(files, records):
             file = clients.get(nearest_module(owner_name, clients))
         if file is None:
             continue
-        local_name = within(path, file.module) if path.startswith(file.module + "::") else ""
+        owner = file.module
+        if file.path == f"{CORE}/{FRAME_BATCH}" and owner_name == file.module + "::cursor":
+            owner = owner_name
+        local_name = within(path, owner) if path.startswith(owner + "::") else ""
         if (
             source != file.path
-            or owner_name != file.module
+            or owner_name != owner
             or not re.fullmatch(r"(?:impl&%[0-9]+::)?[^:]+", local_name)
         ):
             problems.append(

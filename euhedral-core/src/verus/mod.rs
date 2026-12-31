@@ -32,6 +32,8 @@ mod once_continuation;
 mod outcome;
 #[path = "../frames/pipeline/payload.rs"]
 mod pipeline_payload;
+#[path = "../../tests/unit/frames/pipeline_proof.rs"]
+mod pipeline_proof;
 #[path = "../frames/pipeline/report.rs"]
 mod pipeline_report;
 #[path = "../frames/pipeline/routing.rs"]

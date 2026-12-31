@@ -13,6 +13,8 @@
 mod crates;
 #[path = "verus_trust/drain_callbacks.rs"]
 mod drain_callbacks;
+#[path = "verus_trust/frames.rs"]
+mod frames;
 #[path = "verus_trust/head_release.rs"]
 mod head_release;
 #[path = "verus_trust/ingest.rs"]
@@ -419,6 +421,7 @@ fn check(root_manifest: &str, manifests: &[(String, String)], sources: &[Source]
         }
     }
     if members.contains("euhedral-core") {
+        problems.extend(frames::problems(sources));
         problems.extend(ingest::problems(sources));
         problems.extend(ingest_queue::problems(sources));
         problems.extend(pipeline::problems(sources));

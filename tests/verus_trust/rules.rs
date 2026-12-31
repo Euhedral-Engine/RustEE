@@ -255,10 +255,15 @@ pub(super) fn proven_problems(
                         || mp_reserve_retry_attribute(path, tokens, start)
                         || allows_consumer_clear_attribute(path, tokens, start)
                 });
+            let frame_loop = attribute == "exec_allows_no_decreases_clause"
+                && at.checked_sub(2).is_some_and(|start| {
+                    super::frames::allows_batch_annotation(path, tokens, start, attribute)
+                });
             let prophetic = attribute == "prophetic"
                 && at.checked_sub(2).is_some_and(|start| {
                     allows_owned_write_transition(path, tokens, start)
                         || allows_collection_prophecy(path, tokens, start)
+                        || super::frames::allows_batch_annotation(path, tokens, start, attribute)
                 });
             let release = attribute == "atomic" && release_attribute == Some(at);
             let link_atomic = attribute == "atomic"
@@ -272,6 +277,7 @@ pub(super) fn proven_problems(
                 && !cas_retry
                 && !guarded_retry
                 && !prophetic
+                && !frame_loop
                 && !release
             {
                 add(
