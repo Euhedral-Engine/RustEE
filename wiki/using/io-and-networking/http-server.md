@@ -65,6 +65,12 @@ refuses the detached sockets or a pre-bound listener, it returns them with the
 error. If `is_failed()` becomes true, detach has failed and no sockets can be
 taken. On Windows, start with a dedicated server I/O engine to use detach.
 
+The listener has one accept in flight. If detach wins admission, a successful
+accept transfers its client with the listener, including under an immediate
+policy. Restart admits this client automatically unless the caller has taken
+it with `take_accepted_tcp()`. On Unix, take the client before calling
+`into_std()` to keep it.
+
 Detach retires the server's lattice sources while earlier handles remain safe
 to use. Close the lattice after the stop or detach completes. After orderly
 retirement, late stop and intake-closed callbacks run synchronously on the

@@ -114,6 +114,10 @@ impl HttpServerHandle {
 
     /// Stops the server under `policy` and reserves the bound sockets for reuse.
     ///
+    /// A TCP accept that completes during detach transfers its unread client
+    /// with the listener, even for an immediate policy. The policy applies to
+    /// connections already admitted by the listener.
+    ///
     /// May be called once across all handle clones. A preceding stop or detach is refused.
     /// Keep the lattice running until the detach completion returns its sockets or reports failure.
     /// On Windows, use a server started with dedicated I/O through the manual API.

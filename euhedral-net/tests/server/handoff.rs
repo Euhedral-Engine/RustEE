@@ -21,7 +21,7 @@ use euhedral_net::ManualHttpServer;
 use euhedral_net::message::Method;
 use euhedral_net::message::ResponseHead;
 use euhedral_net::piece::{Piece, PieceChain};
-use euhedral_net::server::{EuhedralHttpServer, HttpServerConfig, StopPolicy};
+use euhedral_net::server::{EuhedralHttpServer, HttpServerConfig, HttpServerSockets, StopPolicy};
 use std::io;
 use std::io::Read;
 use std::net::{TcpListener, TcpStream};
@@ -48,13 +48,124 @@ fn drive_http_until<T>(
     }
 }
 
+const UNARY_REQUEST: &[u8] = b"GET /unary HTTP/1.1\r\nHost: localhost\r\n\r\n";
 const GATED_REQUEST: &[u8] = b"GET /gated-detached HTTP/1.1\r\nHost: localhost\r\n\r\n";
 
-fn assert_handoff_response(client: &mut TcpStream) {
+fn assert_handoff_response(client: &mut impl Read) {
     let mut buf = Vec::new();
     let response = h1_read_head(client, &mut buf);
     assert_eq!(response.status, 200);
     assert_eq!(h1_read_exact_body(client, &mut buf, 6), b"unary:");
+}
+
+fn drive_handoff_response(server: &mut ManualHttpServer, client: &mut TcpStream) {
+    use std::io::Cursor;
+
+    let mut response = Vec::new();
+    drive_http_until(server, "manual server did not finish the response", || {
+        let mut chunk = [0; 512];
+        match client.read(&mut chunk) {
+            Ok(0) => panic!("manual server closed before completing the response"),
+            Ok(n) => response.extend_from_slice(&chunk[..n]),
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                ) => {}
+            Err(err) => panic!("reading manual server response failed: {err}"),
+        }
+        response.ends_with(b"\r\n\r\nunary:").then_some(())
+    });
+    assert_handoff_response(&mut Cursor::new(response));
+}
+
+fn detach_with_queued_accept() -> (HttpServerSockets, TcpStream) {
+    let mut server = EuhedralHttpServer::serve_manual(
+        tcp_config(loopback_ephemeral()),
+        AsyncIoOptions::default(),
+        Clock::wall(),
+        TestService::new(),
+    )
+    .unwrap();
+    let handle = server.handle().clone();
+    let addr = handle.tcp_addr().unwrap();
+    let budget = NonZeroU64::MIN;
+    let deadline = Instant::now() + PATIENCE;
+    while server.drive(budget) == 0 {
+        assert!(
+            Instant::now() < deadline,
+            "listener never started accepting"
+        );
+    }
+    let mut client = TcpStream::connect(addr).unwrap();
+    write_all_eintr(&mut client, UNARY_REQUEST).unwrap();
+    client.set_nonblocking(true).unwrap();
+
+    // The only outstanding work is the accept. Run its completion but leave the
+    // resulting event queued for the listener until detach has claimed intake.
+    while server.drive(budget) == 0 {
+        assert!(Instant::now() < deadline, "accept completion never arrived");
+    }
+    assert_eq!(handle.counters().accepted(), 0);
+    let mut completion = handle.detach(StopPolicy::immediate()).unwrap();
+    let sockets = drive_http_until(&mut server, "detach never returned the listener", || {
+        completion.try_take()
+    });
+    assert!(completion.try_take().is_none());
+    assert!(handle.is_intake_closed());
+    assert_eq!(handle.counters().accepted(), 0);
+    assert_eq!(handle.counters().active_tcp_connections(), 0);
+    (sockets, client)
+}
+
+#[test]
+fn taking_the_accepted_client_transfers_its_unread_request_once() {
+    let (mut sockets, client) = detach_with_queued_accept();
+    let mut stream = sockets.take_accepted_tcp().expect("saved client");
+    assert!(sockets.take_accepted_tcp().is_none());
+    assert_eq!(stream.peer_addr().unwrap(), client.local_addr().unwrap());
+    #[cfg(unix)]
+    {
+        let (listener, udp) = sockets.into_std();
+        assert_eq!(
+            listener.unwrap().local_addr().unwrap(),
+            client.peer_addr().unwrap()
+        );
+        assert!(udp.is_none());
+    }
+    #[cfg(windows)]
+    drop(sockets);
+
+    stream.set_nonblocking(false).unwrap();
+    stream.set_read_timeout(Some(PATIENCE)).unwrap();
+    let mut request = [0; UNARY_REQUEST.len()];
+    stream
+        .read_exact(&mut request)
+        .expect("the first request remained unread");
+    assert_eq!(&request, UNARY_REQUEST);
+}
+
+#[test]
+fn a_restarted_listener_serves_the_client_accepted_during_detach() {
+    let (sockets, mut client) = detach_with_queued_accept();
+    let (error, sockets) = EuhedralHttpServer::serve_manual_with_sockets(
+        tcp_config(loopback_ephemeral()),
+        sockets,
+        Clock::wall(),
+        TestService::new(),
+    )
+    .expect_err("conflicting bind address must return both sockets");
+    assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+    let mut restarted = EuhedralHttpServer::serve_manual_with_sockets(
+        HttpServerConfig::default(),
+        sockets,
+        Clock::wall(),
+        TestService::new(),
+    )
+    .unwrap();
+    drive_handoff_response(&mut restarted, &mut client);
+    assert_eq!(restarted.handle().counters().accepted(), 1);
+    assert_eq!(restarted.handle().counters().requests(), 1);
 }
 
 #[test]
@@ -178,11 +289,7 @@ fn live_manual_connections_survive_attach_refusal_and_lattice_handoff() {
         assert_handoff_response(client);
     }
 
-    write_all_eintr(
-        &mut client,
-        b"GET /unary HTTP/1.1\r\nHost: localhost\r\n\r\n",
-    )
-    .unwrap();
+    write_all_eintr(&mut client, UNARY_REQUEST).unwrap();
     assert_handoff_response(&mut client);
     let (stopped, rx) = SignalFrame::pair();
     handle.stop_now(stopped);
@@ -468,8 +575,6 @@ fn immediate_http3_stop_cancels_open_streams_and_releases_active_connections() {
 #[cfg(any(target_os = "linux", target_os = "android"))]
 #[test]
 fn legacy_detach_preserves_the_listener_and_a_client_queued_before_restart() {
-    use std::io::Cursor;
-
     let rig = ServerRig::start(tcp_config(loopback_ephemeral()), TestService::new());
     let addr = rig.tcp_addr();
     let mut completion = rig.handle.detach(StopPolicy::immediate()).unwrap();
@@ -488,11 +593,7 @@ fn legacy_detach_preserves_the_listener_and_a_client_queued_before_restart() {
 
     // A connection queued before restart can only be served by the original listener.
     let mut client = TcpStream::connect(addr).unwrap();
-    write_all_eintr(
-        &mut client,
-        b"GET /unary HTTP/1.1\r\nHost: localhost\r\n\r\n",
-    )
-    .unwrap();
+    write_all_eintr(&mut client, UNARY_REQUEST).unwrap();
     client.set_nonblocking(true).unwrap();
     let mut server = EuhedralHttpServer::serve_manual_with_sockets(
         HttpServerConfig::default(),
@@ -501,29 +602,7 @@ fn legacy_detach_preserves_the_listener_and_a_client_queued_before_restart() {
         TestService::new(),
     )
     .unwrap();
-    let mut response = Vec::new();
-    drive_http_until(
-        &mut server,
-        "manual server did not finish the response",
-        || {
-            let mut chunk = [0; 512];
-            match client.read(&mut chunk) {
-                Ok(0) => panic!("manual server closed before completing the response"),
-                Ok(n) => response.extend_from_slice(&chunk[..n]),
-                Err(err)
-                    if matches!(
-                        err.kind(),
-                        io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
-                    ) => {}
-                Err(err) => panic!("reading manual server response failed: {err}"),
-            }
-            response.ends_with(b"\r\n\r\nunary:").then_some(())
-        },
-    );
-    let mut response = Cursor::new(response);
-    let mut buf = Vec::new();
-    assert_eq!(h1_read_head(&mut response, &mut buf).status, 200);
-    assert_eq!(h1_read_exact_body(&mut response, &mut buf, 6), b"unary:");
+    drive_handoff_response(&mut server, &mut client);
     let (stopped, rx) = SignalFrame::pair();
     server.handle().stop_now(stopped);
     drive_http_until(&mut server, "manual server did not stop", || {
@@ -538,11 +617,7 @@ fn windows_legacy_detach_refusal_leaves_the_server_running() {
     assert!(rig.handle.detach(StopPolicy::immediate()).is_err());
     let mut client = TcpStream::connect(rig.tcp_addr()).unwrap();
     client.set_read_timeout(Some(PATIENCE)).unwrap();
-    write_all_eintr(
-        &mut client,
-        b"GET /unary HTTP/1.1\r\nHost: localhost\r\n\r\n",
-    )
-    .unwrap();
+    write_all_eintr(&mut client, UNARY_REQUEST).unwrap();
     assert_handoff_response(&mut client);
     let (stopped, rx) = SignalFrame::pair();
     rig.handle.stop_now(stopped);

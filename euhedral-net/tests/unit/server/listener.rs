@@ -1,8 +1,10 @@
+use crate::server::EuhedralHttpServer;
 use std::net::TcpStream;
 use std::net::{Ipv4Addr, SocketAddr};
+use std::num::NonZeroU64;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use euhedral_core::frames::{Frame, FrameError, FrameHeader};
 use euhedral_core::generics::AbstractExecutor;
@@ -39,6 +41,62 @@ impl HttpService for NoService {
     ) -> Result<(), FrameError> {
         Ok(())
     }
+}
+
+#[test]
+fn detach_retains_the_client_when_stop_precedes_a_successful_accept_completion() {
+    let mut server = EuhedralHttpServer::serve_manual(
+        HttpServerConfig {
+            tcp_bind: Some(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))),
+            ..HttpServerConfig::default()
+        },
+        AsyncIoOptions::default(),
+        Clock::wall(),
+        NoService,
+    )
+    .unwrap();
+    let handle = server.handle().clone();
+    let budget = NonZeroU64::new(16).unwrap();
+    server.drive(budget);
+    let io = Arc::clone(server.driver.as_ref().unwrap().io());
+    assert_eq!(io.pending(), 1);
+    let _client = TcpStream::connect(handle.tcp_addr().unwrap()).unwrap();
+
+    // Hold the completed accept outside the driver until the listener runs Stop.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    await_while(|| {
+        assert!(Instant::now() < deadline, "accept was never reaped");
+        io.reap() == 0
+    });
+    let mut held = None;
+    io.pull(&mut |frame| held = Some(frame), &mut |_| false, 1);
+    let held = held.expect("the completed accept was not queued");
+    assert!(held.downcast_ref::<AcceptIoFrame<NoService>>().is_some());
+    let mut completion = handle.detach(StopPolicy::default()).unwrap();
+    assert_eq!(server.drive(budget), 1);
+    assert!(!handle.is_intake_closed());
+    DefaultExecutor::new().run(held);
+
+    let sockets = loop {
+        server.drive(budget);
+        if let Some(sockets) = completion.try_take() {
+            break sockets;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "detach never returned the listener"
+        );
+    };
+    assert!(handle.is_intake_closed());
+    assert_eq!(handle.counters().accepted(), 0);
+    let restarted = EuhedralHttpServer::serve_manual_with_sockets(
+        HttpServerConfig::default(),
+        sockets,
+        Clock::wall(),
+        NoService,
+    )
+    .unwrap();
+    assert_eq!(restarted.handle().counters().active_tcp_connections(), 1);
 }
 
 #[test]

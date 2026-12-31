@@ -354,6 +354,13 @@ the new configuration. On Linux and Android, `into_std` returns the standard-lib
 sockets. If startup refuses a pre-bound listener or detached sockets, it returns
 them with the error.
 
+A successful TCP accept can race with detach. If the listener has yet to admit
+the client when detach claims intake, the handoff keeps that one unread stream,
+even under an immediate stop policy. Restart admits it before accepting new
+clients. A refused restart returns it with the listener. To serve it separately,
+call `sockets.take_accepted_tcp()`. Call this before `into_std()` to keep the
+client, since `into_std()` only returns the bound sockets.
+
 If `completion.is_failed()` becomes true, detach has failed and no sockets can be
 taken. On Windows, a server started with dedicated I/O supports detach. A server
 started with a caller-supplied lattice-bound `AsyncIo` rejects detach and keeps
