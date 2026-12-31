@@ -61,11 +61,11 @@ class Gitea:
             raise ValueError("CI gate log is too large")
         return content.decode("utf-8")
 
-    def pages(self, path, field=None):
+    def pages(self, path, field=None, page_limit=20):
         records = []
         seen = set()
         separator = "&" if "?" in path else "?"
-        for page in range(1, 21):
+        for page in range(1, page_limit + 1):
             batch = self.request(f"{path}{separator}limit=50&page={page}")
             if field is not None and isinstance(batch, dict):
                 batch = batch.get(field)
@@ -84,7 +84,7 @@ class Gitea:
 
     def statuses(self, sha):
         if sha not in self._status_cache:
-            self._status_cache[sha] = self.pages(f"/commits/{sha}/statuses")
+            self._status_cache[sha] = self.pages(f"/commits/{sha}/statuses", page_limit=64)
         return self._status_cache[sha]
 
 
@@ -343,13 +343,34 @@ def plan(names, digests, event, sha, base_sha, api, before="", groups=None):
     }
 
 
+def decode_groups(raw):
+    """Read grouped transport while accepting existing expanded pick receipts."""
+    value = json.loads(raw)
+    if isinstance(value, dict):
+        return value
+    groups = {}
+    if not isinstance(value, list):
+        raise ValueError("Invalid job group inventory")
+    for entry in value:
+        if not isinstance(entry, list) or len(entry) != 2:
+            raise ValueError("Invalid job group entry")
+        keys, group = entry
+        if not isinstance(keys, list) or not isinstance(group, dict):
+            raise ValueError("Invalid job group entry")
+        for key in keys:
+            if not isinstance(key, str) or key in groups:
+                raise ValueError("Unknown or repeated check in job group")
+            groups[key] = group
+    return groups
+
+
 def add_arguments(parser):
     parser.add_argument("--api-url", default=os.environ.get("GITHUB_API_URL", ""))
     parser.add_argument("--repository", default=os.environ.get("GITHUB_REPOSITORY", ""))
     parser.add_argument("--event", default=os.environ.get("GITHUB_EVENT_NAME", ""))
     parser.add_argument("--sha", default=os.environ.get("GITHUB_SHA", ""))
     parser.add_argument("--before", default="")
-    parser.add_argument("--groups", type=json.loads, default={})
+    parser.add_argument("--groups", type=decode_groups, default={})
 
 
 def main():

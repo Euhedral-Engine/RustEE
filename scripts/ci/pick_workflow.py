@@ -82,6 +82,36 @@ def packed(value):
     return json.dumps(value, separators=(",", ":"))
 
 
+def compact_groups(groups):
+    buckets = {}
+    for key, group in groups.items():
+        keys, _ = buckets.setdefault(packed(group), ([], group))
+        keys.append(key)
+    return list(buckets.values())
+
+
+def bounded_selection(selection, digests):
+    """Keep statuses only for keyed work and honor the receipt's transport limit."""
+    result = {"selected": list(digests), "carried": {}, "merged": {}}
+    bytes_left = MAX_OUTPUT_BYTES - len(f"selection={packed(result)}\n".encode("utf-8")) - 1
+    reused = set()
+    for source in ("carried", "merged"):
+        # Keep complete resource-intensive groups ahead of individual Linux tests and lint targets.
+        ordered = sorted(selection[source], key=lambda key: (key.startswith("linux-"), key))
+        for key in ordered:
+            if key in reused or key not in digests:
+                continue
+            ancestor = selection[source][key]
+            cost = 1 + len(packed(ancestor).encode("utf-8"))
+            if cost > bytes_left:
+                continue
+            result[source][key] = ancestor
+            bytes_left -= cost
+            reused.add(key)
+    result["selected"] = [key for key in result["selected"] if key not in reused]
+    return result
+
+
 def miri_groups(trusted, catalog):
     sys.path.insert(0, str(trusted))
     from run_miri_shard import test_arguments
@@ -148,18 +178,19 @@ def choose(env):
         groups.update(miri_groups(trusted, catalog))
         groups.update(verus_groups(catalog))
         keys = list(groups)
+        encoded_groups = compact_groups(groups)
         digests = {key: digests[key] for key in keys if key in digests}
         picker = subprocess.run(
             [
                 sys.executable, "-E", str(trusted / "pick.py"), "--event", env["EVENT"],
                 "--sha", git("rev-parse", "HEAD"), "--base-sha", base_sha,
                 "--before", env.get("BEFORE", ""), "--digests", packed(digests), "--keys", packed(keys),
-                "--groups", packed(groups), "--api-url", env["API_URL"], "--repository", env["REPOSITORY"],
+                "--groups", packed(encoded_groups), "--api-url", env["API_URL"], "--repository", env["REPOSITORY"],
                 "--windows-keys", packed(sorted(key for key in catalog if key.startswith(("windows-tests/", "windows-clippy/")))),
             ], check=True, capture_output=True, text=True,
         )
         result = json.loads(picker.stdout)
-        selection = result["selection"]
+        selection = bounded_selection(result["selection"], digests)
         from run_miri_shard import test_arguments
         from select_checks import load_shards
 
@@ -170,7 +201,7 @@ def choose(env):
     carried = selection["carried"].keys() | selection["merged"].keys()
     schedule["device_run"] = not device_keys or not device_keys <= carried
     return {
-        "digests": digests, "selection": selection, "groups": groups,
+        "digests": digests, "selection": selection, "groups": encoded_groups,
         "windows_history": result["windows_history"], **schedule,
     }
 

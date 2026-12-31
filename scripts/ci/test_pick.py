@@ -8,9 +8,9 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from attest import exact_tree_windows, records, windows_results
-from pick import Gitea, clean_merge, exact_tree_evidence, match_history, merged_checks, plan, windows_history
+from pick import Gitea, clean_merge, decode_groups, exact_tree_evidence, match_history, merged_checks, plan, windows_history
 from run_selected import target_results
-from pick_workflow import RELEASE_KEYS, VERUS_ROWS, remaining_work, verus_groups
+from pick_workflow import MAX_OUTPUT_BYTES, RELEASE_KEYS, VERUS_ROWS, bounded_selection, compact_groups, packed, remaining_work, verus_groups
 
 KEY = "a" * 16
 OTHER = "b" * 16
@@ -128,6 +128,38 @@ class PickTests(unittest.TestCase):
         self.assertEqual(windows_results(
             json.dumps(dict.fromkeys(keys, KEY)), json.dumps({"selected": keys, "carried": {}}),
         ), ({}, {}, {"selected": [], "carried": {}}))
+
+    def test_status_reader_keeps_trusted_results_past_a_thousand_statuses(self):
+        api = Gitea("https://example.invalid/api/v1", "owner/repo", "")
+        pages = [status("success", OTHER, login="other", number=number) for number in range(1, 1201)]
+        pages.append(status("success", KEY, number=1201))
+
+        def page(path):
+            index = int(path.rsplit("=", 1)[1]) - 1
+            return pages[50 * index:50 * (index + 1)]
+
+        with patch.object(api, "request", side_effect=page):
+            self.assertEqual(match_history({"test": KEY}, [HEAD], api), ({"test": HEAD}, set()))
+
+    def test_large_groups_round_trip_and_preserve_a_bounded_selection(self):
+        keys = [f"linux-clippy/euhedral-core:generated_rust_test_target_{index:04d}" for index in range(650)]
+        groups = dict.fromkeys(keys, {"job": "Linux Bazel checks", "step": "Run Clippy with Bazel"})
+        wire = packed(compact_groups(groups))
+        self.assertGreater(len(packed(groups).encode()), MAX_OUTPUT_BYTES)
+        self.assertLess(len(wire.encode()), MAX_OUTPUT_BYTES)
+        self.assertEqual(decode_groups(wire), groups)
+        self.assertEqual(decode_groups(packed(groups)), groups)
+        with self.assertRaisesRegex(ValueError, "repeated check"):
+            decode_groups(packed([[["same", "same"], groups[keys[0]]]]))
+
+        compiled = [*keys[:500], "device/euhedral-gpu:proof"]
+        digests = dict.fromkeys(compiled, KEY)
+        result = bounded_selection({"selected": [], "carried": dict.fromkeys(keys + compiled[-1:], BASE), "merged": {}}, digests)
+        self.assertLessEqual(len(("selection=" + packed(result) + "\n").encode()), MAX_OUTPUT_BYTES)
+        self.assertEqual(set(result["selected"]) | result["carried"].keys(), set(compiled))
+        self.assertIn("device/euhedral-gpu:proof", result["carried"])
+        self.assertTrue(result["selected"])
+        self.assertTrue(set(result["selected"]).isdisjoint(result["carried"]))
 
     def test_status_pagination_rejects_a_repeated_page(self):
         api = Gitea("https://example.invalid/api/v1", "owner/repo", "")
