@@ -9,7 +9,9 @@ to its receiver on normal completion when the result is present.
 ## Checked operations
 
 - [Batch](../../src/frames/batch.rs) walks the production iterator and calls
-  its step on each yielded item. Its receipt records the visited prefix and
+  its step on each yielded item through a cursor that owns both operations.
+  The first error or first `None` seals the cursor so it cannot advance again.
+  Its receipt records the visited prefix and
   each step outcome. The first error, including cancellation, is returned
   unchanged. Every earlier step either skipped the child or succeeded. When
   the iterator supplies a Verus sequence model, the receipt specifies the

@@ -5,7 +5,8 @@ use vstd::std_specs::iter::IteratorSpec;
 
 verus! {
 
-type Outcome<F, E> = (Result<(), E>, Ghost<Seq<(F, Option<Result<(), E>>)>>);
+type Receipt<F, E> = Ghost<Seq<(F, Option<Result<(), E>>)>>;
+type Outcome<F, E> = (Result<(), E>, Receipt<F, E>);
 
 #[inline]
 pub(super) fn execute_live<F, E>(
@@ -25,83 +26,160 @@ pub(super) fn execute_live<F, E>(
     }
 }
 
+spec fn before_error<E>(result: Option<Result<(), E>>) -> bool {
+    result.is_none() || (result matches Some(Ok(_)))
+}
+
 #[inline]
 #[verifier::exec_allows_no_decreases_clause]
 pub(super) fn execute<I: Iterator, E>(
     frames: I,
     step: impl Fn(I::Item) -> Option<Result<(), E>>,
 ) -> (out: Outcome<I::Item, E>)
-    requires
-        forall|f: I::Item| #[trigger] step.requires((f,)),
-    ensures
-        IteratorSpec::obeys_prophetic_iter_laws(&frames) ==> {
-            &&& out.1@.len() <= IteratorSpec::remaining(&frames).len()
-            &&& out.0.is_ok() ==> out.1@.len() == IteratorSpec::remaining(&frames).len()
-        },
-        out.0.is_err() ==> out.1@.len() > 0 && out.1@.last().1 == Some(out.0),
-        forall|i: int| 0 <= i < out.1@.len() ==> {
-            let (frame, result) = #[trigger] out.1@[i];
-            &&& IteratorSpec::obeys_prophetic_iter_laws(&frames) ==> {
-                &&& i < IteratorSpec::remaining(&frames).len()
-                &&& frame == IteratorSpec::remaining(&frames)[i]
-            }
-            &&& step.ensures((frame,), result)
-            &&& (i + 1 < out.1@.len() || out.0.is_ok()) ==> result.is_none() || (result matches Some(Ok(_)))
-        },
+    requires forall|f: I::Item| #[trigger] step.requires((f,)),
+    ensures valid(&frames, step, out.1@, Some(out.0)),
 {
-    let ghost modeled = IteratorSpec::obeys_prophetic_iter_laws(&frames);
-    let ghost input = IteratorSpec::remaining(&frames);
-    let mut iter = frames;
-    let ghost mut seen = Seq::<(I::Item, Option<Result<(), E>>)>::empty();
+    let mut cursor = cursor::Cursor::new(frames, step);
     loop
-        invariant
-            modeled == IteratorSpec::obeys_prophetic_iter_laws(&frames),
-            input == IteratorSpec::remaining(&frames),
-            IteratorSpec::obeys_prophetic_iter_laws(&iter) == modeled,
-            modeled ==> seen.len() + IteratorSpec::remaining(&iter).len() == input.len(),
-            modeled ==> input.skip(seen.len() as int) =~= IteratorSpec::remaining(&iter),
-            forall|i: int| 0 <= i < seen.len() ==> {
-                let (frame, result) = #[trigger] seen[i];
-                &&& modeled ==> frame == input[i]
-                &&& step.ensures((frame,), result)
-                &&& (result.is_none() || (result matches Some(Ok(_))))
-            },
-            forall|f: I::Item| #[trigger] step.requires((f,)),
+        invariant cursor.matches(&frames, step), cursor.terminal().is_none(),
     {
-        let ghost before = IteratorSpec::remaining(&iter);
-        let next = iter.next();
-        if next.is_none() {
-            proof { assert(modeled ==> before.len() == 0); }
-            return (Ok(()), Ghost(seen));
+        if let Some(result) = cursor.advance(Ghost(frames), Ghost(step)) {
+            return (result, cursor.receipt(Ghost(frames), Ghost(step)));
         }
-        let frame = next.unwrap();
-        let result = step(frame);
-        let ghost previous = seen;
-        proof {
-            if modeled {
-                assert(frame == before[0]);
-                assert(frame == input[seen.len() as int]);
-                assert(input.skip((seen.len() + 1) as int) =~= before.drop_first());
+    }
+}
+
+#[verifier::prophetic]
+pub(super) closed spec fn valid<I: Iterator, E>(
+    initial: &I,
+    step: impl Fn(I::Item) -> Option<Result<(), E>>,
+    seen: Seq<(I::Item, Option<Result<(), E>>)>,
+    terminal: Option<Result<(), E>>,
+) -> bool {
+    let modeled = IteratorSpec::obeys_prophetic_iter_laws(initial);
+    let input = IteratorSpec::remaining(initial);
+    &&& modeled ==> seen.len() <= input.len()
+    &&& modeled && terminal == Some(Ok(())) ==> seen.len() == input.len()
+    &&& terminal matches Some(Err(error)) ==> seen.len() > 0 && seen.last().1 == Some(Err(error))
+    &&& forall|i: int| 0 <= i < seen.len() ==> {
+        let (frame, result) = #[trigger] seen[i];
+        &&& modeled ==> i < input.len() && frame == input[i]
+        &&& step.ensures((frame,), result)
+        &&& (i + 1 < seen.len() || !(terminal matches Some(Err(_)))) ==> before_error(result)
+    }
+}
+
+mod cursor {
+    use super::*;
+
+    pub(super) struct Cursor<I: Iterator, E, S> {
+        iter: I,
+        step: S,
+        seen: Receipt<I::Item, E>,
+        end: Ghost<Option<Result<(), E>>>,
+    }
+
+    impl<I: Iterator, E, S: Fn(I::Item) -> Option<Result<(), E>>> Cursor<I, E, S> {
+        pub(super) closed spec fn terminal(&self) -> Option<Result<(), E>> {
+            self.end@
+        }
+
+        pub(super) closed spec fn recorded(&self) -> Seq<(I::Item, Option<Result<(), E>>)> {
+            self.seen@
+        }
+
+        #[verifier::prophetic]
+        pub(super) closed spec fn matches(&self, initial: &I, step: S) -> bool {
+            let modeled = IteratorSpec::obeys_prophetic_iter_laws(initial);
+            let input = IteratorSpec::remaining(initial);
+            &&& self.step == step
+            &&& forall|f: I::Item| #[trigger] step.requires((f,))
+            &&& IteratorSpec::obeys_prophetic_iter_laws(&self.iter) == modeled
+            &&& modeled ==> self.seen@.len() + IteratorSpec::remaining(&self.iter).len() == input.len()
+            &&& modeled ==> input.skip(self.seen@.len() as int) =~= IteratorSpec::remaining(&self.iter)
+            &&& valid(initial, step, self.seen@, self.end@)
+        }
+
+        #[inline]
+        pub(super) fn new(iter: I, step: S) -> (cursor: Self)
+            requires forall|f: I::Item| #[trigger] step.requires((f,)),
+            ensures cursor.matches(&iter, step), cursor.terminal().is_none(),
+        {
+            Self {
+                iter,
+                step,
+                seen: Ghost(Seq::empty()),
+                end: Ghost(None),
             }
-            seen = seen.push((frame, result));
-            assert forall|i: int| 0 <= i < seen.len() implies {
-                let (visited, outcome) = #[trigger] seen[i];
-                &&& modeled ==> i < input.len() && visited == input[i]
-                &&& step.ensures((visited,), outcome)
-                &&& i < previous.len() ==> outcome.is_none() || (outcome matches Some(Ok(_)))
-            } by {
-                if i < previous.len() {
-                    assert(seen[i] == previous[i]);
-                } else {
-                    assert(seen[i] == (frame, result));
+        }
+
+        #[inline]
+        pub(super) fn advance(
+            &mut self,
+            Ghost(initial): Ghost<I>,
+            Ghost(step): Ghost<S>,
+        ) -> (out: Option<Result<(), E>>)
+            requires old(self).matches(&initial, step), old(self).terminal().is_none(),
+            ensures
+                final(self).matches(&initial, step),
+                final(self).terminal() == out,
+                (out matches Some(Ok(_))) ==> final(self).recorded() == old(self).recorded(),
+                !(out matches Some(Ok(_))) ==> {
+                    let seen = final(self).recorded();
+                    &&& seen.len() == old(self).recorded().len() + 1
+                    &&& seen == old(self).recorded().push(seen.last())
+                },
+        {
+            let ghost modeled = IteratorSpec::obeys_prophetic_iter_laws(&initial);
+            let ghost input = IteratorSpec::remaining(&initial);
+            let ghost before = IteratorSpec::remaining(&self.iter);
+            let ghost previous = self.seen@;
+            let next = self.iter.next();
+            let Some(frame) = next else {
+                proof { assert(modeled ==> before.len() == 0); }
+                self.end = Ghost(Some(Ok(())));
+                return Some(Ok(()));
+            };
+            let result = (self.step)(frame);
+            let ghost seen = previous.push((frame, result));
+            proof {
+                if modeled {
+                    assert(frame == before[0]);
+                    assert(frame == input[previous.len() as int]);
+                    assert(input.skip(seen.len() as int) =~= before.drop_first());
+                }
+                assert forall|i: int| 0 <= i < seen.len() implies {
+                    let (visited, outcome) = #[trigger] seen[i];
+                    &&& modeled ==> i < input.len() && visited == input[i]
+                    &&& step.ensures((visited,), outcome)
+                    &&& i < previous.len() ==> before_error(outcome)
+                } by {
+                    if i < previous.len() {
+                        assert(seen[i] == previous[i]);
+                    } else {
+                        assert(seen[i] == (frame, result));
+                    }
                 }
             }
+            self.seen = Ghost(seen);
+            if let Some(Err(error)) = result {
+                proof { assert(seen.last() == (frame, Some(Err(error)))); }
+                self.end = Ghost(Some(Err(error)));
+                return Some(Err(error));
+            }
+            proof { assert(before_error(result)); }
+            None
         }
-        if let Some(Err(error)) = result {
-            proof { assert(seen.last() == (frame, Some(Err(error)))); }
-            return (Err(error), Ghost(seen));
+
+        #[inline]
+        pub(super) fn receipt(
+            self, Ghost(initial): Ghost<I>, Ghost(step): Ghost<S>,
+        ) -> (receipt: Receipt<I::Item, E>)
+            requires self.matches(&initial, step), self.terminal().is_some(),
+            ensures receipt@ == self.recorded(), valid(&initial, step, receipt@, self.terminal()),
+        {
+            self.seen
         }
-        proof { assert(result.is_none() || (result matches Some(Ok(_)))); }
     }
 }
 
