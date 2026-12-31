@@ -957,12 +957,20 @@ jobs:
   # user.bazelrc.
   windows-bazel:
     name: Windows Bazel checks
-    needs: changes
-    if: needs.changes.outputs.any == 'true' || needs.changes.outputs.lint_any == 'true'
+    needs: [changes, pick]
+    if: "!cancelled() && needs.changes.outputs.verified_merge != 'true'"
     runs-on: arbiter-windows
     defaults:
       run:
         shell: bash
+    env:
+      MSYS_NO_PATHCONV: "1" # Keep Bazel labels intact in Git Bash.
+      MSYS2_ENV_CONV_EXCL: WINDOWS_HISTORY;BAZEL_SELECTION
+      FORGE_NO_CANCEL_ON_FAILURE: "true"
+    outputs:
+      digests: ${{ steps.digest.outputs.digests }}
+      selection: ${{ steps.digest.outputs.selection }}
+      evidence: ${{ steps.evidence.outputs.targets }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -976,72 +984,70 @@ jobs:
       - name: Set the Bazel output path (gitea)
         run: echo "startup --output_base=C:/b" > user.bazelrc
 
-      - name: Run Clippy on Windows
+      - name: Analyze Windows Bazel targets
+        id: digest
         env:
-          MSYS_NO_PATHCONV: "1" # Git Bash would rewrite the // in the labels as a path
-          CRATES: ${{ needs.changes.outputs.crates }}
-          LINT_CRATES: ${{ needs.changes.outputs.lint_crates }}
+          WINDOWS_HISTORY: ${{ needs.pick.outputs.windows_history }}
         run: |
-          seen=" "
+          if [[ ! ${FORGE_WINDOWS_IMAGE:-} =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "Windows image fingerprint unavailable. Running all Windows targets."
+            exit 0
+          fi
+          interpreter=$(mise exec python@3.12.12 -- python -I -c 'import sys; print(sys.executable)' | tr -d '\r') || exit 0
+          test -n "$interpreter" || exit 0
+          interpreter=$(cygpath -u "$interpreter") || exit 0
+          test -x "$interpreter" || exit 0
+          results=$(mktemp)
+          echo "WINDOWS_PICKER_PYTHON=$interpreter" >> "$GITHUB_ENV"
+          echo "BAZEL_RESULTS=$(cygpath -w "$results")" >> "$GITHUB_ENV"
+          "$interpreter" -I scripts/ci/windows_picker.py || echo "Running all Windows targets after analysis failed."
+
+      - name: Run Clippy on Windows
+        run: |
           root_targets=()
-          for crate in $CRATES $LINT_CRATES; do
-            case "$seen" in
-              *" $crate "*) continue ;;
-            esac
-            seen="$seen$crate "
+          for manifest in euhedral-*/Cargo.toml; do
+            crate=${manifest%/Cargo.toml}
             if [ -f "$crate/clippy.toml" ]; then
-              bazel build "//$crate:all" --config=ci --config=clippy --platforms=@euhedral_build//platforms:windows_x86_64 "--@rules_rust//rust/settings:clippy.toml=//$crate:clippy.toml"
+              bash scripts/ci/run_windows_selected.sh windows-clippy build "//$crate:all" -- --config=ci --config=clippy --platforms=@euhedral_build//platforms:windows_x86_64 "--@rules_rust//rust/settings:clippy.toml=//$crate:clippy.toml"
             else
               root_targets+=("//$crate:all")
             fi
           done
-          test "$seen" != " " || { echo "no crate selected for clippy"; exit 1; }
           if [ "${#root_targets[@]}" -gt 0 ]; then
-            bazel build "${root_targets[@]}" --config=ci --config=clippy --platforms=@euhedral_build//platforms:windows_x86_64 "--@rules_rust//rust/settings:clippy.toml=//:clippy.toml"
+            bash scripts/ci/run_windows_selected.sh windows-clippy build "${root_targets[@]}" -- --config=ci --config=clippy --platforms=@euhedral_build//platforms:windows_x86_64 "--@rules_rust//rust/settings:clippy.toml=//:clippy.toml"
           fi
 
       - name: Run Bazel tests on Windows
-        if: needs.changes.outputs.any == 'true'
-        env:
-          MSYS_NO_PATHCONV: "1" # Git Bash would rewrite the // in the labels as a path
-        run: bazel test //... --config=ci --platforms=@euhedral_build//platforms:windows_x86_64
+        run: bash scripts/ci/run_windows_selected.sh windows-tests test //... -- --config=ci --platforms=@euhedral_build//platforms:windows_x86_64
 
       - name: Report Windows IoRing capabilities
-        if: needs.changes.outputs.any == 'true' && needs.changes.outputs.euhedral_io == 'true'
-        env:
-          MSYS_NO_PATHCONV: "1" # Git Bash would rewrite the // in the labels as a path
-        run: bazel test //euhedral-io:unit_test --config=ci --platforms=@euhedral_build//platforms:windows_x86_64 --test_output=all --test_arg=win::live::the_machines_ring_is_reported --test_arg=--exact --test_arg=--nocapture
+        run: bash scripts/ci/run_windows_selected.sh windows-ioring test //euhedral-io:unit_test -- --config=ci --platforms=@euhedral_build//platforms:windows_x86_64 --test_output=all --test_arg=win::live::the_machines_ring_is_reported --test_arg=--exact --test_arg=--nocapture
 
       - name: CUDA unit tests (euhedral-memory)
-        if: needs.changes.outputs.any == 'true' && needs.changes.outputs.euhedral_memory == 'true'
-        env:
-          MSYS_NO_PATHCONV: "1" # Git Bash would rewrite the // in the labels as a path
-        run: bazel test //euhedral-memory:unit_cuda_test --config=ci --platforms=@euhedral_build//platforms:windows_x86_64 --test_tag_filters=gpu --test_arg=loader::tests
+        run: bash scripts/ci/run_windows_selected.sh windows-cuda test //euhedral-memory:unit_cuda_test -- --config=ci --platforms=@euhedral_build//platforms:windows_x86_64 --test_tag_filters=gpu --test_arg=loader::tests
 
       - name: CUDA unit tests (euhedral-gpu)
-        if: needs.changes.outputs.any == 'true' && needs.changes.outputs.euhedral_gpu == 'true'
-        env:
-          MSYS_NO_PATHCONV: "1" # Git Bash would rewrite the // in the labels as a path
-        run: "bazel test //euhedral-gpu:unit_cuda_test --config=ci --platforms=@euhedral_build//platforms:windows_x86_64 --test_tag_filters=gpu --test_arg=cuda::"
+        run: "bash scripts/ci/run_windows_selected.sh windows-cuda test //euhedral-gpu:unit_cuda_test -- --config=ci --platforms=@euhedral_build//platforms:windows_x86_64 --test_tag_filters=gpu --test_arg=cuda::"
 
       - name: CUDA unit tests (euhedral-media)
-        if: needs.changes.outputs.any == 'true' && needs.changes.outputs.euhedral_media == 'true'
-        env:
-          MSYS_NO_PATHCONV: "1" # Git Bash would rewrite the // in the labels as a path
-        run: bazel test //euhedral-media:unit_cuda_test --config=ci --platforms=@euhedral_build//platforms:windows_x86_64 --test_tag_filters=gpu
+        run: bash scripts/ci/run_windows_selected.sh windows-cuda test //euhedral-media:unit_cuda_test -- --config=ci --platforms=@euhedral_build//platforms:windows_x86_64 --test_tag_filters=gpu
+
+      - name: Report Windows target results
+        if: "!cancelled()"
+        id: evidence
+        run: |
+          if [ -n "${BAZEL_RESULTS:-}" ]; then
+            results=$(cygpath -u "$BAZEL_RESULTS")
+            if [ -f "$results" ]; then
+              targets=$(sort -u "$results" | paste -sd ',' -)
+              rm -f "$results"
+              printf 'targets=%s\n' "$targets" >> "$GITHUB_OUTPUT"
+            fi
+          fi
 
       - name: Stop the Bazel server
         if: always()
         run: bazel shutdown
-
-      # Stays until the Windows VMs get the runner's cancel with an image rebuild (not done yet).
-      - name: Cancel the run (gitea)
-        if: failure()
-        env:
-          GITEA_TOKEN: ${{ github.token }}
-          RUN_URL: ${{ github.server_url }}/api/v1/repos/${{ github.repository }}/actions/runs/${{ github.run_id }}
-        run: |
-          curl -fsS --max-time 30 -X POST -H "Authorization: token $GITEA_TOKEN" "$RUN_URL/cancel"
 
   # Always runs, and fails only if a job failed or was cancelled: a job skipped because no crate it covers was affected
   # counts as success. This is the one check to require on a branch.

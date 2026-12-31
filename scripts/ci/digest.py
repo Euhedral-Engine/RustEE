@@ -214,9 +214,14 @@ def compute(workspace, bazel, rows, image, device_identity=None):
         targets = {target for labels in roots.values() for target in labels}
         if not targets:
             continue
+        windows_wildcards = all(row["step"] in ("windows-clippy", "windows-tests") for row in group.values())
+        analysis_flags = (*flags, "--skip_incompatible_explicit_targets") if windows_wildcards else flags
         try:
-            graph = bazel.graph(flags, targets)
+            graph = bazel.graph(analysis_flags, targets)
         except (OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
+            if WINDOWS in flags:
+                print(f"Windows action graph unavailable for {flags}: {error}", file=sys.stderr)
+                continue
             raise ValueError(f"Bazel action graph unavailable for {flags}: {error}") from error
         for name, extra in valid.items():
             row = group[name]
@@ -224,7 +229,7 @@ def compute(workspace, bazel, rows, image, device_identity=None):
             try:
                 digests[name] = graph.digest(roots[name], sources, extra, expected)
             except MissingAction as error:
-                if expected == "TestRunner":
+                if expected == "TestRunner" and not windows_wildcards:
                     raise ValueError(f"{name}: {error}") from error
                 print(f"Digest unavailable for {name}: {error}", file=sys.stderr)
             except (OSError, ValueError, KeyError) as error:
