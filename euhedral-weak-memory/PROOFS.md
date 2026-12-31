@@ -29,6 +29,9 @@ rules themselves need manual review.
 The [Boolean interface](src/atomic_weak/std_bool.rs) uses the standard
 `AtomicBool` in native builds. In proof builds its type is `PAtomicWeakBool`.
 Verus checks the three operations against the existing Boolean history rules.
+Use `proof_with!` to supply the permission and thread view and to collect
+the [receipts](probes/cases/atomic_weak/std_bool/observed_release_PASS.rs).
+The compiled calls take only the native arguments.
 
 - `new_bool` starts a fresh location with a single write of the supplied value.
   It returns the history permission, initial view and timestamp in the proof.

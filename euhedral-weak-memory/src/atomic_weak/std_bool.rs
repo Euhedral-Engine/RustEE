@@ -39,43 +39,43 @@ use crate::thread_view::ViewSeen;
 use vstd::prelude::*;
 
 #[cfg(verus_keep_ghost)]
-verus! {
-
-pub fn new_bool(value: bool) -> ((atomic, initial): (
-    AtomicBool, (Tracked<AtomicPointsTo<bool>>, Tracked<ViewSeen>, Ghost<nat>),
-))
+#[verus_verify]
+#[verus_spec(atomic =>
+    with -> initial: (Tracked<AtomicPointsTo<bool>>, Tracked<ViewSeen>, Ghost<nat>)
     ensures
         atomic.loc() == initial.0@.loc(),
         initial.0@.hist().is_singleton(initial.2@, (value, initial.1@@)),
         initial.0@.get_timestamp(initial.1@@) == Some(initial.2@),
-{
+)]
+pub fn new_bool(value: bool) -> AtomicBool {
     let (atomic, point, view, stamp) = AtomicBool::new(value);
-    (atomic, (point, view, stamp))
+    proof_with! { |= (point, view, stamp) }
+    atomic
 }
 
-pub fn load_bool(
-    atomic: &AtomicBool,
-    order: Ordering,
-    Tracked(view): Tracked<&mut ViewSeen>,
-    Tracked(point): Tracked<&AtomicPointsTo<bool>>,
-) -> ((value, read): (bool, Ghost<LoadData>))
+#[cfg(verus_keep_ghost)]
+#[verus_verify]
+#[verus_spec(value =>
+    with Tracked(view): Tracked<&mut ViewSeen>, Tracked(point): Tracked<&AtomicPointsTo<bool>>
+        -> read: Ghost<LoadData>
     requires atomic.loc() == point.loc(), order == Ordering::Acquire,
     ensures
         read@.order == order,
         load_acquire(*point, old(view)@, final(view)@, value, read@.timestamp, read@.message_view),
     opens_invariants none
     no_unwind
-{
-    atomic.load(order, Tracked(view), Tracked(point))
+)]
+pub fn load_bool(atomic: &AtomicBool, order: Ordering) -> bool {
+    let (value, read) = verus_exec_expr! { atomic.load(order, Tracked(view), Tracked(point)) };
+    proof_with! { |= read }
+    value
 }
 
-pub fn store_bool(
-    atomic: &AtomicBool,
-    value: bool,
-    order: Ordering,
-    Tracked(view): Tracked<&mut ViewSeen>,
-    Tracked(point): Tracked<&mut AtomicPointsTo<bool>>,
-) -> ((result, write): ((), Ghost<StoreData>))
+#[cfg(verus_keep_ghost)]
+#[verus_verify]
+#[verus_spec(
+    with Tracked(view): Tracked<&mut ViewSeen>, Tracked(point): Tracked<&mut AtomicPointsTo<bool>>
+        -> write: Ghost<StoreData>
     requires atomic.loc() == old(point).loc(), order == Ordering::Release,
     ensures
         write@.order == order,
@@ -83,8 +83,9 @@ pub fn store_bool(
             write@.timestamp, write@.message_view),
     opens_invariants none
     no_unwind
-{
-    ((), atomic.store(value, order, Tracked(view), Tracked(point)))
+)]
+pub fn store_bool(atomic: &AtomicBool, value: bool, order: Ordering) {
+    let write = verus_exec_expr! { atomic.store(value, order, Tracked(view), Tracked(point)) };
+    proof_with! { |= write }
+    ()
 }
-
-} // verus!

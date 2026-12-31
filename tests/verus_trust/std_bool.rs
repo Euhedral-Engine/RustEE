@@ -7,7 +7,7 @@ const MODEL: &str = "euhedral-weak-memory/src/atomic_weak.rs";
 const BRIDGE: &str = "euhedral-weak-memory/src/atomic_weak/std_bool.rs";
 
 // The generated manifest can be refreshed. Review the two builds together before changing this pin.
-const BINDING: &str = "6e38a296df5512cc1da43e98ba7c31881278a5650f534dd27cf4469beea5fa27";
+const BINDING: &str = "c71151b377a84eeffaaa649fe6fc504078fb7c1eed9e3d3e65b3575c5665212a";
 
 fn matches_binding(model: &str, bridge: &str) -> bool {
     let items = tokens(model);
@@ -30,6 +30,9 @@ fn standard_boolean_access_preserves_the_location_value_and_order() {
             "core::sync::atomic::AtomicU8",
         ),
         ("super::PAtomicWeakBool", "super::PAtomicWeakU8"),
+        ("#[verus_spec(atomic =>", "#[verus_spec(replaced =>"),
+        ("proof_with! { |= read }", "proof_with! { |= other }"),
+        ("proof_with! { |= write }", "proof_with! { |= other }"),
         ("AtomicBool::new(value)", "AtomicBool::new(!value)"),
         ("atomic.load(order)", "other.load(order)"),
         ("atomic.load(order)", "atomic.load(Ordering::Relaxed)"),
