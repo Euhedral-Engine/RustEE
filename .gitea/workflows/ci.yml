@@ -134,7 +134,7 @@ jobs:
               /usr/bin/python3 -I "$trusted/select_checks.py" --base "$base" --github-output "$GITHUB_OUTPUT"
             else
               /usr/bin/git show "$base:scripts/ci/affected.py" > "$trusted/affected.py"
-              /usr/bin/python3 -I "$trusted/affected.py" --root "$PWD" --all \
+              /usr/bin/python3 -I "$trusted/affected.py" --root "$PWD" --base "$base" --merge-base \
                 --miri-shards scripts/ci/miri-shards.json --github-output "$GITHUB_OUTPUT"
             fi
           elif [ "$EVENT" = push ] && [ -n "$BEFORE" ] && [ "${BEFORE#0000}" = "$BEFORE" ]; then
@@ -453,6 +453,7 @@ jobs:
       # The migration PR still uses the old selector, whose existing shards all request 2G.
       ARBITER_ARGS: "--threads 8 --mem ${{ matrix.bazel_mem || '4096M' }}"
       ARBITER_EST: "360"
+      FORGE_NO_CANCEL_ON_FAILURE: "true"
       MIRI_BAZEL_CI: "true"
     defaults:
       run:
@@ -691,10 +692,16 @@ jobs:
     env:
       ARBITER_ARGS: "--threads 8 --mem 8G"
       ARBITER_EST: "600"
+      FORGE_NO_CANCEL_ON_FAILURE: "true"
       BAZEL_SELECTION: ${{ needs.pick.outputs.selection }}
+    outputs:
+      evidence: ${{ steps.evidence.outputs.targets }}
+      digests: ${{ needs.pick.outputs.digests }}
     steps:
       - name: Copy the runner's checkout (gitea)
-        run: cp -a /checkout/. .
+        run: |
+          cp -a /checkout/. .
+          echo "BAZEL_RESULTS=$(mktemp "$RUNNER_TEMP/bazel-targets.XXXXXXXX")" >> "$GITHUB_ENV"
 
       # The vendored build/module must be the published euhedral_build the root MODULE.bazel names (forge build/CONTRACTS.md
       # C5, C8): this job holds the registry copy read-only at /registry, which the GitHub job cannot reach. It fails when the
@@ -775,6 +782,16 @@ jobs:
             exit 1
           fi
 
+      - name: Collect Bazel target evidence (gitea)
+        id: evidence
+        if: "!cancelled()"
+        run: |
+          if [ -n "${BAZEL_RESULTS:-}" ] && [ -f "$BAZEL_RESULTS" ]; then
+            targets=$(sort -u "$BAZEL_RESULTS" | paste -sd ',' -)
+            rm -f "$BAZEL_RESULTS"
+            printf 'targets=%s\n' "$targets" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Stop the Bazel server
         if: always()
         run: bazel shutdown
@@ -793,10 +810,16 @@ jobs:
     env:
       ARBITER_ARGS: "--threads 8 --mem 8G"
       ARBITER_EST: "600"
+      FORGE_NO_CANCEL_ON_FAILURE: "true"
       BAZEL_SELECTION: ${{ needs.pick.outputs.selection }}
+    outputs:
+      evidence: ${{ steps.evidence.outputs.targets }}
+      digests: ${{ needs.pick.outputs.digests }}
     steps:
       - name: Copy the runner's checkout (gitea)
-        run: cp -a /checkout/. .
+        run: |
+          cp -a /checkout/. .
+          echo "BAZEL_RESULTS=$(mktemp "$RUNNER_TEMP/bazel-targets.XXXXXXXX")" >> "$GITHUB_ENV"
 
       # The memory orderings are tested optimized.
       - name: Run release stress tests (euhedral-core)
@@ -815,6 +838,16 @@ jobs:
       - name: Run euhedral-gpu release replay tests
         if: needs.changes.outputs.euhedral_gpu == 'true'
         run: /usr/bin/python3 -I scripts/ci/run_selected.py release-gpu test //euhedral-gpu:unit_test -- --config=ci --config=release --test_arg=graph_cache::shared::replay_tests::a_hit_replayed_as_recorded
+
+      - name: Collect Bazel target evidence (gitea)
+        id: evidence
+        if: "!cancelled()"
+        run: |
+          if [ -n "${BAZEL_RESULTS:-}" ] && [ -f "$BAZEL_RESULTS" ]; then
+            targets=$(sort -u "$BAZEL_RESULTS" | paste -sd ',' -)
+            rm -f "$BAZEL_RESULTS"
+            printf 'targets=%s\n' "$targets" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Stop the Bazel server
         if: always()
@@ -935,10 +968,19 @@ jobs:
             true|false) ;;
             *) echo "Check selection produced no affected-crate result" >&2; exit 1 ;;
           esac
+      - name: Report Bazel target evidence (gitea)
+        if: "!cancelled()"
+        env:
+          BAZEL_DIGESTS: ${{ needs.bazel.outputs.digests || needs.bazel-release.outputs.digests }}
+          BAZEL_EVIDENCE: ${{ needs.bazel.outputs.evidence }}
+          RELEASE_EVIDENCE: ${{ needs.bazel-release.outputs.evidence }}
+        run: |
+          printf 'rustee-bazel-evidence-v1 %s,%s\n' "$BAZEL_EVIDENCE" "$RELEASE_EVIDENCE"
+          printf 'rustee-bazel-digests-v1 %s\n' "$BAZEL_DIGESTS"
 
   attest:
     name: Attest Bazel target results (gitea)
-    needs: [pick, ci-ok]
+    needs: [pick, bazel, bazel-release, ci-ok]
     if: "!cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.pick.outputs.selection != ''"
     runs-on: arbiter-host-homelab
     defaults:
@@ -974,6 +1016,8 @@ jobs:
           DIGESTS: ${{ needs.pick.outputs.digests }}
           SELECTION: ${{ needs.pick.outputs.selection }}
           GROUPS: ${{ needs.pick.outputs.groups }}
+          BAZEL_EVIDENCE: ${{ needs.bazel.outputs.evidence }}
+          RELEASE_EVIDENCE: ${{ needs.bazel-release.outputs.evidence }}
           BEFORE: ${{ github.event.before }}
         run: |
           if [ -z "${FORGE_CI_SECRETS:-}" ] || [ ! -r "$FORGE_CI_SECRETS/gate.token" ]; then

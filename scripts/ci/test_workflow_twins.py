@@ -269,6 +269,7 @@ class Twins(unittest.TestCase):
             self.assertEqual(chosen["env"]["DEFAULT_BRANCH"], "${{ github.event.repository.default_branch }}")
             self.assertIn('git show "$base:scripts/ci/select_checks.py"', chosen["run"])
             self.assertIn('git show "$base:scripts/ci/affected.py"', chosen["run"])
+            self.assertIn('--root "$PWD" --base "$base" --merge-base', chosen["run"])
             self.assertIn('--base "$BEFORE"', chosen["run"])
             self.assertNotIn("git diff", chosen["run"])
         self.assertIn('git show "refs/remotes/origin/$DEFAULT_BRANCH:scripts/ci/pick_workflow.py"',
@@ -381,8 +382,8 @@ class Gitea(unittest.TestCase):
             "workflows": {"if", "runs-on", "env", "steps"},
             "cargo-checks": {"needs", "if", "runs-on", "defaults", "env", "steps"},
             "check-repo": {"needs", "if", "runs-on", "defaults", "env", "steps"},
-            "bazel": {"needs", "if", "runs-on", "defaults", "env", "steps"},
-            "bazel-release": {"needs", "if", "runs-on", "defaults", "env", "steps"},
+            "bazel": {"needs", "if", "runs-on", "defaults", "env", "outputs", "steps"},
+            "bazel-release": {"needs", "if", "runs-on", "defaults", "env", "outputs", "steps"},
             "device-bazel": {"needs", "if", "runs-on", "defaults", "env", "steps"},
             "miri": {"name", "needs", "if", "strategy", "runs-on", "defaults", "env", "steps"},
             "verus": {"name", "needs", "if", "strategy", "runs-on", "defaults", "env", "steps"},
@@ -1376,10 +1377,25 @@ def render_forge_c7(lines):
 
 
 class Bazel(unittest.TestCase):
+    def bazel_evidence_setup(self, job):
+        checkout = step(GITEA, job, "Copy the runner's checkout (gitea)")
+        self.assertIn('mktemp "$RUNNER_TEMP/bazel-targets.XXXXXXXX"', checkout["run"])
+        self.assertIn('"$GITHUB_ENV"', checkout["run"])
+        return checkout
+
+    def bazel_evidence_output(self, job):
+        report = step(GITEA, job, "Collect Bazel target evidence (gitea)")
+        self.assertEqual(report["if"], "!cancelled()")
+        self.assertIn('"$GITHUB_OUTPUT"', report["run"])
+        outputs = GITEA["jobs"][job]["outputs"]
+        self.assertEqual(outputs["evidence"], "${{ steps.evidence.outputs.targets }}")
+        self.assertEqual(outputs["digests"], "${{ needs.pick.outputs.digests }}")
+        return report
+
     def test_both_files_run_exactly_the_bazel_tests_c7_and_the_shutdown(self):
         # The registry copy is mounted only in the container job, so the vendored-module check is Gitea-only.
         gitea = [
-            {"name": "Copy the runner's checkout (gitea)", "run": "cp -a /checkout/. ."},
+            self.bazel_evidence_setup("bazel"),
             {
                 "name": "Compare euhedral_build with the registry copy (gitea)",
                 "run": 'test -d /registry/modules/euhedral_build || '
@@ -1422,6 +1438,7 @@ class Bazel(unittest.TestCase):
                 '{ echo "bazel is \'$have\', .bazelversion says $(cat .bazelversion)"; exit 1; }\n',
             },
         ] + BAZEL_STEPS
+        gitea.insert(-1, self.bazel_evidence_output("bazel"))
         self.assertEqual(steps(GITEA, "bazel"), gitea)
         self.assertEqual(steps(GITHUB, "bazel"), github)
         for doc, name in ((GITEA, "gitea"), (GITHUB, "github")):
@@ -1431,12 +1448,13 @@ class Bazel(unittest.TestCase):
 
     def test_both_files_run_exactly_the_bazel_release_steps_and_shutdown(self):
         gitea = [
-            {"name": "Copy the runner's checkout (gitea)", "run": "cp -a /checkout/. ."},
+            self.bazel_evidence_setup("bazel-release"),
         ] + BAZEL_RELEASE_STEPS
         github = [
             CHECKOUT,
             step(GITHUB, "bazel", "Check the pinned Bazel version (github)"),
         ] + BAZEL_RELEASE_STEPS
+        gitea.insert(-1, self.bazel_evidence_output("bazel-release"))
         self.assertEqual(steps(GITEA, "bazel-release"), gitea)
         self.assertEqual(steps(GITHUB, "bazel-release"), github)
         for doc, name in ((GITEA, "gitea"), (GITHUB, "github")):

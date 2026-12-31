@@ -7,7 +7,8 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from attest import records
-from pick import Gitea, clean_merge, match_history, merged_checks, plan
+from pick import Gitea, clean_merge, exact_tree_evidence, match_history, merged_checks, plan
+from run_selected import target_results
 
 KEY = "a" * 16
 OTHER = "b" * 16
@@ -99,10 +100,26 @@ class PickTests(unittest.TestCase):
             self.assertIsNone(clean_merge(api, HEAD, "c" * 40))
             pages.assert_not_called()
 
-    def test_merge_proof_only_inherits_successful_execution_steps(self):
-        groups = {name: {"job": name, "step": STEP} for name in ("test", "lint", "absent")}
-        proof = BASE, {"test": job("success"), "lint": job("success", "skipped")}
-        self.assertEqual(merged_checks(groups, groups, proof), {"test": BASE})
+    def test_exact_tree_reuses_only_observed_success_with_matching_digest(self):
+        logs = (
+            "2026-01-01T01:01:01Z rustee-bazel-evidence-v1 linux-tests/foo:test success,"
+            "linux-tests/foo:failed failure,linux-tests/foo:revert success\n"
+            f'rustee-bazel-digests-v1 {{"linux-tests/foo:test":"{KEY}",'
+            f'"linux-tests/foo:failed":"{KEY}","linux-tests/foo:revert":"{OTHER}"}}\n'
+        )
+        proof = BASE, exact_tree_evidence(logs)
+        checks = dict.fromkeys(("linux-tests/foo:test", "linux-tests/foo:failed",
+                                "linux-tests/foo:revert", "linux-tests/foo:absent"), KEY)
+        self.assertEqual(merged_checks(checks, proof), {"linux-tests/foo:test": BASE})
+        self.assertEqual(exact_tree_evidence(logs + logs), {})
+
+    def test_bazel_test_evidence_requires_a_completed_test_summary(self):
+        results = target_results((
+            '{"id":{"targetCompleted":{"label":"//foo:unrun"}},"completed":{"success":true}}',
+            '{"id":{"testSummary":{"label":"//foo:failed"}},"testSummary":{"overallStatus":"FAILED"}}',
+            '{"id":{"testSummary":{"label":"//foo:pass"}},"testSummary":{"overallStatus":"PASSED"}}',
+        ), "linux-tests", "test")
+        self.assertEqual(results, {"linux-tests/foo:failed": "failure", "linux-tests/foo:pass": "success"})
 
 
 class AttestTests(unittest.TestCase):
@@ -115,7 +132,7 @@ class AttestTests(unittest.TestCase):
             with self.subTest(outcome=outcome):
                 selection = {"selected": ["test"], "carried": {}}
                 self.assertEqual(list(records(
-                    self.groups, {"bazel": outcome}, self.digests, selection, {},
+                    self.groups, {"bazel": outcome}, self.digests, selection, {}, {"test": "failure"},
                 )), [])
 
     def test_grouped_execution_failure_does_not_blame_individual_targets(self):
@@ -124,10 +141,10 @@ class AttestTests(unittest.TestCase):
             self.groups, {"bazel": job("failure")}, self.digests, selection, {},
         )), [])
 
-    def test_single_target_execution_failure_revokes_its_digest(self):
-        selection = {"selected": ["test"], "carried": {}}
+    def test_reported_target_failure_revokes_only_its_digest(self):
+        selection = {"selected": ["test", "lint"], "carried": {}}
         self.assertEqual(list(records(
-            self.groups, {"bazel": job("failure")}, self.digests, selection, {},
+            self.groups, {"bazel": job("failure")}, self.digests, selection, {}, {"test": "failure"},
         )), [("test", "failure", f"key {KEY}")])
 
     def test_carry_never_overwrites_a_standing_failure(self):

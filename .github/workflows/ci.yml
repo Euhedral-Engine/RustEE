@@ -83,7 +83,7 @@ jobs:
               /usr/bin/python3 -I "$trusted/select_checks.py" --base "$base" --github-output "$GITHUB_OUTPUT"
             else
               /usr/bin/git show "$base:scripts/ci/affected.py" > "$trusted/affected.py"
-              /usr/bin/python3 -I "$trusted/affected.py" --root "$PWD" --all \
+              /usr/bin/python3 -I "$trusted/affected.py" --root "$PWD" --base "$base" --merge-base \
                 --miri-shards scripts/ci/miri-shards.json --github-output "$GITHUB_OUTPUT"
             fi
           elif [ "$EVENT" = push ] && [ -n "$BEFORE" ] && [ "${BEFORE#0000}" = "$BEFORE" ]; then
@@ -243,8 +243,7 @@ jobs:
 
   # The lock-free sources' handshakes (a claim, a wakeup flag, a re-check after release) under Miri's weak-memory
   # emulation. The tests scale their rounds down under `cfg(miri)`. The tests are split into shards
-  # (scripts/ci/miri-shards.json), one job each, so they run in parallel; `changes` keeps only the shards of affected
-  # crates (a change in a lower layer affects the crates above it), and the jobs are skipped if none is left.
+  # (scripts/ci/miri-shards.json). Selected seed ranges run in parallel, including prior definitions when a shard changes.
   #
   # Each shard says how many seeds Miri runs. A seed fixes the scheduler's choices, the addresses and which weak
   # compare-exchanges fail spuriously, so seeds matter where threads race and little in a test with one thread: 1 for

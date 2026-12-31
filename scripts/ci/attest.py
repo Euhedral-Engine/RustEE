@@ -2,7 +2,6 @@
 """Publish digest results from a protected Gitea Bazel run."""
 
 import argparse
-from collections import Counter
 import json
 import os
 import subprocess
@@ -10,29 +9,33 @@ import sys
 
 from pick import (
     Doubt, FAILURES, Gitea, PREFIX, SHA, add_arguments, clean_merge, evidence,
-    execution, group_step, merged_checks, run_jobs, valid_digests,
+    execution, group_step, merged_checks, run_jobs, target_evidence, valid_digests,
 )
 
 
-def outcomes(selected, groups, jobs, digests):
-    """A failed grouped step can revoke a digest only when it selected one target."""
-    selected_groups = {name: group_step(groups[name]) for name in selected if name in groups}
-    counts = Counter(selected_groups.values())
+def outcomes(selected, groups, jobs, digests, reported):
     results = {}
-    for name, (job, step) in selected_groups.items():
-        if name not in digests:
+    for name in selected:
+        if name not in groups or name not in digests:
             continue
-        result = execution(jobs.get(job, {}), step)
+        job, step = group_step(groups[name])
+        record = jobs.get(job, {})
+        if name.startswith("miri/"):
+            result = execution(record, step)
+        elif execution(record, step) in ("success", "failure"):
+            result = reported.get(name)
+        else:
+            continue
         if result == "success":
             results[name] = "success"
-        elif result in FAILURES and counts[job, step] == 1:
+        elif result in FAILURES:
             results[name] = "failure"
     return results
 
 
-def records(groups, jobs, digests, selection, standing):
+def records(groups, jobs, digests, selection, standing, reported=None):
     selected = selection["selected"]
-    fresh = outcomes(selected, groups, jobs, digests)
+    fresh = outcomes(selected, groups, jobs, digests, reported or {})
     for name, result in fresh.items():
         yield name, result, f"key {digests[name]}"
 
@@ -79,10 +82,12 @@ def main():
             verified = {}
             if SHA.fullmatch(args.before):
                 verified = merged_checks(
-                    selection["merged"], args.groups, clean_merge(api, args.sha, args.before),
+                    {name: digests[name] for name in selection["merged"] if name in digests},
+                    clean_merge(api, args.sha, args.before),
                 )
             selection = selection | {"merged": verified}
-        for name, state, description in records(args.groups, jobs, digests, selection, standing):
+        report = target_evidence(",".join(os.environ.get(name, "") for name in ("BAZEL_EVIDENCE", "RELEASE_EVIDENCE")))
+        for name, state, description in records(args.groups, jobs, digests, selection, standing, report):
             api.request(f"/statuses/{args.sha}", {
                 "context": PREFIX + name,
                 "state": state,

@@ -41,6 +41,18 @@ class Gitea:
         with self.opener.open(Request(self.base + path, data, headers), timeout=20) as response:
             return json.load(response)
 
+    def job_logs(self, job_id):
+        if type(job_id) is not int or job_id <= 0:
+            raise ValueError("Missing CI gate log ID")
+        headers = {"Authorization": f"token {self.token}"} if self.token else {}
+        request = Request(f"{self.base}/actions/jobs/{job_id}/logs", headers=headers)
+        with self.opener.open(request, timeout=20) as response:
+            limit = 512 * 1024
+            content = response.read(limit + 1)
+        if len(content) > limit:
+            raise ValueError("CI gate log is too large")
+        return content.decode("utf-8")
+
     def pages(self, path, field=None):
         records = []
         seen = set()
@@ -134,6 +146,31 @@ def execution(job, step_name):
     return None
 
 
+def target_evidence(value):
+    results = {}
+    for entry in value.split(","):
+        if not re.fullmatch(r"[a-z0-9-]+/[a-zA-Z0-9._+/:@=-]+ (success|failure)", entry):
+            continue
+        target, result = entry.split()
+        if results.get(target) != "failure":
+            results[target] = result
+    return results
+
+
+def exact_tree_evidence(logs):
+    markers = {"rustee-bazel-evidence-v1": [], "rustee-bazel-digests-v1": []}
+    for line in logs.splitlines():
+        line = re.sub(r"^\d{4}-\d{2}-\d{2}T\S+ +", "", line)
+        marker, _, value = line.partition(" ")
+        if marker in markers:
+            markers[marker].append(value)
+    reports, digests = markers.values()
+    if len(reports) != 1 or len(digests) != 1:
+        return {}
+    passed = (name for name, result in target_evidence(reports[0]).items() if result == "success")
+    return valid_digests(json.loads(digests[0]), passed)
+
+
 def clean_merge(api, sha, before):
     """Find a green PR run for precisely the pushed tree."""
     found = merged_pull_request(api.request(f"/commits/{sha}/pull"), sha)
@@ -142,6 +179,9 @@ def clean_merge(api, sha, before):
     _, head = found
     check_history(sha, before, head, run_git)
     if run_git("rev-parse", f"{head}^{{tree}}") != run_git("rev-parse", f"{sha}^{{tree}}"):
+        return None
+    path = ".gitea/workflows/ci.yml"
+    if run_git("rev-parse", f"{before}:{path}") != run_git("rev-parse", f"{head}:{path}"):
         return None
     runs = api.pages(f"/actions/runs?head_sha={head}&event=pull_request", "workflow_runs")
     matching = [
@@ -156,7 +196,7 @@ def clean_merge(api, sha, before):
         jobs = run_jobs(api, latest["id"], head)
         gate = jobs.get("ci-ok", {})
         if gate.get("status") == "completed" and gate.get("conclusion") == "success":
-            return head, jobs
+            return head, exact_tree_evidence(api.job_logs(gate.get("id")))
     return None
 
 
@@ -175,18 +215,11 @@ def group_step(group):
     return group["job"], group["step"]
 
 
-def merged_checks(names, groups, proof):
+def merged_checks(digests, proof):
     if proof is None:
         return {}
-    head, jobs = proof
-    merged = {}
-    for name in names:
-        if name not in groups:
-            continue
-        job, step = group_step(groups[name])
-        if execution(jobs.get(job, {}), step) == "success":
-            merged[name] = head
-    return merged
+    head, verified = proof
+    return {name: head for name, digest in digests.items() if verified.get(name) == digest}
 
 
 def plan(names, digests, event, sha, base_sha, api, before="", groups=None):
@@ -199,7 +232,7 @@ def plan(names, digests, event, sha, base_sha, api, before="", groups=None):
             carried, blocked = match_history(digests, shas, api)
             candidates = digests.keys() - carried.keys() - blocked
             if event == "push" and SHA.fullmatch(before) and candidates and groups:
-                merged = merged_checks(candidates, groups, clean_merge(api, sha, before))
+                merged = merged_checks({name: digests[name] for name in candidates}, clean_merge(api, sha, before))
         except (Doubt, OSError, subprocess.CalledProcessError, ValueError, KeyError, TypeError) as error:
             print(f"Unable to walk history ({type(error).__name__})", file=sys.stderr)
     return {
