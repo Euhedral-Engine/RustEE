@@ -42,6 +42,14 @@ pub(super) fn route_with_mix(id_hash: u64, mixed: u64) -> (out: u64)
     out
 }
 
+#[inline]
+pub(super) fn randomize_routing(id_hash: &u64, routing_hash: &mut u64, mixed: u64)
+    requires mixed != 0,
+    ensures *final(routing_hash) == *id_hash ^ mixed, *final(routing_hash) != *id_hash,
+{
+    *routing_hash = route_with_mix(*id_hash, mixed);
+}
+
 #[inline(always)]
 pub(super) fn sample_liveness<T>(switch: Option<&T>, load: impl FnOnce(&T) -> bool) -> (alive: bool)
     requires switch matches Some(s) ==> load.requires((s,)),

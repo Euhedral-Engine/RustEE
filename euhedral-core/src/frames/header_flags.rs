@@ -1,5 +1,6 @@
 // verus: proven
 
+use super::header_values::NO_CPU;
 use vstd::prelude::*;
 
 verus! {
@@ -77,7 +78,7 @@ pub(super) fn place(
 }
 
 #[inline]
-pub(super) fn restore(flags: u8) -> (updated: u8)
+fn restore(flags: u8) -> (updated: u8)
     ensures updated & PLACEMENT_MASK == 0,
         updated & POLICY_MASK == if flags & POLICY_MARKED_BIT != 0 {
             (flags >> OWNER_POLICY_SHIFT) & POLICY_MASK
@@ -194,13 +195,43 @@ pub(super) fn detach_switch<T>(flags: &mut u8, slot: &mut Option<T>, replacement
 }
 
 #[inline]
-pub(super) fn has_placement(flags: u8) -> (marked: bool)
+fn has_placement(flags: u8) -> (marked: bool)
     ensures marked == (flags & POLICY_MARKED_BIT != 0 || flags & ORIGIN_MARKED_BIT != 0),
 {
     let marked = flags & (POLICY_MARKED_BIT | ORIGIN_MARKED_BIT) != 0;
     assert(marked == (flags & POLICY_MARKED_BIT != 0 || flags & ORIGIN_MARKED_BIT != 0))
         by (bit_vector) requires marked == (flags & (POLICY_MARKED_BIT | ORIGIN_MARKED_BIT) != 0);
     marked
+}
+
+#[inline]
+pub(super) fn restore_placement(flags: &mut u8, saved_cpu: &mut u16) -> (resolve: Option<u16>)
+    ensures
+        *old(flags) & POLICY_MARKED_BIT == 0 && *old(flags) & ORIGIN_MARKED_BIT == 0 ==>
+            *final(flags) == *old(flags) && *final(saved_cpu) == *old(saved_cpu),
+        *old(flags) & POLICY_MARKED_BIT != 0 || *old(flags) & ORIGIN_MARKED_BIT != 0 ==>
+            *final(flags) & PLACEMENT_MASK == 0 && *final(saved_cpu) == NO_CPU,
+        *final(flags) & !(PLACEMENT_MASK | POLICY_MASK)
+            == *old(flags) & !(PLACEMENT_MASK | POLICY_MASK),
+        *final(flags) & POLICY_MASK == if *old(flags) & POLICY_MARKED_BIT != 0 {
+            (*old(flags) >> OWNER_POLICY_SHIFT) & POLICY_MASK
+        } else {
+            *old(flags) & POLICY_MASK
+        },
+        resolve == if *old(flags) & ORIGIN_MARKED_BIT != 0 { Some(*old(saved_cpu)) } else { None },
+{
+    let previous = *flags;
+    if !has_placement(previous) {
+        return None;
+    }
+    let cpu = *saved_cpu;
+    *saved_cpu = NO_CPU;
+    *flags = restore(previous);
+    if previous & ORIGIN_MARKED_BIT != 0 {
+        Some(cpu)
+    } else {
+        None
+    }
 }
 
 }

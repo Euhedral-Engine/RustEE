@@ -85,7 +85,7 @@ use crate::flow_control::RoutingPolicy;
 use euhedral_data_structures::queues::{CompactPointer, PointerSlot};
 use euhedral_hardware_utils::topology::CpuInfo;
 use euhedral_hashing::hasher_api;
-use header_flags::{ORIGIN_MARKED_BIT, POLICY_MASK};
+use header_flags::POLICY_MASK;
 use std::any::{Any, TypeId};
 use std::error::Error;
 use std::fmt;
@@ -403,7 +403,11 @@ impl FrameHeader {
     /// seed.
     #[inline]
     pub fn randomize_hash(&mut self, seed: u64) {
-        self.routing_hash = randomized_hash(self.id_hash, seed);
+        header_values::randomize_routing(
+            &self.id_hash,
+            &mut self.routing_hash,
+            hasher_api::mix_with_zero_check(seed),
+        );
     }
 
     /// Sets the routing hash directly. Setting it equal to [`id_hash`](Self::id_hash) makes the
@@ -471,14 +475,9 @@ impl FrameHeader {
     /// Puts back the fields a placement policy marked, given the origin to restore.
     #[inline]
     pub(crate) fn unplace(&mut self, origin: impl FnOnce(u16) -> Option<CpuInfo>) {
-        let flags = self.flags;
-        if !header_flags::has_placement(flags) {
-            return;
-        }
-        let owner_cpu = self.owner_cpu;
-        self.owner_cpu = PlacementMark::NO_CPU;
-        self.flags = header_flags::restore(flags);
-        if flags & ORIGIN_MARKED_BIT != 0 {
+        if let Some(owner_cpu) =
+            header_flags::restore_placement(&mut self.flags, &mut self.owner_cpu)
+        {
             let compact = CompactOrigin::from_option(origin(owner_cpu));
             self.origin_cpu = compact.cpu;
             self.origin_core = compact.core;
