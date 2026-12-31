@@ -23,8 +23,9 @@ use std::time::Duration;
 
 use euhedral_core::control_plane::ControlPlaneLattice;
 use euhedral_core::frames::FrameBox;
-use euhedral_core::generics::{DownstreamSlot, LatticeReceiver, LatticeSource};
-use euhedral_data_structures::atomics::CachePadded;
+use euhedral_core::generics::{AbstractExecutor, DownstreamSlot, LatticeReceiver, LatticeSource};
+use euhedral_core::impls::DefaultExecutor;
+use euhedral_data_structures::atomics::{CachePadded, ClosableCount};
 use euhedral_graph::clock::Clock;
 use euhedral_io::{AsyncIo, AsyncIoOptions};
 
@@ -596,6 +597,7 @@ pub(crate) struct StopBarrier {
     done: AtomicBool,
     handle_dropped: AtomicBool,
     closing: AtomicBool,
+    callbacks: ClosableCount,
     downstream: DownstreamSlot,
     intake_waiters: ReadyQueue,
     waiters: ReadyQueue,
@@ -616,6 +618,7 @@ impl StopBarrier {
             done: AtomicBool::new(false),
             handle_dropped: AtomicBool::new(false),
             closing: AtomicBool::new(false),
+            callbacks: ClosableCount::new(),
             downstream: DownstreamSlot::new(),
             intake_waiters: ReadyQueue::with_pool(8, 2),
             waiters: ReadyQueue::with_pool(8, 2),
@@ -633,11 +636,22 @@ impl StopBarrier {
     }
 
     pub(crate) fn register_intake_waiter(&self, intake_closed: FrameBox) {
-        let _ = self.intake_waiters.offer(intake_closed);
+        self.register(&self.intake_waiters, intake_closed);
     }
 
     pub(crate) fn register_waiter(&self, stopped: FrameBox) {
-        let _ = self.waiters.offer(stopped);
+        self.register(&self.waiters, stopped);
+    }
+
+    fn register(&self, queue: &ReadyQueue, frame: FrameBox) {
+        if !self.callbacks.enter() {
+            DefaultExecutor::new().run(frame);
+            return;
+        }
+        if let Err(frame) = queue.offer(frame) {
+            self.callbacks.leave(1);
+            DefaultExecutor::new().run(frame);
+        }
     }
 
     #[inline]
@@ -708,23 +722,35 @@ impl StopBarrier {
     }
 
     fn begin_closing(&self) {
-        // Mark both queues finishing before publishing `closing` so any worker observing
-        // `closing == true` sees both queues ready for `try_close_if_empty`.
-        self.intake_waiters.mark_finishing();
-        self.waiters.mark_finishing();
         self.closing.store(true, Ordering::SeqCst);
-        let _ = self.try_complete();
+        self.try_complete();
     }
 
-    fn try_complete(&self) -> bool {
-        if self.downstream.is_complete() {
-            return false;
+    fn try_complete(&self) {
+        if self.callbacks.close_if_empty() {
+            self.downstream.complete_and_fire();
         }
-        if self.intake_waiters.try_close_if_empty() && self.waiters.try_close_if_empty() {
-            self.downstream.complete_and_fire()
-        } else {
-            false
+    }
+
+    fn drain(
+        &self,
+        consumer: &mut dyn FnMut(FrameBox),
+        stop: &mut dyn FnMut(&FrameBox) -> bool,
+        demand: u64,
+    ) -> u64 {
+        if demand == 0 || !self.is_intake_closed() || self.downstream.is_complete() {
+            return 0;
         }
+        let mut count = self.intake_waiters.pull_items(consumer, stop, demand);
+        let remaining = demand.saturating_sub(count);
+        if remaining > 0 && self.done.load(Ordering::Acquire) && !self.intake_waiters.has_ready() {
+            count += self.waiters.pull_items(consumer, stop, remaining);
+        }
+        self.callbacks.leave(count);
+        if self.closing.load(Ordering::SeqCst) {
+            self.try_complete();
+        }
+        count
     }
 }
 
@@ -739,51 +765,18 @@ impl LatticeSource for StopBarrier {
         stop: &mut dyn FnMut(&FrameBox) -> bool,
         demand: u64,
     ) -> u64 {
-        if demand == 0
-            || !self.intake_closed.load(Ordering::Acquire)
-            || self.downstream.is_complete()
-        {
-            return 0;
-        }
-        let mut pulled = self.intake_waiters.pull_items(consumer, stop, demand);
-        let rem = demand.saturating_sub(pulled);
-        if rem > 0 && !self.intake_waiters.has_ready() && self.done.load(Ordering::Acquire) {
-            pulled += self.waiters.pull_items(consumer, stop, rem);
-        }
-        if self.closing.load(Ordering::SeqCst) {
-            let _ = self.try_complete();
-        }
-        pulled
+        self.drain(consumer, stop, demand)
     }
 
     fn request(&self, demand: u64) {
-        if demand == 0
-            || !self.intake_closed.load(Ordering::Acquire)
-            || self.downstream.is_complete()
-        {
-            return;
-        }
-        let Some(downstream) = self.downstream.fast_receiver() else {
-            return;
-        };
-        let pushed = self
-            .intake_waiters
-            .drain_items(&self.downstream, &downstream, demand);
-        let rem = demand.saturating_sub(pushed);
-        if rem > 0
-            && !self.intake_waiters.has_ready()
-            && self.done.load(Ordering::Acquire)
-            && !self.downstream.is_complete()
-        {
-            let _ = self.waiters.drain_items(&self.downstream, &downstream, rem);
-        }
-        if self.closing.load(Ordering::SeqCst) {
-            let _ = self.try_complete();
+        if let Some(downstream) = self.downstream.fast_receiver() {
+            self.drain(&mut |frame| downstream.push(frame), &mut |_| false, demand);
         }
     }
 
     fn complete(&self) {
         self.forced_closed.store(true, Ordering::Release);
+        self.callbacks.close();
         self.intake_waiters.close_now();
         self.waiters.close_now();
         self.downstream.complete_and_fire();
@@ -947,7 +940,8 @@ impl HttpServerHandle {
     ///
     /// Delivered before `stopped` while in-flight requests and streams continue draining.
     /// May be called before or after `stop` / `stop_with` / `stop_now`; if intake is already
-    /// closed, `intake_closed` is delivered on the next worker visit. Idempotent and thread safe.
+    /// closed, `intake_closed` is delivered on the next drive. After a completed detach, it
+    /// executes on the registering thread. Idempotent and thread safe.
     pub fn on_intake_closed(&self, intake_closed: FrameBox) {
         self.inner.barrier.register_intake_waiter(intake_closed);
     }
@@ -967,7 +961,8 @@ impl HttpServerHandle {
 
     /// Stops the server using an explicit `policy` override and delivers `stopped` once drained.
     /// Idempotent (`ES-6`); calling with `drain_limit = Some(Duration::ZERO)` escalates any
-    /// already-running graceful drain immediately.
+    /// already-running graceful drain immediately. After a completed detach, `stopped`
+    /// executes on the registering thread.
     pub fn stop_with(&self, policy: StopPolicy, stopped: FrameBox) {
         self.inner.barrier.register_waiter(stopped);
         if self.inner.barrier.begin_stop() {
@@ -982,7 +977,6 @@ impl HttpServerHandle {
     /// Stops the server under `policy` and reserves the bound sockets for reuse.
     ///
     /// May be called once across all handle clones. A preceding stop or detach is refused.
-    /// Register stop and intake callbacks before the detach completes.
     /// On Windows, use a server started with dedicated I/O through the manual API.
     pub fn detach(&self, policy: StopPolicy) -> io::Result<HttpServerDetach> {
         if self.inner.barrier.is_complete() {

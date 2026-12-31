@@ -5,6 +5,7 @@ use std::net::TcpStream;
 use std::num::NonZeroU64;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Weak};
+use std::time::Duration;
 
 use euhedral_core::control_plane::ControlPlaneLattice;
 use euhedral_core::frames::{Failure, FrameBox};
@@ -63,6 +64,20 @@ impl ServerDriver {
             .clone()
             .add_downstream(Arc::new(DriverReceiver(Arc::downgrade(self))));
         let _ = self.register.offer(source);
+    }
+
+    fn cancel_and_reap(&self) {
+        self.io.kill_all_and_complete();
+        let executor = DefaultExecutor::new();
+        while !self.io.is_complete() {
+            let reaped = self.io.reap();
+            let delivered =
+                self.io
+                    .pull(&mut |frame| executor.run(frame), &mut |_| false, u64::MAX);
+            if reaped == 0 && delivered == 0 && !self.io.is_complete() {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
     }
 
     fn can_retire(&self, barrier: &StopBarrier) -> bool {
@@ -160,7 +175,8 @@ impl LatticeSource for AttachedDriver {
     }
 
     fn request(&self, demand: u64) {
-        if self.state.load(Ordering::Acquire) == ATTACHED
+        if demand > 0
+            && self.state.load(Ordering::Acquire) == ATTACHED
             && let Some(receiver) = self.downstream.fast_receiver()
         {
             self.driver.visit(demand, &mut |frame| receiver.push(frame));
@@ -194,6 +210,9 @@ impl LatticeSource for AttachedDriver {
 }
 
 /// Owns the caller-thread driver of a running HTTP server.
+///
+/// Dropping an active driver can block until its pending kernel operations have been canceled and
+/// reaped. Use the server handle and keep driving for a graceful stop or socket detach.
 pub struct ManualHttpServer {
     pub(super) handle: HttpServerHandle,
     pub(super) driver: Option<Arc<ServerDriver>>,
@@ -209,8 +228,9 @@ impl fmt::Debug for ManualHttpServer {
 
 impl Drop for ManualHttpServer {
     fn drop(&mut self) {
-        if let Some(driver) = &self.driver {
-            driver.io.complete();
+        if let Some(driver) = self.driver.take() {
+            driver.cancel_and_reap();
+            drop(driver);
             self.handle.inner.barrier.complete();
         }
     }
