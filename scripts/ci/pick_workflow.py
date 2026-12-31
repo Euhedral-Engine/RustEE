@@ -13,7 +13,7 @@ CHECKED_PATHS = [
     ".gitea/workflows/ci.yml", "scripts/ci/action_graph.py", "scripts/ci/attest.py", "scripts/ci/catalog.py",
     "scripts/ci/digest.py", "scripts/ci/merge_push.py", "scripts/ci/pick.py",
     "scripts/ci/pick_workflow.py", "scripts/ci/run_selected.py",
-    "scripts/ci/run_miri_shard.py", "scripts/ci/select_checks.py",
+    "scripts/ci/run_miri_shard.py", "scripts/ci/select_checks.py", "scripts/ci/native_identity.py",
 ]
 GROUPS = {
     "linux-tests": ("Linux Bazel checks", "Run Bazel tests"),
@@ -22,6 +22,7 @@ GROUPS = {
     "release-core": ("Release stress and replay tests", "Run release stress tests (euhedral-core)"),
     "release-graph": ("Release stress and replay tests", "Run release stress tests (euhedral-graph)"),
     "release-gpu": ("Release stress and replay tests", "Run euhedral-gpu release replay tests"),
+    "device": ("GPU device tests", "Run GPU device tests (gitea)"),
 }
 DIGEST = re.compile(r"[0-9a-f]{16}")
 
@@ -52,6 +53,16 @@ def verified_inputs(env):
         return None
     if any(not isinstance(value, str) or not DIGEST.fullmatch(value) for value in digests.values()):
         return None
+    try:
+        device_digests = json.loads(env.get("DEVICE_DIGESTS") or "{}")
+    except ValueError:
+        device_digests = {}
+    digests = {key: value for key, value in digests.items() if not key.startswith(("device/", "windows-"))}
+    if isinstance(device_digests, dict):
+        digests.update({
+            key: value for key, value in device_digests.items()
+            if key.startswith("device/") and key in catalog and isinstance(value, str) and DIGEST.fullmatch(value)
+        })
     return base_sha, set(catalog), digests
 
 

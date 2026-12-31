@@ -39,6 +39,8 @@ def inventory(workspace, query):
     def add(step, target, *flags, kind="test", **details):
         if step.startswith(("linux-", "release-")):
             details["harness"] = (TARGET_WRAPPER,)
+        elif step == "device":
+            details["harness"] = (TARGET_WRAPPER, "scripts/ci/native_identity.py", ".gitea/workflows/ci.yml")
         rows[key(step, target)] = {
             "job": JOBS[step], "step": step, "kind": kind,
             "targets": [target], "flags": ["--config=ci", *flags], **details,

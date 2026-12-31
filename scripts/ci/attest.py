@@ -88,7 +88,7 @@ def main():
                     clean_merge(api, args.sha, args.before, args.groups),
                 )
             selection = selection | {"merged": verified}
-        report = target_evidence(",".join(os.environ.get(name, "") for name in ("BAZEL_EVIDENCE", "RELEASE_EVIDENCE")))
+        report = target_evidence(",".join(os.environ.get(name, "") for name in ("BAZEL_EVIDENCE", "RELEASE_EVIDENCE", "DEVICE_EVIDENCE")))
         for name, state, description in records(args.groups, jobs, digests, selection, standing, report):
             api.request(f"/statuses/{args.sha}", {
                 "context": PREFIX + name,

@@ -175,7 +175,7 @@ def metadata(workspace, row, image, hardware, settings=()):
     }
 
 
-def compute(workspace, bazel, rows, image):
+def compute(workspace, bazel, rows, image, device_identity=None):
     if not re.search(r"@sha256:[0-9a-f]{64}$", image):
         raise ValueError("GATE_IMAGE must identify the pinned Bazel runner image")
     settings = {
@@ -186,9 +186,9 @@ def compute(workspace, bazel, rows, image):
     sources = SourceInputs(workspace, bazel.output_base())
     groups = defaultdict(dict)
     digests = {}
-    hardware = None
+    hardware = device_identity
     # Ordinary Linux Bazel has no GPU, and Windows actions need the Windows execution host.
-    if os.environ.get("CI_DIGEST_DEVICE") == "1":
+    if not hardware and os.environ.get("CI_DIGEST_DEVICE") == "1":
         try:
             hardware = gpu_identity()
         except (OSError, subprocess.SubprocessError, ValueError) as error:
