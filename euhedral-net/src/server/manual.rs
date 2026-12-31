@@ -24,10 +24,11 @@ type Source = Arc<dyn LatticeSource>;
 
 struct Sources {
     arrived: Consumer<Source, Single>,
-    live: VecDeque<Source>,
+    live: VecDeque<Option<Source>>,
 }
 
 pub(super) struct ServerDriver {
+    // Drop the dedicated engine before its listeners and connections.
     io: Arc<AsyncIo>,
     register: Producer<Source, Multi>,
     sources: SourceCell<Sources>,
@@ -42,11 +43,14 @@ impl ServerDriver {
             register,
             sources: SourceCell::new(Sources {
                 arrived,
-                live: VecDeque::new(),
+                live: VecDeque::from([None]),
             }),
             ready: ReadyQueue::new(),
         });
-        driver.add(driver.io.clone());
+        driver
+            .io
+            .clone()
+            .add_downstream(Arc::new(DriverReceiver(Arc::downgrade(&driver))));
         driver
     }
 
@@ -62,15 +66,14 @@ impl ServerDriver {
     }
 
     fn can_retire(&self, barrier: &StopBarrier) -> bool {
-        barrier.detaching()
-            && barrier.is_complete()
-            && !self.ready.has_ready()
-            && self.io.pending() == 0
+        barrier.is_complete() && !self.ready.has_ready() && self.io.pending() == 0
     }
 
     fn retire(self: &Arc<Self>, barrier: &StopBarrier) {
         if let Some(sockets) = barrier.handoff() {
             *sockets.driver.enter() = Some(Arc::clone(self));
+        } else {
+            self.io.complete();
         }
         barrier.driver_retired.store(true, Ordering::Release);
     }
@@ -84,7 +87,7 @@ impl ServerDriver {
             let Some(source) = sources.arrived.poll() else {
                 break;
             };
-            sources.live.push_back(source);
+            sources.live.push_back(Some(source));
         }
         let rounds = sources.live.len();
         for _ in (0..rounds).take(usize::try_from(budget).unwrap_or(usize::MAX)) {
@@ -92,9 +95,16 @@ impl ServerDriver {
                 break;
             }
             let source = sources.live.pop_front().expect("one visit per source");
-            if !source.is_complete() {
-                source.request(1);
-                sources.live.push_back(source);
+            match source {
+                Some(source) if !source.is_complete() => {
+                    source.request(1);
+                    sources.live.push_back(Some(source));
+                }
+                Some(_) => {}
+                None => {
+                    self.io.request(1);
+                    sources.live.push_back(None);
+                }
             }
             count += self.ready.pull_items(emit, &mut |_| false, budget - count);
         }
@@ -186,8 +196,7 @@ impl LatticeSource for AttachedDriver {
 /// Owns the caller-thread driver of a running HTTP server.
 pub struct ManualHttpServer {
     pub(super) handle: HttpServerHandle,
-    pub(super) driver: Arc<ServerDriver>,
-    pub(super) driving: bool,
+    pub(super) driver: Option<Arc<ServerDriver>>,
 }
 
 impl fmt::Debug for ManualHttpServer {
@@ -200,15 +209,8 @@ impl fmt::Debug for ManualHttpServer {
 
 impl Drop for ManualHttpServer {
     fn drop(&mut self) {
-        if self.driving
-            && !self
-                .handle
-                .inner
-                .barrier
-                .driver_retired
-                .load(Ordering::Acquire)
-        {
-            self.driver.io.complete();
+        if let Some(driver) = &self.driver {
+            driver.io.complete();
             self.handle.inner.barrier.complete();
         }
     }
@@ -225,16 +227,15 @@ impl ManualHttpServer {
     /// An empty visit can occur while operations or deadlines are pending. The caller
     /// schedules the next visit.
     pub fn drive(&mut self, budget: NonZeroU64) -> u64 {
-        let barrier = &self.handle.inner.barrier;
-        if !self.driving || barrier.driver_retired.load(Ordering::Acquire) {
+        let Some(driver) = &self.driver else {
             return 0;
-        }
+        };
+        let barrier = &self.handle.inner.barrier;
         let executor = DefaultExecutor::new();
-        let count = self
-            .driver
-            .visit(budget.get(), &mut |frame| executor.run(frame));
-        if self.driver.can_retire(barrier) {
-            self.driver.retire(barrier);
+        let count = driver.visit(budget.get(), &mut |frame| executor.run(frame));
+        if driver.can_retire(barrier) {
+            driver.retire(barrier);
+            self.driver = None;
         }
         count
     }
@@ -253,20 +254,14 @@ impl ManualHttpServer {
         mut self,
         lattice: &Arc<ControlPlaneLattice>,
     ) -> Result<HttpServerHandle, (io::Error, Self)> {
-        if self
-            .handle
-            .inner
-            .barrier
-            .driver_retired
-            .load(Ordering::Acquire)
-        {
+        let Some(driver) = &self.driver else {
             return Err((
                 io::Error::new(io::ErrorKind::NotConnected, "the HTTP server has detached"),
                 self,
             ));
-        }
+        };
         let source = Arc::new(AttachedDriver {
-            driver: Arc::clone(&self.driver),
+            driver: Arc::clone(driver),
             barrier: self.handle.inner.barrier.clone(),
             downstream: DownstreamSlot::new(),
             state: AtomicU8::new(REGISTERING),
@@ -284,7 +279,11 @@ impl ManualHttpServer {
                 self,
             ));
         }
-        self.driving = false;
+        self.driver = None;
         Ok(self.handle.clone())
     }
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/server_manual.rs"]
+mod tests;

@@ -158,9 +158,9 @@ impl<H: HttpService> TcpListenerSource<H> {
         final_conns: Arc<OnceLock<Vec<Weak<TcpConnSource<H>>>>>,
         escalated_flag: Arc<AtomicBool>,
     ) -> io::Result<(Arc<Self>, SocketAddr)> {
-        let listener = TcpListener::bind(bind_addr)?;
+        let mut listener = Some(TcpListener::bind(bind_addr)?);
         Self::from_listener(
-            listener,
+            &mut listener,
             config,
             service,
             lattice,
@@ -176,7 +176,7 @@ impl<H: HttpService> TcpListenerSource<H> {
 
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn from_listener(
-        listener: TcpListener,
+        listener: &mut Option<TcpListener>,
         config: Arc<HttpServerConfig>,
         service: H,
         lattice: Weak<ControlPlaneLattice>,
@@ -188,8 +188,12 @@ impl<H: HttpService> TcpListenerSource<H> {
         final_conns: Arc<OnceLock<Vec<Weak<TcpConnSource<H>>>>>,
         escalated_flag: Arc<AtomicBool>,
     ) -> io::Result<(Arc<Self>, SocketAddr)> {
-        let local_addr = listener.local_addr()?;
+        let local_addr = listener
+            .as_ref()
+            .ok_or(io::ErrorKind::InvalidInput)?
+            .local_addr()?;
         let timeouts = Timeouts::with_capacity(1).map_err(io::Error::other)?;
+        let listener = listener.take();
         #[cfg(feature = "tls")]
         let current_tls = config.tls.clone();
 
@@ -198,7 +202,7 @@ impl<H: HttpService> TcpListenerSource<H> {
             final_conns,
             escalated_flag,
             state: SourceCell::new(ListenerState {
-                listener: Some(listener),
+                listener,
                 config,
                 #[cfg(feature = "tls")]
                 current_tls,
@@ -307,10 +311,10 @@ impl<H: HttpService> TcpListenerSource<H> {
                     }
                     drop(sock);
                 } else {
-                    if let Err((_, sock)) = self.dispatch_socket(state, sock) {
-                        if let Some(io) = state.io.upgrade() {
-                            io.forget_socket(raw_sock(&sock));
-                        }
+                    if let Err((_, sock)) = self.dispatch_socket(state, sock)
+                        && let Some(io) = state.io.upgrade()
+                    {
+                        io.forget_socket(raw_sock(&sock));
                     }
                 }
                 self.arm_accept(state);
@@ -443,7 +447,7 @@ impl<H: HttpService> TcpListenerSource<H> {
                 if let Some(io) = state.io.upgrade() {
                     io.forget_socket(raw_listener(&listener));
                 }
-                *sockets.tcp.enter() = Some(listener);
+                sockets.save_tcp(listener);
             } else if let Some(io) = state.io.upgrade() {
                 io.forget_socket(raw_listener(&listener));
             }

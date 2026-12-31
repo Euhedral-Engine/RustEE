@@ -484,13 +484,13 @@ impl<H: HttpService> QuicEndpointSource<H> {
         counters: Arc<HttpServerCounters>,
         barrier: Arc<StopBarrier>,
     ) -> io::Result<(Arc<Self>, SocketAddr)> {
-        let socket = Self::bind_socket(io, bind_addr)?;
-        Self::from_socket(socket, config, service, io, clock, counters, barrier)
+        let mut socket = Some(Self::bind_socket(io, bind_addr)?);
+        Self::from_socket(&mut socket, config, service, io, clock, counters, barrier)
     }
 
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn from_socket(
-        socket: super::BoundUdp,
+        socket: &mut Option<super::BoundUdp>,
         config: Arc<HttpServerConfig>,
         service: H,
         io: &Arc<AsyncIo>,
@@ -520,8 +520,14 @@ impl<H: HttpService> QuicEndpointSource<H> {
         .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?;
 
         let timeouts = Timeouts::with_capacity(3).map_err(io::Error::other)?;
-        let (socket, udp_caps) = socket;
-        let local_addr = socket.local_addr()?;
+        let local_addr = socket
+            .as_ref()
+            .ok_or(io::ErrorKind::InvalidInput)?
+            .0
+            .local_addr()?;
+        let (socket, udp_caps) = socket
+            .take()
+            .expect("the local address was read from the socket");
         let owned_sock: OwnedSock = socket.into();
 
         let (_, control_q_producer, control_q_consumer) =
@@ -605,6 +611,14 @@ impl<H: HttpService> QuicEndpointSource<H> {
     }
 
     #[inline]
+    pub(super) fn take_unstarted_socket(&self) -> Option<super::BoundUdp> {
+        let mut state = self.state.enter();
+        state
+            .udp_sock
+            .take()
+            .map(|socket| (socket.into(), state.udp_caps))
+    }
+
     fn notify_barrier_done(&self) {
         self.notify_intake_done();
         if !self.barrier_notified.swap(true, Ordering::AcqRel) {
@@ -2128,7 +2142,7 @@ impl<H: HttpService> QuicEndpointSource<H> {
                 if let Some(io) = state.io.upgrade() {
                     io.forget_socket(raw_sock(&sock));
                 }
-                *sockets.udp.enter() = Some((sock.into(), state.udp_caps));
+                sockets.save_udp((sock.into(), state.udp_caps));
             } else if let Some(io) = state.io.upgrade() {
                 io.forget_socket(raw_sock(&sock));
             }

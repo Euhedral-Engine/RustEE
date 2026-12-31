@@ -982,6 +982,7 @@ impl HttpServerHandle {
     /// Stops the server under `policy` and reserves the bound sockets for reuse.
     ///
     /// May be called once across all handle clones. A preceding stop or detach is refused.
+    /// Register stop and intake callbacks before the detach completes.
     /// On Windows, use a server started with dedicated I/O through the manual API.
     pub fn detach(&self, policy: StopPolicy) -> io::Result<HttpServerDetach> {
         if self.inner.barrier.is_complete() {
@@ -1012,6 +1013,8 @@ impl HttpServerHandle {
             barrier: self.inner.barrier.clone(),
             sockets,
             dedicated: driver.is_some(),
+            expected_tcp: self.inner.tcp_addr.is_some(),
+            expected_udp: self.inner.udp_addr.is_some(),
         })
     }
 
@@ -1060,9 +1063,9 @@ impl EuhedralHttpServer {
     ) -> io::Result<HttpServerHandle> {
         Self::serve_inner(
             config,
-            None,
+            &mut None,
             #[cfg(feature = "http3")]
-            None,
+            &mut None,
             Some(lattice),
             None,
             io,
@@ -1088,9 +1091,9 @@ impl EuhedralHttpServer {
     ) -> io::Result<HttpServerHandle> {
         Self::serve_inner(
             config,
-            Some(listener),
+            &mut Some(listener),
             #[cfg(feature = "http3")]
-            None,
+            &mut None,
             Some(lattice),
             None,
             io,
@@ -1106,7 +1109,7 @@ impl EuhedralHttpServer {
         clock: Clock,
         service: H,
     ) -> io::Result<ManualHttpServer> {
-        Self::start_manual(config, None, options, clock, service)
+        Self::start_manual(config, &mut None, options, clock, service)
     }
 
     /// Starts a caller-driven server with a prebound TCP listener.
@@ -1116,13 +1119,15 @@ impl EuhedralHttpServer {
         options: AsyncIoOptions,
         clock: Clock,
         service: H,
-    ) -> io::Result<ManualHttpServer> {
-        Self::start_manual(config, Some(listener), options, clock, service)
+    ) -> Result<ManualHttpServer, (io::Error, TcpListener)> {
+        let mut listener = Some(listener);
+        Self::start_manual(config, &mut listener, options, clock, service)
+            .map_err(|error| (error, listener.expect("refusal preserves the TCP listener")))
     }
 
     fn start_manual<H: HttpService>(
         config: HttpServerConfig,
-        listener: Option<TcpListener>,
+        listener: &mut Option<TcpListener>,
         options: AsyncIoOptions,
         clock: Clock,
         service: H,
@@ -1132,7 +1137,7 @@ impl EuhedralHttpServer {
             config,
             listener,
             #[cfg(feature = "http3")]
-            None,
+            &mut None,
             None,
             Some(&driver),
             driver.io(),
@@ -1141,8 +1146,7 @@ impl EuhedralHttpServer {
         )?;
         Ok(ManualHttpServer {
             handle,
-            driver,
-            driving: true,
+            driver: Some(driver),
         })
     }
 
@@ -1151,37 +1155,41 @@ impl EuhedralHttpServer {
     /// Leave the matching bind addresses unset in `config` to reuse the sockets.
     pub fn serve_manual_with_sockets<H: HttpService>(
         config: HttpServerConfig,
-        sockets: HttpServerSockets,
+        mut sockets: HttpServerSockets,
         clock: Clock,
         service: H,
-    ) -> io::Result<ManualHttpServer> {
-        let driver = match sockets.driver {
-            Some(driver) => driver,
-            None => ServerDriver::new(AsyncIo::unattached(AsyncIoOptions::default())?),
+    ) -> Result<ManualHttpServer, (io::Error, HttpServerSockets)> {
+        let driver = match &sockets.driver {
+            Some(driver) => Arc::clone(driver),
+            None => match AsyncIo::unattached(AsyncIoOptions::default()) {
+                Ok(io) => ServerDriver::new(io),
+                Err(error) => return Err((error, sockets)),
+            },
         };
-        let handle = Self::serve_inner(
+        match Self::serve_inner(
             config,
-            sockets.tcp,
+            &mut sockets.tcp,
             #[cfg(feature = "http3")]
-            sockets.udp,
+            &mut sockets.udp,
             None,
             Some(&driver),
             driver.io(),
             clock,
             service,
-        )?;
-        Ok(ManualHttpServer {
-            handle,
-            driver,
-            driving: true,
-        })
+        ) {
+            Ok(handle) => Ok(ManualHttpServer {
+                handle,
+                driver: Some(driver),
+            }),
+            Err(error) => Err((error, sockets)),
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
     fn serve_inner<H: HttpService>(
         config: HttpServerConfig,
-        prebound_listener: Option<TcpListener>,
-        #[cfg(feature = "http3")] prebound_udp: Option<BoundUdp>,
+        prebound_listener: &mut Option<TcpListener>,
+        #[cfg(feature = "http3")] prebound_udp: &mut Option<BoundUdp>,
         lattice: Option<&Arc<ControlPlaneLattice>>,
         driver: Option<&Arc<ServerDriver>>,
         io: &Arc<AsyncIo>,
@@ -1226,52 +1234,23 @@ impl EuhedralHttpServer {
 
         // 1. Prepare ALL sockets (TCP + UDP) BEFORE attaching any source to the lattice or
         //    starting AsyncIo operations, so a bind failure leaks zero resources.
-        let (listener, tcp_addr) = if let Some(std_listener) = prebound_listener {
-            let (src, local_addr) = TcpListenerSource::from_listener(
-                std_listener,
-                Arc::clone(&shared_config),
-                service.clone(),
-                lattice.map_or_else(Weak::new, Arc::downgrade),
-                driver.map_or_else(Weak::new, Arc::downgrade),
-                Arc::downgrade(io),
-                clock.clone(),
-                Arc::clone(&counters),
-                Arc::clone(&barrier),
-                Arc::clone(&final_conns),
-                Arc::clone(&escalated_flag),
-            )?;
-            (Some(src), Some(local_addr))
-        } else if let Some(bind_addr) = shared_config.tcp_bind {
-            let (src, local_addr) = TcpListenerSource::bind_and_start(
-                bind_addr,
-                Arc::clone(&shared_config),
-                service.clone(),
-                lattice.map_or_else(Weak::new, Arc::downgrade),
-                driver.map_or_else(Weak::new, Arc::downgrade),
-                Arc::downgrade(io),
-                clock.clone(),
-                Arc::clone(&counters),
-                Arc::clone(&barrier),
-                Arc::clone(&final_conns),
-                Arc::clone(&escalated_flag),
-            )?;
-            (Some(src), Some(local_addr))
+        #[cfg(feature = "http3")]
+        let mut bound_udp = match shared_config.udp_bind {
+            Some(addr) => Some(QuicEndpointSource::<H>::bind_socket(io, addr)?),
+            None => None,
+        };
+        #[cfg(feature = "http3")]
+        let udp = if has_prebound_udp {
+            &mut *prebound_udp
         } else {
-            (None, None)
-        };
-
-        #[cfg(feature = "http3")]
-        let udp = match (prebound_udp, shared_config.udp_bind) {
-            (Some(socket), _) => Some(socket),
-            (None, Some(addr)) => Some(QuicEndpointSource::<H>::bind_socket(io, addr)?),
-            (None, None) => None,
+            &mut bound_udp
         };
         #[cfg(feature = "http3")]
-        let (quic, udp_addr) = if let Some(socket) = udp {
+        let (quic, udp_addr) = if udp.is_some() {
             let (src, local_addr) = QuicEndpointSource::from_socket(
-                socket,
+                udp,
                 Arc::clone(&shared_config),
-                service,
+                service.clone(),
                 io,
                 clock.clone(),
                 Arc::clone(&counters),
@@ -1284,6 +1263,52 @@ impl EuhedralHttpServer {
 
         #[cfg(not(feature = "http3"))]
         let udp_addr = None;
+
+        let listener = if has_prebound {
+            TcpListenerSource::from_listener(
+                prebound_listener,
+                Arc::clone(&shared_config),
+                service.clone(),
+                lattice.map_or_else(Weak::new, Arc::downgrade),
+                driver.map_or_else(Weak::new, Arc::downgrade),
+                Arc::downgrade(io),
+                clock.clone(),
+                Arc::clone(&counters),
+                Arc::clone(&barrier),
+                Arc::clone(&final_conns),
+                Arc::clone(&escalated_flag),
+            )
+            .map(Some)
+        } else if let Some(bind_addr) = shared_config.tcp_bind {
+            TcpListenerSource::bind_and_start(
+                bind_addr,
+                Arc::clone(&shared_config),
+                service.clone(),
+                lattice.map_or_else(Weak::new, Arc::downgrade),
+                driver.map_or_else(Weak::new, Arc::downgrade),
+                Arc::downgrade(io),
+                clock.clone(),
+                Arc::clone(&counters),
+                Arc::clone(&barrier),
+                Arc::clone(&final_conns),
+                Arc::clone(&escalated_flag),
+            )
+            .map(Some)
+        } else {
+            Ok(None)
+        };
+
+        let (listener, tcp_addr) = match listener {
+            Ok(Some((source, addr))) => (Some(source), Some(addr)),
+            Ok(None) => (None, None),
+            Err(error) => {
+                #[cfg(feature = "http3")]
+                if has_prebound_udp && let Some(quic) = &quic {
+                    *prebound_udp = quic.take_unstarted_socket();
+                }
+                return Err(error);
+            }
+        };
 
         // 2. Attach sources to the lattice; on any error, cleanly stop/detach already-attached
         //    sources before returning `Err`.
