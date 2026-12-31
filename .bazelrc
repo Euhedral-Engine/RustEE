@@ -31,24 +31,24 @@ build:windows --@rules_rust//rust/settings:per_crate_rustc_flag=//euhedral-net:u
 build:windows --@rules_rust//rust/settings:per_crate_rustc_flag=euhedral-net/tests/@-Clink-arg=/NOIMPLIB
 build:windows --@rules_rust//rust/settings:per_crate_rustc_flag=euhedral-net/tests/@-Clink-arg=/NOEXP
 
-# C7
-test --test_tag_filters=-gpu,-exclusive
+# C7. Inherit test environment and selection settings in aquery as well as test.
+build --test_tag_filters=-gpu,-exclusive
 test --test_output=errors
-test:gpu --test_tag_filters=gpu
-test:gpu --test_env=CUDA_VISIBLE_DEVICES
-test:gpu --test_env=EUHEDRAL_NVRTC
-test:gpu --test_env=CUDA_HOME
-test:gpu --test_env=CUDA_PATH
-test:gpu --test_env=LD_LIBRARY_PATH
-test:gpu --test_env=EUHEDRAL_DEVICE_REQUIRED=1
-test:gpu --test_env=EUHEDRAL_VULKAN_REQUIRED=1
-test:gpu --test_env=EUHEDRAL_NVDEC_REQUIRED=1
-test:gpu --test_env=EUHEDRAL_NVENC_REQUIRED=1
-test:gpu --test_env=VK_ICD_FILENAMES
-test:gpu --test_env=VK_DRIVER_FILES
-test:gpu --test_arg=--nocapture
+build:gpu --test_tag_filters=gpu
+build:gpu --test_env=CUDA_VISIBLE_DEVICES
+build:gpu --test_env=EUHEDRAL_NVRTC
+build:gpu --test_env=CUDA_HOME
+build:gpu --test_env=CUDA_PATH
+build:gpu --test_env=LD_LIBRARY_PATH
+build:gpu --test_env=EUHEDRAL_DEVICE_REQUIRED=1
+build:gpu --test_env=EUHEDRAL_VULKAN_REQUIRED=1
+build:gpu --test_env=EUHEDRAL_NVDEC_REQUIRED=1
+build:gpu --test_env=EUHEDRAL_NVENC_REQUIRED=1
+build:gpu --test_env=VK_ICD_FILENAMES
+build:gpu --test_env=VK_DRIVER_FILES
+build:gpu --test_arg=--nocapture
 # Run GPU test binaries sequentially per target so overlapping multi-thread VkDevice teardowns do not trip driver deadlocks.
-test:gpu --test_arg=--test-threads=1
+build:gpu --test_arg=--test-threads=1
 test:system --test_tag_filters=exclusive
 test:system --cache_test_results=no
 
@@ -64,10 +64,10 @@ common:ci --color=no
 # The live audio decoder tests (euhedral-media): the runner attaches the audio libraries read-only at /ci-dependencies, and
 # the hash of those files (EUHEDRAL_AUDIO_LIBS_SHA, exported by the job) keys the test cache, because Bazel's cache does
 # not see the folder. With EUHEDRAL_AUDIO_REQUIRED=1 a missing library fails the tests instead of skipping them.
-test:audio --test_env=EUHEDRAL_FDK_AAC=/ci-dependencies/audio/lib/libfdk-aac.so.2
-test:audio --test_env=EUHEDRAL_OPUS=/ci-dependencies/audio/lib/libopus.so.0
-test:audio --test_env=EUHEDRAL_AUDIO_REQUIRED=1
-test:audio --test_env=EUHEDRAL_AUDIO_LIBS_SHA
+build:audio --test_env=EUHEDRAL_FDK_AAC=/ci-dependencies/audio/lib/libfdk-aac.so.2
+build:audio --test_env=EUHEDRAL_OPUS=/ci-dependencies/audio/lib/libopus.so.0
+build:audio --test_env=EUHEDRAL_AUDIO_REQUIRED=1
+build:audio --test_env=EUHEDRAL_AUDIO_LIBS_SHA
 
 # Release optimization profile matching Cargo's [profile.release] (opt-level=3, fat LTO, single codegen unit).
 build:release --compilation_mode=opt

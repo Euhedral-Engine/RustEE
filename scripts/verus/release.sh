@@ -6,6 +6,15 @@ case $layer in
     weak|structures|core) ;;
     *) echo "Unknown proof layer: $layer" >&2; exit 1 ;;
 esac
+memory_mib=22937
+if [[ -v VERUS_MEMORY_GIB ]]; then
+    if [[ ! $VERUS_MEMORY_GIB =~ ^[1-9][0-9]{0,5}$ ]]; then
+        echo "VERUS_MEMORY_GIB must be a positive whole GiB request" >&2
+        exit 1
+    fi
+    # The Bazel actions share the runner's lease with the server JVM.
+    memory_mib=$((VERUS_MEMORY_GIB * 1024 * 70 / 100))
+fi
 work=$RUNNER_TEMP/verus-out
 mkdir "$work"
 cp .bazelversion "$work"
@@ -29,7 +38,7 @@ sysroot=$(rustc --print sysroot)
     find bin lib -type f -print0 | sort -z | xargs -0 sha256sum
 ) >"$work/toolchain.sha256"
 cd "$work"
-bazel build --local_resources=memory=22937 --action_env=RUSTUP_HOME --action_env=RUSTUP_TOOLCHAIN \
+bazel build --local_resources="memory=$memory_mib" --action_env=RUSTUP_HOME --action_env=RUSTUP_TOOLCHAIN \
     --action_env=PATH="$sysroot/bin:/usr/bin:/bin" "//:$layer"
 mkdir vir
 zstd -dc "bazel-bin/$layer.vir.zst" | tar -C vir -xf -

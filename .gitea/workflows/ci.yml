@@ -1,25 +1,22 @@
 # The pipeline on Gitea's runners: the twin of .github/workflows/ci.yml (scripts/ci/test_workflow_twins.py pins the two
 # together). The steps shared with it are identical; a step whose name ends in `(gitea)` exists only here, and one that
-# ends in `(github)` only there. Bazel runs builds, Clippy (Linux and Windows), unit/integration/doc tests (`bazel`),
+# ends in `(github)` only there. Bazel runs builds, Clippy (Linux and Windows), unit/integration/doc tests (`bazel`), Miri shards (`miri`),
 # release stress and replay tests (`bazel-release`), and GPU device tests (`device-bazel`). Cargo stays only for checks
-# Bazel does not cover: rustfmt, rustdoc, the Android target check, loom models, and Miri shards; the `verus` job checks the proofs of weak memory, data structures and core. What this file has
+# Bazel does not cover: rustfmt, rustdoc, the Android target check, and loom models; the `verus` job checks the proofs of weak memory, data structures and core. What this file has
 # and the GitHub one lacks: the `workflows` job (actionlint + shellcheck), the `device-bazel` job (the machine's card
 # on `arbiter-gpu-bazel`), the `check-repo` job (forge's conformance check, fetched from forge's main), `windows-bazel`
 # (this file's name for GitHub's `bazel-windows`), and a run on a push to main. What the GitHub one has and this lacks:
 # `bazel-windows` and rust-cache.
 #
 # A push to main that is the merge commit of a merged pull request is not run again: `changes` checks first
-# (scripts/ci/merge_push.py: the forge names it, it adds nothing to its parents, the pull request head passed `ci-ok`),
-# skips its own steps and publishes what a change affecting nothing does, so only the protected proof cache warms on proof changes. A
-# direct push to main, and any doubt, runs everything.
+# (scripts/ci/merge_push.py: the forge names it, it adds nothing to its parents, and the head passed `ci-ok`),
+# publishes the same outputs as a change affecting no crates. Direct pushes and unverified merges select checks normally.
 #
-# `changes` runs scripts/ci/affected.py and publishes the affected crates; every other job is gated on its outputs, so a
-# change to documentation alone runs `changes` and `ci-ok` only. `ci-ok` always runs and fails only if a job failed or
-# was cancelled (a skipped job counts as passed): it is the one check to require, as `ci / ci-ok (pull_request)`. The
-# workflow's name and that job's id are what make the context's name, so they do not change.
+# The non-digest gate retains changed or removed base Miri definitions.
+# ci-ok is the required job and accounts for failed or canceled checks.
 #
-# Labels (the runners' contract): `arbiter-docker` is a container job under the arbiter; `arbiter-docker-unconfined` is
-# the same with seccomp unconfined (used by Miri); `arbiter-docker-bazel` runs Bazel 9.3.3 with a CI-only Bazel store,
+# Labels (the runners' contract): `arbiter-docker` is a container job under the arbiter;
+# `arbiter-docker-bazel` runs Bazel 9.3.3 with a CI-only Bazel store,
 # gets the commit at /checkout and no token or secret (the runner enforces all three); `arbiter-gpu-bazel` is the same
 # Bazel runner with the card, driver libraries, and NVRTC attached; `arbiter-windows` is a fresh Windows VM per job
 # (one at a time, so Windows jobs queue; 30 minutes at most; the public internet only through an egress proxy; no
@@ -52,6 +49,7 @@ env:
 
 jobs:
   changes:
+    name: Select checks
     runs-on: arbiter-docker
     defaults:
       run:
@@ -60,6 +58,7 @@ jobs:
       ARBITER_ARGS: "--threads 2 --mem 2G"
       ARBITER_EST: "120"
     outputs:
+      verified_merge: ${{ steps.merge.outputs.skip }}
       # A skipped merge push publishes what a change that affects nothing does (the `merge` step writes it).
       any: ${{ steps.merge.outputs.any || steps.affected.outputs.any }}
       everything: ${{ steps.merge.outputs.everything || steps.affected.outputs.everything }}
@@ -70,7 +69,8 @@ jobs:
       euhedral_data_structures: ${{ steps.merge.outputs.euhedral_data_structures || steps.affected.outputs.euhedral_data_structures }}
       euhedral_hashing: ${{ steps.merge.outputs.euhedral_hashing || steps.affected.outputs.euhedral_hashing }}
       euhedral_hardware_utils: ${{ steps.merge.outputs.euhedral_hardware_utils || steps.affected.outputs.euhedral_hardware_utils }}
-      proofs: ${{ steps.merge.outputs.proofs || steps.affected.outputs.euhedral_core }}
+      proofs: ${{ steps.merge.outputs.euhedral_core || steps.affected.outputs.euhedral_core }}
+      verus_matrix: '{"include":[{"root":"weak","crate":"euhedral-weak-memory","memory_gib":4},{"root":"structures","crate":"euhedral-data-structures","memory_gib":32},{"root":"core","crate":"euhedral-core","memory_gib":13}]}'
       euhedral_core: ${{ steps.merge.outputs.euhedral_core || steps.affected.outputs.euhedral_core }}
       euhedral_graph: ${{ steps.merge.outputs.euhedral_graph || steps.affected.outputs.euhedral_graph }}
       euhedral_io: ${{ steps.merge.outputs.euhedral_io || steps.affected.outputs.euhedral_io }}
@@ -107,9 +107,8 @@ jobs:
 
       # Decides, before anything is installed, whether this push only merges a pull request that passed CI (the forge names
       # it, the merge commit has the previous main and the pull request head as its parents and adds nothing to their
-      # merge, and the head's `ci.yml` run and its `ci-ok` job succeeded). Only then are the steps below skipped (and, as `any` is then `false`, every
-      # later job except proof cache warming); any error or doubt runs the pipeline. A direct push to main is not a merge and runs it.
-      - name: Skip the push that merges a pull request (gitea)
+      # merge, and the head's `ci.yml` run and its `ci-ok` job succeeded). Only then are the steps below skipped.
+      - name: Check the pull request's CI result (gitea)
         id: merge
         # Not on a pull request: this runs a script of the checkout, and no step of the checkout's code runs before `affected`.
         if: github.event_name != 'pull_request'
@@ -121,8 +120,7 @@ jobs:
           BEFORE: ${{ github.event.before }}
         run: /usr/bin/python3 -I scripts/ci/merge_push.py --github-output "$GITHUB_OUTPUT"
 
-      # First: no step before it runs code of the checkout, so a pull request cannot change what it selects.
-      - name: Compute the affected crates
+      - name: Select checks
         id: affected
         if: steps.merge.outputs.skip != 'true'
         env:
@@ -131,33 +129,58 @@ jobs:
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
           BEFORE: ${{ github.event.before }}
         run: |
-          case "$EVENT" in
-            # Against the merge base with the repository's default branch, not the PR's base: a stacked PR's run covers the whole stack.
-            # The selection script is the default branch's, copied outside the checkout: the pull request cannot edit its own selection.
-            pull_request)
-              base_scripts=$(
-                /usr/bin/python3 -I -c 'import tempfile; print(tempfile.mkdtemp())')
-              /usr/bin/git show "origin/$DEFAULT_BRANCH:scripts/ci/affected.py" > "$base_scripts/affected.py"
-              /usr/bin/python3 -I "$base_scripts/affected.py" --root "$PWD" --miri-shards scripts/ci/miri-shards.json \
-                --base "origin/$DEFAULT_BRANCH" --head HEAD --merge-base --github-output "$GITHUB_OUTPUT" ;;
-            # A push to main (Gitea's twin of this file runs on it): against the commit main was at before the push.
-            push)
-              if [ -n "$BEFORE" ] && [ "${BEFORE#0000}" = "$BEFORE" ]; then
-                /usr/bin/python3 -I scripts/ci/affected.py --base "$BEFORE" --head HEAD --github-output "$GITHUB_OUTPUT"
-              else
-                /usr/bin/python3 -I scripts/ci/affected.py --all --github-output "$GITHUB_OUTPUT"
-              fi ;;
-            *) /usr/bin/python3 -I scripts/ci/affected.py --all --github-output "$GITHUB_OUTPUT" ;;
-          esac
+          if [ "$EVENT" = pull_request ]; then
+            base="refs/remotes/origin/$DEFAULT_BRANCH"
+            trusted=$(mktemp -d)
+            if /usr/bin/git show "$base:scripts/ci/select_checks.py" > "$trusted/select_checks.py"; then
+              /usr/bin/python3 -I "$trusted/select_checks.py" --base "$base" --github-output "$GITHUB_OUTPUT"
+            else
+              /usr/bin/git show "$base:scripts/ci/affected.py" > "$trusted/affected.py"
+              /usr/bin/git show "$base:scripts/ci/miri-shards.json" > "$trusted/base-shards.json"
+              /usr/bin/python3 -I - "$trusted" scripts/ci/miri-shards.json "$GITHUB_OUTPUT" <<'PYTHON'
+          import json
+          import os
+          from pathlib import Path
+          import runpy
+          import sys
 
-      # The image's own tools, by path and PATH: this job installs no toolchain (affected.py reads the Cargo.toml files), and
-      # the per-job directories first on the image's PATH are writable by earlier jobs.
-      - name: Test the scripts
+          trusted, current_file, output = map(Path, sys.argv[1:])
+          legacy = runpy.run_path(str(trusted / "affected.py"))
+          current = json.loads(current_file.read_text())
+          base = json.loads((trusted / "base-shards.json").read_text())
+          problems = legacy["shard_problems"](current)
+          if problems:
+              raise ValueError("; ".join(problems))
+          current_by_name = {row["name"]: row for row in current}
+          selection = [(row, "current definition") for row in current]
+          for row in base:
+              name = row["name"]
+              if current_by_name.get(name) != row:
+                  retained = dict(row, name=name + legacy["BASE_DEFINITION_TAG"]) if name in current_by_name else row
+                  selection.append((retained, "base definition changed or was removed"))
+          graph = legacy["Graph"].load(os.getcwd())
+          results = legacy["outputs"](graph, set(graph.dirs), True, "selector migration", selection)
+          with output.open("a", encoding="utf-8") as stream:
+              for key, value in results.items():
+                  stream.write(f"{key}={value}\n")
+          PYTHON
+            fi
+          elif [ "$EVENT" = push ] && [ -n "$BEFORE" ] && [ "${BEFORE#0000}" = "$BEFORE" ]; then
+            /usr/bin/python3 -I scripts/ci/select_checks.py --base "$BEFORE" --github-output "$GITHUB_OUTPUT"
+          else
+            /usr/bin/python3 -I scripts/ci/select_checks.py --github-output "$GITHUB_OUTPUT"
+          fi
+
+      - name: Test CI and proof tooling
         if: steps.merge.outputs.skip != 'true'
         env:
           PATH: /usr/bin:/bin
         run: |
-          /usr/bin/python3 -I scripts/ci/test_affected.py
+          /usr/bin/python3 -I scripts/ci/test_select_checks.py
+          /usr/bin/python3 -I scripts/ci/test_digest.py
+          /usr/bin/python3 -I scripts/ci/test_pick.py
+          /usr/bin/python3 -I scripts/ci/test_native_identity.py
+          /usr/bin/python3 -I scripts/ci/test_windows_picker.py
           /usr/bin/python3 -I scripts/ci/test_layering.py
           /usr/bin/python3 -I scripts/ci/test_miri_build.py
           /usr/bin/python3 -I scripts/ci/test_workflow_twins.py
@@ -171,8 +194,158 @@ jobs:
           /usr/bin/python3 -I scripts/verus/test_check_verified.py
           /usr/bin/python3 -I scripts/verus/test_route_vir.py
 
+  digest:
+    name: Bazel action digests (gitea)
+    if: "!cancelled()"
+    runs-on: arbiter-docker-bazel
+    defaults:
+      run:
+        shell: bash
+    env:
+      ARBITER_ARGS: "--threads 4 --mem 8G"
+      ARBITER_EST: "600"
+      FORGE_NO_CANCEL_ON_FAILURE: "true"
+      GATE_IMAGE: local/ci-bazel@sha256:bd4b43f1a8ef694465116b38467d7447c675545e82098b8fcf25c84a27f3aecf
+    outputs:
+      digests: ${{ steps.digest.outputs.digests }}
+      catalog: ${{ steps.digest.outputs.catalog }}
+    steps:
+      - name: Copy the runner's checkout (gitea)
+        run: cp -a /checkout/. .
+
+      - name: Analyze Bazel actions (gitea)
+        id: digest
+        run: /usr/bin/python3 -I -c 'import runpy, sys; sys.path.insert(0, "scripts/ci"); runpy.run_path("scripts/ci/digest.py", run_name="__main__")'
+
+      - name: Stop the Bazel server (gitea)
+        if: always()
+        run: bazel shutdown
+
+  device-digest:
+    name: GPU device action digests (gitea)
+    if: "!cancelled()"
+    runs-on: arbiter-gpu-bazel
+    defaults:
+      run:
+        shell: bash
+    env:
+      ARBITER_ARGS: "--threads 4 --mem 8G --gpu shared:4"
+      ARBITER_EST: "600"
+      FORGE_NO_CANCEL_ON_FAILURE: "true"
+      GATE_IMAGE: local/ci-bazel@sha256:bd4b43f1a8ef694465116b38467d7447c675545e82098b8fcf25c84a27f3aecf
+      EUHEDRAL_NVRTC_DIR: ${{ vars.EUHEDRAL_NVRTC_DIR }}
+    outputs:
+      digests: ${{ steps.digest.outputs.digests }}
+      identity: ${{ steps.digest.outputs.identity }}
+    steps:
+      - name: Copy the runner's checkout (gitea)
+        run: cp -a /checkout/. .
+
+      - name: Analyze GPU device actions (gitea)
+        id: digest
+        run: |
+          test -n "$EUHEDRAL_NVRTC_DIR" || exit 0
+          export EUHEDRAL_NVRTC="$EUHEDRAL_NVRTC_DIR/libnvrtc.so.13"
+          export LD_LIBRARY_PATH="$EUHEDRAL_NVRTC_DIR${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+          DEVICE_IDENTITY=$(/usr/bin/python3 -I scripts/ci/native_identity.py) || exit 0
+          export DEVICE_IDENTITY
+          /usr/bin/python3 -I - <<'PYTHON'
+          import os
+          from pathlib import Path
+          import sys
+          sys.path.insert(0, "scripts/ci")
+          from digest import Bazel, compute, emit, inventory
+
+          workspace = Path.cwd()
+          bazel = Bazel(workspace)
+          rows = {key: row for key, row in inventory(workspace, bazel.query).items() if row["step"] == "device"}
+          identity = os.environ["DEVICE_IDENTITY"]
+          emit("digests", compute(workspace, bazel, rows, os.environ["GATE_IMAGE"], device_identity=identity))
+          with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as output:
+              output.write(f"identity={identity}\n")
+          PYTHON
+
+      - name: Stop the Bazel server (gitea)
+        if: always()
+        run: bazel shutdown
+
+  pick:
+    name: Pick Bazel targets (gitea)
+    needs: [changes, digest, device-digest]
+    if: "!cancelled() && needs.changes.result == 'success' && needs.digest.result == 'success'"
+    runs-on: arbiter-docker
+    permissions:
+      contents: read
+      actions: read
+      statuses: read
+    defaults:
+      run:
+        shell: /usr/bin/bash --noprofile --norc -eo pipefail {0}
+    env:
+      ARBITER_ARGS: "--threads 2 --mem 2G"
+      ARBITER_EST: "120"
+      FORGE_NO_CANCEL_ON_FAILURE: "true"
+    outputs:
+      selection: ${{ steps.pick.outputs.selection }}
+      miri_matrix: ${{ steps.pick.outputs.miri_matrix }}
+      miri_run: ${{ steps.pick.outputs.miri_run }}
+      verus_matrix: ${{ steps.pick.outputs.verus_matrix }}
+      verus_run: ${{ steps.pick.outputs.verus_run }}
+      release_run: ${{ steps.pick.outputs.release_run }}
+      device_run: ${{ steps.pick.outputs.device_run }}
+      windows_history: ${{ steps.pick.outputs.windows_history }}
+      groups: ${{ steps.pick.outputs.groups }}
+      digests: ${{ steps.pick.outputs.digests }}
+    steps:
+      - name: Check out the commit (gitea)
+        env:
+          PATH: /usr/bin:/bin
+          FORGE_URL: ${{ github.server_url }}
+          FORGE_TOKEN: ${{ github.token }}
+          THIS_REPO: ${{ github.repository }}
+          THIS_REF: ${{ github.ref }}
+          THIS_SHA: ${{ github.sha }}
+        run: |
+          test -n "$FORGE_URL" || { echo "the server URL is unset"; exit 1; }
+          auth=$(printf 'x-access-token:%s' "$FORGE_TOKEN" | /usr/bin/base64 -w0)
+          /usr/bin/git init -q .
+          GIT_CONFIG_COUNT=2 GIT_CONFIG_KEY_0="http.$FORGE_URL/.extraHeader" GIT_CONFIG_VALUE_0="Authorization: Basic $auth" \
+            GIT_CONFIG_KEY_1=http.followRedirects GIT_CONFIG_VALUE_1=false \
+            /usr/bin/git fetch -q "$FORGE_URL/$THIS_REPO.git" "+refs/heads/*:refs/remotes/origin/*" "+$THIS_REF:refs/remotes/this/run"
+          /usr/bin/git cat-file -e "$THIS_SHA^{commit}" || { echo "the commit $THIS_SHA was not fetched"; exit 1; }
+          /usr/bin/git checkout -q --detach "$THIS_SHA"
+
+      - name: Compare trusted job history (gitea)
+        id: pick
+        env:
+          PATH: /usr/bin:/bin
+          EVENT: ${{ github.event_name }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          BEFORE: ${{ github.event.before }}
+          API_URL: ${{ github.server_url }}/api/v1
+          REPOSITORY: ${{ github.repository }}
+          PICK_READ_TOKEN: ${{ github.token }}
+          DIGEST_RESULT: ${{ needs.digest.result }}
+          DIGESTS: ${{ needs.digest.outputs.digests }}
+          DEVICE_DIGESTS: ${{ needs.device-digest.result == 'success' && needs.device-digest.outputs.digests || '' }}
+          CATALOG: ${{ needs.digest.outputs.catalog }}
+          MIRI_MATRIX: ${{ needs.changes.outputs.miri_matrix }}
+          VERUS_MATRIX: ${{ needs.changes.outputs.verus_matrix }}
+        run: |
+          if [ "$EVENT" = pull_request ]; then
+            trusted=$(mktemp -d)
+            base="refs/remotes/origin/$DEFAULT_BRANCH"
+            if /usr/bin/git show "$base:scripts/ci/pick_workflow.py" > "$trusted/pick_workflow.py" &&
+               /usr/bin/git show "$base:scripts/ci/selection_wire.py" > "$trusted/selection_wire.py"; then
+              /usr/bin/python3 -I "$trusted/pick_workflow.py"
+            fi
+          else
+            /usr/bin/python3 -I scripts/ci/pick_workflow.py
+          fi
+
   # The workflow files: syntax, expressions, shell steps.
   workflows:
+    name: Lint workflows
     if: github.event_name == 'pull_request'
     runs-on: arbiter-docker
     env:
@@ -183,7 +356,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: actionlint (gitea)
+      - name: Lint workflows and shell scripts (gitea)
         run: |
           mise install shellcheck@0.11.0
           SC="$(mise where shellcheck@0.11.0)/shellcheck-v0.11.0/shellcheck"
@@ -193,6 +366,7 @@ jobs:
   # Linux-only Cargo checks that Bazel does not cover: rustfmt (including compile_data test files), Android target
   # compile check, rustdoc (-D warnings), and loom models (plus loom compile check on comment-only changes).
   cargo-checks:
+    name: Cargo checks
     needs: changes
     if: needs.changes.outputs.any == 'true' || needs.changes.outputs.lint_any == 'true'
     runs-on: arbiter-docker
@@ -210,7 +384,7 @@ jobs:
 
       # mise installs the toolchain; the later steps get its environment (rustup's directories, its toolchain) and its
       # directories on PATH through the files the runner reads between steps.
-      - name: Install the toolchain pinned in mise.toml (gitea)
+      - name: Install the pinned Rust toolchain (gitea)
         run: |
           mise install rust >/dev/null
           mise env --json | /usr/bin/python3 -I -c '
@@ -231,11 +405,17 @@ jobs:
           cargo --version
 
       # Cheap, so it checks the whole workspace (including tests/unit/*.rs in compile_data).
-      - name: Format
+      - name: Check Rust formatting
         run: cargo fmt --all --check
 
       - name: Check workspace layering, toolchain, locks and Verus trust
         run: /usr/bin/bash scripts/ci/workspace_checks.sh
+
+      - name: Audit the proof workspace
+        run: |
+          /usr/bin/python3 -I scripts/verus/vir_trust.py --check-inventory
+          cargo metadata --locked --format-version 1 --filter-platform x86_64-unknown-linux-gnu >/dev/null
+          /usr/bin/python3 -I scripts/verus/measure_step.py objective /usr/bin/python3 -I scripts/verus/objective_audit.py
 
       - name: Add the Android target (gitea)
         if: needs.changes.outputs.euhedral_net == 'true' || contains(format(' {0} ', needs.changes.outputs.lint_crates), ' euhedral-net ')
@@ -244,12 +424,12 @@ jobs:
           rustup target add aarch64-linux-android
 
       # euhedral-net's HTTP/2 client builds for Android; its default features need the Android NDK, so they are left out.
-      - name: Check, Android target
+      - name: Check Android compilation
         if: needs.changes.outputs.euhedral_net == 'true' || contains(format(' {0} ', needs.changes.outputs.lint_crates), ' euhedral-net ')
         run: cargo check --target aarch64-linux-android -p euhedral-net --no-default-features --features http2
 
       # An unresolved link or a bad doc attribute is an error here (the doc lints are not clippy's).
-      - name: Rustdoc
+      - name: Build Rust API docs
         env:
           RUSTDOCFLAGS: -D warnings
           CRATES: ${{ needs.changes.outputs.crates }}
@@ -275,7 +455,7 @@ jobs:
             *" euhedral-media "*) cargo doc --no-deps -p euhedral-media --features nvidia,fake ;;
           esac
 
-      - name: Build the loom tests once
+      - name: Build Loom tests
         if: needs.changes.outputs.any == 'true' && (needs.changes.outputs.euhedral_graph == 'true' || needs.changes.outputs.euhedral_gpu == 'true')
         env:
           GRAPH: ${{ needs.changes.outputs.euhedral_graph }}
@@ -301,7 +481,7 @@ jobs:
           RUSTFLAGS: --cfg loom
         run: cargo test -p euhedral-gpu --release --lib -- event_pool::loom
 
-      - name: Compile the loom builds
+      - name: Check Loom compilation
         if: needs.changes.outputs.lint_any == 'true'
         env:
           LINT_CRATES: ${{ needs.changes.outputs.lint_crates }}
@@ -320,8 +500,9 @@ jobs:
   # runner attaches the card, driver libraries, host Vulkan loader and NVIDIA ICD read-only, NVRTC, and `/checkout`,
   # with no token or secret.
   device-bazel:
-    needs: [changes]
-    if: needs.changes.outputs.euhedral_memory == 'true' || needs.changes.outputs.euhedral_gpu == 'true' || needs.changes.outputs.euhedral_media == 'true'
+    name: GPU device tests
+    needs: [changes, pick, device-digest]
+    if: "!cancelled() && needs.changes.result == 'success' && needs.changes.outputs.verified_merge != 'true' && needs.pick.outputs.device_run != 'false'"
     runs-on: arbiter-gpu-bazel
     defaults:
       run:
@@ -330,217 +511,98 @@ jobs:
       ARBITER_ARGS: "--threads 8 --mem 8G --gpu shared:4"
       ARBITER_EST: "600"
       EUHEDRAL_NVRTC_DIR: ${{ vars.EUHEDRAL_NVRTC_DIR }}
-      MEMORY: ${{ needs.changes.outputs.euhedral_memory }}
-      GPU: ${{ needs.changes.outputs.euhedral_gpu }}
-      MEDIA: ${{ needs.changes.outputs.euhedral_media }}
+      GATE_IMAGE: local/ci-bazel@sha256:bd4b43f1a8ef694465116b38467d7447c675545e82098b8fcf25c84a27f3aecf
+      DEVICE_IDENTITY: ${{ needs.device-digest.result == 'success' && needs.device-digest.outputs.identity || '' }}
+      BAZEL_SELECTION: ${{ needs.pick.outputs.selection }}
+    outputs:
+      evidence: ${{ steps.evidence.outputs.targets }}
+      expected_identity: ${{ needs.device-digest.result == 'success' && needs.device-digest.outputs.identity || '' }}
+      executed_identity: ${{ steps.tests.outputs.identity }}
+      digests: ${{ needs.pick.outputs.digests }}
     steps:
       - name: Copy the runner's checkout (gitea)
         run: cp -a /checkout/. .
 
-      - name: NVRTC (gitea)
+      - name: Set the NVRTC library path (gitea)
         run: |
           test -n "$EUHEDRAL_NVRTC_DIR" || { echo "the repository variable EUHEDRAL_NVRTC_DIR is unset"; exit 1; }
           echo "EUHEDRAL_NVRTC=$EUHEDRAL_NVRTC_DIR/libnvrtc.so.13" >> "$GITHUB_ENV"
           echo "LD_LIBRARY_PATH=$EUHEDRAL_NVRTC_DIR${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" >> "$GITHUB_ENV"
 
-      - name: Device tests (gitea)
+      - name: Run GPU device tests (gitea)
+        id: tests
         run: |
-          targets=()
-          if [ "$MEMORY" = true ]; then targets+=(//euhedral-memory/...); fi
-          if [ "$GPU" = true ]; then targets+=(//euhedral-gpu/...); fi
-          if [ "$MEDIA" = true ]; then targets+=(//euhedral-media/...); fi
-          test "${#targets[@]}" -gt 0 || { echo "no device crate selected"; exit 1; }
-          bazel test "${targets[@]}" --config=ci --config=gpu --local_test_jobs=1
+          if [[ "$DEVICE_IDENTITY" =~ ^[0-9a-f]{64}$ ]] && current=$(/usr/bin/python3 -I scripts/ci/native_identity.py) && [ "$current" = "$DEVICE_IDENTITY" ]; then
+            export BAZEL_RESULTS
+            BAZEL_RESULTS=$(mktemp "$RUNNER_TEMP/device-targets.XXXXXXXX")
+            echo "BAZEL_RESULTS=$BAZEL_RESULTS" >> "$GITHUB_ENV"
+            printf 'identity=%s\n' "$current" >> "$GITHUB_OUTPUT"
+          else
+            unset BAZEL_SELECTION BAZEL_RESULTS
+          fi
+          /usr/bin/python3 -I scripts/ci/run_selected.py device test //euhedral-memory/... //euhedral-gpu/... //euhedral-media/... -- \
+            --config=ci --config=gpu --local_test_jobs=1
+
+      - name: Report device target results (gitea)
+        if: "!cancelled()"
+        id: evidence
+        run: |
+          if [ -n "${BAZEL_RESULTS:-}" ] && [ -f "$BAZEL_RESULTS" ]; then
+            targets=$(sort -u "$BAZEL_RESULTS" | paste -sd ',' -)
+            rm -f "$BAZEL_RESULTS"
+            printf 'targets=%s\n' "$targets" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Stop the Bazel server (gitea)
         if: always()
         run: bazel shutdown
 
-  # Nothing is built twice: `miri-build` builds Miri's sysroot and, once, every selection of tests the shards run
-  # (scripts/ci/miri-shards.json, selected by `changes`), and hands its target directory, sysroot, and Cargo registry
-  # to the shards as an artifact (a tarball, which keeps file times), so a shard only installs the toolchain and runs
-  # tests offline.
-  miri-build:
-    needs: changes
-    if: needs.changes.outputs.miri == 'true'
-    runs-on: arbiter-docker-unconfined
-    env:
-      ARBITER_ARGS: "--threads 2 --mem 2G"
-      ARBITER_EST: "300"
-      MATRIX: ${{ needs.changes.outputs.miri_matrix }}
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-
-      # mise installs the toolchain; the later steps get its environment (rustup's directories, its toolchain) and its
-      # directories on PATH through the files the runner reads between steps.
-      - name: Install the toolchain pinned in mise.toml (gitea)
-        run: |
-          mise install rust >/dev/null
-          mise env --json | /usr/bin/python3 -I -c '
-          import json, os, sys
-          env = json.load(sys.stdin)
-          with open(os.environ["GITHUB_ENV"], "a") as f:
-              for key in ("CARGO_HOME", "RUSTUP_HOME", "RUSTUP_TOOLCHAIN"):
-                  if key in env:
-                      f.write(key + "=" + env[key] + "\n")
-          have = os.environ["PATH"].split(":")
-          with open(os.environ["GITHUB_PATH"], "a") as f:
-              for entry in env.get("PATH", "").split(":"):
-                  if entry and entry not in have:
-                      f.write(entry + "\n")
-          '
-          eval "$(mise env -s bash)"
-          rustc --version
-          cargo --version
-
-      # CARGO_HOME is pinned to $HOME/.cargo after rustup installs the nightly toolchain into the runner's RUSTUP_HOME,
-      # so `miri-build` packs only this build's registry and parallel shards never unpack into a shared cache volume.
-      - name: Install the pinned nightly toolchain with Miri
-        run: |
-          toolchain=$(cat scripts/ci/miri-toolchain)
-          rustup toolchain install "$toolchain" --profile minimal --component miri --component rust-src
-          echo "RUSTUP_TOOLCHAIN=$toolchain" >> "$GITHUB_ENV"
-          echo "CARGO_HOME=$HOME/.cargo" >> "$GITHUB_ENV"
-
-      # Built from the fresh checkout, whose files are newer than anything restored: nothing stale is reused.
-      - name: Build Miri's sysroot and the tests
-        run: |
-          cargo miri setup
-          /usr/bin/python3 -I scripts/ci/miri_build.py --matrix "$MATRIX" > miri-build.sh
-          bash -ex miri-build.sh
-          # A name in a shard that no test has (a renamed test) would silently drop it from the run.
-          /usr/bin/python3 -I scripts/ci/miri_build.py --check-names --matrix "$MATRIX"
-
-      # The commit the build is of: a shard refuses a build that is not of its own checkout. The Cargo registry index
-      # (and crate archive cache when present) travels with target/miri and the sysroot so every shard runs offline.
-      - name: Pack the target directory, sysroot, and Cargo registry
-        run: |
-          git rev-parse HEAD > target/miri/built-from-commit
-          case "$GITHUB_WORKSPACE" in /*) ;; *) echo "GITHUB_WORKSPACE must be absolute, got ${GITHUB_WORKSPACE:-<unset>}"; exit 1 ;; esac
-          case "$HOME" in /*) ;; *) echo "HOME must be absolute, got ${HOME:-<unset>}"; exit 1 ;; esac
-          test "${CARGO_HOME:-}" = "$HOME/.cargo" || { echo "CARGO_HOME must be $HOME/.cargo, got ${CARGO_HOME:-<unset>}"; exit 1; }
-          test -d "$CARGO_HOME/registry/index" || { echo "missing Cargo registry index at $CARGO_HOME/registry/index"; exit 1; }
-          paths=(
-            "${GITHUB_WORKSPACE#/}/target/miri"
-            "${HOME#/}/.cache/miri"
-            "${CARGO_HOME#/}/registry/index"
-          )
-          if [ -d "$CARGO_HOME/registry/cache" ]; then
-            paths+=("${CARGO_HOME#/}/registry/cache")
-          fi
-          tar --use-compress-program="zstd -T0 -3" -C / -cf "$RUNNER_TEMP/miri-build.tar.zst" "${paths[@]}"
-
-      # Gitea's artifact backend takes the v3 actions; v4 refuses a server that is not github.com.
-      - name: Upload the build (gitea)
-        uses: actions/upload-artifact@v3
-        with:
-          name: miri-build
-          path: ${{ runner.temp }}/miri-build.tar.zst
-          # A re-run of one shard days later still finds it; a re-run of the build replaces it.
-          retention-days: 7
-
-  # One job per shard of `changes`' matrix (a dynamic matrix: Gitea 28 or newer). The `if` keeps an empty matrix from
-  # being expanded, which would fail the job. A matrix job's lease is the job's own, set before the matrix expands, so
-  # it asks for the largest shard: the most seeds one job runs (scripts/ci/affected.py SEEDS_PER_JOB) and the most memory
-  # a shard asks for (its `mem`, or MIRI_MEM); test_workflow_twins.py checks both against the shards file.
+  # Each selected seed range has its own Bazel test and CI job.
   miri:
-    name: miri (${{ matrix.name }})
-    needs: [changes, miri-build]
-    if: needs.changes.outputs.miri == 'true'
+    name: Miri (${{ matrix.name }})
+    needs: [changes, pick]
+    if: "!cancelled() && needs.changes.result == 'success' && needs.changes.outputs.miri == 'true' && needs.pick.outputs.miri_run != 'false'"
     strategy:
-      matrix: ${{ fromJSON(needs.changes.outputs.miri_matrix) }}
-    runs-on: arbiter-docker-unconfined
+      matrix: ${{ fromJSON(needs.pick.outputs.miri_matrix || needs.changes.outputs.miri_matrix) }}
+    runs-on: arbiter-docker-bazel
     env:
-      ARBITER_ARGS: "--threads 8 --mem 2G"
-      ARBITER_EST: "240"
-      MIRIFLAGS: ${{ matrix.miriflags }}
-      COMMANDS: ${{ matrix.commands }}
+      # The migration PR still uses the old selector, whose existing shards all request 2G.
+      ARBITER_ARGS: "--threads 8 --mem ${{ matrix.bazel_mem || '4096M' }}"
+      ARBITER_EST: "360"
+      MIRI_BAZEL_CI: "true"
+    defaults:
+      run:
+        shell: bash
     steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
+      - name: Copy the runner's checkout (gitea)
+        run: cp -a /checkout/. .
 
-      # mise installs the toolchain; the later steps get its environment (rustup's directories, its toolchain) and its
-      # directories on PATH through the files the runner reads between steps.
-      - name: Install the toolchain pinned in mise.toml (gitea)
-        run: |
-          mise install rust >/dev/null
-          mise env --json | /usr/bin/python3 -I -c '
-          import json, os, sys
-          env = json.load(sys.stdin)
-          with open(os.environ["GITHUB_ENV"], "a") as f:
-              for key in ("CARGO_HOME", "RUSTUP_HOME", "RUSTUP_TOOLCHAIN"):
-                  if key in env:
-                      f.write(key + "=" + env[key] + "\n")
-          have = os.environ["PATH"].split(":")
-          with open(os.environ["GITHUB_PATH"], "a") as f:
-              for entry in env.get("PATH", "").split(":"):
-                  if entry and entry not in have:
-                      f.write(entry + "\n")
-          '
-          eval "$(mise env -s bash)"
-          rustc --version
-          cargo --version
+      - name: Check the pinned Bazel version
+        run: test "$(bazel --version)" = "bazel $(cat .bazelversion)"
 
-      # CARGO_HOME is pinned to $HOME/.cargo after rustup installs the nightly toolchain into the runner's RUSTUP_HOME,
-      # matching `miri-build` and keeping unpacked registry files private to this shard job.
-      - name: Install the pinned nightly toolchain with Miri
-        run: |
-          toolchain=$(cat scripts/ci/miri-toolchain)
-          rustup toolchain install "$toolchain" --profile minimal --component miri --component rust-src
-          echo "RUSTUP_TOOLCHAIN=$toolchain" >> "$GITHUB_ENV"
-          echo "CARGO_HOME=$HOME/.cargo" >> "$GITHUB_ENV"
-
-      # Cargo rebuilds what a source newer than its output may have changed. The build job built from this commit, so
-      # the sources are dated before its outputs, which are then used as they are.
-      - name: Date the sources
-        run: git ls-files -z | xargs -0 touch -d 2000-01-01
-
-      - name: Download the build (gitea)
-        uses: actions/download-artifact@v3
-        with:
-          name: miri-build
-          path: ${{ runner.temp }}
-
-      - name: Unpack the target directory, sysroot, and Cargo registry
-        run: |
-          case "$HOME" in /*) ;; *) echo "HOME must be absolute, got ${HOME:-<unset>}"; exit 1 ;; esac
-          test "${CARGO_HOME:-}" = "$HOME/.cargo" || { echo "CARGO_HOME must be $HOME/.cargo, got ${CARGO_HOME:-<unset>}"; exit 1; }
-          tar --use-compress-program="zstd -T0" --no-same-owner -C / -xf "$RUNNER_TEMP/miri-build.tar.zst"
-          built=$(cat target/miri/built-from-commit)
-          test "$built" = "$(git rev-parse HEAD)" || { echo "the build is of $built, this checkout is $(git rev-parse HEAD): re-run the build job"; exit 1; }
-          test -d "$CARGO_HOME/registry/index" || { echo "missing Cargo registry index at $CARGO_HOME/registry/index after unpack"; exit 1; }
-
-      # -e stops at the first failing command; -x logs each command as it starts.
-      # CARGO_NET_OFFLINE=true fails closed if any shard tries to contact crates.io instead of using the packed registry.
-      - name: Miri
+      - name: Run the Miri shard
         env:
-          CARGO_NET_OFFLINE: "true"
-        run: bash -ex -c "$COMMANDS"
+          MIRI_ROW: ${{ toJSON(matrix) }}
+        run: /usr/bin/python3 -I -c 'import runpy, sys; sys.path.insert(0, "scripts/ci"); runpy.run_path("scripts/ci/run_miri_shard.py", run_name="__main__")'
+
+      - name: Stop the Bazel server (gitea)
+        if: always()
+        run: bazel shutdown
 
   # Check the release proof counts for each action and audit
   # each crate's VIR from that build. Separate probes exercise the weak-memory rules.
   verus:
     name: verus (${{ matrix.crate }})
-    needs: changes
+    needs: [changes, pick]
     strategy:
-      matrix:
-        include:
-          - root: weak
-            crate: euhedral-weak-memory
-          - root: structures
-            crate: euhedral-data-structures
-          - root: core
-            crate: euhedral-core
-    if: needs.changes.outputs.proofs == 'true'
+      matrix: ${{ fromJSON(needs.pick.outputs.verus_matrix || needs.changes.outputs.verus_matrix) }}
+    if: "!cancelled() && needs.changes.result == 'success' && needs.changes.outputs.proofs == 'true' && needs.pick.outputs.verus_run != 'false'"
     runs-on: arbiter-docker-bazel
     defaults:
       run:
         shell: bash
     env:
-      ARBITER_ARGS: "--threads 8 --mem 32G"
+      ARBITER_ARGS: "--threads 8 --mem ${{ matrix.memory_gib }}G"
       ARBITER_EST: "600"
     steps:
       - name: Copy the runner's checkout (gitea)
@@ -548,7 +610,7 @@ jobs:
 
       # mise installs the toolchain; the later steps get its environment (rustup's directories, its toolchain) and its
       # directories on PATH through the files the runner reads between steps.
-      - name: Install the toolchain pinned in mise.toml (gitea)
+      - name: Install the pinned Rust toolchain (gitea)
         run: |
           mise install rust >/dev/null
           mise env --json | /usr/bin/python3 -I -c '
@@ -584,9 +646,10 @@ jobs:
           chmod +x "$dir/verus-x86-linux/verus" "$dir/verus-x86-linux/cargo-verus" "$dir/verus-x86-linux/rust_verify" "$dir/verus-x86-linux/z3"
           echo "$dir/verus-x86-linux" >> "$GITHUB_PATH"
 
-      - name: Verify release proofs with Bazel
+      - name: Verify release proofs
         env:
           PROOF_ROOT: ${{ matrix.root }}
+          VERUS_MEMORY_GIB: ${{ matrix.memory_gib }}
         run: /usr/bin/python3 -I scripts/verus/measure_step.py release /usr/bin/bash scripts/verus/release.sh "$PROOF_ROOT"
 
       - name: Stop the proof server
@@ -599,15 +662,10 @@ jobs:
 
       # The audit checks every proven source definition against its VIR. Probes in their own workspace check the
       # weak-memory rules while the audit reads the release logs.
-      - name: Check release VIR and run the must-fail probes
+      - name: Audit release VIR
         env:
           PROOF_ROOT: ${{ matrix.root }}
         run: /usr/bin/python3 -I scripts/verus/measure_step.py post-verify /usr/bin/python3 -I scripts/verus/post_checks.py "$RUNNER_TEMP/verus-out/vir" "$PROOF_ROOT"
-
-      # Every type that can hold a permission or a view is classified, so a new one cannot become objective unseen.
-      - name: Audit the Objective classification
-        if: matrix.root == 'weak'
-        run: /usr/bin/python3 -I scripts/verus/measure_step.py objective /usr/bin/python3 -I scripts/verus/objective_audit.py
 
   # forge's conformance check of the build contracts (build/CONTRACTS.md), from forge's main, never from this checkout: the
   # code under test does not supply its own checker. The bazel label's jobs get no token, so this job, which has one,
@@ -617,6 +675,7 @@ jobs:
   # hold the job's token in their environment: the checkout step, the forge fetch step, and the last step (for C5's and
   # C13's registry fetches). A fetch that fails fails the job: there is no fallback to a copy in this repository.
   check-repo:
+    name: Check repository contracts
     needs: changes
     if: needs.changes.outputs.any == 'true'
     runs-on: arbiter-docker
@@ -676,7 +735,7 @@ jobs:
       # its two lines that do (the tag pattern and the query; test_workflow_twins.py checks that they render to the
       # expected queries). Two forms are accepted while forge moves from "gpu except external" to "gpu except external
       # except gpu-cached": the tag helper plus either query. A script with neither fails.
-      - name: forge's C7 is the query the bazel job runs (gitea)
+      - name: Check forge's GPU target query (gitea)
         env:
           PATH: /usr/bin:/bin
         run: |
@@ -705,7 +764,7 @@ jobs:
       # FORGE_READ_TOKEN: only the checkout step, the forge fetch step, and this step hold the job token in their
       # environment. The output is kept (pipefail: a failed check still fails the step) and must carry both pass lines,
       # so a forge change that skips either fails here.
-      - name: forge's repo check, C7 aside (gitea)
+      - name: Run forge's repository checks without C7 (gitea)
         env:
           PATH: /usr/bin:/bin
           GITHUB_SERVER_URL: ${{ github.server_url }}
@@ -726,8 +785,9 @@ jobs:
   # `--local_resources=memory=5734` is 70% of an 8G lease: a lease of another size passes its own on every Bazel command.
   # The server is shut down last, so the caches are collected and the lease released.
   bazel:
-    needs: changes
-    if: needs.changes.outputs.any == 'true' || needs.changes.outputs.lint_any == 'true'
+    name: Linux Bazel checks
+    needs: [changes, pick]
+    if: "!cancelled() && needs.changes.result == 'success' && (needs.changes.outputs.any == 'true' || needs.changes.outputs.lint_any == 'true')"
     runs-on: arbiter-docker-bazel
     defaults:
       run:
@@ -735,21 +795,27 @@ jobs:
     env:
       ARBITER_ARGS: "--threads 8 --mem 8G"
       ARBITER_EST: "600"
+      BAZEL_SELECTION: ${{ needs.pick.outputs.selection }}
+    outputs:
+      evidence: ${{ steps.evidence.outputs.targets }}
+      digests: ${{ needs.pick.outputs.digests }}
     steps:
       - name: Copy the runner's checkout (gitea)
-        run: cp -a /checkout/. .
+        run: |
+          cp -a /checkout/. .
+          echo "BAZEL_RESULTS=$(mktemp "$RUNNER_TEMP/bazel-targets.XXXXXXXX")" >> "$GITHUB_ENV"
 
       # The vendored build/module must be the published euhedral_build the root MODULE.bazel names (forge build/CONTRACTS.md
       # C5, C8): this job holds the registry copy read-only at /registry, which the GitHub job cannot reach. It fails when the
       # copy is missing, so the check cannot silently skip.
-      - name: The vendored euhedral_build is the published one (gitea)
+      - name: Compare euhedral_build with the registry copy (gitea)
         run: |
           test -d /registry/modules/euhedral_build || { echo "the registry copy is not mounted at /registry"; exit 1; }
           /usr/bin/python3 -I scripts/ci/check_vendored_module.py /registry .
 
       # crate_universe's own digest does not cover Cargo.lock or the manifests' contents, so a stale cargo-bazel-lock.json would
       # build silently: a repin on the copy must leave both locks as committed.
-      - name: The crate lock is current
+      - name: Check Bazel dependency locks
         if: needs.changes.outputs.any == 'true'
         run: |
           kept=$(mktemp -d)
@@ -761,12 +827,12 @@ jobs:
 
       # The stale test sees only the files the BUILD files gather (a runfiles copy), so a BUILD file added by hand outside them
       # is found by the generator run in diff mode over the real tree: it fails naming every file that differs or is not written.
-      - name: The BUILD files are generated
+      - name: Check generated BUILD files
         if: needs.changes.outputs.any == 'true'
         run: bazel run //:gazelle --config=ci -- -mode=diff
 
       # Covers production libs, testing targets, and CUDA targets per crate with each crate's own clippy.toml when present.
-      - name: Bazel clippy
+      - name: Run Clippy with Bazel
         env:
           CRATES: ${{ needs.changes.outputs.crates }}
           LINT_CRATES: ${{ needs.changes.outputs.lint_crates }}
@@ -779,19 +845,19 @@ jobs:
             esac
             seen="$seen$crate "
             if [ -f "$crate/clippy.toml" ]; then
-              bazel build "//$crate:all" --config=ci --config=clippy "--@rules_rust//rust/settings:clippy.toml=//$crate:clippy.toml"
+              /usr/bin/python3 -I scripts/ci/run_selected.py linux-clippy build "//$crate:all" -- --config=ci --config=clippy "--@rules_rust//rust/settings:clippy.toml=//$crate:clippy.toml"
             else
               root_targets+=("//$crate:all")
             fi
           done
           test "$seen" != " " || { echo "no crate selected for clippy"; exit 1; }
           if [ "${#root_targets[@]}" -gt 0 ]; then
-            bazel build "${root_targets[@]}" --config=ci --config=clippy "--@rules_rust//rust/settings:clippy.toml=//:clippy.toml"
+            /usr/bin/python3 -I scripts/ci/run_selected.py linux-clippy build "${root_targets[@]}" -- --config=ci --config=clippy "--@rules_rust//rust/settings:clippy.toml=//:clippy.toml"
           fi
 
-      - name: Bazel test
+      - name: Run Bazel tests
         if: needs.changes.outputs.any == 'true'
-        run: bazel test //... --config=ci
+        run: /usr/bin/python3 -I scripts/ci/run_selected.py linux-tests test //... -- --config=ci
 
       # The live audio decoder tests need the libraries the `arbiter-docker-bazel` runner attaches read-only at
       # /ci-dependencies, and fail when they are missing (EUHEDRAL_AUDIO_REQUIRED=1 in `--config=audio`). The hash of the
@@ -805,17 +871,27 @@ jobs:
           done
           EUHEDRAL_AUDIO_LIBS_SHA="$(cat "$audio/libfdk-aac.so.2" "$audio/libopus.so.0" | sha256sum | cut -d' ' -f1)"
           export EUHEDRAL_AUDIO_LIBS_SHA
-          bazel test //euhedral-media:audio_decoders_test --config=ci --config=audio
+          /usr/bin/python3 -I scripts/ci/run_selected.py linux-audio test //euhedral-media:audio_decoders_test -- --config=ci --config=audio
 
       # forge's C7, the query of build/scripts/check-repo.sh (the `check-repo` job skips it): every target tagged gpu is also
       # tagged external, so no configuration caches a device result. A failed query fails the step.
-      - name: Every gpu target is also external (C7)
+      - name: Check GPU target tags (C7)
         if: needs.changes.outputs.any == 'true'
         run: |
           untagged=$(bazel query 'attr(tags, "(\[|, )gpu(,|\])", //...) except attr(tags, "(\[|, )external(,|\])", //...)')
           if [ -n "$untagged" ]; then
             printf 'tagged gpu but not external:\n%s\n' "$untagged"
             exit 1
+          fi
+
+      - name: Collect Bazel target evidence (gitea)
+        id: evidence
+        if: "!cancelled()"
+        run: |
+          if [ -n "${BAZEL_RESULTS:-}" ] && [ -f "$BAZEL_RESULTS" ]; then
+            targets=$(sort -u "$BAZEL_RESULTS" | paste -sd ',' -)
+            rm -f "$BAZEL_RESULTS"
+            printf 'targets=%s\n' "$targets" >> "$GITHUB_OUTPUT"
           fi
 
       - name: Stop the Bazel server
@@ -826,8 +902,9 @@ jobs:
   # `bazel` under its own arbiter lease. The runner checks the commit out and binds it read-only at /checkout with no
   # token and no secret; the Bazel server is shut down last so caches are collected and the lease released.
   bazel-release:
-    needs: changes
-    if: needs.changes.outputs.any == 'true' && (needs.changes.outputs.euhedral_core == 'true' || needs.changes.outputs.euhedral_graph == 'true' || needs.changes.outputs.euhedral_gpu == 'true')
+    name: Release stress and replay tests
+    needs: [changes, pick]
+    if: "!cancelled() && needs.changes.result == 'success' && (needs.changes.outputs.any == 'true' && (needs.changes.outputs.euhedral_core == 'true' || needs.changes.outputs.euhedral_graph == 'true' || needs.changes.outputs.euhedral_gpu == 'true')) && needs.pick.outputs.release_run != 'false'"
     runs-on: arbiter-docker-bazel
     defaults:
       run:
@@ -835,27 +912,43 @@ jobs:
     env:
       ARBITER_ARGS: "--threads 8 --mem 8G"
       ARBITER_EST: "600"
+      BAZEL_SELECTION: ${{ needs.pick.outputs.selection }}
+    outputs:
+      evidence: ${{ steps.evidence.outputs.targets }}
+      digests: ${{ needs.pick.outputs.digests }}
     steps:
       - name: Copy the runner's checkout (gitea)
-        run: cp -a /checkout/. .
+        run: |
+          cp -a /checkout/. .
+          echo "BAZEL_RESULTS=$(mktemp "$RUNNER_TEMP/bazel-targets.XXXXXXXX")" >> "$GITHUB_ENV"
 
       # The memory orderings are tested optimized.
-      - name: Source-invariant stress tests in release (euhedral-core)
+      - name: Run release stress tests (euhedral-core)
         if: needs.changes.outputs.euhedral_core == 'true'
         run: >
-          bazel test //euhedral-core:unit_test --config=ci --config=release
+          /usr/bin/python3 -I scripts/ci/run_selected.py release-core test //euhedral-core:unit_test -- --config=ci --config=release
           --test_arg=flow_control::vertex --test_arg=generics:: --test_arg=ingest::
           --test_arg=flow_control::hot_source --test_arg=utils::stop_watch --test_arg=flow_control::edge
           --test_arg=control_plane::cache --test_arg=flow_control::views
 
-      - name: Source-invariant stress tests in release (euhedral-graph)
+      - name: Run release stress tests (euhedral-graph)
         if: needs.changes.outputs.euhedral_graph == 'true'
-        run: bazel test //euhedral-graph:unit_test --config=ci --config=release --test_arg=sequencer
+        run: /usr/bin/python3 -I scripts/ci/run_selected.py release-graph test //euhedral-graph:unit_test -- --config=ci --config=release --test_arg=sequencer
 
       # The build without debug assertions: a hit replayed as recorded runs no pass of the body.
-      - name: Replay as recorded, release (euhedral-gpu)
+      - name: Run euhedral-gpu release replay tests
         if: needs.changes.outputs.euhedral_gpu == 'true'
-        run: bazel test //euhedral-gpu:unit_test --config=ci --config=release --test_arg=graph_cache::shared::replay_tests::a_hit_replayed_as_recorded
+        run: /usr/bin/python3 -I scripts/ci/run_selected.py release-gpu test //euhedral-gpu:unit_test -- --config=ci --config=release --test_arg=graph_cache::shared::replay_tests::a_hit_replayed_as_recorded
+
+      - name: Collect Bazel target evidence (gitea)
+        id: evidence
+        if: "!cancelled()"
+        run: |
+          if [ -n "${BAZEL_RESULTS:-}" ] && [ -f "$BAZEL_RESULTS" ]; then
+            targets=$(sort -u "$BAZEL_RESULTS" | paste -sd ',' -)
+            rm -f "$BAZEL_RESULTS"
+            printf 'targets=%s\n' "$targets" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Stop the Bazel server
         if: always()
@@ -866,86 +959,94 @@ jobs:
   # repository's .bazelrc holds the flags for that (`common:windows`), and the output base, a machine path, goes in
   # user.bazelrc.
   windows-bazel:
-    needs: changes
-    if: needs.changes.outputs.any == 'true' || needs.changes.outputs.lint_any == 'true'
+    name: Windows Bazel checks
+    needs: [changes, pick]
+    if: "!cancelled() && needs.changes.outputs.verified_merge != 'true'"
     runs-on: arbiter-windows
     defaults:
       run:
         shell: bash
+    env:
+      MSYS_NO_PATHCONV: "1" # Keep Bazel labels intact in Git Bash.
+      MSYS2_ENV_CONV_EXCL: WINDOWS_HISTORY
+      # Cancel outside protected main in the final step so protected failures keep their evidence.
+      FORGE_NO_CANCEL_ON_FAILURE: "true"
+    outputs:
+      digests: ${{ steps.digest.outputs.digests }}
+      selection: ${{ steps.digest.outputs.selection }}
+      evidence: ${{ steps.evidence.outputs.targets }}
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
 
-      - name: Bazel is the version in .bazelversion (gitea)
+      - name: Check the pinned Bazel version (gitea)
         run: |
           have=$(bazel --version)
           test "$have" = "bazel $(cat .bazelversion)" || { echo "bazel is '$have', .bazelversion says $(cat .bazelversion)"; exit 1; }
 
-      - name: Short output base (gitea)
+      - name: Set the Bazel output path (gitea)
         run: echo "startup --output_base=C:/b" > user.bazelrc
 
-      - name: Bazel clippy on the Windows platform
+      - name: Analyze Windows Bazel targets
+        id: digest
         env:
-          MSYS_NO_PATHCONV: "1" # Git Bash would rewrite the // in the labels as a path
-          CRATES: ${{ needs.changes.outputs.crates }}
-          LINT_CRATES: ${{ needs.changes.outputs.lint_crates }}
+          WINDOWS_HISTORY: ${{ needs.pick.outputs.windows_history }}
         run: |
-          seen=" "
+          if [[ ! ${FORGE_WINDOWS_IMAGE:-} =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "Windows image fingerprint unavailable. Running all Windows targets."
+            exit 0
+          fi
+          interpreter=$(mise exec python@3.12.12 -- python -I -c 'import sys; print(sys.executable)' | tr -d '\r') || exit 0
+          test -n "$interpreter" || exit 0
+          interpreter=$(cygpath -u "$interpreter") || exit 0
+          test -x "$interpreter" || exit 0
+          results=$(mktemp)
+          echo "WINDOWS_PICKER_PYTHON=$interpreter" >> "$GITHUB_ENV"
+          echo "BAZEL_RESULTS=$(cygpath -w "$results")" >> "$GITHUB_ENV"
+          "$interpreter" -I scripts/ci/windows_picker.py || echo "Running all Windows targets after analysis failed."
+
+      - name: Run Clippy on Windows
+        run: |
           root_targets=()
-          for crate in $CRATES $LINT_CRATES; do
-            case "$seen" in
-              *" $crate "*) continue ;;
-            esac
-            seen="$seen$crate "
+          for manifest in euhedral-*/Cargo.toml; do
+            crate=${manifest%/Cargo.toml}
             if [ -f "$crate/clippy.toml" ]; then
-              bazel build "//$crate:all" --config=ci --config=clippy --platforms=@euhedral_build//platforms:windows_x86_64 "--@rules_rust//rust/settings:clippy.toml=//$crate:clippy.toml"
+              bash scripts/ci/run_windows_selected.sh windows-clippy build "//$crate:all" -- --config=ci --config=clippy --platforms=@euhedral_build//platforms:windows_x86_64 "--@rules_rust//rust/settings:clippy.toml=//$crate:clippy.toml"
             else
               root_targets+=("//$crate:all")
             fi
           done
-          test "$seen" != " " || { echo "no crate selected for clippy"; exit 1; }
           if [ "${#root_targets[@]}" -gt 0 ]; then
-            bazel build "${root_targets[@]}" --config=ci --config=clippy --platforms=@euhedral_build//platforms:windows_x86_64 "--@rules_rust//rust/settings:clippy.toml=//:clippy.toml"
+            bash scripts/ci/run_windows_selected.sh windows-clippy build "${root_targets[@]}" -- --config=ci --config=clippy --platforms=@euhedral_build//platforms:windows_x86_64 "--@rules_rust//rust/settings:clippy.toml=//:clippy.toml"
           fi
 
-      - name: Bazel test on the Windows platform
-        if: needs.changes.outputs.any == 'true'
-        env:
-          MSYS_NO_PATHCONV: "1" # Git Bash would rewrite the // in the labels as a path
-        run: bazel test //... --config=ci --platforms=@euhedral_build//platforms:windows_x86_64
+      - name: Run Bazel tests on Windows
+        run: bash scripts/ci/run_windows_selected.sh windows-tests test //... -- --config=ci --platforms=@euhedral_build//platforms:windows_x86_64
 
-      - name: Which ring did the runner offer (euhedral-io on Windows)
-        if: needs.changes.outputs.any == 'true' && needs.changes.outputs.euhedral_io == 'true'
-        env:
-          MSYS_NO_PATHCONV: "1" # Git Bash would rewrite the // in the labels as a path
-        run: bazel test //euhedral-io:unit_test --config=ci --platforms=@euhedral_build//platforms:windows_x86_64 --test_output=all --test_arg=win::live::the_machines_ring_is_reported --test_arg=--exact --test_arg=--nocapture
+      - name: Report Windows IoRing capabilities
+        run: bash scripts/ci/run_windows_selected.sh windows-ioring test //euhedral-io:unit_test -- --config=ci --platforms=@euhedral_build//platforms:windows_x86_64 --test_output=all --test_arg=win::live::the_machines_ring_is_reported --test_arg=--exact --test_arg=--nocapture
 
       - name: CUDA unit tests (euhedral-memory)
-        if: needs.changes.outputs.any == 'true' && needs.changes.outputs.euhedral_memory == 'true'
-        env:
-          MSYS_NO_PATHCONV: "1" # Git Bash would rewrite the // in the labels as a path
-        run: bazel test //euhedral-memory:unit_cuda_test --config=ci --platforms=@euhedral_build//platforms:windows_x86_64 --test_tag_filters=gpu --test_arg=loader::tests
+        run: bash scripts/ci/run_windows_selected.sh windows-cuda test //euhedral-memory:unit_cuda_test -- --config=ci --platforms=@euhedral_build//platforms:windows_x86_64 --test_tag_filters=gpu --test_arg=loader::tests
 
       - name: CUDA unit tests (euhedral-gpu)
-        if: needs.changes.outputs.any == 'true' && needs.changes.outputs.euhedral_gpu == 'true'
-        env:
-          MSYS_NO_PATHCONV: "1" # Git Bash would rewrite the // in the labels as a path
-        run: "bazel test //euhedral-gpu:unit_cuda_test --config=ci --platforms=@euhedral_build//platforms:windows_x86_64 --test_tag_filters=gpu --test_arg=cuda::"
+        run: "bash scripts/ci/run_windows_selected.sh windows-cuda test //euhedral-gpu:unit_cuda_test -- --config=ci --platforms=@euhedral_build//platforms:windows_x86_64 --test_tag_filters=gpu --test_arg=cuda::"
 
       - name: CUDA unit tests (euhedral-media)
-        if: needs.changes.outputs.any == 'true' && needs.changes.outputs.euhedral_media == 'true'
-        env:
-          MSYS_NO_PATHCONV: "1" # Git Bash would rewrite the // in the labels as a path
-        run: bazel test //euhedral-media:unit_cuda_test --config=ci --platforms=@euhedral_build//platforms:windows_x86_64 --test_tag_filters=gpu
+        run: bash scripts/ci/run_windows_selected.sh windows-cuda test //euhedral-media:unit_cuda_test -- --config=ci --platforms=@euhedral_build//platforms:windows_x86_64 --test_tag_filters=gpu
+
+      - name: Report Windows target results
+        if: "!cancelled() && env.WINDOWS_PICKER_PYTHON != '' && env.BAZEL_RESULTS != ''"
+        id: evidence
+        run: '"$WINDOWS_PICKER_PYTHON" -I scripts/ci/windows_wire.py'
 
       - name: Stop the Bazel server
         if: always()
         run: bazel shutdown
 
-      # Stays until the Windows VMs get the runner's cancel with an image rebuild (not done yet).
       - name: Cancel the run (gitea)
-        if: failure()
+        if: failure() && ((github.event_name != 'push' && github.event_name != 'workflow_dispatch') || github.ref != 'refs/heads/main')
         env:
           GITEA_TOKEN: ${{ github.token }}
           RUN_URL: ${{ github.server_url }}/api/v1/repos/${{ github.repository }}/actions/runs/${{ github.run_id }}
@@ -955,24 +1056,100 @@ jobs:
   # Always runs, and fails only if a job failed or was cancelled: a job skipped because no crate it covers was affected
   # counts as success. This is the one check to require on a branch.
   ci-ok:
-    needs: [changes, workflows, cargo-checks, check-repo, bazel, bazel-release, device-bazel, miri-build, miri, verus, windows-bazel]
+    needs: [changes, workflows, cargo-checks, check-repo, bazel, bazel-release, device-bazel, miri, verus, windows-bazel]
     if: always()
     runs-on: arbiter-docker
     env:
       ARBITER_ARGS: "--threads 1 --mem 1G"
       ARBITER_EST: "30"
     steps:
-      - name: Every needed job passed or was skipped
+      - name: Check job results
         env:
           RESULTS: ${{ join(needs.*.result, ' ') }}
           ANY: ${{ needs.changes.outputs.any }}
         run: |
-          echo "results: $RESULTS"
           case " $RESULTS " in
-            *" failure "*|*" cancelled "*) exit 1 ;;
+            *" failure "*|*" cancelled "*) echo "Job results: $RESULTS" >&2; exit 1 ;;
           esac
           # If `changes` passed but published nothing, no later job ran: that is not a pass.
           case "$ANY" in
             true|false) ;;
-            *) echo "changes published no result"; exit 1 ;;
+            *) echo "Check selection produced no affected-crate result" >&2; exit 1 ;;
           esac
+      - name: Report Bazel target evidence (gitea)
+        if: "!cancelled()"
+        env:
+          BAZEL_DIGESTS: ${{ needs.bazel.outputs.digests || needs.bazel-release.outputs.digests || needs.device-bazel.outputs.digests }}
+          BAZEL_EVIDENCE: ${{ needs.bazel.outputs.evidence }}
+          RELEASE_EVIDENCE: ${{ needs.bazel-release.outputs.evidence }}
+          DEVICE_EVIDENCE: ${{ needs.device-bazel.outputs.evidence }}
+          WINDOWS_EVIDENCE: ${{ needs.windows-bazel.outputs.evidence }}
+          WINDOWS_DIGESTS: ${{ needs.windows-bazel.outputs.digests }}
+          DEVICE_EXPECTED: ${{ needs.device-bazel.outputs.expected_identity }}
+          DEVICE_EXECUTED: ${{ needs.device-bazel.outputs.executed_identity }}
+        run: |
+          printf 'rustee-device-identity-v1 %s %s\n' "$DEVICE_EXPECTED" "$DEVICE_EXECUTED"
+          printf 'rustee-windows-evidence-v1 %s\n' "$WINDOWS_EVIDENCE"
+          printf 'rustee-windows-digests-v1 %s\n' "$WINDOWS_DIGESTS"
+          printf 'rustee-bazel-evidence-v1 %s,%s,%s\n' "$BAZEL_EVIDENCE" "$RELEASE_EVIDENCE" "$DEVICE_EVIDENCE"
+          printf 'rustee-bazel-digests-v1 %s\n' "$BAZEL_DIGESTS"
+
+  attest:
+    name: Attest Bazel target results (gitea)
+    needs: [changes, pick, bazel, bazel-release, device-digest, device-bazel, windows-bazel, ci-ok]
+    # The runner can cancel after reporting failure. Only protected-main evidence remains eligible.
+    if: "always() && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main' && needs.changes.result == 'success' && (needs.pick.outputs.selection != '' || needs.windows-bazel.outputs.digests != '')"
+    runs-on: arbiter-host-homelab
+    defaults:
+      run:
+        shell: /usr/bin/bash --noprofile --norc -eo pipefail {0}
+    env:
+      ARBITER_ARGS: "--threads 1 --mem 1G"
+      ARBITER_EST: "120"
+      FORGE_NO_CANCEL_ON_FAILURE: "true"
+    steps:
+      - name: Check out the commit (gitea)
+        env:
+          PATH: /usr/bin:/bin
+          FORGE_URL: ${{ github.server_url }}
+          FORGE_TOKEN: ${{ github.token }}
+          THIS_REPO: ${{ github.repository }}
+          THIS_REF: ${{ github.ref }}
+          THIS_SHA: ${{ github.sha }}
+        run: |
+          test -n "$FORGE_URL" || { echo "the server URL is unset"; exit 1; }
+          auth=$(printf 'x-access-token:%s' "$FORGE_TOKEN" | /usr/bin/base64 -w0)
+          /usr/bin/git init -q .
+          GIT_CONFIG_COUNT=2 GIT_CONFIG_KEY_0="http.$FORGE_URL/.extraHeader" GIT_CONFIG_VALUE_0="Authorization: Basic $auth" \
+            GIT_CONFIG_KEY_1=http.followRedirects GIT_CONFIG_VALUE_1=false \
+            /usr/bin/git fetch -q "$FORGE_URL/$THIS_REPO.git" "+refs/heads/*:refs/remotes/origin/*" "+$THIS_REF:refs/remotes/this/run"
+          /usr/bin/git cat-file -e "$THIS_SHA^{commit}" || { echo "the commit $THIS_SHA was not fetched"; exit 1; }
+          /usr/bin/git checkout -q --detach "$THIS_SHA"
+
+      - name: Record trusted target results (gitea)
+        env:
+          PATH: /usr/bin:/bin
+          GITHUB_API_URL: ${{ github.server_url }}/api/v1
+          DIGESTS: ${{ needs.pick.outputs.digests || '{}' }}
+          SELECTION: ${{ needs.pick.outputs.selection || '{"selected":[],"carried":{},"merged":{}}' }}
+          GROUPS: ${{ needs.pick.outputs.groups || '{}' }}
+          BAZEL_EVIDENCE: ${{ needs.bazel.outputs.evidence }}
+          RELEASE_EVIDENCE: ${{ needs.bazel-release.outputs.evidence }}
+          DEVICE_EVIDENCE: ${{ needs.device-bazel.outputs.evidence }}
+          WINDOWS_EVIDENCE: ${{ needs.windows-bazel.outputs.evidence }}
+          WINDOWS_DIGESTS: ${{ needs.windows-bazel.outputs.digests }}
+          WINDOWS_SELECTION: ${{ needs.windows-bazel.outputs.selection }}
+          VERIFIED_MERGE: ${{ needs.changes.outputs.verified_merge }}
+          DEVICE_EXPECTED: ${{ needs.device-digest.result == 'success' && needs.device-digest.outputs.identity || '' }}
+          DEVICE_EXECUTED: ${{ needs.device-bazel.outputs.executed_identity }}
+          DEVICE_SKIPPED: ${{ needs.device-bazel.result == 'skipped' && (needs.pick.outputs.device_run == 'false' || needs.changes.outputs.verified_merge == 'true') }}
+          BEFORE: ${{ github.event.before }}
+        run: |
+          if [ -z "${FORGE_CI_SECRETS:-}" ] || [ ! -r "$FORGE_CI_SECRETS/gate.token" ]; then
+            echo "No protected attestation credential is mounted"
+            exit 0
+          fi
+          ATTEST_WRITE_TOKEN=$(cat "$FORGE_CI_SECRETS/gate.token")
+          export ATTEST_WRITE_TOKEN
+          /usr/bin/python3 -I -c 'import runpy, sys; sys.path.insert(0, "scripts/ci"); runpy.run_path("scripts/ci/attest.py", run_name="__main__")' --run-id "$GITHUB_RUN_ID" --before "$BEFORE" \
+            --selection "$SELECTION" --groups "$GROUPS" --digests "$DIGESTS"

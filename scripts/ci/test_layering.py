@@ -5,12 +5,69 @@ import os
 from pathlib import Path
 import re
 import subprocess
-import sys
 import tomllib
 import unittest
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-from affected import Graph  # noqa: E402
+DEPENDENCY_TABLES = ("dependencies", "dev-dependencies", "build-dependencies", "dev_dependencies", "build_dependencies")
+
+
+def read_manifest(directory):
+    with open(os.path.join(directory, "Cargo.toml"), "rb") as f:
+        return tomllib.load(f)
+
+
+def dependency_entries(manifest):
+    """Every dependency a manifest declares: the plain tables and those under `[target.<cfg>]`."""
+    for scope in (manifest, *manifest.get("target", {}).values()):
+        for table in DEPENDENCY_TABLES:
+            yield from scope.get(table, {}).values()
+
+
+class Graph:
+    """Direct dependency relationships between workspace members."""
+
+    def __init__(self, dirs, deps):
+        self.dirs = dirs
+        self.deps = deps  # name -> set of workspace crates it depends on
+
+    @classmethod
+    def load(cls, root):
+        """The graph of the workspace whose Cargo.toml is in `root`, read from the manifests. A form it does not read
+        (a member glob, `workspace.dependencies`, a dependency inherited with `workspace = true`) raises ValueError."""
+        root = os.path.realpath(root)
+        manifest = read_manifest(root)
+        workspace = manifest.get("workspace", {})
+        members = workspace.get("members", [])
+        if "package" in manifest or "dependencies" in workspace or not members:
+            raise ValueError("Cargo.toml: expected a virtual workspace with explicit members and no workspace.dependencies")
+        by_dir, manifests = {}, {}
+        for member in members:
+            if re.search(r"[*?\[\{]", member):
+                raise ValueError(f"Cargo.toml: the member {member!r} is a glob")
+            path = os.path.normpath(member).replace(os.sep, "/")
+            manifests[path] = read_manifest(os.path.join(root, path))
+            by_dir[path] = manifests[path]["package"]["name"]
+        deps = {name: set() for name in by_dir.values()}
+        for path, member in manifests.items():
+            for dep in dependency_entries(member):
+                if not isinstance(dep, dict):
+                    continue
+                if dep.get("workspace"):
+                    raise ValueError(f"{path}/Cargo.toml: a dependency inherited with `workspace = true`")
+                if "path" in dep:
+                    target = by_dir.get(os.path.normpath(os.path.join(path, dep["path"])).replace(os.sep, "/"))
+                    if target is not None and target != by_dir[path]:
+                        deps[by_dir[path]].add(target)
+        return cls({name: path for path, name in by_dir.items()}, deps)
+
+    def crate_of(self, path):
+        """The crate whose directory holds `path`, the longest directory winning."""
+        best = None
+        for name, d in self.dirs.items():
+            if d not in ("", ".") and path.startswith(d + "/"):
+                if best is None or len(d) > len(self.dirs[best]):
+                    best = name
+        return best
 
 
 def undeclared_names(graph, owner):

@@ -28,8 +28,8 @@ where the toolchain is pinned, what runs under Bazel and what stays on Cargo, an
 Cargo runs. It ends with the build steps and the changes it proposes to the contracts.
 
 Bazel is the primary CI driver for builds, Clippy (Linux and Windows), unit/integration/doc tests, release stress tests,
-and GPU device tests. Cargo stays only for checks that `rules_rust` / `bazel-gen` do not cover: `cargo fmt`, `cargo doc`,
-the Android target compile check, `loom`, and Miri shards.
+GPU device tests, and Miri shards. The Cargo checks run `cargo fmt`, `cargo doc`, the Android target
+compile check, and `loom`.
 
 ## Facts the design rests on
 
@@ -45,9 +45,7 @@ These were read from the workspace at the time of writing, and checked with a pr
 - `cargo test --workspace` runs 2307 tests: unit, integration, the unit tests of the benchmark binaries, and the
   doctests (the READMEs are doctests).
 - Tests use `CARGO_TARGET_TMPDIR` or their binary directory for scratch files.
-- Miri's nightly is selected with `RUSTUP_TOOLCHAIN` (`scripts/ci/miri-toolchain`), which outranks a
-  `rust-toolchain.toml`. The GitHub workspace job sets the version with `rustup default`, which a `rust-toolchain.toml`
-  overrides (with the same version, so nothing changes).
+- Miri uses a separate pinned nightly and sysroot in its Bazel targets.
 
 ## The prototype
 
@@ -143,8 +141,7 @@ test (the shared generator gives an integration test its package's binaries). It
     `benches/`, `build.rs`), gathered at the root, plus `Cargo.lock`, `cargo-bazel-lock.json` and `bazel_gen.toml`.
     Without them in `data` the sandbox has no copy to read.
   - It runs under Bazel only: there is no generator crate in the Cargo workspace any more, so `cargo test` does not run
-    it. The `bazel` CI job runs whenever any crate is affected (`scripts/ci/affected.py`; a root build file affects
-    all), which covers every change that can make a BUILD file stale.
+    it. The Linux Bazel job runs the generated-build check even when every individual target has a reusable pass.
   - The runfiles copy holds only the files the BUILD files gather, so it cannot see a BUILD file added by hand outside
     them (the old test, under Bazel, could not either; under Cargo it walked the real tree). The `bazel` CI job's step
     "The BUILD files are generated" runs `bazel run //:gazelle -- -mode=diff`, which walks the real tree and fails
@@ -268,17 +265,15 @@ included).
 - A check fails when any of `rust-toolchain.toml`, `mise.toml` and the two `MODULE.bazel` lines differ. It is a test of
   the generator crate, so it runs in `bazel test //...` and in `cargo test`. Until the Bazel files exist, it compares
   the first two.
-- **Miri** keeps its dated nightly in `scripts/ci/miri-toolchain`. The Miri jobs select it with `RUSTUP_TOOLCHAIN`,
-  which outranks `rust-toolchain.toml`, so they are unchanged.
+- **Miri** selects the dated nightly in `scripts/ci/miri-toolchain` through a Bazel transition. The
+  toolchain and the cached sysroot are inputs to the Miri tests.
 - **rust-analyzer** reads `Cargo.toml` and `rust-toolchain.toml` through Cargo, as phase 3 decided. There is no
   `rust-project.json`.
 
 Rejected:
 
 - **Documenting an exception to C10:** keeping `mise.toml` as the only source would make RustEE the one Rust repository
-  whose IDE toolchain and CI toolchain come from different files, and it gains nothing. The file costs one line in each
-  of the two workflows' "root build file" lists. `scripts/ci/affected.py` already treats `rust-toolchain.toml` as a
-  root build file, so CI needs no change to see it.
+  whose IDE toolchain and CI toolchain come from different files. The pinned toolchain is already a CI input.
 
 ### What runs where
 
@@ -295,8 +290,27 @@ Rejected:
 | rustdoc | none | `RUSTDOCFLAGS="-D warnings" cargo doc --no-deps` | `bazel-gen` does not emit `rust_doc` targets |
 | Android target check (`euhedral-net`) | none | `cargo check --target aarch64-linux-android -p euhedral-net --no-default-features --features http2` | no Android platform triple or http2-only world in Bazel |
 | loom | none | `RUSTFLAGS=--cfg loom cargo test --release --lib` | `bazel-gen` intentionally skips `cfg(loom)` |
-| Miri | none | `cargo miri` shards | rules_rust has no Miri support; nightly toolchain |
+| Miri | Explicit `@miri//` test targets | Dedicated pinned nightly and cached sysroot | One target per shard and seed range |
 | Windows | `bazel build` (`--config=clippy`) and `bazel test //... --config=ci` on `windows_x86_64` | none | native MSVC Clippy, tests, and `euhedral-io` ring probe |
+
+#### Gitea check selection
+
+The picker compares configured Bazel actions and their execution inputs with prior trusted passes. Missing evidence
+leaves checks eligible to run, and manual dispatch runs the full suite. The vendored module, lockfiles, generated BUILD
+files, GPU tags, and proof workspace retain their own validations. Matching Miri and Verus rows are removed before the
+runner allocates workers.
+
+A pull request against a base without the trusted picker runs its full checks. A protected-main manual dispatch runs
+all checks and can seed later runs from keyed outcomes it observes. The publisher rechecks the first-parent status
+history before carrying a Windows pass. A merge can inherit prior PR evidence only when the tree and trusted CI
+inputs match.
+
+Device analysis uses the GPU runner and includes the card, driver, and runtime libraries. A scheduled device worker
+runs the full device selection when its runtime identity is unavailable or differs from analysis. Windows computes
+ordinary test and Clippy digests in the executing VM. The runner supplies `FORGE_WINDOWS_IMAGE` in the form
+`sha256:<64 lowercase hexadecimal digits>`. Missing Windows identity or history runs the full Windows suite. The
+explicit CUDA unit tests and IoRing capability probe run whenever the Windows job is scheduled.
+
 
 - **GPU (C7):** the generator tags `gpu` and `external` every test whose resolved features include
   `euhedral-memory/cuda`, the feature that loads the driver (step 4). It decides this per test, from the features
@@ -326,8 +340,8 @@ Rejected:
       The unit tests under `src/cuda` have no silent skip.
     - `test:gpu --test_env=EUHEDRAL_DEVICE_REQUIRED=1` makes both `skip` helpers panic instead, so the test fails
       where it skipped. `skip_hardware` stays a listed, non-failing skip. Every `tests/cuda*.rs` target is generated by
-      `bazel-gen`, so CI's `device-bazel` job (`arbiter-gpu-bazel`) runs `bazel test --config=ci --config=gpu` directly with
-      no external log-scraping script.
+      `bazel-gen`, so CI's `device-bazel` job (`arbiter-gpu-bazel`) runs the selected targets through
+      `bazel test --config=ci --config=gpu`. Bazel's build events identify the targets that actually ran.
   - Whether the Linux sandbox exposes `/dev/nvidia*` is checked first. The fallback is adding `no-sandbox` to those
     targets' tags.
 - **No CUDA repository rule:** nothing in RustEE compiles or links against the toolkit, so the build stays hermetic and
@@ -409,8 +423,7 @@ merges before it.
 
 1. **Toolchain pins.** The workspace test `tests/toolchain_pin.rs` compares `rust-toolchain.toml`, `mise.toml` and both toolchain declarations in `MODULE.bazel`.
 
-   `affected.py` already counts the toolchain file as a root build file. *Done:* the gate is green, the pin test fails
-   on a mismatched pin, and the gate runs nothing else new. *Parallel with 2a and 2b.*
+   The gate fails when the pins disagree.
 2. **(a) Tests write scratch files under `TEST_TMPDIR` when it is set.** The six sites:
    - `euhedral-io`: `src/uring.rs`, `tests/unit/win/live.rs`, `tests/key_frame.rs`, `tests/io_owned.rs`;
    - `euhedral-gpu`: `src/module_cache.rs`, `tests/cuda.rs`.
@@ -436,14 +449,9 @@ merges before it.
    - In `.gitignore`: `/bazel-*` and `user.bazelrc`.
    - `.gitattributes` (LF for the Bazel files, `Cargo.toml` and `Cargo.lock`), `MODULE.bazel.lock` and `cargo-bazel-lock.json`. The pin test
      is extended to `MODULE.bazel`, and its failure message names `bazel mod deps`.
-   - `scripts/ci/affected.py` and its tests: the root Bazel files (`MODULE.bazel`, `MODULE.bazel.lock`, `.bazelrc`,
-     `.bazelversion`, `.bazelignore`, the root `BUILD.bazel`) affect everything (the full Cargo run and every Miri
-     shard). A crate's `BUILD.bazel` affects that crate. Any member's `Cargo.toml`, and any change under a member's
-     `src/`, `tests/`, `examples/` or `benches/` or to its `build.rs`, affected the generator crate (its stale test under Cargo); with the shared generator the stale test is a Bazel test
-     of the root, so the rule is gone and the Bazel job runs for any affected crate (see the stale check).
+   - The Linux Bazel job checks dependency locks and generated BUILD files independently of target reuse.
 
-   *Done:* `bazel query @crates//...` resolves, forge's `check-repo.sh .` passes C1 to C4, and the affected-file tests
-   cover the new files. *After 1.*
+   *Done:* `bazel query @crates//...` resolves, forge's `check-repo.sh .` passes C1 to C4, and the gate covers the new files. *After 1.*
 4. **The generator, the BUILD files and the stale check.** Add:
    - the generator (now the shared one, `bazel_gen.toml`), `//:gazelle`, the stale test with its lock check, and the generated
      `BUILD.bazel` of every crate in the three worlds. Every test whose resolved features include
@@ -644,3 +652,33 @@ The build task says RustEE has eleven crates and `build.rs` scripts. It has ten 
 no build script. The CUDA task's "local-toolkit repository rule" has nothing to compile against: there is no
 `build.rs`, no `#[link]`, and the NVRTC kernels have no `#include`. That plan and C10's exception are dropped. Its done
 condition becomes "the cuda world builds under Bazel and its `gpu` tests pass under `system-run --gpu` with no skip".
+
+
+## Miri shards
+
+Run a named shard explicitly on Linux x86-64. List its exact Bazel label with
+`bazel query 'labels(tests, @miri//:all_shards)'`. For example, the CPU sets canary runs with
+`bazel test @miri//:hardware_utils_cpu_sets_seeds_0_1 --config=ci --test_tag_filters=miri`.
+The shard tests carry the `manual` and `miri` tags so ordinary wildcard test runs omit them.
+
+`scripts/ci/miri-shards.json` defines the test selections and seed counts. CI uses the default
+branch's selector on pull requests. The selector expands affected shards into jobs that each run
+a seed range. A changed or removed shard also runs with the base definition when the selector
+includes that row. The historical target receives the selected commands and seed range as test
+arguments, so a changed definition has a distinct Bazel cache key.
+
+Each test declares its sources, dependencies, toolchain, and sysroot. Bazel caches the sysroot
+action and test results using their declared inputs. When a test result misses the cache, the
+shard compiles its selected tests with Cargo in its own scratch directory. That scratch directory
+does not travel between jobs, so separate seed ranges can compile the same selection again.
+
+Gitea uses its CI Bazel store. GitHub restores the Bazel disk cache warmed by the default
+branch, which builds the shard targets and sysroot without executing the tests. The warmup
+therefore prepares Bazel build outputs and does not precompile the Cargo test binaries in the
+shard scratch directory. Gitea grants each shard at least 4 GiB for cold setup and honors larger
+memory requests from its definition.
+
+Gitea pull requests read the protected Bazel cache. The first pull request for a new
+nightly or sysroot rule builds on a cold cache until main publishes the sysroot.
+The Gitea `miri-cache-warm` workflow builds only the sysroot on main when those
+inputs or the warmer change. Run it manually on main after cache eviction.

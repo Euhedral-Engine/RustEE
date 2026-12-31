@@ -451,7 +451,11 @@ runs the probes and Objective audit. Ingest edits leave both lower
 actions reusable. The actions use
 fresh target directories, offline vendored sources, the pinned Verus
 bundle and a digest of the Rust toolchain. Gitea pull requests can read
-the protected cache. Main builds publish results for later pull requests.
+the protected cache. Proof jobs that run on main publish results for later
+pull requests. When CI reuses successful pull request checks for a verified
+merge push, it skips the proof jobs and adds no protected cache entries.
+A later pull request may have to build proof actions whose keys are missing
+from the protected cache.
 
 `scripts/verus/objective_audit.py` checks that every vstd and workspace type that can hold a permission or a view is
 classified in `scripts/verus/objective-audit.txt`, and that no crate but `euhedral-weak-memory` writes an `Objective`
