@@ -49,7 +49,7 @@ FRAME_BATCH = "src/frames/batch.rs"
 FRAME_CLIENTS = {
     PROOF_CLIENTS + "frames/header_proof.rs": "header_proof",
     PROOF_CLIENTS + "frames/ownership_proofs.rs": "frame_ownership_client",
-    PROOF_CLIENTS + "frames/pipeline_proof.rs": "pipeline_proof",
+    PROOF_CLIENTS + "frames/defaults_proof.rs": "frame_defaults",
 }
 FRAME_MODULES = {
     FRAME_BATCH: "frame_batch",

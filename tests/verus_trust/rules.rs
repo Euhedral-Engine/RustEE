@@ -1366,6 +1366,13 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
         problems.extend(required_effects(
             tokens,
             &[
+                ("success", "Ok(())"),
+                ("dispatch_owner", "dispatch(owner)"),
+                (
+                    "dispatch_with_discarded_error",
+                    "let _ = error; dispatch_owner(frame, recycle)",
+                ),
+                ("discard", "let _ = value;"),
                 ("cast_pointer", "pointer as *mut U"),
                 (
                     "transfer_pointer",

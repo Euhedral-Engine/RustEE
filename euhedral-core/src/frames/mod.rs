@@ -557,13 +557,12 @@ pub trait Frame: Any + Send + Sized {
         reason = "EXECUTOR-LIFECYCLE: default Frame::do_finally_with_error delegates to Frame::recycle"
     )]
     fn do_finally_with_error(frame: TypedFrame<Self>, error: FrameError) {
-        let _ = error;
-        ownership::dispatch_owner(frame, Self::recycle);
+        ownership::dispatch_with_discarded_error(frame, error, Self::recycle);
     }
 
     /// Returns the frame to its pool. The default, for frames without one, drops it.
     fn recycle(frame: TypedFrame<Self>) {
-        let _ = frame;
+        ownership::discard(frame);
     }
 }
 

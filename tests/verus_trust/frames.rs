@@ -29,7 +29,7 @@ const OWNER_ITEMS: &[(&str, &str)] = &[
     ),
     (
         "pub trait Frame: Any + Send + Sized {",
-        "26962e71a1c9aa68b8063621d0af5375f82b4d484260df3ae952429d12c8ef86",
+        "93b0a49c5004b7706e244f68b4d5786cd3671a9f928ba19c6842777307714df7",
     ),
     (
         "struct FrameVTable {",
@@ -445,6 +445,43 @@ fn native_frame_bindings_reject_missing_or_redirected_calls() {
             "pub fn into_box(self) -> FrameBox {",
             "pub fn replaced_box(self) -> FrameBox {",
         ),
+        (
+            "mod.rs",
+            "ownership::success()",
+            "Err(FrameError::Cancelled)",
+        ),
+        (
+            "mod.rs",
+            "ownership::success()",
+            "*_header = FrameHeader::new(0); ownership::success()",
+        ),
+        (
+            "mod.rs",
+            "ownership::success()",
+            "*self = unsafe { std::mem::zeroed() }; ownership::success()",
+        ),
+        (
+            "mod.rs",
+            "ownership::dispatch_with_discarded_error(frame, error, Self::recycle);",
+            "ownership::dispatch_with_discarded_error(frame, error, Self::do_finally);",
+        ),
+        (
+            "mod.rs",
+            "ownership::dispatch_owner(frame, Self::recycle);",
+            "ownership::dispatch_owner(frame, Self::do_finally);",
+        ),
+        (
+            "mod.rs",
+            "ownership::discard(frame);",
+            "std::mem::forget(frame);",
+        ),
+        ("ownership.rs", "    dispatch(owner)", "    panic!()"),
+        (
+            "ownership.rs",
+            "    let _ = value;",
+            "    core::mem::forget(value);",
+        ),
+        ("ownership.rs", "    let _ = error;", "    drop(error);"),
         ("array.rs", "execute_all(self.frames.iter_mut())", "Ok(())"),
         (
             "collection.rs",
@@ -485,7 +522,13 @@ fn native_frame_bindings_reject_missing_or_redirected_calls() {
         assert!(target.text.contains(before), "{path}: {before}");
         let altered = target.text.replace(before, after);
         let saved = std::mem::replace(&mut target.text, altered);
-        assert!(!problems(&sources).is_empty(), "{path}: {before}");
+        let issues = if file == "ownership.rs" {
+            let altered = sources.iter().find(|source| source.path == path).unwrap();
+            !super::rules::cleanup_effect_problems(&path, &tokens(&altered.text)).is_empty()
+        } else {
+            !problems(&sources).is_empty()
+        };
+        assert!(issues, "{path}: {before}");
         sources
             .iter_mut()
             .find(|source| source.path == path)

@@ -2,8 +2,7 @@
 
 use super::box_owner::BoxOwner;
 use super::frame_ownership::{
-    CANCELLED_ADDRESS, Terminal, cast_pointer, decode_error, decode_result, drop_failure,
-    select_owner,
+    CANCELLED_ADDRESS, cast_pointer, decode_error, decode_result, drop_failure, select_owner,
 };
 use vstd::prelude::*;
 use vstd::raw_ptr::ptr_ref;
@@ -121,7 +120,7 @@ pub(super) fn discard_result<T>(pointer: *mut T) -> (effect: Option<*mut T>)
     requires vstd::layout::size_of::<F>() != vstd::layout::size_of::<Rejected>(),
     ensures *out == *original,
 )]
-pub(super) fn exercise_terminal<F, Rejected>(original: Box<F>) -> Box<F> {
+pub(super) fn box_round_trip<F, Rejected>(original: Box<F>) -> Box<F> {
     proof_decl! { let tracked exposed; }
     let pointer = {
         proof_with! { => Tracked(exposed) }
@@ -185,64 +184,7 @@ pub(super) fn exercise_failure<F>(original: Box<F>, dispose: bool) -> Result<Box
 }
 
 #[verus_verify]
-#[verus_spec(out => ensures *out.0 == *original, out.1 == terminal)]
-pub(super) fn receive_finalization<F>(original: Box<F>, terminal: Terminal) -> (Box<F>, Terminal) {
-    proof_decl! { let tracked exposed; }
-    let pointer = {
-        proof_with! { => Tracked(exposed) }
-        super::box_owner::into_raw(original)
-    };
-    proof_decl! { let tracked received; }
-    let (pointer, operation) = {
-        proof_with! { Tracked(exposed) => Tracked(received) }
-        super::frame_ownership::finish_frame::<F, _>(pointer, terminal)
-    };
-    // SAFETY: This recipient owns the allocation passed in the terminal handoff.
-    let owner = unsafe {
-        proof_with! { Tracked(received) }
-        super::box_owner::from_raw(pointer)
-    };
-    (owner, operation)
-}
-
-#[verus_verify]
-#[verus_spec(out => ensures *out.0 == *original, out.1 == error)]
-pub(super) fn receive_error_finalization<F, E>(original: Box<F>, error: E) -> (Box<F>, E) {
-    proof_decl! { let tracked exposed; }
-    let pointer = {
-        proof_with! { => Tracked(exposed) }
-        super::box_owner::into_raw(original)
-    };
-    proof_decl! { let tracked received; }
-    let (pointer, error) = {
-        proof_with! { Tracked(exposed) => Tracked(received) }
-        super::frame_ownership::finish_frame_with_error::<F, _, _>(pointer, error)
-    };
-    // SAFETY: This recipient owns the allocation passed in the error handoff.
-    let owner = unsafe {
-        proof_with! { Tracked(received) }
-        super::box_owner::from_raw(pointer)
-    };
-    (owner, error)
-}
-
-#[verus_verify]
 #[verus_spec(out => ensures *out == *original)]
 pub(super) fn refuse_u8_from_u16(original: Box<u16>) -> Box<u16> {
-    exercise_terminal::<u16, u8>(original)
-}
-
-#[verus_verify]
-#[verus_spec(out =>
-    ensures *out.0.0 == *finished, out.0.1 == Terminal::Finally,
-        *out.1.0 == *recycled, out.1.1 == Terminal::Recycle,
-)]
-pub(super) fn receive_normal_and_recycle<F, R>(
-    finished: Box<F>,
-    recycled: Box<R>,
-) -> ((Box<F>, Terminal), (Box<R>, Terminal)) {
-    (
-        receive_finalization(finished, Terminal::Finally),
-        receive_finalization(recycled, Terminal::Recycle),
-    )
+    box_round_trip::<u16, u8>(original)
 }

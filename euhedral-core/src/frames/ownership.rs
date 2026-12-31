@@ -61,10 +61,28 @@ pub(super) fn dispatch_owner<T, R>(
 }
 
 #[inline]
+pub(super) fn dispatch_with_discarded_error<T, E, R>(
+    frame: T,
+    error: E,
+    recycle: impl FnOnce(T) -> R,
+) -> (out: R)
+    requires recycle.requires((frame,)),
+    ensures recycle.ensures((frame,), out),
+{
+    let _ = error;
+    dispatch_owner(frame, recycle)
+}
+
+#[inline]
 pub(super) fn success<E>() -> (out: Result<(), E>)
     ensures out == Ok(()),
 {
     Ok(())
+}
+
+#[inline]
+pub(super) fn discard<T>(value: T) {
+    let _ = value;
 }
 
 #[inline(always)]
