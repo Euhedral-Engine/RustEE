@@ -992,34 +992,10 @@ jobs:
         id: digest
         env:
           WINDOWS_HISTORY: ${{ needs.pick.outputs.windows_history }}
-        run: |
-          if [[ ! ${FORGE_WINDOWS_IMAGE:-} =~ ^sha256:[0-9a-f]{64}$ ]]; then
-            echo "Windows image fingerprint unavailable. Running all Windows targets."
-            exit 0
-          fi
-          interpreter=$(mise exec python@3.12.12 -- python -I -c 'import sys; print(sys.executable)' | tr -d '\r') || exit 0
-          test -n "$interpreter" || exit 0
-          interpreter=$(cygpath -u "$interpreter") || exit 0
-          test -x "$interpreter" || exit 0
-          results=$(mktemp)
-          echo "WINDOWS_PICKER_PYTHON=$interpreter" >> "$GITHUB_ENV"
-          echo "BAZEL_RESULTS=$(cygpath -w "$results")" >> "$GITHUB_ENV"
-          "$interpreter" -I scripts/ci/windows_picker.py || echo "Running all Windows targets after analysis failed."
+        run: bash scripts/ci/analyze_windows.sh
 
       - name: Run Clippy on Windows
-        run: |
-          root_targets=()
-          for manifest in euhedral-*/Cargo.toml; do
-            crate=${manifest%/Cargo.toml}
-            if [ -f "$crate/clippy.toml" ]; then
-              bash scripts/ci/run_windows_selected.sh windows-clippy build "//$crate:all" -- --config=ci --config=clippy --platforms=@euhedral_build//platforms:windows_x86_64 "--@rules_rust//rust/settings:clippy.toml=//$crate:clippy.toml"
-            else
-              root_targets+=("//$crate:all")
-            fi
-          done
-          if [ "${#root_targets[@]}" -gt 0 ]; then
-            bash scripts/ci/run_windows_selected.sh windows-clippy build "${root_targets[@]}" -- --config=ci --config=clippy --platforms=@euhedral_build//platforms:windows_x86_64 "--@rules_rust//rust/settings:clippy.toml=//:clippy.toml"
-          fi
+        run: bash scripts/ci/windows_clippy.sh all
 
       - name: Run Bazel tests on Windows
         run: bash scripts/ci/run_windows_selected.sh windows-tests test //... -- --config=ci --platforms=@euhedral_build//platforms:windows_x86_64
@@ -1043,7 +1019,13 @@ jobs:
 
       - name: Stop the Bazel server
         if: always()
-        run: bazel shutdown
+        run: |
+          bazel --output_base=C:/l shutdown &
+          secondary=$!
+          status=0
+          bazel shutdown || status=$?
+          wait "$secondary" || status=$?
+          exit "$status"
 
       - name: Cancel the run (gitea)
         if: failure() && ((github.event_name != 'push' && github.event_name != 'workflow_dispatch') || github.ref != 'refs/heads/main')

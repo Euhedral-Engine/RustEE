@@ -56,8 +56,8 @@ def targets_to_run(
     return list(dict.fromkeys(selected))
 
 
-def discover(expression):
-    result = subprocess.run(["bazel", "query", expression], check=True, capture_output=True, text=True)
+def discover(expression, startup=()):
+    result = subprocess.run(["bazel", *startup, "query", expression], check=True, capture_output=True, text=True)
     return result.stdout.splitlines()
 
 
@@ -91,8 +91,8 @@ def target_results(events, step, kind):
     return results
 
 
-def run(step, kind, selected, flags):
-    command = ["bazel", kind, *selected, *flags]
+def run(step, kind, selected, flags, startup=()):
+    command = ["bazel", *startup, kind, *selected, *flags]
     output = os.environ.get("BAZEL_RESULTS")
     if not output:
         return subprocess.call(command)
@@ -124,18 +124,20 @@ def selection_input(step):
 
 
 def main():
-    step, kind, *arguments = sys.argv[1:]
+    arguments = sys.argv[1:]
+    startup = [arguments.pop(0)] if arguments[0].startswith("--output_base=") else []
+    step, kind, *arguments = arguments
     separator = arguments.index("--")
     targets = arguments[:separator]
     flags = arguments[separator + 1:]
     carried = carried_keys(selection_input(step))
-    selected = targets_to_run(step, kind, targets, carried, discover)
+    selected = targets_to_run(step, kind, targets, carried, lambda expression: discover(expression, startup))
     if not selected:
         print(f"Reused passes for all {step} targets")
         return 0
     if selected != targets and any(not LABEL.fullmatch(target) or target.endswith(":all") for target in targets):
         flags = [*flags, "--skip_incompatible_explicit_targets"]
-    return run(step, kind, selected, flags)
+    return run(step, kind, selected, flags, startup)
 
 
 if __name__ == "__main__":

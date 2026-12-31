@@ -574,24 +574,7 @@ jobs:
           MSYS_NO_PATHCONV: "1" # Git Bash would rewrite the // in the labels as a path
           CRATES: ${{ needs.changes.outputs.crates }}
           LINT_CRATES: ${{ needs.changes.outputs.lint_crates }}
-        run: |
-          seen=" "
-          root_targets=()
-          for crate in $CRATES $LINT_CRATES; do
-            case "$seen" in
-              *" $crate "*) continue ;;
-            esac
-            seen="$seen$crate "
-            if [ -f "$crate/clippy.toml" ]; then
-              bazel build "//$crate:all" --config=ci --config=clippy --platforms=@euhedral_build//platforms:windows_x86_64 "--@rules_rust//rust/settings:clippy.toml=//$crate:clippy.toml"
-            else
-              root_targets+=("//$crate:all")
-            fi
-          done
-          test "$seen" != " " || { echo "no crate selected for clippy"; exit 1; }
-          if [ "${#root_targets[@]}" -gt 0 ]; then
-            bazel build "${root_targets[@]}" --config=ci --config=clippy --platforms=@euhedral_build//platforms:windows_x86_64 "--@rules_rust//rust/settings:clippy.toml=//:clippy.toml"
-          fi
+        run: bash scripts/ci/windows_clippy.sh changed
 
       - name: Run Bazel tests on Windows
         if: needs.changes.outputs.any == 'true'
@@ -625,7 +608,13 @@ jobs:
 
       - name: Stop the Bazel server
         if: always()
-        run: bazel shutdown
+        run: |
+          bazel --output_base=C:/l shutdown &
+          secondary=$!
+          status=0
+          bazel shutdown || status=$?
+          wait "$secondary" || status=$?
+          exit "$status"
 
       - name: Cancel the run (github)
         if: failure()

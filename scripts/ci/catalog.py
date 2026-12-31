@@ -41,7 +41,10 @@ def inventory(workspace, query, *, windows_only=False):
         if windows_only and not step.startswith("windows-"):
             return
         if windows_only:
-            details["harness"] = (TARGET_WRAPPER, "scripts/ci/windows_picker.py", "scripts/ci/run_windows_selected.sh")
+            runner = "windows_clippy.sh" if step == "windows-clippy" else "run_windows_selected.sh"
+            details["harness"] = (
+                TARGET_WRAPPER, "scripts/ci/windows_picker.py", "scripts/ci/analyze_windows.sh", f"scripts/ci/{runner}",
+            )
         elif step.startswith(("linux-", "release-")):
             details["harness"] = (TARGET_WRAPPER,)
         elif step == "device":
