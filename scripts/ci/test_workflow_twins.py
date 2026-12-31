@@ -269,7 +269,8 @@ class Twins(unittest.TestCase):
             self.assertEqual(chosen["env"]["DEFAULT_BRANCH"], "${{ github.event.repository.default_branch }}")
             self.assertIn('git show "$base:scripts/ci/select_checks.py"', chosen["run"])
             self.assertIn('git show "$base:scripts/ci/affected.py"', chosen["run"])
-            self.assertIn('--root "$PWD" --base "$base" --merge-base', chosen["run"])
+            self.assertIn('git show "$base:scripts/ci/miri-shards.json"', chosen["run"])
+            self.assertIn('legacy["outputs"](graph, set(graph.dirs), True, "selector migration", selection)', chosen["run"])
             self.assertIn('--base "$BEFORE"', chosen["run"])
             self.assertNotIn("git diff", chosen["run"])
         self.assertIn('git show "refs/remotes/origin/$DEFAULT_BRANCH:scripts/ci/pick_workflow.py"',
