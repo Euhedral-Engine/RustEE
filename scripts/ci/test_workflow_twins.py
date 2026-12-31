@@ -359,7 +359,7 @@ class Gitea(unittest.TestCase):
                 continue
             last = body["steps"][-1]
             self.assertEqual(last["name"], CANCEL_STEP[0], job)
-            self.assertEqual(last.get("if"), "failure() && (github.event_name != 'push' || github.ref != 'refs/heads/main')", job)
+            self.assertEqual(last.get("if"), "failure() && ((github.event_name != 'push' && github.event_name != 'workflow_dispatch') || github.ref != 'refs/heads/main')", job)
             self.assertEqual(last["env"]["GITEA_TOKEN"], "${{ github.token }}", job)
             self.assertEqual(last["env"]["RUN_URL"], url, job)
             self.assertRegex(last["run"], r'curl -fsS --max-time 30 -X POST -H "Authorization: token \$GITEA_TOKEN" "\$RUN_URL/cancel"\s*$', job)
@@ -469,6 +469,8 @@ class Gitea(unittest.TestCase):
         self.assertEqual(set(ok["needs"]), set(GITEA["jobs"]) - {"ci-ok", "digest", "device-digest", "pick", "attest"})
 
     def test_ci_ok_fails_on_failure_or_cancelled_only(self):
+        self.assertEqual(GITEA["jobs"]["ci-ok"]["env"]["FORGE_NO_CANCEL_ON_FAILURE"], "true")
+        self.assertIn("ci-ok", GITEA["jobs"]["attest"]["needs"])
         step = steps(GITEA, "ci-ok")[0]
         self.assertEqual(step["env"]["RESULTS"], "${{ join(needs.*.result, ' ') }}")
         self.assertIn('*" failure "*|*" cancelled "*) echo "Job results: $RESULTS" >&2; exit 1', step["run"])

@@ -85,12 +85,28 @@ def exact_tree_windows(proof):
     return groups, digests, dict.fromkeys(digests, head)
 
 
+def first_parent(sha):
+    shas = run_git("rev-list", "--first-parent", "--max-count=50", sha).splitlines()
+    if not shas or shas[0] != sha or any(not SHA.fullmatch(ancestor) for ancestor in shas):
+        raise ValueError("Unverified first-parent ancestry")
+    return shas
+
+
 def verify_windows_carries(api, sha, carried, digests):
     if not carried:
         return {}
-    shas = run_git("rev-list", "--first-parent", "--max-count=50", sha).splitlines()
-    current, _ = match_history({name: digests[name] for name in carried}, shas, api)
+    current, _ = match_history({name: digests[name] for name in carried}, first_parent(sha), api)
     return {name: base for name, base in carried.items() if current.get(name) == base}
+
+
+def verify_merge_history(api, before, merged, digests):
+    if not merged:
+        return {}
+    try:
+        _, blocked = match_history({name: digests[name] for name in merged}, first_parent(before), api)
+    except (Doubt, OSError, subprocess.CalledProcessError, ValueError, KeyError, TypeError):
+        return {}
+    return {name: source for name, source in merged.items() if name not in blocked}
 
 
 def eligible_device_evidence(jobs, expected, executed, explicitly_skipped):
@@ -135,6 +151,7 @@ def prepare_records(api, args, jobs, env):
             groups.update(inherited_groups)
             digests.update(inherited_digests)
             selection["merged"].update(inherited)
+        selection["merged"] = verify_merge_history(api, args.before, selection["merged"], digests)
     else:
         selection["merged"] = {}
 

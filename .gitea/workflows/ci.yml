@@ -1047,7 +1047,7 @@ jobs:
         run: bazel shutdown
 
       - name: Cancel the run (gitea)
-        if: failure() && (github.event_name != 'push' || github.ref != 'refs/heads/main')
+        if: failure() && ((github.event_name != 'push' && github.event_name != 'workflow_dispatch') || github.ref != 'refs/heads/main')
         env:
           GITEA_TOKEN: ${{ github.token }}
           RUN_URL: ${{ github.server_url }}/api/v1/repos/${{ github.repository }}/actions/runs/${{ github.run_id }}
@@ -1063,6 +1063,8 @@ jobs:
     env:
       ARBITER_ARGS: "--threads 1 --mem 1G"
       ARBITER_EST: "30"
+      # The required check still fails. The protected attester runs after completed jobs report results.
+      FORGE_NO_CANCEL_ON_FAILURE: "true"
     steps:
       - name: Check job results
         env:

@@ -429,10 +429,25 @@ class ProtectedNativeTests(unittest.TestCase):
         jobs["Windows Bazel checks"]["conclusion"] = "cancelled"
         self.assertEqual(list(prepare_records(api, args, jobs, env)), [])
 
+    def test_protected_manual_dispatch_publishes_an_observed_keyed_windows_failure(self):
+        args = self.args(event="workflow_dispatch")
+        api = History({HEAD: []})
+        jobs = {"Windows Bazel checks": job("failure") | {
+            "steps": [{"name": self.WIN_STEP, "conclusion": "failure"}],
+        }}
+        env = {
+            "WINDOWS_DIGESTS": pack_windows({self.WIN: KEY}),
+            "WINDOWS_SELECTION": pack_windows({"selected": [self.WIN], "carried": {}}),
+            "WINDOWS_EVIDENCE": pack_windows(f"{self.WIN} failure"),
+        }
+        self.assertEqual(list(prepare_records(api, args, jobs, env)), [(self.WIN, "failure", f"key {KEY}")])
+
     def test_windows_merge_seeding_requires_verified_merge_and_exact_observed_evidence(self):
         args = self.args()
-        api = History({HEAD: []})
-        with patch("attest.clean_merge", return_value=(BASE, {self.WIN: KEY})) as proof:
+        api = History({HEAD: [], BASE: []})
+        with patch("attest.clean_merge", return_value=(BASE, {self.WIN: KEY})) as proof, patch(
+            "attest.run_git", return_value=f"{BASE}\n",
+        ):
             self.assertEqual(list(prepare_records(api, args, {}, {})), [])
             proof.assert_not_called()
             self.assertEqual(list(prepare_records(api, args, {}, {"VERIFIED_MERGE": "true"})), [
@@ -440,6 +455,31 @@ class ProtectedNativeTests(unittest.TestCase):
             ])
         with patch("attest.clean_merge", return_value=None):
             self.assertEqual(list(prepare_records(api, args, {}, {"VERIFIED_MERGE": "true"})), [])
+
+
+    def test_exact_pr_pass_never_overrides_history_revocation_or_unreadable_history(self):
+        linux = "linux-tests/euhedral-core:unit_test"
+        head = "c" * 40
+        args = self.args()
+        args.groups[linux] = {"job": "Linux Bazel checks", "step": STEP}
+        args.digests[linux] = KEY
+        args.selection["merged"] = {linux: head}
+        env = {"VERIFIED_MERGE": "true"}
+        for check in (self.WIN, linux):
+            for previous, blocked in (
+                ([status("failure", KEY, check=check)], True),
+                ([status("failure", "", check=check)], True),
+                ([status("failure", OTHER, check=check)], False),
+                (OSError("status history unavailable"), True),
+            ):
+                with self.subTest(check=check, previous=previous), patch(
+                    "attest.clean_merge", return_value=(head, {self.WIN: KEY, linux: KEY}),
+                ), patch("attest.run_git", return_value=f"{BASE}\n"):
+                    api = History({HEAD: [], BASE: previous})
+                    observed = {name for name, _, _ in prepare_records(api, args, {}, env)}
+                    self.assertEqual(check not in observed, blocked)
+                    if isinstance(previous, OSError):
+                        self.assertFalse(observed)
 
 
 if __name__ == "__main__":
