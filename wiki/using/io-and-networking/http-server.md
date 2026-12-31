@@ -57,7 +57,8 @@ connections and their work to lattice workers.
 
 Use `handle.detach(policy)` to stop intake while retaining the bound sockets.
 Keep driving the server or running its lattice until the detach completion
-returns the sockets. Pass them to `serve_manual_with_sockets` to serve again
+returns the sockets. After the server retires, late stop and intake-closed
+callbacks run on the registering thread. Pass them to `serve_manual_with_sockets` to serve again
 at the same addresses. On Windows, start with a dedicated server I/O engine
 to use detach.
 
