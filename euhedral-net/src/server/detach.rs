@@ -35,6 +35,12 @@ impl SocketHandoff {
         self.udp_reclaimed.store(true, Ordering::Release);
     }
 
+    pub(super) fn discard(&self) {
+        self.tcp.enter().take();
+        #[cfg(feature = "http3")]
+        self.udp.enter().take();
+    }
+
     fn reclaimed(&self, expected_tcp: bool, expected_udp: bool) -> bool {
         #[cfg(feature = "http3")]
         let udp_reclaimed = self.udp_reclaimed.load(Ordering::Acquire);

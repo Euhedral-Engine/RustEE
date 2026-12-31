@@ -6,7 +6,8 @@ use std::time::Duration;
 use euhedral_core::frames::FrameHeader;
 use euhedral_core::generics::AbstractExecutor;
 use euhedral_core::impls::DefaultExecutor;
-use euhedral_data_structures::queues::MpscQueue;
+use euhedral_core::utils::spin_wait::await_while;
+use euhedral_data_structures::queues::{MpscQueue, Multi, Producer};
 use euhedral_graph::testing::StepClock;
 use euhedral_io::AsyncIoOptions;
 
@@ -158,10 +159,6 @@ fn dropping_the_manual_driver_closes_its_listener_while_a_handle_remains() {
 }
 
 #[test]
-#[expect(
-    clippy::disallowed_methods,
-    reason = "TEST: wait for a real kernel acknowledgment with a hang guard"
-)]
 fn a_retired_manual_owner_does_not_keep_the_restarted_listener() {
     let mut old = super::super::EuhedralHttpServer::serve_manual(
         HttpServerConfig {
@@ -177,17 +174,19 @@ fn a_retired_manual_owner_does_not_keep_the_restarted_listener() {
     let mut completion = old.handle().detach(StopPolicy::immediate()).unwrap();
     let budget = std::num::NonZeroU64::new(32).unwrap();
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
-    let sockets = loop {
+    let mut sockets = None;
+    await_while(|| {
         old.drive(budget);
-        if let Some(sockets) = completion.try_take() {
-            break sockets;
+        sockets = completion.try_take();
+        if sockets.is_none() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the original server did not release the listener"
+            );
         }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "the original server did not release the listener"
-        );
-        std::thread::yield_now();
-    };
+        sockets.is_none()
+    });
+    let sockets = sockets.unwrap();
     let new = super::super::EuhedralHttpServer::serve_manual_with_sockets(
         HttpServerConfig::default(),
         sockets,
@@ -202,10 +201,6 @@ fn a_retired_manual_owner_does_not_keep_the_restarted_listener() {
 }
 
 #[test]
-#[expect(
-    clippy::disallowed_methods,
-    reason = "TEST: wait for a real kernel acknowledgment with a hang guard"
-)]
 fn detach_reports_failure_if_the_bound_listener_was_already_closed() {
     let mut server = super::super::EuhedralHttpServer::serve_manual(
         HttpServerConfig {
@@ -225,23 +220,84 @@ fn detach_reports_failure_if_the_bound_listener_was_already_closed() {
     io.kill_all_and_complete();
 
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
-    let rebound = loop {
+    let mut rebound = None;
+    await_while(|| {
         server.drive(budget);
         match TcpListener::bind(addr) {
-            Ok(listener) => break listener,
+            Ok(listener) => rebound = Some(listener),
             Err(error) if error.kind() == io::ErrorKind::AddrInUse => {
                 assert!(
                     std::time::Instant::now() < deadline,
                     "the canceled accept never closed the old listener"
                 );
-                std::thread::yield_now();
             }
             Err(error) => panic!("rebind failed: {error}"),
         }
-    };
+        rebound.is_none()
+    });
+    let rebound = rebound.unwrap();
     let mut completion = server.handle().detach(StopPolicy::immediate()).unwrap();
     server.drive(budget);
     assert!(completion.is_failed());
     assert!(completion.try_take().is_none());
     assert_eq!(rebound.local_addr().unwrap(), addr);
+}
+
+struct RecordClosed {
+    handle: super::super::HttpServerHandle,
+    tx: Producer<(&'static str, bool, u64), Multi>,
+    name: &'static str,
+}
+
+impl Frame for RecordClosed {
+    fn execute(&mut self, _header: &mut FrameHeader) -> Result<(), FrameError> {
+        self.tx
+            .offer((
+                self.name,
+                self.handle.is_intake_closed(),
+                self.handle.counters().active_tcp_connections(),
+            ))
+            .unwrap();
+        Ok(())
+    }
+}
+
+#[test]
+fn dropping_the_manual_driver_closes_admitted_sockets_and_delivers_queued_callbacks() {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let _peer = TcpStream::connect(addr).unwrap();
+    let (stream, _) = listener.accept().unwrap();
+    let mut server = super::super::EuhedralHttpServer::serve_manual_with_listener(
+        HttpServerConfig::default(),
+        listener,
+        AsyncIoOptions::default(),
+        Clock::wall(),
+        NoService,
+    )
+    .unwrap();
+    let handle = server.handle().clone();
+    server.adopt_tcp(stream).unwrap();
+    assert_eq!(handle.counters().active_tcp_connections(), 1);
+
+    let (_, tx, mut rx) = MpscQueue::with_pool_and_handles(4, 1);
+    let closed = |name| {
+        FrameBox::new(
+            FrameHeader::new(0),
+            RecordClosed {
+                handle: handle.clone(),
+                tx: tx.clone(),
+                name,
+            },
+        )
+    };
+    handle.on_intake_closed(closed("intake"));
+    handle.stop(closed("stopped"));
+    drop(server);
+
+    assert_eq!(rx.poll().unwrap(), ("intake", true, 0));
+    assert_eq!(rx.poll().unwrap(), ("stopped", true, 0));
+    assert!(rx.poll().is_none());
+    assert!(handle.is_intake_closed());
+    assert_eq!(handle.counters().active_tcp_connections(), 0);
 }

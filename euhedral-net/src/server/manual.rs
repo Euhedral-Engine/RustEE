@@ -13,6 +13,7 @@ use euhedral_core::generics::{
     AbstractExecutor, DownstreamSlot, LatticeReceiver, LatticeSource, LatticeTerminal, SourceCell,
 };
 use euhedral_core::impls::DefaultExecutor;
+use euhedral_core::ingest::{DeadLetterReason, give_up};
 use euhedral_data_structures::queues::{Consumer, MpscQueue, Multi, Producer, Single};
 use euhedral_data_structures::sync::Callback;
 use euhedral_io::AsyncIo;
@@ -66,10 +67,6 @@ impl ServerDriver {
         let _ = self.register.offer(source);
     }
 
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "LIFECYCLE: manual driver drop waits for kernel cancellation"
-    )]
     fn cancel_and_reap(&self) {
         self.io.kill_all_and_complete();
         let executor = DefaultExecutor::new();
@@ -79,13 +76,19 @@ impl ServerDriver {
                 self.io
                     .pull(&mut |frame| executor.run(frame), &mut |_| false, u64::MAX);
             if reaped == 0 && delivered == 0 && !self.io.is_complete() {
-                std::thread::sleep(Duration::from_millis(1));
+                wait_for_shutdown_progress();
             }
         }
     }
 
     fn can_retire(&self, barrier: &StopBarrier) -> bool {
-        barrier.is_complete() && !self.ready.has_ready() && self.io.pending() == 0
+        if self.ready.has_ready() || self.io.pending() != 0 {
+            return false;
+        }
+        if barrier.closing.load(Ordering::SeqCst) {
+            barrier.try_complete();
+        }
+        barrier.is_complete()
     }
 
     fn retire(self: &Arc<Self>, barrier: &StopBarrier) {
@@ -232,12 +235,44 @@ impl fmt::Debug for ManualHttpServer {
 
 impl Drop for ManualHttpServer {
     fn drop(&mut self) {
-        if let Some(driver) = self.driver.take() {
-            driver.cancel_and_reap();
-            drop(driver);
-            self.handle.inner.barrier.complete();
+        let Some(driver) = self.driver.take() else {
+            return;
+        };
+        let handle = &self.handle.inner;
+        let barrier = &handle.barrier;
+        barrier.abandon();
+        barrier.begin_stop();
+        handle.control.stop_manual();
+        barrier.release_start_sentinel();
+        driver.cancel_and_reap();
+
+        let executor = DefaultExecutor::new();
+        while !driver.can_retire(barrier) {
+            let driven = driver.visit(u64::MAX, &mut |frame| {
+                if handle.control.is_request_frame(&frame) {
+                    give_up(
+                        frame,
+                        driver.io.options().dead_letters.as_ref(),
+                        DeadLetterReason::SourceDropped,
+                    );
+                } else {
+                    executor.run(frame);
+                }
+            });
+            if driven == 0 && !driver.can_retire(barrier) {
+                wait_for_shutdown_progress();
+            }
         }
+        driver.retire(barrier);
     }
+}
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "LIFECYCLE(http-manual-drop): wait only during caller-owned shutdown"
+)]
+fn wait_for_shutdown_progress() {
+    std::thread::sleep(Duration::from_millis(1));
 }
 
 impl ManualHttpServer {

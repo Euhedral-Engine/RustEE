@@ -328,6 +328,14 @@ impl<H: HttpService> TcpListenerSource<H> {
         }
     }
 
+    pub(super) fn stop_manual_connections(&self) {
+        let state = self.state.enter();
+        for conn in state.conns.iter().filter_map(Weak::upgrade) {
+            conn.post_control(ConnControl::DrainOrStop(StopPolicy::immediate()));
+            conn.post_control(ConnControl::EscalateNow);
+        }
+    }
+
     pub(super) fn adopt_tcp(&self, stream: TcpStream) -> Result<(), (io::Error, TcpStream)> {
         let Some(mut state) = self.state.try_enter() else {
             return Err((io::Error::from(io::ErrorKind::WouldBlock), stream));

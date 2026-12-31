@@ -8,7 +8,7 @@ use super::*;
 #[test]
 fn an_attached_source_retires_after_ordinary_stop_and_last_handle_drop() {
     let driver = ServerDriver::new(AsyncIo::unattached(AsyncIoOptions::default()).unwrap());
-    let barrier = StopBarrier::new(0);
+    let barrier = StopBarrier::with_driver(0, true);
     driver.add(barrier.clone());
     let source = Arc::new(AttachedDriver {
         driver: driver.clone(),

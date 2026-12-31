@@ -1015,9 +1015,10 @@ impl<H: HttpService> QuicEndpointSource<H> {
                     self.abort_connection_streams(state, handle, StreamAbortReason::PeerClosed);
                 }
                 H3EndpointEvent::ConnectionDrained { handle } => {
-                    state.live_conns.remove(&handle.0);
+                    if state.live_conns.remove(&handle.0).is_some() {
+                        state.counters.dec_quic_connection();
+                    }
                     self.abort_connection_streams(state, handle, StreamAbortReason::PeerClosed);
-                    state.counters.dec_quic_connection();
                 }
                 H3EndpointEvent::H3 { handle, event } => {
                     self.handle_h3_event(state, handle, event);
@@ -2135,6 +2136,9 @@ impl<H: HttpService> QuicEndpointSource<H> {
         }
 
         state.completed = true;
+        for _ in std::mem::take(&mut state.live_conns) {
+            state.counters.dec_quic_connection();
+        }
         self.notify_intake_done();
         if let Some(sock) = state.udp_sock.take() {
             if let Some(sockets) = self.barrier.handoff() {

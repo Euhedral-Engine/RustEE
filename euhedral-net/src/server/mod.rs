@@ -30,7 +30,7 @@ use euhedral_graph::clock::Clock;
 use euhedral_io::{AsyncIo, AsyncIoOptions};
 
 use crate::error::{DefaultErrorReplyFormatter, ErrorReplyFormatter};
-use crate::frame::HttpService;
+use crate::frame::{HttpFrame, HttpService};
 use crate::message::HeaderValue;
 use crate::proto::h1::{H1Limits, H1LimitsError};
 #[cfg(feature = "http2")]
@@ -588,8 +588,10 @@ const DETACHING: u8 = 2;
 
 pub(crate) struct StopBarrier {
     pending_components: AtomicUsize,
+    dedicated: bool,
     pending_intake: AtomicUsize,
     stop_mode: AtomicU8,
+    sentinel_released: AtomicBool,
     sockets: OnceLock<Weak<SocketHandoff>>,
     driver_retired: AtomicBool,
     forced_closed: AtomicBool,
@@ -605,12 +607,18 @@ pub(crate) struct StopBarrier {
 
 impl StopBarrier {
     pub(crate) fn new(initial_components: usize) -> Arc<Self> {
+        Self::with_driver(initial_components, false)
+    }
+
+    fn with_driver(initial_components: usize, dedicated: bool) -> Arc<Self> {
         Arc::new(Self {
             // +1 sentinel on both counts released when stop is first initiated, preventing
             // premature completion during dynamic per-connection churn.
             pending_components: AtomicUsize::new(initial_components + 1),
+            dedicated,
             pending_intake: AtomicUsize::new(initial_components + 1),
             stop_mode: AtomicU8::new(RUNNING),
+            sentinel_released: AtomicBool::new(false),
             sockets: OnceLock::new(),
             driver_retired: AtomicBool::new(false),
             forced_closed: AtomicBool::new(false),
@@ -675,7 +683,7 @@ impl StopBarrier {
     }
 
     fn handoff(&self) -> Option<Arc<SocketHandoff>> {
-        if self.detaching() {
+        if self.detaching() && !self.forced_closed.load(Ordering::Acquire) {
             self.sockets.get().and_then(Weak::upgrade)
         } else {
             None
@@ -689,6 +697,13 @@ impl StopBarrier {
         self.stop_mode
             .compare_exchange(RUNNING, DETACHING, Ordering::AcqRel, Ordering::Acquire)
             .is_ok()
+    }
+
+    fn release_start_sentinel(&self) {
+        if !self.sentinel_released.swap(true, Ordering::AcqRel) {
+            self.intake_done();
+            self.component_done();
+        }
     }
 
     /// Signals that one component has closed intake. Every component must call this before
@@ -706,7 +721,10 @@ impl StopBarrier {
             // Dekker handoff with `mark_handle_dropped`: whichever sees both flags true starts
             // graceful drain-before-complete on both waiter queues.
             self.done.store(true, Ordering::SeqCst);
-            if self.handle_dropped.load(Ordering::SeqCst) || self.detaching() {
+            if self.handle_dropped.load(Ordering::SeqCst)
+                || self.detaching()
+                || self.forced_closed.load(Ordering::SeqCst)
+            {
                 self.begin_closing();
             }
         }
@@ -723,7 +741,19 @@ impl StopBarrier {
 
     fn begin_closing(&self) {
         self.closing.store(true, Ordering::SeqCst);
-        self.try_complete();
+        if !self.dedicated {
+            self.try_complete();
+        }
+    }
+
+    fn abandon(&self) {
+        self.forced_closed.store(true, Ordering::SeqCst);
+        if let Some(sockets) = self.sockets.get().and_then(Weak::upgrade) {
+            sockets.discard();
+        }
+        if self.done.load(Ordering::SeqCst) {
+            self.begin_closing();
+        }
     }
 
     fn try_complete(&self) {
@@ -738,7 +768,11 @@ impl StopBarrier {
         stop: &mut dyn FnMut(&FrameBox) -> bool,
         demand: u64,
     ) -> u64 {
-        if demand == 0 || !self.is_intake_closed() || self.downstream.is_complete() {
+        if demand == 0
+            || !self.is_intake_closed()
+            || self.downstream.is_complete()
+            || (self.forced_closed.load(Ordering::Acquire) && !self.done.load(Ordering::Acquire))
+        {
             return 0;
         }
         let mut count = self.intake_waiters.pull_items(consumer, stop, demand);
@@ -747,7 +781,7 @@ impl StopBarrier {
             count += self.waiters.pull_items(consumer, stop, remaining);
         }
         self.callbacks.leave(count);
-        if self.closing.load(Ordering::SeqCst) {
+        if !self.dedicated && self.closing.load(Ordering::SeqCst) {
             self.try_complete();
         }
         count
@@ -793,6 +827,8 @@ impl LatticeSource for StopBarrier {
 
 /// Type-erased control dispatch held by [`HttpServerHandle`] so the handle does not carry `<H>`.
 trait ServerControl: Send + Sync {
+    fn stop_manual(&self);
+    fn is_request_frame(&self, frame: &FrameBox) -> bool;
     fn adopt_tcp(&self, stream: TcpStream) -> Result<(), (io::Error, TcpStream)>;
     #[cfg(feature = "tls")]
     fn reload_tls(&self, config: Arc<TlsServerConfig>);
@@ -813,6 +849,18 @@ struct ServerControlImpl<H: HttpService> {
 }
 
 impl<H: HttpService> ServerControl for ServerControlImpl<H> {
+    fn stop_manual(&self) {
+        self.initiate_stop(StopPolicy::immediate());
+        self.escalate_now();
+        if let Some(listener) = self.listener.upgrade() {
+            listener.stop_manual_connections();
+        }
+    }
+
+    fn is_request_frame(&self, frame: &FrameBox) -> bool {
+        frame.downcast_ref::<HttpFrame<H>>().is_some()
+    }
+
     fn adopt_tcp(&self, stream: TcpStream) -> Result<(), (io::Error, TcpStream)> {
         match self.listener.upgrade() {
             Some(listener) => listener.adopt_tcp(stream),
@@ -885,8 +933,7 @@ impl Drop for HandleInner {
     fn drop(&mut self) {
         if self.barrier.begin_stop() {
             self.control.initiate_stop(StopPolicy::immediate());
-            self.barrier.intake_done();
-            self.barrier.component_done();
+            self.barrier.release_start_sentinel();
         }
         self.barrier.mark_handle_dropped();
     }
@@ -967,8 +1014,7 @@ impl HttpServerHandle {
         self.inner.barrier.register_waiter(stopped);
         if self.inner.barrier.begin_stop() {
             self.inner.control.initiate_stop(policy);
-            self.inner.barrier.intake_done();
-            self.inner.barrier.component_done();
+            self.inner.barrier.release_start_sentinel();
         } else if policy.drain_limit == Some(Duration::ZERO) {
             self.inner.control.escalate_now();
         }
@@ -1001,8 +1047,7 @@ impl HttpServerHandle {
             ));
         }
         self.inner.control.initiate_stop(policy);
-        self.inner.barrier.intake_done();
-        self.inner.barrier.component_done();
+        self.inner.barrier.release_start_sentinel();
         Ok(HttpServerDetach {
             barrier: self.inner.barrier.clone(),
             sockets,
@@ -1222,7 +1267,11 @@ impl EuhedralHttpServer {
         let has_udp = false;
 
         let initial_components = usize::from(has_tcp) + usize::from(has_udp);
-        let barrier = StopBarrier::new(initial_components);
+        let barrier = if driver.is_some() {
+            StopBarrier::with_driver(initial_components, true)
+        } else {
+            StopBarrier::new(initial_components)
+        };
         let final_conns: Arc<OnceLock<Vec<Weak<TcpConnSource<H>>>>> = Arc::new(OnceLock::new());
         let escalated_flag = Arc::new(AtomicBool::new(false));
 

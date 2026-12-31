@@ -731,3 +731,30 @@ fn quic_escalate_now_before_drain_or_stop_closes_intake_and_ignores_racing_initi
         "racing Initial datagram after EscalateNow must not queue UDP transmits"
     );
 }
+
+#[test]
+fn quic_drains_release_only_connections_that_were_counted() {
+    let rig = Rig::connect(HttpServerConfig::default());
+    let mut state = rig.source.state.enter();
+    let baseline = state.counters.active_quic_connections();
+    let tracked = ConnectionHandle(usize::MAX - 1);
+    let untracked = ConnectionHandle(usize::MAX);
+    rig.source.process_endpoint_events(
+        &mut state,
+        &mut vec![H3EndpointEvent::Connected { handle: tracked }],
+    );
+    assert_eq!(state.counters.active_quic_connections(), baseline + 1);
+    rig.source.process_endpoint_events(
+        &mut state,
+        &mut vec![H3EndpointEvent::ConnectionDrained { handle: untracked }],
+    );
+    assert_eq!(state.counters.active_quic_connections(), baseline + 1);
+    rig.source.process_endpoint_events(
+        &mut state,
+        &mut vec![
+            H3EndpointEvent::ConnectionDrained { handle: tracked },
+            H3EndpointEvent::ConnectionDrained { handle: tracked },
+        ],
+    );
+    assert_eq!(state.counters.active_quic_connections(), baseline);
+}
