@@ -77,6 +77,7 @@ pub use pipeline::{Chain, Outcome, PipelineBuilder, PipelineFrame, PipelineStepp
 pub use runnable::{RunnableFrame, Task};
 pub use step::{NextStep, StepFrame, Stepper};
 
+mod box_owner;
 mod ownership;
 
 use crate::flow_control::RoutingPolicy;
@@ -108,7 +109,7 @@ impl Failure {
     /// Consumes `self` and returns the raw pointer to its inner boxed error.
     #[inline]
     fn into_raw(self) -> *mut FailureInner {
-        Box::into_raw(self.0)
+        box_owner::into_raw(self.0)
     }
 
     /// Reconstructs a `Failure` from a pointer returned by [`into_raw`](Self::into_raw).
@@ -119,7 +120,7 @@ impl Failure {
     #[inline]
     unsafe fn from_raw(ptr: *mut FailureInner) -> Self {
         // SAFETY: caller guarantees `ptr` came from `Box::into_raw` on `Box<FailureInner>`.
-        Self(unsafe { Box::from_raw(ptr) })
+        Self(unsafe { ownership::recover_failure(ptr) })
     }
 }
 
@@ -645,11 +646,15 @@ unsafe fn execute_erased<F: Frame>(ptr: NonNull<FrameHead>) -> RawExecResult {
     reason = "EXECUTOR-LIFECYCLE: FrameBox vtable shim delegates to Frame::do_finally"
 )]
 unsafe fn do_finally_erased<F: Frame>(ptr: NonNull<FrameHead>) {
-    let frame = TypedFrame::<F> {
-        raw: FrameBox { ptr },
-        _marker: PhantomData,
-    };
-    ownership::dispatch_owner(frame, F::do_finally);
+    ownership::finish_frame::<FrameInner<F>, _, _>(ptr.as_ptr(), |pointer| {
+        let frame = TypedFrame::<F> {
+            raw: FrameBox {
+                ptr: unsafe { NonNull::new_unchecked(pointer) },
+            },
+            _marker: PhantomData,
+        };
+        F::do_finally(frame);
+    });
 }
 
 #[allow(
@@ -657,13 +662,19 @@ unsafe fn do_finally_erased<F: Frame>(ptr: NonNull<FrameHead>) {
     reason = "EXECUTOR-LIFECYCLE: FrameBox vtable shim delegates to Frame::do_finally_with_error"
 )]
 unsafe fn do_finally_with_error_erased<F: Frame>(ptr: NonNull<FrameHead>, error: FrameError) {
-    let frame = TypedFrame::<F> {
-        raw: FrameBox { ptr },
-        _marker: PhantomData,
-    };
-    ownership::dispatch_owner((frame, error), |(frame, error)| {
-        F::do_finally_with_error(frame, error);
-    });
+    ownership::finish_frame_with_error::<FrameInner<F>, _, _, _>(
+        ptr.as_ptr(),
+        error,
+        |pointer, error| {
+            let frame = TypedFrame::<F> {
+                raw: FrameBox {
+                    ptr: unsafe { NonNull::new_unchecked(pointer) },
+                },
+                _marker: PhantomData,
+            };
+            F::do_finally_with_error(frame, error);
+        },
+    );
 }
 
 #[allow(
@@ -671,16 +682,21 @@ unsafe fn do_finally_with_error_erased<F: Frame>(ptr: NonNull<FrameHead>, error:
     reason = "EXECUTOR-LIFECYCLE: FrameBox vtable shim delegates to Frame::recycle"
 )]
 unsafe fn recycle_erased<F: Frame>(ptr: NonNull<FrameHead>) {
-    let frame = TypedFrame::<F> {
-        raw: FrameBox { ptr },
-        _marker: PhantomData,
-    };
-    ownership::dispatch_owner(frame, F::recycle);
+    ownership::finish_frame::<FrameInner<F>, _, _>(ptr.as_ptr(), |pointer| {
+        let frame = TypedFrame::<F> {
+            raw: FrameBox {
+                ptr: unsafe { NonNull::new_unchecked(pointer) },
+            },
+            _marker: PhantomData,
+        };
+        F::recycle(frame);
+    });
 }
 
 unsafe fn drop_erased<F: Frame>(ptr: NonNull<FrameHead>) {
     // SAFETY: `ptr` came from `Box::into_raw(Box::new(FrameInner<F>)).cast::<FrameHead>()`.
-    drop(unsafe { Box::from_raw(ownership::cast_pointer::<_, FrameInner<F>>(ptr.as_ptr())) });
+    let pointer = ownership::cast_pointer::<_, FrameInner<F>>(ptr.as_ptr());
+    drop(unsafe { box_owner::from_raw(pointer) });
 }
 
 /// An owned, type-erased [`Frame`] stored behind an opaque 8-byte thin pointer.
@@ -729,7 +745,8 @@ impl FrameBox {
             },
             body,
         });
-        let ptr = ownership::cast_pointer::<_, FrameHead>(Box::into_raw(inner));
+        let ptr =
+            ownership::transfer_pointer::<FrameInner<F>, _, FrameHead>(box_owner::into_raw(inner));
         // SAFETY: `Box::into_raw` is non-null; `FrameInner<F>` is `#[repr(C)]` with `head` at
         // offset 0; `.cast::<FrameHead>()` preserves the full `FrameInner<F>` provenance.
         Self {
@@ -815,9 +832,12 @@ impl FrameBox {
     #[inline]
     pub fn downcast<F: Frame>(self) -> Result<TypedFrame<F>, Self> {
         let matches = self.is::<F>();
-        ownership::downcast_owner(self, matches).map(|raw| TypedFrame {
-            raw,
-            _marker: PhantomData,
+        let pointer = self.ptr.as_ptr();
+        ownership::downcast_owner::<FrameInner<F>, _, _>(self, pointer, matches).map(|raw| {
+            TypedFrame {
+                raw,
+                _marker: PhantomData,
+            }
         })
     }
 
@@ -1004,9 +1024,10 @@ impl<F: Frame> TypedFrame<F> {
     #[inline]
     pub fn into_inner(self) -> (FrameHeader, F) {
         let this = ManuallyDrop::new(self);
-        let ptr = ownership::cast_pointer::<_, FrameInner<F>>(this.raw.ptr.as_ptr());
+        let ptr =
+            ownership::transfer_pointer::<FrameInner<F>, _, FrameInner<F>>(this.raw.ptr.as_ptr());
         // SAFETY: `this.raw` holds a valid `FrameInner<F>` and `ManuallyDrop` suppresses drop.
-        let inner = unsafe { Box::from_raw(ptr) };
+        let inner = unsafe { box_owner::from_raw(ptr) };
         (inner.head.header, inner.body)
     }
 
@@ -1014,7 +1035,7 @@ impl<F: Frame> TypedFrame<F> {
     #[inline]
     pub(crate) fn into_raw(self) -> *mut FrameHead {
         let this = ManuallyDrop::new(self);
-        this.raw.ptr.as_ptr()
+        ownership::transfer_pointer::<FrameInner<F>, _, _>(this.raw.ptr.as_ptr())
     }
 
     /// Reconstructs a `TypedFrame<F>` from a pointer returned by [`into_raw`](Self::into_raw).
@@ -1025,6 +1046,7 @@ impl<F: Frame> TypedFrame<F> {
     #[inline]
     pub(crate) unsafe fn from_raw(ptr: *mut FrameHead) -> Self {
         // SAFETY: caller guarantees `ptr` came from `TypedFrame::<F>::into_raw` and is non-null.
+        let ptr = ownership::transfer_pointer::<FrameInner<F>, _, FrameHead>(ptr);
         let ptr = unsafe { NonNull::new_unchecked(ptr) };
         Self {
             raw: FrameBox { ptr },
@@ -1075,7 +1097,7 @@ const _: () = {
     assert_send::<FrameBox>();
     assert_send_sync::<Failure>();
     assert_send_sync::<FrameError>();
-    assert!(align_of::<FailureInner>() >= 2);
+    assert!(align_of::<FailureInner>() > ownership::CANCELLED_ADDRESS);
     assert!(size_of::<Failure>() == size_of::<usize>());
     assert!(size_of::<Option<Failure>>() == size_of::<usize>());
     assert!(size_of::<FrameError>() == size_of::<usize>());
