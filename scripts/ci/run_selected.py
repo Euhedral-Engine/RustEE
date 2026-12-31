@@ -78,9 +78,12 @@ def target_results(events, step, kind):
                 "FAILED_TO_BUILD": "failure",
             }.get(status)
         else:
-            target = event_id.get("targetCompleted", {}).get("label", "")
-            summary = event.get("completed", {})
-            result = ("success" if summary.get("success") else "failure") if summary else None
+            completed = event_id.get("targetCompleted", {})
+            if not completed.get("aspect", "").endswith("%rust_clippy_aspect"):
+                continue
+            target = completed.get("label", "")
+            summary = event.get("completed")
+            result = None if not isinstance(summary, dict) else "success" if summary.get("success") is True else "failure"
         if not LABEL.fullmatch(target) or not result:
             continue
         key = step + "/" + target[2:]

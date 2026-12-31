@@ -16,6 +16,7 @@ DESCRIPTION = re.compile(r"(?:^| )key ([0-9a-f]{16})$")
 PREFIX = "rustee/job/"
 GATE_USER = "gate-rustee"
 RUN_STEP = "Run selected targets"
+REPORT_STEP = "Report Bazel target evidence (gitea)"
 FAILURES = frozenset(("failure", "error"))
 
 
@@ -157,7 +158,7 @@ def target_evidence(value):
     return results
 
 
-def exact_tree_evidence(logs):
+def exact_tree_evidence(logs, jobs=None, groups=None):
     markers = {"rustee-bazel-evidence-v1": [], "rustee-bazel-digests-v1": []}
     for line in logs.splitlines():
         line = re.sub(r"^\d{4}-\d{2}-\d{2}T\S+ +", "", line)
@@ -167,11 +168,16 @@ def exact_tree_evidence(logs):
     reports, digests = markers.values()
     if len(reports) != 1 or len(digests) != 1:
         return {}
-    passed = (name for name, result in target_evidence(reports[0]).items() if result == "success")
+    passed = {name for name, result in target_evidence(reports[0]).items() if result == "success"}
+    for name, group in (groups or {}).items():
+        if name.startswith("miri/"):
+            job, step = group_step(group)
+            if execution((jobs or {}).get(job, {}), step) == "success":
+                passed.add(name)
     return valid_digests(json.loads(digests[0]), passed)
 
 
-def clean_merge(api, sha, before):
+def clean_merge(api, sha, before, groups=None):
     """Find a green PR run for precisely the pushed tree."""
     found = merged_pull_request(api.request(f"/commits/{sha}/pull"), sha)
     if found is None:
@@ -195,8 +201,8 @@ def clean_merge(api, sha, before):
     if latest.get("status") == "completed" and latest.get("conclusion") == "success":
         jobs = run_jobs(api, latest["id"], head)
         gate = jobs.get("ci-ok", {})
-        if gate.get("status") == "completed" and gate.get("conclusion") == "success":
-            return head, exact_tree_evidence(api.job_logs(gate.get("id")))
+        if execution(gate, REPORT_STEP) == "success":
+            return head, exact_tree_evidence(api.job_logs(gate.get("id")), jobs, groups)
     return None
 
 
@@ -232,7 +238,7 @@ def plan(names, digests, event, sha, base_sha, api, before="", groups=None):
             carried, blocked = match_history(digests, shas, api)
             candidates = digests.keys() - carried.keys() - blocked
             if event == "push" and SHA.fullmatch(before) and candidates and groups:
-                merged = merged_checks({name: digests[name] for name in candidates}, clean_merge(api, sha, before))
+                merged = merged_checks({name: digests[name] for name in candidates}, clean_merge(api, sha, before, groups))
         except (Doubt, OSError, subprocess.CalledProcessError, ValueError, KeyError, TypeError) as error:
             print(f"Unable to walk history ({type(error).__name__})", file=sys.stderr)
     return {

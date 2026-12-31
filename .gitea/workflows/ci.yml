@@ -491,10 +491,17 @@ jobs:
       - name: Check the pinned Bazel version
         run: test "$(bazel --version)" = "bazel $(cat .bazelversion)"
 
+      - name: Check for a carried Miri pass (gitea)
+        id: carried
+        env:
+          BAZEL_SELECTION: ${{ needs.pick.outputs.selection }}
+          MIRI_ROW: ${{ toJSON(matrix) }}
+        run: /usr/bin/python3 -I -c 'import runpy, sys; sys.path.insert(0, "scripts/ci"); runpy.run_path("scripts/ci/run_miri_shard.py", run_name="__main__")' --check-carried
+
       - name: Run the Miri shard
+        if: steps.carried.outputs.skip != 'true'
         env:
           MIRI_ROW: ${{ toJSON(matrix) }}
-          BAZEL_SELECTION: ${{ needs.pick.outputs.selection }}
         run: /usr/bin/python3 -I -c 'import runpy, sys; sys.path.insert(0, "scripts/ci"); runpy.run_path("scripts/ci/run_miri_shard.py", run_name="__main__")'
 
       - name: Stop the Bazel server (gitea)

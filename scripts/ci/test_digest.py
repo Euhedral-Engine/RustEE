@@ -8,6 +8,7 @@ from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from action_graph import ActionGraph, SourceInputs
+from catalog import NORMAL_TESTS, inventory
 from digest import compute, gpu_identity, main, metadata, test_settings
 
 
@@ -193,6 +194,23 @@ class DigestTests(unittest.TestCase):
                 gpu_identity()
         with patch.dict("os.environ", {"CUDA_VISIBLE_DEVICES": "0"}), self.assertRaises(ValueError):
             gpu_identity()
+
+    def test_wrapper_changes_only_invalidate_jobs_that_run_it(self):
+        for path in (".bazelversion", "scripts/ci/run_miri_shard.py", "scripts/ci/run_selected.py"):
+            file = self.workspace / path
+            file.parent.mkdir(parents=True, exist_ok=True)
+            file.touch()
+        (self.workspace / "Cargo.toml").write_text('[workspace]\nmembers = ["crate"]\n')
+        (self.workspace / "scripts/ci/miri-shards.json").write_text(
+            '[{"name":"sample","commands":["cargo miri test -p crate"],"seeds":1}]'
+        )
+        rows = inventory(self.workspace, lambda expression: ["//crate:unit_test"] if expression == NORMAL_TESTS else [])
+        linux, windows, miri = ("linux-tests/crate:unit_test", "windows-tests/crate:unit_test", "miri/sample_seeds_0_1")
+        before = {name: metadata(self.workspace, rows[name], "image", None) for name in (linux, windows, miri)}
+        (self.workspace / "scripts/ci/run_selected.py").write_text("# changed execution wrapper")
+        for name in (linux, miri):
+            self.assertNotEqual(before[name], metadata(self.workspace, rows[name], "image", None))
+        self.assertEqual(before[windows], metadata(self.workspace, rows[windows], "image", None))
 
     def test_sizing_changes_do_not_change_execution_identity(self):
         (self.workspace / ".bazelrc").touch()

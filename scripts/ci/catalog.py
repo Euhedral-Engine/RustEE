@@ -13,6 +13,7 @@ MANUAL = r"attr(tags, '(\[|, )manual(,|\])', //...)"
 GPU = r"attr(tags, '(\[|, )gpu(,|\])', //...)"
 EXCLUSIVE = r"attr(tags, '(\[|, )exclusive(,|\])', //...)"
 NORMAL_TESTS = f"{TESTS} except {MANUAL} except {GPU} except {EXCLUSIVE}"
+TARGET_WRAPPER = "scripts/ci/run_selected.py"
 AUDIO_LIBS = (
     "/ci-dependencies/audio/lib/libfdk-aac.so.2",
     "/ci-dependencies/audio/lib/libopus.so.0",
@@ -36,6 +37,8 @@ def inventory(workspace, query):
     rows = {}
 
     def add(step, target, *flags, kind="test", **details):
+        if step.startswith(("linux-", "release-")):
+            details["harness"] = (TARGET_WRAPPER,)
         rows[key(step, target)] = {
             "job": JOBS[step], "step": step, "kind": kind,
             "targets": [target], "flags": ["--config=ci", *flags], **details,
@@ -95,7 +98,7 @@ def inventory(workspace, query):
             }
             [target] = test_arguments(row, shards)
             add("miri", target, "--test_tag_filters=miri", miri_row=row,
-                harness=("scripts/ci/run_miri_shard.py",))
+                harness=("scripts/ci/run_miri_shard.py", TARGET_WRAPPER))
     return rows
 
 
