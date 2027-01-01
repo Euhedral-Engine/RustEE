@@ -190,12 +190,16 @@ verus! {
 
 impl<T,H> Shared<T,H> {
     #[verifier::prophetic]
-    pub open spec fn stepped<'a, F: Fn(&H), R: Fn(T), P: Fn(), C: Fn(ClaimGuard<'a, Reader<T>>) -> PollOutcome<T>>(&self, slot: &WorkerSlot<H>,
-        notify: F, run: R, park: P, poll: C, step: Step<'a,T>) -> bool {
+    pub open spec fn stepped<'a, F: Fn(&H), R: Fn(T), P: Fn()>(
+        &self, slot: &WorkerSlot<H>, notify: F, run: R, park: P,
+        step: Step<'a,T>, transfer: Option<Transfer<T>>, end: ThreadView,
+    ) -> bool {
         let retried = step.attempt.1.is_some();
         &&& self.attempted(slot, park, step.guard, retried, step.attempt)
         &&& step.guard matches Some(g) ==> self.acquired(g, step.acquired_at)
         &&& step.guard.is_some() == step.poll.is_some()
+        &&& step.guard.is_some() == transfer.is_some()
+        &&& end.contains(step.acquired_at)
         &&& step.exit matches Some(w) ==> awakened(&self.workers, notify, w, None)
         &&& step.idle matches Some((first, check)) ==> {
             &&& self.needs_poll.read(first)
@@ -209,8 +213,11 @@ impl<T,H> Shared<T,H> {
         }
         &&& match step.poll {
             None => step.idle.is_none() && step.exit.is_none(),
-            Some(outcome) => {
-                &&& call_ensures(poll, (step.guard.unwrap(),), outcome)
+            Some((outcome, receipt, after)) => {
+                &&& self.polled(step.guard.unwrap(), notify, receipt, transfer.unwrap(), outcome, after)
+                &&& end.contains(after) && after.contains(step.acquired_at)
+                &&& receipt.before.contains(step.acquired_at)
+                &&& self.released(transfer.unwrap().3)
                 &&& match outcome {
                     PollOutcome::Task(t) => call_ensures(run, (t,), ()) && step.idle.is_none() && step.exit.is_none(),
                     PollOutcome::Empty { shutdown_ready } =>
@@ -227,39 +234,48 @@ impl<T,H> Shared<T,H> {
 impl<T, H> Shared<T, H> {
     #[inline]
     #[verus_spec(exit =>
-        with Tracked(view): Tracked<&mut ViewSeen> -> step: Ghost<Step<'a,T>>
-        requires self.ready(), callable(&self.workers, notify), call_requires(park, ()),
+        with Tracked(view): Tracked<&mut ViewSeen>, Ghost(attempt): Ghost<Attempt>,
+            Tracked(previous): Tracked<Option<Handoff>>
+            -> out: (Ghost<Step<'a,T>>, Tracked<Option<Transfer<T>>>)
+        requires
+            self.ready(), callable(&self.workers, notify), call_requires(park, ()),
             forall|task: T| #[trigger] call_requires(run, (task,)),
-            forall|g: ClaimGuard<'a, Reader<T>>, v: ThreadView|
-                #[trigger] self.acquired(g, v) ==> poll_claimed.requires((g,)),
-        ensures self.stepped(slot, notify, run, park, poll_claimed, step@), exit == step@.exit.is_some(),
-            final(view)@.contains(old(view)@),
+            self.attempted(slot, park, claim.0, claim.1, attempt),
+            claim.0 matches Some(g) ==> self.acquired(g, old(view)@) && self.preceded_by(g, previous),
+            claim.0.is_none() ==> previous.is_none(),
+        ensures
+            self.stepped(slot, notify, run, park, out.0@, out.1@, final(view)@),
+            out.0@.guard == claim.0, out.0@.attempt == attempt, out.0@.acquired_at == old(view)@,
+            exit == out.0@.exit.is_some(), final(view)@.contains(old(view)@),
     )]
-    fn step<'a>(
+    pub fn step<'a>(
         &'a self,
         slot: &WorkerSlot<H>,
+        claim: (Option<ClaimGuard<'a, Reader<T>>>, bool),
         notify: impl Fn(&H) + Copy,
         run: impl Fn(T),
         park: impl Fn() + Copy,
-        poll_claimed: impl Fn(ClaimGuard<'a, Reader<T>>) -> PollOutcome<T> + Copy,
     ) -> bool {
-        proof_decl! { let ghost attempt; }
-        let (guard, retried) = {
-            proof_with! { Tracked(&mut *view) => Ghost(attempt) }
-            self.claim(slot, park)
-        };
+        let (guard, retried) = claim;
         proof_decl! {
             let ghost claimed = guard;
             let ghost acquired_at = view@;
             let ghost mut poll = None;
+            let tracked mut transfer = None;
             let ghost mut idle = None;
             let ghost mut exit = None;
         }
         let mut done = false;
         if let Some(guard) = guard {
-            proof! { assert(self.acquired(guard, acquired_at)); }
-            let outcome = poll_claimed(guard);
-            proof! { poll = Some(outcome); }
+            proof_decl! { let ghost receipt; let tracked evidence; }
+            let outcome = {
+                proof_with! { Tracked(&mut *view), Tracked(previous) => (Ghost(receipt), Tracked(evidence)) }
+                self.poll_claimed(guard, notify)
+            };
+            proof! {
+                poll = Some((outcome, receipt, view@));
+                transfer = Some(evidence);
+            }
             match outcome {
                 PollOutcome::Task(task) => run(task),
                 PollOutcome::Empty {
@@ -284,56 +300,7 @@ impl<T, H> Shared<T, H> {
             }
         }
         proof_decl! { let ghost step = Step { attempt, acquired_at, guard: claimed, poll, idle, exit }; }
-        proof_with! { |= Ghost(step) }
+        proof_with! { |= (Ghost(step), Tracked(transfer)) }
         done
-    }
-
-    #[cfg_attr(verus_keep_ghost, verifier::exec_allows_no_decreases_clause)]
-    #[verus_spec(_ =>
-        with Tracked(view): Tracked<&mut ViewSeen> -> last: Ghost<Step<'a,T>>
-        requires self.ready(), index < self.workers.len(), callable(&self.workers, notify),
-            call_requires(park, ()), forall|task: T| #[trigger] call_requires(run, (task,)),
-            forall|g: ClaimGuard<'a, Reader<T>>, v: ThreadView|
-                #[trigger] self.acquired(g, v) ==> poll_claimed.requires((g,)),
-        ensures self.stepped(&self.workers[index as int], notify, run, park, poll_claimed, last@),
-            last@.exit.is_some(), final(view)@.contains(old(view)@),
-    )]
-    #[allow(
-        clippy::unused_unit,
-        reason = "Verus pairs the unit result with an erased receipt"
-    )]
-    pub fn work<'a>(
-        &'a self,
-        index: usize,
-        notify: impl Fn(&H) + Copy,
-        run: impl Fn(T) + Copy,
-        park: impl Fn() + Copy,
-        poll_claimed: impl Fn(ClaimGuard<'a, Reader<T>>) -> PollOutcome<T> + Copy,
-    ) {
-        let slot = &self.workers[index];
-        proof_decl! { let ghost last: Step<'a, T>; }
-        #[cfg_attr(verus_keep_ghost, verus_spec(
-            invariant
-                self.ready(), index < self.workers.len(), slot == &self.workers[index as int],
-                callable(&self.workers, notify), call_requires(park, ()),
-                forall|task: T| #[trigger] call_requires(run, (task,)),
-                forall|g: ClaimGuard<'a, Reader<T>>, v: ThreadView|
-                    #[trigger] self.acquired(g, v) ==> poll_claimed.requires((g,)),
-                view@.contains(old(view)@),
-            ensures last.exit.is_some(), self.stepped(slot, notify, run, park, poll_claimed, last), view@.contains(old(view)@),
-        ))]
-        loop {
-            proof_decl! { let ghost step; }
-            let exit = {
-                proof_with! { Tracked(&mut *view) => Ghost(step) }
-                self.step(slot, notify, run, park, poll_claimed)
-            };
-            if exit {
-                proof! { last = step; }
-                break;
-            }
-        }
-        proof_with! { |= Ghost(last) }
-        ()
     }
 }

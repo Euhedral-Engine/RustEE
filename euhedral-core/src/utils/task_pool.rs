@@ -120,10 +120,14 @@ fn park_worker() {
 }
 
 fn work(shared: &Shared, index: usize) {
-    let _ = shared.workers[index].thread.set(thread::current());
-    shared.work(index, notify, run_task, park_worker, |guard| {
-        shared.poll_claimed(guard, notify)
-    });
+    let slot = &shared.workers[index];
+    let _ = slot.thread.set(thread::current());
+    loop {
+        let claim = shared.claim(slot, park_worker);
+        if shared.step(slot, claim, notify, run_task, park_worker) {
+            break;
+        }
+    }
 }
 
 #[cfg(test)]

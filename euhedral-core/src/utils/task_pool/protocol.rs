@@ -53,16 +53,22 @@ pub struct Shared<T, H> {
 }
 
 impl<T, H> Shared<T, H> {
+    pub open spec fn paired(&self, session: Session<T>) -> bool {
+        &&& session.matches_producer(&self.jobs_producer)
+        &&& forall|c: Reader<T>, v: ThreadView| #[trigger] self.jobs_consumer.valid_at(c, v)
+            == (c.mp_attached_at(v) && session.matches_consumer(&c))
+    }
+
     pub open spec fn ready(&self) -> bool {
         &&& 0 < self.workers.len() <= usize::MAX / 2
         &&& self.jobs_consumer.wf() && self.jobs_consumer.shared_access()
-        &&& forall|c: Reader<T>, v: ThreadView| #[trigger] self.jobs_consumer.valid_at(c, v) == c.mp_attached_at(v)
+        &&& exists|s: Session<T>| #[trigger] self.paired(s)
         &&& forall|c: Reader<T>| #[trigger] self.jobs_consumer.valid(c)
         &&& forall|c: Reader<T>| #[trigger] self.jobs_consumer.valid_release(c, Some(ReleaseOwner::standalone()))
     }
 
     pub open spec fn queue(&self, session: &Session<T>, observer: &MpCycleObserver, budget: &MpCycleBudget, view: ThreadView) -> bool {
-        &&& session.matches_producer(&self.jobs_producer)
+        &&& self.paired(*session)
         &&& !session.is_bounded()
         &&& session.observer_ready(observer, view)
         &&& session.owns_budget(budget)
@@ -102,23 +108,28 @@ impl<T, H> Shared<T, H> {
             session.bind_producer(&_queue, &jobs_producer);
             Multi::permits_shared_ownership();
             Single::requires_exclusive_ownership();
-            let ghost attached = |c: Reader<T>, v: ThreadView| c.mp_attached_at(v);
+            session.bind_consumer(&_queue, &reader);
+            let ghost attached = |c: Reader<T>, v: ThreadView| c.mp_attached_at(v) && session.matches_consumer(&c);
         }
         let jobs_consumer = {
             proof_with! { Ghost(attached), Tracked(consumer_view), Ghost(0int) }
             ClaimCell::new_for_view(reader)
         };
         let (state, _initial) = Gate::new();
-        proof_decl! { let tracked setup = (_initial.get(), session, budget, observer, view); }
-        proof_with! { |= Tracked(setup) }
-        Shared {
+        let pool = Shared {
             state,
             jobs_producer,
             jobs_consumer,
             workers,
             needs_poll: Flag::new(),
             wake_cursor: Cursor::new(),
+        };
+        proof_decl! {
+            assert(pool.paired(session));
+            let tracked setup = (_initial.get(), session, budget, observer, view);
         }
+        proof_with! { |= Tracked(setup) }
+        pool
     }
 
     #[verus_spec(result =>
@@ -371,6 +382,8 @@ impl<T,H> Shared<T,H> {
         &&& !read.busy() && read.position() == Some(initial.mp_consumed())
         &&& end.contains(p.after) && p.reader.same_handle_as(initial)
         &&& p.reader.mp_attached_at(end)
+        &&& forall|s: Session<T>| #[trigger] self.paired(s) ==>
+            s.matches_consumer(initial) && s.matches_consumer(&p.reader)
         &&& p.release.occurred() && p.release.execution() == execution()
         &&& p.release.kind() matches EventKind::Write { location, timestamp, seq_cst }
             && location == self.jobs_consumer.location() && timestamp > guard.claim_timestamp() && !seq_cst
@@ -419,14 +432,16 @@ impl<T, H> Shared<T, H> {
             self.acquired(guard, old(view)@), self.preceded_by(guard, previous),
         ensures self.polled(guard, notify, out.0@, out.1@, result, final(view)@),
             final(view)@.contains(old(view)@),
+            out.0@.before.contains(old(view)@),
     )]
     pub fn poll_claimed(
         &self,
         mut guard: ClaimGuard<'_, Reader<T>>,
         notify: impl Fn(&H),
     ) -> PollOutcome<T> {
-        proof! {
+        proof_decl! {
             self.attach(create_open_invariant_credit(), &guard, old(view)@, previous);
+            let ghost initial = *guard.payload_value();
         }
         let (_, _cleared, _, _) = {
             proof_with! { Tracked(&mut *view) }
@@ -500,6 +515,11 @@ impl<T, H> Shared<T, H> {
         proof! {
             reader.mp_attached_later(after, view@);
             self.jobs_consumer.timestamp_monotone(old(view)@, view@);
+            assert forall|s: Session<T>| #[trigger] self.paired(s) implies s.matches_consumer(&reader) by {
+                s.bind_same_consumer(&initial, &reader);
+            }
+            let ghost session = choose|s: Session<T>| self.paired(s);
+            assert(self.jobs_consumer.valid_at(reader, view@));
         }
         let (_release, _fence, _id, _, _message) = verus_exec_expr! {
             guard.release_seq_cst_event_with_view(&mut order, Tracked(&mut *view))

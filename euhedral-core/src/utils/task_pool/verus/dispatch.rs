@@ -34,7 +34,7 @@ pub ghost struct Step<'a, T> {
     pub attempt: Attempt,
     pub acquired_at: ThreadView,
     pub guard: Option<ClaimGuard<'a, Reader<T>>>,
-    pub poll: Option<PollOutcome<T>>,
+    pub poll: Option<(PollOutcome<T>, Poll<T>, ThreadView)>,
     pub idle: Option<Idle>,
     pub exit: Option<Wake>,
 }
@@ -69,6 +69,7 @@ impl<T,H> Shared<T,H> {
         tracked guard: &ClaimGuard<'_, Reader<T>>, view: ThreadView, tracked previous: Option<Handoff>)
         requires self.ready(), self.acquired(*guard, view), self.preceded_by(*guard, previous),
         ensures guard.published(), guard.payload_value().mp_attached_at(view),
+            forall|s: Session<T>| #[trigger] self.paired(s) ==> s.matches_consumer(guard.payload_value()),
             previous matches Some(h) ==> guard.previous_release() == Some(h.0.element())
                 && view.contains(h.0.element().publication_view),
         opens_invariants any
@@ -76,6 +77,8 @@ impl<T,H> Shared<T,H> {
         if let Some((message, write)) = previous {
             guard.acquire_includes_release(credit, &message, write@);
         }
+        let ghost session = choose|s: Session<T>| self.paired(s);
+        assert(self.jobs_consumer.valid_at(*guard.payload_value(), guard.publication_view()));
         guard.payload_value().mp_attached_later(guard.publication_view(), view);
     }
 

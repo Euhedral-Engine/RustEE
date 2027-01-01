@@ -48,10 +48,11 @@ and calls every slot's notifier.
 
 ## Consumer handoff
 
-Construction attaches the queue reader at its initial publication view.
-Both the first attempt and the retry establish the acquisition facts at
-the worker's current view. The first successful claim uses the initial
-publication. Each later claim requires the explicit release receipt from
+Construction binds the producer and reader to one live queue session.
+The claim cell requires this binding and reader attachment at each
+publication view. Both the first attempt and the retry establish the
+acquisition facts at the worker's current view. The first successful claim
+uses the initial publication. Each later claim requires a receipt from
 the immediately preceding holder of this cell, identified by timestamp.
 The acquired view then contains the publication view, so the reader
 remains attached when the worker polls it.
@@ -63,9 +64,13 @@ and a predecessor that never returned from the poll.
 
 ## Boundaries
 
-The worker loop and its claimed poll callback are checked separately.
-The native adapter supplies that callback. Composition requires its
-per-claim receipt and the exact callback outcome.
+The native loop passes each claim result to the worker step and repeats
+until that step signals exit. The claim and step are verified separately.
+The step requires the claim evidence, worker view and, for a successful
+reclaim, the matching predecessor receipt. The native loop does not track
+these erased receipts across threads. The checked step calls the queue
+poll directly and retains its transfer evidence before dispatch, idle or
+exit. A failed claim continues without polling.
 
 The native adapter allocates worker slots, validates the thread name,
 boxes one-shot closures, starts named threads, records thread handles,
