@@ -49,6 +49,19 @@ Shuffle selection preserves provenance for the removed entry and the remaining
 window. Return publication requires that provenance for the same session and
 publishes the resulting entry with its updated productivity.
 
-The loop proof takes the native service dispatch return bound as a callback
-contract. The built-in interceptor's exclusion protocol and the finite
+The checked selector takes the preferred entry for a request or polls the
+queue, retires completed entries, and acquires a claim for the exact selected
+handle. An acquisition failure keeps the selected entry in the shuffle window.
+A full window or a poll that finds no entry flushes the current window. The
+flush trace pairs each original entry with its authenticated publication.
+
+Dispatch spends demand only on a successful acquisition. It records an
+attempt on success or contention, and records a failure only on contention.
+Return consumes the paired claim through the selected handle's release
+callback and either holds or buffers the exact entry. The native unwind guard
+runs the same return operation.
+
+The service loop takes the dispatch return bound as a callback contract.
+Native handle callbacks must preserve claim identity and return at most their
+assigned demand. The interceptor's exclusion protocol and the finite
 publication budget are separate obligations.
