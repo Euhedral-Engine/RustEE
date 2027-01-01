@@ -98,7 +98,7 @@ const BINDINGS: &[(&str, &str)] = &[
     ),
     (
         "downstream_slot.rs",
-        "e2460ec9854cc18c25eba9e6edfb1f05f20639163e3fb03dc8baa273ba724386",
+        "7ce744625280797560211744c6ecf562d1ed20e17862b009be28212e7d141b97",
     ),
     (
         "downstream_slot/publication.rs",
@@ -372,7 +372,22 @@ fn generic_dispatch_uses_the_checked_interfaces_and_callbacks() {
         ),
         (
             "generics/downstream_slot.rs",
+            "AbstractExecutor::run(executor.as_ref(), frame)",
+            "executor.run(frame)",
+        ),
+        (
+            "generics/downstream_slot.rs",
+            "AbstractExecutor::run_batch(executor.as_ref(), frames)",
             "executor.run_batch(frames)",
+        ),
+        (
+            "generics/downstream_slot.rs",
+            "AbstractExecutor::run(executor, frame)",
+            "executor.run(frame)",
+        ),
+        (
+            "generics/downstream_slot.rs",
+            "AbstractExecutor::run_batch(executor.as_ref(), frames)",
             "frames.clear()",
         ),
         (
