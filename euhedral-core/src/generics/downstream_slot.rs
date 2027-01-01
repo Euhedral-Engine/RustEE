@@ -41,7 +41,7 @@ impl FastReceiver {
     pub(crate) fn push(&self, frame: FrameBox) {
         match self {
             Self::Interceptor(interceptor) => interceptor.push_direct(frame),
-            Self::DefaultExec(executor) => executor.run(frame),
+            Self::DefaultExec(executor) => AbstractExecutor::run(executor.as_ref(), frame),
             Self::Custom(receiver) => receiver.push(frame),
         }
     }
@@ -49,7 +49,7 @@ impl FastReceiver {
     #[inline]
     pub(crate) fn push_batch(&self, frames: &mut Vec<FrameBox>) {
         match self {
-            Self::DefaultExec(executor) => executor.run_batch(frames),
+            Self::DefaultExec(executor) => AbstractExecutor::run_batch(executor.as_ref(), frames),
             Self::Interceptor(interceptor) => {
                 for frame in frames.drain(..) {
                     interceptor.push_direct(frame);
@@ -94,7 +94,7 @@ impl<'a> FastReceiverRef<'a> {
     pub fn push(self, frame: FrameBox) {
         match self.0 {
             FastReceiverKind::Interceptor(interceptor) => interceptor.push_direct(frame),
-            FastReceiverKind::DefaultExec(executor) => executor.run(frame),
+            FastReceiverKind::DefaultExec(executor) => AbstractExecutor::run(executor, frame),
             FastReceiverKind::Custom(receiver) => receiver.push(frame),
         }
     }
