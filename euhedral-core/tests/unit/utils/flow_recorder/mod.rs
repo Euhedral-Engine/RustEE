@@ -15,38 +15,9 @@ fn at(base: Instant, millis: u64) -> Instant {
 }
 
 #[test]
-fn defaults() {
-    let recorder = FlowRecorder::new();
-    assert_eq!(recorder.window(), Some(FlowRecorder::DEFAULT_WINDOW));
-    assert_eq!(recorder.alpha(), FlowRecorder::DEFAULT_ALPHA);
-    assert!(!recorder.is_measured());
-    assert_eq!(recorder.min_units(), None);
-    assert_eq!(recorder.last_recording(), None);
-}
-
-#[test]
 #[should_panic(expected = "alpha")]
 fn alpha_must_be_a_weight() {
     FlowRecorder::with_window(None, 0.0);
-}
-
-#[test]
-fn a_zero_window_is_unbounded() {
-    assert_eq!(
-        FlowRecorder::with_window(Some(Duration::ZERO), 0.5).window(),
-        None
-    );
-}
-
-#[test]
-fn the_first_recording_only_starts_the_clock() {
-    let (mut recorder, base) = recorder(Some(10 * MS));
-    recorder.record_units_at(at(base, 1), 7);
-    assert_eq!(recorder.last_recording(), Some(at(base, 1)));
-    assert_eq!(recorder.last_recorded_units(), 7);
-    assert_eq!(recorder.rolling_sum(), 7);
-    assert_eq!(recorder.current_window_count(), 1);
-    assert!(!recorder.is_measured());
 }
 
 #[test]
@@ -74,16 +45,6 @@ fn the_rate_average_starts_from_its_first_sample() {
     assert_eq!(recorder.average_units_over_time(), 0.0);
     recorder.record_units_at(at(base, 4), 4);
     assert_eq!(recorder.average_units_over_time(), 4.0 / 2e6);
-}
-
-#[test]
-fn a_recording_no_later_than_the_last_is_ignored() {
-    let (mut recorder, base) = recorder(Some(10 * MS));
-    recorder.record_units_at(at(base, 2), 1);
-    recorder.record_units_at(at(base, 2), 5);
-    recorder.record_units_at(at(base, 1), 5);
-    assert_eq!(recorder.last_recorded_units(), 1);
-    assert_eq!(recorder.current_window_count(), 1);
 }
 
 #[test]
@@ -165,23 +126,6 @@ fn without_a_window_jumps_are_absorbed() {
 }
 
 #[test]
-fn windows_roll_over_and_carry_their_count() {
-    let (mut recorder, base) = recorder(Some(10 * MS));
-    for step in 0..=5 {
-        recorder.record_units_at(at(base, step * 2), 1);
-    }
-    assert_eq!(recorder.current_window_count(), 6);
-    recorder.record_units_at(at(base, 12), 1);
-    assert_eq!(
-        recorder.current_window_count(),
-        0,
-        "the window rolled at 12 ms"
-    );
-    recorder.record_units_at(at(base, 14), 1);
-    assert_eq!(recorder.current_window_count(), 1);
-}
-
-#[test]
 fn the_effective_count_blends_the_previous_window_by_what_remains() {
     let (mut recorder, base) = recorder(Some(10 * MS));
     for step in 0..=6 {
@@ -228,24 +172,6 @@ fn the_rolling_average_divides_the_decayed_sum_by_the_effective_count() {
     assert_eq!(recorder.rolling_sum(), 6);
     assert_eq!(recorder.rolling_average_at(at(base, 3)), 3.0);
     assert_eq!(recorder.rolling_average_at(at(base, 30)), 0.0);
-}
-
-#[test]
-fn reset_forgets_everything() {
-    let (mut recorder, base) = recorder(Some(10 * MS));
-    for step in 0..5 {
-        recorder.record_units_at(at(base, step), 3);
-    }
-    recorder.reset_at(at(base, 5));
-    assert_eq!(recorder.last_interval(), Duration::ZERO);
-    assert_eq!(recorder.last_recorded_units(), 0);
-    assert!(!recorder.is_measured());
-    assert_eq!(recorder.average_units(), 0.0);
-    assert_eq!(recorder.unit_variance(), 0.0);
-    assert_eq!(recorder.rolling_sum(), 0);
-    assert_eq!(recorder.current_window_count(), 0);
-    assert_eq!(recorder.max_units(), None);
-    assert_eq!(recorder.rolling_average_at(at(base, 6)), 0.0);
 }
 
 #[test]

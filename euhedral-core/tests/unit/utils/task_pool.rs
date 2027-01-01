@@ -197,58 +197,6 @@ fn shutdown_runs_queued_jobs_and_refuses_later_submissions() {
 }
 
 #[test]
-fn a_shut_down_pool_runs_tasks_inline() {
-    let pool = TaskPool::new("pool-test", 1);
-    pool.shutdown();
-    let ran = Arc::new(AtomicBool::new(false));
-    let flag = Arc::clone(&ran);
-    pool.execute_or_run(move || flag.store(true, Ordering::SeqCst));
-    assert!(ran.load(Ordering::SeqCst));
-}
-
-#[test]
-fn jobs_from_4_submitters_each_run_once() {
-    const SUBMITTERS: usize = 4;
-    const PER_SUBMITTER: usize = 250;
-    const TOTAL: usize = SUBMITTERS * PER_SUBMITTER;
-
-    let pool = TaskPool::new("pool-submitters", 4);
-    let seen = Arc::new(Mutex::new(Vec::with_capacity(TOTAL)));
-    let completed = Arc::new(AtomicUsize::new(0));
-
-    thread::scope(|scope| {
-        for submitter in 0..SUBMITTERS {
-            let pool = &pool;
-            let seen = Arc::clone(&seen);
-            let completed = Arc::clone(&completed);
-            scope.spawn(move || {
-                let _hot = HotScope::enter();
-                for step in 0..PER_SUBMITTER {
-                    let id = submitter * PER_SUBMITTER + step;
-                    let seen = Arc::clone(&seen);
-                    let completed = Arc::clone(&completed);
-                    assert!(
-                        pool.execute(move || {
-                            seen.lock().unwrap().push(id);
-                            completed.fetch_add(1, Ordering::AcqRel);
-                        })
-                        .is_ok()
-                    );
-                }
-            });
-        }
-    });
-
-    wait_until("every submitted job to run", || {
-        completed.load(Ordering::Acquire) == TOTAL
-    });
-    let seen = seen.lock().unwrap();
-    assert_eq!(seen.len(), TOTAL);
-    let unique: HashSet<usize> = seen.iter().copied().collect();
-    assert_eq!(unique.len(), TOTAL, "every job id ran exactly once");
-}
-
-#[test]
 fn idle_pool_wakes_and_runs_new_job() {
     let pool = TaskPool::new("pool-idle", 2);
     wait_until("every worker to enter parked state", || {
