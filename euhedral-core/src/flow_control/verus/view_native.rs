@@ -1,0 +1,168 @@
+// verus: trusted
+//! Standard reference-counted allocation operations used by views.
+
+use std::any::Any;
+#[cfg(verus_keep_ghost)]
+use std::cell::{Ref, RefCell};
+#[cfg(verus_keep_ghost)]
+use std::ops::Deref;
+use std::sync::Arc;
+use std::sync::Weak;
+use vstd::prelude::*;
+
+verus! {
+
+#[repr(transparent)]
+#[verifier::external_body]
+pub(in crate::flow_control) struct Value(Arc<dyn Any + Send + Sync>);
+
+#[repr(transparent)]
+#[verifier::external_body]
+pub(in crate::flow_control) struct WeakValue(Weak<dyn Any + Send + Sync>);
+
+pub uninterp spec fn strong_allocation(value: &Value) -> nat;
+
+pub uninterp spec fn weak_allocation(value: &WeakValue) -> nat;
+
+pub uninterp spec fn stored_type<T>(allocation: nat) -> bool;
+
+pub uninterp spec fn stored_value<T>(allocation: nat) -> T;
+
+pub uninterp spec fn data_address(owner: &Value) -> *const ();
+
+#[inline]
+#[verifier::external_body]
+pub(in crate::flow_control) fn data_ptr(owner: &Value) -> (pointer: *const ())
+    ensures pointer == data_address(owner), pointer.addr() != 0,
+{
+    Arc::as_ptr(&owner.0).cast::<()>()
+}
+
+#[inline]
+#[verifier::external_body]
+pub(in crate::flow_control) unsafe fn project_data<T: Send + Sync + 'static>(
+    pointer: *const (),
+    Ghost(owner): Ghost<&Value>,
+) -> (value: &T)
+    requires
+        pointer == data_address(owner),
+        stored_type::<T>(strong_allocation(owner)),
+    ensures *value == stored_value::<T>(strong_allocation(owner)),
+{
+    // SAFETY: the matching typed allocation is retained by the borrowed owner.
+    unsafe { &*pointer.cast::<T>() }
+}
+
+impl Value {
+    #[inline]
+    #[verifier::external_body]
+    pub(in crate::flow_control) fn erase<T: Send + Sync + 'static>(owner: Arc<T>) -> (value: Self)
+        ensures
+            stored_type::<T>(strong_allocation(&value)),
+            stored_value::<T>(strong_allocation(&value)) == *owner,
+    {
+        Self(owner)
+    }
+
+    #[inline]
+    #[verifier::external_body]
+    pub(in crate::flow_control) fn project<T: Send + Sync + 'static>(&self) -> (value: Option<&T>)
+        ensures
+            value.is_some() <==> stored_type::<T>(strong_allocation(self)),
+            value.is_some() ==> *value.unwrap() == stored_value::<T>(strong_allocation(self)),
+    {
+        self.0.downcast_ref::<T>()
+    }
+
+    #[inline]
+    #[verifier::external_body]
+    pub(in crate::flow_control) fn downcast<T: Send + Sync + 'static>(self) -> (value: Option<Arc<T>>)
+        ensures
+            value.is_some() <==> stored_type::<T>(strong_allocation(&self)),
+            value.is_some() ==> *value.unwrap() == stored_value::<T>(strong_allocation(&self)),
+    {
+        self.0.downcast::<T>().ok()
+    }
+}
+
+#[inline]
+#[verifier::external_body]
+pub(in crate::flow_control) fn clone_strong(value: &Value) -> (clone: Value)
+    ensures strong_allocation(&clone) == strong_allocation(value),
+{
+    Value(Arc::clone(&value.0))
+}
+
+#[inline]
+#[verifier::external_body]
+pub(in crate::flow_control) fn downgrade(value: &Value) -> (weak: WeakValue)
+    ensures weak_allocation(&weak) == strong_allocation(value),
+{
+    WeakValue(Arc::downgrade(&value.0))
+}
+
+#[inline]
+#[verifier::external_body]
+pub(in crate::flow_control) fn upgrade(weak: &WeakValue) -> (value: Option<Value>)
+    ensures value.is_some() ==> strong_allocation(&value.unwrap()) == weak_allocation(weak),
+{
+    weak.0.upgrade().map(Value)
+}
+
+#[inline]
+#[verifier::external_body]
+pub(in crate::flow_control) fn same_weak_allocation(a: &WeakValue, b: &WeakValue) -> (same: bool)
+    ensures same <==> weak_allocation(a) == weak_allocation(b),
+{
+    Weak::ptr_eq(&a.0, &b.0)
+}
+
+#[cfg(verus_keep_ghost)]
+#[verifier::external_type_specification]
+#[verifier::external_body]
+#[verifier::accept_recursive_types(T)]
+pub struct ExRefCell<T: ?Sized>(RefCell<T>);
+
+#[cfg(verus_keep_ghost)]
+#[verifier::external_type_specification]
+#[verifier::external_body]
+#[verifier::accept_recursive_types(T)]
+pub struct ExRef<'a, T: ?Sized>(Ref<'a, T>);
+
+pub uninterp spec fn shared_owner<'a, T: ?Sized>(guard: &Ref<'a, T>) -> &'a RefCell<T>;
+
+pub uninterp spec fn shared_value<'a, 'b, T: ?Sized>(guard: &'b Ref<'a, T>) -> &'b T;
+
+pub assume_specification<'a, T: ?Sized>[RefCell::<T>::borrow](cell: &'a RefCell<T>)
+    -> (guard: Ref<'a, T>)
+    ensures shared_owner(&guard) == cell,
+;
+
+pub assume_specification<'a, 'b, T: ?Sized>[<Ref<'a, T> as Deref>::deref](guard: &'b Ref<'a, T>)
+    -> (value: &'b T)
+    ensures value == shared_value(guard),
+;
+
+} // verus!
+
+#[cfg(not(verus_keep_ghost))]
+impl Value {
+    #[inline]
+    pub(in crate::flow_control) fn as_ptr(&self) -> *const (dyn Any + Send + Sync) {
+        Arc::as_ptr(&self.0)
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+impl Clone for Value {
+    fn clone(&self) -> Self {
+        clone_strong(self)
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+impl Clone for WeakValue {
+    fn clone(&self) -> Self {
+        Self(self.0.clone())
+    }
+}

@@ -1,8 +1,21 @@
 // verus: proven
 //! Callback-local owners retain values by epoch.
 
+use self::native::{Value, WeakValue, clone_strong, data_ptr, downgrade, project_data, upgrade};
+#[cfg(verus_keep_ghost)]
+use self::native::{
+    data_address, shared_owner, shared_value, stored_type, stored_value, strong_allocation,
+    weak_allocation,
+};
+#[cfg(verus_keep_ghost)]
+use std::cell::Ref;
+use std::cell::RefCell;
 use std::mem::MaybeUninit;
+use std::sync::Arc;
 use vstd::prelude::*;
+
+#[path = "verus/view_native.rs"]
+pub(super) mod native;
 
 verus! {
 
@@ -171,10 +184,267 @@ impl<T> Slots<T> {
 }
 
 
+impl Slots<Value> {
+    pub(super) closed spec fn typed_at<T>(&self, id: usize, epoch: u64) -> bool {
+        &&& self.has_epoch(id, epoch)
+        &&& self.value_list()[id as int].is_some()
+        &&& stored_type::<T>(self.allocation(id))
+    }
+
+    pub(super) closed spec fn allocation(&self, id: usize) -> nat {
+        strong_allocation(&self.value_list()[id as int].unwrap())
+    }
+
+    pub(super) fn project<T: Send + Sync + 'static>(&self, id: usize, epoch: u64)
+        -> (value: Option<&T>)
+        requires self.valid(),
+        ensures
+            value.is_some() <==> self.typed_at::<T>(id, epoch),
+            value.is_some() ==> *value.unwrap() == stored_value::<T>(self.allocation(id)),
+    {
+        self.get(id, epoch)?.project()
+    }
+
+    pub(super) fn clone_typed<T: Send + Sync + 'static>(&self, id: usize, epoch: u64)
+        -> (value: Option<Arc<T>>)
+        requires self.valid(),
+        ensures
+            value.is_some() <==> self.typed_at::<T>(id, epoch),
+            value.is_some() ==> *value.unwrap() == stored_value::<T>(self.allocation(id)),
+    {
+        clone_strong(self.get(id, epoch)?).downcast()
+    }
+}
+
+pub(super) enum SnapshotSlot {
+    Empty,
+    Full(Value),
+    Light(WeakValue),
+}
+
+pub(super) struct EntryValue {
+    raw_ptr: *const (),
+    pub(super) slot: SnapshotSlot,
+}
+
+impl EntryValue {
+    pub(super) closed spec fn owned_slot(&self) -> SnapshotSlot { self.slot }
+
+    pub(super) closed spec fn valid(&self) -> bool {
+        match &self.slot {
+            SnapshotSlot::Full(owner) => self.raw_ptr == data_address(owner) && self.raw_ptr.addr() != 0,
+            _ => self.raw_ptr.addr() == 0,
+        }
+    }
+
+    pub(super) const fn empty() -> (entry: Self)
+        ensures entry.valid(), entry.owned_slot() is Empty,
+    {
+        Self { raw_ptr: core::ptr::null(), slot: SnapshotSlot::Empty }
+    }
+
+    #[inline]
+    pub(super) fn new(slot: SnapshotSlot) -> (entry: Self)
+        ensures entry.valid(), entry.owned_slot() == slot,
+    {
+        let raw_ptr = match &slot {
+            SnapshotSlot::Full(owner) => data_ptr(owner),
+            _ => core::ptr::null(),
+        };
+        Self { raw_ptr, slot }
+    }
+
+    /// Projects an entry whose matching epoch has established the payload type.
+    #[inline]
+    pub(super) unsafe fn project_full<T: Send + Sync + 'static>(&self) -> (value: Option<&T>)
+        requires
+            self.valid(),
+            self.owned_slot() is Full ==> stored_type::<T>(strong_allocation(&self.owned_slot()->Full_0)),
+        ensures
+            value.is_some() <==> self.owned_slot() is Full,
+            value.is_some() ==> *value.unwrap() == stored_value::<T>(strong_allocation(&self.owned_slot()->Full_0)),
+    {
+        if self.raw_ptr.addr() == 0 {
+            return None;
+        }
+        // SAFETY: the entry retains the owner with the selected epoch's type.
+        Some(unsafe { project_data(self.raw_ptr, Ghost(&self.slot->Full_0)) })
+    }
+}
+
+pub(super) enum FullRead<'a, T> {
+    Missing,
+    Present(Option<&'a T>),
+}
+
+pub(super) closed spec fn typed_entry<T>(
+    entries: &[SnapshotEntry<EntryValue>], id: usize, epoch: u64,
+) -> bool {
+    id < entries@.len() && entries@[id as int].epoch == epoch ==> {
+        let entry = entries@[id as int].value;
+        &&& entry.valid()
+        &&& entry.owned_slot() is Full
+            ==> stored_type::<T>(strong_allocation(&entry.owned_slot()->Full_0))
+    }
+}
+
+#[inline]
+pub(super) unsafe fn read_full<T: Send + Sync + 'static>(
+    entries: &[SnapshotEntry<EntryValue>], id: usize, epoch: u64,
+) -> (read: FullRead<'_, T>)
+    requires typed_entry::<T>(entries, id, epoch),
+    ensures
+        read is Missing <==> !(id < entries@.len() && entries@[id as int].epoch == epoch),
+        read is Present ==> {
+            let slot = entries@[id as int].value.owned_slot();
+            &&& read->Present_0.is_some() <==> slot is Full
+            &&& read->Present_0.is_some()
+                ==> *read->Present_0.unwrap() == stored_value::<T>(strong_allocation(&slot->Full_0))
+        },
+{
+    match snapshot_value(entries, id, epoch) {
+        // SAFETY: the epoch identifies the type of the owner installed in the borrowed entry.
+        Some(entry) => FullRead::Present(unsafe { entry.project_full() }),
+        None => FullRead::Missing,
+    }
+}
+
+pub(super) closed spec fn published_full(
+    entry: SnapshotEntry<EntryValue>, source: Option<Value>, epoch: u64,
+) -> bool {
+    &&& entry.epoch == epoch
+    &&& entry.value.valid()
+    &&& match source {
+        Some(value) => entry.value.owned_slot() is Full
+            && strong_allocation(&entry.value.owned_slot()->Full_0) == strong_allocation(&value),
+        None => entry.value.owned_slot() is Empty,
+    }
+}
+
+pub(super) fn promote_snapshot(entries: &mut Vec<SnapshotEntry<EntryValue>>, slots: &Slots<Value>)
+    requires slots.valid(), old(entries)@.len() >= slots.epoch_list().len(),
+    ensures
+        final(entries)@.len() == old(entries)@.len(),
+        forall|i: int| 0 <= i < slots.epoch_list().len()
+            ==> published_full(#[trigger] final(entries)@[i], slots.value_list()[i], slots.epoch_list()[i]),
+        forall|i: int| slots.epoch_list().len() <= i < old(entries)@.len()
+            ==> (#[trigger] final(entries)@[i]) == old(entries)@[i],
+{
+    let epochs = slots.epochs();
+    let values = slots.values();
+    let mut i = 0;
+    while i < epochs.len()
+        invariant
+            i <= epochs.len(),
+            epochs@ == slots.epoch_list(),
+            values@ == slots.value_list(),
+            epochs.len() == values.len(),
+            epochs.len() <= entries@.len(),
+            entries@.len() == old(entries)@.len(),
+            forall|j: int| 0 <= j < i ==> published_full(#[trigger] entries@[j], values@[j], epochs@[j]),
+            forall|j: int| i <= j < entries@.len() ==> (#[trigger] entries@[j]) == old(entries)@[j],
+        decreases epochs.len() - i,
+    {
+        let entry = SnapshotEntry {
+            epoch: epochs[i],
+            value: EntryValue::new(SnapshotSlot::for_reader(values[i].as_ref(), false)),
+        };
+        proof { assert(published_full(entry, values@[i as int], epochs@[i as int])); }
+        entries.set(i, entry);
+        i += 1;
+    }
+}
+
+pub(super) enum SlotRead<'a> {
+    Empty,
+    Pinned(Value),
+    Expired(&'a WeakValue),
+}
+
+impl SnapshotSlot {
+    pub(super) fn for_reader(value: Option<&Value>, light: bool) -> (slot: Self)
+        ensures
+            match value {
+                None => slot is Empty,
+                Some(owner) if light => slot is Light
+                    && weak_allocation(&slot->Light_0) == strong_allocation(owner),
+                Some(owner) => slot is Full
+                    && strong_allocation(&slot->Full_0) == strong_allocation(owner),
+            },
+    {
+        match value {
+            None => Self::Empty,
+            Some(owner) if light => Self::Light(downgrade(owner)),
+            Some(owner) => Self::Full(clone_strong(owner)),
+        }
+    }
+
+    pub(super) fn read(&self) -> (read: SlotRead<'_>)
+        ensures
+            match self {
+                Self::Empty => read is Empty,
+                Self::Full(owner) => read is Pinned
+                    && strong_allocation(&read->Pinned_0) == strong_allocation(owner),
+                Self::Light(weak) => match read {
+                    SlotRead::Empty => false,
+                    SlotRead::Pinned(owner) => strong_allocation(&owner) == weak_allocation(weak),
+                    SlotRead::Expired(expired) => expired == weak,
+                },
+            },
+    {
+        match self {
+            Self::Empty => SlotRead::Empty,
+            Self::Full(owner) => SlotRead::Pinned(clone_strong(owner)),
+            Self::Light(weak) => match upgrade(weak) {
+                Some(owner) => SlotRead::Pinned(owner),
+                None => SlotRead::Expired(weak),
+            },
+        }
+    }
+}
+
 #[cfg_attr(not(verus_keep_ghost), derive(Clone))]
 pub(super) struct SnapshotEntry<T> {
     pub(super) epoch: u64,
     pub(super) value: T,
+}
+
+#[inline]
+pub(super) fn with_snapshot<T, R>(
+    entries: &RefCell<Vec<SnapshotEntry<T>>>,
+    guarded: impl FnOnce(&[SnapshotEntry<T>]) -> R,
+) -> (result: R)
+    requires forall|snapshot: &[SnapshotEntry<T>]| guarded.requires((snapshot,)),
+    ensures exists|guard: Ref<'_, Vec<SnapshotEntry<T>>>, snapshot: &[SnapshotEntry<T>]| {
+        &&& shared_owner(&guard) == entries
+        &&& snapshot@ == shared_value(&guard)@
+        &&& guarded.ensures((snapshot,), result)
+    },
+{
+    let held = entries.borrow();
+    let snapshot = held.as_slice();
+    let result = guarded(snapshot);
+    proof {
+        assert(snapshot@ == shared_value(&held)@);
+    }
+    result
+}
+
+/// Installs a published entry and returns the displaced owner.
+#[inline]
+pub(super) fn install_snapshot<T>(
+    entries: &mut Vec<SnapshotEntry<T>>,
+    id: usize,
+    entry: SnapshotEntry<T>,
+) -> (previous: SnapshotEntry<T>)
+    requires id < old(entries)@.len(),
+    ensures
+        final(entries)@ == old(entries)@.update(id as int, entry),
+        previous == old(entries)@[id as int],
+{
+    let mut previous = entry;
+    entries.set_and_swap(id, &mut previous);
+    previous
 }
 
 #[inline]
@@ -353,5 +623,26 @@ impl<T> Drop for Held<T> {
     #[inline]
     fn drop(&mut self) {
         self.release_inline();
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+impl Clone for SnapshotSlot {
+    fn clone(&self) -> Self {
+        match self {
+            Self::Empty => Self::Empty,
+            Self::Full(owner) => Self::Full(owner.clone()),
+            Self::Light(weak) => Self::Light(weak.clone()),
+        }
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+impl Clone for EntryValue {
+    fn clone(&self) -> Self {
+        Self {
+            raw_ptr: self.raw_ptr,
+            slot: self.slot.clone(),
+        }
     }
 }

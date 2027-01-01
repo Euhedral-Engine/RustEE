@@ -1,3 +1,4 @@
+// verus: proven
 //! A placement policy on a vertex: one callback that runs on every frame before the vertex routes it.
 //!
 //! The policy sees the frame and the CPUs the lattice routes with now, and says where the frame goes by setting its
@@ -23,44 +24,92 @@
 //! light reader (a producer thread that is not registered) upgrades one weak reference to read it, so a push costs it one
 //! reference-count pair and a pull costs it one for the whole pull.
 
+#[cfg(not(verus_keep_ghost))]
 use super::registry::UpstreamRegistry;
+#[cfg(not(verus_keep_ghost))]
 use super::views::{Cell, View};
+#[cfg(not(verus_keep_ghost))]
 use crate::frames::FrameBox;
+#[cfg(not(verus_keep_ghost))]
 use euhedral_hardware_utils::util::CpuSet;
 use std::cell::UnsafeCell;
+use vstd::prelude::*;
+
+#[path = "verus/placement_cell.rs"]
+mod cell_access;
+#[cfg(verus_keep_ghost)]
+pub use cell_access::Access;
+use cell_access::{exclusive, shared};
+#[cfg(not(verus_keep_ghost))]
 use std::sync::Arc;
+#[cfg(not(verus_keep_ghost))]
 use std::sync::LazyLock;
 
 /// What a placement policy is: it may change the frame's origin and routing policy, given the CPUs the lattice routes
 /// with, and returns whether it placed the frame. Called concurrently from many threads: `Fn`, never `FnMut`.
+#[cfg(not(verus_keep_ghost))]
 pub type PlacementPolicy = dyn Fn(&mut FrameBox, &CpuSet) -> bool + Send + Sync + 'static;
 
+#[cfg(not(verus_keep_ghost))]
 static NO_CPUS: LazyLock<CpuSet> = LazyLock::new(CpuSet::new);
 
 /// The policy a placement has until its owner sets one: places nothing.
+#[cfg(not(verus_keep_ghost))]
 fn no_placement(_frame: &mut FrameBox, _cpus: &CpuSet) -> bool {
     false
 }
 
-/// A plain value that is written only while nothing reads it (before the lattice that owns it starts) and read freely
-/// afterwards: no atomic, no lock.
+verus! {
+
+/// A plain value that can be replaced under exclusive access and read after publication.
 pub struct SetBeforeStart<T>(UnsafeCell<T>);
+
+impl<T> SetBeforeStart<T> {
+    pub closed spec fn readable(&self, access: &Access<T>) -> bool {
+        access.matches(&self.0)
+    }
+}
+
+} // verus!
 
 // SAFETY: the value is written only through `set`, whose contract requires exclusive access during replacement and
 // synchronization with every later reader; reads are shared references to a `Sync` value.
+#[cfg(not(verus_keep_ghost))]
 unsafe impl<T: Send + Sync> Sync for SetBeforeStart<T> {}
 
+#[verus_verify]
 impl<T> SetBeforeStart<T> {
     /// A cell holding `value`.
+    #[verus_spec(cell =>
+        with -> access: Tracked<Access<T>>
+        ensures cell.readable(&access@), access@.value() == value,
+    )]
     pub const fn new(value: T) -> Self {
-        Self(UnsafeCell::new(value))
+        proof_decl! { let tracked access; }
+        let cell = {
+            proof_with! { => Tracked(access) }
+            cell_access::new_cell(value)
+        };
+        proof_with! { |= Tracked(access) }
+        Self(cell)
     }
 
     /// The value.
     #[inline]
-    pub fn get(&self) -> &T {
-        // SAFETY: the caller of `set` excludes reads and outstanding shared references during replacement.
-        unsafe { &*self.0.get() }
+    #[verus_spec(value =>
+        with Tracked(access): Tracked<&'a Access<T>>
+        requires self.readable(access),
+        ensures *value == access.value(),
+    )]
+    #[allow(
+        clippy::needless_lifetimes,
+        reason = "the proof permission uses the borrow lifetime"
+    )]
+    pub fn get<'a>(&'a self) -> &'a T {
+        // SAFETY: writers exclude readers during replacement and synchronize with later readers.
+        unsafe {
+            verus_exec_expr! { shared(&self.0, Tracked(access)) }
+        }
     }
 
     /// Replaces the value.
@@ -69,19 +118,29 @@ impl<T> SetBeforeStart<T> {
     ///
     /// The caller must have exclusive access to the cell value during replacement, with no outstanding shared
     /// references. Every later reader must synchronize with the replacement.
+    #[verus_spec(
+        with Tracked(access): Tracked<&mut Access<T>>
+        requires self.readable(old(access)),
+        ensures self.readable(final(access)), final(access).value() == value,
+    )]
     pub unsafe fn set(&self, value: T) {
-        // SAFETY: the caller has exclusive access to the value during replacement.
-        unsafe { *self.0.get() = value };
+        // SAFETY: the caller has exclusive, synchronized access during replacement.
+        let current = unsafe {
+            verus_exec_expr! { exclusive(&self.0, Tracked(access)) }
+        };
+        *current = value;
     }
 }
 
 /// The placement of one vertex: its policy and the CPUs it is given.
+#[cfg(not(verus_keep_ghost))]
 pub struct Placement {
     /// Written only by [`set_policy`](Self::set_policy), while nothing reads it.
     policy: SetBeforeStart<Box<PlacementPolicy>>,
     cpus: Cell<CpuSet>,
 }
 
+#[cfg(not(verus_keep_ghost))]
 impl Placement {
     /// A placement whose policy places nothing.
     pub fn new(registry: &UpstreamRegistry) -> Arc<Self> {
@@ -147,11 +206,13 @@ impl Placement {
 }
 
 /// The policy and the CPUs of a read of the view, for the length of [`Placement::within`].
+#[cfg(not(verus_keep_ghost))]
 pub struct PlacementView<'a> {
     policy: &'a PlacementPolicy,
     cpus: &'a CpuSet,
 }
 
+#[cfg(not(verus_keep_ghost))]
 impl PlacementView<'_> {
     /// Runs the policy on `frame`: no view is read. Returns whether the policy placed the frame.
     #[inline]
@@ -160,6 +221,7 @@ impl PlacementView<'_> {
     }
 }
 
+#[cfg(not(verus_keep_ghost))]
 impl std::fmt::Debug for Placement {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Placement").finish_non_exhaustive()
