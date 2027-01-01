@@ -489,6 +489,12 @@ pub(super) fn proven_problems(
                         | "vstd::resource::algebra::ResourceAlgebra"
                         | "vstd::resource::frac::FractionRA"
                 ) | (
+                    "euhedral-core/src/flow_control/wake.rs",
+                    "vstd::wrapping::u64_specs::wrapping_add"
+                ) | (
+                    "euhedral-core/src/flow_control/vertex/registration.rs",
+                    "vstd::resource::algebra::Resource" | "vstd::resource::frac::FractionRA"
+                ) | (
                     "euhedral-core/src/flow_control/identity.rs",
                     "vstd::resource::algebra::Resource"
                         | "vstd::resource::algebra::ResourceAlgebra"

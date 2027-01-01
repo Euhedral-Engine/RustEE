@@ -93,6 +93,13 @@ The [trust checks](../../docs/verus/trust-checks.md)
 audit the boundary between the verified and native builds. Native callbacks
 require review.
 
+Flow-control views rely on a narrow standard-library boundary for Arc and
+Weak allocation identity, Any type projection, and RefCell shared borrows.
+Placement relies on UnsafeCell projection under caller-owned shared or
+exclusive access. The trust manifest pins those wrappers. Access ordering,
+callback effects, and the lifetime of native payloads follow their caller
+contracts.
+
 ## Runtime coverage
 
 Proof results concern normal returns. Frame proofs cover the local effects

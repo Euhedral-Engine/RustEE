@@ -149,6 +149,8 @@ Compact index of RustEE changes, newest first. Scan [Breaking Changes](#breaking
 
 | Date | Crates | Label | Upgrade Impact | Summary | Details |
 |---|---|---|---|---|---|
+| 2027-01-01 | core | `fix` | Behavior | Preserve accepted vertex mappings during close | [Details](docs/changelog/2027-01.md#preserve-accepted-vertex-mappings-during-close-euhedral-core-2027-01-01) |
+| 2027-01-01 | core | `tests` | None | Verify core flow control | [Details](docs/changelog/2027-01.md#verify-core-flow-control-euhedral-core-2027-01-01) |
 | 2027-01-01 | core | `tests` | None | Verify core utilities | [Details](docs/changelog/2027-01.md#verify-core-utilities-euhedral-core-2027-01-01) |
 | 2027-01-01 | core | `fix` | Behavior | Clear stale flow measurements on restart | [Details](docs/changelog/2027-01.md#clear-stale-flow-measurements-on-restart-euhedral-core-2027-01-01) |
 | 2027-01-01 | core | `fix` | Behavior | Keep task pool workers alive after a panic during cleanup | [Details](docs/changelog/2027-01.md#keep-task-pool-workers-alive-after-a-panic-during-cleanup-euhedral-core-2027-01-01) |

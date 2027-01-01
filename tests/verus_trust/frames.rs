@@ -8,8 +8,8 @@ use super::sha256::sha256;
 use super::tokens::{Token, tokens};
 use super::workspace::Source;
 
-const HEADER: &str = "5885b340206407e94ef25db467a16962c856bae8e3c92096a91143354d1a0686";
-const ORIGIN: &str = "f4ed8327519662eb40458a6b501c56b4777a1456f3d3238ebb991d48f2e388a0";
+const HEADER: &str = "b620c6348ab2d25074b17a58f287e5fd19b4478ce2457ba8172b88cf90dd0d78";
+const ORIGIN: &str = "4c2408cf123e48e972f858ba089d35b5b5a45d09194806b707c8d56e019af785";
 const PLACEMENT: &str = "a9be9542b1621d45b7205b1aacd5297f2f29037764b66d2eaf8d1ba1d3d01e58";
 const BOX_OWNER: &str = "a4bbb42e9f4c3cf58d586c6d637ecb68a82953196d5a70bbb37bcc358939caf4";
 
@@ -89,7 +89,7 @@ const OWNER_ITEMS: &[(&str, &str)] = &[
 const ORDERING_LEAVES: &[(&str, &str)] = &[
     (
         "euhedral-core/src/frames/base/header_values.rs",
-        "de6f76bc1dea653284219a8c77f2fbcd3fbbe709193e19bb0e7f252ff440a52d",
+        "594591252e10c55c91d72804abb75c2c414dd848cce8a5fec178a5840244552b",
     ),
     (
         "euhedral-core/src/frames/pipeline/routing.rs",
@@ -440,23 +440,30 @@ pub(super) unsafe fn recover_failure<T>(pointer: *mut T) -> Box<T> {",
             "{header_path}:1: header must forward original placement, switch and routing inputs"
         ));
     }
-    if !source(header_path).is_some_and(|source| {
-        let body = tokens(&source.text);
+    if !source(header_path).is_some_and(|header| {
+        let body = tokens(&header.text);
         unconditional_module_item(
             &body,
             "impl PlacementMark {",
             "pub(crate) const NO_CPU: u16 = header_values::NO_CPU; }",
-        ) && unconditional_module_item(
-            &body,
-            "#[inline] const fn routing_policy_from_bits(bits: u8) -> RoutingPolicy {",
-            "match bits & POLICY_MASK {
-                1 => RoutingPolicy::SocketLocal,
-                2 => RoutingPolicy::CacheLocal,
-                _ => RoutingPolicy::Anywhere,
-            } }",
-        ) && unconditional_item_start(&body, &tokens("use crate::flow_control::RoutingPolicy;"))
-            .is_some()
-            && unconditional_item_start(&body, &tokens("use header_flags::POLICY_MASK;")).is_some()
+        ) && unconditional_item_start(&body, &tokens("use crate::flow_control::RoutingPolicy;")).is_some()
+            && source("euhedral-core/src/frames/base/header_flags.rs").is_some_and(|flags| {
+                let flags = tokens(&flags.text);
+                unconditional_item_start(&flags, &tokens("use crate::flow_control::RoutingPolicy;")).is_some()
+                    && unconditional_item_start(&flags, &tokens("verus! {")).is_some()
+                    && unique_item_body(&flags, "verus! {").is_some_and(|block| {
+                        unconditional_module_item(
+                            &block[..block.len() - 1],
+                            "#[inline] pub(super) const fn routing_policy_from_bits(bits: u8) -> (policy: RoutingPolicy)
+                            ensures policy.spec_level() == match bits & POLICY_MASK { 1 => 1nat, 2 => 2nat, _ => 0nat }, {",
+                            "match bits & POLICY_MASK {
+                                1 => RoutingPolicy::SocketLocal,
+                                2 => RoutingPolicy::CacheLocal,
+                                _ => RoutingPolicy::Anywhere,
+                            } }",
+                        )
+                    })
+            })
     }) {
         problems.push(format!(
             "{header_path}:1: header adapters must use the verified origin sentinel and decode routing levels"
@@ -842,7 +849,7 @@ fn header_inputs_reject_divergent_sentinels_and_policy_levels() {
             "verified origin sentinel",
         ),
         (
-            "euhedral-core/src/frames/base/header.rs",
+            "euhedral-core/src/frames/base/header_flags.rs",
             "1 => RoutingPolicy::SocketLocal,",
             "1 => RoutingPolicy::CacheLocal,",
             "decode routing levels",

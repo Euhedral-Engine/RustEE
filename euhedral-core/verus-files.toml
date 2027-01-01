@@ -11,11 +11,13 @@ proven = [
     "src/flow_control/hot_source/word.rs",
     "src/flow_control/identity.rs",
     "src/flow_control/mod.rs",
+    "src/flow_control/placement.rs",
     "src/flow_control/registry_owner.rs",
     "src/flow_control/registry_workers.rs",
     "src/flow_control/upstream_handoff.rs",
     "src/flow_control/upstream_schedule.rs",
     "src/flow_control/vertex/operations.rs",
+    "src/flow_control/vertex/registration.rs",
     "src/flow_control/verus/edge_order.rs",
     "src/flow_control/verus/edge_publication.rs",
     "src/flow_control/verus/handoff_setup.rs",
@@ -101,6 +103,8 @@ proven = [
 "src/flow_control/edge_slot/borrow.rs" = "e2b9867ca345641962d3d91e9425b4b7fa498119a8cb924c339d109231f80155"
 "src/flow_control/edge_slot/teardown.rs" = "1889eeb65e6f8f622d709ae963595e48f1b1cafd92ec784249e74d8e5eb19d88"
 "src/flow_control/routing_policy.rs" = "a92c8d09dafb28e156c32b2e21e9a2a6d4397503c29b58480994d827a96c99a6"
+"src/flow_control/verus/placement_cell.rs" = "b143e6ca9b1009e1284e63ea9f0d9dbe6b7b6bbfd17c5455ea786854cc8b1b8d"
+"src/flow_control/verus/view_native.rs" = "4832d748d4b3a63d89fd69af598c1ca50a58569382a4724d85322077454e1bbd"
 "src/frames/base/box_owner.rs" = "a4bbb42e9f4c3cf58d586c6d637ecb68a82953196d5a70bbb37bcc358939caf4"
 "src/ingest/access.rs" = "edb3bf40b7857a71248ba533827f8bc6e3c59f2516e57612458e1cdeeae98dc1"
 "src/lib.rs" = "239772237fb902aa529528043c7e2605ab287322537a45056108a8e5995c10b6"

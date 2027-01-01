@@ -1,7 +1,9 @@
 //! Guard flow-control mounts and the native adapters that call verified operations.
 
 use super::Source;
-use super::rules::{unconditional_item_start, unique_item_body, unique_item_start};
+use super::rules::{
+    unconditional_item_start, unconditional_module_item, unique_item_body, unique_item_start,
+};
 use super::tokens::{Token, tokens};
 
 const MODULE: &str = "euhedral-core/src/flow_control/mod.rs";
@@ -9,6 +11,7 @@ const RECEIVER: &str = "euhedral-core/src/flow_control/hot_receiver.rs";
 const SCHEDULE: &str = "euhedral-core/src/flow_control/upstream_schedule.rs";
 const HOT_SLOT: &str = "euhedral-core/src/flow_control/hot_source/slot.rs";
 const IDENTITY: &str = "euhedral-core/src/flow_control/identity.rs";
+const PLACEMENT: &str = "euhedral-core/src/flow_control/placement.rs";
 const VIEW_STORAGE: &str = "euhedral-core/src/flow_control/view_storage.rs";
 const EDGE_SLOT: &str = "euhedral-core/src/flow_control/edge_slot.rs";
 const EDGE_TEARDOWN: &str = "euhedral-core/src/flow_control/edge_slot/teardown.rs";
@@ -27,17 +30,148 @@ const NATIVE_IDENTITY: &[&str] = &["impl IdentityAllocator {
         self.try_allocate().expect(\"flow control identities exhausted\")
     }
 }"];
-const NATIVE_VIEW_STORAGE: &[&str] = &["impl<T> Drop for Held<T> {
+const NATIVE_PLACEMENT: &[&str] = &[
+    r##"use super::registry::UpstreamRegistry;"##,
+    r##"use super::views::{Cell, View}"##,
+    r##"use crate::frames::FrameBox;"##,
+    r##"use euhedral_hardware_utils::util::CpuSet;"##,
+    r##"use std::sync::Arc;"##,
+    r##"use std::sync::LazyLock;"##,
+    r##"pub type PlacementPolicy = dyn Fn(&mut FrameBox, &CpuSet) -> bool + Send + Sync + 'static;"##,
+    r##"static NO_CPUS: LazyLock<CpuSet> = LazyLock::new(CpuSet::new);"##,
+    r##"fn no_placement(_frame: &mut FrameBox, _cpus: &CpuSet) -> bool {
+    false
+}"##,
+    r##"unsafe impl<T: Send + Sync> Sync for SetBeforeStart<T> {}"##,
+    r##"pub struct Placement {
+    /// Written only by [`set_policy`](Self::set_policy), while nothing reads it.
+    policy: SetBeforeStart<Box<PlacementPolicy>>,
+    cpus: Cell<CpuSet>,
+}"##,
+    r##"impl Placement {
+    /// A placement whose policy places nothing.
+    pub fn new(registry: &UpstreamRegistry) -> Arc<Self> {
+        Arc::new(Self {
+            policy: SetBeforeStart::new(Box::new(no_placement)),
+            cpus: registry.cell(),
+        })
+    }
+
+    /// Sets the policy.
+    ///
+    /// # Safety
+    ///
+    /// The caller must have exclusive access to the policy during replacement, with no outstanding shared
+    /// references. Every later read must synchronize with the replacement. A vertex owner can ensure this by
+    /// setting the policy before ingesting any source.
+    pub unsafe fn set_policy(
+        &self,
+        policy: impl Fn(&mut FrameBox, &CpuSet) -> bool + Send + Sync + 'static,
+    ) {
+        // SAFETY: the caller's contract, passed on.
+        unsafe { self.policy.set(Box::new(policy)) };
+    }
+
+    /// Publishes the CPUs the policy is given from now on.
+    pub fn publish_cpus(&self, registry: &UpstreamRegistry, cpus: CpuSet) {
+        registry.set_cell(&self.cpus, Some(Arc::new(cpus)));
+    }
+
+    /// Runs the policy on `frame`, reading the CPUs from `view`, the read the caller is already in (a vertex routes a
+    /// frame inside a read of its routing generation). Returns whether the policy placed the frame.
     #[inline]
-    fn drop(&mut self) { self.release_inline(); }
-}"];
-const NATIVE_VERTEX_OPERATIONS: &[&str] = &["use crate::utils::math::unsigned_multiply_high;"];
+    pub fn apply_in(&self, view: &View<'_>, frame: &mut FrameBox) -> bool {
+        self.policy.with_selection(
+            || view.get(&self.cpus),
+            || &*NO_CPUS,
+            |policy, cpus| policy(frame, cpus),
+        )
+    }
+
+    /// Runs `f` inside one read of the view, with the policy and the CPUs as that read sees them, for a stretch of work
+    /// that places many frames (a pull): the view is read once, not for every frame. The read stays open while `f`
+    /// runs, so a worker does not take in a newer CPU set until the next read; nothing `f` does through the registry is
+    /// held up by it.
+    pub fn within<R>(
+        &self,
+        registry: &Arc<UpstreamRegistry>,
+        f: impl FnOnce(&PlacementView<'_>) -> R,
+    ) -> R {
+        registry.with_view(|view| {
+            self.policy.with_selection(
+                || view.get(&self.cpus),
+                || &*NO_CPUS,
+                |policy, cpus| {
+                    f(&PlacementView {
+                        policy: &**policy,
+                        cpus,
+                    })
+                },
+            )
+        })
+    }
+
+    /// Runs the policy on `frame` in a read of its own; returns whether it placed the frame.
+    pub fn apply(&self, registry: &Arc<UpstreamRegistry>, frame: &mut FrameBox) -> bool {
+        registry.with_view(|view| self.apply_in(view, frame))
+    }
+}"##,
+    r##"pub struct PlacementView<'a> {
+    policy: &'a PlacementPolicy,
+    cpus: &'a CpuSet,
+}"##,
+    r##"impl PlacementView<'_> {
+    /// Runs the policy on `frame`: no view is read. Returns whether the policy placed the frame.
+    #[inline]
+    pub fn apply(&self, frame: &mut FrameBox) -> bool {
+        (self.policy)(frame, self.cpus)
+    }
+}"##,
+    r##"impl std::fmt::Debug for Placement {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Placement").finish_non_exhaustive()
+    }
+}"##,
+];
+const NATIVE_VIEW_STORAGE: &[&str] = &[
+    r##"impl<T> Drop for Held<T> {
+    #[inline]
+    fn drop(&mut self) {
+        self.release_inline();
+    }
+}"##,
+    r##"impl Clone for SnapshotSlot {
+    fn clone(&self) -> Self {
+        match self {
+            Self::Empty => Self::Empty,
+            Self::Full(owner) => Self::Full(owner.clone()),
+            Self::Light(weak) => Self::Light(weak.clone()),
+        }
+    }
+}"##,
+    r##"impl Clone for EntryValue {
+    fn clone(&self) -> Self {
+        Self {
+            raw_ptr: self.raw_ptr,
+            slot: self.slot.clone(),
+        }
+    }
+}"##,
+];
+const NATIVE_VERTEX_OPERATIONS: &[&str] = &[
+    "use crate::frames::decode_origin;",
+    "use crate::utils::math::unsigned_multiply_high;",
+];
 const NATIVE_SCHEDULE: &[&str] = &["use crate::utils::math::unsigned_multiply_high;"];
 // These native adapters own the callbacks, control flow and argument binding.
 const NATIVE_BINDINGS: &[(&str, &str)] = &[
     (
+        "euhedral-core/src/flow_control/views.rs",
+        "4672b5aa263957154747e197d348e9b4ad2ce2fbc5f14684a0ea2595914a8c55",
+    ),
+    (
         "euhedral-core/src/flow_control/edge.rs",
-        "89c968351cab7d0eecb604f6961c6edd3251cc70decab2629cd4637991ae8799",
+        "7efa27ab1d4619e106a7a1b986512ba9b6c7927d19311eba4f4ea5130dea0ca6",
     ),
     (
         "euhedral-core/src/flow_control/hot_source.rs",
@@ -45,7 +179,7 @@ const NATIVE_BINDINGS: &[(&str, &str)] = &[
     ),
     (
         "euhedral-core/src/flow_control/registry.rs",
-        "acb75ebc5d283da2c2b1e5ece457fb78e72d18349b8fe13fe9225f8093fe47b0",
+        "b96a1c4bc61f9b1bb0d12c5fc29b8779f3f7497002e8184a86837ff96dcf262c",
     ),
     (
         "euhedral-core/src/flow_control/upstream_queue.rs",
@@ -53,7 +187,7 @@ const NATIVE_BINDINGS: &[(&str, &str)] = &[
     ),
     (
         "euhedral-core/src/flow_control/vertex.rs",
-        "1a952f821f8e2871b0b3dba921dc3114529c175a73b1199f30cb053ba22968df",
+        "39051294423a0d1ab5698f85425be805c6a620b32f66a12647b336d97acdf817",
     ),
 ];
 const NATIVE_RECEIVER: &[&str] = &[
@@ -86,7 +220,6 @@ const NATIVE_RECEIVER: &[&str] = &[
 const NATIVE_MODULE: &[&str] = &[
     "pub mod edge;",
     "pub mod hot_source;",
-    "pub mod placement;",
     "pub mod registry;",
     "pub mod upstream_queue;",
     "pub mod vertex;",
@@ -117,6 +250,7 @@ pub(super) fn allows_native_item(path: &str, body: &[Token], start: usize) -> bo
         SCHEDULE => NATIVE_SCHEDULE,
         HOT_SLOT => NATIVE_HOT_SLOT,
         IDENTITY => NATIVE_IDENTITY,
+        PLACEMENT => NATIVE_PLACEMENT,
         VIEW_STORAGE => NATIVE_VIEW_STORAGE,
         EDGE_SLOT => NATIVE_EDGE_SLOT,
         VERTEX_OPERATIONS => NATIVE_VERTEX_OPERATIONS,
@@ -147,7 +281,14 @@ pub(super) fn allows_leaf_mount(path: &str, body: &[Token], at: usize) -> bool {
             r#"#[path = "verus/edge_order.rs"] mod order;"#,
             r#"#[path = "verus/edge_publication.rs"] mod publication;"#,
         ],
-        MODULE => &[r#"#[path = "vertex/operations.rs"] mod vertex_operations;"#],
+        "euhedral-core/src/flow_control/placement.rs" => {
+            &[r#"#[path = "verus/placement_cell.rs"] mod cell_access;"#]
+        }
+        VIEW_STORAGE => &[r#"#[path = "verus/view_native.rs"] pub(super) mod native;"#],
+        MODULE => &[
+            r#"#[path = "vertex/operations.rs"] mod vertex_operations;"#,
+            r#"#[path = "vertex/registration.rs"] mod vertex_registration;"#,
+        ],
         "euhedral-core/src/flow_control/handoff.rs" => {
             &[r#"#[path = "verus/handoff_setup.rs"] mod handoff_setup;"#]
         }
@@ -229,7 +370,7 @@ pub(super) fn allows_flow_loop_invariant(path: &str, body: &[Token], start: usiz
             r#"#[cfg_attr(verus_keep_ghost, verus_spec(
         invariant
             index <= workers@.len(),
-            make_entry.requires(()),
+            forall|i: int| 0 <= i < workers@.len() ==> #[trigger] make_entry.requires((workers@[i].queue_id,)),
             forall|i: int| initial.contains_key(i) <==> 0 <= i < workers@.len(),
             forall|i: int| 0 <= i < workers@.len() ==> #[trigger] can_publish(&workers@[i].producer, initial[i])
                 && initial[i].1.remaining() >= 2,
@@ -244,7 +385,7 @@ pub(super) fn allows_flow_loop_invariant(path: &str, body: &[Token], start: usiz
                 &&& access[i].3@.contains(initial[i].3@)
                 &&& receipts[i].1.accepted()
                 &&& access[i].0.published_offer(&receipts[i].1, receipts[i].0@)
-                &&& make_entry.ensures((), receipts[i].0@)
+                &&& make_entry.ensures((workers@[i].queue_id,), receipts[i].0@)
             },
         decreases workers@.len() - index,
     ))]
@@ -494,7 +635,16 @@ pub(super) fn problems(sources: &[Source]) -> Vec<String> {
         (SCHEDULE, NATIVE_SCHEDULE, "verus! {"),
         (HOT_SLOT, NATIVE_HOT_SLOT, "verus! {"),
         (IDENTITY, NATIVE_IDENTITY, "verus! {"),
-        (VIEW_STORAGE, NATIVE_VIEW_STORAGE, "verus! {"),
+        (
+            PLACEMENT,
+            NATIVE_PLACEMENT,
+            r#"#[path = "verus/placement_cell.rs"] mod cell_access;"#,
+        ),
+        (
+            VIEW_STORAGE,
+            NATIVE_VIEW_STORAGE,
+            r#"#[path = "verus/view_native.rs"] pub(super) mod native;"#,
+        ),
         (EDGE_SLOT, NATIVE_EDGE_SLOT, "verus! {"),
         (VERTEX_OPERATIONS, NATIVE_VERTEX_OPERATIONS, "verus! {"),
     ] {
@@ -534,6 +684,7 @@ pub(super) fn problems(sources: &[Source]) -> Vec<String> {
                 "mod edge_slot;",
                 "mod handoff;",
                 "mod identity;",
+                "pub mod placement;",
                 "mod registry_owner;",
                 "mod registry_workers;",
                 "mod upstream_handoff;",
@@ -569,6 +720,70 @@ pub(super) fn problems(sources: &[Source]) -> Vec<String> {
         problems.push(format!(
             "{math}:1: multiply-high must re-export the verified function"
         ));
+    }
+    type NativeMethod = (&'static str, &'static str);
+    let registration_bindings: &[(&str, &str, &[NativeMethod])] = &[
+        (
+            "euhedral-core/src/flow_control/registry.rs",
+            "impl UpstreamRegistry {",
+            &[
+                (
+                    "pub(super) fn count_handle(&self) {",
+                    "self.upstream_count.increment_and_get(); }",
+                ),
+                (
+                    "pub(super) fn publish_counted_handle(&self, handle: Arc<dyn UpstreamHandle>) {",
+                    "self.publish_handle(handle, false); }",
+                ),
+                (
+                    "pub fn remove_handle(&self) {",
+                    "self.upstream_count.decrement_and_get(); }",
+                ),
+            ],
+        ),
+        (
+            "euhedral-core/src/flow_control/vertex.rs",
+            "impl UpstreamInterceptor {",
+            &[
+                (
+                    "fn register_handle(&self, handle: Arc<dyn UpstreamHandle>) {",
+                    "let _ = self.registration.publish(
+                        handle,
+                        |_| self.registry.count_handle(),
+                        |_| self.registry.remove_handle(),
+                        |handle| {
+                            let mut abort = RegistrationAbort { interceptor: self, armed: true, };
+                            self.registry.publish_counted_handle(handle);
+                            abort.armed = false;
+                        },
+                    ); }",
+                ),
+                (
+                    "fn finish_with(&self, on_first: impl FnOnce()) -> bool {",
+                    "self.registration.finish(|_| self.registry.remove_handle(), on_first).0 }",
+                ),
+            ],
+        ),
+    ];
+    for (path, owner, bindings) in registration_bindings {
+        if !sources
+            .iter()
+            .find(|source| source.path == *path)
+            .is_some_and(|source| {
+                let body = tokens(&source.text);
+                unconditional_item_start(&body, &tokens(owner)).is_some()
+                    && unique_item_body(&body, owner).is_some_and(|implementation| {
+                        let methods = &implementation[..implementation.len() - 1];
+                        bindings
+                            .iter()
+                            .all(|(head, body)| unconditional_module_item(methods, head, body))
+                    })
+            })
+        {
+            problems.push(format!(
+                "{path}:1: registration count adapters differ from their reviewed bindings"
+            ));
+        }
     }
     for (path, digest) in NATIVE_BINDINGS {
         if !sources

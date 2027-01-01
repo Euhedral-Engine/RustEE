@@ -122,6 +122,8 @@ RECORDER_ADAPTERS = {
     "euhedral_core::verus::flow_recorder::weight_error": "euhedral-core/src/utils/flow_recorder/weight_error.rs",
 }
 FLOW_MODULES = {
+    "src/flow_control/placement.rs": "flow_control::placement",
+    "src/flow_control/vertex/registration.rs": "flow_control::vertex_registration",
     "src/flow_control/verus/handoff_setup.rs": "flow_control::handoff::handoff_setup",
     "src/flow_control/verus/registry_broadcast.rs": "flow_control::registry_workers::broadcast",
     "src/flow_control/verus/edge_publication.rs": "flow_control::edge_slot::publication",
@@ -144,6 +146,8 @@ FLOW_MODULES = {
 ROUTING_POLICY_MODULE = "euhedral_core::flow_control::routing_policy"
 TRUSTED_FLOW_MODULES = {
     ROUTING_POLICY_MODULE: "src/flow_control/routing_policy.rs",
+    "euhedral_core::flow_control::placement::cell_access": "src/flow_control/verus/placement_cell.rs",
+    "euhedral_core::flow_control::view_storage::native": "src/flow_control/verus/view_native.rs",
     "euhedral_core::flow_control::edge_slot::borrow": "src/flow_control/edge_slot/borrow.rs",
 }
 FLOW_ADAPTER_MODULES = {
@@ -289,11 +293,14 @@ CORE_ENUM_RESOLUTIONS = {
         "e1958b585298e6ef4620414badc93b92b4b69a1cf84f48b4c5029b9d789e4802",
     ),
     "euhedral_core::flow_control::wake::_VERUS_VERIFIED_drain_step": (
-        "05866bd9150ba624dd546d288139e7325f2b8e84e19d7dfb889447322d9458d9",
-        "a546fcbdbda30634a8a6d82cb506a0c5204a47e3f28a308a6a486332dfc61680",
+        "564d240c6f2dbafea371eeaaf4a38070e76faf1d50acc36180b5cb823f1b38e1",
+        "9beace55281f3591dba6d6aa31faca5b8453430cc47d458613d3eb05d61ef09c",
     ),
     "euhedral_core::flow_control::upstream_handoff::impl&%7::_VERUS_VERIFIED_run": (
         "43de1bdf8a594f82382ba34d3e96d668bb8587125eb35546493bf9e836ca5dfd",
+    ),
+    "euhedral_core::flow_control::view_storage::impl&%6::read": (
+        "669b8ec898669974ee4f71bd1b64e6d057edfdbd48a178a1a36026e265012e72",
     ),
 }
 
@@ -1052,13 +1059,17 @@ def recorder_adapter(record):
             and record.path.rpartition("::")[0] == record.owner)
 
 
-def derived_average_equality(record):
-    if record.owner != "euhedral_core::verus::average_flow" or record.mode != "Spec" or record.external:
+def derived_equality_spec(record):
+    if record.mode != "Spec" or record.external or not comparison_standard_source(record):
         return False
     owner, _, name = record.path.rpartition("::")
-    if owner != record.owner or not re.fullmatch(r"default%extension_impl%impl&%[0-9]+%%%obeys_eq_spec", name):
+    if owner != record.owner:
         return False
-    return comparison_standard_source(record)
+    if owner == "euhedral_core::flow_control::vertex_operations":
+        return name == "default%extension_impl%impl&%1%%%obeys_eq_spec"
+    return owner == "euhedral_core::verus::average_flow" and re.fullmatch(
+        r"default%extension_impl%impl&%[0-9]+%%%obeys_eq_spec", name
+    ) is not None
 
 
 def comparison_standard_source(record):
@@ -1119,7 +1130,7 @@ def check_clients(files, records, sourced=()):
     mounted = set()
     with_bodies = set()
     for record in records:
-        if recorder_adapter(record) or derived_average_equality(record):
+        if recorder_adapter(record) or derived_equality_spec(record):
             continue
         source, path, owner_name = record.source, record.path, record.owner
         trusted = TRUSTED_FLOW_MODULES.get(owner_name)
@@ -1249,12 +1260,17 @@ def check_proven(crate_files, sourced, items, crate, functions, files, records, 
     grouped = defaultdict(list)
     invalid = set()
     projections = Counter()
-    receiver_projections = Counter()
-    receiver_module = "euhedral_core::flow_control::hot_receiver"
-    receiver_projection_names = {
-        "impl&%0::arrow_Retry_0",
-        "impl&%0::arrow_Cancel_0",
-        "impl&%0::arrow_Terminate_0",
+    flow_projection_records = defaultdict(Counter)
+    flow_projection_names = {
+        ("euhedral_core::flow_control::hot_receiver", "impl&%0::arrow_0"): (
+            "impl&%0::arrow_Retry_0", "impl&%0::arrow_Cancel_0", "impl&%0::arrow_Terminate_0",
+        ),
+        ("euhedral_core::flow_control::vertex_operations", "impl&%4::arrow_1"): (
+            "impl&%4::arrow_Socket_1", "impl&%4::arrow_Core_1",
+        ),
+        ("euhedral_core::flow_control::vertex_operations", "impl&%4::arrow_2"): (
+            "impl&%4::arrow_Socket_2", "impl&%4::arrow_Core_2",
+        ),
     }
     for record in records:
         module = record.owner
@@ -1285,10 +1301,11 @@ def check_proven(crate_files, sourced, items, crate, functions, files, records, 
                 if projection:
                     projections[module, f"impl&%0::arrow_{projection[1]}"] += 1
             continue
-        if module == receiver_module and record.mode == "Spec" and not record.external:
+        if record.mode == "Spec" and not record.external:
             local = within(record.path, module)
-            if local in receiver_projection_names:
-                receiver_projections[local] += 1
+            for key, variants in flow_projection_names.items():
+                if module == key[0] and local in variants:
+                    flow_projection_records[key][local] += 1
         grouped[file].append(record)
     for (module, pattern), names in sorted(by_item.items()):
         file = modules.get(nearest_module(module, boundaries))
@@ -1302,9 +1319,9 @@ def check_proven(crate_files, sourced, items, crate, functions, files, records, 
             if pattern == "external_fn":
                 if item == "_" and module in file.objective_modules:
                     continue
-                # Response's three tuple variants emit one shared, unspanned positional projection.
-                if (module == receiver_module and item == "impl&%0::arrow_0" and names[item] == 1
-                        and receiver_projections == Counter(receiver_projection_names)
+                key = (module, item)
+                if (key in flow_projection_names and names[item] == 1
+                        and flow_projection_records[key] == Counter(flow_projection_names[key])
                         and f"{module}::{item}" not in functions):
                     continue
                 # Unspanned positional projections share a field index across generated variants.
