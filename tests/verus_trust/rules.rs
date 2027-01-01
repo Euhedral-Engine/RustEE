@@ -4407,9 +4407,10 @@ fn allows_task_pool_prophecy(path: &str, tokens: &[Token], start: usize) -> bool
     };
     let head = super::tokens::tokens("#[verifier::prophetic] pub open spec fn");
     token_prefix_eq(&tokens[start..], &head)
-        && tokens
-            .get(start + head.len())
-            .is_some_and(|name| names.contains(&name.text.as_str()))
+        && names.iter().any(|method| {
+            method_bounds(tokens, method, None)
+                .is_some_and(|(at, _, _)| at + 1 == start + head.len())
+        })
 }
 
 fn allows_utility_wait(path: &str, tokens: &[Token], start: usize) -> bool {
@@ -4420,9 +4421,8 @@ fn allows_utility_wait(path: &str, tokens: &[Token], start: usize) -> bool {
     };
     let head = super::tokens::tokens("#[verifier::exec_allows_no_decreases_clause] pub fn");
     token_prefix_eq(&tokens[start..], &head)
-        && tokens
-            .get(start + head.len())
-            .is_some_and(|name| name.text == method)
+        && method_bounds(tokens, method, None)
+            .is_some_and(|(at, _, _)| at + 1 == start + head.len())
 }
 
 fn allows_worker_loop(path: &str, tokens: &[Token], start: usize) -> bool {

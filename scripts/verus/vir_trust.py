@@ -113,7 +113,6 @@ UTILITY_MODULES = {
 UTILITY_SPECS = {
     "euhedral-core/src/utils/flow_context/verus/permissions.rs",
     "euhedral-core/src/utils/flow_recorder/verus/state.rs",
-    "euhedral-core/src/utils/task_pool/verus/dispatch.rs",
     "euhedral-core/src/utils/verus/random.rs",
 }
 RECORDER_ADAPTERS = {

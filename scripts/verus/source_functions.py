@@ -36,7 +36,7 @@ class Definition:
         return self.module + "::" + self.parent if self.parent else self.module
 
 
-DERIVED = {"Clone": "clone", "Debug": "fmt", "PartialEq": "eq", "Eq": "assert_fields_are_eq"}
+DERIVED = {"Clone": "clone", "Debug": "fmt", "Default": "default", "PartialEq": "eq", "Eq": "assert_fields_are_eq"}
 
 
 ITEM_STARTS = frozenset(
