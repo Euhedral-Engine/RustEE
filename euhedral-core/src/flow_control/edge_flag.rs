@@ -44,6 +44,18 @@ impl InvariantPredicate<Key, State> for FlagState {
     }
 }
 
+/// A load performed by this flag's sampling path.
+#[allow(dead_code, reason = "closure observations erase from native Rust")]
+pub(crate) tracked struct FlagSample {
+    ghost location: CellId,
+    ghost load: LoadData,
+}
+
+impl FlagSample {
+    pub(crate) closed spec fn location(&self) -> CellId { self.location }
+    pub(crate) closed spec fn load(&self) -> LoadData { self.load }
+}
+
 pub(crate) struct EdgeFlag {
     atomic: PAtomicWeakBool,
     #[allow(dead_code, reason = "erased flag history and transition right")]
@@ -103,25 +115,26 @@ impl EdgeFlag {
     }
 
     #[inline]
-    pub(crate) fn sample(&self, order: Ordering) -> (out: (bool, Ghost<LoadData>))
+    pub(crate) fn sample(&self, order: Ordering) -> (out: (bool, Tracked<FlagSample>))
         requires order == Ordering::Acquire || order == Ordering::Relaxed || order == Ordering::SeqCst,
-        ensures out.1@.order == order, out.0 == (out.1@.timestamp != self.initial()),
+        ensures out.1@.location() == self.location(),
+            out.1@.load().order == order, out.0 == (out.1@.load().timestamp != self.initial()),
     {
         proof { use_type_invariant(self); }
         let ghost initial = self.initial();
         let tracked mut view = ViewSeen::new();
         let value;
-        let ghost receipt;
+        let tracked receipt;
         open_atomic_invariant!(self.invariant.borrow().inner() => state => {
             let (seen, Ghost(load)) = self.atomic.load(order, Tracked(&mut view), Tracked(&state.0));
             value = seen;
             proof {
-                receipt = load;
+                receipt = FlagSample { location: self.location(), load };
                 assert(state.0.hist().get_value(load.timestamp) == Some(seen));
                 assert(state.0.hist().get_value(initial) == Some(false));
             }
         });
-        (value, Ghost(receipt))
+        (value, Tracked(receipt))
     }
 
     #[inline]
