@@ -149,6 +149,7 @@ Compact index of RustEE changes, newest first. Scan [Breaking Changes](#breaking
 
 | Date | Crates | Label | Upgrade Impact | Summary | Details |
 |---|---|---|---|---|---|
+| 2027-01-01 | core | `fix` | Behavior | Keep task pool workers alive after a panic during cleanup | [Details](docs/changelog/2027-01.md#keep-task-pool-workers-alive-after-a-panic-during-cleanup-euhedral-core-2027-01-01) |
 | 2027-01-01 | data-structures | `api` | None | Verify shared claim handoffs | [Details](docs/changelog/2027-01.md#verify-shared-claim-handoffs-euhedral-data-structures-2027-01-01) |
 | 2027-01-01 | core | `tests` | None | Retire redundant ingest tests | [Details](docs/changelog/2027-01.md#retire-redundant-ingest-tests-euhedral-core-2027-01-01) |
 
