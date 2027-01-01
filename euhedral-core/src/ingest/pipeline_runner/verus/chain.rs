@@ -326,7 +326,7 @@ proof fn report_publishes_to_the_original_slot<'a, I, F: CompactPointer, O, P, R
             &&& consumer.live_consumers()[p].mp_attached_at(out.2@[p].before)
             &&& sessions.sessions[p].matches_consumer(&mut_ref_future(*queue).payload_value().live_consumers()[p])
             &&& consumer.live_consumers()[p].mp_consumed() + j == position
-            &&& mut_ref_current(*reading)@.contains(out.2@[p].after)
+            &&& mut_ref_current(*reading)@.contains(out.2@[p].mp[j].published_view())
         },
         offered@.unwrap().1.is_ok() ==> {
             let f = out.2@[publication.0@ as int].items[j];
@@ -396,6 +396,8 @@ proof fn report_publishes_to_the_original_slot<'a, I, F: CompactPointer, O, P, R
                 && r.started_at().contains(mut_ref_current(*entering)@)
                 && r.completed_at() == mut_ref_future(*posting)@
                 && r.completed_at() == out.2@[p].mp[j].published_view()
+                && mut_ref_current(*reading)@.contains(r.completed_at())
+                && mut_ref_future(*reading)@.contains(r.completed_at())
                 && out.2@[p].after.contains(r.completed_at())
             &&& mut_ref_future(*reading)@.contains(mut_ref_current(*entering)@)
         },

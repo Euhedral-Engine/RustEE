@@ -87,7 +87,8 @@ exhausts its demand. For a delivered item, the proof matches its
 partition, session and FIFO position to the publication in the
 submitted prefix. The claimed drain charges the same count, tests
 the prepared root without stopping and hands it to the consumer.
-The frame handoff keeps the same owner and samples the runner switch
+The frame receives the selected item's publication view even when the
+consumer continues draining the same partition. It samples the runner switch
 with Acquire. A dead frame is abandoned. A live frame follows the
 stage's cancellation and filter flags. Otherwise it succeeds on
 the last stage or advances one stage.
