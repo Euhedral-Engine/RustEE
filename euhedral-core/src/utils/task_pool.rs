@@ -11,6 +11,7 @@ use euhedral_data_structures::sync::ClaimGuard;
 use protocol::PollOutcome;
 use protocol::{WorkerSlot, worker_count};
 use std::fmt;
+use std::mem::forget;
 use std::panic::{self, AssertUnwindSafe};
 #[cfg(test)]
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -104,7 +105,11 @@ impl Drop for TaskPool {
 }
 
 fn run_task(task: Task) {
-    if panic::catch_unwind(AssertUnwindSafe(task)).is_err() {
+    if let Err(payload) = panic::catch_unwind(AssertUnwindSafe(task)) {
+        if let Err(secondary) = panic::catch_unwind(AssertUnwindSafe(|| drop(payload))) {
+            // Dropping the secondary payload could panic again.
+            forget(secondary);
+        }
         log::error!("a pooled task panicked");
     }
 }

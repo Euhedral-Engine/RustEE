@@ -14,9 +14,10 @@ retirement after close wake all workers.
 Each concurrent submitter needs one transferable credit out of the
 63-bit capacity. Startup provides the full capacity. A submitter can split
 off one unit at a time and reuse it after refusal or retirement. The first
-split combines the gate and queue views. The queue requires its live session, a current observer
-and two units of cycle budget per accepted offer. These are proof
-prerequisites. No counter, token or budget is added to the native path.
+split combines the gate and queue views. The queue requires its live
+session, a current observer and two units of cycle budget per accepted
+offer. These are proof prerequisites. No counter, token or budget is
+added to the native path.
 
 ## Dispatch
 
@@ -35,20 +36,36 @@ rechecks the signal and gate after publishing its intent to park. The
 SC events identify the corresponding flag, claim and release order.
 When the retry observes a claim before its holder releases, the holder's
 post-fence recheck must read the contender's signal or a later write.
-A later clear can supersede the signal.
+The retry returns its publication and failed claim evidence before the
+park call. Both signal receipts agree with the same flag history. A
+false recheck therefore observes a strictly later write. Clearing the
+parked flag is a separate obligation after the park call returns.
 
 Each single wake advances a wrapping cursor by one. The prior cursor
 value modulo the slot count starts the scan through the first successful
 parked-flag claim or the whole array. A broadcast clears every parked flag
 and calls every slot's notifier.
 
+## Consumer handoff
+
+Construction attaches the queue reader at its initial publication view.
+Both the first attempt and the retry establish the acquisition facts at
+the worker's current view. The first successful claim uses the initial
+publication. Each later claim requires the explicit release receipt from
+the immediately preceding holder of this cell, identified by timestamp.
+The acquired view then contains the publication view, so the reader
+remains attached when the worker polls it.
+
+Both task and empty outcomes publish the updated reader and return the
+release receipt for the next successful claim. A failed attempt consumes
+no receipt. The handoff proof excludes a guard released by implicit drop
+and a predecessor that never returned from the poll.
+
 ## Boundaries
 
-The claimed poll requires the queue reader to be attached at the current
-worker view. Dispatch currently verifies the poll callback and the worker
-loop separately. The worker consumes the callback's exact outcome.
-The handoff of the attachment between contending claim holders is a
-separate obligation.
+The worker loop and its claimed poll callback are checked separately.
+The native adapter supplies that callback. Composition requires its
+per-claim receipt and the exact callback outcome.
 
 The native adapter allocates worker slots, validates the thread name,
 boxes one-shot closures, starts named threads, records thread handles,

@@ -103,6 +103,46 @@ fn a_panicking_task_does_not_stop_the_pool() {
 }
 
 #[test]
+fn the_same_worker_runs_the_next_job_after_panic_payload_cleanup_panics() {
+    struct Payload(mpsc::Sender<thread::ThreadId>);
+    impl Drop for Payload {
+        fn drop(&mut self) {
+            self.0.send(thread::current().id()).unwrap();
+            panic!("payload cleanup failed");
+        }
+    }
+
+    let pool = TaskPool::new("pool-test", 1);
+    let (gate, queued) = mpsc::channel();
+    let (dropped, cleanup) = mpsc::channel();
+    let (ran, successor) = mpsc::channel();
+    assert!(
+        pool.execute(move || {
+            queued
+                .recv_timeout(HANG_GUARD)
+                .expect("successor was never queued");
+            panic::panic_any(Payload(dropped));
+        })
+        .is_ok()
+    );
+    assert!(
+        pool.execute(move || ran.send(thread::current().id()).unwrap())
+            .is_ok()
+    );
+    gate.send(()).unwrap();
+    drop(pool);
+    let worker = cleanup
+        .recv_timeout(HANG_GUARD)
+        .expect("panic payload was never dropped");
+    assert_eq!(
+        successor
+            .recv_timeout(HANG_GUARD)
+            .expect("the queued successor never ran"),
+        worker
+    );
+}
+
+#[test]
 fn shutdown_runs_queued_jobs_and_refuses_later_submissions() {
     let pool = TaskPool::new("pool-test", 1);
     let (gate_tx, gate_rx) = mpsc::channel::<()>();
