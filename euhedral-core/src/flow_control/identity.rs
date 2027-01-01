@@ -18,6 +18,7 @@ verus! {
 
 broadcast use {group_view_history, group_thread_view_axioms};
 
+#[allow(dead_code, reason = "erased identity resource algebra")]
 struct IdentitySet(Option<ISet<u64>>);
 
 impl ResourceAlgebra for IdentitySet {
@@ -49,6 +50,7 @@ impl ResourceAlgebra for IdentitySet {
     proof fn valid_op(a: Self, b: Self) {}
 }
 
+#[allow(dead_code, reason = "erased identity allocation receipt")]
 pub(super) tracked struct AllocationReceipt {
     issued: Resource<IdentitySet>,
     identity: u64,
