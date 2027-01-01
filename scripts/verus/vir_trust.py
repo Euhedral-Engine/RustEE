@@ -272,15 +272,15 @@ CORE_ENUM_RESOLUTIONS = {
     "euhedral_core::flow_control::upstream_handoff::impl&%3::poll": (
         "1a4300d4e1f0b4310638264045181d9a5a8f1cf4ab996f031a0bf28636adf89c",
     ),
-    "euhedral_core::flow_control::upstream_handoff::impl&%6::_VERUS_VERIFIED_service_cycle": (
-        "be4c694208ed53c12a973e3d11159a74f823fd88f63d33192c8a84b709d11733",
-        "57a140fe346ca888c492611cdd89b92008e3bf91a1ff53e92b4f2fe349c55dd9",
-        "be4c694208ed53c12a973e3d11159a74f823fd88f63d33192c8a84b709d11733",
-        "57a140fe346ca888c492611cdd89b92008e3bf91a1ff53e92b4f2fe349c55dd9",
-        "57a140fe346ca888c492611cdd89b92008e3bf91a1ff53e92b4f2fe349c55dd9",
-        "be4c694208ed53c12a973e3d11159a74f823fd88f63d33192c8a84b709d11733",
-        "57a140fe346ca888c492611cdd89b92008e3bf91a1ff53e92b4f2fe349c55dd9",
-        "be4c694208ed53c12a973e3d11159a74f823fd88f63d33192c8a84b709d11733",
+    "euhedral_core::flow_control::upstream_handoff::impl&%7::_VERUS_VERIFIED_service_cycle": (
+        "c0a2360d74f6fcf467f2e31734c4c8052e7618f909be1afbc178870b5b5dcd2d",
+        "c38cb4be76253f4c2aa47d588a9284da29102fdd58cdb1e848229ea92d7b9bed",
+        "c0a2360d74f6fcf467f2e31734c4c8052e7618f909be1afbc178870b5b5dcd2d",
+        "c38cb4be76253f4c2aa47d588a9284da29102fdd58cdb1e848229ea92d7b9bed",
+        "c38cb4be76253f4c2aa47d588a9284da29102fdd58cdb1e848229ea92d7b9bed",
+        "c0a2360d74f6fcf467f2e31734c4c8052e7618f909be1afbc178870b5b5dcd2d",
+        "c38cb4be76253f4c2aa47d588a9284da29102fdd58cdb1e848229ea92d7b9bed",
+        "c0a2360d74f6fcf467f2e31734c4c8052e7618f909be1afbc178870b5b5dcd2d",
     ),
     "euhedral_core::flow_control::upstream_handoff::_VERUS_VERIFIED_return_acquired": (
         "0b94e754ff4decbd06c1cd2fa92f73f53b3ebcc67e31621cb072c09a3b37c340",
@@ -292,8 +292,8 @@ CORE_ENUM_RESOLUTIONS = {
         "05866bd9150ba624dd546d288139e7325f2b8e84e19d7dfb889447322d9458d9",
         "a546fcbdbda30634a8a6d82cb506a0c5204a47e3f28a308a6a486332dfc61680",
     ),
-    "euhedral_core::flow_control::upstream_handoff::impl&%6::run": (
-        "4b59a40dfc3f1943fa8542aa64d5984aa08683a1ab4fe1810a24f490f8c9c64c",
+    "euhedral_core::flow_control::upstream_handoff::impl&%7::_VERUS_VERIFIED_run": (
+        "43de1bdf8a594f82382ba34d3e96d668bb8587125eb35546493bf9e836ca5dfd",
     ),
 }
 
@@ -1096,9 +1096,11 @@ def service_hook_declaration(file, record, local_name):
             or local_name not in {
                 "ServiceHooks::complete", "ServiceHooks::acquire",
                 "ServiceHooks::release", "ServiceHooks::observe", "ServiceHooks::discharged",
+                "ServiceHooks::completed_observation",
             }):
         return False
-    expected_mode = "Spec" if local_name == "ServiceHooks::discharged" else "Exec"
+    spec_declarations = {"ServiceHooks::discharged", "ServiceHooks::completed_observation"}
+    expected_mode = "Spec" if local_name in spec_declarations else "Exec"
     return record.mode == expected_mode and any(
         definition.declaration
         and local_name == f"{definition.parent}::{definition.name}"

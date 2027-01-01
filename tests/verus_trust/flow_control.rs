@@ -265,6 +265,30 @@ pub(super) fn allows_service_run_invariant(path: &str, body: &[Token], start: us
         r##"#[cfg_attr(verus_keep_ghost, verus_spec(
             invariant
                 self.ready(),
+                origin.handles.session() == old(self).handles.session(),
+                origin.shuffle@ == old(self).shuffle@,
+            origin.pending_stopped == old(self).pending_stopped,
+            if pulling && !old(self).pending_stopped {
+                &&& origin.pending.is_none()
+                &&& completion_observed.is_some() == old(self).pending.is_some()
+                &&& completion_observed matches Some(observed) ==> old(self).pending matches Some(entry)
+                    && old(hooks).completed_observation(&entry.payload().handle, observed)
+                &&& routed.is_some() <==> completion_observed == Some(false)
+            } else {
+                &&& origin.pending == old(self).pending
+                &&& routed.is_none()
+                &&& completion_observed.is_none()
+            },
+            routed matches Some(receipt) ==> old(self).pending matches Some(entry)
+                && origin.handles.session().published_offer(&receipt, entry.payload()),
+            origin.handles.budget() + if routed.is_some() { 2nat } else { 0nat } == old(self).handles.budget(),
+            trace.len() == 0 ==> *self == origin,
+            trace.len() > 0 ==> trace[0].before == origin && trace.last().after == *self,
+            offers.len() == trace.len(),
+            forall|i: int| 0 <= i < trace.len() ==>
+                #[trigger] trace[i].valid(pulling) && trace[i].authenticated(offers[i]),
+            forall|i: int| 0 < i < trace.len() ==> (#[trigger] trace[i]).before == trace[i - 1].after,
+
                 bucket > 0, cap > 0,
                 cap == handle_count as int + 1,
                 max_attempts == (demand as int + 1) * cap,
