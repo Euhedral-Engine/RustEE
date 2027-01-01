@@ -21,11 +21,12 @@ lies within the accumulator's scale.
 Shuffle selects an in-range index for each nonempty window using the high word
 of the seed and window-length product.
 
-A service acquisition spends one bucket before calling the handle. The
-successful-iteration contract preserves the bound on delivered frames plus
-remaining demand when the service callback returns at most its assigned budget.
-The remaining budget strictly decreases on each acquisition with positive
-demand. Exact diagnostic totals require representable sums.
+A service acquisition spends one bucket before calling the handle. The service
+loop preserves the bound on delivered frames plus remaining demand across
+retries and misses, and across successful iterations whose callback returns
+at most its assigned budget. A successful acquisition strictly decreases a
+positive remaining budget. The loop uses the worker's current handle count
+for the miss limit. Exact diagnostic totals require representable sums.
 
 Claim keys are allocated from the persistent claim identity allocator. Minting
 preserves the key identity and ownership checks compare that identity exactly.
@@ -40,3 +41,9 @@ growing publication session. The worker keeps the session and both observation
 views with the queue endpoints. A successful poll authenticates the received
 entry in that session, and a return publication authenticates the offered
 entry in the same session, spending two units of the publication budget.
+
+The queue proves the session used by each endpoint. The worker's native
+service dispatch still carries entry provenance through its pending and
+shuffle storage. The loop proof takes the dispatch return bound as a callback
+contract, and the built-in interceptor's exclusion protocol is a separate
+obligation.

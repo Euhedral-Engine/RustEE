@@ -13,7 +13,8 @@ use std::num::NonZeroU64;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use upstream_schedule::{
-    pull_bucket, pull_outcome, reclassified_count, release_serviced, service_bucket, take_shuffled,
+    ServiceCycle, pull_bucket, pull_outcome, reclassified_count, release_serviced, run_service,
+    service_bucket, take_shuffled,
 };
 
 /// What one worker observes of the handle it is servicing: whether a frame was routed through that
@@ -566,7 +567,7 @@ impl UpstreamQueue {
     }
 
     #[inline]
-    fn service<C, S>(&mut self, mut pull: Option<Pull<'_, C, S>>, demand: u64) -> u64
+    fn service<C, S>(&mut self, pull: Option<Pull<'_, C, S>>, demand: u64) -> u64
     where
         C: FnMut(FrameBox),
         S: FnMut(&FrameBox) -> bool,
@@ -592,46 +593,62 @@ impl UpstreamQueue {
         }
 
         let bucket = self.pull_buckets(demand);
-        let mut attempts = 0;
-        let mut failed = 0;
-        let mut total = 0;
-        let mut limit = demand;
-        let mut cycles = 0;
-        while cycles < self.cached_up_count && limit > 0 {
-            let preferred = if pull.is_none() {
-                self.pending_request.take()
-            } else {
-                None
-            };
-            let Some(entry) = preferred.or_else(|| self.handles.poll()) else {
-                if self.shuffle.is_empty() {
-                    cycles += 1;
-                } else {
-                    self.flush_shuffle();
-                }
-                continue;
-            };
-            if entry.handle.is_complete() {
-                self.observe_removal(&entry);
-                continue;
-            }
-
-            attempts += 1;
-            let Some(claim) = entry.handle.try_acquire() else {
-                failed += 1;
-                self.buffer_for_requeue(entry);
-                cycles += 1;
-                continue;
-            };
-
-            (limit, total) = service_bucket(limit, total, bucket, |request| {
-                Acquired::new(self, entry, claim).service(pull.as_mut(), request)
-            });
-            cycles = 0;
-        }
-        self.record_acquisition_cycle(attempts, failed);
-        self.flush_shuffle();
+        let ((queue, _, attempts, failed), total) = run_service(
+            (self, pull, 0, 0),
+            demand,
+            |state| state.0.cached_up_count,
+            |(queue, mut pull, mut attempts, mut failed), limit| {
+                let outcome =
+                    queue.service_cycle(&mut pull, &mut attempts, &mut failed, bucket, limit);
+                ((queue, pull, attempts, failed), outcome)
+            },
+        );
+        queue.record_acquisition_cycle(attempts, failed);
+        queue.flush_shuffle();
         total
+    }
+
+    #[inline]
+    fn service_cycle<C, S>(
+        &mut self,
+        pull: &mut Option<Pull<'_, C, S>>,
+        attempts: &mut u64,
+        failed: &mut u64,
+        bucket: u64,
+        limit: u64,
+    ) -> ServiceCycle
+    where
+        C: FnMut(FrameBox),
+        S: FnMut(&FrameBox) -> bool,
+    {
+        let preferred = if pull.is_none() {
+            self.pending_request.take()
+        } else {
+            None
+        };
+        let Some(entry) = preferred.or_else(|| self.handles.poll()) else {
+            if self.shuffle.is_empty() {
+                return ServiceCycle::Miss;
+            }
+            self.flush_shuffle();
+            return ServiceCycle::Retry;
+        };
+        if entry.handle.is_complete() {
+            self.observe_removal(&entry);
+            return ServiceCycle::Retry;
+        }
+
+        *attempts += 1;
+        let Some(claim) = entry.handle.try_acquire() else {
+            *failed += 1;
+            self.buffer_for_requeue(entry);
+            return ServiceCycle::Miss;
+        };
+
+        let (remaining, pulled) = service_bucket(limit, 0, bucket, |request| {
+            Acquired::new(self, entry, claim).service(pull.as_mut(), request)
+        });
+        ServiceCycle::Served { remaining, pulled }
     }
 
     #[inline]
