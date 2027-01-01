@@ -4,7 +4,7 @@ use vstd::prelude::*;
 
 verus! {
 
-/// The fixed-point scale of an acquisition-contention sample: `SCALE` is full contention.
+/// The largest valid unitless fixed-point sample.
 pub const ACQUIRE_CONTENTION_SCALE: u64 = 1_000_000;
 
 /// An exponentially weighted moving average of unitless fixed-point measurements
