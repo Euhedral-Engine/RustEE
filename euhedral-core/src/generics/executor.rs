@@ -4,9 +4,9 @@ use crate::config::CloneConfig;
 use crate::frames::{Failure, FrameBox, FrameError};
 use crate::impls::DefaultExecutor;
 use crate::metrics::time_execute;
+use crate::utils::{contain_unwind, discard_panic_payload};
 use std::any::{Any, TypeId};
 use std::fmt::Arguments;
-use std::mem::forget;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 
@@ -217,16 +217,7 @@ fn log_completion_panic(panic: Box<dyn Any + Send>) {
 // A diagnostic borrows its inputs so a panicking formatter cannot consume the error.
 #[cold]
 fn diagnostic(message: Arguments<'_>) {
-    execution::report_unwind(
-        catch_unwind(AssertUnwindSafe(|| log::error!("{message}"))),
-        discard_payload,
-    );
-}
-
-#[cold]
-fn discard_payload(payload: Box<dyn Any + Send>) {
-    // Dropping a secondary panic payload could unwind again.
-    execution::report_unwind(catch_unwind(AssertUnwindSafe(|| drop(payload))), forget);
+    contain_unwind(|| log::error!("{message}"));
 }
 
 #[cold]
@@ -237,7 +228,7 @@ fn panic_failure(panic: Box<dyn Any + Send>) -> Failure {
         Err(panic) => match panic.downcast::<&'static str>() {
             Ok(message) => (*message).to_owned(),
             Err(payload) => {
-                discard_payload(payload);
+                discard_panic_payload(payload);
                 "frame panicked".to_owned()
             }
         },

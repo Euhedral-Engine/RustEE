@@ -3,6 +3,8 @@
 #[path = "task_pool/protocol.rs"]
 mod protocol;
 
+use super::{contain_unwind, discard_panic_payload};
+
 #[cfg(test)]
 use euhedral_data_structures::queues::{Consumer, Single};
 #[cfg(test)]
@@ -11,7 +13,6 @@ use euhedral_data_structures::sync::ClaimGuard;
 use protocol::PollOutcome;
 use protocol::{WorkerSlot, worker_count};
 use std::fmt;
-use std::mem::forget;
 use std::panic::{self, AssertUnwindSafe};
 #[cfg(test)]
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -32,8 +33,9 @@ fn notify(thread: &OnceLock<Thread>) {
 /// A fixed set of named threads running submitted tasks lock-free on the submission and dispatch
 /// paths.
 ///
-/// Thread safe. A panicking task is logged and the thread moves on. [`shutdown`](Self::shutdown)
-/// stops taking new tasks and lets every queued task finish.
+/// Thread safe. A worker attempts to log an unwinding task panic and continues running even
+/// if the logger unwinds. [`shutdown`](Self::shutdown) stops taking new tasks and lets every
+/// queued task finish.
 pub struct TaskPool {
     shared: Arc<Shared>,
 }
@@ -52,7 +54,9 @@ impl TaskPool {
         let shared = Arc::new(Shared::new(workers));
         let valid = !name.contains('\0');
         if !valid {
-            log::error!("could not start task pool: thread name contains NUL byte");
+            contain_unwind(|| {
+                log::error!("could not start task pool: thread name contains NUL byte")
+            });
         }
         shared.start(valid, |index| {
             let worker_shared = Arc::clone(&shared);
@@ -65,7 +69,7 @@ impl TaskPool {
                     true
                 }
                 Err(error) => {
-                    log::error!("could not start a {name} thread: {error}");
+                    contain_unwind(|| log::error!("could not start a {name} thread: {error}"));
                     false
                 }
             }
@@ -106,11 +110,8 @@ impl Drop for TaskPool {
 
 fn run_task(task: Task) {
     if let Err(payload) = panic::catch_unwind(AssertUnwindSafe(task)) {
-        if let Err(secondary) = panic::catch_unwind(AssertUnwindSafe(|| drop(payload))) {
-            // Dropping the secondary payload could panic again.
-            forget(secondary);
-        }
-        log::error!("a pooled task panicked");
+        discard_panic_payload(payload);
+        contain_unwind(|| log::error!("a pooled task panicked"));
     }
 }
 
