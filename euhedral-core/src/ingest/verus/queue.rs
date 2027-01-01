@@ -50,6 +50,7 @@ pub(super) proof fn settlement<T: CompactPointer>(
             let p = attempt.5.0@;
             let r = attempt.5.1@.unwrap();
             &&& attempt.5.1@.is_some() && r.item() == Some(frame) && r.slot_position() >= 0
+            &&& attempt.5.2@.1.instance_id() == count.id() && attempt.5.2@.0.is_ok()
             &&& p < writer.producer_partitions().len()
             &&& destination.recorded(&mut_ref_current(attempt.0), &mut_ref_future(attempt.0),
                 writer.producer_partitions(), p, frame)
@@ -160,7 +161,9 @@ pub(super) proof fn published_frame_reaches_the_consumer<T: CompactPointer>(
         mut_ref_current(*queue).payload_value().live_consumers()[p].mp_consumed() + j
             == publication.slot_position(),
     ensures
+        out.3@@.0 == handle@.0 + out.0,
         batches[p].items[j] == frame,
+        batches[p].mp[j].position() == publication.slot_position(),
         batches[p].mp[j].published_view() == publication.completed_at(),
         batches[p].after.contains(publication.completed_at()),
         call_ensures(test, (&frame,), false), call_ensures(consume, (frame,), ()),
@@ -178,6 +181,55 @@ pub(super) proof fn published_frame_reaches_the_consumer<T: CompactPointer>(
     assert(taken.item() == frame);
     assert(batches[p].items[j] == frame);
     assert(call_ensures(consume, (frame,), ()));
+}
+
+pub(super) proof fn counted_frame_reaches_the_consumer<T: CompactPointer>(
+    before_offer: impl FnOnce(), count: &ClosableCount, writer: &Writer<T>,
+    destination: Destination, frame: T, result: Result<(), T>, attempt: Attempt<T>,
+    tracked sessions: &Writers<T>, tracked publication: &Published<T>,
+    tracked batches: &Batches<T>, tracked credit: OpenInvariantCredit,
+    p: int, j: int,
+    queue: &&mut ClaimGuard<'_, Reader<T>>, removed: &Leaving<'_>, demand: u64,
+    view: &&mut ViewSeen, history: &&mut Drains<T>,
+    handle: LeavingHandle, credits: &&mut Map<int, DrainCredits>,
+    consume: impl FnMut(T), test: impl FnMut(&T) -> bool,
+    prefixes: Option<&Prefixes<T>>,
+    out: (u64, Ghost<Visits<T>>, Tracked<Batches<T>>, Tracked<LeavingHandle>),
+)
+    requires
+        removed.wf(), handle.id() == removed.handle_id(),
+        queue.payload_value().funded_drain(*credits, removed.id()),
+        queue.active(), queue.payload_value().checked_out(),
+        queue.payload_value().consumer_partitions().len() > 0,
+        history.matches(queue.payload_value().dispatch_identity(), queue.payload_value().consumer_partitions()),
+        forall|f: T| #[trigger] call_requires(consume, (f,)),
+        forall|f: &T| #[trigger] call_requires(test, (f,)),
+        call_ensures(_VERUS_VERIFIED_deliver,
+            (*queue, removed, consume, test, demand, Tracked(*view), Tracked(*history),
+             Tracked(prefixes), Tracked(handle), Tracked(*credits)), (out.0, (out.1, out.2, out.3))),
+        offered(before_offer, count, writer, destination, frame, result, attempt), result.is_ok(),
+        removed.id() == count.id(), p == attempt.5.0@ as int,
+        *sessions == mut_ref_current(attempt.1), Some(*publication) == attempt.5.1@,
+        *batches == out.2@,
+        0 <= p < out.1@.len(), 0 <= j < batches[p].items.len(),
+        mut_ref_current(*queue).payload_value().live_consumers()[p].mp_attached_at(batches[p].before),
+        sessions.sessions[p].matches_consumer(&mut_ref_future(*queue).payload_value().live_consumers()[p]),
+        mut_ref_current(*queue).payload_value().live_consumers()[p].mp_consumed() + j
+            == publication.slot_position(),
+    ensures
+        attempt.5.2@.1.instance_id() == removed.id() && attempt.5.2@.0.is_ok(),
+        batches[p].mp[j].published_view() == mut_ref_future(attempt.3)@,
+        out.3@@.0 == handle@.0 + out.0,
+        batches[p].items[j] == frame,
+        batches[p].mp[j].position() == publication.slot_position(),
+        batches[p].mp[j].published_view() == publication.completed_at(),
+        batches[p].after.contains(publication.completed_at()),
+        call_ensures(test, (&frame,), false), call_ensures(consume, (frame,), ()),
+    opens_invariants [sessions.sessions[p].namespace()]
+{
+    settlement(before_offer, count, writer, destination, frame, result, attempt);
+    published_frame_reaches_the_consumer(frame, sessions, publication, batches, credit, p, j,
+        queue, removed, demand, view, history, handle, credits, consume, test, prefixes, out);
 }
 
 proof fn request_handoffs<T: CompactPointer>(
@@ -230,7 +282,7 @@ proof fn pull_handoffs<T: CompactPointer>(
     view: &&mut ViewSeen, history: &&mut Drains<T>,
     handle: LeavingHandle, credits: &&mut Map<int, DrainCredits>,
     consume: impl FnMut(T), test: impl FnMut(&T) -> bool,
-    closed: impl Fn() -> bool, stop: impl Fn(&T) -> bool,
+    closed: impl Fn() -> bool, stop: impl FnMut(&T) -> bool,
     prefixes: Option<&Prefixes<T>>,
     out: (u64, Ghost<Visits<T>>, Tracked<Batches<T>>, Tracked<LeavingHandle>),
 )
@@ -241,7 +293,7 @@ proof fn pull_handoffs<T: CompactPointer>(
         queue.payload_value().consumer_partitions().len() > 0,
         history.matches(queue.payload_value().dispatch_identity(), queue.payload_value().consumer_partitions()),
         closed.requires(()),
-        forall|f: &T| #[trigger] stop.requires((f,)),
+        forall|f: &T| #[trigger] call_requires(stop, (f,)),
         forall|f: T| #[trigger] call_requires(consume, (f,)),
         forall|f: &T| #[trigger] call_requires(test, (f,)),
         forall|f: &T, retain: bool| #[trigger] call_ensures(test, (f,), retain) ==>
@@ -258,10 +310,10 @@ proof fn pull_handoffs<T: CompactPointer>(
             &&& 0 <= j < batch.items.len() ==> {
                 let f = out.2@[p].items[j];
                 &&& closed.ensures((), false)
-                &&& stop.ensures((&f,), false)
+                &&& call_ensures(stop, (&f,), false)
                 &&& call_ensures(consume, (f,), ())
             }
-            &&& batch.stopped matches Some(f) ==> closed.ensures((), true) || stop.ensures((&f,), true)
+            &&& batch.stopped matches Some(f) ==> closed.ensures((), true) || call_ensures(stop, (&f,), true)
         },
 {
     delivery_receipts(p, j, queue, removed, demand, view, history, handle, credits, consume, test, prefixes, out);
@@ -272,7 +324,7 @@ proof fn pull_handoffs<T: CompactPointer>(
         let done = choose|done: bool| closed.ensures((), done)
             && #[trigger] call_ensures(stop_before_handoff, (checked, done, stop), true);
         assert(call_requires(stop_before_handoff, (checked, done, stop)));
-        assert(closed.ensures((), true) || stop.ensures((&front,), true));
+        assert(closed.ensures((), true) || call_ensures(stop, (&front,), true));
     }
     if 0 <= j < out.2@[p].items.len() {
         let f = out.2@[p].items[j];
@@ -280,7 +332,7 @@ proof fn pull_handoffs<T: CompactPointer>(
         let done = choose|done: bool| closed.ensures((), done)
             && #[trigger] call_ensures(stop_before_handoff, (checked, done, stop), false);
         assert(call_requires(stop_before_handoff, (checked, done, stop)));
-        assert(closed.ensures((), false) && stop.ensures((&f,), false));
+        assert(closed.ensures((), false) && call_ensures(stop, (&f,), false));
         assert(call_ensures(consume, (f,), ()));
     }
 }

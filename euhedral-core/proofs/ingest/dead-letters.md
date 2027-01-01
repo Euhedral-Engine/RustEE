@@ -10,10 +10,16 @@ it to disposal unless a live send succeeds.
 ## Cleanup and handling
 
 The [cleanup proof](../../src/ingest/verus/dead_letter.rs) follows
-a live send to a counted offer. Acceptance gives a publication receipt
-for the wrapped frame on the selected session. Refusal returns the
-same wrapper. Recovery must invert wrapping so disposal gets the
-original frame.
+a live send to a counted offer. The caller identifies the observations
+at both liveness checks and the selected wrapper, reply and counted
+attempt for that invocation. A missing handle or a negative check
+needs no queue receipt. The two checks can differ.
+
+Acceptance records the selected session and publication view for that
+wrapper. Refusal returns the same wrapper without publishing it.
+Recovery must invert wrapping so disposal gets the original frame.
+Native code identifies the selected attempt even when two wrappers
+compare equal.
 
 For a nonempty letter, the payload liveness callback uses the
 [frame switch](../frames/ownership.md) observation. On normal return

@@ -160,8 +160,9 @@ receipt authenticates the original item and the publication view.
 The consumer gets that item and the scan debits one held entry per
 delivery. Acceptance alone does not guarantee a later scan.
 
-Pull combines the completion check with the caller's stop test. Both
-are negative for each delivered item. A retained front has a positive
+Pull combines the completion check with the caller's mutable stop test.
+A stateful test can return different answers on successive visits.
+Both checks are negative for each delivered item. A retained front has a positive
 completion check or a positive stop test. The next partition can still
 use the remaining budget. Request checks completion only. The callback
 contracts apply on normal return and leave the consumer's behavior
