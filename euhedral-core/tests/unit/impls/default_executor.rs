@@ -285,6 +285,7 @@ fn a_custom_executor_supplies_execute_and_clone() {
 fn an_attached_executor_drives_a_pipeline_to_completion() {
     let source = TestSource::with(Vec::new());
     Arc::new(DefaultExecutor::new()).input(source.clone());
+    assert_eq!(source.requested.load(Ordering::Acquire), u64::MAX);
 
     let output = Arc::new(Mutex::new(Vec::new()));
     let consumer_output = output.clone();

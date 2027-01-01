@@ -207,13 +207,27 @@ fn custom_windows_use_the_supplied_clock_and_reset_on_a_find() {
     assert_eq!(pacing.base_window(), base);
     assert_eq!(pacing.max_window(), max);
 
-    let start = pacing.epoch + Duration::from_secs(1);
-    pacing.empty_at(0, start);
-    assert!(!pacing.ready_at(start + base - Duration::from_micros(1)));
-    assert!(pacing.ready_at(start + base));
+    let check_delay = |now, micros| {
+        pacing.empty_at(0, now);
+        let due = now + Duration::from_micros(micros);
+        assert!(!pacing.ready_at(due - Duration::from_micros(1)));
+        assert!(pacing.ready_at(due));
+        due
+    };
+    let mut now = pacing.epoch + Duration::from_secs(1);
+    for micros in [5, 10, 20, 25, 25] {
+        now = check_delay(now, micros);
+    }
 
+    pacing.empty_at(0, now);
+    assert!(!pacing.ready_at(now));
     pacing.found();
-    assert!(pacing.ready_at(start));
+    assert!(pacing.ready_at(now));
+    check_delay(now, 5);
+
+    let largest = KeyPacing::with_windows(Duration::MAX, Duration::MAX).unwrap();
+    largest.empty_at(0, largest.epoch);
+    assert_eq!(largest.state.not_before(), u64::MAX);
 }
 
 #[test]

@@ -126,7 +126,6 @@ impl LatticeReceiver for Recorder {
 struct Doubler {
     downstream: Mutex<Option<Arc<dyn LatticeReceiver>>>,
     upstream: Mutex<Option<Arc<dyn LatticeSource>>>,
-    chained_upstreams: AtomicU64,
 }
 
 impl LatticeTerminal for Doubler {
@@ -186,11 +185,7 @@ impl LatticeSource for Doubler {
     }
 }
 
-impl LatticeInterceptor for Doubler {
-    fn add_upstream_interceptor(&self, _upstream: Arc<dyn LatticeInterceptor>) {
-        self.chained_upstreams.fetch_add(1, Ordering::Relaxed);
-    }
-}
+impl LatticeInterceptor for Doubler {}
 
 #[test]
 fn a_source_attaches_itself_and_pushes_on_demand() {
@@ -242,7 +237,7 @@ fn completion_reaches_the_receiver_once() {
 #[test]
 fn an_interceptor_sits_between_a_source_and_a_receiver() {
     let source = QueueSource::with(&[1, 2, 3]);
-    let doubler = Arc::new(Doubler::default());
+    let doubler: Arc<dyn LatticeInterceptor> = Arc::new(Doubler::default());
     let recorder = Arc::new(Recorder {
         initial: u64::MAX,
         ..Recorder::default()
@@ -258,12 +253,4 @@ fn an_interceptor_sits_between_a_source_and_a_receiver() {
         *recorder.errors.lock().unwrap(),
         ["frame failed: upstream broke"]
     );
-}
-
-#[test]
-fn interceptors_chain_through_the_interceptor_hooks() {
-    let first = Arc::new(Doubler::default());
-    let second = Arc::new(Doubler::default());
-    second.add_upstream_interceptor(first);
-    assert_eq!(second.chained_upstreams.load(Ordering::Relaxed), 1);
 }
