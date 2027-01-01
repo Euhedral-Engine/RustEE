@@ -1,5 +1,5 @@
 // verus: trusted
-//! Event receipts for the Boolean publication and recheck protocol.
+//! Event receipts for atomic publication and rechecks.
 
 use core::marker::PhantomData;
 use core::sync::atomic::{Ordering, fence};
@@ -9,7 +9,7 @@ use vstd::thread::IsThread;
 #[cfg(verus_keep_ghost)]
 use vstd::thread::{ThreadId, ghost_thread_id};
 
-use super::{AtomicPointsTo, LoadData, PAtomicWeakBool, StoreData, UpdateData};
+use super::{AtomicPointsTo, LoadData, PAtomicWeakBool, PAtomicWeakU8, StoreData, UpdateData};
 #[cfg(verus_keep_ghost)]
 use super::{load_acquire, store_release, update_fail, update_success};
 use crate::thread_view::ViewSeen;
@@ -41,6 +41,9 @@ impl Event {
     pub uninterp spec fn execution(self) -> ExecutionId;
     pub uninterp spec fn thread(self) -> ThreadId;
     pub uninterp spec fn kind(self) -> EventKind;
+
+    /// This load participates in the sequentially consistent order.
+    pub uninterp spec fn is_sc_load(self) -> bool;
 }
 
 pub uninterp spec fn execution() -> ExecutionId;
@@ -197,6 +200,7 @@ impl PAtomicWeakBool {
             self.loc() == points_to.loc(),
         ensures
             load@.order == Ordering::SeqCst,
+            event@.is_sc_load(),
             load_acquire(
                 *points_to, old(view)@, final(view)@, value, load@.timestamp, load@.message_view,
             ),
@@ -206,6 +210,62 @@ impl PAtomicWeakBool {
         no_unwind
     {
         let (value, load) = self.load(Ordering::SeqCst, Tracked(view), Tracked(points_to));
+        let tracked thread = ghost_thread_id();
+        (value, load, Ghost::assume_new(), Tracked(thread))
+    }
+}
+
+impl PAtomicWeakU8 {
+    #[inline(always)]
+    #[verifier::external_body]
+    #[verifier::atomic]
+    pub fn store_sc_event(
+        &self,
+        value: u8,
+        _local: &mut LocalOrder,
+        Tracked(view): Tracked<&mut ViewSeen>,
+        Tracked(points_to): Tracked<&mut AtomicPointsTo<u8>>,
+    ) -> ((store, event, thread): (Ghost<StoreData>, Ghost<Event>, Tracked<IsThread>))
+        requires self.loc() == old(points_to).loc(),
+        ensures
+            store@.order == Ordering::SeqCst,
+            store_release(
+                *old(points_to), *final(points_to), old(view)@, final(view)@,
+                value, store@.timestamp, store@.message_view,
+            ),
+            records(*old(_local), *final(_local), thread@, event@),
+            event@.kind() == (EventKind::Write {
+                location: self.loc(), timestamp: store@.timestamp, seq_cst: true,
+            }),
+        opens_invariants none
+        no_unwind
+    {
+        let store = self.store(value, Ordering::SeqCst, Tracked(view), Tracked(points_to));
+        let tracked thread = ghost_thread_id();
+        (store, Ghost::assume_new(), Tracked(thread))
+    }
+
+    #[inline(always)]
+    #[verifier::external_body]
+    #[verifier::atomic]
+    pub fn load_acquire_event(
+        &self,
+        _local: &mut LocalOrder,
+        Tracked(view): Tracked<&mut ViewSeen>,
+        Tracked(points_to): Tracked<&AtomicPointsTo<u8>>,
+    ) -> ((value, load, event, thread): (u8, Ghost<LoadData>, Ghost<Event>, Tracked<IsThread>))
+        requires self.loc() == points_to.loc(),
+        ensures
+            load@.order == Ordering::Acquire,
+            load_acquire(
+                *points_to, old(view)@, final(view)@, value, load@.timestamp, load@.message_view,
+            ),
+            records(*old(_local), *final(_local), thread@, event@),
+            event@.kind() == (EventKind::Load { location: self.loc(), source: load@.timestamp }),
+        opens_invariants none
+        no_unwind
+    {
+        let (value, load) = self.load(Ordering::Acquire, Tracked(view), Tracked(points_to));
         let tracked thread = ghost_thread_id();
         (value, load, Ghost::assume_new(), Tracked(thread))
     }
