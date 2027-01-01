@@ -588,36 +588,6 @@ fn admission_racing_completion_never_strands_a_submission() {
 }
 
 #[test]
-fn completing_while_a_stage_runs_cancels_its_chain_when_it_returns() {
-    let gate = Gate::new();
-    let entering = gate.clone();
-    let mut runner = PipelineRunner::new(
-        &PipelineFrame::<i32>::builder().fan_out(move |value| {
-            entering.pass();
-            value
-        }),
-        |_| panic!("a cancelled chain reached the consumer"),
-        true,
-    );
-    let source = executed(&runner);
-    let active = runner.submit(1).unwrap();
-    let queued = runner.submit(2).unwrap();
-    thread::scope(|scope| {
-        let source = source.clone();
-        let requesting = scope.spawn(move || source.request(1));
-        gate.await_entered();
-        runner.complete();
-        assert!(pending(&active));
-        assert!(pending(&queued));
-        gate.release();
-        requesting.join().unwrap();
-    });
-    assert_eq!(status(active), Status::Cancelled);
-    assert_eq!(status(queued), Status::Cancelled);
-    assert_eq!(runner.size(), 0);
-}
-
-#[test]
 fn graceful_completion_while_a_stage_runs_still_publishes_its_successor() {
     let gate = Gate::new();
     let entering = gate.clone();
@@ -784,12 +754,15 @@ fn a_kill_fires_the_callback_only_once_the_running_chain_has_ended() {
         gate.await_entered();
         runner.complete();
         assert_eq!(seen.load(Ordering::SeqCst), 0, "a chain is still running");
+        assert!(pending(&active));
+        assert!(pending(&queued));
         gate.release();
         requesting.join().unwrap();
     });
     assert_eq!(seen.load(Ordering::SeqCst), 0b11 + 1, "both ended first");
     assert_eq!(status(active), Status::Cancelled);
     assert_eq!(status(queued), Status::Cancelled);
+    assert_eq!(runner.size(), 0);
 }
 
 #[test]
