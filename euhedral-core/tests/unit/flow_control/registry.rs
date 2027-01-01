@@ -2,6 +2,7 @@ use super::*;
 use crate::flow_control::Claim;
 use crate::frames::FrameBox;
 use std::sync::atomic::AtomicBool;
+use std::sync::atomic::AtomicU64;
 use std::thread;
 
 #[derive(Default)]
