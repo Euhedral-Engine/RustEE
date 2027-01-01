@@ -2,6 +2,7 @@
 //! Evidence passed between pool admission, dispatch and shutdown.
 
 use super::*;
+use vstd::invariant::OpenInvariantCredit;
 
 verus! {
 
@@ -9,7 +10,8 @@ pub type Session<T> = MpLiveSession<T, TaggedSlot<T>>;
 pub type Offer<T> = MpOfferReceipt<T, TaggedSlot<T>>;
 pub type Submission<T> = (Ghost<Admission>, Ghost<Option<(Write, Posted, Wake)>>, Tracked<Option<Offer<T>>>, Tracked<Credit>);
 pub type Start<T> = (Initial, Session<T>, MpCycleBudget, MpCycleObserver, ViewSeen);
-pub type Transfer<T> = (MpRead<T, TaggedSlot<T>>, Option<MpDequeue<T, TaggedSlot<T>>>);
+pub type Handoff = (ReleasedMessage, Ghost<Event>);
+pub type Transfer<T> = (MpRead<T, TaggedSlot<T>>, Option<MpDequeue<T, TaggedSlot<T>>>, Option<Observation>, Handoff);
 #[verifier::reject_recursive_types(T)]
 pub ghost struct Poll<T> {
     pub cleared: Posted,
@@ -24,12 +26,13 @@ pub ghost struct Poll<T> {
     pub recheck: Option<signals::Sample>,
     pub wake: Option<Wake>,
 }
-pub type Retry = (Posted, Mark, Event, Mark);
-pub type Attempt = (Event, Option<Retry>);
+pub type Retry = (Posted, Mark, Event);
+pub type Attempt = (Event, Option<(Retry, Mark)>);
 pub type Idle = (signals::Sample, Option<(Mark, gate::Sample, signals::Sample, Mark)>);
 #[verifier::reject_recursive_types(T)]
 pub ghost struct Step<'a, T> {
     pub attempt: Attempt,
+    pub acquired_at: ThreadView,
     pub guard: Option<ClaimGuard<'a, Reader<T>>>,
     pub poll: Option<PollOutcome<T>>,
     pub idle: Option<Idle>,
@@ -40,6 +43,42 @@ pub ghost struct Step<'a, T> {
 broadcast use group_thread_view_axioms;
 
 impl<T,H> Shared<T,H> {
+    pub open spec fn acquired(&self, g: ClaimGuard<'_, Reader<T>>, view: ThreadView) -> bool {
+        &&& g.cell() == &self.jobs_consumer && g.active() && g.ready(view)
+        &&& g.previous_release().is_none() == (g.claim_timestamp() == self.jobs_consumer.local_edit() + 1)
+        &&& g.published() ==> view.contains(g.publication_view())
+            && self.jobs_consumer.valid_at(*g.payload_value(), g.publication_view())
+    }
+
+    pub open spec fn released(&self, h: Handoff) -> bool {
+        &&& self.jobs_consumer.witnesses_release(h.0, h.1@)
+        &&& self.jobs_consumer.local_edit() < h.0.element().stamp
+        &&& h.0.element().published
+        &&& h.0.element().view.contains(h.0.element().publication_view)
+    }
+
+    pub open spec fn preceded_by(&self, g: ClaimGuard<'_, Reader<T>>, previous: Option<Handoff>) -> bool {
+        match previous {
+            None => g.claim_timestamp() == self.jobs_consumer.local_edit() + 1,
+            Some(h) => self.released(h) && h.0.element().stamp + 1 == g.claim_timestamp(),
+        }
+    }
+
+    /// The initial publication or the immediately preceding release carries the reader.
+    pub proof fn attach(&self, tracked credit: OpenInvariantCredit,
+        tracked guard: &ClaimGuard<'_, Reader<T>>, view: ThreadView, tracked previous: Option<Handoff>)
+        requires self.ready(), self.acquired(*guard, view), self.preceded_by(*guard, previous),
+        ensures guard.published(), guard.payload_value().mp_attached_at(view),
+            previous matches Some(h) ==> guard.previous_release() == Some(h.0.element())
+                && view.contains(h.0.element().publication_view),
+        opens_invariants any
+    {
+        if let Some((message, write)) = previous {
+            guard.acquire_includes_release(credit, &message, write@);
+        }
+        guard.payload_value().mp_attached_later(guard.publication_view(), view);
+    }
+
     /// Combine the initial queue and gate views and allocate the first submission right.
     pub proof fn prepare(&self, tracked live: Initial, tracked observer_view: ViewSeen,
         session: &Session<T>, observer: &MpCycleObserver, budget: &MpCycleBudget)
@@ -63,14 +102,16 @@ impl<T,H> Shared<T,H> {
 
     /// A contender that loses its retry publishes before the holder's post-fence recheck.
     /// The recheck can read a later signal, including a later worker's clear.
-    pub proof fn after_lost_retry<P: Fn(), F: Fn(&H)>(&self, slot: &WorkerSlot<H>, park: P,
-        attempt: Attempt, holder: ClaimGuard<'_, Reader<T>>, notify: F, poll: Poll<T>,
-        transfer: Transfer<T>, task: T, end: ThreadView, busy_at: nat, released_at: nat)
+    pub proof fn after_lost_retry<F: Fn(&H)>(tracked &self, tracked credit: OpenInvariantCredit,
+        slot: &WorkerSlot<H>, tracked posted: &Observation,
+        retry: Retry, holder: ClaimGuard<'_, Reader<T>>, notify: F, poll: Poll<T>,
+        tracked transfer: &Transfer<T>, task: T, end: ThreadView, busy_at: nat, released_at: nat)
         requires
-            self.attempted(slot, park, None, true, attempt),
-            self.polled(holder, notify, poll, transfer, PollOutcome::Task(task), end),
+            self.retry_attempt(slot, None, retry),
+            self.needs_poll.observed(*posted, retry.0.2.load_timestamp + 1, true),
+            self.polled(holder, notify, poll, *transfer, PollOutcome::Task(task), end),
             poll.recheck.is_some(),
-            attempt.1.unwrap().2.kind() == (EventKind::FailedCas {
+            retry.2.kind() == (EventKind::FailedCas {
                 location: self.jobs_consumer.location(), source: busy_at,
             }),
             poll.release.kind() == (EventKind::Write {
@@ -78,17 +119,19 @@ impl<T,H> Shared<T,H> {
             }),
             busy_at < released_at,
         ensures
-            attempt.1.unwrap().0.2.load_timestamp + 1 <= poll.recheck.unwrap().2,
+            retry.0.2.load_timestamp + 1 <= poll.recheck.unwrap().2,
             poll.recheck.unwrap().3 ==> poll.wake.is_some(),
-            poll.recheck.unwrap().1.get_value(attempt.1.unwrap().0.2.load_timestamp + 1) == Some(true)
-                && !poll.recheck.unwrap().3 ==>
-                    attempt.1.unwrap().0.2.load_timestamp + 1 < poll.recheck.unwrap().2,
+            !poll.recheck.unwrap().3 ==> retry.0.2.load_timestamp + 1 < poll.recheck.unwrap().2,
+        opens_invariants any
     {
-        let retry = attempt.1.unwrap();
         let recheck = poll.recheck.unwrap();
         recheck_after_publication(retry.0.0, retry.2, poll.release, poll.fence, recheck.0,
             self.needs_poll.loc(), self.jobs_consumer.location(), retry.0.2.load_timestamp + 1,
             busy_at, released_at, recheck.2);
+        if recheck.2 == retry.0.2.load_timestamp + 1 {
+            self.needs_poll.agree(credit, posted,
+                transfer.2.tracked_borrow(), recheck.2, true, recheck.3);
+        }
     }
 }
 

@@ -8,8 +8,16 @@ use euhedral_weak_memory::invariant::ObjectiveInvariant;
 use euhedral_weak_memory::thread_view::*;
 use vstd::cell::CellId;
 use vstd::invariant::InvariantPredicate;
+#[cfg(verus_keep_ghost)]
+use vstd::invariant::OpenInvariantCredit;
 use vstd::open_atomic_invariant;
+#[cfg(verus_keep_ghost)]
+use vstd::open_atomic_invariant_in_proof;
 use vstd::prelude::*;
+use vstd::resource::Loc;
+use vstd::resource::algebra::Resource;
+use vstd::resource::algebra::ResourceAlgebra;
+use vstd::resource::exclusive::ExclusiveRA;
 use vstd::thread::IsThread;
 
 verus! {
@@ -22,10 +30,100 @@ impl<T> InvariantPredicate<CellId, AtomicPointsTo<T>> for Location {
     open spec fn inv(key: CellId, point: AtomicPointsTo<T>) -> bool { key == point.loc() }
 }
 
+type History = AtomicHistory<bool>;
+type Current = Option<ExclusiveRA<History>>;
+pub type Observation = Resource<SignalLog>;
+
+/// Each saved timestamp and value must agree with the live flag history.
+#[allow(dead_code, reason = "erased evidence of a signal value")]
+pub ghost struct SignalLog {
+    pub current: Current,
+    pub seen: Set<(nat, bool)>,
+}
+
+impl ResourceAlgebra for SignalLog {
+    open spec fn valid(self) -> bool {
+        match self.current {
+            None => true,
+            Some(ExclusiveRA::Invalid) => false,
+            Some(ExclusiveRA::Exclusive(h)) =>
+                forall|pair: (nat, bool)| #[trigger] self.seen.contains(pair) ==> h.get_value(pair.0) == Some(pair.1),
+        }
+    }
+
+    open spec fn op(a: Self, b: Self) -> Self {
+        Self { current: Current::op(a.current, b.current), seen: a.seen.union(b.seen) }
+    }
+
+    proof fn commutative(a: Self, b: Self) {
+        Current::commutative(a.current, b.current);
+        assert(a.seen.union(b.seen) =~= b.seen.union(a.seen));
+    }
+
+    proof fn associative(a: Self, b: Self, c: Self) {
+        Current::associative(a.current, b.current, c.current);
+        assert(a.seen.union(b.seen.union(c.seen)) =~= a.seen.union(b.seen).union(c.seen));
+    }
+
+    proof fn valid_op(a: Self, b: Self) {
+        if let Some(ExclusiveRA::Exclusive(h)) = a.current {
+            assert(b.current.is_none());
+            assert forall|pair: (nat, bool)| #[trigger] a.seen.contains(pair) implies h.get_value(pair.0) == Some(pair.1) by {
+                assert(Self::op(a, b).seen.contains(pair));
+            }
+        }
+    }
+}
+
+pub open spec fn live(h: History) -> SignalLog {
+    SignalLog { current: Some(ExclusiveRA::Exclusive(h)), seen: Set::empty() }
+}
+
+spec fn saved(t: nat, v: bool) -> SignalLog {
+    SignalLog { current: None, seen: set![(t, v)] }
+}
+
+proof fn record(tracked log: &mut Observation, h: History, next: History, t: nat, value: bool)
+    -> (tracked result: Observation)
+    requires old(log).value() == live(h), next.get_value(t) == Some(value),
+        forall|i: nat| #[trigger] h.get(i).is_some() ==> h.get(i) == next.get(i),
+    ensures final(log).loc() == old(log).loc(), final(log).value() == live(next),
+        result.loc() == old(log).loc(), result.value() == saved(t, value),
+{
+    let a = live(h);
+    let b = SignalLog::op(live(next), saved(t, value));
+    assert forall|c: Option<SignalLog>| #[trigger] Option::<SignalLog>::op(Some(a), c).valid()
+        implies Option::<SignalLog>::op(Some(b), c).valid() by {
+        if c.is_some() {
+            assert(c.unwrap().current.is_none());
+            assert forall|pair: (nat, bool)| #[trigger] SignalLog::op(b, c.unwrap()).seen.contains(pair)
+                implies next.get_value(pair.0) == Some(pair.1) by {
+                if pair != (t, value) {
+                    assert(SignalLog::op(a, c.unwrap()).seen.contains(pair));
+                    assert(h.get(pair.0).is_some());
+                }
+            }
+        }
+    }
+    let tracked combined = log.extract().update(b);
+    let tracked (current, receipt) = combined.split(live(next), saved(t, value));
+    *log = current;
+    receipt
+}
+
+type SignalState = (AtomicPointsTo<bool>, Observation);
+struct Signal;
+
+impl InvariantPredicate<(CellId, Loc), SignalState> for Signal {
+    open spec fn inv(key: (CellId, Loc), state: SignalState) -> bool {
+        state.0.loc() == key.0 && state.1.loc() == key.1 && state.1.value() == live(state.0.hist())
+    }
+}
+
 pub struct Flag {
     word: PAtomicWeakBool,
     #[allow(dead_code, reason = "erased flag history")]
-    inv: Tracked<ObjectiveInvariant<CellId, AtomicPointsTo<bool>, Location>>,
+    inv: Tracked<ObjectiveInvariant<(CellId, Loc), SignalState, Signal>>,
 }
 
 pub type Sample = (Event, AtomicHistory<bool>, nat, bool);
@@ -35,9 +133,28 @@ pub type Change = (AtomicPointsTo<bool>, AtomicPointsTo<bool>, UpdateData, Threa
 
 impl Flag {
     #[verifier::type_invariant]
-    closed spec fn linked(&self) -> bool { self.inv@.constant() == self.word.loc() }
+    closed spec fn linked(&self) -> bool { self.inv@.constant().0 == self.word.loc() }
 
     pub closed spec fn loc(&self) -> CellId { self.word.loc() }
+
+    pub closed spec fn observed(&self, o: Observation, t: nat, value: bool) -> bool {
+        o.loc() == self.inv@.constant().1 && o.value() == saved(t, value)
+    }
+
+    pub proof fn agree(tracked &self, tracked credit: OpenInvariantCredit,
+        tracked a: &Observation, tracked b: &Observation, t: nat, x: bool, y: bool)
+        requires self.observed(*a, t, x), self.observed(*b, t, y)
+        ensures x == y
+        opens_invariants any
+    {
+        use_type_invariant(self);
+        open_atomic_invariant_in_proof!(credit => self.inv.borrow().inner() => s => {
+            s.1.validate_2(a);
+            s.1.validate_2(b);
+            assert(SignalLog::op(s.1.value(), a.value()).seen.contains((t, x)));
+            assert(SignalLog::op(s.1.value(), b.value()).seen.contains((t, y)));
+        });
+    }
 
     pub open spec fn read(&self, r: Sample) -> bool {
         &&& r.0.kind() == (EventKind::Load { location: self.loc(), source: r.2 })
@@ -57,21 +174,25 @@ impl Flag {
     #[inline]
     pub fn new() -> Self {
         let (word, Tracked(pt), _, _) = PAtomicWeakBool::new(false);
-        Flag { word, inv: Tracked(ObjectiveInvariant::new(word.loc(), pt, 0)) }
+        let tracked log = Observation::alloc(live(pt.hist()));
+        Flag { word, inv: Tracked(ObjectiveInvariant::new((word.loc(), log.loc()), (pt, log), 0)) }
     }
 
     #[inline]
     pub fn sample(&self, order: &mut LocalOrder, Tracked(view): Tracked<&mut ViewSeen>)
-        -> ((value, read, thread): (bool, Ghost<Sample>, Tracked<IsThread>))
+        -> ((value, read, thread, evidence): (bool, Ghost<Sample>, Tracked<IsThread>, Tracked<Observation>))
         ensures
+            self.observed(evidence@, read@.2, value),
             self.read(read@), read@.3 == value, records(*old(order), *final(order), thread@, read@.0),
             final(view)@.contains(old(view)@), final(view)@.contains(read@.1.thread_view(read@.2)),
     {
         proof { use_type_invariant(self); }
         let result;
-        open_atomic_invariant!(self.inv.borrow().inner() => pt => {
-            let (v, Ghost(load), _event, thread) = self.word.load_sc_event(order, Tracked(view), Tracked(&pt));
-            result = (v, Ghost((_event@, pt.hist(), load.timestamp, v)), thread);
+        open_atomic_invariant!(self.inv.borrow().inner() => s => {
+            let ghost h = s.0.hist();
+            let (v, Ghost(load), _event, thread) = self.word.load_sc_event(order, Tracked(view), Tracked(&s.0));
+            let tracked evidence = record(&mut s.1, h, h, load.timestamp, v);
+            result = (v, Ghost((_event@, s.0.hist(), load.timestamp, v)), thread, Tracked(evidence));
         });
         result
     }
@@ -92,9 +213,11 @@ impl Flag {
     {
         proof { use_type_invariant(self); }
         let result;
-        open_atomic_invariant!(self.inv.borrow().inner() => pt => {
-            let (Ghost(store), _event, thread) = self.word.store_event(value, strength, order, Tracked(view), Tracked(&mut pt));
-            result = (Ghost((_event@, pt.hist(), store.timestamp)), thread);
+        open_atomic_invariant!(self.inv.borrow().inner() => s => {
+            let ghost h = s.0.hist();
+            let (Ghost(store), _event, thread) = self.word.store_event(value, strength, order, Tracked(view), Tracked(&mut s.0));
+            proof { record(&mut s.1, h, s.0.hist(), store.timestamp, value); }
+            result = (Ghost((_event@, s.0.hist(), store.timestamp)), thread);
         });
         result
     }
@@ -106,12 +229,14 @@ impl Flag {
     {
         proof { use_type_invariant(self); }
         let result;
-        open_atomic_invariant!(self.inv.borrow().inner() => pt => {
-            let ghost prior = pt;
+        open_atomic_invariant!(self.inv.borrow().inner() => s => {
+            let ghost h = s.0.hist();
+            let ghost prior = s.0;
             let ghost before = view@;
             let (outcome, Ghost(update)) = self.word.compare_exchange(
-                true, false, Ordering::AcqRel, Ordering::Relaxed, Tracked(&mut *view), Tracked(&mut pt));
-            result = (outcome, Ghost((prior, pt, update, before, view@)));
+                true, false, Ordering::AcqRel, Ordering::Relaxed, Tracked(&mut *view), Tracked(&mut s.0));
+            proof { record(&mut s.1, h, s.0.hist(), update.load_timestamp, outcome.is_ok()); }
+            result = (outcome, Ghost((prior, s.0, update, before, view@)));
         });
         (result.0.is_ok(), result.1)
     }
@@ -138,7 +263,7 @@ impl Flag {
         ensures self.read(read@), read@.3 == value, final(view)@.contains(old(view)@),
     )]
     pub fn load(&self, _strength: Ordering) -> bool {
-        let (value, _read, _) =
+        let (value, _read, _, _) =
             verus_exec_expr! { self.sample(&mut LocalOrder::begin(), Tracked(view)) };
         proof_with! { |= _read }
         value
@@ -148,7 +273,7 @@ impl Flag {
     #[verus_spec(result =>
         with Tracked(view): Tracked<&mut ViewSeen>
         requires _strength == Ordering::SeqCst,
-        ensures self.exchanged(result.1@, value),
+        ensures self.exchanged(result.1@, value), self.observed(result.3@, result.1@.2.load_timestamp + 1, value),
             result.1@.2.store_message_view.contains(old(view)@),
             final(view)@.contains(old(view)@), result.0.last() == Some(result.1@.0),
             result.1@.0.thread() == result.2@@,
@@ -157,16 +282,23 @@ impl Flag {
         &self,
         value: bool,
         _strength: Ordering,
-    ) -> (LocalOrder, Ghost<Posted>, Tracked<IsThread>) {
+    ) -> (
+        LocalOrder,
+        Ghost<Posted>,
+        Tracked<IsThread>,
+        Tracked<Observation>,
+    ) {
         verus_exec_expr! {{
             proof { use_type_invariant(self); }
             let mut order = LocalOrder::begin();
             let result;
-            open_atomic_invariant!(self.inv.borrow().inner() => pt => {
-                let (_, Ghost(update), _event, thread) = self.word.swap_sc_event(value, &mut order, Tracked(view), Tracked(&mut pt));
-                result = (Ghost((_event@, pt.hist(), update)), thread);
+            open_atomic_invariant!(self.inv.borrow().inner() => s => {
+                let ghost h = s.0.hist();
+                let (_, Ghost(update), _event, thread) = self.word.swap_sc_event(value, &mut order, Tracked(view), Tracked(&mut s.0));
+                let tracked evidence = record(&mut s.1, h, s.0.hist(), update.load_timestamp + 1, value);
+                result = (Ghost((_event@, s.0.hist(), update)), thread, Tracked(evidence));
             });
-            (order, result.0, result.1)
+            (order, result.0, result.1, result.2)
         }}
     }
 }
@@ -321,7 +453,7 @@ impl Cursor {
         {
             let slot = &slots[(start + offset) % len];
             let ghost previous = order.last().unwrap();
-            let (parked, Ghost(sample), Tracked(reader)) = slot.parked.sample(order, Tracked(&mut *view));
+            let (parked, Ghost(sample), Tracked(reader), _) = slot.parked.sample(order, Tracked(&mut *view));
             proof {
                 thread.agrees(reader);
                 if offset > 0 { sequenced_before_transitive(fence, previous, sample.0); }

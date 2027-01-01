@@ -18,9 +18,9 @@ use euhedral_data_structures::queues::{
     MpCycleBudget, MpCycleObserver, MpDequeue, MpLiveSession, MpOfferReceipt, MpRead,
     SizeObservation, TaggedSlot,
 };
-#[cfg(verus_keep_ghost)]
-use euhedral_data_structures::sync::ReleaseOwner;
 use euhedral_data_structures::sync::{ClaimCell, ClaimGuard};
+#[cfg(verus_keep_ghost)]
+use euhedral_data_structures::sync::{ReleaseOwner, ReleasedMessage};
 use euhedral_weak_memory::atomic_weak::full_fence::*;
 #[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::thread_view::*;
@@ -56,6 +56,7 @@ impl<T, H> Shared<T, H> {
     pub open spec fn ready(&self) -> bool {
         &&& 0 < self.workers.len() <= usize::MAX / 2
         &&& self.jobs_consumer.wf() && self.jobs_consumer.shared_access()
+        &&& forall|c: Reader<T>, v: ThreadView| #[trigger] self.jobs_consumer.valid_at(c, v) == c.mp_attached_at(v)
         &&& forall|c: Reader<T>| #[trigger] self.jobs_consumer.valid(c)
         &&& forall|c: Reader<T>| #[trigger] self.jobs_consumer.valid_release(c, Some(ReleaseOwner::standalone()))
     }
@@ -97,19 +98,16 @@ impl<T, H> Shared<T, H> {
             MpscQueue::<T>::with_pool_and_handles(JOB_CHUNK_SIZE, JOB_POOLED_CHUNKS)
         };
         proof_decl! {
-        let tracked (session, budget, observer, _, view) = _queue.start_live_mp_growing(JOB_POOLED_CHUNKS, birth);
-        session.bind_producer(&_queue, &jobs_producer);
-        let ghost first = reader;
+            let tracked (session, budget, observer, _, view) = _queue.start_live_mp_growing(JOB_POOLED_CHUNKS, birth);
+            session.bind_producer(&_queue, &jobs_producer);
+            Multi::permits_shared_ownership();
+            Single::requires_exclusive_ownership();
+            let ghost attached = |c: Reader<T>, v: ThreadView| c.mp_attached_at(v);
         }
-        #[allow(unused_mut, reason = "only the proof shares the initial cursor")]
-        let mut jobs_consumer = {
-            proof_with! { Ghost(0int) }
-            ClaimCell::new(reader)
+        let jobs_consumer = {
+            proof_with! { Ghost(attached), Tracked(consumer_view), Ghost(0int) }
+            ClaimCell::new_for_view(reader)
         };
-        proof! {
-            let tracked (_, cursor) = jobs_consumer.take_initial(first);
-            jobs_consumer.share_access(create_open_invariant_credit(), cursor);
-        }
         let (state, _initial) = Gate::new();
         proof_decl! { let tracked setup = (_initial.get(), session, budget, observer, view); }
         proof_with! { |= Tracked(setup) }
@@ -182,7 +180,7 @@ impl<T, H> Shared<T, H> {
             };
             debug_assert!(offered.is_ok(), "an unbounded job queue accepts every task");
             proof_decl! { let ghost posted = view@; }
-            let (mut order, _post, _thread) = {
+            let (mut order, _post, _thread, _) = {
                 proof_with! { Tracked(&mut *view) }
                 self.needs_poll.swap(true, Ordering::SeqCst)
             };
@@ -319,7 +317,7 @@ impl<T, H> Shared<T, H> {
             verus_exec_expr! { self.state.close(Tracked(started), Tracked(&mut *view)) };
         proof_decl! { let ghost mut notifications = None; }
         if previous & CLOSED == 0 {
-            let (mut order, _post, _thread) = {
+            let (mut order, _post, _thread, _) = {
                 proof_with! { Tracked(&mut *view) }
                 self.needs_poll.swap(true, Ordering::SeqCst)
             };
@@ -361,6 +359,13 @@ impl<T,H> Shared<T,H> {
         let initial = guard.payload_value();
         let read = transfer.0;
         let deq = transfer.1;
+        &&& transfer.2.is_some() == p.recheck.is_some()
+        &&& p.recheck matches Some(r) ==> self.needs_poll.observed(transfer.2.unwrap(), r.2, r.3)
+        &&& self.released(transfer.3)
+        &&& transfer.3.1@ == p.release
+        &&& transfer.3.0.element().acquired == (guard.claim_timestamp(), guard.claim_view())
+        &&& transfer.3.0.element().publication_view.contains(p.after)
+        &&& p.reader.mp_attached_at(transfer.3.0.element().publication_view)
         &&& self.needs_poll.exchanged(p.cleared, false)
         &&& read.issued_for(initial, p.before, p.after)
         &&& !read.busy() && read.position() == Some(initial.mp_consumed())
@@ -369,6 +374,7 @@ impl<T,H> Shared<T,H> {
         &&& p.release.occurred() && p.release.execution() == execution()
         &&& p.release.kind() matches EventKind::Write { location, timestamp, seq_cst }
             && location == self.jobs_consumer.location() && timestamp > guard.claim_timestamp() && !seq_cst
+            && timestamp == transfer.3.0.element().stamp
         &&& sequenced_before(p.release, p.fence) && p.fence.kind() == EventKind::Fence
         &&& p.fence.execution() == execution() && p.fence.occurred()
         &&& p.size matches Some((obs, from, to)) ==> p.reader.sampled_size(obs, from, to)
@@ -407,9 +413,10 @@ impl<T,H> Shared<T,H> {
 #[verus_verify]
 impl<T, H> Shared<T, H> {
     #[verus_spec(result =>
-        with Tracked(view): Tracked<&mut ViewSeen> -> out: (Ghost<Poll<T>>, Tracked<Transfer<T>>)
+        with Tracked(view): Tracked<&mut ViewSeen>, Tracked(previous): Tracked<Option<Handoff>>
+            -> out: (Ghost<Poll<T>>, Tracked<Transfer<T>>)
         requires self.ready(), callable(&self.workers, notify),
-            guard.cell() == &self.jobs_consumer, guard.active(), guard.payload_value().mp_attached_at(old(view)@),
+            self.acquired(guard, old(view)@), self.preceded_by(guard, previous),
         ensures self.polled(guard, notify, out.0@, out.1@, result, final(view)@),
             final(view)@.contains(old(view)@),
     )]
@@ -418,7 +425,10 @@ impl<T, H> Shared<T, H> {
         mut guard: ClaimGuard<'_, Reader<T>>,
         notify: impl Fn(&H),
     ) -> PollOutcome<T> {
-        let (_, _cleared, _) = {
+        proof! {
+            self.attach(create_open_invariant_credit(), &guard, old(view)@, previous);
+        }
+        let (_, _cleared, _, _) = {
             proof_with! { Tracked(&mut *view) }
             self.needs_poll.swap(false, Ordering::SeqCst)
         };
@@ -442,6 +452,7 @@ impl<T, H> Shared<T, H> {
             let ghost mut state = None;
             let ghost mut chain = None;
             let ghost mut recheck = None;
+            let tracked mut observed = None;
             let ghost mut wake = None;
         }
         let mut has_more = false;
@@ -454,7 +465,7 @@ impl<T, H> Shared<T, H> {
             has_more = !is_empty;
             proof! { size = Some((sample, after, view@)); }
             if has_more {
-                let (_, _signal, _) = {
+                let (_, _signal, _, _) = {
                     proof_with! { Tracked(&mut *view) }
                     self.needs_poll.swap(true, Ordering::SeqCst)
                 };
@@ -486,15 +497,22 @@ impl<T, H> Shared<T, H> {
             PollOutcome::Empty { shutdown_ready }
         };
         let mut order = LocalOrder::begin();
-        let (_release, _fence, _id, _, _) = guard.release_seq_cst_event(&mut order);
+        proof! {
+            reader.mp_attached_later(after, view@);
+            self.jobs_consumer.timestamp_monotone(old(view)@, view@);
+        }
+        let (_release, _fence, _id, _, _message) = verus_exec_expr! {
+            guard.release_seq_cst_event_with_view(&mut order, Tracked(&mut *view))
+        };
         if matches!(result, PollOutcome::Task(_)) {
             let pending = has_more || {
-                let (pending, _sample, _thread) = verus_exec_expr! {
+                let (pending, _sample, _thread, _read) = verus_exec_expr! {
                     self.needs_poll.sample(&mut order, Tracked(&mut *view))
                 };
                 proof! {
                     _id.get().agrees(_thread.get());
                     recheck = Some(_sample@);
+                    observed = Some(_read.get());
                 }
                 pending
             };
@@ -512,9 +530,10 @@ impl<T, H> Shared<T, H> {
         }
         proof_decl! {
             reader.mp_attached_later(after, view@);
+            self.jobs_consumer.release_witness_identity(_message@, _release@);
             let ghost poll = Poll { cleared: _cleared@, before, after, reader, state, size, chain,
                 release: _release@, fence: _fence@, recheck, wake };
-            let tracked transfer = (read.tracked_unwrap(), deq);
+            let tracked transfer = (read.tracked_unwrap(), deq, observed, (_message.get(), _release));
         }
         proof_with! { |= (Ghost(poll), Tracked(transfer)) }
         result
