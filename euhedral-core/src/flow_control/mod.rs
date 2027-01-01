@@ -31,6 +31,8 @@ pub mod upstream_queue;
 #[cfg(not(verus_keep_ghost))]
 pub mod vertex;
 mod view_storage;
+#[path = "vertex/operations.rs"]
+mod vertex_operations;
 #[cfg(not(verus_keep_ghost))]
 pub mod views;
 

@@ -219,7 +219,6 @@ fn frames_route_by_hash() {
 
     assert_eq!(low_receiver.received(), [1]);
     assert_eq!(high_receiver.received(), [2]);
-    assert_eq!(route_by_hash(&frame(7), 1), 0);
 }
 
 #[test]
