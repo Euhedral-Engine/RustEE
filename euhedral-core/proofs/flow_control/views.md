@@ -6,12 +6,16 @@ publishes an empty slot with epoch zero and uses no new identity. The
 allocator attaches each successful relaxed compare-and-exchange to the tip
 of its atomic history. The successor advances by exactly one. At the
 maximum, allocation refuses without changing the history. Earlier history
-entries have strictly smaller identities.
+entries have strictly smaller identities. A successful allocation also
+returns an erased receipt for that identity. Two receipts in the same
+allocator domain prove their identities distinct.
 
 The authoritative slot store maintains matching lengths for the value and
-epoch arrays and tracks each vacant index once. Allocation reserves an
-empty slot at the supplied epoch. Retirement clears its epoch and hands
-the old owner back to the caller. Both preserve every other slot. A
+epoch arrays. A slot is vacant exactly when its index appears in the free
+list, where each vacant index appears once. Allocation removes the last
+free index or appends a new slot at the old array length. Retirement
+clears the slot, returns the old owner, and appends the index to the free
+list. Both preserve every other slot. A
 lookup rejects an out-of-range index or a mismatched epoch.
 
 A full reader borrows the entry array until its callback returns. Borrowing
