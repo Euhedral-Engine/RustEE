@@ -59,7 +59,7 @@ impl<T> SetBeforeStart<T> {
     /// The value.
     #[inline]
     pub fn get(&self) -> &T {
-        // SAFETY: `the caller of `set` excludes reads and outstanding shared references during replacement.
+        // SAFETY: the caller of `set` excludes reads and outstanding shared references during replacement.
         unsafe { &*self.0.get() }
     }
 
