@@ -1884,11 +1884,15 @@ impl ServerStreamSender {
 
     /// Closes the connection this stream belongs to, ending every stream on it.
     ///
-    /// What this stream queued before the call is written first, then HTTP/2 sends `GOAWAY`,
-    /// HTTP/3 closes with `H3_NO_ERROR`, and the transport closes, freeing the server's connection
-    /// slot. The wait for the write is bounded only by `HttpServerConfig::write_limit`; use
-    /// [`abort_connection`](Self::abort_connection) for a peer that stopped reading. Every other
-    /// stream on the connection is canceled: its cancel handle fires and a client-streaming
+    /// HTTP/1 waits for earlier pipeline responses and writes through this stream's queued
+    /// response. A close command cannot change an already encoded head. Use
+    /// [`ResponseHead::with_connection_close`] to guarantee `Connection: close`.
+    ///
+    /// HTTP/2 and HTTP/3 send `GOAWAY` and drain completed responses and this stream's queued
+    /// data. HTTP/3 closes with `H3_NO_ERROR` after QUIC acknowledges the response.
+    /// The transport then closes and frees the server's connection slot.
+    /// Use [`abort_connection`](Self::abort_connection) for a peer that stopped reading.
+    /// Each remaining stream's cancel handle fires and a client-streaming
     /// request still open receives [`ServerInbound::StreamAborted`] with
     /// [`StreamAbortReason::LocalCancel`]. Works whether or not this stream has responded or
     /// ended. `Ok` means the close was accepted; it does nothing when the connection is already

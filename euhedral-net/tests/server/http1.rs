@@ -712,3 +712,33 @@ fn h1_pipelined_unary_requests_execute_out_of_order_and_reply_in_order() {
     io.complete_gracefully();
     lattice.close().wait();
 }
+
+#[cfg(feature = "tls")]
+#[test]
+fn h1_tls_early_response_closes_after_its_body() {
+    for offload in [TlsOffloadMode::UserspaceOnly, TlsOffloadMode::Auto] {
+        let (ca, leaf, key) = make_test_ca_and_leaf_cert([0x11; 32], [0x22; 32], b"EuhedralTestCA");
+        let mut cfg = tcp_config(loopback_ephemeral());
+        cfg.tls = Some(make_tcp_tls_server_config(
+            ca.clone(),
+            leaf,
+            key,
+            vec![AlpnProtocol::Http11],
+            offload,
+        ));
+        let rig = ServerRig::start(cfg, TestService::new());
+        let mut stream = connect_tls(
+            rig.tcp_addr(),
+            make_rustls_client_config(ca, &[b"http/1.1"]),
+        )
+        .unwrap();
+        let (head, body) = h1_exchange_fixed(
+            &mut stream,
+            &mut Vec::new(),
+            b"GET /early-close HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        );
+        assert_eq!(head.header("connection"), Some("close"));
+        assert_eq!(body, b"last");
+        rig.stop_now_and_verify();
+    }
+}

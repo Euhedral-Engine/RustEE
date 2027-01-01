@@ -1807,6 +1807,8 @@ pub struct ResponseHead {
     pub status: u16,
     pub version: Version,
     pub headers: HeaderList,
+    /// Ask the server to flush this final response and close its connection.
+    pub close_connection: bool,
 }
 
 impl ResponseHead {
@@ -1815,9 +1817,18 @@ impl ResponseHead {
     pub fn new(status: u16) -> Self {
         Self {
             status,
+            close_connection: false,
             version: Version::Http11,
             headers: HeaderList::new(),
         }
+    }
+
+    /// Closes after this response using HTTP/1 `Connection: close`, HTTP/2 `GOAWAY`, or QUIC shutdown.
+    /// Set this before submitting a final response, including a route's early response.
+    #[inline]
+    pub fn with_connection_close(mut self) -> Self {
+        self.close_connection = true;
+        self
     }
 
     /// Sets the protocol version.
@@ -1831,6 +1842,7 @@ impl ResponseHead {
     #[inline]
     pub fn clear_for_reuse(&mut self) {
         self.status = 200;
+        self.close_connection = false;
         self.version = Version::Http11;
         self.headers.clear();
     }

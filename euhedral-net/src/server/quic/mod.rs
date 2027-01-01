@@ -88,6 +88,7 @@ struct H3ActiveStream {
     request_ended: bool,
     response_head_sent: bool,
     response_done: bool,
+    close_after_response: bool,
     kill_switch: Arc<AtomicBool>,
     cancel_handle: CancelHandle,
     drain_handle: DrainHandle,

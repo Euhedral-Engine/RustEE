@@ -124,8 +124,32 @@ impl<H: HttpService> QuicEndpointSource<H> {
         self.notify_intake_done();
     }
 
-    /// Closes the QUIC connection `handle` with `H3_NO_ERROR` and ends its streams.
-    pub(super) fn on_close_conn(
+    /// End application streams while QUIC retains completed responses until acknowledged.
+    pub(super) fn drain_h3_responses(
+        self: &Arc<Self>,
+        state: &mut QuicState<H>,
+        handle: ConnectionHandle,
+    ) {
+        let Some(conn) = state.live_conns.get_mut(&handle.0) else {
+            return;
+        };
+        if conn.closed {
+            return;
+        }
+        conn.closed = true;
+        let now = state.now();
+        let mut events = Vec::new();
+        let mut transmits = Vec::new();
+        state
+            .core
+            .close_after_responses(handle, now, &mut events, &mut transmits);
+        self.abort_connection_streams(state, handle, StreamAbortReason::LocalCancel);
+        self.flush_transmits(state, &mut transmits);
+        self.process_endpoint_events(state, &mut events);
+    }
+
+    /// Aborts the QUIC connection immediately.
+    pub(super) fn abort_h3_connection(
         self: &Arc<Self>,
         state: &mut QuicState<H>,
         handle: ConnectionHandle,
@@ -179,6 +203,7 @@ impl<H: HttpService> QuicEndpointSource<H> {
             && state.streams.is_empty()
             && state.core.active_connections() > 0
             && !state.closing_udp
+            && !state.core.draining_responses()
             && state.pending_sends.is_empty()
         {
             let now = state.now();
