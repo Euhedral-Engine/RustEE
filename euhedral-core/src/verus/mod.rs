@@ -93,7 +93,7 @@ pub(crate) mod key_pacing;
 #[path = "../utils/local_cell.rs"]
 mod local_cell;
 #[path = "../utils/math.rs"]
-mod math;
+pub(crate) mod math;
 #[path = "../utils/verus/measurement.rs"]
 mod measurement;
 #[path = "../frames/once/continuation.rs"]

@@ -124,10 +124,26 @@ RECORDER_ADAPTERS = {
 FLOW_MODULES = {
     "src/flow_control/hot_receiver.rs": "flow_control::hot_receiver",
     "src/flow_control/mod.rs": "flow_control",
+    "src/flow_control/edge_flag.rs": "flow_control::edge_flag",
+    "src/flow_control/edge_slot.rs": "flow_control::edge_slot",
+    "src/flow_control/handoff.rs": "flow_control::handoff",
+    "src/flow_control/identity.rs": "flow_control::identity",
+    "src/flow_control/registry_owner.rs": "flow_control::registry_owner",
+    "src/flow_control/registry_workers.rs": "flow_control::registry_workers",
+    "src/flow_control/verus/edge_order.rs": "flow_control::edge_slot::order",
+    "src/flow_control/vertex/operations.rs": "flow_control::vertex_operations",
+    "src/flow_control/view_storage.rs": "flow_control::view_storage",
+    "src/flow_control/wake.rs": "flow_control::wake",
 }
-ROUTING_POLICY = "src/flow_control/routing_policy.rs"
 ROUTING_POLICY_MODULE = "euhedral_core::flow_control::routing_policy"
+TRUSTED_FLOW_MODULES = {
+    ROUTING_POLICY_MODULE: "src/flow_control/routing_policy.rs",
+    "euhedral_core::flow_control::edge_slot::borrow": "src/flow_control/edge_slot/borrow.rs",
+}
 FLOW_ADAPTER_MODULES = {
+    "src/flow_control/hot_source/slot.rs": "hot_source_slot",
+    "src/flow_control/hot_source/word.rs": "hot_source_word",
+    "src/flow_control/verus/source_history.rs": "source_history",
     "src/flow_control/upstream_schedule.rs": "upstream_schedule",
     "src/utils/math/multiply_high.rs": "math::multiply_high",
 }
@@ -226,6 +242,18 @@ CORE_ENUM_RESOLUTIONS = {
     "euhedral_core::verus::spin_wait::retry": (
         "8dd65f91f9a813ef1744e8c66ce667871017f2b5c784e80d9b7e10c2198074a8",
         "27569d1185c7dcc6350c73cc6d8e7a142554256ac9b3020a6530030f8252496d",
+    ),
+    "euhedral_core::flow_control::edge_flag::impl&%1::notify": (
+        "953106e6e178d318a21c5108aaa4bab24db3e3111d1b8db75cda45c825d3359a",
+    ),
+    "euhedral_core::flow_control::edge_slot::impl&%2::attach_and_notify": (
+        "e63259efa298af9c5dfcb0c6d6e5b531476f924b5c34b19206c8c64abe5b552c",
+    ),
+    "euhedral_core::flow_control::vertex_operations::apply_valid_mapping": (
+        "d7a684a13506f2dca5511f0306b990e8c578d53bb9b0ccc1ca38c1b52af77d8e",
+    ),
+    "euhedral_core::flow_control::wake::_VERUS_VERIFIED_install_snapshot": (
+        "dda69e460f7d5f1826a2d6c0475598f088402c65e4f4d98a3d5c3603db6a48bb",
     ),
 }
 
@@ -830,13 +858,16 @@ def read_proven(root, *, only=None):
         rules = {}
         modules = modules_of(crate, texts, inherited_rules=rules)
         sourced[crate] = set(modules.values())
-        if member == CORE and ROUTING_POLICY in modules:
+        if member == CORE:
             pins = tomllib.loads((member_dir / FILE_LIST).read_text()).get("trusted", {})
-            policy = member_dir / ROUTING_POLICY
-            if (modules[ROUTING_POLICY] != ROUTING_POLICY_MODULE
-                    or not texts[ROUTING_POLICY].startswith("// verus: trusted\n")
-                    or sha256(policy.read_bytes()).hexdigest() != pins.get(ROUTING_POLICY)):
-                raise ValueError(f"{CORE}/{ROUTING_POLICY}: routing policy trust pin or module differs")
+            for expected_module, relative in TRUSTED_FLOW_MODULES.items():
+                if relative not in modules:
+                    continue
+                source = member_dir / relative
+                if (modules[relative] != expected_module
+                        or not texts[relative].startswith("// verus: trusted\n")
+                        or sha256(source.read_bytes()).hexdigest() != pins.get(relative)):
+                    raise ValueError(f"{CORE}/{relative}: trusted flow-control pin or module differs")
         externs = crate_externs(texts.get("src/lib.rs", texts.get("src/main.rs", "")))
         for relative in proven:
             if relative not in modules:
@@ -1010,10 +1041,11 @@ def check_clients(files, records, sourced=()):
         if recorder_adapter(record) or derived_average_equality(record):
             continue
         source, path, owner_name = record.source, record.path, record.owner
-        if (owner_name == ROUTING_POLICY_MODULE and owner_name in sourced
-                and path.startswith(owner_name + "::")
-                and (source == f"{CORE}/{ROUTING_POLICY}" or comparison_standard_source(record))):
-            continue  # The source inventory checks this reviewed child module's trust pin.
+        trusted = TRUSTED_FLOW_MODULES.get(owner_name)
+        if (trusted and owner_name in sourced and path.startswith(owner_name + "::")
+                and (source == f"{CORE}/{trusted}"
+                     or owner_name == ROUTING_POLICY_MODULE and comparison_standard_source(record))):
+            continue  # The source inventory checks these reviewed child modules' trust pins.
         module, _, _ = path.rpartition("::")
         # An unknown descendant must still answer to its nearest mounted client.
         file = sources.get(source) or clients.get(nearest_module(module, clients))

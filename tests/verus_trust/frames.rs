@@ -11,7 +11,7 @@ use super::workspace::Source;
 const HEADER: &str = "5885b340206407e94ef25db467a16962c856bae8e3c92096a91143354d1a0686";
 const ORIGIN: &str = "f4ed8327519662eb40458a6b501c56b4777a1456f3d3238ebb991d48f2e388a0";
 const PLACEMENT: &str = "a9be9542b1621d45b7205b1aacd5297f2f29037764b66d2eaf8d1ba1d3d01e58";
-const BOX_OWNER: &str = "b0bf0f0bac42198b396feb64d0e69314da4988e156bf64ed8144f108959bdfa1";
+const BOX_OWNER: &str = "a4bbb42e9f4c3cf58d586c6d637ecb68a82953196d5a70bbb37bcc358939caf4";
 
 // These native items select the type, callback and allocation used by each proof.
 const OWNER_ITEMS: &[(&str, &str)] = &[
@@ -225,7 +225,12 @@ fn exact_item(source: &str, head: &str, expected: &str) -> bool {
 }
 
 fn has_base_mount(source: &str, body: &[Token], module: &str) -> bool {
-    let declaration = format!("#[path = \"base/{module}.rs\"]\nmod {module};");
+    let visibility = if module == "box_owner" {
+        "pub(crate) "
+    } else {
+        ""
+    };
+    let declaration = format!("#[path = \"base/{module}.rs\"]\n{visibility}mod {module};");
     unconditional_item_start(body, &tokens(&declaration)).is_some_and(|at| {
         source
             .lines()
@@ -267,7 +272,7 @@ pub(super) fn problems(sources: &[Source]) -> Vec<String> {
         }
     }
     if !source("euhedral-core/src/verus/mod.rs").is_some_and(|source| {
-        let declaration = "#[path = \"../frames/base/box_owner.rs\"]\nmod box_owner;";
+        let declaration = "#[path = \"../frames/base/box_owner.rs\"]\npub(crate) mod box_owner;";
         let body = tokens(&source.text);
         unconditional_item_start(&body, &tokens(declaration)).is_some_and(|at| {
             source
@@ -458,9 +463,9 @@ pub(super) unsafe fn recover_failure<T>(pointer: *mut T) -> Box<T> {",
         ));
     }
     let policy_path = "euhedral-core/src/flow_control/mod.rs";
-    if !source(policy_path).is_some_and(|source| {
-        super::flow_control::routing_levels(&tokens(&source.text))
-    }) {
+    if !source(policy_path)
+        .is_some_and(|source| super::flow_control::routing_levels(&tokens(&source.text)))
+    {
         problems.push(format!(
             "{policy_path}:1: routing levels must encode the three verified header policy values"
         ));

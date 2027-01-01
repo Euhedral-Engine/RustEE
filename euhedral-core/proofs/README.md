@@ -51,10 +51,16 @@ receives the drain permission.
 
 ## Flow control
 
-Routing strength and hot receiver retry disposition use shared verified
-operations. The receiver relies on the outcome returned by its native hook
-and on the native termination callback. [Upstream scheduling](flow_control/upstream_queue.md)
-covers bucket arithmetic, pull outcomes, replay selection and shuffle transfers.
+- [Hot endpoints](flow_control/hot-endpoints.md) cover receiver retry disposition
+  and source slot ownership.
+- [Edges](flow_control/edge.md) cover receiver publication, close notification and
+  dispatch.
+- [Views](flow_control/views.md) cover identity allocation and view storage.
+- [Registry](flow_control/registry.md) covers worker roster and handle publication.
+- [Upstream scheduling](flow_control/upstream_queue.md) covers bucket arithmetic,
+  pull outcomes, replay selection and shuffle transfers.
+- [Vertices](flow_control/vertex.md) cover routing strength, route selection and
+  forwarding callbacks.
 
 ## Utilities
 

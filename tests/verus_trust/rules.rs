@@ -259,6 +259,7 @@ pub(super) fn proven_problems(
                 && at.checked_sub(2).is_some_and(|start| {
                     super::frames::allows_batch_annotation(path, tokens, start, attribute)
                         || allows_utility_wait(path, tokens, start)
+                        || super::flow_control::allows_identity_retry(path, tokens, start)
                 });
             let prophetic = attribute == "prophetic"
                 && at.checked_sub(2).is_some_and(|start| {
@@ -309,7 +310,9 @@ pub(super) fn proven_problems(
                 "`requires false` lets a function be called only from dead code and is disallowed in proven files"
                     .to_owned(),
             );
-        } else if name.starts_with("assume") || name.starts_with("admit") {
+        } else if (name.starts_with("assume") || name.starts_with("admit"))
+            && !super::flow_control::allows_initialized_slot(path, tokens, at)
+        {
             add(
                 at,
                 "assumption",
@@ -343,6 +346,7 @@ pub(super) fn proven_problems(
             if !lint_only
                 && !at.checked_sub(2).is_some_and(|start| {
                     allows_waiter_loop(path, tokens, start)
+                        || super::flow_control::allows_view_clone(path, tokens, start)
                         || chunk_teardown_loop_start(path, tokens, start).is_some()
                         || allows_pool_retry_attribute(path, tokens, start)
                         || allows_consumer_clear_attribute(path, tokens, start)
@@ -366,6 +370,9 @@ pub(super) fn proven_problems(
             if !keep_ghost
                 && !at.checked_sub(6).is_some_and(|start| {
                     super::flow_control::allows_native_item(path, tokens, start)
+                })
+                && !at.checked_sub(6).is_some_and(|start| {
+                    super::flow_control::allows_view_clone(path, tokens, start)
                 })
                 && !at.checked_sub(4).is_some_and(|start| {
                     allows_waiter_loop(path, tokens, start)
@@ -465,7 +472,21 @@ pub(super) fn proven_problems(
             );
             let signal_record = path == "euhedral-core/src/ingest/queue/signal.rs"
                 && name == "vstd::resource::algebra::Resource";
+            let flow_control = matches!(
+                (path, name.as_str()),
+                (
+                    "euhedral-core/src/flow_control/edge_flag.rs",
+                    "vstd::resource::algebra::Resource"
+                        | "vstd::resource::algebra::ResourceAlgebra"
+                        | "vstd::resource::frac::FractionRA"
+                ) | (
+                    "euhedral-core/src/flow_control/edge_slot.rs",
+                    "vstd::cell::pcell_maybe_uninit::PCell"
+                        | "vstd::cell::pcell_maybe_uninit::PointsTo"
+                )
+            );
             if !ALLOWED_VSTD.contains(&name.as_str())
+                && !flow_control
                 && !task_pool
                 && !signal_history
                 && !signal_record
@@ -501,9 +522,10 @@ pub(super) fn proven_problems(
             && text(at + 1) == "="
             && unit_test_mount.map(|line| line + 1) != Some(token.line)
             && mounts.and_then(|m| m.proof_path_token) != Some(at)
-            && !at.checked_sub(9).is_some_and(|start| {
-                super::flow_control::allows_test_mount(path, tokens, start)
-            }))
+            && !super::flow_control::allows_leaf_mount(path, tokens, at)
+            && !at
+                .checked_sub(9)
+                .is_some_and(|start| super::flow_control::allows_test_mount(path, tokens, start)))
             || (name.starts_with("include") && text(at + 1) == "!")
         {
             add(
@@ -513,7 +535,7 @@ pub(super) fn proven_problems(
             );
         }
     }
-    for (at, what) in ghost_only_problems(tokens, ghost_only, &machine) {
+    for (at, what) in ghost_only_problems(path, tokens, ghost_only, &machine) {
         problems.push((tokens[at].line, format!("Verus-only code: {what}")));
     }
     problems
@@ -5613,7 +5635,9 @@ pub(super) fn plain_problems(tokens: &[Token]) -> Vec<(usize, String)> {
 pub(super) fn ghost_mounts(tokens: &[Token]) -> Vec<String> {
     let mut found = Vec::new();
     for at in 0..tokens.len() {
-        if !is_keep_ghost_attribute(tokens, at) {
+        if !is_keep_ghost_attribute(tokens, at)
+            || super::flow_control::allows_queue_start_alias(path, tokens, at)
+        {
             continue;
         }
         let item = skip_attributes_and_visibility(tokens, at + 7);
@@ -5784,6 +5808,7 @@ fn is_ghost_fn(tokens: &[Token], at: usize) -> bool {
 /// (outside a state machine); elsewhere, an item under `#[cfg(verus_keep_ghost)]` that is not a `use`, a `mod name;`
 /// or a spec or proof function.
 fn ghost_only_problems(
+    path: &str,
     tokens: &[Token],
     ghost_only: bool,
     machine: &[(usize, usize)],
@@ -5827,7 +5852,9 @@ fn ghost_only_problems(
         return problems;
     }
     for at in 0..tokens.len() {
-        if !is_keep_ghost_attribute(tokens, at) {
+        if !is_keep_ghost_attribute(tokens, at)
+            || super::flow_control::allows_queue_start_alias(path, tokens, at)
+        {
             continue;
         }
         let item = skip_attributes_and_visibility(tokens, at + 7);

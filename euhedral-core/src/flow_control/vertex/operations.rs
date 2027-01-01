@@ -4,10 +4,7 @@ use super::RoutingPolicy;
 #[cfg(not(verus_keep_ghost))]
 use crate::utils::math::unsigned_multiply_high;
 #[cfg(verus_keep_ghost)]
-#[path = "../../utils/math/multiply_high.rs"]
-mod multiply_high;
-#[cfg(verus_keep_ghost)]
-use multiply_high::unsigned_multiply_high;
+use crate::verus::math::unsigned_multiply_high;
 use vstd::prelude::*;
 
 verus! {

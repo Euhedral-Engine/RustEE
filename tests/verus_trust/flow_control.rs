@@ -8,7 +8,92 @@ const MODULE: &str = "euhedral-core/src/flow_control/mod.rs";
 const RECEIVER: &str = "euhedral-core/src/flow_control/hot_receiver.rs";
 const SCHEDULE: &str = "euhedral-core/src/flow_control/upstream_schedule.rs";
 const QUEUE: &str = "euhedral-core/src/flow_control/upstream_queue.rs";
+const HOT_SLOT: &str = "euhedral-core/src/flow_control/hot_source/slot.rs";
+const IDENTITY: &str = "euhedral-core/src/flow_control/identity.rs";
+const VIEW_STORAGE: &str = "euhedral-core/src/flow_control/view_storage.rs";
+const EDGE_SLOT: &str = "euhedral-core/src/flow_control/edge_slot.rs";
+const VERTEX_OPERATIONS: &str = "euhedral-core/src/flow_control/vertex/operations.rs";
+const NATIVE_HOT_SLOT: &[&str] = &[
+    "use super::word::{Refusal, State, classify};",
+    "use crate::frames::box_owner::BoxOwner;",
+    "impl<T> Default for Slot<T> {
+        fn default() -> Self { Self::new() }
+    }",
+];
+const NATIVE_IDENTITY: &[&str] = &["impl IdentityAllocator {
+    pub(super) fn allocate(&self) -> u64 {
+        self.try_allocate().expect(\"flow control identities exhausted\")
+    }
+}"];
+const NATIVE_VIEW_STORAGE: &[&str] = &["impl<T> Drop for Held<T> {
+    #[inline]
+    fn drop(&mut self) { self.release_inline(); }
+}"];
+const NATIVE_VERTEX_OPERATIONS: &[&str] = &["use crate::utils::math::unsigned_multiply_high;"];
 const NATIVE_SCHEDULE: &[&str] = &["use crate::utils::math::unsigned_multiply_high;"];
+const NATIVE_BINDINGS: &[(&str, &[&str])] = &[
+    (
+        "euhedral-core/src/flow_control/edge.rs",
+        &[
+            "use super::edge_flag::EdgeFlag;",
+            "use super::edge_slot::EdgeSlot;",
+            "let (outcome, _, _) = self.downstream.attach_and_notify(
+            &self.closed, &self.told, Downstream::Receiver(receiver),
+            Downstream::receiver, LatticeReceiver::on_complete,
+        );",
+            "self.downstream.close_and_notify(
+            &self.closed, &self.told, Downstream::receiver, LatticeReceiver::on_complete,
+        ).0",
+            "self.downstream.send(&self.closed, frame, |downstream, frame| match downstream {
+            Downstream::Vertex(vertex) => vertex.push_in_view(view, frame),
+            Downstream::Cache(cache) => cache.push_direct(frame),
+            Downstream::Receiver(receiver) => receiver.push(frame),
+            Downstream::CustomNode(node) => node.push(frame),
+            Downstream::Edge(next) => LatticeVertex::push_edge_in_view_loop(view, next, frame),
+        });",
+        ],
+    ),
+    (
+        "euhedral-core/src/flow_control/hot_source.rs",
+        &[
+            r#"#[path = "hot_source/slot.rs"] mod slot;"#,
+            r#"#[path = "hot_source/word.rs"] mod word;"#,
+            "use slot::Slot;",
+            "let installed = self.downstream.attach(link);",
+            "let word = self.downstream.close(COMPLETE).0; word::finish(",
+        ],
+    ),
+    (
+        "euhedral-core/src/flow_control/registry.rs",
+        &[
+            "let (producer, consumer) = new_queue(HANDLE_QUEUE_CHUNK, pooled_chunks);",
+            "append_worker(&mut state.workers, worker);",
+            "let updated = install_snapshot(&self.wake_handles.pending, &mut state.threads);",
+            "if serve_epoch(&mut state.served_epoch, epoch, updated) {",
+            "publish_registered(&state.workers, index, Entry::new(handle.clone()));",
+            "if withdraw_worker(&mut state.workers, queue_id).is_none() {",
+        ],
+    ),
+    (
+        "euhedral-core/src/flow_control/vertex.rs",
+        &[
+            "let active_fast = materialize_routes(
+            &mappings, &mut table.active_indexes, &mut table.handles,
+            |id| {
+                let handle = handles[id].clone().expect(\"validated above\");
+                let fast = FastNode::from_node(handle.clone());
+                (handle, fast)
+            },
+        );",
+            "forward_placed_frame(
+            frame, redirect,
+            |frame| vertex.core.route_frame(registry, frame, false).is_ok(),
+            |routed| note_routed_push(self.claim_key.id(), routed),
+            &mut *consumer,
+        );",
+        ],
+    ),
+];
 const NATIVE_QUEUE_CALLS: &[(&str, &str)] = &[
     (
         "reclassify",
@@ -102,6 +187,10 @@ pub(super) fn allows_native_item(path: &str, body: &[Token], start: usize) -> bo
         MODULE => NATIVE_MODULE,
         RECEIVER => NATIVE_RECEIVER,
         SCHEDULE => NATIVE_SCHEDULE,
+        HOT_SLOT => NATIVE_HOT_SLOT,
+        IDENTITY => NATIVE_IDENTITY,
+        VIEW_STORAGE => NATIVE_VIEW_STORAGE,
+        VERTEX_OPERATIONS => NATIVE_VERTEX_OPERATIONS,
         _ => return false,
     };
     items
@@ -119,6 +208,73 @@ pub(super) fn allows_test_mount(path: &str, body: &[Token], start: usize) -> boo
     ]
     .iter()
     .any(|item| unique_item_start(body, &tokens(item)) == Some(start))
+}
+
+pub(super) fn allows_leaf_mount(path: &str, body: &[Token], at: usize) -> bool {
+    let mounts: &[&str] = match path {
+        EDGE_SLOT => &[
+            r#"#[path = "edge_slot/borrow.rs"] mod borrow;"#,
+            r#"#[path = "verus/edge_order.rs"] mod order;"#,
+        ],
+        MODULE => &[r#"#[path = "vertex/operations.rs"] mod vertex_operations;"#],
+        _ => return false,
+    };
+    mounts
+        .iter()
+        .any(|item| unique_item_start(body, &tokens(item)) == at.checked_sub(2))
+}
+
+pub(super) fn allows_identity_retry(path: &str, body: &[Token], start: usize) -> bool {
+    path == IDENTITY
+        && unique_item_start(
+            body,
+            &tokens(
+                "#[verifier::exec_allows_no_decreases_clause] pub(super) fn try_allocate(&self)
+                -> (identity: Option<u64>)",
+            ),
+        ) == Some(start)
+}
+
+pub(super) fn allows_view_clone(path: &str, body: &[Token], start: usize) -> bool {
+    path == VIEW_STORAGE
+        && unique_item_start(body, &tokens(
+            "#[cfg_attr(not(verus_keep_ghost), derive(Clone))] pub(super) struct SnapshotEntry<T> {
+                pub(super) epoch: u64, pub(super) value: T,
+            }",
+        )) == Some(start)
+}
+
+pub(super) fn allows_initialized_slot(path: &str, body: &[Token], at: usize) -> bool {
+    if path != VIEW_STORAGE {
+        return false;
+    }
+    [
+        "let entry = unsafe { self.inline[i].assume_init_ref() };",
+        "let _value = unsafe { slot.assume_init() };",
+    ]
+    .iter()
+    .any(|statement| {
+        let statement = tokens(statement);
+        unique_item_start(body, &statement).is_some_and(|start| {
+            let offset = at.checked_sub(start);
+            offset
+                .and_then(|offset| statement.get(offset))
+                .is_some_and(|token| token.text.starts_with("assume_init"))
+        })
+    })
+}
+
+pub(super) fn allows_queue_start_alias(path: &str, body: &[Token], at: usize) -> bool {
+    path == "euhedral-core/src/flow_control/handoff.rs"
+        && unique_item_start(
+            body,
+            &tokens(
+                "#[cfg(verus_keep_ghost)] type QueueStart<T> = (
+                MpLiveSession<T, TaggedSlot<T>>, MpCycleBudget, MpCycleObserver,
+                MpConsumerHead<T, TaggedSlot<T>>, ViewSeen, ViewSeen,
+            );",
+            ),
+        ) == Some(at)
 }
 
 pub(super) fn routing_levels(body: &[Token]) -> bool {
@@ -149,6 +305,10 @@ pub(super) fn problems(sources: &[Source]) -> Vec<String> {
         (MODULE, NATIVE_MODULE, "pub mod hot_receiver;"),
         (RECEIVER, NATIVE_RECEIVER, "verus! {"),
         (SCHEDULE, NATIVE_SCHEDULE, "verus! {"),
+        (HOT_SLOT, NATIVE_HOT_SLOT, "verus! {"),
+        (IDENTITY, NATIVE_IDENTITY, "verus! {"),
+        (VIEW_STORAGE, NATIVE_VIEW_STORAGE, "verus! {"),
+        (VERTEX_OPERATIONS, NATIVE_VERTEX_OPERATIONS, "verus! {"),
     ] {
         let Some(source) = sources.iter().find(|source| source.path == path) else {
             problems.push(format!("{path}:1: missing flow-control proof source"));
@@ -247,6 +407,22 @@ pub(super) fn problems(sources: &[Source]) -> Vec<String> {
         problems.push(format!(
             "{math}:1: multiply-high must re-export the verified function"
         ));
+    }
+    for (path, sites) in NATIVE_BINDINGS {
+        if !sources
+            .iter()
+            .find(|source| source.path == *path)
+            .is_some_and(|source| {
+                let body = tokens(&source.text);
+                sites
+                    .iter()
+                    .all(|site| unique_item_start(&body, &tokens(site)).is_some())
+            })
+        {
+            problems.push(format!(
+                "{path}:1: flow-control operation differs from its native bindings"
+            ));
+        }
     }
     problems
 }
