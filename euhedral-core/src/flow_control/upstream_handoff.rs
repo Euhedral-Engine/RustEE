@@ -841,8 +841,11 @@ pub(super) ghost struct ServiceReturn<H> {
 
 
 #[verifier::reject_recursive_types(H)]
+#[verifier::reject_recursive_types(Hooks)]
 #[allow(dead_code, reason = "erased service-cycle trace")]
-pub(super) ghost struct CycleRecord<H> {
+pub(super) ghost struct CycleRecord<H, Hooks> {
+    pub(super) selection_hooks: Hooks,
+    pub(super) release_hooks: Hooks,
     pub(super) before: ServiceCustody<H>,
     pub(super) after: ServiceCustody<H>,
     pub(super) selected: Option<Dequeued<H>>,
@@ -851,7 +854,7 @@ pub(super) ghost struct CycleRecord<H> {
     pub(super) published: Seq<Dequeued<H>>,
 }
 
-impl<H> CycleRecord<H> {
+impl<H, Hooks: ServiceHooks<H>> CycleRecord<H, Hooks> {
     pub(super) open spec fn authenticated(
         &self, receipts: Seq<MpOfferReceipt<QueueEntry<H>, TaggedSlot<QueueEntry<H>>>>,
     ) -> bool {
@@ -861,8 +864,31 @@ impl<H> CycleRecord<H> {
     }
 
 
+    pub(super) open spec fn selection_observed(&self) -> bool {
+        match self.branch {
+            Selection::Retired(entry) =>
+                self.selection_hooks.completed_observation(&entry.payload().handle, true),
+            Selection::Contended => self.selected matches Some(entry) &&
+                self.selection_hooks.completed_observation(&entry.payload().handle, false)
+                && self.selection_hooks.acquisition_observation(&entry.payload().handle, None),
+            Selection::Acquired(held) =>
+                self.selection_hooks.completed_observation(&held.entry().payload().handle, false)
+                && self.selection_hooks.acquisition_observation(&held.entry().payload().handle, Some(held.claim())),
+            _ => true,
+        }
+    }
+
     pub(super) open spec fn valid(&self, pulling: bool) -> bool {
         &&& !pulling && self.before.pending.is_some() ==> self.selected == self.before.pending
+        &&& self.selection_observed()
+        &&& self.after.nonproductive_count == match self.branch {
+            Selection::Retired(entry) => removed_count(self.before.nonproductive_count, entry.payload().productive),
+            Selection::Acquired(held) => reclassified(
+                self.before.nonproductive_count, held.entry().payload().productive,
+                self.returned.unwrap().observation.productive,
+            ),
+            _ => self.before.nonproductive_count,
+        }
         &&& self.after.handles.session() == self.before.handles.session()
         &&& self.after.handles.budget() + 2 * self.published.len() == self.before.handles.budget()
         &&& if let Some(record) = self.returned {
@@ -871,6 +897,8 @@ impl<H> CycleRecord<H> {
             &&& record.entry.payload().handle == record.acquired.entry().payload().handle
             &&& record.entry.observation() == record.acquired.entry().observation()
             &&& record.claim == record.acquired.claim()
+            &&& record.entry.payload().productive == record.observation.productive
+            &&& self.release_hooks.discharged(&record.entry.payload().handle, record.claim)
             &&& record.prior.pending == if pulling { self.before.pending } else { None }
             &&& record.prior.pending_stopped == self.before.pending_stopped
             &&& record.prior.shuffle@ == self.before.shuffle@
@@ -937,13 +965,43 @@ impl<H> ServiceCustody<H> {
 
 }
 
+pub(super) open spec fn removed_count(count: u64, productive: bool) -> u64 {
+    if !productive && count > 0 { (count - 1) as u64 } else { count }
+}
+
+pub(super) open spec fn reclassified(count: u64, previous: bool, productive: bool) -> u64 {
+    if previous && !productive { (count + 1) as u64 }
+    else if !previous && productive && count > 0 { (count - 1) as u64 }
+    else { count }
+}
+
+pub(super) closed spec fn totals<H, Hooks: ServiceHooks<H>>(trace: Seq<CycleRecord<H, Hooks>>) -> (int, int, int)
+    decreases trace.len(),
+{
+    if trace.len() == 0 {
+        (0, 0, 0)
+    } else {
+        let prior = totals(trace.drop_last());
+        let step = trace.last();
+        let pulled = if let Some(record) = step.returned { record.observation.pulled as int } else { 0 };
+        (
+            prior.0 + pulled,
+            prior.1 + if step.branch is Acquired || step.branch is Contended { 1int } else { 0int },
+            prior.2 + if step.branch is Contended { 1int } else { 0int },
+        )
+    }
+}
+
 pub(super) trait ServiceHooks<H> {
     spec fn completed_observation(&self, handle: &H, observed: bool) -> bool;
 
     fn complete(&self, handle: &H) -> (complete: bool)
         ensures self.completed_observation(handle, complete);
 
-    fn acquire(&self, handle: &H) -> Option<Claim>;
+    spec fn acquisition_observation(&self, handle: &H, observed: Option<Claim>) -> bool;
+
+    fn acquire(&self, handle: &H) -> (observed: Option<Claim>)
+        ensures self.acquisition_observation(handle, observed);
 
     /// On normal return, the handle has discharged the acquired claim.
     spec fn discharged(&self, handle: &H, claim: Claim) -> bool;
@@ -993,6 +1051,20 @@ impl<H> ServiceCustody<H> {
                 == if out is Served || branch@ is Contended { 1int } else { 0int },
             *final(failed) as int - *old(failed) as int
                 == if branch@ is Contended { 1int } else { 0int },
+            final(self).nonproductive_count == match branch@ {
+                Selection::Retired(entry) => removed_count(old(self).nonproductive_count, entry.payload().productive),
+                Selection::Acquired(held) => reclassified(old(self).nonproductive_count,
+                    held.entry().payload().productive, returned@.unwrap().observation.productive),
+                _ => old(self).nonproductive_count,
+            },
+            branch@ matches Selection::Retired(entry) ==>
+                old(hooks).completed_observation(&entry.payload().handle, true),
+            branch@ is Contended ==> (chosen@ matches Some(entry)
+                && old(hooks).completed_observation(&entry.payload().handle, false)
+                && old(hooks).acquisition_observation(&entry.payload().handle, None)),
+            branch@ matches Selection::Acquired(held) ==>
+                old(hooks).completed_observation(&held.entry().payload().handle, false)
+                && old(hooks).acquisition_observation(&held.entry().payload().handle, Some(held.claim())),
             final(self).nonproductive_count as int <= old(self).nonproductive_count as int
                 + if out is Served { 1int } else { 0int },
             published@.len() as int + final(self).shuffle@.len() as int <= old(self).shuffle@.len() as int
@@ -1071,6 +1143,7 @@ impl<H> ServiceCustody<H> {
         pulling: bool,
         mix: impl Fn(u64) -> u64 + Copy,
     ) -> ServiceCycle {
+        let selecting = &*hooks;
         proof_with! { => (Ghost(selected), Ghost(selected_publications), Ghost(selected_receipts)) }
         let selection = select_for_service(
             &mut self.handles,
@@ -1080,8 +1153,16 @@ impl<H> ServiceCustody<H> {
             self.shuffle_window,
             pulling,
             mix,
-            |handle| hooks.complete(handle),
-            |handle| hooks.acquire(handle),
+            verus_exec_expr! {
+                |handle: &H| -> (done: bool)
+                    ensures selecting.completed_observation(handle, done),
+                { selecting.complete(handle) }
+            },
+            verus_exec_expr! {
+                |handle: &H| -> (claim: Option<Claim>)
+                    ensures selecting.acquisition_observation(handle, claim),
+                { selecting.acquire(handle) }
+            },
         );
         proof_decl! {
             let ghost branch = selection;
@@ -1220,7 +1301,7 @@ impl<H> ServiceCustody<H> {
     #[verus_spec(out =>
         with -> prelude: Ghost<Option<MpOfferReceipt<QueueEntry<H>, TaggedSlot<QueueEntry<H>>>>>,
             completion: Ghost<Option<bool>>,
-            origin: Ghost<ServiceCustody<H>>, trace: Ghost<Seq<CycleRecord<H>>>,
+            origin: Ghost<ServiceCustody<H>>, trace: Ghost<Seq<CycleRecord<H, Hooks>>>,
             offers: Ghost<Seq<Seq<MpOfferReceipt<QueueEntry<H>, TaggedSlot<QueueEntry<H>>>>>>
         requires
             old(self).ready(),
@@ -1235,6 +1316,9 @@ impl<H> ServiceCustody<H> {
             origin@.handles.session() == old(self).handles.session(),
             origin@.shuffle@ == old(self).shuffle@,
             origin@.pending_stopped == old(self).pending_stopped,
+            origin@.nonproductive_count == if completion@ == Some(true) {
+                removed_count(old(self).nonproductive_count, old(self).pending.unwrap().payload().productive)
+            } else { old(self).nonproductive_count },
             if pulling && !old(self).pending_stopped {
                 &&& origin@.pending.is_none()
                 &&& completion@.is_some() == old(self).pending.is_some()
@@ -1249,15 +1333,18 @@ impl<H> ServiceCustody<H> {
             prelude@ matches Some(receipt) ==> old(self).pending matches Some(entry)
                 && origin@.handles.session().published_offer(&receipt, entry.payload()),
             origin@.handles.budget() + if prelude@.is_some() { 2nat } else { 0nat } == old(self).handles.budget(),
-            trace@.len() == 0 ==> *final(self) == origin@,
-            trace@.len() > 0 ==> trace@[0].before == origin@ && trace@.last().after == *final(self),
+            trace@.len() == 0 ==> *final(self) == origin@ && *final(hooks) == *old(hooks),
+            trace@.len() > 0 ==> trace@[0].before == origin@ && trace@.last().after == *final(self)
+                && trace@[0].selection_hooks == *old(hooks) && trace@.last().release_hooks == *final(hooks),
             offers@.len() == trace@.len(),
             forall|i: int| 0 <= i < trace@.len() ==>
                 #[trigger] trace@[i].valid(pulling) && trace@[i].authenticated(offers@[i]),
-            forall|i: int| 0 < i < trace@.len() ==> (#[trigger] trace@[i]).before == trace@[i - 1].after,
+            forall|i: int| 0 < i < trace@.len() ==> (#[trigger] trace@[i]).before == trace@[i - 1].after
+                && trace@[i].selection_hooks == trace@[i - 1].release_hooks,
 
             final(self).handles.session() == old(self).handles.session(),
             final(self).handles.budget() >= 2 * final(self).shuffle@.len(),
+            totals(trace@) == (out.0 as int, out.1 as int, out.2 as int),
             out.0 <= demand,
             out.2 <= out.1,
         opens_invariants any
@@ -1267,9 +1354,9 @@ impl<H> ServiceCustody<H> {
         clippy::collapsible_if,
         reason = "Verus checks the pending take without a let chain"
     )]
-    pub(super) fn run(
+    pub(super) fn run<Hooks: ServiceHooks<H>>(
         &mut self,
-        hooks: &mut impl ServiceHooks<H>,
+        hooks: &mut Hooks,
         demand: u64,
         bucket: u64,
         handle_count: u64,
@@ -1279,7 +1366,7 @@ impl<H> ServiceCustody<H> {
         proof_decl! {
             let ghost mut routed = None;
             let ghost mut completion_observed = None;
-            let ghost mut trace = Seq::<CycleRecord<H>>::empty();
+            let ghost mut trace = Seq::<CycleRecord<H, Hooks>>::empty();
             let ghost mut offers = Seq::<Seq<MpOfferReceipt<QueueEntry<H>, TaggedSlot<QueueEntry<H>>>>>::empty();
         }
         if pulling && !self.pending_stopped {
@@ -1314,6 +1401,9 @@ impl<H> ServiceCustody<H> {
                 origin.handles.session() == old(self).handles.session(),
                 origin.shuffle@ == old(self).shuffle@,
             origin.pending_stopped == old(self).pending_stopped,
+            origin.nonproductive_count == if completion_observed == Some(true) {
+                removed_count(old(self).nonproductive_count, old(self).pending.unwrap().payload().productive)
+            } else { old(self).nonproductive_count },
             if pulling && !old(self).pending_stopped {
                 &&& origin.pending.is_none()
                 &&& completion_observed.is_some() == old(self).pending.is_some()
@@ -1328,12 +1418,14 @@ impl<H> ServiceCustody<H> {
             routed matches Some(receipt) ==> old(self).pending matches Some(entry)
                 && origin.handles.session().published_offer(&receipt, entry.payload()),
             origin.handles.budget() + if routed.is_some() { 2nat } else { 0nat } == old(self).handles.budget(),
-            trace.len() == 0 ==> *self == origin,
-            trace.len() > 0 ==> trace[0].before == origin && trace.last().after == *self,
+            trace.len() == 0 ==> *self == origin && *hooks == *old(hooks),
+            trace.len() > 0 ==> trace[0].before == origin && trace.last().after == *self
+                && trace[0].selection_hooks == *old(hooks) && trace.last().release_hooks == *hooks,
             offers.len() == trace.len(),
             forall|i: int| 0 <= i < trace.len() ==>
                 #[trigger] trace[i].valid(pulling) && trace[i].authenticated(offers[i]),
-            forall|i: int| 0 < i < trace.len() ==> (#[trigger] trace[i]).before == trace[i - 1].after,
+            forall|i: int| 0 < i < trace.len() ==> (#[trigger] trace[i]).before == trace[i - 1].after
+                && trace[i].selection_hooks == trace[i - 1].release_hooks,
 
                 bucket > 0, cap > 0,
                 cap == handle_count as int + 1,
@@ -1346,6 +1438,7 @@ impl<H> ServiceCustody<H> {
                 self.shuffle_window == old(self).shuffle_window,
                 total as int + remaining as int <= demand as int,
                 cycles <= handle_count,
+                totals(trace) == (total as int, attempts as int, failed as int),
                 failed <= attempts,
                 attempts as int <= (demand as int - remaining as int) * (handle_count as int + 1) + cycles as int,
                 self.nonproductive_count as int <= old(self).nonproductive_count as int
@@ -1358,6 +1451,8 @@ impl<H> ServiceCustody<H> {
         while cycles < handle_count && remaining > 0 {
             proof_decl! {
                 let ghost before = *self;
+                let ghost selection_hooks = *hooks;
+                let ghost prior_trace = trace;
                 let ghost used = demand as int - remaining as int;
                 assert(used * cap + (cycles as int) < (demand as int + 1) * cap) by (nonlinear_arith)
                     requires used < demand as int, (cycles as int) < cap, 0 < cap;
@@ -1376,11 +1471,15 @@ impl<H> ServiceCustody<H> {
             );
             proof_decl! {
                 let ghost step = CycleRecord {
-                    before, after: *self, selected, branch, returned, published,
+                    before, after: *self, selection_hooks, release_hooks: *hooks,
+                    selected, branch, returned, published,
                 };
                 assert(step.valid(pulling));
                 assert(step.authenticated(receipts));
                 trace = trace.push(step);
+                assert(trace.drop_last() == prior_trace);
+                assert(trace.last() == step);
+                reveal_with_fuel(totals, 2);
                 offers = offers.push(receipts);
             }
             match outcome {
