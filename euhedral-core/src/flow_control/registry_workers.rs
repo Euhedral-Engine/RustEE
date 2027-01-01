@@ -8,7 +8,7 @@ use euhedral_data_structures::queues::{
 };
 use euhedral_data_structures::queues::{Multi, Producer};
 #[cfg(verus_keep_ghost)]
-use euhedral_weak_memory::thread_view::ViewSeen;
+use euhedral_weak_memory::thread_view::{ThreadView, ViewSeen};
 use vstd::prelude::*;
 
 verus! {
@@ -292,6 +292,93 @@ impl<T, E> WorkerRoster<T, E> {
     pub(super) fn append(&mut self, worker: Worker<T, E>) {
         proof_with! { Tracked(self.publication.borrow_mut()), Tracked(added) }
         append_worker(&mut self.workers, worker);
+    }
+
+    /// Publishes each retained handle before exposing the worker to roster fan-out.
+    #[verus_spec(
+        with Tracked(added): Tracked<WorkerOffer<E>> -> receipts: Tracked<BroadcastReceipts<E>>
+        requires
+            old(self).linked(),
+            worker_absent(old(self).entries(), worker.queue_id),
+            can_publish(&worker.producer, added),
+            added.1.remaining() >= 2 * seeds@.len(),
+            forall|i: int| 0 <= i < seeds@.len() ==> #[trigger] make_entry.requires((&seeds@[i],)),
+        ensures
+            final(self).linked(),
+            final(self).entries() == old(self).entries().push(worker),
+            ({
+                let i = old(self).entries().len() as int;
+                let witness = final(self).witnesses()[i];
+                &&& final(self).witnesses() == old(self).witnesses().insert(i, witness)
+                &&& witness.0 == added.0
+                &&& witness.2 == added.2
+                &&& witness.1.remaining() == added.1.remaining() - 2 * seeds@.len()
+                &&& witness.3@.contains(added.3@)
+            }),
+            forall|i: int| receipts@.contains_key(i) <==> 0 <= i < seeds@.len(),
+            forall|i: int| 0 <= i < seeds@.len() ==> {
+                &&& #[trigger] receipts@[i].1.accepted()
+                &&& added.0.published_offer(&receipts@[i].1, receipts@[i].0@)
+                &&& make_entry.ensures((&seeds@[i],), receipts@[i].0@)
+            },
+        opens_invariants any
+    )]
+    #[allow(
+        clippy::unused_unit,
+        reason = "Verus attaches the seed receipts to the unit return"
+    )]
+    pub(super) fn register_seeded<H>(
+        &mut self,
+        worker: Worker<T, E>,
+        seeds: &[H],
+        make_entry: impl Fn(&H) -> E,
+    ) {
+        let mut index = 0;
+        proof_decl! {
+            let ghost initial = added;
+            let tracked (session, mut budget, observer, mut view) = added;
+            ThreadView::contains_refl(view@);
+            let tracked mut receipts: BroadcastReceipts<E> = Map::tracked_empty();
+        }
+        #[cfg_attr(verus_keep_ghost, verus_spec(
+            invariant
+                index <= seeds@.len(),
+                session == initial.0,
+                observer == initial.2,
+                session.matches_producer(&worker.producer),
+                !session.is_bounded(),
+                session.owns_budget(&budget),
+                session.observer_ready(&observer, view@),
+                view@.contains(initial.3@),
+                initial.1.remaining() >= 2 * seeds@.len(),
+                budget.remaining() == initial.1.remaining() - 2 * index,
+                forall|i: int| 0 <= i < seeds@.len() ==> #[trigger] make_entry.requires((&seeds@[i],)),
+                forall|i: int| receipts.contains_key(i) <==> 0 <= i < index,
+                forall|i: int| 0 <= i < index ==> {
+                    &&& #[trigger] receipts[i].1.accepted()
+                    &&& session.published_offer(&receipts[i].1, receipts[i].0@)
+                    &&& make_entry.ensures((&seeds@[i],), receipts[i].0@)
+                },
+            decreases seeds@.len() - index,
+        ))]
+        while index < seeds.len() {
+            let entry = make_entry(&seeds[index]);
+            proof_decl! { let ghost seeded = entry; let ghost prior = view@; let tracked receipt; }
+            let () = {
+                proof_with! { Tracked(&session), Tracked(&observer), Tracked(&mut budget), Tracked(&mut view) => Tracked(receipt) }
+                publish(&worker.producer, entry)
+            };
+            proof! {
+                ThreadView::contains_trans(view@, prior, initial.3@);
+                receipts.tracked_insert(index as int, (Ghost(seeded), receipt));
+            }
+            index += 1;
+        }
+        proof_decl! { let tracked remainder = (session, budget, observer, view); }
+        proof_with! { Tracked(remainder) }
+        self.append(worker);
+        proof_with! { |= Tracked(receipts) }
+        ()
     }
 
     #[verus_spec(worker =>
