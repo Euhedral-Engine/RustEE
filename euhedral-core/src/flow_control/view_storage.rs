@@ -3,7 +3,10 @@
 
 use self::native::{WeakRef, clone_strong, downgrade, upgrade};
 #[cfg(verus_keep_ghost)]
-use self::native::{strong_allocation, weak_allocation};
+use self::native::{shared_owner, shared_value, strong_allocation, weak_allocation};
+#[cfg(verus_keep_ghost)]
+use std::cell::Ref;
+use std::cell::RefCell;
 use std::mem::MaybeUninit;
 use std::sync::Arc;
 use vstd::prelude::*;
@@ -236,6 +239,27 @@ impl<T: ?Sized> SnapshotSlot<T> {
 pub(super) struct SnapshotEntry<T> {
     pub(super) epoch: u64,
     pub(super) value: T,
+}
+
+#[inline]
+pub(super) fn with_snapshot<T, R>(
+    entries: &RefCell<Vec<SnapshotEntry<T>>>,
+    guarded: impl FnOnce(&[SnapshotEntry<T>]) -> R,
+) -> (result: R)
+    requires forall|snapshot: &[SnapshotEntry<T>]| guarded.requires((snapshot,)),
+    ensures exists|guard: Ref<'_, Vec<SnapshotEntry<T>>>, snapshot: &[SnapshotEntry<T>]| {
+        &&& shared_owner(&guard) == entries
+        &&& snapshot@ == shared_value(&guard)@
+        &&& guarded.ensures((snapshot,), result)
+    },
+{
+    let held = entries.borrow();
+    let snapshot = held.as_slice();
+    let result = guarded(snapshot);
+    proof {
+        assert(snapshot@ == shared_value(&held)@);
+    }
+    result
 }
 
 /// Installs a published entry and returns the displaced owner.

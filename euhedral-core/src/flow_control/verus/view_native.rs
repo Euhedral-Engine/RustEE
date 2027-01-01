@@ -1,6 +1,10 @@
 // verus: trusted
 //! Standard reference-counted allocation operations used by views.
 
+#[cfg(verus_keep_ghost)]
+use std::cell::{Ref, RefCell};
+#[cfg(verus_keep_ghost)]
+use std::ops::Deref;
 use std::sync::Arc;
 use std::sync::Weak;
 use vstd::prelude::*;
@@ -48,6 +52,33 @@ pub(in crate::flow_control) fn same_weak_allocation<T: ?Sized>(a: &WeakRef<T>, b
 {
     Weak::ptr_eq(&a.0, &b.0)
 }
+
+
+#[cfg(verus_keep_ghost)]
+#[verifier::external_type_specification]
+#[verifier::external_body]
+#[verifier::accept_recursive_types(T)]
+pub struct ExRefCell<T: ?Sized>(RefCell<T>);
+
+#[cfg(verus_keep_ghost)]
+#[verifier::external_type_specification]
+#[verifier::external_body]
+#[verifier::accept_recursive_types(T)]
+pub struct ExRef<'a, T: ?Sized>(Ref<'a, T>);
+
+pub uninterp spec fn shared_owner<'a, T: ?Sized>(guard: &Ref<'a, T>) -> &'a RefCell<T>;
+
+pub uninterp spec fn shared_value<'a, 'b, T: ?Sized>(guard: &'b Ref<'a, T>) -> &'b T;
+
+pub assume_specification<'a, T: ?Sized>[RefCell::<T>::borrow](cell: &'a RefCell<T>)
+    -> (guard: Ref<'a, T>)
+    ensures shared_owner(&guard) == cell,
+;
+
+pub assume_specification<'a, 'b, T: ?Sized>[<Ref<'a, T> as Deref>::deref](guard: &'b Ref<'a, T>)
+    -> (value: &'b T)
+    ensures value == shared_value(guard),
+;
 
 } // verus!
 

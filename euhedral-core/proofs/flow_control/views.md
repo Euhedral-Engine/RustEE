@@ -19,7 +19,8 @@ list. Both preserve every other slot. A
 lookup rejects an out-of-range index or a mismatched epoch.
 
 A full reader borrows the entry array until its callback returns. Borrowing
-the array prevents mailbox drain from replacing entries. A populated full
+the array prevents mailbox drain from replacing entries. Both full read
+paths invoke their callback under the guard for the selected snapshot. A populated full
 entry couples its data pointer to the strong reference in the same entry.
 Mailbox drain installs an entry at the selected index and takes ownership
 of the displaced entry. The verified snapshot lookup returns an entry
@@ -37,7 +38,9 @@ populated full entry by cloning its strong reference into the outer cache.
 The slot proof checks that publication preserves allocation identity and a
 light read either pins the same allocation or returns the expired weak holder.
 
-Reference counting and dynamic type erasure, thread-local reader access,
-borrow and destructor behavior, and placement publication remain native
-boundaries. Placement replacement requires exclusive access
-during the write, followed by synchronization with later readers.
+Standard reference counting, dynamic type erasure, thread-local reader
+access, and payload destructors remain native boundaries. Placement cell
+construction creates an erased access permission. A shared use reads its
+value. Exclusive replacement updates that permission and the cell together.
+The caller supplies synchronized access and excludes outstanding borrows
+during replacement.

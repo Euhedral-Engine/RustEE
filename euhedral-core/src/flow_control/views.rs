@@ -29,6 +29,7 @@ use super::view_storage::HELD_INLINE;
 use super::view_storage::native::same_weak_allocation;
 use super::view_storage::{
     Held, SlotRead, Slots, SnapshotEntry, SnapshotSlot, install_snapshot, retained, snapshot_value,
+    with_snapshot,
 };
 use euhedral_data_structures::queues::{Consumer, MpscQueue, Multi, Producer, Single};
 use euhedral_data_structures::sync::{HotScope, LifecycleMutex};
@@ -741,11 +742,12 @@ impl UpstreamRegistry {
                     }
                     state.drain_slow();
                 }
-                let values = state.values.borrow();
-                let result = (f.take().expect("closure runs once"))(&View {
-                    source: Source::Full(&values),
-                    views: self.views(),
-                    cold: std::cell::Cell::new(None),
+                let result = with_snapshot(&state.values, |values| {
+                    (f.take().expect("closure runs once"))(&View {
+                        source: Source::Full(values),
+                        views: self.views(),
+                        cold: std::cell::Cell::new(None),
+                    })
                 });
                 return Some(result);
             }
@@ -845,11 +847,12 @@ impl UpstreamRegistry {
             Some((state, ReaderKind::Full | ReaderKind::AutoFull)) => {
                 self.cache_fast_view(state.clone());
                 state.drain();
-                let values = state.values.borrow();
-                f(&View {
-                    source: Source::Full(&values),
-                    views: self.views(),
-                    cold: std::cell::Cell::new(None),
+                with_snapshot(&state.values, |values| {
+                    f(&View {
+                        source: Source::Full(values),
+                        views: self.views(),
+                        cold: std::cell::Cell::new(None),
+                    })
                 })
             }
             Some((state, ReaderKind::Light)) => with_light_view(&state, self.views(), f),
