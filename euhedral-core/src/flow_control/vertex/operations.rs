@@ -273,43 +273,103 @@ pub(super) fn apply_valid_mapping<M, R, E>(
     Ok(apply(mapping))
 }
 
+pub(super) struct ActiveRoutes<T> {
+    mappings: Vec<usize>,
+    indexes: Vec<Option<usize>>,
+    dense: Vec<T>,
+}
+
+impl<T> ActiveRoutes<T> {
+    #[verifier::type_invariant]
+    closed spec fn valid(&self) -> bool {
+        &&& self.slots().len() == self.mapped().len()
+        &&& forall|id: int| 0 <= id < self.inverse().len() ==>
+            match #[trigger] self.inverse()[id] {
+                Some(slot) => slot < self.slots().len() && self.mapped()[slot as int] == id,
+                None => true,
+            }
+        &&& forall|slot: int| 0 <= slot < self.mapped().len() ==> {
+            let id = #[trigger] self.mapped()[slot];
+            id < self.inverse().len() && self.inverse()[id as int] == Some(slot as usize)
+        }
+    }
+
+    pub(super) closed spec fn mapped(&self) -> Seq<usize> { self.mappings@ }
+    pub(super) closed spec fn inverse(&self) -> Seq<Option<usize>> { self.indexes@ }
+    pub(super) closed spec fn slots(&self) -> Seq<T> { self.dense@ }
+
+    pub(super) fn empty(size: usize) -> (routes: Self)
+        ensures
+            routes.slots().len() == 0,
+            routes.inverse().len() == size,
+    {
+        Self { mappings: Vec::new(), indexes: vec![None; size], dense: Vec::new() }
+    }
+
+    #[inline(always)]
+    pub(super) fn mappings(&self) -> (ids: &[usize])
+        ensures ids@ == self.mapped(),
+    {
+        &self.mappings
+    }
+
+    #[inline(always)]
+    pub(super) fn len(&self) -> (size: usize)
+        ensures size == self.slots().len(),
+    {
+        self.dense.len()
+    }
+
+    #[inline(always)]
+    pub(super) fn is_empty(&self) -> (empty: bool)
+        ensures empty == (self.slots().len() == 0),
+    {
+        self.dense.is_empty()
+    }
+
+    #[inline]
+    pub(super) fn active_index(&self, id: usize) -> (index: Option<usize>)
+        ensures index == inverse_slot(self.inverse(), Some(id)),
+    {
+        origin_slot(&self.indexes, Some(id))
+    }
+}
+
 pub(super) fn materialize_routes<H, T>(
-    mappings: &[usize],
-    indexes: &mut [Option<usize>],
+    mappings: Vec<usize>,
     handles: &mut [Option<H>],
     resolve: impl Fn(usize) -> (H, T),
-) -> (dense: Vec<T>)
+) -> (routes: ActiveRoutes<T>)
     requires
-        old(indexes)@.len() == old(handles)@.len(),
-        forall|id: int| 0 <= id < old(indexes)@.len() ==>
-            #[trigger] old(indexes)@[id] == None && old(handles)@[id] == None,
+        forall|id: int| 0 <= id < old(handles)@.len() ==> #[trigger] old(handles)@[id] == None,
         forall|slot: int| 0 <= slot < mappings@.len() ==>
-            #[trigger] mappings@[slot] < old(indexes)@.len()
+            #[trigger] mappings@[slot] < old(handles)@.len()
             && resolve.requires((mappings@[slot],)),
         forall|a: int, b: int| 0 <= a < b < mappings@.len() ==>
             #[trigger] mappings@[a] != #[trigger] mappings@[b],
     ensures
-        final(indexes)@.len() == old(indexes)@.len(),
+        routes.inverse().len() == old(handles)@.len(),
         final(handles)@.len() == old(handles)@.len(),
-        dense@.len() == mappings@.len(),
-        forall|id: int| 0 <= id < final(indexes)@.len() ==>
-            match #[trigger] final(indexes)@[id] {
+        routes.mapped() == mappings@,
+        routes.slots().len() == mappings@.len(),
+        forall|id: int| 0 <= id < routes.inverse().len() ==>
+            match #[trigger] routes.inverse()[id] {
                 Some(slot) => slot < mappings@.len() && mappings@[slot as int] == id,
                 None => final(handles)@[id].is_none(),
             },
         forall|slot: int| 0 <= slot < mappings@.len() ==> {
             let id = #[trigger] mappings@[slot];
-            &&& final(indexes)@[id as int] == Some(slot as usize)
+            &&& routes.inverse()[id as int] == Some(slot as usize)
             &&& final(handles)@[id as int].is_some()
-            &&& resolve.ensures((id,), (final(handles)@[id as int].unwrap(), dense@[slot]))
+            &&& resolve.ensures((id,), (final(handles)@[id as int].unwrap(), routes.slots()[slot]))
         },
 {
+    let mut indexes = vec![None; handles.len()];
     let mut dense = Vec::with_capacity(mappings.len());
     let mut slot = 0;
     while slot < mappings.len()
         invariant
             slot <= mappings@.len(),
-            indexes@.len() == old(indexes)@.len(),
             handles@.len() == old(handles)@.len(),
             indexes@.len() == handles@.len(),
             dense@.len() == slot,
@@ -352,7 +412,7 @@ pub(super) fn materialize_routes<H, T>(
         }
         slot += 1;
     }
-    dense
+    ActiveRoutes { mappings, indexes, dense }
 }
 
 #[inline(always)]
@@ -368,16 +428,16 @@ pub(super) fn active_slot<T>(slots: &[T], index: usize) -> (slot: Option<&T>)
     }
 }
 
-pub(super) enum RouteIndex<'a> {
+pub(super) enum RouteIndex {
     Hash(u64),
-    Socket(&'a [Option<usize>], Option<(u16, u16, u8)>, u64),
-    Core(&'a [Option<usize>], Option<(u16, u16, u8)>, u64),
+    Socket(Option<(u16, u16, u8)>, u64),
+    Core(Option<(u16, u16, u8)>, u64),
     Custom(usize),
 }
 
-pub(super) open spec fn inverse_slot(indexes: &[Option<usize>], origin: Option<usize>) -> Option<usize> {
+pub(super) open spec fn inverse_slot(indexes: Seq<Option<usize>>, origin: Option<usize>) -> Option<usize> {
     match origin {
-        Some(id) if id < indexes@.len() => indexes@[id as int],
+        Some(id) if id < indexes.len() => indexes[id as int],
         _ => None,
     }
 }
@@ -403,14 +463,14 @@ fn decode_origin_id(origin: Option<(u16, u16, u8)>, core: bool) -> (id: Option<u
     Some(if core { core_id } else { socket_id })
 }
 
-pub(super) open spec fn chosen_index(route: RouteIndex<'_>, size: int) -> int {
+pub(super) open spec fn chosen_index(route: RouteIndex, indexes: Seq<Option<usize>>, size: int) -> int {
     match route {
         RouteIndex::Hash(hash) => hash_index(hash, size),
-        RouteIndex::Socket(indexes, origin, hash) => match inverse_slot(indexes, origin_id(origin, false)) {
+        RouteIndex::Socket(origin, hash) => match inverse_slot(indexes, origin_id(origin, false)) {
             Some(slot) => slot as int,
             None => hash_index(hash, size),
         },
-        RouteIndex::Core(indexes, origin, hash) => match inverse_slot(indexes, origin_id(origin, true)) {
+        RouteIndex::Core(origin, hash) => match inverse_slot(indexes, origin_id(origin, true)) {
             Some(slot) => slot as int,
             None => hash_index((hash << 31u32) | (hash >> 33u32), size),
         },
@@ -418,9 +478,17 @@ pub(super) open spec fn chosen_index(route: RouteIndex<'_>, size: int) -> int {
     }
 }
 
+pub(super) open spec fn preferred_origin(route: RouteIndex) -> Option<usize> {
+    match route {
+        RouteIndex::Socket(origin, _) => origin_id(origin, false),
+        RouteIndex::Core(origin, _) => origin_id(origin, true),
+        _ => None,
+    }
+}
+
 #[inline(always)]
 fn origin_slot(indexes: &[Option<usize>], origin: Option<usize>) -> (slot: Option<usize>)
-    ensures slot == inverse_slot(indexes, origin),
+    ensures slot == inverse_slot(indexes@, origin),
 {
     let id = origin?;
     match active_slot(indexes, id) {
@@ -430,26 +498,48 @@ fn origin_slot(indexes: &[Option<usize>], origin: Option<usize>) -> (slot: Optio
 }
 
 #[inline(always)]
-pub(super) fn select_route<'a, T>(slots: &'a [T], route: RouteIndex<'_>) -> (slot: Option<&'a T>)
+pub(super) fn select_route<T>(table: &ActiveRoutes<T>, route: RouteIndex) -> (slot: Option<&T>)
     ensures
-        0 <= chosen_index(route, slots@.len() as int) < slots@.len() ==>
-            slot == Some(&slots@[chosen_index(route, slots@.len() as int)]),
-        !(0 <= chosen_index(route, slots@.len() as int) < slots@.len()) ==> slot.is_none(),
+        0 <= chosen_index(route, table.inverse(), table.slots().len() as int) < table.slots().len() ==>
+            slot == Some(&table.slots()[chosen_index(route, table.inverse(), table.slots().len() as int)]),
+        !(0 <= chosen_index(route, table.inverse(), table.slots().len() as int) < table.slots().len()) ==>
+            slot.is_none(),
+        table.slots().len() > 0 && !(route is Custom) ==>
+            0 <= chosen_index(route, table.inverse(), table.slots().len() as int) < table.slots().len()
+                && slot.is_some(),
+        match preferred_origin(route) {
+            Some(id) => inverse_slot(table.inverse(), Some(id)).is_some()
+                ==> table.mapped()[chosen_index(route, table.inverse(), table.slots().len() as int)] == id,
+            None => true,
+        },
 {
-    let size = slots.len();
+    proof { use_type_invariant(table); }
+    let size = table.dense.len();
     let index = match route {
         RouteIndex::Hash(hash) => route_hash_index(hash, size),
-        RouteIndex::Socket(indexes, origin, hash) => match origin_slot(indexes, decode_origin_id(origin, false)) {
-            Some(slot) => slot,
-            None => route_hash_index(hash, size),
+        RouteIndex::Socket(origin, hash) => {
+            let id = decode_origin_id(origin, false);
+            match origin_slot(&table.indexes, id) {
+                Some(slot) => {
+                    assert(table.inverse()[id.unwrap() as int] == Some(slot));
+                    slot
+                },
+                None => route_hash_index(hash, size),
+            }
         },
-        RouteIndex::Core(indexes, origin, hash) => match origin_slot(indexes, decode_origin_id(origin, true)) {
-            Some(slot) => slot,
-            None => route_core_hash_index(hash, size),
+        RouteIndex::Core(origin, hash) => {
+            let id = decode_origin_id(origin, true);
+            match origin_slot(&table.indexes, id) {
+                Some(slot) => {
+                    assert(table.inverse()[id.unwrap() as int] == Some(slot));
+                    slot
+                },
+                None => route_core_hash_index(hash, size),
+            }
         },
         RouteIndex::Custom(slot) => slot,
     };
-    active_slot(slots, index)
+    active_slot(&table.dense, index)
 }
 
 #[inline(always)]
@@ -471,34 +561,35 @@ pub(super) fn route_nonempty<F>(
 
 #[inline(always)]
 pub(super) fn dispatch_route<T, F>(
-    route: Option<(&[T], RouteIndex<'_>)>,
+    table: &ActiveRoutes<T>,
+    route: RouteIndex,
     frame: F,
     dispatch: impl FnOnce(&T, F),
 ) -> (result: Result<(), F>)
     requires
-        match route {
-            Some((slots, route)) => {
-                let index = chosen_index(route, slots@.len() as int);
-                0 <= index < slots@.len() ==> dispatch.requires((&slots@[index], frame))
-            },
+        ({
+            let index = chosen_index(route, table.inverse(), table.slots().len() as int);
+            0 <= index < table.slots().len() ==> dispatch.requires((&table.slots()[index], frame))
+        }),
+    ensures
+        table.slots().len() > 0 && !(route is Custom) ==>
+            0 <= chosen_index(route, table.inverse(), table.slots().len() as int) < table.slots().len()
+                && result.is_ok(),
+        match preferred_origin(route) {
+            Some(id) => inverse_slot(table.inverse(), Some(id)).is_some()
+                ==> table.mapped()[chosen_index(route, table.inverse(), table.slots().len() as int)] == id,
             None => true,
         },
-    ensures match route {
-        Some((slots, route)) => {
-            let index = chosen_index(route, slots@.len() as int);
-            if 0 <= index < slots@.len() {
-                result == Ok(()) && dispatch.ensures((&slots@[index], frame), ())
+        ({
+            let index = chosen_index(route, table.inverse(), table.slots().len() as int);
+            if 0 <= index < table.slots().len() {
+                result == Ok(()) && dispatch.ensures((&table.slots()[index], frame), ())
             } else {
                 result == Err(frame)
             }
-        },
-        None => result == Err(frame),
-    },
+        }),
 {
-    let Some((slots, route)) = route else {
-        return Err(frame);
-    };
-    let Some(handle) = select_route(slots, route) else {
+    let Some(handle) = select_route(table, route) else {
         return Err(frame);
     };
     dispatch(handle, frame);

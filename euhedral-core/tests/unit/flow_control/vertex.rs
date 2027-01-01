@@ -2790,14 +2790,17 @@ fn unique_handles_preserves_order_and_deduplicates_across_many_downstreams() {
 
     // Map each node twice across non-adjacent ids, with interleaved None slots.
     let total_slots = count * 3;
-    let mut table = Table::empty(total_slots);
+    let mut handles = vec![None; total_slots];
     for (index, node) in nodes.iter().enumerate() {
         let first_id = index * 2;
         let duplicate_id = total_slots - 1 - index;
-        table.handles[first_id] = Some(node.clone());
-        table.handles[duplicate_id] = Some(node.clone());
+        handles[first_id] = Some(node.clone());
+        handles[duplicate_id] = Some(node.clone());
     }
-    table.mappings = (0..total_slots).collect();
+    let mappings = (0..total_slots)
+        .filter(|&id| handles[id].is_some())
+        .collect();
+    let table = Table::materialize(mappings, total_slots, &handles);
 
     let yielded: Vec<usize> = table
         .unique_handles()
