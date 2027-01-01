@@ -2,7 +2,6 @@
 //! Standard clock observations and duration comparisons. The clock can stall or regress.
 
 use std::cmp::Ordering;
-use std::ops::Sub;
 use std::time::{Duration, Instant};
 use vstd::prelude::*;
 
@@ -25,9 +24,33 @@ pub assume_specification[Instant::saturating_duration_since](now: &Instant, star
         tick(*now) <= tick(start) ==> nanos(out) == 0,
 ;
 
-pub assume_specification[<Instant as Sub<Instant>>::sub](now: Instant, start: Instant)
-    -> (out: Duration)
-    ensures out == elapsed(now, start),
+pub assume_specification[Duration::from_nanos](value: u64) -> (out: Duration)
+    ensures nanos(out) == value,
+;
+
+pub assume_specification[Duration::from_millis](value: u64) -> (out: Duration)
+    ensures nanos(out) == value * 1_000_000,
+;
+
+pub assume_specification[Duration::from_micros](value: u64) -> (out: Duration)
+    ensures nanos(out) == value * 1_000,
+;
+
+pub assume_specification[Duration::from_secs](value: u64) -> (out: Duration)
+    ensures nanos(out) == value * 1_000_000_000,
+;
+
+pub uninterp spec fn seconds(duration: Duration) -> f64;
+
+pub assume_specification[Duration::as_secs_f64](duration: &Duration) -> (out: f64)
+    ensures out == seconds(*duration),
+;
+
+pub uninterp spec fn added(start: Instant, duration: Duration) -> Option<Instant>;
+
+pub assume_specification[Instant::checked_add](start: &Instant, duration: Duration)
+    -> (out: Option<Instant>)
+    ensures out == added(*start, duration),
 ;
 
 pub open spec fn compare(left: int, right: int) -> Option<Ordering> {
