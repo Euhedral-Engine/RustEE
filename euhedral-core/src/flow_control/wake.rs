@@ -6,7 +6,7 @@ use euhedral_data_structures::sync::{ClaimCell, Mailbox};
 use euhedral_data_structures::sync::{MailboxCompleted, MailboxObservation, ValueAuth};
 use euhedral_weak_memory::atomic_weak::full_fence::LocalOrder;
 #[cfg(verus_keep_ghost)]
-use euhedral_weak_memory::atomic_weak::full_fence::{EventKind, sequenced_before};
+use euhedral_weak_memory::atomic_weak::full_fence::{EventKind, execution, sequenced_before};
 #[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::thread_view::ViewSeen;
 use vstd::prelude::*;
@@ -88,9 +88,14 @@ pub(super) struct WakeState<T> {
         forall|snapshot: &T| #[trigger] notify.requires((snapshot,)),
     ensures
         match step@ {
-            DrainStep::ClaimedElsewhere(attempt) => done && match attempt.kind() {
-                EventKind::FailedCas { location, .. } => location == slot.location(),
-                _ => false,
+            DrainStep::ClaimedElsewhere(attempt) => {
+                &&& done
+                &&& attempt.occurred()
+                &&& attempt.execution() == execution()
+                &&& match attempt.kind() {
+                    EventKind::FailedCas { location, .. } => location == slot.location(),
+                    _ => false,
+                }
             },
             DrainStep::Released { previous_snapshot, snapshot, incoming, old_epoch, served, observed, notified, release, fence, recheck } => {
                 &&& snapshot == incoming.unwrap_or(previous_snapshot)
@@ -98,10 +103,20 @@ pub(super) struct WakeState<T> {
                 &&& read_epoch.ensures((), observed)
                 &&& notified == (old_epoch != served || (incoming.is_some() && served != 0))
                 &&& notified ==> notify.ensures((&snapshot,), ())
+                &&& release.occurred() && fence.occurred()
+                &&& release.execution() == execution() && fence.execution() == execution()
+                &&& fence.kind() == EventKind::Fence
+                &&& match release.kind() {
+                    EventKind::Write { location, seq_cst, .. } => location == slot.location() && !seq_cst,
+                    _ => false,
+                }
                 &&& sequenced_before(release, fence)
                 &&& recheck.is_some() == (served == observed)
                 &&& match recheck {
                     Some((event, sample)) => {
+                        &&& event.occurred()
+                        &&& event.execution() == execution()
+                        &&& event.kind() == (EventKind::Load { location: mailbox.loc(), source: sample.element().0 })
                         &&& sequenced_before(fence, event)
                         &&& sample.instance_id() == mailbox.history_id()
                         &&& done == sample.element().1.is_none()
