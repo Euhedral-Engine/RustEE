@@ -65,9 +65,7 @@ impl IdentityAllocator {
         loop
             invariant self.linked(), current > 0,
         {
-            let Some(next) = successor(current) else {
-                return None;
-            };
+            let next = successor(current)?;
             let result;
             open_atomic_invariant!(self.history.borrow().inner() => state => {
                 let ghost prior = state.0.hist();
