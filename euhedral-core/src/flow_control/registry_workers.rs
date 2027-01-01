@@ -48,33 +48,6 @@ pub(super) fn worker_index<T, E>(workers: &[Worker<T, E>], queue_id: u64) -> (in
     None
 }
 
-pub(super) fn append_worker<T, E>(workers: &mut Vec<Worker<T, E>>, worker: Worker<T, E>)
-    requires worker_absent(old(workers)@, worker.queue_id),
-    ensures
-        final(workers)@ == old(workers)@.push(worker),
-        forall|i: int| 0 <= i < old(workers)@.len() ==> #[trigger] final(workers)@[i].queue_id != worker.queue_id,
-{
-    workers.push(worker);
-}
-
-pub(super) fn withdraw_worker<T, E>(workers: &mut Vec<Worker<T, E>>, queue_id: u64) -> (worker: Option<Worker<T, E>>)
-    ensures
-        worker.is_none() <==> worker_absent(old(workers)@, queue_id),
-        worker.is_none() ==> final(workers)@ == old(workers)@,
-        worker.is_some() ==> {
-            &&& worker.unwrap().queue_id == queue_id
-            &&& final(workers)@.len() + 1 == old(workers)@.len()
-            &&& exists|i: int| 0 <= i < old(workers)@.len()
-                && #[trigger] old(workers)@[i] == worker.unwrap()
-                && final(workers)@ == old(workers)@.update(i, old(workers)@.last()).drop_last()
-        },
-{
-    let index = worker_index(workers, queue_id)?;
-    let worker = workers.swap_remove(index);
-    assert(old(workers)@[index as int] == worker);
-    Some(worker)
-}
-
 } // verus!
 
 /// Publishes to the queue of one selected registered worker.
@@ -117,7 +90,70 @@ pub(super) fn publish_registered<T, E>(workers: &[Worker<T, E>], index: usize, i
 #[path = "verus/registry_broadcast.rs"]
 mod broadcast;
 #[cfg(verus_keep_ghost)]
-use broadcast::{BroadcastReceipts, WorkerOffers, can_publish};
+use super::handoff::{WorkerOffer, can_publish};
+#[cfg(verus_keep_ghost)]
+use broadcast::{BroadcastReceipts, WorkerOffers};
+
+#[cfg(verus_keep_ghost)]
+use broadcast::{append_offer, remove_offer, roster_matches};
+
+#[verus_spec(
+    with Tracked(access): Tracked<&mut WorkerOffers<E>>, Tracked(added): Tracked<WorkerOffer<E>>
+    requires
+        worker_absent(old(workers)@, worker.queue_id),
+        roster_matches(old(workers)@, *old(access)),
+        can_publish(&worker.producer, added),
+    ensures
+        final(workers)@ == old(workers)@.push(worker),
+        roster_matches(final(workers)@, *final(access)),
+        *final(access) == old(access).insert(old(workers)@.len() as int, added),
+)]
+pub(super) fn append_worker<T, E>(workers: &mut Vec<Worker<T, E>>, worker: Worker<T, E>) {
+    proof! { append_offer(workers@, worker, access, added); }
+    workers.push(worker);
+}
+
+#[verus_spec(worker =>
+    with Tracked(access): Tracked<&mut WorkerOffers<E>>
+        -> removed: Tracked<Option<WorkerOffer<E>>>
+    requires roster_matches(old(workers)@, *old(access)),
+    ensures
+        roster_matches(final(workers)@, *final(access)),
+        worker.is_none() <==> worker_absent(old(workers)@, queue_id),
+        removed@.is_some() == worker.is_some(),
+        worker.is_none() ==> final(workers)@ == old(workers)@ && *final(access) == *old(access),
+        worker.is_some() ==> {
+            &&& worker.unwrap().queue_id == queue_id
+            &&& final(workers)@.len() + 1 == old(workers)@.len()
+            &&& exists|i: int| 0 <= i < old(workers)@.len()
+                && #[trigger] old(workers)@[i] == worker.unwrap()
+                && final(workers)@ == old(workers)@.update(i, old(workers)@.last()).drop_last()
+                && removed@ == Some(old(access)[i])
+                && *final(access) == if i == old(workers)@.len() - 1 {
+                    old(access).remove(i)
+                } else {
+                    old(access).remove(old(workers)@.len() as int - 1)
+                        .insert(i, old(access)[old(workers)@.len() as int - 1])
+                }
+        },
+)]
+pub(super) fn withdraw_worker<T, E>(
+    workers: &mut Vec<Worker<T, E>>,
+    queue_id: u64,
+) -> Option<Worker<T, E>> {
+    proof_decl! { let tracked removed; }
+    let worker = if let Some(index) = worker_index(workers, queue_id) {
+        proof! { removed = Some(remove_offer(workers@, index as int, access)); }
+        let worker = workers.swap_remove(index);
+        proof! { assert(old(workers)@[index as int] == worker); }
+        Some(worker)
+    } else {
+        proof! { removed = None; }
+        None
+    };
+    proof_with! { |= Tracked(removed) }
+    worker
+}
 
 /// Publishes one new entry to each producer in the locked roster.
 #[verus_spec(
@@ -125,11 +161,10 @@ use broadcast::{BroadcastReceipts, WorkerOffers, can_publish};
         -> receipts: Tracked<BroadcastReceipts<E>>
     requires
         make_entry.requires(()),
-        forall|i: int| old(access).contains_key(i) <==> 0 <= i < workers@.len(),
-        forall|i: int| 0 <= i < workers@.len() ==> #[trigger] can_publish(&workers@[i].producer, old(access)[i])
-            && old(access)[i].1.remaining() >= 2,
+        roster_matches(workers@, *old(access)),
+        forall|i: int| 0 <= i < workers@.len() ==> #[trigger] old(access)[i].1.remaining() >= 2,
     ensures
-        forall|i: int| final(access).contains_key(i) <==> 0 <= i < workers@.len(),
+        roster_matches(workers@, *final(access)),
         forall|i: int| receipts@.contains_key(i) <==> 0 <= i < workers@.len(),
         forall|i: int| 0 <= i < workers@.len() ==> {
             &&& #[trigger] can_publish(&workers@[i].producer, final(access)[i])

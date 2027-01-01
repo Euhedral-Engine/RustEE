@@ -13,6 +13,11 @@
 - Worker queue construction derives one growing MPSC session that matches the
   producer and consumer it returns. It supplies the initial observer, budget,
   consumer head, and the local views needed to start checked operations.
+  Registry queue construction derives a peer observer and a disjoint credit
+  share for registry offers. Each share retains the same session identity.
+  The registry reserve is the lesser of the requested credits and total
+  credits. Callers must prove enough credits for planned offers, including
+  two credits per seeded or broadcast entry.
 - The registered fan-out visits every roster position and publishes an entry
   to its producer. Each receipt names the matching MPSC session and the entry
   made for that worker. The traversal preserves the session and observer for
