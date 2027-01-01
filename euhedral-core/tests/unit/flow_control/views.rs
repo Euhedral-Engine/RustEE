@@ -103,7 +103,7 @@ fn a_dropped_cell_gives_its_id_to_the_next_and_the_readers_forget_what_it_held()
         let cell = registry.cell::<u64>();
         registry.set_cell(&cell, Some(Arc::new(1)));
     }
-    assert!(registry.views().store.lock().values.len() <= 3);
+    assert!(registry.views().store.lock().slots.values().len() <= 3);
     registry.remove_reader();
 }
 

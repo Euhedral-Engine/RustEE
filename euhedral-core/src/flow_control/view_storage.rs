@@ -1,0 +1,307 @@
+// verus: proven
+//! Callback-local owners retain values by epoch.
+
+use std::mem::MaybeUninit;
+use vstd::prelude::*;
+
+verus! {
+
+pub(super) const HELD_INLINE: usize = 8;
+
+pub(super) struct Slots<T> {
+    values: Vec<Option<T>>,
+    epochs: Vec<u64>,
+    free: Vec<usize>,
+}
+
+impl<T> Slots<T> {
+    pub(super) closed spec fn epoch_list(&self) -> Seq<u64> { self.epochs@ }
+
+    pub(super) closed spec fn value_list(&self) -> Seq<Option<T>> { self.values@ }
+
+    pub(super) closed spec fn has_epoch(&self, id: usize, epoch: u64) -> bool {
+        &&& epoch > 0
+        &&& id < self.epochs@.len()
+        &&& self.epochs@[id as int] == epoch
+    }
+
+    pub(super) closed spec fn valid(&self) -> bool {
+        &&& self.values@.len() == self.epochs@.len()
+        &&& self.free@.no_duplicates()
+        &&& forall|i: int| 0 <= i < self.free@.len()
+            ==> (#[trigger] self.free@[i]) < self.epochs@.len()
+                && self.epochs@[self.free@[i] as int] == 0
+                && self.values@[self.free@[i] as int].is_none()
+    }
+
+    pub(super) const fn new() -> (slots: Self)
+        ensures slots.valid(),
+    {
+        Self { values: Vec::new(), epochs: Vec::new(), free: Vec::new() }
+    }
+
+    pub(super) fn allocate(&mut self, epoch: u64) -> (id: usize)
+        requires old(self).valid(), epoch > 0,
+        ensures
+            final(self).valid(),
+            final(self).has_epoch(id, epoch),
+            final(self).value_list()[id as int].is_none(),
+            forall|index: int| 0 <= index < old(self).epoch_list().len() && index != id
+                ==> (#[trigger] final(self).epoch_list()[index]) == old(self).epoch_list()[index]
+                    && final(self).value_list()[index] == old(self).value_list()[index],
+    {
+        match self.free.pop() {
+            Some(id) => {
+                self.epochs.set(id, epoch);
+                id
+            }
+            None => {
+                let id = self.values.len();
+                self.values.push(None);
+                self.epochs.push(epoch);
+                id
+            }
+        }
+    }
+
+    pub(super) fn get(&self, id: usize, epoch: u64) -> (value: Option<&T>)
+        requires self.valid(),
+        ensures
+            value.is_some() <==> self.has_epoch(id, epoch) && self.value_list()[id as int].is_some(),
+            value.is_some() ==> *value.unwrap() == self.value_list()[id as int].unwrap(),
+    {
+        if epoch == 0 || id >= self.epochs.len() || self.epochs[id] != epoch {
+            return None;
+        }
+        self.values[id].as_ref()
+    }
+
+    pub(super) fn values(&self) -> (values: &[Option<T>])
+        ensures values@ == self.value_list(),
+    {
+        &self.values
+    }
+
+    pub(super) fn epochs(&self) -> (epochs: &[u64])
+        ensures epochs@ == self.epoch_list(),
+    {
+        &self.epochs
+    }
+
+    pub(super) fn replace(&mut self, id: usize, value: Option<T>) -> (previous: Option<T>)
+        requires old(self).valid(), id < old(self).epoch_list().len(), old(self).epoch_list()[id as int] > 0,
+        ensures
+            final(self).valid(),
+            final(self).epoch_list() == old(self).epoch_list(),
+            final(self).value_list() == old(self).value_list().update(id as int, value),
+            previous == old(self).value_list()[id as int],
+    {
+        let mut exchanged = value;
+        self.values.set_and_swap(id, &mut exchanged);
+        exchanged
+    }
+
+    pub(super) fn retire(&mut self, id: usize) -> (value: Option<T>)
+        requires old(self).valid(), id < old(self).epoch_list().len(), old(self).epoch_list()[id as int] > 0,
+        ensures
+            final(self).valid(),
+            value == old(self).value_list()[id as int],
+            final(self).epoch_list()[id as int] == 0,
+            final(self).value_list()[id as int].is_none(),
+            forall|index: int| 0 <= index < old(self).epoch_list().len() && index != id
+                ==> (#[trigger] final(self).epoch_list()[index]) == old(self).epoch_list()[index]
+                    && final(self).value_list()[index] == old(self).value_list()[index],
+    {
+        self.epochs.set(id, 0);
+        let mut value = None;
+        self.values.set_and_swap(id, &mut value);
+        self.free.push(id);
+        value
+    }
+}
+
+
+#[cfg_attr(not(verus_keep_ghost), derive(Clone))]
+pub(super) struct SnapshotEntry<T> {
+    pub(super) epoch: u64,
+    pub(super) value: T,
+}
+
+#[inline]
+pub(super) fn snapshot_value<T>(entries: &[SnapshotEntry<T>], id: usize, epoch: u64)
+    -> (value: Option<&T>)
+    ensures
+        value.is_some() <==> id < entries@.len() && entries@[id as int].epoch == epoch,
+        value.is_some() ==> *value.unwrap() == entries@[id as int].value,
+{
+    if id >= entries.len() {
+        return None;
+    }
+    let entry = &entries[id];
+    if entry.epoch == epoch {
+        Some(&entry.value)
+    } else {
+        None
+    }
+}
+
+pub(super) struct Held<T> {
+    inline: [MaybeUninit<(u64, T)>; HELD_INLINE],
+    used: usize,
+    spill: Vec<(u64, T)>,
+}
+
+impl<T> Held<T> {
+    pub(super) closed spec fn initialized(&self) -> bool {
+        &&& self.used <= HELD_INLINE
+        &&& forall|i: int| 0 <= i < self.used ==> #[trigger] self.inline@[i].mem_contents().is_init()
+    }
+
+    pub(super) closed spec fn appendable(&self) -> bool {
+        self.initialized() && (self.used < HELD_INLINE ==> self.spill@.len() == 0)
+    }
+
+    pub(super) closed spec fn entries(&self) -> Seq<(u64, T)> {
+        Seq::new(self.used as nat, |i: int| self.inline@[i].mem_contents().value()) + self.spill@
+    }
+
+    #[inline]
+    pub(super) fn new() -> (held: Self)
+        ensures held.appendable(), held.entries() == Seq::<(u64, T)>::empty(),
+    {
+        Self {
+            inline: [
+                MaybeUninit::uninit(),
+                MaybeUninit::uninit(),
+                MaybeUninit::uninit(),
+                MaybeUninit::uninit(),
+                MaybeUninit::uninit(),
+                MaybeUninit::uninit(),
+                MaybeUninit::uninit(),
+                MaybeUninit::uninit(),
+            ],
+            used: 0,
+            spill: Vec::new(),
+        }
+    }
+
+    #[inline]
+    pub(super) fn find(&self, epoch: u64) -> (value: Option<&T>)
+        requires self.initialized(),
+        ensures retained_value(self.entries(), epoch, value),
+    {
+        let mut i = 0;
+        while i < self.used
+            invariant
+                self.initialized(),
+                i <= self.used,
+                forall|j: int| 0 <= j < i ==> (#[trigger] self.entries()[j]).0 != epoch,
+            decreases self.used - i,
+        {
+            // SAFETY: push initializes every slot below used.
+            let entry = unsafe { self.inline[i].assume_init_ref() };
+            if entry.0 == epoch {
+                proof {
+                    assert(self.entries()[i as int] == *entry);
+                    assert(retained_value(self.entries(), epoch, Some(&entry.1)));
+                }
+                return Some(&entry.1);
+            }
+            i += 1;
+        }
+        let result = retained(&self.spill, epoch);
+        proof {
+            assert(self.entries().skip(self.used as int) =~= self.spill@);
+        }
+        result
+    }
+
+    #[inline]
+    pub(super) fn push(&mut self, epoch: u64, value: T)
+        requires old(self).appendable(),
+        ensures final(self).appendable(), final(self).entries() == old(self).entries().push((epoch, value)),
+    {
+        if self.used < HELD_INLINE {
+            self.inline[self.used] = MaybeUninit::new((epoch, value));
+            self.used += 1;
+        } else {
+            self.spill.push((epoch, value));
+        }
+        proof {
+            assert(self.entries() =~= old(self).entries().push((epoch, value)));
+        }
+    }
+
+    #[inline]
+    fn release_inline(&mut self)
+        requires old(self).initialized(),
+        ensures final(self).initialized(),
+            final(self).used == 0,
+            final(self).spill@ == old(self).spill@,
+            forall|i: int| 0 <= i < old(self).used
+                ==> (#[trigger] final(self).inline@[i]).as_option().is_none(),
+    {
+        let ghost before = self.inline@;
+        let mut i = 0;
+        while i < self.used
+            invariant
+                i <= self.used <= HELD_INLINE,
+                self.used == old(self).used,
+                self.spill@ == old(self).spill@,
+                before == old(self).inline@,
+                forall|j: int| 0 <= j < i
+                    ==> (#[trigger] self.inline@[j]).as_option().is_none(),
+                forall|j: int| i <= j < self.used
+                    ==> (#[trigger] self.inline@[j]) == before[j]
+                        && self.inline@[j].mem_contents().is_init(),
+            decreases self.used - i,
+        {
+            let mut slot = MaybeUninit::uninit();
+            std::mem::swap(&mut self.inline[i], &mut slot);
+            // SAFETY: the slot removed from the initialized prefix holds a value.
+            let _value = unsafe { slot.assume_init() };
+            i += 1;
+        }
+        self.used = 0;
+    }
+
+}
+
+pub(super) closed spec fn retained_value<T>(entries: Seq<(u64, T)>, epoch: u64, value: Option<&T>) -> bool {
+    match value {
+        Some(value) => exists|i: int| 0 <= i < entries.len()
+            && (#[trigger] entries[i]) == (epoch, *value)
+            && forall|j: int| 0 <= j < i ==> (#[trigger] entries[j]).0 != epoch,
+        None => forall|i: int| 0 <= i < entries.len() ==> (#[trigger] entries[i]).0 != epoch,
+    }
+}
+
+#[inline]
+pub(super) fn retained<T>(entries: &[(u64, T)], epoch: u64) -> (value: Option<&T>)
+    ensures retained_value(entries@, epoch, value),
+{
+    let mut i = 0;
+    while i < entries.len()
+        invariant
+            i <= entries.len(),
+            forall|j: int| 0 <= j < i ==> (#[trigger] entries@[j]).0 != epoch,
+        decreases entries.len() - i,
+    {
+        let entry = &entries[i];
+        if entry.0 == epoch {
+            return Some(&entry.1);
+        }
+        i += 1;
+    }
+    None
+}
+
+} // verus!
+
+#[cfg(not(verus_keep_ghost))]
+impl<T> Drop for Held<T> {
+    #[inline]
+    fn drop(&mut self) {
+        self.release_inline();
+    }
+}
