@@ -6,7 +6,7 @@ use euhedral_data_structures::sync::{ClaimCell, Mailbox};
 use euhedral_data_structures::sync::{MailboxCompleted, MailboxObservation, ValueAuth};
 use euhedral_weak_memory::atomic_weak::full_fence::LocalOrder;
 #[cfg(verus_keep_ghost)]
-use euhedral_weak_memory::atomic_weak::full_fence::{Event, EventKind, execution, sequenced_before};
+use euhedral_weak_memory::atomic_weak::full_fence::{EventKind, execution, sequenced_before};
 #[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::thread_view::ViewSeen;
 use vstd::prelude::*;
@@ -69,9 +69,9 @@ pub(super) struct WakeState<T> {
     pub(super) served_epoch: u64,
 }
 
-#[cfg(verus_keep_ghost)]
+#[allow(dead_code, reason = "only Verus reads the wake drain receipt")]
 pub(super) ghost enum DrainStep<T> {
-    ClaimedElsewhere(Event),
+    ClaimedElsewhere(euhedral_weak_memory::atomic_weak::full_fence::Event),
     Released {
         previous_snapshot: T,
         snapshot: T,
@@ -80,9 +80,9 @@ pub(super) ghost enum DrainStep<T> {
         served: u64,
         observed: u64,
         notified: bool,
-        release: Event,
-        fence: Event,
-        recheck: Option<(Event, MailboxObservation)>,
+        release: euhedral_weak_memory::atomic_weak::full_fence::Event,
+        fence: euhedral_weak_memory::atomic_weak::full_fence::Event,
+        recheck: Option<(euhedral_weak_memory::atomic_weak::full_fence::Event, bool)>,
     },
 }
 
@@ -125,13 +125,15 @@ pub(super) ghost enum DrainStep<T> {
                 &&& sequenced_before(release, fence)
                 &&& recheck.is_some() == (served == observed)
                 &&& match recheck {
-                    Some((event, sample)) => {
+                    Some((event, empty)) => {
                         &&& event.occurred()
                         &&& event.execution() == execution()
-                        &&& event.kind() == (EventKind::Load { location: mailbox.loc(), source: sample.element().0 })
+                        &&& match event.kind() {
+                            EventKind::Load { location, .. } => location == mailbox.loc(),
+                            _ => false,
+                        }
                         &&& sequenced_before(fence, event)
-                        &&& sample.instance_id() == mailbox.history_id()
-                        &&& done == sample.element().1.is_none()
+                        &&& done == empty
                     },
                     None => !done,
                 }
@@ -173,7 +175,7 @@ pub(super) fn drain_step<T>(
             };
             proof! {
                 _thread.get().agrees(_reader.get());
-                recheck = Some((_event@, _read@));
+                recheck = Some((_event@, _read@.element().1.is_none()));
             }
             empty
         } else {

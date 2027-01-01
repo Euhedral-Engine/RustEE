@@ -2,7 +2,7 @@
 use euhedral_data_structures::queues::{Consumer, MpscQueue, Multi, Producer, Single};
 #[cfg(verus_keep_ghost)]
 use euhedral_data_structures::queues::{
-    MpConsumerHead, MpCycleBudget, MpCycleObserver, MpLiveSession, MpOfferReceipt, TaggedSlot,
+    MpCycleBudget, MpCycleObserver, MpLiveSession, MpOfferReceipt, TaggedSlot,
 };
 #[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::thread_view::{ViewSeen, group_thread_view_axioms};
@@ -52,28 +52,16 @@ pub(super) fn publish<T>(producer: &Producer<T, Multi>, item: T) {
 }
 
 #[cfg(verus_keep_ghost)]
-type QueueStart<T> = (
-    MpLiveSession<T, TaggedSlot<T>>,
-    MpCycleBudget,
-    MpCycleObserver,
-    MpConsumerHead<T, TaggedSlot<T>>,
-    ViewSeen,
-    ViewSeen,
-);
+#[path = "verus/handoff_setup.rs"]
+mod handoff_setup;
+#[cfg(verus_keep_ghost)]
+pub(super) use handoff_setup::{QueueStart, queue_start_ready};
 
 /// Constructs both handles and binds them to the same growing publication session.
 #[verus_spec(handles =>
     with -> setup: Tracked<QueueStart<T>>
     requires MpscQueue::<T>::supported_pool_limit(pooled_chunks),
-    ensures
-        setup@.0.matches_producer(&handles.0),
-        setup@.0.matches_consumer(&handles.1),
-        !setup@.0.is_bounded(),
-        setup@.0.owns_budget(&setup@.1),
-        setup@.0.observer_ready(&setup@.2, setup@.4@),
-        setup@.0.consumer_head_ready(&setup@.3, setup@.4@),
-        handles.1.mp_attached_at(setup@.5@),
-        handles.1.mp_consumed() == 0,
+    ensures queue_start_ready(handles, setup@),
 )]
 pub(super) fn new_queue<T>(
     chunk_size: usize,

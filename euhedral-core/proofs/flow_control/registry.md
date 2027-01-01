@@ -13,11 +13,12 @@
 - Worker queue construction derives one growing MPSC session that matches the
   producer and consumer it returns. It supplies the initial observer, budget,
   consumer head, and the local views needed to start checked operations.
-- Registered handoff selects the producer directly from the worker on the
-  registry roster. Given the matching growing MPSC session, observer, budget,
-  and view, the lower offer supplies an accepted publication receipt for that
-  queue and item. The native roster does not carry those witnesses across
-  every offer in a traversal or worker removal.
+- The registered fan-out visits every roster position and publishes an entry
+  to its producer. Each receipt names the matching MPSC session and the entry
+  made for that worker. The traversal preserves the session and observer for
+  each queue, debits two credits, and advances that queue's view. Its contract
+  takes a per-worker map of matching witnesses. Native registration, TLS, and
+  lock ownership do not yet establish or retain that map.
 - A wake drain iteration claims the slot, installs the exact snapshot
   removed from its mailbox, and evaluates the wake decision against the first
   sampled epoch. The claim release is followed by an SC fence. If the second
