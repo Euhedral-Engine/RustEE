@@ -147,7 +147,7 @@ impl Gate {
         requires self.cold(initial)
         ensures
             self.ready(out@.0.1, out@.0.0@),
-            out@.0.2 == initial.2,
+            out@.0.2 == initial.2, self.capacity(out@.0.2, MASK as nat),
             out@.1@.loc() == self.loc(),
             out@.1@.hist().get_value(out@.0.1@.unwrap()) == Some(if workers == 0 { CLOSED } else { 0u64 }),
     {

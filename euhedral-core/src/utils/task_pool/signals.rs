@@ -193,7 +193,17 @@ pub struct Cursor {
 }
 
 pub type Probe = (Sample, Option<Change>);
-pub type Scan = (usize, Seq<Probe>, bool);
+#[allow(dead_code, reason = "erased record of a rotating scan")]
+pub ghost struct Rotation {
+    pub prior: AtomicPointsTo<usize>,
+    pub next: AtomicPointsTo<usize>,
+    pub before: ThreadView,
+    pub after: ThreadView,
+    pub previous: usize,
+    pub update: UpdateData,
+}
+
+pub type Scan = (Rotation, usize, Seq<Probe>, bool);
 pub type Prior = (Ghost<Event>, IsThread);
 pub type Wake = (Event, Result<Scan, Seq<Mark>>);
 
@@ -202,9 +212,9 @@ pub open spec fn ordered(prior: Option<Prior>, order: LocalOrder) -> bool {
 }
 
 #[verifier::prophetic]
-pub open spec fn awakened<H, F: Fn(&H)>(slots: &[WorkerSlot<H>], notify: F, w: Wake, all: bool) -> bool {
+pub open spec fn awakened<H, F: Fn(&H)>(slots: &[WorkerSlot<H>], notify: F, w: Wake, cursor: Option<&Cursor>) -> bool {
     &&& w.0.occurred() && w.0.execution() == execution() && w.0.kind() == EventKind::Fence
-    &&& w.1.is_err() == all
+    &&& w.1.is_ok() == cursor.is_some()
     &&& match w.1 {
         Err(marks) => {
             &&& marks.len() == slots.len()
@@ -213,7 +223,9 @@ pub open spec fn awakened<H, F: Fn(&H)>(slots: &[WorkerSlot<H>], notify: F, w: W
                 &&& call_ensures(notify, (&slots[i].thread,), ())
             }
         },
-        Ok((start, probes, won)) => {
+        Ok((rotation, start, probes, won)) => {
+            &&& cursor.unwrap().advanced(rotation)
+            &&& 0 < slots.len() && start == rotation.previous % slots.len()
             &&& start < slots.len()
             &&& 0 < probes.len() <= slots.len()
             &&& !won ==> probes.len() == slots.len()
@@ -244,15 +256,31 @@ impl Cursor {
         Cursor { word, inv: Tracked(ObjectiveInvariant::new(word.loc(), pt, 0)) }
     }
 
+    pub closed spec fn loc(&self) -> CellId { self.word.loc() }
+
+    pub open spec fn advanced(&self, rotation: Rotation) -> bool {
+        let value = rotation.previous;
+        let next = if value == usize::MAX { 0usize } else { (value + 1) as usize };
+        &&& rotation.prior.loc() == self.loc()
+        &&& rotation.update.success_order == Ordering::Relaxed
+        &&& rotation.update.failure_order.is_none() && rotation.update.weak.is_none()
+        &&& update_success(rotation.prior, rotation.next, rotation.before, rotation.after,
+            value, next, Ordering::Relaxed, rotation.update)
+    }
+
     #[inline]
-    fn advance(&self, Tracked(view): Tracked<&mut ViewSeen>) -> (value: usize)
-        ensures final(view)@.contains(old(view)@)
+    fn advance(&self, Tracked(view): Tracked<&mut ViewSeen>) -> ((value, receipt): (usize, Ghost<Rotation>))
+        ensures final(view)@.contains(old(view)@), self.advanced(receipt@),
+            receipt@.previous == value, receipt@.before == old(view)@, receipt@.after == final(view)@
     {
         proof { use_type_invariant(self); }
         let result;
         open_atomic_invariant!(self.inv.borrow().inner() => pt => {
-            let (previous, _) = self.word.fetch_add_wrapping(1, Ordering::Relaxed, Tracked(view), Tracked(&mut pt));
-            result = previous;
+            let ghost prior = pt;
+            let ghost before = view@;
+            let (previous, Ghost(update)) = self.word.fetch_add_wrapping(
+                1, Ordering::Relaxed, Tracked(&mut *view), Tracked(&mut pt));
+            result = (previous, Ghost(Rotation { prior, next: pt, before, after: view@, previous, update }));
         });
         result
     }
@@ -260,18 +288,20 @@ impl Cursor {
     pub fn wake_one<H, F: Fn(&H)>(&self, slots: &[WorkerSlot<H>], notify: F, order: &mut LocalOrder,
         Tracked(prior): Tracked<Option<Prior>>, Tracked(view): Tracked<&mut ViewSeen>) -> (wake: Ghost<Wake>)
         requires 0 < slots.len() <= usize::MAX / 2, callable(slots, notify), ordered(prior, *old(order))
-        ensures awakened(slots, notify, wake@, false), final(view)@.contains(old(view)@),
+        ensures awakened(slots, notify, wake@, Some(self)), final(view)@.contains(old(view)@),
             prior matches Some((e, _)) ==> sequenced_before(e@, wake@.0),
     {
         let (Ghost(fence), Tracked(thread)) = fence_sc(order, Tracked(&mut *view));
         proof { if prior.is_some() { prior.tracked_unwrap().1.agrees(thread); } }
         let len = slots.len();
-        let start = self.advance(Tracked(&mut *view)) % len;
+        let (previous, Ghost(rotation)) = self.advance(Tracked(&mut *view));
+        let start = previous % len;
         let mut offset = 0;
         let ghost mut probes = Seq::<Probe>::empty();
         while offset < len
             invariant
                 len == slots.len(), 0 < len <= usize::MAX / 2, start < len, offset <= len,
+                self.advanced(rotation), start == rotation.previous % len,
                 callable(slots, notify), view@.contains(old(view)@),
                 prior matches Some((e, _)) ==> sequenced_before(e@, fence),
                 fence.occurred(), fence.execution() == execution(), fence.kind() == EventKind::Fence,
@@ -301,21 +331,21 @@ impl Cursor {
                 proof { probes = probes.push((sample, Some(change))); }
                 if won {
                     notify(&slot.thread);
-                    return Ghost((fence, Ok((start, probes, true))));
+                    return Ghost((fence, Ok((rotation, start, probes, true))));
                 }
             } else {
                 proof { probes = probes.push((sample, None)); }
             }
             offset += 1;
         }
-        Ghost((fence, Ok((start, probes, false))))
+        Ghost((fence, Ok((rotation, start, probes, false))))
     }
 }
 
 pub fn wake_all<H, F: Fn(&H)>(slots: &[WorkerSlot<H>], notify: F, order: &mut LocalOrder,
     Tracked(prior): Tracked<Option<Prior>>, Tracked(view): Tracked<&mut ViewSeen>) -> (wake: Ghost<Wake>)
     requires callable(slots, notify), ordered(prior, *old(order))
-    ensures awakened(slots, notify, wake@, true), final(view)@.contains(old(view)@),
+    ensures awakened(slots, notify, wake@, None), final(view)@.contains(old(view)@),
         prior matches Some((e, _)) ==> sequenced_before(e@, wake@.0),
 {
     let (Ghost(fence), Tracked(thread)) = fence_sc(order, Tracked(&mut *view));
@@ -345,7 +375,7 @@ pub fn wake_all<H, F: Fn(&H)>(slots: &[WorkerSlot<H>], notify: F, order: &mut Lo
         &&& slots[i].parked.written(#[trigger] marks[i], false, false)
         &&& call_ensures(notify, (&slots[i].thread,), ())
     } by {}
-    assert(awakened(slots, notify, (fence, Err(marks)), true));
+    assert(awakened(slots, notify, (fence, Err(marks)), None));
     Ghost((fence, Err(marks)))
 }
 

@@ -158,7 +158,8 @@ impl<T, H> Shared<T, H> {
                 &&& leave.before.contains(offer.completed_at()) && final(view)@.contains(leave.after)
                 &&& count(leave.written) + 1 == count(leave.value)
                 &&& leave.value & CLOSED == leave.written & CLOSED
-                &&& awakened(&self.workers, notify, wake, leave.written == CLOSED)
+                &&& awakened(&self.workers, notify, wake,
+                    if leave.written == CLOSED { None } else { Some(&self.wake_cursor) })
                 &&& sequenced_before(signal.0, wake.0)
             },
     )]
@@ -250,6 +251,7 @@ impl<T, H> Shared<T, H> {
             valid ==> forall|i: usize| #![trigger spawn.requires((i,))] i < self.workers.len() ==> spawn.requires((i,)),
         ensures
             self.state.ready(ready.0@.1, ready.0@.0@), ready.0@.2 == init.2,
+            self.state.capacity(ready.0@.2, MASK as nat),
             ready.1@.len() == if valid { self.workers.len() } else { 0usize },
             forall|i: int| 0 <= i < ready.1@.len() ==> spawn.ensures((i as usize,), #[trigger] ready.1@[i]),
             ready.2@.loc() == self.state.loc(),
@@ -305,7 +307,7 @@ impl<T, H> Shared<T, H> {
             result@.1.is_some() == (result@.0.value & CLOSED == 0),
             result@.1 matches Some((post, wake)) ==> self.needs_poll.exchanged(post, true)
                 && post.2.store_message_view.contains(result@.0.after) && sequenced_before(post.0, wake.0)
-                && awakened(&self.workers, notify, wake, true),
+                && awakened(&self.workers, notify, wake, None),
             final(view)@.contains(result@.0.after),
     )]
     #[allow(
@@ -384,7 +386,7 @@ impl<T,H> Shared<T,H> {
                 &&& p.chain matches Some(post) ==> self.needs_poll.exchanged(post, true)
                 &&& p.recheck matches Some(r) ==> self.needs_poll.read(r) && sequenced_before(p.fence, r.0)
                 &&& p.wake.is_some() == (more || p.recheck.unwrap().3)
-                &&& p.wake matches Some(w) ==> awakened(&self.workers, notify, w, false)
+                &&& p.wake matches Some(w) ==> awakened(&self.workers, notify, w, Some(&self.wake_cursor))
                     && sequenced_before(p.fence, w.0)
             },
             PollOutcome::Empty { shutdown_ready } => {

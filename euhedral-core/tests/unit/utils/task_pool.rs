@@ -28,7 +28,7 @@ fn claim_when_all_parked<'a>(
         if shared
             .workers
             .iter()
-            .all(|slot| slot.parked.load(Ordering::Acquire))
+            .all(|slot| slot.parked.load(Ordering::SeqCst))
             && let Some(guard) = shared.jobs_consumer.try_claim()
         {
             return guard;
@@ -215,7 +215,7 @@ fn idle_pool_wakes_and_runs_new_job() {
         pool.shared
             .workers
             .iter()
-            .all(|slot| slot.parked.load(Ordering::Acquire))
+            .all(|slot| slot.parked.load(Ordering::SeqCst))
     });
 
     let (done_tx, done_rx) = mpsc::channel();
@@ -312,7 +312,7 @@ fn contended_consumer_claim_never_strands_submitted_tasks() {
             pool.shared
                 .workers
                 .iter()
-                .all(|slot| slot.parked.load(Ordering::Acquire))
+                .all(|slot| slot.parked.load(Ordering::SeqCst))
         },
     );
     assert!(
@@ -352,7 +352,7 @@ fn contended_consumer_claim_never_strands_submitted_tasks() {
             pool.shared
                 .workers
                 .iter()
-                .all(|slot| slot.parked.load(Ordering::Acquire))
+                .all(|slot| slot.parked.load(Ordering::SeqCst))
         },
     );
     assert!(first_rx.try_recv().is_err());
