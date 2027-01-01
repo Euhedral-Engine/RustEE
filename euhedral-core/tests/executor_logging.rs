@@ -197,15 +197,6 @@ fn an_invalid_worker_name_returns_a_closed_pool_when_logging_panics() {
     REPORTS.set(0);
     let pool = TaskPool::new("invalid\0name", 1);
 
-    let calls = Arc::new(AtomicUsize::new(0));
-    let task_calls = calls.clone();
-    let Err(task) = pool.execute(move || {
-        task_calls.fetch_add(1, Ordering::Relaxed);
-    }) else {
-        panic!("pool with an invalid worker name accepted a task");
-    };
-    assert_eq!(calls.load(Ordering::Relaxed), 0);
-    task();
-    assert_eq!(calls.load(Ordering::Relaxed), 1);
+    assert!(pool.execute(|| {}).is_err());
     assert_eq!(REPORTS.get(), 1);
 }

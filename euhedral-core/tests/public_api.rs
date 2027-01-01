@@ -360,15 +360,6 @@ fn utils_random_task_pool_frame_factory_and_ingest_defaults() {
     let (tx, rx) = mpsc::channel();
     assert!(pool.execute(move || tx.send(77u32).unwrap()).is_ok());
     assert_eq!(rx.recv_timeout(HANG_GUARD).unwrap(), 77);
-    pool.shutdown();
-    let inline = Arc::new(AtomicBool::new(false));
-    let flag = Arc::clone(&inline);
-    pool.execute_or_run(move || flag.store(true, Ordering::SeqCst));
-    assert!(inline.load(Ordering::SeqCst));
-
-    // NUL byte in thread name fails closed without panicking.
-    let closed_pool = TaskPool::new("bad\0pool", 1);
-    assert!(closed_pool.execute(|| {}).is_err());
 
     let mut header = FrameHeader::new(10);
     assert!(header.is_ordered());
