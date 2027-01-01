@@ -135,6 +135,8 @@ impl<H> AcquiredEntry<H> {
     pub(super) fn set_productive(&mut self, productive: bool)
         ensures
             final(self).claim() == old(self).claim(),
+            final(self).entry().payload().handle == old(self).entry().payload().handle,
+            final(self).entry().observation() == old(self).entry().observation(),
             final(self).entry().payload().productive == productive,
             forall|session: &MpLiveSession<QueueEntry<H>, TaggedSlot<QueueEntry<H>>>|
                 #[trigger] old(self).entry().from_session(session) ==> final(self).entry().from_session(session),
@@ -221,6 +223,7 @@ impl<T> UpstreamHandoff<T> {
             can_publish(&out.0, shares.0@),
             shares.0@.0.same_session(&out.1.session()),
             shares.0@.1.remaining() + out.1.budget() == shares.1@,
+            shares.1@ == super::handoff::initial_queue_budget(chunk_size),
             shares.0@.1.remaining() == if requested < shares.1@ { requested } else { shares.1@ },
         opens_invariants any
     )]
@@ -645,6 +648,7 @@ pub(super) enum Selection<H> {
         match result {
             Selection::Empty => selected@.is_none() && published@.len() == 0 && old(shuffle)@.len() == 0 && final(shuffle)@.len() == 0,
             Selection::Flushed => selected@.is_none()
+                && published@.len() == old(shuffle)@.len()
                 && published@.to_multiset() =~= old(shuffle)@.to_multiset()
                 && old(shuffle)@.len() > 0 && final(shuffle)@.len() == 0
                 && final(queue).budget() + 2 * old(shuffle)@.len() == old(queue).budget(),
@@ -653,6 +657,7 @@ pub(super) enum Selection<H> {
                 && acquire.ensures((&entry.payload().handle,), None)
                 && if old(shuffle)@.len() == window {
                     &&& final(shuffle)@ =~= seq![entry]
+                    &&& published@.len() == old(shuffle)@.len()
                     &&& published@.to_multiset() =~= old(shuffle)@.to_multiset()
                 } else {
                     &&& final(shuffle)@ == old(shuffle)@.push(entry)
@@ -714,6 +719,8 @@ pub(super) fn select_for_service<H>(
 
 #[inline]
 #[verus_spec(
+    with -> published: Ghost<Seq<Dequeued<H>>>,
+        receipts: Ghost<Seq<MpOfferReceipt<QueueEntry<H>, TaggedSlot<QueueEntry<H>>>>>
     requires
         old(queue).linked(),
         old(shuffle)@.len() <= window,
@@ -728,6 +735,10 @@ pub(super) fn select_for_service<H>(
     ensures
         release.ensures((&acquired.entry(), acquired.claim()), ()),
         final(queue).linked(),
+        receipts@.len() == published@.len(),
+        final(queue).budget() + 2 * published@.len() == old(queue).budget(),
+        forall|i: int| 0 <= i < published@.len() ==>
+            #[trigger] final(queue).session().published_offer(&receipts@[i], published@[i].payload()),
         final(queue).session() == old(queue).session(),
         final(shuffle)@.len() <= window,
         (*final(pending)) matches Some(entry) ==> entry.from_session(&final(queue).session()),
@@ -750,6 +761,10 @@ pub(super) fn select_for_service<H>(
             }
         }),
     opens_invariants any
+)]
+#[allow(
+    clippy::unused_unit,
+    reason = "the native return erases publication evidence"
 )]
 #[allow(
     clippy::too_many_arguments,
@@ -779,10 +794,17 @@ pub(super) fn return_acquired<H>(
         hold,
         stopped,
     );
-    if let Some(entry) = requeue {
-        proof_with! { => (Ghost(_published), Ghost(_offers)) }
-        let () = buffer_dequeued(queue, shuffle, seed, window, mix, entry);
+    proof_decl! {
+        let ghost mut trace = Seq::<Dequeued<H>>::empty();
+        let ghost mut offers = Seq::<MpOfferReceipt<QueueEntry<H>, TaggedSlot<QueueEntry<H>>>>::empty();
     }
+    if let Some(entry) = requeue {
+        proof_with! { => (Ghost(published), Ghost(receipts)) }
+        let () = buffer_dequeued(queue, shuffle, seed, window, mix, entry);
+        proof_decl! { trace = published; offers = receipts; }
+    }
+    proof_with! { |= (Ghost(trace), Ghost(offers)) }
+    ()
 }
 
 verus! {
@@ -790,6 +812,7 @@ verus! {
 #[verifier::reject_recursive_types(H)]
 pub(super) struct ServiceCustody<H> {
     pub(super) handles: UpstreamHandoff<H>,
+    /// A pull may hold an entry for the next request.
     pub(super) pending: Option<Dequeued<H>>,
     pub(super) pending_stopped: bool,
     pub(super) shuffle: Vec<Dequeued<H>>,
@@ -809,6 +832,7 @@ pub(super) struct Observation {
 #[allow(dead_code, reason = "erased service disposition witness")]
 pub(super) ghost struct ServiceReturn<H> {
     pub(super) prior: ServiceCustody<H>,
+    pub(super) acquired: AcquiredEntry<H>,
     pub(super) entry: Dequeued<H>,
     pub(super) claim: Claim,
     pub(super) observation: Observation,
@@ -851,7 +875,12 @@ pub(super) trait ServiceHooks<H> {
 
     fn acquire(&self, handle: &H) -> Option<Claim>;
 
-    fn release(&self, entry: &Dequeued<H>, claim: Claim);
+    /// On normal return, the handle has discharged the acquired claim.
+    spec fn discharged(&self, handle: &H, claim: Claim) -> bool;
+
+    fn release(&self, entry: &Dequeued<H>, claim: Claim)
+        ensures self.discharged(&entry.payload().handle, claim);
+
 
     /// The callback must honor demand and preserve the acquired claim on normal return.
     /// The native unwind guard may return the acquisition on unwind.
@@ -874,7 +903,9 @@ pub(super) trait ServiceHooks<H> {
 impl<H> ServiceCustody<H> {
     #[inline]
     #[verus_spec(out =>
-        with -> returned: Ghost<Option<ServiceReturn<H>>>
+        with -> returned: Ghost<Option<ServiceReturn<H>>>, chosen: Ghost<Option<Dequeued<H>>>,
+            branch: Ghost<Selection<H>>, published: Ghost<Seq<Dequeued<H>>>,
+            receipts: Ghost<Seq<MpOfferReceipt<QueueEntry<H>, TaggedSlot<QueueEntry<H>>>>>
         requires
             old(self).ready(),
             old(self).handles.budget() >= 4 * old(self).shuffle_window,
@@ -888,13 +919,61 @@ impl<H> ServiceCustody<H> {
             final(self).shuffle_window == old(self).shuffle_window,
             *old(attempts) <= *final(attempts) <= *old(attempts) as int + 1,
             *old(failed) <= *final(failed) <= *old(failed) as int + 1,
+            *final(attempts) as int - *old(attempts) as int
+                == if out is Served || branch@ is Contended { 1int } else { 0int },
+            *final(failed) as int - *old(failed) as int
+                == if branch@ is Contended { 1int } else { 0int },
+            final(self).nonproductive_count as int <= old(self).nonproductive_count as int
+                + if out is Served { 1int } else { 0int },
+            published@.len() as int + final(self).shuffle@.len() as int <= old(self).shuffle@.len() as int
+                + (*final(attempts) as int - *old(attempts) as int),
             returned@.is_some() <==> out is Served,
+            receipts@.len() == published@.len(),
+            final(self).handles.budget() + 2 * published@.len() == old(self).handles.budget(),
+            forall|i: int| 0 <= i < published@.len() ==>
+                #[trigger] final(self).handles.session().published_offer(&receipts@[i], published@[i].payload()),
+            if out is Served {
+                *final(attempts) as int == *old(attempts) as int + 1 && *final(failed) == *old(failed)
+            } else {
+                &&& final(self).pending == if pulling { old(self).pending } else { None }
+                &&& final(self).pending_stopped == old(self).pending_stopped
+                &&& match branch@ {
+                    Selection::Empty => out is Miss && chosen@.is_none() && published@.len() == 0
+                        && final(self).shuffle@ == old(self).shuffle@,
+                    Selection::Flushed => out is Retry && chosen@.is_none()
+                        && final(self).shuffle@.len() == 0
+                        && published@.to_multiset() =~= old(self).shuffle@.to_multiset(),
+                    Selection::Retired(entry) => out is Retry && chosen@ == Some(entry)
+                        && published@.len() == 0 && final(self).shuffle@ == old(self).shuffle@,
+                    Selection::Contended => {
+                        let entry = chosen@.unwrap();
+                        &&& out is Miss
+                        &&& chosen@.is_some()
+                        && *final(attempts) as int == *old(attempts) as int + 1
+                        && *final(failed) as int == *old(failed) as int + 1
+                        && if old(self).shuffle@.len() == old(self).shuffle_window {
+                            &&& final(self).shuffle@ =~= seq![entry]
+                            &&& published@.to_multiset() =~= old(self).shuffle@.to_multiset()
+                        } else {
+                            &&& final(self).shuffle@ == old(self).shuffle@.push(entry)
+                            &&& published@.len() == 0
+                        }
+                    },
+                    Selection::Acquired(_) => false,
+                }
+            },
             out matches ServiceCycle::Served { remaining, pulled } ==> {
                 let record = returned@.unwrap();
+                &&& branch@ == Selection::Acquired(record.acquired)
+                &&& chosen@ == Some(record.acquired.entry())
                 &&& remaining as int + pulled as int <= limit as int
                 &&& (limit > 0 && bucket > 0 ==> remaining < limit)
                 &&& record.observation.pulled == pulled
                 &&& record.entry.payload().productive == record.observation.productive
+                &&& record.entry.payload().handle == record.acquired.entry().payload().handle
+                &&& record.entry.observation() == record.acquired.entry().observation()
+                &&& record.claim == record.acquired.claim()
+                &&& final(hooks).discharged(&record.entry.payload().handle, record.claim)
                 &&& record.entry.from_session(&final(self).handles.session())
                 &&& record.prior.shuffle@ == old(self).shuffle@
                 &&& record.prior.pending == if pulling { old(self).pending } else { None }
@@ -919,7 +998,7 @@ impl<H> ServiceCustody<H> {
         pulling: bool,
         mix: impl Fn(u64) -> u64 + Copy,
     ) -> ServiceCycle {
-        proof_with! { => (Ghost(_selected), Ghost(_published), Ghost(_receipts)) }
+        proof_with! { => (Ghost(selected), Ghost(selected_publications), Ghost(selected_receipts)) }
         let selection = select_for_service(
             &mut self.handles,
             &mut self.pending,
@@ -931,7 +1010,12 @@ impl<H> ServiceCustody<H> {
             |handle| hooks.complete(handle),
             |handle| hooks.acquire(handle),
         );
-        proof_decl! { let ghost mut returned = None; }
+        proof_decl! {
+            let ghost branch = selection;
+            let ghost mut returned = None;
+            let ghost mut published = selected_publications;
+            let ghost mut receipts = selected_receipts;
+        }
         let outcome = match selection {
             Selection::Empty => ServiceCycle::Miss,
             Selection::Flushed => ServiceCycle::Retry,
@@ -947,10 +1031,13 @@ impl<H> ServiceCustody<H> {
                 ServiceCycle::Miss
             }
             Selection::Acquired(acquired) => {
+                proof_decl! { let ghost original = acquired; }
                 *attempts += 1;
                 let (request, remaining) = take_bucket(limit, bucket);
                 let mut acquired = Some(acquired);
+                proof_decl! { let ghost prior_count = self.nonproductive_count; }
                 let observation = hooks.observe(self, &mut acquired, request);
+                proof_decl! { assert(self.nonproductive_count == prior_count); }
                 let mut acquired =
                     acquired.expect("service retains the acquisition on normal return");
                 self.nonproductive_count = super::upstream_schedule::reclassified_count(
@@ -962,40 +1049,74 @@ impl<H> ServiceCustody<H> {
                 proof_decl! {
                     returned = Some(ServiceReturn {
                         prior: *self,
+                        acquired: original,
                         entry: acquired.entry(),
                         claim: acquired.claim(),
                         observation,
                     });
                 }
-                self.return_entry(
+                proof_decl! {
+                    assert(self.ready());
+                    assert(acquired.entry().from_session(&self.handles.session()));
+                    assert(self.handles.budget() >= 2 * self.shuffle@.len());
+                }
+                let releaser = &*hooks;
+                proof_with! { => (Ghost(returned_publications), Ghost(returned_receipts)) }
+                let () = self.return_entry(
                     acquired,
                     observation.hold,
                     observation.stopped,
                     mix,
-                    |entry, claim| hooks.release(entry, claim),
+                    verus_exec_expr! {
+                        |entry: &Dequeued<H>, claim: Claim|
+                            ensures releaser.discharged(&entry.payload().handle, claim),
+                        {
+                            releaser.release(entry, claim)
+                        }
+                    },
                 );
+                proof_decl! {
+                    published = returned_publications;
+                    receipts = returned_receipts;
+                    let ghost result = returned.unwrap();
+                    assert(self.nonproductive_count as int <= old(self).nonproductive_count as int + 1);
+                    assert(self.handles.budget() as int + 2 * published.len() as int == result.prior.handles.budget() as int);
+                    assert(self.returned(&result.prior, result.entry, observation.hold, observation.stopped));
+                    assert(published.len() as int + self.shuffle@.len() as int <= old(self).shuffle@.len() as int + 1);
+                }
                 ServiceCycle::Served {
                     remaining,
                     pulled: observation.pulled,
                 }
             }
         };
-        proof_with! { |= Ghost(returned) }
+        proof_with! { |= (Ghost(returned), Ghost(selected), Ghost(branch), Ghost(published), Ghost(receipts)) }
         outcome
     }
 
     #[inline]
     #[verus_spec(
+        with -> published: Ghost<Seq<Dequeued<H>>>,
+            receipts: Ghost<Seq<MpOfferReceipt<QueueEntry<H>, TaggedSlot<QueueEntry<H>>>>>
         requires old(self).ready(), old(self).handles.budget() >= 2 * old(self).shuffle@.len(),
             acquired.entry().from_session(&old(self).handles.session()),
             forall|hash: u64| #[trigger] mix.requires((hash,)),
             release.requires((&acquired.entry(), acquired.claim())),
         ensures final(self).ready(),
+            receipts@.len() == published@.len(),
+            final(self).handles.budget() + 2 * published@.len() == old(self).handles.budget(),
+            forall|i: int| 0 <= i < published@.len() ==>
+                #[trigger] final(self).handles.session().published_offer(&receipts@[i], published@[i].payload()),
             final(self).handles.session() == old(self).handles.session(),
             final(self).shuffle_window == old(self).shuffle_window,
             final(self).returned(old(self), acquired.entry(), hold, stopped),
+            final(self).nonproductive_count == old(self).nonproductive_count,
             release.ensures((&acquired.entry(), acquired.claim()), ()) ,
         opens_invariants any
+    )]
+    #[allow(
+        clippy::unused_unit,
+        reason = "the native return erases publication evidence"
     )]
     pub(super) fn return_entry(
         &mut self,
@@ -1005,7 +1126,8 @@ impl<H> ServiceCustody<H> {
         mix: impl Fn(u64) -> u64,
         release: impl FnOnce(&Dequeued<H>, Claim),
     ) {
-        return_acquired(
+        proof_with! { => (Ghost(trace), Ghost(offers)) }
+        let () = return_acquired(
             &mut self.handles,
             &mut self.pending,
             &mut self.pending_stopped,
@@ -1018,6 +1140,158 @@ impl<H> ServiceCustody<H> {
             stopped,
             release,
         );
+        proof_with! { |= (Ghost(trace), Ghost(offers)) }
+        ()
+    }
+    #[inline]
+    #[verus_spec(out =>
+        requires
+            old(self).ready(),
+            demand > 0, bucket > 0, handle_count > 0,
+            (demand as int + 1) * (handle_count as int + 1) <= u64::MAX as int,
+            old(self).nonproductive_count as int + demand as int <= u64::MAX as int,
+            old(self).handles.budget() as int >= 4 * old(self).shuffle_window as int
+                + 2 * ((demand as int + 1) * (handle_count as int + 1) + old(self).shuffle@.len() as int + 1),
+            forall|hash: u64| #[trigger] mix.requires((hash,)),
+        ensures
+            final(self).ready(),
+            final(self).handles.session() == old(self).handles.session(),
+            final(self).handles.budget() >= 2 * final(self).shuffle@.len(),
+            out.0 <= demand,
+            out.2 <= out.1,
+        opens_invariants any
+    )]
+    #[cfg_attr(verus_keep_ghost, verifier::exec_allows_no_decreases_clause)]
+    #[allow(
+        clippy::collapsible_if,
+        reason = "Verus checks the pending take without a let chain"
+    )]
+    pub(super) fn run(
+        &mut self,
+        hooks: &mut impl ServiceHooks<H>,
+        demand: u64,
+        bucket: u64,
+        handle_count: u64,
+        pulling: bool,
+        mix: impl Fn(u64) -> u64 + Copy,
+    ) -> (u64, u64, u64) {
+        if pulling && !self.pending_stopped {
+            if let Some(entry) = self.pending.take() {
+                if hooks.complete(entry.handle()) {
+                    if !entry.productive() {
+                        self.nonproductive_count = self.nonproductive_count.saturating_sub(1);
+                    }
+                } else {
+                    proof_with! { => Tracked(_receipt) }
+                    let () = self.handles.offer(entry);
+                }
+            }
+        }
+
+        proof_decl! {
+            let ghost cap = handle_count as int + 1;
+            let ghost max_attempts = (demand as int + 1) * cap;
+        }
+        let mut attempts = 0;
+        let mut failed = 0;
+        let mut remaining = demand;
+        let mut total = 0;
+        let mut cycles = 0;
+        #[cfg_attr(verus_keep_ghost, verus_spec(
+            invariant
+                self.ready(),
+                bucket > 0, cap > 0,
+                cap == handle_count as int + 1,
+                max_attempts == (demand as int + 1) * cap,
+                max_attempts <= u64::MAX as int,
+                old(self).nonproductive_count as int + demand as int <= u64::MAX as int,
+                old(self).handles.budget() as int >= 4 * old(self).shuffle_window as int
+                    + 2 * (max_attempts + old(self).shuffle@.len() as int + 1),
+                self.handles.session() == old(self).handles.session(),
+                self.shuffle_window == old(self).shuffle_window,
+                total as int + remaining as int <= demand as int,
+                cycles <= handle_count,
+                failed <= attempts,
+                attempts as int <= (demand as int - remaining as int) * (handle_count as int + 1) + cycles as int,
+                self.nonproductive_count as int <= old(self).nonproductive_count as int
+                    + demand as int - remaining as int,
+                self.handles.budget() as int + 2 * attempts as int
+                    + 2 * old(self).shuffle@.len() as int + 2 >= old(self).handles.budget() as int
+                    + 2 * self.shuffle@.len() as int,
+                forall|hash: u64| #[trigger] mix.requires((hash,)),
+        ))]
+        while cycles < handle_count && remaining > 0 {
+            proof_decl! {
+                let ghost used = demand as int - remaining as int;
+                assert(used * cap + (cycles as int) < (demand as int + 1) * cap) by (nonlinear_arith)
+                    requires used < demand as int, (cycles as int) < cap, 0 < cap;
+                assert((attempts as int) < max_attempts);
+                assert(self.handles.budget() >= 4 * self.shuffle_window);
+            }
+            proof_with! { => (Ghost(_returned), Ghost(_selected), Ghost(_branch), Ghost(_published), Ghost(_receipts)) }
+            let outcome = self.service_cycle(
+                hooks,
+                &mut attempts,
+                &mut failed,
+                bucket,
+                remaining,
+                pulling,
+                mix,
+            );
+            match outcome {
+                ServiceCycle::Retry => {}
+                ServiceCycle::Miss => cycles += 1,
+                ServiceCycle::Served {
+                    remaining: left,
+                    pulled,
+                } => {
+                    proof_decl! {
+                        assert(used * cap + cycles as int + 1 <= (demand as int - left as int) * cap)
+                            by (nonlinear_arith)
+                            requires left < remaining, cap > 0, (cycles as int) < cap,
+                                used == demand as int - remaining as int;
+                    }
+                    remaining = left;
+                    total += pulled;
+                    cycles = 0;
+                }
+            }
+        }
+        proof_decl! {
+            assert((demand as int - remaining as int) * cap + cycles as int <= max_attempts)
+                by (nonlinear_arith)
+                requires remaining <= demand, (cycles as int) < cap, cap > 0,
+                    max_attempts == (demand as int + 1) * cap;
+            assert(attempts as int <= max_attempts);
+        }
+        (total, attempts, failed)
+    }
+
+    #[inline]
+    #[verus_spec(
+        with -> published: Ghost<Seq<Dequeued<H>>>,
+            receipts: Ghost<Seq<MpOfferReceipt<QueueEntry<H>, TaggedSlot<QueueEntry<H>>>>>
+        requires old(self).ready(), old(self).handles.budget() >= 2 * old(self).shuffle@.len(),
+            forall|hash: u64| #[trigger] mix.requires((hash,)),
+        ensures final(self).ready(),
+            final(self).handles.session() == old(self).handles.session(),
+            final(self).shuffle@.len() == 0,
+            final(self).pending == old(self).pending,
+            published@.to_multiset() =~= old(self).shuffle@.to_multiset(),
+            receipts@.len() == published@.len(),
+            forall|i: int| 0 <= i < published@.len() ==>
+                #[trigger] final(self).handles.session().published_offer(&receipts@[i], published@[i].payload()),
+        opens_invariants any
+    )]
+    #[allow(
+        clippy::unused_unit,
+        reason = "native execution erases the flush trace"
+    )]
+    pub(super) fn finish(&mut self, mix: impl Fn(u64) -> u64) {
+        proof_with! { => (Ghost(trace), Ghost(offers)) }
+        let () = flush_dequeued(&mut self.handles, &mut self.shuffle, &mut self.seed, mix);
+        proof_with! { |= (Ghost(trace), Ghost(offers)) }
+        ()
     }
 }
 

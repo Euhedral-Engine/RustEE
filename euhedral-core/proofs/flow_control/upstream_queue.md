@@ -64,6 +64,17 @@ unwind guard uses the same checked return operation.
 
 Native service callbacks must preserve the acquired claim, leave worker queue
 custody unchanged on normal return, and report at most their assigned demand.
-The outer loop uses the checked cycle result to conserve demand. Its proof is
-conditional on the cycle contract and representable counts. The interceptor's
-exclusion protocol and the finite publication budget are separate obligations.
+The verified loop routes a pending entry before serving pull demand, then uses
+the actual checked cycle to conserve demand. A successful acquisition spends
+a positive budget and resets the miss count. Misses are bounded between
+successes. Completed entries and empty-triggered flushes can retry without
+consuming demand, but add no acquisition attempts. A flush spends credits
+only on entries already held or returned by an acquisition attempt. The proof
+requires enough initial credits for these publications and representable
+attempt and productivity counts. These are arithmetic premises of the proof.
+
+The worker samples native diagnostics after the loop and before its checked
+final flush. The loop's postcondition supplies the flush budget. Native
+callbacks must discharge the exact acquired claim on release and preserve its
+identity while servicing it. The interceptor's exclusion protocol is a
+separate obligation.

@@ -1,10 +1,9 @@
 pub use super::claim::{Claim, ClaimKey};
 use super::identity::IdentityAllocator;
 use super::upstream_handoff::{
-    AcquiredEntry, Dequeued, Observation, QueueEntry, ServiceCustody, ServiceHooks,
-    UpstreamHandoff, flush_dequeued,
+    AcquiredEntry, Dequeued, Observation, QueueEntry, ServiceCustody, ServiceHooks, UpstreamHandoff,
 };
-use super::upstream_schedule::{ServiceCycle, pull_bucket, pull_outcome, run_service};
+use super::upstream_schedule::{pull_bucket, pull_outcome};
 use super::vertex::UpstreamInterceptor;
 use crate::frames::FrameBox;
 use crate::utils::{ACQUIRE_CONTENTION_SCALE, AverageFlow, FlowContext};
@@ -264,19 +263,6 @@ pub enum PullBucketDivisionMode {
 pub struct UpstreamQueue {
     cpu: Option<usize>,
     custody: ServiceCustody<FastHandle>,
-    /// A handle whose last pull stopped at a frame that has to be routed, or found nothing. It is
-    /// kept out of the queue and serviced first by the next request. A stopped frame then does not
-    /// wait behind every other handle. And a pull and the request after it, each of which services
-    /// one handle when the demand is a single bucket, service the same one: if each took the next
-    /// handle of the rotation, an even number of handles would be split in two, one half only ever
-    /// requested and the other half only ever pulled.
-    ///
-    /// Java's queue leaves the handle in the queue and keeps only a hint to it; this queue owns its
-    /// entries, so the entry itself is moved out and back. The two services are the same: a handle
-    /// that found nothing is released when a pull comes before the request (at the start of that
-    /// pull, to the back of the queue), so the request goes to the queue's front as in Java. What
-    /// still differs is only when the entry rejoins the queue (Java's never left), which changes the
-    /// order handles return in, not which handles are serviced.
     upstream_count: Arc<PaddedAtomicLong>,
     cached_up_count: u64,
     pull_bucket_target: NonZeroU64,
@@ -586,56 +572,20 @@ impl UpstreamQueue {
             return 0;
         }
 
-        if pull.is_some()
-            && !self.custody.pending_stopped
-            && let Some(entry) = self.custody.pending.take()
-        {
-            if entry.handle().is_complete() {
-                self.observe_removal(&entry);
-            } else {
-                self.offer(entry);
-            }
-        }
-
         let bucket = self.pull_buckets(demand);
-        let ((queue, _, attempts, failed), total) = run_service(
-            (self, pull, 0, 0),
-            demand,
-            |state| state.0.cached_up_count,
-            |(queue, mut pull, mut attempts, mut failed), limit| {
-                let outcome =
-                    queue.service_cycle(&mut pull, &mut attempts, &mut failed, bucket, limit);
-                ((queue, pull, attempts, failed), outcome)
-            },
-        );
-        queue.record_acquisition_cycle(attempts, failed);
-        queue.flush_shuffle();
-        total
-    }
-
-    #[inline]
-    fn service_cycle<C, S>(
-        &mut self,
-        pull: &mut Option<Pull<'_, C, S>>,
-        attempts: &mut u64,
-        failed: &mut u64,
-        bucket: u64,
-        limit: u64,
-    ) -> ServiceCycle
-    where
-        C: FnMut(FrameBox),
-        S: FnMut(&FrameBox) -> bool,
-    {
+        let mut pull = pull;
         let pulling = pull.is_some();
-        self.custody.service_cycle(
-            &mut NativeService { pull },
-            attempts,
-            failed,
+        let (total, attempts, failed) = self.custody.run(
+            &mut NativeService { pull: &mut pull },
+            demand,
             bucket,
-            limit,
+            self.cached_up_count,
             pulling,
             hasher_api::mix,
-        )
+        );
+        self.record_acquisition_cycle(attempts, failed);
+        self.custody.finish(hasher_api::mix);
+        total
     }
 
     #[inline]
@@ -661,12 +611,7 @@ impl UpstreamQueue {
 
     #[inline]
     fn flush_shuffle(&mut self) {
-        flush_dequeued(
-            &mut self.custody.handles,
-            &mut self.custody.shuffle,
-            &mut self.custody.seed,
-            hasher_api::mix,
-        );
+        self.custody.finish(hasher_api::mix);
     }
 
     #[inline]

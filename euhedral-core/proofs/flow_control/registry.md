@@ -16,7 +16,9 @@
   Registry queue construction derives a peer observer and a disjoint credit
   share for registry offers. Each share retains the same session identity.
   The registry reserve is the lesser of the requested credits and total
-  credits. Callers must prove enough credits for planned offers, including
+  credits. Both constructor contracts expose the initial credit formula from
+  the lower queue, including its rounded chunk size. Callers must prove enough
+  credits for planned offers, including
   two credits per seeded or broadcast entry.
 - The roster owns the worker vector and an erased map of publication
   witnesses. Construction starts with an empty matching map. Verified append

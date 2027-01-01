@@ -1,7 +1,8 @@
 // verus: proven
+use euhedral_data_structures::queues::queue_utils::rounded_slots;
 use euhedral_data_structures::queues::{
-    Consumer, MpConsumerHead, MpCycleBudget, MpCycleObserver, MpLiveSession, Multi, Producer,
-    Single, TaggedSlot,
+    Consumer, MP_TICKET_PERIOD, MpConsumerHead, MpCycleBudget, MpCycleObserver, MpLiveSession,
+    Multi, Producer, Single, TaggedSlot,
 };
 use euhedral_weak_memory::thread_view::ViewSeen;
 use vstd::invariant::OpenInvariantCredit;
@@ -24,6 +25,12 @@ pub(in crate::flow_control) type WorkerOffer<E> = (
 );
 
 verus! {
+
+/// Starting credits for a growing MPSC queue, before any producer splits its share.
+pub(in crate::flow_control) open spec fn initial_queue_budget(chunk_size: usize) -> nat {
+    let slots = rounded_slots(if chunk_size < 2 { 2 } else { chunk_size as u64 });
+    (MP_TICKET_PERIOD - 1 - 2 * (slots as int - 1)) as nat
+}
 
 pub(in crate::flow_control) open spec fn can_publish<E>(producer: &Producer<E, Multi>, access: WorkerOffer<E>) -> bool {
     &&& access.0.matches_producer(producer)
