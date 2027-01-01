@@ -474,6 +474,14 @@ class RootAudit(unittest.TestCase):
 
 
 class ProductionCore(unittest.TestCase):
+    COMPOUND_CLIENTS = {
+        "src/ingest/verus/array.rs": "ingest_array",
+        "src/ingest/verus/dead_letter.rs": "ingest_dead_letter",
+        "src/ingest/verus/queue.rs": "ingest_queue",
+        "src/ingest/verus/single_use.rs": "ingest_single_use",
+        "src/ingest/pipeline_runner/verus/chain.rs": "pipeline_chain",
+    }
+
     def setUp(self):
         self.root = pathlib.Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.core = self.root / "euhedral-core"
@@ -491,11 +499,12 @@ class ProductionCore(unittest.TestCase):
 
         self.mounts = {}
         self.declarations = {}
-        paths = {name: path for path, name in vir_trust.CORE_MODULES.items()}
-        for relative, module in vir_trust.CORE_MODULES.items():
+        modules = vir_trust.CORE_MODULES | self.COMPOUND_CLIENTS
+        paths = {name: path for path, name in modules.items()}
+        for relative, module in modules.items():
             source = self.core / relative
             source.parent.mkdir(parents=True, exist_ok=True)
-            source.write_text("fn f() {}")
+            source.write_text("proof fn f() {}" if relative in self.COMPOUND_CLIENTS else "fn f() {}")
             parent, _, name = module.rpartition("::")
             host = self.core / paths[parent] if parent else self.lib
             mount = source.relative_to(host.parent).as_posix() if parent else "../" + relative.removeprefix("src/")
@@ -514,13 +523,16 @@ class ProductionCore(unittest.TestCase):
 
     def core_records(self):
         crate = "euhedral_core"
-        for path, alias in self.mounts.values():
+        for relative, (path, alias) in self.mounts.items():
             module = f"{crate}::t%verus::t%{alias}"
-            yield function(module + "::f", module, span="1:1: 1:10 (#0)").replace(
-                "c/src/m.rs", "euhedral-core/src/verus/" + path
-            )
+            if relative in self.COMPOUND_CLIENTS:
+                record = function(module + "::f", module, mode="Proof", span="1:1: 1:16 (#0)",
+                                  body=block("1:14: 1:16 (#0)"))
+            else:
+                record = function(module + "::f", module, span="1:1: 1:10 (#0)")
+            yield record.replace("c/src/m.rs", "euhedral-core/src/verus/" + path)
 
-    def test_each_frame_and_generics_root_and_body_is_required(self):
+    def test_each_core_root_and_body_is_required(self):
         files, sourced = vir_trust.read_proven(self.root)
         crate = "euhedral_core"
         module = crate + "::t%verus::t%slot"
@@ -533,6 +545,11 @@ class ProductionCore(unittest.TestCase):
                 self.assertTrue(any(path in problem for problem in vir_trust.check(
                     {crate: incomplete}, files, {crate}, sourced,
                 )))
+                if path in self.COMPOUND_CLIENTS:
+                    changed = records[index].replace(":mode Proof", ":mode Exec")
+                    self.assertNotEqual(records[index], changed)
+                    problems = vir_trust.check({crate: incomplete + changed}, files, {crate}, sourced)
+                    self.assertTrue(any(path in problem for problem in problems), problems)
                 host, declaration = self.declarations[path]
                 original = host.read_text()
                 for replacement in ("", declaration.replace("mod ", "mod redirected_")):
@@ -552,10 +569,24 @@ class ProductionCore(unittest.TestCase):
             vir_trust.read_proven(self.root)
 
     def test_frame_and_ingest_coverage_cannot_replace_generics(self):
-        listed = ["src/ingest/slot.rs", *vir_trust.FRAME_MODULES, *vir_trust.FRAME_CLIENTS]
+        listed = ["src/ingest/slot.rs", *(path for path in self.mounts if not path.startswith("src/generics/"))]
         (self.core / "verus-files.toml").write_text("proven = " + repr(listed))
         with self.assertRaisesRegex(ValueError, "src/generics/base/execution.rs"):
             vir_trust.read_proven(self.root)
+
+    def test_a_compound_client_requires_a_proof_body_in_its_own_module(self):
+        path = "src/ingest/verus/queue.rs"
+        (self.core / path).write_text("spec fn f() -> bool { true }")
+        files, sourced = vir_trust.read_proven(self.root)
+        crate = "euhedral_core"
+        module = crate + "::t%verus::t%slot"
+        log = function(module + "::f", module, span="1:1: 1:10 (#0)").replace("c/src/m.rs", self.mounted)
+        other = "".join(record for name, record in zip(self.mounts, self.core_records()) if name != path)
+        owner = crate + "::t%verus::t%ingest_queue"
+        spec = function(owner + "::f", owner, mode="Spec", span="1:1: 1:29 (#0)",
+                        body=block("1:21: 1:29 (#0)")).replace("c/src/m.rs", "euhedral-core/" + path)
+        problems = vir_trust.check({crate: log + spec + other}, files, {crate}, sourced)
+        self.assertTrue(any(path in problem and "no Exec or Proof" in problem for problem in problems), problems)
 
     def test_only_the_batch_cursor_can_supply_a_nested_production_body(self):
         batch = vir_trust.FRAME_BATCH

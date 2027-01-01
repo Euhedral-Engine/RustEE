@@ -4,11 +4,34 @@ use super::rules::{
     method_sha, required_effects, unconditional_item_start, unconditional_private_module,
     unique_item_body,
 };
-use super::tokens::tokens;
+use super::tokens::{Token, tokens};
 use super::workspace::Source;
 
 const SLOT: &str = "euhedral-core/src/generics/downstream_slot.rs";
 const QUEUE: &str = "euhedral-core/src/ingest/queue.rs";
+
+const OFFER: &str = "euhedral-core/src/ingest/verus/queue.rs";
+
+pub(super) fn allows_offer_prophecy(path: &str, body: &[Token], start: usize) -> bool {
+    if path != OFFER {
+        return false;
+    }
+    let head = tokens("verus! {");
+    let Some(root) = unconditional_item_start(body, &head) else {
+        return false;
+    };
+    let Some(items) = unique_item_body(body, "verus! {") else {
+        return false;
+    };
+    let declaration = tokens(
+        "#[verifier::prophetic]
+        pub(super) open spec fn offered<T: CompactPointer>(
+            before_offer: impl FnOnce(), count: &ClosableCount, writer: &Writer<T>,
+            destination: Destination, frame: T, result: Result<(), T>, attempt: Attempt<T>,
+        ) -> bool {",
+    );
+    unconditional_item_start(items, &declaration).is_some_and(|at| start == root + head.len() + at)
+}
 
 type Dispatch = (&'static str, &'static [(&'static str, &'static str)]);
 
@@ -247,6 +270,7 @@ pub(super) fn problems(sources: &[Source]) -> Vec<String> {
         }
     }
     for declaration in [
+        "use crate::frames::FrameBox;",
         "use signal::DrainSignal;",
         "use transfer::{Destination, deliver, finish_if_empty, publish_counted};",
         "type FrameProducer = transfer::Writer<FrameBox>;",
@@ -292,6 +316,7 @@ fn queue_adapters_keep_the_checked_arguments_and_cleanup() {
             "published_after_close: DrainSignal,",
         ),
         ("mod transfer;", "#[cfg(test)] mod transfer;"),
+        ("use crate::frames::FrameBox;", "use other::FrameBox;"),
         ("transfer::Writer<FrameBox>", "OtherWriter"),
         ("Destination::Seed(seed)", "Destination::Random"),
         ("partition >= self.partitions()", "false"),
@@ -373,5 +398,36 @@ fn signal_history_resources_are_confined_to_signal_proofs() {
                 "{path}: {name}"
             );
         }
+    }
+}
+
+#[test]
+fn only_the_counted_offer_witness_can_observe_future_budgets() {
+    let text = super::workspace::read_source(&super::workspace::workspace().join(OFFER));
+    let rejected = |path: &str, text: &str| {
+        super::rules::proven_problems(path, &tokens(text), true, true, None)
+            .iter()
+            .any(|(_, issue)| issue.contains("prophetic"))
+    };
+    assert!(!rejected(OFFER, &text));
+    assert!(rejected(QUEUE, &text));
+    for (before, after) in [
+        ("spec fn offered", "spec fn alternate"),
+        ("attempt: Attempt<T>", "attempt: Ghost<T>"),
+        ("verus! {", "#[cfg(test)] verus! {"),
+        ("before_offer: impl FnOnce()", "before_offer: impl Fn()"),
+        (
+            "#[verifier::prophetic]",
+            "#[cfg(test)] #[verifier::prophetic]",
+        ),
+        (
+            "pub(super) proof fn settlement",
+            "#[verifier::prophetic] pub(super) proof fn settlement",
+        ),
+    ] {
+        assert!(
+            rejected(OFFER, &text.replacen(before, after, 1)),
+            "{before}"
+        );
     }
 }

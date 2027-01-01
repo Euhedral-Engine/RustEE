@@ -83,7 +83,14 @@ GENERIC_MODULES = {
     "src/generics/verus/executor.rs": "generic_executor_client",
     "src/generics/verus/interfaces.rs": "generic_interfaces_client",
 }
-CORE_MODULES = FRAME_MODULES | FRAME_CLIENTS | GENERIC_MODULES
+INGEST_PROOFS = {
+    "src/ingest/verus/array.rs": "ingest_array",
+    "src/ingest/verus/dead_letter.rs": "ingest_dead_letter",
+    "src/ingest/verus/queue.rs": "ingest_queue",
+    "src/ingest/verus/single_use.rs": "ingest_single_use",
+    "src/ingest/pipeline_runner/verus/chain.rs": "pipeline_chain",
+}
+CORE_MODULES = FRAME_MODULES | FRAME_CLIENTS | GENERIC_MODULES | INGEST_PROOFS
 PATTERNS = (
     "external_body",
     "fn_specification",
@@ -735,7 +742,7 @@ def read_proven(root, *, only=None):
                 kind = "core proof input" if member == CORE else f"proof client beneath {PROOF_CLIENTS}"
                 raise ValueError(f"{member}/{relative}: expected a regular {kind}")
             texts[relative] = source.read_text()
-        if member == CORE and not any(path.startswith("src/ingest/") for path in production):
+        if member == CORE and not any(path.startswith("src/ingest/") and "/verus/" not in path for path in production):
             raise ValueError(f"{CORE}: no proven production ingest sources")
         rules = {}
         modules = modules_of(crate, texts, inherited_rules=rules)
