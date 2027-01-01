@@ -86,6 +86,11 @@ def terminator(tokens, ends, at, stop):
 
 def inactive_end(tokens, ends, at, stop):
     """Limit an inactive item, statement or list element to its own group or separator."""
+    if tokens[at] in ("impl", "trait", "struct") or tokens[at:at + 2] in (
+        ["pub", "trait"], ["pub", "struct"],
+    ):
+        end = terminator(tokens, ends, at, stop)
+        return ends.get(end, end) + 1
     while at < stop:
         # Generic and closure parameters can end outside a delimiter group.
         if tokens[at] in (",", ";", ">", "|"):

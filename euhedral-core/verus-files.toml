@@ -2,6 +2,8 @@
 # the workspace trust check. Set VERUS_FILES_UPDATE=1 when running it to rewrite this file.
 # A proven file is checked by Verus; a trusted file is reviewed by hand, pinned here by its SHA-256.
 proven = [
+    "src/flow_control/hot_receiver.rs",
+    "src/flow_control/mod.rs",
     "src/frames/base/batch.rs",
     "src/frames/base/header_flags.rs",
     "src/frames/base/header_values.rs",
@@ -76,9 +78,10 @@ proven = [
 ]
 
 [trusted]
+"src/flow_control/routing_policy.rs" = "a92c8d09dafb28e156c32b2e21e9a2a6d4397503c29b58480994d827a96c99a6"
 "src/frames/base/box_owner.rs" = "b0bf0f0bac42198b396feb64d0e69314da4988e156bf64ed8144f108959bdfa1"
 "src/ingest/access.rs" = "edb3bf40b7857a71248ba533827f8bc6e3c59f2516e57612458e1cdeeae98dc1"
-"src/lib.rs" = "1b54e272f29d149255eed966c44544200656e6d047826464ed3d5ea4fcbe688d"
+"src/lib.rs" = "239772237fb902aa529528043c7e2605ab287322537a45056108a8e5995c10b6"
 "src/utils/flow_recorder/arithmetic.rs" = "f37c87a5c5672d93119df5aa5f082ea084d73321267656bddbc15d5a75d5ce75"
 "src/utils/flow_recorder/weight_error.rs" = "7399c0a05b90c9f27e95861c54e6c34ae404f12dfd5773aab9527011d5769802"
 "src/utils/interval.rs" = "1a7c357d468b9a503b2948a948d8287d89020fb38b791b6f290c145e73022e25"
@@ -87,4 +90,4 @@ proven = [
 "src/utils/verus/calibration.rs" = "eb526071d13d395f68099a8f7c26e63c4d846348a6e78a38a8b313f74079cdc8"
 "src/utils/verus/clock.rs" = "188ffdf4572edd5e89e30007876bb7309b3a233821f544004cc008c099d04843"
 "src/utils/verus/spin_wait.rs" = "89fd9a56fa872397c977756dc7688bb6078fc7a614ac9e62f16aafb625255d8a"
-"src/verus/mod.rs" = "b143ceac69c34b871f2902ce126fb875d12d9770161d63e1cb714652cd9b3dde"
+"src/verus/mod.rs" = "c4b5011d8f05b5b7d79c1edb39c40c49cfd94b93d294a5b94c280ef701004f0d"

@@ -1,3 +1,4 @@
+// verus: proven
 #[cfg(not(verus_keep_ghost))]
 use crate::frames::FrameBox;
 #[cfg(not(verus_keep_ghost))]

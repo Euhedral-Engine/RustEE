@@ -1,3 +1,4 @@
+// verus: proven
 //! How frames and demand move through a lattice.
 //!
 //! - [`RoutingPolicy`]: how far a frame may travel from where it was made.

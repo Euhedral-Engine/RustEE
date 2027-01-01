@@ -121,7 +121,13 @@ RECORDER_ADAPTERS = {
     "euhedral_core::verus::flow_recorder::arithmetic": "euhedral-core/src/utils/flow_recorder/arithmetic.rs",
     "euhedral_core::verus::flow_recorder::weight_error": "euhedral-core/src/utils/flow_recorder/weight_error.rs",
 }
-CORE_MODULES = FRAME_MODULES | FRAME_CLIENTS | GENERIC_MODULES | INGEST_PROOFS | UTILITY_MODULES
+FLOW_MODULES = {
+    "src/flow_control/hot_receiver.rs": "flow_control::hot_receiver",
+    "src/flow_control/mod.rs": "flow_control",
+}
+ROUTING_POLICY = "src/flow_control/routing_policy.rs"
+ROUTING_POLICY_MODULE = "euhedral_core::flow_control::routing_policy"
+CORE_MODULES = FLOW_MODULES | FRAME_MODULES | FRAME_CLIENTS | GENERIC_MODULES | INGEST_PROOFS | UTILITY_MODULES
 PATTERNS = (
     "external_body",
     "fn_specification",
@@ -203,6 +209,19 @@ CORE_ENUM_RESOLUTIONS = {
         "1a77f8f723b1d8735160ec0a1f9743b379417f39d703515047c1b2aa14d772c2",
         "89c965682bd10252ea1b63332f8e1715c75c55272a0512d0f8dae0073ed8efc7",
         "b5167d403fd51130dbf996e0a218e66ebfe168cfbee009441ce1920c6ac0e223",
+    ),
+    "euhedral_core::flow_control::hot_receiver::split_response": (
+        "c509196f18521ed8df880a047befa14825a99ad12f5198b87fa58b807886dda9",
+        "255a07578f251b3583f0e02188d49cab1d7976be1ef49509d5c0f9f3c8bd14f5",
+    ),
+    "euhedral_core::flow_control::hot_receiver::push_with": (
+        "26d519d2bd9fc395b1def487fc5e3897c5a05d329d2693638f76b6088e694e0b",
+        "6b46340fd3e56898631653a1d52a3c86d9486e7c0023d1e84d9539abb27f1c68",
+        "6ce7fb2d27808d9d90c79bb061d83907550eca66137b056c4a488aa9421e8ce1",
+    ),
+    "euhedral_core::verus::spin_wait::retry": (
+        "8dd65f91f9a813ef1744e8c66ce667871017f2b5c784e80d9b7e10c2198074a8",
+        "27569d1185c7dcc6350c73cc6d8e7a142554256ac9b3020a6530030f8252496d",
     ),
 }
 
@@ -790,7 +809,7 @@ def read_proven(root, *, only=None):
                 if relative in CORE_MODULES:
                     production[relative] = CORE_MODULES[relative]
                 elif not relative.startswith(("src/ingest/", INGEST_CLIENTS)):
-                    raise ValueError(f"{member}/{relative}: expected an ingest, frame, generics or utility proof input")
+                    raise ValueError(f"{member}/{relative}: expected an explicitly inventoried core proof input")
                 elif relative.startswith("src/ingest/") and "/verus/" not in relative:
                     production[relative] = pathlib.PurePosixPath(relative).stem
             elif not relative.startswith(PROOF_CLIENTS):
@@ -807,12 +826,20 @@ def read_proven(root, *, only=None):
         rules = {}
         modules = modules_of(crate, texts, inherited_rules=rules)
         sourced[crate] = set(modules.values())
+        if member == CORE and ROUTING_POLICY in modules:
+            pins = tomllib.loads((member_dir / FILE_LIST).read_text()).get("trusted", {})
+            policy = member_dir / ROUTING_POLICY
+            if (modules[ROUTING_POLICY] != ROUTING_POLICY_MODULE
+                    or not texts[ROUTING_POLICY].startswith("// verus: trusted\n")
+                    or sha256(policy.read_bytes()).hexdigest() != pins.get(ROUTING_POLICY)):
+                raise ValueError(f"{CORE}/{ROUTING_POLICY}: routing policy trust pin or module differs")
         externs = crate_externs(texts.get("src/lib.rs", texts.get("src/main.rs", "")))
         for relative in proven:
             if relative not in modules:
                 raise ValueError(f"{member}/{relative}: proven, but no module in the proof build declares this file")
             if relative in production:
-                expected = f"{crate}::verus::{production[relative]}"
+                prefix = crate if relative in FLOW_MODULES else f"{crate}::verus"
+                expected = f"{prefix}::{production[relative]}"
                 if modules[relative] != expected:
                     raise ValueError(f"{member}/{relative}: expected production module {expected}")
             found.setdefault(crate, []).append(ProvenFile(
@@ -956,13 +983,17 @@ def derived_average_equality(record):
     owner, _, name = record.path.rpartition("::")
     if owner != record.owner or not re.fullmatch(r"default%extension_impl%impl&%[0-9]+%%%obeys_eq_spec", name):
         return False
+    return comparison_standard_source(record)
+
+
+def comparison_standard_source(record):
     # Direct Verus uses a crate-relative span. Cargo uses a registry or versioned vendor directory.
     source = pathlib.PurePosixPath(record.source)
     return (record.source == "std_specs/cmp.rs" or source.match(f"registry/src/*/{VSTD_CMP}")
             or source.match(f"vendor/{VSTD_CMP}"))
 
 
-def check_clients(files, records):
+def check_clients(files, records, sourced=()):
     """Require mounted clients to supply a body and keep all records inside their exact module."""
     clients = {file.module: file for file in files if file.requires_body}
     if not clients:
@@ -975,6 +1006,10 @@ def check_clients(files, records):
         if recorder_adapter(record) or derived_average_equality(record):
             continue
         source, path, owner_name = record.source, record.path, record.owner
+        if (owner_name == ROUTING_POLICY_MODULE and owner_name in sourced
+                and path.startswith(owner_name + "::")
+                and (source == f"{CORE}/{ROUTING_POLICY}" or comparison_standard_source(record))):
+            continue  # The source inventory checks this reviewed child module's trust pin.
         module, _, _ = path.rpartition("::")
         # An unknown descendant must still answer to its nearest mounted client.
         file = sources.get(source) or clients.get(nearest_module(module, clients))
@@ -1095,6 +1130,13 @@ def check_proven(crate_files, sourced, items, crate, functions, files, records, 
     grouped = defaultdict(list)
     invalid = set()
     projections = Counter()
+    receiver_projections = Counter()
+    receiver_module = "euhedral_core::flow_control::hot_receiver"
+    receiver_projection_names = {
+        "impl&%0::arrow_Retry_0",
+        "impl&%0::arrow_Cancel_0",
+        "impl&%0::arrow_Terminate_0",
+    }
     for record in records:
         module = record.owner
         parent = record.path.rpartition("::")[0]
@@ -1124,6 +1166,10 @@ def check_proven(crate_files, sourced, items, crate, functions, files, records, 
                 if projection:
                     projections[module, f"impl&%0::arrow_{projection[1]}"] += 1
             continue
+        if module == receiver_module and record.mode == "Spec" and not record.external:
+            local = within(record.path, module)
+            if local in receiver_projection_names:
+                receiver_projections[local] += 1
         grouped[file].append(record)
     for (module, pattern), names in sorted(by_item.items()):
         file = modules.get(nearest_module(module, boundaries))
@@ -1136,6 +1182,11 @@ def check_proven(crate_files, sourced, items, crate, functions, files, records, 
                 continue
             if pattern == "external_fn":
                 if item == "_" and module in file.objective_modules:
+                    continue
+                # Response's three tuple variants emit one shared, unspanned positional projection.
+                if (module == receiver_module and item == "impl&%0::arrow_0" and names[item] == 1
+                        and receiver_projections == Counter(receiver_projection_names)
+                        and f"{module}::{item}" not in functions):
                     continue
                 # Unspanned positional projections share a field index across generated variants.
                 if (projections[module, item] >= 2 and names[item] == 1
@@ -1194,7 +1245,7 @@ def check(logs, proven, crates=(), sourced=None):
             problems.append(f"{crate}: no Exec or Proof function body from a proven file in its VIR log")
         if not functions:
             problems.append(f"{crate}: the VIR log holds none of the crate's functions")
-        client_problems = check_clients(crate_files, records)
+        client_problems = check_clients(crate_files, records, sourced.get(crate, ()))
         if not functions or client_problems:
             problems.extend(client_problems)
             continue

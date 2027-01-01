@@ -322,7 +322,13 @@ pub(super) fn proven_problems(
                 && text(at + 1) == "("
                 && text(at + 2) == "verus_keep_ghost"
                 && text(at + 3) == ")";
-            if !keep_ghost && unit_test_mount != Some(token.line) {
+            if !keep_ghost
+                && unit_test_mount != Some(token.line)
+                && !at.checked_sub(2).is_some_and(|start| {
+                    super::flow_control::allows_native_item(path, tokens, start)
+                        || super::flow_control::allows_test_mount(path, tokens, start)
+                })
+            {
                 add(
                     at,
                     "build switch",
@@ -358,6 +364,9 @@ pub(super) fn proven_problems(
         } else if name == "verus_keep_ghost" {
             let keep_ghost = before(at, 1) == "(" && before(at, 2) == "cfg";
             if !keep_ghost
+                && !at.checked_sub(6).is_some_and(|start| {
+                    super::flow_control::allows_native_item(path, tokens, start)
+                })
                 && !at.checked_sub(4).is_some_and(|start| {
                     allows_waiter_loop(path, tokens, start)
                         || chunk_teardown_loop_start(path, tokens, start).is_some()
@@ -491,7 +500,10 @@ pub(super) fn proven_problems(
             && before(at, 1) == "["
             && text(at + 1) == "="
             && unit_test_mount.map(|line| line + 1) != Some(token.line)
-            && mounts.and_then(|m| m.proof_path_token) != Some(at))
+            && mounts.and_then(|m| m.proof_path_token) != Some(at)
+            && !at.checked_sub(9).is_some_and(|start| {
+                super::flow_control::allows_test_mount(path, tokens, start)
+            }))
             || (name.starts_with("include") && text(at + 1) == "!")
         {
             add(
@@ -4417,6 +4429,17 @@ fn allows_task_pool_prophecy(path: &str, tokens: &[Token], start: usize) -> bool
 }
 
 fn allows_utility_wait(path: &str, tokens: &[Token], start: usize) -> bool {
+    if path == "euhedral-core/src/utils/spin_wait.rs" {
+        let retry = super::tokens::tokens(
+            "#[verifier::exec_allows_no_decreases_clause] pub(crate) fn retry",
+        );
+        if token_prefix_eq(&tokens[start..], &retry)
+            && method_bounds(tokens, "retry", None)
+                .is_some_and(|(at, _, _)| at + 2 == start + retry.len())
+        {
+            return true;
+        }
+    }
     let method = match path {
         "euhedral-core/src/utils/spin_wait.rs" => "await_while",
         TASK_GATE => "enter",
