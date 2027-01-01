@@ -184,3 +184,31 @@ fn h2_tls_alpn_four_shapes_and_sibling_non_starvation() {
 }
 
 // ---------------------------------------------------------------------------
+
+#[cfg(feature = "tls")]
+#[test]
+fn h2_tls_early_response_flushes_with_goaway() {
+    for offload in [TlsOffloadMode::UserspaceOnly, TlsOffloadMode::Auto] {
+        let (ca, leaf, key) =
+            make_test_ca_and_leaf_cert([0x51; 32], [0x52; 32], b"EuhedralTestCA-H2");
+        let mut cfg = tcp_config(loopback_ephemeral());
+        cfg.tls = Some(make_tcp_tls_server_config(
+            ca.clone(),
+            leaf,
+            key,
+            vec![AlpnProtocol::Http2],
+            offload,
+        ));
+        let rig = ServerRig::start(cfg, TestService::new());
+        let stream = connect_tls(rig.tcp_addr(), make_rustls_client_config(ca, &[b"h2"])).unwrap();
+        let mut client = H2LoopbackClient::new(stream);
+        let sid = client.send_request(Method::Get, "/early-close", true);
+        let outcome = client.drain_read_only_until("response and GOAWAY", |c| {
+            c.goaway_seen && c.streams.get(&sid).is_some_and(|s| s.ended)
+        });
+        assert_eq!(outcome, super::h2_wire::H2DrainOutcome::Matched);
+        assert_eq!(client.streams[&sid].body, b"last");
+        assert!(!client.streams[&sid].reset);
+        rig.stop_now_and_verify();
+    }
+}

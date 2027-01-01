@@ -20,7 +20,7 @@
 pub mod frame;
 pub mod qpack;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::error::Error;
 use std::fmt;
 use std::net::{IpAddr, SocketAddr};
@@ -634,6 +634,9 @@ pub struct H3Conn {
     goaway_phase: H3GoAwayPhase,
     peer_goaway_id: Option<u64>,
     closed_error: Option<H3ErrorCode>,
+    // HTTP stream state can retire before QUIC acknowledges the response FIN.
+    unacked_responses: HashSet<StreamId>,
+    close_after_responses: bool,
 }
 
 impl H3Conn {
@@ -642,10 +645,16 @@ impl H3Conn {
         config.validate()?;
         let mut streams = Slab::new();
         let mut stream_map = HashMap::new();
+        let mut unacked_responses = HashSet::new();
         if let Some(limit) = config.max_tracked_streams {
             streams
                 .reserve(limit)
                 .map_err(|_| H3ConfigError::StreamCapacity(limit))?;
+            if role == H3Role::Server {
+                unacked_responses
+                    .try_reserve(limit)
+                    .map_err(|_| H3ConfigError::StreamCapacity(limit))?;
+            }
             // Leave room to recycle deleted buckets without growing a bounded index.
             stream_map
                 .try_reserve(
@@ -685,6 +694,8 @@ impl H3Conn {
             goaway_phase: H3GoAwayPhase::None,
             peer_goaway_id: None,
             closed_error: None,
+            unacked_responses,
+            close_after_responses: false,
             config,
         })
     }
@@ -1043,6 +1054,7 @@ impl H3Conn {
             .map(|s| (s.stream_id, s.recv_finished))
             .ok_or(H3SendError::StreamNotFound(stream_id))?;
         let varint = code.to_varint();
+        self.unacked_responses.remove(&id);
         let _ = quic.send_stream(id).reset(varint);
         let _ = quic.recv_stream(id).stop(varint);
         if !recv_finished {
@@ -1239,6 +1251,7 @@ impl H3Conn {
                 }
             }
             StreamEvent::Stopped { id, error_code } => {
+                self.unacked_responses.remove(&id);
                 if self.is_local_critical_stream(id) {
                     self.close_with_error(quic, now, H3ErrorCode::ClosedCriticalStream, events);
                     return;
@@ -1268,7 +1281,11 @@ impl H3Conn {
                     });
                 }
             }
-            StreamEvent::Finished { .. } | StreamEvent::Available { .. } => {
+            StreamEvent::Finished { id } => {
+                self.unacked_responses.remove(&id);
+                self.ensure_critical_streams(quic);
+            }
+            StreamEvent::Available { .. } => {
                 self.ensure_critical_streams(quic);
             }
         }
@@ -2082,7 +2099,9 @@ impl H3Conn {
             let flushed = flush_chain_to_quic(quic, id, &mut s.outbound);
             s.outbound_consumed = s.outbound_consumed.saturating_add(flushed as u64);
             if s.outbound.is_empty() && s.local_end_stream_queued && !s.local_finished {
-                let _ = quic.send_stream(id).finish();
+                if quic.send_stream(id).finish().is_ok() && self.role == H3Role::Server {
+                    self.unacked_responses.insert(id);
+                }
                 s.local_finished = true;
             }
             (s.local_finished, s.is_fully_closed())
@@ -2116,6 +2135,7 @@ impl H3Conn {
             .and_then(|&slot| self.streams.get(slot))
             .is_none_or(|s| s.recv_finished);
         let varint = code.to_varint();
+        self.unacked_responses.remove(&id);
         let _ = quic.send_stream(id).reset(varint);
         let _ = quic.recv_stream(id).stop(varint);
         if !recv_finished {
@@ -2739,6 +2759,29 @@ impl H3EndpointCore {
         Ok(())
     }
 
+    /// A server stop must keep UDP open for pending response acknowledgments.
+    pub(crate) fn draining_responses(&self) -> bool {
+        self.conns
+            .iter()
+            .flatten()
+            .any(|slot| slot.h3.close_after_responses && !slot.quic.is_closed())
+    }
+
+    /// Stop admission and keep driving QUIC through flow control and FIN acknowledgment.
+    pub(crate) fn close_after_responses(
+        &mut self,
+        handle: ConnectionHandle,
+        now: Instant,
+        events: &mut Vec<H3EndpointEvent>,
+        transmits: &mut Vec<H3Transmit>,
+    ) {
+        if let Some(slot) = self.conns.get_mut(handle.0).and_then(Option::as_mut) {
+            slot.h3.close_after_responses = true;
+            slot.h3.finalize_graceful_shutdown(&mut slot.quic);
+        }
+        self.drive_connection(handle, now, 1, events, transmits);
+    }
+
     /// Explicitly closes a QUIC connection with an HTTP/3 error code and drives its drain.
     #[allow(clippy::too_many_arguments)]
     pub fn close_connection(
@@ -2818,6 +2861,23 @@ impl H3EndpointCore {
                 }
                 QuinnEvent::DatagramReceived | QuinnEvent::DatagramsUnblocked => {}
             }
+        }
+
+        if let Some(slot) = self.conns.get_mut(handle.0).and_then(Option::as_mut)
+            && slot.h3.close_after_responses
+            && slot.h3.unacked_responses.is_empty()
+            && !slot
+                .h3
+                .streams
+                .iter()
+                .any(|(_, s)| s.local_end_stream_queued && !s.local_finished)
+        {
+            slot.h3.close_after_responses = false;
+            slot.quic.close(
+                now,
+                H3ErrorCode::NoError.to_varint(),
+                Bytes::from_static(b"closed-by-service"),
+            );
         }
 
         // Re-pump endpoint events in case HTTP/3 actions closed the connection or generated CIDs.

@@ -508,3 +508,94 @@ fn h3_connection_close_delivers_stream_aborted_to_service() {
     drop(client);
     rig.stop_now_and_verify();
 }
+
+#[cfg(feature = "http2")]
+#[test]
+fn h2c_close_flushes_a_completed_response_across_window_updates() {
+    for explicit_command in [false, true] {
+        let service = TestService::new();
+        let detached_rx = service.set_detached_gate();
+        let rig = ServerRig::start(h2c_cap_two_config(), service);
+        let mut client = connect_h2c(&rig);
+        let sid = client.send_request(Method::Get, "/gated-detached", true);
+        let mut responder = recv_patience(&detached_rx, "h2 responder");
+        let head = ResponseHead::new(200);
+        let body = vec![7u8; 70_000];
+        responder
+            .respond(
+                if explicit_command {
+                    head
+                } else {
+                    head.with_connection_close()
+                },
+                PieceChain::single(Piece::from(body.clone())),
+            )
+            .unwrap();
+        if explicit_command {
+            responder.close_connection().unwrap();
+        }
+        // Consume the initial stream window without sending credit. One update releases the tail.
+        assert_eq!(
+            client.drain_read_only_until("initial window", |c| c
+                .streams
+                .get(&sid)
+                .is_some_and(|s| s.body.len() == 65_535)),
+            H2DrainOutcome::Matched
+        );
+        client.flush_out();
+        assert_eq!(
+            client.drain_read_only_until("end of response and GOAWAY", |c| c.goaway_seen
+                && c.streams[&sid].ended),
+            H2DrainOutcome::Matched
+        );
+        assert!(!client.streams[&sid].reset);
+        assert_eq!(client.streams[&sid].body, body);
+        read_until_peer_closed(&mut client.stream);
+        rig.stop_now_and_verify();
+    }
+}
+
+#[cfg(feature = "http3")]
+#[test]
+fn h3_close_delivers_complete_responses_before_quic_shutdown() {
+    let (ca, leaf, key) =
+        make_test_ca_and_leaf_cert([0x61; 32], [0x62; 32], b"EuhedralTestCA-Close");
+    let quic_tls = make_quic_tls_server_config(ca.clone(), leaf, key);
+    let service = TestService::new();
+    let rig = ServerRig::start(udp_config(loopback_ephemeral(), quic_tls), service.clone());
+    for target in ["/early-close", "/head-close", "/command-close"] {
+        let mut client = H3LoopbackClient::connect(rig.udp_addr(), ca.clone());
+        let (sid, body) = if target == "/early-close" {
+            (
+                client.send_request(Method::Get, target, true),
+                b"last".to_vec(),
+            )
+        } else {
+            let detached_rx = service.set_detached_gate();
+            let sid = client.send_request(Method::Get, "/gated-detached", true);
+            let mut responder = recv_patience(&detached_rx, "h3 responder");
+            let body = vec![9u8; 256 * 1024];
+            let head = ResponseHead::new(200);
+            responder
+                .respond(
+                    if target == "/head-close" {
+                        head.with_connection_close()
+                    } else {
+                        head
+                    },
+                    PieceChain::single(Piece::from(body.clone())),
+                )
+                .unwrap();
+            if target == "/command-close" {
+                responder.close_connection().unwrap();
+            }
+            (sid, body)
+        };
+        client.drive_until("QUIC close after response", |c| c.conn_lost);
+        let response = &client.streams[&sid];
+        assert!(response.ended && !response.reset);
+        assert_eq!(response.body.len(), body.len());
+        assert_eq!(response.body, body);
+    }
+    rig.stop_now_and_verify();
+}

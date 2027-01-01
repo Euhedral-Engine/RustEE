@@ -153,6 +153,35 @@ fn cleanup_h1_stream(conn: &mut TcpConn, gen_id: u32, force_cancel: bool) {
 }
 
 impl TcpConn {
+    /// A concluded slot can still be waiting for earlier replies. Keep its stream alive
+    /// until the sequencer reaches it. An unanswered slot closes without a response.
+    pub(super) fn close_h1_pipeline_at(&mut self, gen_id: u32) -> bool {
+        if self.h1_barrier_gen == Some(gen_id) {
+            return false;
+        }
+        let Some(stream) = self.streams.get_mut(&gen_id) else {
+            return false;
+        };
+        stream.h1_keep_alive = false;
+        let slot = stream.h1_slot.take();
+        self.stop_h1_pipeline_input();
+        if let Some(slot) = slot {
+            slot.complete(H1SequencedOut::AbortConnection {
+                gen_id: Some(gen_id),
+            });
+        }
+        true
+    }
+
+    fn stop_h1_pipeline_input(&mut self) {
+        // A unary responder only runs after its entire request arrives. Any partial
+        // body belongs to a later slot and must not turn peer EOF into an abort.
+        if let Some(later) = self.h1_reading_body_gen.take() {
+            cleanup_h1_stream(self, later, true);
+        }
+        self.stop_h1_intake();
+    }
+
     fn h1_input_finished(&self) -> bool {
         self.h1_pipeline_stopped && self.h1_reading_body_gen.is_none()
     }
@@ -347,7 +376,8 @@ impl<H: HttpService> TcpConnSource<H> {
                         body,
                     } => {
                         self.maybe_inject_alt_svc(state, &mut resp_head);
-                        let force_close = !end_stream || !keep_alive || upgrade;
+                        let force_close =
+                            !end_stream || !keep_alive || upgrade || resp_head.close_connection;
                         if let Some(conn) = state.conn.as_mut() {
                             if force_close {
                                 conn.h1_pipeline_stopped = true;
@@ -783,6 +813,8 @@ impl<H: HttpService> TcpConnSource<H> {
             request_ended: end_stream,
             response_head_sent: false,
             response_done: false,
+            #[cfg(feature = "http2")]
+            close_after_response: false,
             h1_is_head: is_head,
             h1_version: version,
             h1_keep_alive: keep_alive,
@@ -905,6 +937,8 @@ impl<H: HttpService> TcpConnSource<H> {
             request_ended: end_stream,
             response_head_sent: false,
             response_done: false,
+            #[cfg(feature = "http2")]
+            close_after_response: false,
             h1_is_head: is_head,
             h1_version: version,
             h1_keep_alive: keep_alive,
@@ -998,6 +1032,11 @@ impl<H: HttpService> TcpConnSource<H> {
                         && conn.rx_leftover.is_empty()
                         && conn.h1_deferred_barrier.is_none()));
 
+            let close_requested = conn.h1_pipeline_stopped
+                && out
+                    .gen_id()
+                    .and_then(|id| conn.streams.get(&id))
+                    .is_some_and(|s| !s.h1_keep_alive);
             match out {
                 H1SequencedOut::Response {
                     gen_id,
@@ -1009,8 +1048,10 @@ impl<H: HttpService> TcpConnSource<H> {
                     keep_alive,
                     force_close,
                 } => {
-                    let close_now =
-                        force_close || !keep_alive || ((stopping || conn.peer_eof) && is_last);
+                    let close_now = close_requested
+                        || force_close
+                        || !keep_alive
+                        || ((stopping || conn.peer_eof) && is_last);
                     if let Some(h1) = conn.proto.h1_mut() {
                         for interim in &interim_heads {
                             let _ = h1.encode_pipelined_response(
@@ -1050,7 +1091,8 @@ impl<H: HttpService> TcpConnSource<H> {
                     request_version,
                     force_close,
                 } => {
-                    let close_now = force_close || ((stopping || conn.peer_eof) && is_last);
+                    let close_now =
+                        close_requested || force_close || ((stopping || conn.peer_eof) && is_last);
                     if let Some(h1) = conn.proto.h1_mut() {
                         let mut head =
                             ResponseHead::new(reply.status).with_version(Version::Http11);
@@ -1081,12 +1123,16 @@ impl<H: HttpService> TcpConnSource<H> {
                     conn.closing_after_tx = true;
                 }
             }
+            if conn.closing_after_tx {
+                self.finish_connection_close(state);
+                return;
+            }
         }
     }
 
     /// Drains concluded [`Sequencer`] outputs and resumes any deferred barrier or paused
     /// `rx_leftover` parsing. Only called outside `pump_h1_rx`.
-    fn drain_h1_sequencer_and_resume(&self, state: &mut TcpConnState<H>) {
+    pub(super) fn drain_h1_sequencer_and_resume(&self, state: &mut TcpConnState<H>) {
         self.drain_h1_sequencer_only(state, false);
 
         let max_pipelined = state.config.max_h1_pipelined_requests;
@@ -1494,7 +1540,6 @@ impl<H: HttpService> TcpConnSource<H> {
         gen_id: u32,
         cmd: OutboundCmd,
     ) {
-        let mut completed_slot = false;
         match cmd {
             OutboundCmd::Respond {
                 mut head,
@@ -1518,6 +1563,8 @@ impl<H: HttpService> TcpConnSource<H> {
                     stream.response_done = true;
                     let interim_heads = take(&mut stream.h1_interim_heads);
                     let force_close = !stream.request_ended && head.status >= 200;
+                    let close = head.close_connection;
+
                     slot.complete(H1SequencedOut::Response {
                         gen_id: Some(gen_id),
                         interim_heads,
@@ -1525,10 +1572,12 @@ impl<H: HttpService> TcpConnSource<H> {
                         body,
                         is_head_request: stream.h1_is_head,
                         request_version: stream.h1_version,
-                        keep_alive: stream.h1_keep_alive,
+                        keep_alive: stream.h1_keep_alive && !close,
                         force_close,
                     });
-                    completed_slot = true;
+                    if close {
+                        conn.stop_h1_pipeline_input();
+                    }
                 }
             }
             // Taken out before dispatch by the connection's `on_outbound_cmd`.
@@ -1559,7 +1608,6 @@ impl<H: HttpService> TcpConnSource<H> {
                         request_version: stream.h1_version,
                         force_close: !stream.request_ended || !stream.h1_keep_alive,
                     });
-                    completed_slot = true;
                 }
             }
             OutboundCmd::Reset { .. } => {
@@ -1574,17 +1622,12 @@ impl<H: HttpService> TcpConnSource<H> {
                     slot.complete(H1SequencedOut::AbortConnection {
                         gen_id: Some(gen_id),
                     });
-                    completed_slot = true;
                 }
             }
             OutboundCmd::OpenStream { .. }
             | OutboundCmd::SendPieces { .. }
             | OutboundCmd::SendTrailers { .. }
             | OutboundCmd::Complete { .. } => {}
-        }
-
-        if completed_slot {
-            self.drain_h1_sequencer_and_resume(state);
         }
     }
 

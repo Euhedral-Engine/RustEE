@@ -135,6 +135,8 @@ pub(crate) struct ActiveStream {
     pub(crate) request_ended: bool,
     pub(crate) response_head_sent: bool,
     pub(crate) response_done: bool,
+    #[cfg(feature = "http2")]
+    pub(crate) close_after_response: bool,
     pub(crate) h1_is_head: bool,
     pub(crate) h1_version: Version,
     pub(crate) h1_keep_alive: bool,
@@ -663,6 +665,14 @@ impl<H: HttpService> TcpConnSource<H> {
             };
             self.on_outbound_cmd(&mut state, cmd);
         }
+        // Apply close commands in this batch before encoding the corresponding H1 heads.
+        if state
+            .conn
+            .as_ref()
+            .is_some_and(|conn| conn.h1_pending_pipeline() != 0)
+        {
+            self.drain_h1_sequencer_and_resume(&mut state);
+        }
         if !self.outbound_tx.is_empty() {
             self.events_pending.fetch_add(1, Ordering::Release);
         }
@@ -1087,27 +1097,30 @@ impl<H: HttpService> TcpConnSource<H> {
 
     /// Closes the connection of stream `gen_id` once what is queued is written. Ignored when the
     /// connection is already closing.
-    fn on_close_conn(&self, state: &mut TcpConnState<H>, gen_id: u32) {
+    pub(super) fn on_close_conn(&self, state: &mut TcpConnState<H>, gen_id: u32) {
         let Some(conn) = state.conn.as_mut() else {
             return;
         };
         if conn.closing_after_tx || conn.close_when_flushed {
             return;
         }
+        if matches!(conn.proto, ConnProto::Http1(_)) && conn.close_h1_pipeline_at(gen_id) {
+            return;
+        }
         #[cfg(feature = "http2")]
         let own_h2_id = conn.streams.get(&gen_id).and_then(|s| s.h2_stream_id);
-        #[cfg(not(feature = "http2"))]
-        let _ = gen_id;
         #[cfg(feature = "http2")]
         if let ConnProto::Http2(h2) = &mut conn.proto {
-            for sid in h2.active_stream_ids() {
-                if Some(sid) != own_h2_id {
-                    let _ = h2.reset_stream(sid, H2ErrorCode::Cancel);
-                }
-            }
-            h2.finalize_graceful_shutdown();
+            h2.close_after_responses(own_h2_id);
             conn.close_when_flushed = true;
         }
+        self.finish_connection_close(state);
+    }
+
+    pub(super) fn finish_connection_close(&self, state: &mut TcpConnState<H>) {
+        let Some(conn) = state.conn.as_mut() else {
+            return;
+        };
         conn.closing_after_tx = !conn.close_when_flushed;
         let streams = conn.detach_streams();
         if state.stop_policy.is_some() {

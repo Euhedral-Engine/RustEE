@@ -14,6 +14,18 @@ const EXECUTION: &str = "euhedral-core/src/generics/base/execution.rs";
 // Keep the stock receiver on AbstractExecutor's run and run_batch defaults.
 const DEFAULT_EXECUTOR: &str = "45daca776f2dcc23f32163b734bb564749cc4d66dd5f8178ee43e699801bbf4a";
 
+// The executor and the pool depend on these native unwind boundaries.
+const UNWIND_BINDINGS: &[(&str, &str)] = &[
+    (
+        "euhedral-core/src/utils/mod.rs",
+        "82fcfaf186dd224fbaa05b7d432c54ecb6b1a2d98cbb4c9ad479740844c558a1",
+    ),
+    (
+        "euhedral-core/src/utils/task_pool.rs",
+        "19ab14d5aa6b56fb843d100f591681e8437b4e6234ff58b4cfa8b9778b963640",
+    ),
+];
+
 // Pin native calls, erased arguments and each client of the checked operations.
 const BINDINGS: &[(&str, &str)] = &[
     (
@@ -54,7 +66,7 @@ const BINDINGS: &[(&str, &str)] = &[
     ),
     (
         "executor.rs",
-        "1913322e086fc597098c2eaa2e7a66eb4d6afc1c5d450e1e4b96935b0a9ee661",
+        "16b3f44a76f7096b38f6bf6544ea0728726fed9cea1df8585e7036d962ca84cf",
     ),
     (
         "base/defaults.rs",
@@ -211,6 +223,13 @@ pub(super) fn problems(sources: &[Source]) -> Vec<String> {
         if !source(&path).is_some_and(|source| sha256(source.text.as_bytes()) == *digest) {
             problems.push(format!(
                 "{path}:1: generic operation differs from its reviewed bindings"
+            ));
+        }
+    }
+    for (path, digest) in UNWIND_BINDINGS {
+        if !source(path).is_some_and(|source| sha256(source.text.as_bytes()) == *digest) {
+            problems.push(format!(
+                "{path}:1: native unwind recovery differs from its reviewed bindings"
             ));
         }
     }
@@ -453,15 +472,15 @@ fn generic_dispatch_uses_the_checked_interfaces_and_callbacks() {
         ),
         (
             "generics/executor.rs",
-            r#"catch_unwind(AssertUnwindSafe(|| log::error!("{message}")))"#,
+            r#"contain_unwind(|| log::error!("{message}"))"#,
             r#"log::error!("{message}")"#,
         ),
         (
             "generics/executor.rs",
-            "discard_payload(payload);",
+            "discard_panic_payload(payload);",
             "drop(payload);",
         ),
-        ("generics/executor.rs", "drop(payload)", "forget(payload)"),
+        ("utils/mod.rs", "drop(payload)", "forget(payload)"),
         (
             "generics/executor.rs",
             "TypeId::of::<E>()",

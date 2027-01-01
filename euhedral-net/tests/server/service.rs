@@ -334,6 +334,10 @@ impl HttpService for TestService {
                 ordered: true,
                 max_body_bytes: Some(16),
             },
+            "/early-close" => RouteDecision::EarlyResponse {
+                head: ResponseHead::new(200).with_connection_close(),
+                body: PieceChain::single(Piece::from_static(b"last")),
+            },
             "/expect-reject" => {
                 let head = ResponseHead::new(401);
                 RouteDecision::EarlyResponse {
