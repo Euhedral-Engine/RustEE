@@ -36,7 +36,6 @@
 pub mod config;
 #[cfg(not(verus_keep_ghost))]
 pub mod control_plane;
-#[cfg(not(verus_keep_ghost))]
 pub mod flow_control;
 #[cfg(not(verus_keep_ghost))]
 pub mod frames;

@@ -121,7 +121,7 @@ mod slot;
 #[path = "../generics/source_cell/claim.rs"]
 pub(crate) mod source_claim;
 #[path = "../utils/spin_wait.rs"]
-mod spin_wait;
+pub(crate) mod spin_wait;
 #[path = "../frames/step/terminal.rs"]
 mod step_terminal;
 #[path = "../frames/step/transfer.rs"]
@@ -134,6 +134,8 @@ mod submission;
 mod task_pool;
 #[path = "../ingest/queue/transfer.rs"]
 mod transfer;
+#[path = "../flow_control/upstream_schedule.rs"]
+mod upstream_schedule;
 
 #[cfg(verus_keep_ghost)]
 const _: fn() = || {

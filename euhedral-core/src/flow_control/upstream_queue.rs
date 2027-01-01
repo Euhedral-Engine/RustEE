@@ -1,6 +1,6 @@
+use super::identity::IdentityAllocator;
 use super::vertex::UpstreamInterceptor;
 use crate::frames::FrameBox;
-use crate::utils::math::unsigned_multiply_high;
 use crate::utils::{ACQUIRE_CONTENTION_SCALE, AverageFlow, FlowContext};
 use euhedral_data_structures::atomics::PaddedAtomicLong;
 use euhedral_data_structures::queues::{Consumer, Multi, Producer, Single};
@@ -11,8 +11,10 @@ use std::cell::Cell;
 use std::f64::consts::LN_2;
 use std::num::NonZeroU64;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
+use upstream_schedule::{
+    hold_for_request, pull_bucket, pull_outcome, reclassified_count, take_bucket, take_shuffled,
+};
 
 /// What one worker observes of the handle it is servicing: whether a frame was routed through that
 /// handle during the call.
@@ -88,7 +90,7 @@ fn satisfied_request() -> u64 {
 
 /// Monotonic id generator for [`ClaimKey`]s. Zero is reserved for the default
 /// [`UpstreamHandle::try_acquire`].
-static CLAIM_IDS: AtomicU64 = AtomicU64::new(1);
+static CLAIM_IDS: IdentityAllocator = IdentityAllocator::new();
 
 /// Unforgeable capability that mints and verifies [`Claim`]s for one [`UpstreamHandle`].
 ///
@@ -103,9 +105,7 @@ pub struct ClaimKey(u64);
 impl ClaimKey {
     /// Allocates a fresh, globally unique claim key.
     pub fn new() -> Self {
-        let id = CLAIM_IDS.fetch_add(1, Ordering::Relaxed);
-        assert!(id != 0, "claim key ids exhausted");
-        Self(id)
+        Self(CLAIM_IDS.allocate())
     }
 
     /// Mints a [`Claim`] owned by this key.
@@ -699,8 +699,8 @@ impl UpstreamQueue {
                 continue;
             };
 
-            let request = limit.min(bucket);
-            limit -= request;
+            let (request, remaining) = take_bucket(limit, bucket);
+            limit = remaining;
             total += Acquired::new(self, entry, claim).service(pull.as_mut(), request);
             cycles = 0;
         }
@@ -734,11 +734,8 @@ impl UpstreamQueue {
     /// step.
     #[inline]
     fn reclassify(&mut self, entry: &mut Entry, productive: bool) {
-        if entry.productive && !productive {
-            self.nonproductive_count += 1;
-        } else if !entry.productive && productive {
-            self.nonproductive_count = self.nonproductive_count.saturating_sub(1);
-        }
+        self.nonproductive_count =
+            reclassified_count(self.nonproductive_count, entry.productive, productive);
         entry.productive = productive;
     }
 
@@ -746,12 +743,12 @@ impl UpstreamQueue {
     /// handle that found nothing does not displace one that stopped at a frame.
     #[inline]
     fn hold_for_request(&mut self, entry: Entry, stopped: bool) {
-        if !stopped && self.pending_stopped && self.pending_request.is_some() {
-            self.buffer_for_requeue(entry);
-            return;
-        }
-        self.pending_stopped = stopped;
-        if let Some(previous) = self.pending_request.replace(entry) {
+        if let Some(previous) = hold_for_request(
+            &mut self.pending_request,
+            &mut self.pending_stopped,
+            entry,
+            stopped,
+        ) {
             self.buffer_for_requeue(previous);
         }
     }
@@ -769,8 +766,7 @@ impl UpstreamQueue {
     fn flush_shuffle(&mut self) {
         while self.shuffle.len() > 1 {
             self.seed = hasher_api::mix(self.seed.wrapping_add(1));
-            let index = unsigned_multiply_high(self.seed, self.shuffle.len() as u64) as usize;
-            let entry = self.shuffle.swap_remove(index);
+            let entry = take_shuffled(&mut self.shuffle, self.seed);
             self.offer(entry);
         }
         if let Some(entry) = self.shuffle.pop() {
@@ -836,16 +832,12 @@ impl UpstreamQueue {
     /// buckets the division mode gives, kept between one and the number of handles.
     #[inline]
     fn pull_buckets(&self, demand: u64) -> u64 {
-        if demand == 0 || self.cached_up_count < 2 {
-            return demand;
-        }
-        let target = self.pull_bucket_target.get();
-        let needed = match self.pull_bucket_division_mode {
-            PullBucketDivisionMode::Floor => demand / target,
-            PullBucketDivisionMode::Ceil => 1 + (demand - 1) / target,
-        };
-        let buckets = needed.clamp(1, self.cached_up_count);
-        1 + (demand - 1) / buckets
+        pull_bucket(
+            demand,
+            self.pull_bucket_target.get(),
+            self.cached_up_count,
+            self.pull_bucket_division_mode == PullBucketDivisionMode::Ceil,
+        )
     }
 
     /// How many pulls recorded acquisition contention since the last reset.
@@ -956,13 +948,14 @@ impl<'a> Acquired<'a> {
                 };
                 let result = entry.handle.pull(claim, *consumer, &mut watch, demand);
                 *pull_stopped = stopped;
-                *hold_for_request = stopped || result.unwrap_or(0) == 0;
-                let productive = match result {
-                    Some(0) if !stopped => observing.pushed(),
-                    Some(0) | None => was_productive,
-                    Some(_) => true,
-                };
-                (result.unwrap_or(0), productive)
+                let (pulled, hold, productive) = pull_outcome(
+                    result,
+                    stopped,
+                    was_productive,
+                    result == Some(0) && !stopped && observing.pushed(),
+                );
+                *hold_for_request = hold;
+                (pulled, productive)
             }
             None => {
                 let before = satisfied_request();
@@ -1028,9 +1021,11 @@ fn scale_acquire_contention(failed: u64, attempts: u64) -> u64 {
         attempts > 0 && failed <= attempts,
         "acquisition counts need 0 <= failures <= attempts and attempts > 0"
     );
-    (u128::from(failed) * u128::from(ACQUIRE_CONTENTION_SCALE) / u128::from(attempts)) as u64
+    upstream_schedule::scale_acquire_contention(failed, attempts, ACQUIRE_CONTENTION_SCALE)
 }
 
 #[cfg(test)]
 #[path = "../../tests/unit/flow_control/upstream_queue.rs"]
 mod tests;
+#[path = "upstream_schedule.rs"]
+mod upstream_schedule;

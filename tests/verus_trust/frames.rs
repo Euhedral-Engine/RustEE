@@ -459,17 +459,7 @@ pub(super) unsafe fn recover_failure<T>(pointer: *mut T) -> Box<T> {",
     }
     let policy_path = "euhedral-core/src/flow_control/mod.rs";
     if !source(policy_path).is_some_and(|source| {
-        unconditional_module_item(
-            &tokens(&source.text),
-            "impl RoutingPolicy {",
-            "pub const fn level(self) -> u8 {
-                match self {
-                    Self::Anywhere => 0,
-                    Self::SocketLocal => 1,
-                    Self::CacheLocal => 2,
-                }
-            } }",
-        )
+        super::flow_control::routing_levels(&tokens(&source.text))
     }) {
         problems.push(format!(
             "{policy_path}:1: routing levels must encode the three verified header policy values"

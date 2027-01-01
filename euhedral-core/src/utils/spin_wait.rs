@@ -90,26 +90,48 @@ pub fn await_while(condition: impl FnMut() -> bool)
         if !again {
             return;
         }
-        match backoff(checks) {
-            Backoff::Spin => {
-                proof { assert(attempts < 128); }
-                #[allow(clippy::disallowed_methods, reason = "JAVA-BACKOFF")]
-                hint::spin_loop();
-            },
-            Backoff::Yield => {
-                proof { assert(128 <= attempts < 512); }
-                #[allow(clippy::disallowed_methods, reason = "JAVA-BACKOFF")]
-                thread::yield_now();
-            },
-            Backoff::Park => {
-                let duration = PARK;
-                proof { assert(attempts >= 512 && nanos(duration) == 10_000); }
-                #[allow(clippy::disallowed_methods, reason = "JAVA-BACKOFF")]
-                thread::park_timeout(duration);
-            },
-        }
+        pause(checks);
         checks = checks.saturating_add(1);
         proof { attempts = attempts + 1; }
+    }
+}
+
+#[inline]
+fn pause(checks: u32) {
+    match backoff(checks) {
+        Backoff::Spin => {
+            #[allow(clippy::disallowed_methods, reason = "JAVA-BACKOFF")]
+            hint::spin_loop();
+        },
+        Backoff::Yield => {
+            #[allow(clippy::disallowed_methods, reason = "JAVA-BACKOFF")]
+            thread::yield_now();
+        },
+        Backoff::Park => {
+            let duration = PARK;
+            #[allow(clippy::disallowed_methods, reason = "JAVA-BACKOFF")]
+            thread::park_timeout(duration);
+        },
+    }
+}
+
+#[inline]
+#[verifier::exec_allows_no_decreases_clause]
+pub(crate) fn retry<T, U>(value: T, attempt: impl Fn(T) -> Result<U, T>) -> (done: U)
+    requires forall|pending: T| #[trigger] attempt.requires((pending,)),
+    ensures exists|pending: T| #[trigger] attempt.ensures((pending,), Ok(done)),
+{
+    let mut checks = 0u32;
+    let mut pending = value;
+    loop
+        invariant forall|candidate: T| #[trigger] attempt.requires((candidate,)),
+    {
+        match attempt(pending) {
+            Ok(done) => return done,
+            Err(returned) => pending = returned,
+        }
+        pause(checks);
+        checks = checks.saturating_add(1);
     }
 }
 

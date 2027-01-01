@@ -13,6 +13,8 @@
 mod crates;
 #[path = "verus_trust/drain_callbacks.rs"]
 mod drain_callbacks;
+#[path = "verus_trust/flow_control.rs"]
+mod flow_control;
 #[path = "verus_trust/frames.rs"]
 mod frames;
 #[path = "verus_trust/generics.rs"]
@@ -457,6 +459,7 @@ fn check(root_manifest: &str, manifests: &[(String, String)], sources: &[Source]
         }
     }
     if members.contains("euhedral-core") {
+        problems.extend(flow_control::problems(sources));
         problems.extend(frames::problems(sources));
         problems.extend(generics::problems(sources));
         problems.extend(ingest::problems(sources));

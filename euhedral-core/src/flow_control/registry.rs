@@ -1,3 +1,4 @@
+use super::identity::IdentityAllocator;
 use super::upstream_queue::{Entry, UpstreamHandle, UpstreamQueue};
 use super::views::Views;
 use euhedral_data_structures::atomics::{CachePadded, PaddedAtomicLong};
@@ -18,7 +19,7 @@ const HANDLE_QUEUE_CHUNK: usize = 256;
 /// Minimum handle-list length before `add_handle` compacts completed handles.
 const MIN_COMPACT_HANDLES: usize = 64;
 
-static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+static NEXT_ID: IdentityAllocator = IdentityAllocator::new();
 
 thread_local! {
     static THREAD_QUEUES: RefCell<Vec<ThreadQueue>> = const { RefCell::new(Vec::new()) };
@@ -148,7 +149,7 @@ impl UpstreamRegistry {
     /// A registry for CPU ids below `cpu_span`, ranking the CPUs in `p_cpus` first.
     pub fn with_topology(cpu_span: usize, p_cpus: CpuSet) -> Arc<Self> {
         Arc::new(Self {
-            id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
+            id: NEXT_ID.allocate(),
             views: Arc::new(Views::new()),
             upstream_count: Arc::new(PaddedAtomicLong::new(0)),
             thread_count: AtomicUsize::new(0),
@@ -391,7 +392,7 @@ impl UpstreamRegistry {
         ThreadQueue {
             registry: Arc::downgrade(self),
             registry_id: self.id,
-            queue_id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
+            queue_id: NEXT_ID.allocate(),
             cpu,
             queue: Rc::new(RefCell::new(queue)),
             producer,
