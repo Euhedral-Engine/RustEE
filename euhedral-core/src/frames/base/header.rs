@@ -2,18 +2,8 @@ use super::{header_flags, header_values};
 use crate::flow_control::RoutingPolicy;
 use euhedral_hardware_utils::topology::CpuInfo;
 use euhedral_hashing::hasher_api;
-use header_flags::POLICY_MASK;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
-
-#[inline]
-const fn routing_policy_from_bits(bits: u8) -> RoutingPolicy {
-    match bits & POLICY_MASK {
-        1 => RoutingPolicy::SocketLocal,
-        2 => RoutingPolicy::CacheLocal,
-        _ => RoutingPolicy::Anywhere,
-    }
-}
 
 /// Compact representation of `Option<CpuInfo>` for inline storage in [`FrameHeader`].
 ///
@@ -57,14 +47,6 @@ impl CompactOrigin {
                     header_values::encode_origin(info.cpu, info.core, info.socket);
                 Self { cpu, core, socket }
             }
-        }
-    }
-
-    #[inline]
-    pub(crate) const fn to_option(self) -> Option<CpuInfo> {
-        match header_values::decode_origin(self.cpu, self.core, self.socket) {
-            None => None,
-            Some((cpu, core, socket)) => Some(CpuInfo { cpu, core, socket }),
         }
     }
 }
@@ -171,12 +153,17 @@ impl FrameHeader {
     /// The CPU the frame was made on, if known.
     #[inline]
     pub fn origin(&self) -> Option<CpuInfo> {
-        CompactOrigin {
-            cpu: self.origin_cpu,
-            core: self.origin_core,
-            socket: self.origin_socket,
-        }
-        .to_option()
+        let (cpu, core, socket) = self.packed_origin();
+        header_values::decode_origin(cpu, core, socket).map(|(cpu, core, socket)| CpuInfo {
+            cpu,
+            core,
+            socket,
+        })
+    }
+
+    #[inline]
+    pub(crate) const fn packed_origin(&self) -> (u16, u16, u8) {
+        (self.origin_cpu, self.origin_core, self.origin_socket)
     }
 
     /// Sets the origin as the owner's: a placement policy no longer treats it as its own mark.
@@ -191,7 +178,7 @@ impl FrameHeader {
 
     #[inline]
     pub fn routing_policy(&self) -> RoutingPolicy {
-        routing_policy_from_bits(self.flags)
+        header_flags::routing_policy_from_bits(self.flags)
     }
 
     /// Sets the routing policy as the owner's: a placement policy no longer treats it as its own mark.

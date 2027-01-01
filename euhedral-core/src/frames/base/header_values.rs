@@ -16,7 +16,7 @@ use vstd::prelude::*;
 
 verus! {
 
-pub(super) const NO_CPU: u16 = u16::MAX;
+pub(crate) const NO_CPU: u16 = u16::MAX;
 
 #[inline]
 pub(super) fn encode_origin(cpu: usize, core: usize, socket: usize) -> (out: (u16, u16, u8))
@@ -34,7 +34,7 @@ pub(super) fn encode_origin(cpu: usize, core: usize, socket: usize) -> (out: (u1
 }
 
 #[inline]
-pub(super) const fn decode_origin(cpu: u16, core: u16, socket: u8) -> (out: Option<(usize, usize, usize)>)
+pub(crate) const fn decode_origin(cpu: u16, core: u16, socket: u8) -> (out: Option<(usize, usize, usize)>)
     ensures out == if cpu == NO_CPU { None } else { Some((cpu as usize, core as usize, socket as usize)) },
 {
     if cpu == NO_CPU {

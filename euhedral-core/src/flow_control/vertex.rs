@@ -17,8 +17,8 @@ use super::placement::{Placement, SetBeforeStart};
 use super::registry::UpstreamRegistry;
 use super::upstream_queue::{Claim, ClaimKey, UpstreamHandle, note_routed_push};
 use super::vertex_operations::{
-    active_slot, apply_valid_mapping, dispatch_slot, forward_placed_frame, materialize_routes,
-    prefers_core_origin, prefers_socket_origin, route_core_hash_index, route_hash_index,
+    RouteIndex, apply_valid_mapping, dispatch_route, forward_placed_frame, materialize_routes,
+    prefers_core_origin, prefers_socket_origin, route_hash_index, select_route,
 };
 use super::views::Cell;
 use super::views::View;
@@ -55,34 +55,6 @@ pub enum Router {
     ShardCore,
     /// Routes using a caller-supplied [`RoutingFunction`].
     Custom(RoutingFunction),
-}
-
-/// Routes to the origin's socket for a socket-local or tighter frame whose socket is active,
-/// otherwise by hash.
-#[inline]
-fn route_to_socket(frame: &FrameBox, state: &RoutingState) -> usize {
-    let header = frame.header();
-    if prefers_socket_origin(header.routing_policy())
-        && let Some(origin) = header.origin()
-        && let Some(index) = state.active_index(origin.socket)
-    {
-        return index;
-    }
-    route_hash_index(header.routing_hash(), state.len())
-}
-
-/// Routes to the origin's core for a cache-local frame whose core is active, otherwise by hash.
-/// The hash is rotated so the shard's choice does not repeat the lattice's.
-#[inline]
-fn route_to_core(frame: &FrameBox, state: &RoutingState) -> usize {
-    let header = frame.header();
-    if prefers_core_origin(header.routing_policy())
-        && let Some(origin) = header.origin()
-        && let Some(index) = state.active_index(origin.core)
-    {
-        return index;
-    }
-    route_core_hash_index(header.routing_hash(), state.len())
 }
 
 /// The default routing: spreads frames over `map_size` slots by their routing hash, so frames with
@@ -266,7 +238,7 @@ impl RoutingCore {
         view: &'v View<'_>,
         frame: &mut FrameBox,
         place: bool,
-    ) -> Option<(&'v [FastNode], usize)> {
+    ) -> Option<(&'v [FastNode], RouteIndex<'v>)> {
         let state = view.get(&self.routing)?;
         // The very first thing a routed frame meets: the placement policy, if one was set. Whether
         // the policy placed the frame changes nothing here: the routing honours whatever origin
@@ -281,10 +253,20 @@ impl RoutingCore {
         if active_fast.is_empty() {
             return None;
         }
-        let index = match &self.router {
-            Router::ByHash => route_by_hash(frame, active_fast.len()),
-            Router::Socket => route_to_socket(frame, state),
-            Router::ShardCore => route_to_core(frame, state),
+        let header = frame.header();
+        let indexes = &state.table().active_indexes;
+        let route = match &self.router {
+            Router::ByHash => RouteIndex::Hash(header.routing_hash()),
+            Router::Socket => RouteIndex::Socket(
+                indexes,
+                prefers_socket_origin(header.routing_policy()).then(|| header.packed_origin()),
+                header.routing_hash(),
+            ),
+            Router::ShardCore => RouteIndex::Core(
+                indexes,
+                prefers_core_origin(header.routing_policy()).then(|| header.packed_origin()),
+                header.routing_hash(),
+            ),
             Router::Custom(route) => {
                 let index = route(frame, state);
                 assert!(
@@ -292,11 +274,10 @@ impl RoutingCore {
                     "the routing function chose index {index} of {} active downstreams",
                     active_fast.len()
                 );
-                index
+                RouteIndex::Custom(index)
             }
         };
-        debug_assert!(index < active_fast.len());
-        Some((active_fast, index))
+        Some((active_fast, route))
     }
 
     /// Picks the active downstream for `frame` in `view`, returning `None` if this vertex is
@@ -311,8 +292,8 @@ impl RoutingCore {
         if self.closed.load(Ordering::Acquire) {
             return None;
         }
-        let (slots, index) = self.select_open(view, frame, place)?;
-        active_slot(slots, index)
+        let (slots, route) = self.select_open(view, frame, place)?;
+        select_route(slots, route)
     }
 
     /// Routes `frame`, running the placement policy first if `place` and the vertex has a policy
@@ -331,7 +312,7 @@ impl RoutingCore {
         }
         registry.with_view(move |view| {
             let selected = self.select_open(view, &mut frame, place);
-            dispatch_slot(selected, frame, |node, frame| match node {
+            dispatch_route(selected, frame, |node, frame| match node {
                 FastNode::Vertex(shard) => shard.push_in_view(view, frame),
                 FastNode::Edge(edge) => edge.push_in_view(view, frame),
                 FastNode::Cache(cache) => cache.push_direct(frame),

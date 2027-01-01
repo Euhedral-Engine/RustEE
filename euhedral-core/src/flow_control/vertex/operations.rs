@@ -2,7 +2,11 @@
 
 use super::RoutingPolicy;
 #[cfg(not(verus_keep_ghost))]
+use crate::frames::decode_origin;
+#[cfg(not(verus_keep_ghost))]
 use crate::utils::math::unsigned_multiply_high;
+#[cfg(verus_keep_ghost)]
+use crate::verus::header_values::{NO_CPU, decode_origin};
 #[cfg(verus_keep_ghost)]
 #[path = "../../utils/math/multiply_high.rs"]
 mod multiply_high;
@@ -159,28 +163,120 @@ pub(super) fn active_slot<T>(slots: &[T], index: usize) -> (slot: Option<&T>)
     }
 }
 
+pub(super) enum RouteIndex<'a> {
+    Hash(u64),
+    Socket(&'a [Option<usize>], Option<(u16, u16, u8)>, u64),
+    Core(&'a [Option<usize>], Option<(u16, u16, u8)>, u64),
+    Custom(usize),
+}
+
+pub(super) open spec fn inverse_slot(indexes: &[Option<usize>], origin: Option<usize>) -> Option<usize> {
+    match origin {
+        Some(id) if id < indexes@.len() => indexes@[id as int],
+        _ => None,
+    }
+}
+
+pub(super) open spec fn hash_index(hash: u64, size: int) -> int {
+    hash as int * size / 0x1_0000_0000_0000_0000
+}
+
+pub(super) open spec fn origin_id(origin: Option<(u16, u16, u8)>, core: bool) -> Option<usize> {
+    match origin {
+        Some((cpu, core_id, socket_id)) if cpu != NO_CPU =>
+            Some(if core { core_id as usize } else { socket_id as usize }),
+        _ => None,
+    }
+}
+
 #[inline(always)]
-pub(super) fn dispatch_slot<T, F>(
-    route: Option<(&[T], usize)>,
+fn decode_origin_id(origin: Option<(u16, u16, u8)>, core: bool) -> (id: Option<usize>)
+    ensures id == origin_id(origin, core),
+{
+    let (cpu, core_id, socket_id) = origin?;
+    let (_, core_id, socket_id) = decode_origin(cpu, core_id, socket_id)?;
+    Some(if core { core_id } else { socket_id })
+}
+
+pub(super) open spec fn chosen_index(route: RouteIndex<'_>, size: int) -> int {
+    match route {
+        RouteIndex::Hash(hash) => hash_index(hash, size),
+        RouteIndex::Socket(indexes, origin, hash) => match inverse_slot(indexes, origin_id(origin, false)) {
+            Some(slot) => slot as int,
+            None => hash_index(hash, size),
+        },
+        RouteIndex::Core(indexes, origin, hash) => match inverse_slot(indexes, origin_id(origin, true)) {
+            Some(slot) => slot as int,
+            None => hash_index((hash << 31u32) | (hash >> 33u32), size),
+        },
+        RouteIndex::Custom(slot) => slot as int,
+    }
+}
+
+#[inline(always)]
+fn origin_slot(indexes: &[Option<usize>], origin: Option<usize>) -> (slot: Option<usize>)
+    ensures slot == inverse_slot(indexes, origin),
+{
+    let id = origin?;
+    match active_slot(indexes, id) {
+        Some(&slot) => slot,
+        None => None,
+    }
+}
+
+#[inline(always)]
+pub(super) fn select_route<'a, T>(slots: &'a [T], route: RouteIndex<'_>) -> (slot: Option<&'a T>)
+    ensures
+        0 <= chosen_index(route, slots@.len() as int) < slots@.len() ==>
+            slot == Some(&slots@[chosen_index(route, slots@.len() as int)]),
+        !(0 <= chosen_index(route, slots@.len() as int) < slots@.len()) ==> slot.is_none(),
+{
+    let size = slots.len();
+    let index = match route {
+        RouteIndex::Hash(hash) => route_hash_index(hash, size),
+        RouteIndex::Socket(indexes, origin, hash) => match origin_slot(indexes, decode_origin_id(origin, false)) {
+            Some(slot) => slot,
+            None => route_hash_index(hash, size),
+        },
+        RouteIndex::Core(indexes, origin, hash) => match origin_slot(indexes, decode_origin_id(origin, true)) {
+            Some(slot) => slot,
+            None => route_core_hash_index(hash, size),
+        },
+        RouteIndex::Custom(slot) => slot,
+    };
+    active_slot(slots, index)
+}
+
+#[inline(always)]
+pub(super) fn dispatch_route<T, F>(
+    route: Option<(&[T], RouteIndex<'_>)>,
     frame: F,
     dispatch: impl FnOnce(&T, F),
 ) -> (result: Result<(), F>)
     requires
         match route {
-            Some((slots, index)) if index < slots@.len() =>
-                dispatch.requires((&slots@[index as int], frame)),
-            _ => true,
+            Some((slots, route)) => {
+                let index = chosen_index(route, slots@.len() as int);
+                0 <= index < slots@.len() ==> dispatch.requires((&slots@[index], frame))
+            },
+            None => true,
         },
     ensures match route {
-        Some((slots, index)) if index < slots@.len() =>
-            result == Ok(()) && dispatch.ensures((&slots@[index as int], frame), ()),
-        _ => result == Err(frame),
+        Some((slots, route)) => {
+            let index = chosen_index(route, slots@.len() as int);
+            if 0 <= index < slots@.len() {
+                result == Ok(()) && dispatch.ensures((&slots@[index], frame), ())
+            } else {
+                result == Err(frame)
+            }
+        },
+        None => result == Err(frame),
     },
 {
-    let Some((slots, index)) = route else {
+    let Some((slots, route)) = route else {
         return Err(frame);
     };
-    let Some(handle) = active_slot(slots, index) else {
+    let Some(handle) = select_route(slots, route) else {
         return Err(frame);
     };
     dispatch(handle, frame);
