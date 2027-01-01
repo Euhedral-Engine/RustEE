@@ -30,6 +30,9 @@ for the miss limit. Exact diagnostic totals require representable sums.
 
 Claim keys are allocated from the persistent claim identity allocator. Minting
 preserves the key identity and ownership checks compare that identity exactly.
+An issuance receipt binds the key to its allocator. Two keys with receipts
+from the same allocator have distinct identities, so either key rejects
+claims minted by the other.
 The built-in release validates and consumes the claim before giving back the
 interceptor's hold. The queue finalizer passes the claim to the same entry's
 release callback, then preserves or replaces the pending entry and returns the

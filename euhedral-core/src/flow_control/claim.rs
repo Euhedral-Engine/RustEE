@@ -1,5 +1,7 @@
 // verus: proven
 
+#[cfg(verus_keep_ghost)]
+use super::identity::AllocationReceipt;
 use super::identity::IdentityAllocator;
 use vstd::prelude::*;
 
@@ -16,14 +18,21 @@ verus! {
 pub struct ClaimKey(u64);
 
 impl ClaimKey {
-    pub(super) fn issue(allocator: &IdentityAllocator) -> (key: Option<Self>)
-        ensures key.is_some() ==> 0 < key.unwrap().identity() < u64::MAX,
+    pub(super) proof fn rejects_minted_claim(
+        &self,
+        other_key: &Self,
+        claim: &Claim,
+        tracked receipt: &mut AllocationReceipt,
+        tracked other_receipt: &AllocationReceipt,
+    )
+        requires
+            old(receipt)@ == self.identity(),
+            other_receipt@ == other_key.identity(),
+            old(receipt).id() == other_receipt.id(),
+            claim.identity() == other_key.identity(),
+        ensures *final(receipt) == *old(receipt), claim.identity() != self.identity(),
     {
-        allocator.try_allocate().map(|id: u64| -> (key: Self)
-            ensures key.identity() == id,
-        {
-            Self(id)
-        })
+        receipt.disjoint(other_receipt);
     }
 
     pub closed spec fn identity(&self) -> u64 {
@@ -98,6 +107,32 @@ impl Claim {
 }
 
 } // verus!
+
+#[verus_verify]
+impl ClaimKey {
+    #[verus_spec(key =>
+        with -> receipt: Tracked<Option<AllocationReceipt>>
+        ensures
+            key.is_some() == receipt@.is_some(),
+            key.is_some() ==> {
+                &&& 0 < key.unwrap().identity() < u64::MAX
+                &&& receipt@.unwrap()@ == key.unwrap().identity()
+                &&& receipt@.unwrap().id() == allocator.receipt_domain()
+            },
+    )]
+    pub(super) fn issue(allocator: &IdentityAllocator) -> Option<Self> {
+        let (identity, _receipt) = allocator.try_allocate_with_receipt();
+        let key = verus_exec_expr! {
+            identity.map(|id: u64| -> (key: Self)
+                ensures key.identity() == id,
+            {
+                Self(id)
+            })
+        };
+        proof_with! { |= _receipt }
+        key
+    }
+}
 
 #[cfg(test)]
 #[path = "../../tests/unit/flow_control/claim.rs"]
