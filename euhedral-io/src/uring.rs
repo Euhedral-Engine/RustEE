@@ -15,6 +15,7 @@
 mod ops;
 
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::ffi::{CStr, CString};
 use std::fmt;
 use std::io;
@@ -131,13 +132,12 @@ struct Ring {
     /// One submitting thread per registration. Pollers and cancellers still share the SQ.
     registered: AtomicBool,
     /// Exclusive non-blocking access to the submission queue.
-    sq: ClaimCell<()>,
-    /// Set when `enter` failed or unwound with SQEs queued in the submission ring.
+    sq: ClaimCell<Vec<QueuedLink>>,
+    /// Set while the kernel may still have published SQEs to consume.
     unsubmitted: AtomicBool,
     /// Dekker flag indicating one or more slots in `ops` have `CANCEL_NEEDED` set.
     has_pending_cancels: AtomicBool,
-    /// The CQ reader keeps one interrupted token across SQ contention.
-    cq: SourceCell<Option<u64>>,
+    cq: SourceCell<Reaper>,
     /// Lock-free generation-tagged table of active kernel operations on this ring.
     ops: OpSlab<Op>,
     /// Reserved CQ credits, including interrupted operations awaiting resubmission.
@@ -145,6 +145,48 @@ struct Ring {
     capacity: usize,
     /// Completion-queue entries reserved exclusively for `IORING_OP_ASYNC_CANCEL`.
     reserve: usize,
+}
+
+#[derive(Default)]
+struct Reaper {
+    /// The CQ reader keeps one interrupted token across SQ contention.
+    interrupted: Option<u64>,
+    /// A timeout may still be on the SQ after its main slot has been reused.
+    trailing_limits: HashMap<u64, Arc<Limit>>,
+    /// Only rejected timeouts whose main operation is still outstanding.
+    detached: HashMap<u64, DetachedTimeout>,
+}
+
+enum DetachedTimeout {
+    Armed(u64),
+    Fired,
+}
+
+impl Reaper {
+    /// Offer one cancel at the original deadline, unless the caller already cancelled.
+    fn expire_detached(&mut self, ring: &Ring) -> bool {
+        if self.detached.is_empty() {
+            return false;
+        }
+        let now = monotonic_ns();
+        let mut offered = false;
+        self.detached.retain(|&token, timeout| {
+            if let DetachedTimeout::Armed(deadline) = timeout
+                && now >= *deadline
+            {
+                if ring.ops.request_cancel(token) != CancelAction::OfferCancel {
+                    return false;
+                }
+                *timeout = DetachedTimeout::Fired;
+                offered = true;
+            }
+            true
+        });
+        if offered {
+            ring.has_pending_cancels.store(true, Ordering::SeqCst);
+        }
+        offered
+    }
 }
 
 /// The empty path for `statx(2)` with `AT_EMPTY_PATH`.
@@ -484,13 +526,15 @@ struct Op {
     kind: OpKind,
     buf: Buf,
     target: OpTarget,
-    limit: Option<Box<Limit>>,
+    limit: Option<Arc<Limit>>,
 }
 
 /// Monotonic deadline passed to `IORING_OP_LINK_TIMEOUT` (`spec` stays heap-pinned until reap).
 struct Limit {
     spec: types::Timespec,
     at_ns: u64,
+    /// Set only if the kernel consumed the operation and left this timeout at the SQ head.
+    split: AtomicBool,
 }
 
 fn monotonic_ns() -> u64 {
@@ -506,13 +550,17 @@ fn monotonic_ns() -> u64 {
 }
 
 impl Limit {
-    fn after(limit: Duration) -> Box<Self> {
+    fn after(limit: Duration) -> Arc<Self> {
         let at_ns =
             monotonic_ns().saturating_add(u64::try_from(limit.as_nanos()).unwrap_or(u64::MAX));
         let spec = types::Timespec::new()
             .sec((at_ns / 1_000_000_000).min(i64::MAX as u64))
             .nsec((at_ns % 1_000_000_000) as u32);
-        Box::new(Self { spec, at_ns })
+        Arc::new(Self {
+            spec,
+            at_ns,
+            split: AtomicBool::new(false),
+        })
     }
 
     fn passed(&self) -> bool {
@@ -520,21 +568,65 @@ impl Limit {
     }
 }
 
+struct QueuedLink {
+    offset: usize,
+    limit: Arc<Limit>,
+}
+
+/// Account for kernel progress even if the enter hook unwinds after consuming a prefix.
+struct Submission<'a> {
+    ring: &'a Ring,
+    links: &'a mut Vec<QueuedLink>,
+    published: usize,
+}
+
+impl Drop for Submission<'_> {
+    fn drop(&mut self) {
+        // SAFETY: the SQ claim is exclusive and no publishing view is live.
+        let remaining = unsafe { self.ring.uring.submission_shared() }.len();
+        if remaining == 0 {
+            self.links.clear();
+        } else if !self.links.is_empty() {
+            let consumed = self.published - remaining;
+            self.links.retain_mut(|link| {
+                if link.offset == consumed {
+                    link.limit.split.store(true, Ordering::Release);
+                }
+                if link.offset <= consumed {
+                    return false;
+                }
+                link.offset -= consumed;
+                true
+            });
+        }
+        self.ring
+            .unsubmitted
+            .store(remaining != 0, Ordering::Release);
+    }
+}
+
 /// One or two stack-allocated SQEs prepared inside `OpSlab::open`.
 enum BuiltSqe {
     One(squeue::Entry),
-    Linked([squeue::Entry; 2]),
+    Linked([squeue::Entry; 2], Arc<Limit>),
 }
 
 impl BuiltSqe {
     /// # Safety
     /// The caller reserved SQ room and keeps the operation pinned until reap.
-    unsafe fn push(self, sq: &mut squeue::SubmissionQueue<'_>) {
+    unsafe fn push(self, sq: &mut squeue::SubmissionQueue<'_>, links: &mut Vec<QueuedLink>) {
         let ok = match self {
             // SAFETY: every pointer targets the pinned operation or its owned buffer.
             Self::One(entry) => unsafe { sq.push(&entry) }.is_ok(),
-            // SAFETY: the timeout also lives in the pinned operation.
-            Self::Linked(pair) => unsafe { sq.push_multiple(&pair) }.is_ok(),
+            Self::Linked(pair, limit) => {
+                limit.split.store(false, Ordering::Relaxed);
+                links.push(QueuedLink {
+                    offset: sq.len() + 1,
+                    limit,
+                });
+                // SAFETY: the timeout also lives in the pinned operation.
+                unsafe { sq.push_multiple(&pair) }.is_ok()
+            }
         };
         assert!(ok, "SQ push failed after room check");
     }
@@ -550,7 +642,10 @@ impl Op {
                     .flags(types::TimeoutFlags::ABS)
                     .build()
                     .user_data(user_data | LINK_TIMEOUT);
-                BuiltSqe::Linked([entry.flags(squeue::Flags::IO_LINK), timeout])
+                BuiltSqe::Linked(
+                    [entry.flags(squeue::Flags::IO_LINK), timeout],
+                    Arc::clone(limit),
+                )
             }
         }
     }
@@ -823,10 +918,10 @@ impl Ring {
             index,
             timeline,
             registered: AtomicBool::new(true),
-            sq: ClaimCell::new(()),
+            sq: ClaimCell::new(Vec::new()),
             unsubmitted: AtomicBool::new(false),
             has_pending_cancels: AtomicBool::new(false),
-            cq: SourceCell::new(None),
+            cq: SourceCell::default(),
             ops: OpSlab::with_chunks(max_ops_per_slab, slab_min_chunk, slab_max_chunk),
             in_kernel: AtomicUsize::new(0),
             capacity,
@@ -843,12 +938,21 @@ impl Ring {
             && sq_cap.saturating_sub(sq_len) >= needed
     }
 
-    /// Calls `enter` while holding `self.sq`, marking `unsubmitted = true` first so a panic inside
-    /// a test hook leaves queued SQEs recoverable by a later poll.
-    fn submit_sq(&self, enter: &Enter) {
+    /// The caller holds `self.sq` and has dropped the publishing SQ view.
+    fn submit_sq(&self, links: &mut Vec<QueuedLink>, enter: &Enter) {
+        let published = if links.is_empty() {
+            0
+        } else {
+            // SAFETY: the SQ claim is exclusive and no publishing view is live.
+            unsafe { self.uring.submission_shared() }.len()
+        };
         self.unsubmitted.store(true, Ordering::Release);
-        let err = enter(&self.uring.submitter()).is_err();
-        self.unsubmitted.store(err, Ordering::Release);
+        let _submission = Submission {
+            ring: self,
+            links,
+            published,
+        };
+        let _ = enter(&self.uring.submitter());
     }
 
     /// Drains `CANCEL_NEEDED` slots from `self.ops` into `sq` while room exists.
@@ -897,7 +1001,7 @@ impl Ring {
     /// re-checking after `release_seq_cst` whenever cancels remain and both SQ and CQ have room.
     fn flush_cancels_and_unsubmitted(&self, enter: &Enter, aux_in_kernel: &AtomicUsize) {
         loop {
-            let Some(guard) = self.sq.try_claim() else {
+            let Some(mut guard) = self.sq.try_claim() else {
                 return;
             };
             let mut pushed = false;
@@ -907,7 +1011,7 @@ impl Ring {
                 let mut sq = unsafe { self.uring.submission_shared() };
                 if was_unsubmitted && sq.len() == sq.capacity() {
                     drop(sq);
-                    self.submit_sq(enter);
+                    self.submit_sq(&mut guard, enter);
                     // SAFETY: `guard` still holds exclusive access to `self.sq`.
                     sq = unsafe { self.uring.submission_shared() };
                 }
@@ -917,7 +1021,7 @@ impl Ring {
                 }
             }
             if pushed || self.unsubmitted.load(Ordering::Acquire) {
-                self.submit_sq(enter);
+                self.submit_sq(&mut guard, enter);
             }
             guard.release_seq_cst();
             if !self.can_retry_cancel_drain() {
@@ -1317,12 +1421,25 @@ impl UringTransport {
         if !self.recovers_sockets() {
             return Rearm::Busy;
         }
-        if expired || cell.link_failed() || cell.is_cancelled() {
+        if expired || cell.is_cancelled() {
             return Rearm::Ended(1 + usize::from(linked));
         }
-        let Some(guard) = ring.sq.try_claim() else {
+        let Some(mut guard) = ring.sq.try_claim() else {
             return Rearm::Busy;
         };
+        if cell.link_failed() {
+            // SAFETY: the CQ reader still owns the Busy slot. The SQ claim observes the split.
+            let split = unsafe {
+                cell.with_op_mut(|op| {
+                    op.limit
+                        .as_ref()
+                        .is_some_and(|l| l.split.load(Ordering::Acquire))
+                })
+            };
+            if !split {
+                return Rearm::Ended(1 + usize::from(linked));
+            }
+        }
         // SAFETY: guard grants exclusive SQ access.
         let mut sq = unsafe { ring.uring.submission_shared() };
         if sq.capacity() - sq.len() < 1 + usize::from(linked) {
@@ -1335,7 +1452,7 @@ impl UringTransport {
             return Rearm::Ended(1 + usize::from(linked));
         };
         // SAFETY: same slot, buffer and absolute deadline. We reserved both SQ and CQ room.
-        unsafe { built.push(&mut sq) };
+        unsafe { built.push(&mut sq, &mut guard) };
         if linked {
             self.aux_in_kernel.fetch_add(1, Ordering::AcqRel);
         }
@@ -1343,7 +1460,7 @@ impl UringTransport {
             ring.has_pending_cancels.store(true, Ordering::SeqCst);
         }
         drop(sq);
-        ring.submit_sq(&*self.enter);
+        ring.submit_sq(&mut guard, &*self.enter);
         guard.release_seq_cst();
         if ring.can_retry_cancel_drain() {
             ring.flush_cancels_and_unsubmitted(&*self.enter, &self.aux_in_kernel);
@@ -1361,10 +1478,10 @@ enum Rearm {
 impl Ring {
     /// Only a parked token has retired all its SQEs. Other slots can still be in DMA.
     fn abandon_interrupted(&self) {
-        let Some(mut interrupted) = self.cq.try_enter() else {
+        let Some(mut reaper) = self.cq.try_enter() else {
             return;
         };
-        let Some(token) = interrupted.take() else {
+        let Some(token) = reaper.interrupted.take() else {
             return;
         };
         let cell = self.ops.interrupted(token);
@@ -1372,7 +1489,7 @@ impl Ring {
         let op = self.ops.complete(slot, cell);
         self.in_kernel
             .fetch_sub(1 + usize::from(op.limit.is_some()), Ordering::AcqRel);
-        drop(interrupted);
+        drop(reaper);
         contain_completion_panic(|| drop(op));
     }
 
@@ -1382,17 +1499,25 @@ impl Ring {
         cell: &OpCell<Op>,
         result: i32,
         credits: usize,
+        reaper: &mut Reaper,
         sink: &mut dyn PollEmit,
     ) {
         self.in_kernel.fetch_sub(credits, Ordering::AcqRel);
+        let aborted = cell.is_aborted_cancel();
+        let expired = !reaper.detached.is_empty()
+            && matches!(reaper.detached.remove(&token), Some(DetachedTimeout::Fired));
         // SAFETY: the CQ reader exclusively owns the Busy slot until complete takes the op.
         let outcome = unsafe {
-            cell.with_op_mut(|op| {
-                op.reap_result(result, cell.is_cancelled(), cell.is_aborted_cancel())
-            })
+            cell.with_op_mut(|op| op.reap_result(result, cell.is_cancelled() && !expired, aborted))
         };
         let (slot, _) = unpack_user_data(token);
         let op = self.ops.complete(slot, cell);
+        if credits == 1
+            && !aborted
+            && let Some(limit) = op.limit
+        {
+            reaper.trailing_limits.insert(token, limit);
+        }
         match op.target {
             OpTarget::Direct(direct) => direct.finish(op.buf, outcome, sink),
             OpTarget::Stepped { slot, gate } => {
@@ -1463,7 +1588,7 @@ impl Transport for UringTransport {
                 });
             }
         };
-        let Some(guard) = ring.sq.try_claim() else {
+        let Some(mut guard) = ring.sq.try_claim() else {
             return Err(SubmitPrimitiveError::Busy { op, buf, target });
         };
 
@@ -1477,7 +1602,7 @@ impl Transport for UringTransport {
                     && !ring.has_cancel_room(sq.len(), sq.capacity())
                 {
                     drop(sq);
-                    ring.submit_sq(&*self.enter);
+                    ring.submit_sq(&mut guard, &*self.enter);
                     // SAFETY: `guard` still holds exclusive access to `ring.sq`.
                     sq = unsafe { ring.uring.submission_shared() };
                 }
@@ -1490,7 +1615,7 @@ impl Transport for UringTransport {
                 && !ring.has_op_room(needed, sq.len(), sq.capacity())
             {
                 drop(sq);
-                ring.submit_sq(&*self.enter);
+                ring.submit_sq(&mut guard, &*self.enter);
                 // SAFETY: `guard` still holds exclusive access to `ring.sq`.
                 sq = unsafe { ring.uring.submission_shared() };
             }
@@ -1498,7 +1623,7 @@ impl Transport for UringTransport {
         };
         if !has_room {
             if pushed_cancel || ring.unsubmitted.load(Ordering::Acquire) {
-                ring.submit_sq(&*self.enter);
+                ring.submit_sq(&mut guard, &*self.enter);
             }
             guard.release_seq_cst();
             if ring.can_retry_cancel_drain() {
@@ -1509,7 +1634,7 @@ impl Transport for UringTransport {
 
         let Some(slot) = ring.ops.alloc() else {
             if pushed_cancel || ring.unsubmitted.load(Ordering::Acquire) {
-                ring.submit_sq(&*self.enter);
+                ring.submit_sq(&mut guard, &*self.enter);
             }
             guard.release_seq_cst();
             if ring.can_retry_cancel_drain() {
@@ -1533,6 +1658,9 @@ impl Transport for UringTransport {
             target: op_target,
             limit: limit.map(Limit::after),
         };
+        if let Some(limit) = &op_record.limit {
+            ring.ops.set_deadline(slot, limit.at_ns);
+        }
         let (user_data, generation, _piece, built) =
             ring.ops.open(slot, op_record, |user_data, rec| {
                 rec.build_sqes(user_data, self.max_piece)
@@ -1554,7 +1682,7 @@ impl Transport for UringTransport {
                 ring.in_kernel.fetch_add(1, Ordering::AcqRel);
             } else {
                 // SAFETY: the slot stays pinned through reap and we checked SQ room.
-                unsafe { built.push(&mut sq) };
+                unsafe { built.push(&mut sq, &mut guard) };
                 ring.in_kernel.fetch_add(needed, Ordering::AcqRel);
                 if needed == 2 {
                     self.aux_in_kernel.fetch_add(1, Ordering::AcqRel);
@@ -1579,7 +1707,7 @@ impl Transport for UringTransport {
             sq.sync();
         }
 
-        ring.submit_sq(&*self.enter);
+        ring.submit_sq(&mut guard, &*self.enter);
         guard.release_seq_cst();
         if ring.can_retry_cancel_drain() {
             ring.flush_cancels_and_unsubmitted(&*self.enter, &self.aux_in_kernel);
@@ -1598,7 +1726,7 @@ impl Transport for UringTransport {
         if ring.ops.request_cancel(target) != CancelAction::OfferCancel {
             return;
         }
-        if let Some(guard) = ring.sq.try_claim() {
+        if let Some(mut guard) = ring.sq.try_claim() {
             let mut pushed = false;
             {
                 // SAFETY: `guard` holds exclusive access to `ring.sq`.
@@ -1607,7 +1735,7 @@ impl Transport for UringTransport {
                     && !ring.has_cancel_room(sq.len(), sq.capacity())
                 {
                     drop(sq);
-                    ring.submit_sq(&*self.enter);
+                    ring.submit_sq(&mut guard, &*self.enter);
                     // SAFETY: `guard` still holds exclusive access to `ring.sq`.
                     sq = unsafe { ring.uring.submission_shared() };
                 }
@@ -1632,7 +1760,7 @@ impl Transport for UringTransport {
                 }
             }
             if pushed || ring.unsubmitted.load(Ordering::Acquire) {
-                ring.submit_sq(&*self.enter);
+                ring.submit_sq(&mut guard, &*self.enter);
             }
             guard.release_seq_cst();
             if ring.can_retry_cancel_drain() {
@@ -1702,21 +1830,21 @@ impl Transport for UringTransport {
             {
                 ring.flush_cancels_and_unsubmitted(&*self.enter, &self.aux_in_kernel);
             }
-            let Some(mut interrupted) = ring.cq.try_enter() else {
+            let Some(mut reaper) = ring.cq.try_enter() else {
                 continue;
             };
             let mut cqe_count = 0u64;
             while (reaped as u64) < limit {
-                if let Some(token) = interrupted.take() {
+                if let Some(token) = reaper.interrupted.take() {
                     match self.rearm(ring, token) {
                         Rearm::Busy => {
-                            *interrupted = Some(token);
+                            reaper.interrupted = Some(token);
                             break;
                         }
                         Rearm::Submitted => break,
                         Rearm::Ended(credits) => {
                             let cell = ring.ops.interrupted(token);
-                            ring.finish(token, cell, -libc::ECANCELED, credits, sink);
+                            ring.finish(token, cell, -libc::ECANCELED, credits, &mut reaper, sink);
                             reaped += 1;
                             continue;
                         }
@@ -1741,14 +1869,21 @@ impl Transport for UringTransport {
                 if user_data & LINK_TIMEOUT != 0 {
                     self.aux_in_kernel.fetch_sub(1, Ordering::AcqRel);
                     let token = user_data & !LINK_TIMEOUT;
-                    // A rejected timeout can cancel its linked operation. Never replay it.
+                    // A rejected link in the same submission can itself cancel the operation.
                     let cancelled = result == -libc::ECANCELED || result == -libc::EINTR;
                     match ring.ops.reap_link(token, cancelled) {
                         LinkState::Retired => {
+                            reaper.trailing_limits.remove(&token);
                             ring.in_kernel.fetch_sub(1, Ordering::AcqRel);
                         }
-                        LinkState::InFlight => {}
-                        LinkState::Interrupted => *interrupted = Some(token),
+                        LinkState::InFlight(deadline) => {
+                            if result < 0 && !cancelled && result != -libc::ETIME {
+                                reaper
+                                    .detached
+                                    .insert(token, DetachedTimeout::Armed(deadline));
+                            }
+                        }
+                        LinkState::Interrupted => reaper.interrupted = Some(token),
                     }
                     continue;
                 }
@@ -1769,27 +1904,38 @@ impl Transport for UringTransport {
                         // The other CQE may arrive first. Never rebuild a linked pair until
                         // both entries have retired and both CQ credits are ours again.
                         if !linked || link_reaped {
-                            *interrupted = Some(user_data);
+                            // A parked socket has nothing in flight to cancel. Rearm checks its deadline.
+                            reaper.detached.remove(&user_data);
+                            reaper.interrupted = Some(user_data);
                         }
                         continue;
                     }
                 }
-                ring.finish(user_data, cell, result, 1 + usize::from(link_reaped), sink);
+                ring.finish(
+                    user_data,
+                    cell,
+                    result,
+                    1 + usize::from(link_reaped),
+                    &mut reaper,
+                    sink,
+                );
                 reaped += 1;
             }
-            if interrupted.is_some() {
-                interrupted.release_seq_cst();
+            let expired = reaper.expire_detached(ring);
+            if reaper.interrupted.is_some() {
+                reaper.release_seq_cst();
                 if !self.recovers_sockets() {
                     ring.abandon_interrupted();
                 }
             }
             if cqe_count > 0 {
                 ring.timeline.advance(cqe_count);
-                if ring.has_pending_cancels.load(Ordering::Acquire)
-                    || ring.unsubmitted.load(Ordering::Acquire)
-                {
-                    ring.flush_cancels_and_unsubmitted(&*self.enter, &self.aux_in_kernel);
-                }
+            }
+            if (expired || cqe_count > 0)
+                && (ring.has_pending_cancels.load(Ordering::Acquire)
+                    || ring.unsubmitted.load(Ordering::Acquire))
+            {
+                ring.flush_cancels_and_unsubmitted(&*self.enter, &self.aux_in_kernel);
             }
         }
         reaped
