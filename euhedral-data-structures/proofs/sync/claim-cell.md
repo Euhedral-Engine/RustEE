@@ -53,6 +53,26 @@ that thread drops it. The reviewed boundary binds initialization, the
 native `UnsafeCell` references, and Rust destructor dispatch to the
 points-to permission and its lifetime.
 
+For a shared cell created with `new_for_view`, the caller proves a
+payload predicate at the initial view. A successful claim records its
+immediate predecessor. When that predecessor is the initial state or a
+`release_seq_cst_event_with_view` publication, the acquired view contains
+a view at which the acquired value satisfies the predicate. The caller can
+lift that fact to the acquired view if its predicate is monotone.
+
+A publication requires the predicate for the guard's final value at the
+releasing thread's supplied view. The release freezes the permission at a
+view containing that view. The next successful compare-and-exchange acquires
+the permission from that same write. Its guard token identifies the release
+by the cell's ownership instance and the immediately preceding timestamp.
+An earlier receipt still proves visibility but cannot identify the value
+after an intervening claim or an exclusive edit.
+
+Ordinary releases, including implicit drops, carry no publication mark.
+A proof relying on the predicate must establish the marked predecessor
+for each handoff. The claim result describes the payload at acquisition
+only. Mutating the guard requires a new proof before publication.
+
 A free cursor and its view also let an exclusive owner take back the
 payload permission and suspend the flag invariant. Lending that permission
 again installs the current value and view as the new starting point. Earlier
