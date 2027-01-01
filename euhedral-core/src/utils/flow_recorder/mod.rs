@@ -528,13 +528,16 @@ fn cv(standard_deviation: f64, average: f64) -> (out: f64)
     }
 }
 
-} // verus!
-
 impl Default for FlowRecorder {
-    fn default() -> Self {
+    fn default() -> (out: Self)
+        ensures out.initialized(out.window_spec(), Self::DEFAULT_ALPHA),
+            out.window_spec() matches Some(width) && nanos(width) == 10_000_000,
+    {
         Self::new()
     }
 }
+
+} // verus!
 
 #[cfg(test)]
 #[path = "../../../tests/unit/utils/flow_recorder/mod.rs"]

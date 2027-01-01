@@ -1,7 +1,5 @@
 // verus: proven
 
-use std::error::Error;
-use std::fmt;
 use vstd::prelude::*;
 
 verus! {
@@ -79,18 +77,6 @@ impl AverageFlow {
 pub struct SampleOutOfRange(pub u64);
 
 } // verus!
-
-impl fmt::Display for SampleOutOfRange {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "acquisition contention sample {} is outside 0..={ACQUIRE_CONTENTION_SCALE}",
-            self.0
-        )
-    }
-}
-
-impl Error for SampleOutOfRange {}
 
 #[cfg(test)]
 #[path = "../../tests/unit/utils/average_flow.rs"]

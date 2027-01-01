@@ -8,7 +8,7 @@ leaves the average unchanged. The first valid sample becomes the average.
 Thereafter each step moves toward the sample by the integer part of one
 sixteenth of the distance. Verus checks the arithmetic in both directions,
 including absence of overflow, the bounds between the old and new samples,
-and preservation of the scale.
+and preservation of the scale. Error formatting remains native.
 
 ## Worker demand
 
@@ -27,8 +27,8 @@ counters. Shared references use the same cell identities, with exclusive
 permission to update the current values.
 
 The trusted cell operations correspond to standard construction, read and
-write for copyable values. Rust supplies per-thread storage, slot lookup
-and callback dispatch. The proofs start at the slot methods and cover
+write for copyable values. Rust supplies [per-thread storage and callback
+dispatch](../../src/utils/flow_context/local.rs). The proofs start at the slot methods and cover
 individual operations. They rely on native thread isolation and sequential
 access to each permission across nested callbacks.
 
