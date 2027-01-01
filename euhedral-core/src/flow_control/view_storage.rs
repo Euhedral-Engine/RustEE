@@ -1,15 +1,18 @@
 // verus: proven
 //! Callback-local owners retain values by epoch.
 
-use self::native::{Value, WeakValue, clone_strong, data_ptr, downgrade, project_data, upgrade};
+use self::native::{
+    ErasedPtr, Value, WeakValue, clone_strong, data_ptr, downgrade, erased_ptr, project_data,
+    upgrade,
+};
 #[cfg(verus_keep_ghost)]
 use self::native::{
-    data_address, shared_owner, shared_value, stored_type, stored_value, strong_allocation,
-    weak_allocation,
+    data_address, exclusive_owner, exclusive_value, pointer_allocation, shared_owner, shared_value,
+    stored_type, stored_value, strong_allocation, weak_allocation,
 };
 #[cfg(verus_keep_ghost)]
 use std::cell::Ref;
-use std::cell::RefCell;
+use std::cell::{RefCell, RefMut};
 use std::mem::MaybeUninit;
 use std::sync::Arc;
 use vstd::prelude::*;
@@ -321,15 +324,18 @@ pub(super) closed spec fn published_full(
     }
 }
 
-pub(super) fn promote_snapshot(entries: &mut Vec<SnapshotEntry<EntryValue>>, slots: &Slots<Value>)
-    requires slots.valid(), old(entries)@.len() >= slots.epoch_list().len(),
+pub(super) fn promote_snapshot(guard: &mut RefMut<'_, Vec<SnapshotEntry<EntryValue>>>, slots: &Slots<Value>)
+    requires slots.valid(), exclusive_value(old(guard))@.len() >= slots.epoch_list().len(),
     ensures
-        final(entries)@.len() == old(entries)@.len(),
+        exclusive_owner(final(guard)) == exclusive_owner(old(guard)),
+        exclusive_value(final(guard))@.len() == exclusive_value(old(guard))@.len(),
         forall|i: int| 0 <= i < slots.epoch_list().len()
-            ==> published_full(#[trigger] final(entries)@[i], slots.value_list()[i], slots.epoch_list()[i]),
-        forall|i: int| slots.epoch_list().len() <= i < old(entries)@.len()
-            ==> (#[trigger] final(entries)@[i]) == old(entries)@[i],
+            ==> published_full(#[trigger] exclusive_value(final(guard))@[i], slots.value_list()[i], slots.epoch_list()[i]),
+        forall|i: int| slots.epoch_list().len() <= i < exclusive_value(old(guard))@.len()
+            ==> (#[trigger] exclusive_value(final(guard))@[i]) == exclusive_value(old(guard))@[i],
 {
+    let entries = &mut **guard;
+    let ghost before = entries@;
     let epochs = slots.epochs();
     let values = slots.values();
     let mut i = 0;
@@ -340,9 +346,9 @@ pub(super) fn promote_snapshot(entries: &mut Vec<SnapshotEntry<EntryValue>>, slo
             values@ == slots.value_list(),
             epochs.len() == values.len(),
             epochs.len() <= entries@.len(),
-            entries@.len() == old(entries)@.len(),
+            entries@.len() == before.len(),
             forall|j: int| 0 <= j < i ==> published_full(#[trigger] entries@[j], values@[j], epochs@[j]),
-            forall|j: int| i <= j < entries@.len() ==> (#[trigger] entries@[j]) == old(entries)@[j],
+            forall|j: int| i <= j < entries@.len() ==> (#[trigger] entries@[j]) == before[j],
         decreases epochs.len() - i,
     {
         let entry = SnapshotEntry {
@@ -433,15 +439,17 @@ pub(super) fn with_snapshot<T, R>(
 /// Installs a published entry and returns the displaced owner.
 #[inline]
 pub(super) fn install_snapshot<T>(
-    entries: &mut Vec<SnapshotEntry<T>>,
+    guard: &mut RefMut<'_, Vec<SnapshotEntry<T>>>,
     id: usize,
     entry: SnapshotEntry<T>,
 ) -> (previous: SnapshotEntry<T>)
-    requires id < old(entries)@.len(),
+    requires id < exclusive_value(old(guard))@.len(),
     ensures
-        final(entries)@ == old(entries)@.update(id as int, entry),
-        previous == old(entries)@[id as int],
+        exclusive_owner(final(guard)) == exclusive_owner(old(guard)),
+        exclusive_value(final(guard))@ == exclusive_value(old(guard))@.update(id as int, entry),
+        previous == exclusive_value(old(guard))@[id as int],
 {
+    let entries = &mut **guard;
     let mut previous = entry;
     entries.set_and_swap(id, &mut previous);
     previous
@@ -585,6 +593,62 @@ impl<T> Held<T> {
         self.used = 0;
     }
 
+}
+
+impl Held<Value> {
+    #[inline]
+    pub(super) fn pin(&self, epoch: u64) -> (pointer: Option<ErasedPtr>)
+        requires self.initialized(),
+        ensures retained_pointer(self.entries(), epoch, pointer),
+    {
+        let owner = self.find(epoch)?;
+        Some(erased_ptr(owner))
+    }
+
+    #[inline]
+    pub(super) fn retain(&mut self, epoch: u64, owner: Value) -> (pointer: ErasedPtr)
+        requires old(self).appendable(),
+        ensures
+            final(self).appendable(),
+            final(self).entries() == old(self).entries().push((epoch, owner)),
+            pointer_allocation(&pointer) == strong_allocation(&owner),
+    {
+        let pointer = erased_ptr(&owner);
+        self.push(epoch, owner);
+        pointer
+    }
+}
+
+pub(super) closed spec fn retained_pointer(
+    entries: Seq<(u64, Value)>, epoch: u64, pointer: Option<ErasedPtr>,
+) -> bool {
+    match pointer {
+        Some(pointer) => exists|i: int| 0 <= i < entries.len()
+            && (#[trigger] entries[i]).0 == epoch
+            && pointer_allocation(&pointer) == strong_allocation(&entries[i].1)
+            && forall|j: int| 0 <= j < i ==> (#[trigger] entries[j]).0 != epoch,
+        None => forall|i: int| 0 <= i < entries.len() ==> (#[trigger] entries[i]).0 != epoch,
+    }
+}
+
+#[inline]
+pub(super) fn cold_pin(entries: &[(u64, Value)], epoch: u64) -> (pointer: Option<ErasedPtr>)
+    ensures retained_pointer(entries@, epoch, pointer),
+{
+    let owner = retained(entries, epoch)?;
+    Some(erased_ptr(owner))
+}
+
+#[inline]
+pub(super) fn retain_cold(entries: &mut Vec<(u64, Value)>, epoch: u64, owner: Value)
+    -> (pointer: ErasedPtr)
+    ensures
+        final(entries)@ == old(entries)@.push((epoch, owner)),
+        pointer_allocation(&pointer) == strong_allocation(&owner),
+{
+    let pointer = erased_ptr(&owner);
+    entries.push((epoch, owner));
+    pointer
 }
 
 pub(super) closed spec fn retained_value<T>(entries: Seq<(u64, T)>, epoch: u64, value: Option<&T>) -> bool {
