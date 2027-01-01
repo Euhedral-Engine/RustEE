@@ -11,17 +11,20 @@ use vstd::invariant::InvariantPredicate;
 use vstd::open_atomic_invariant;
 use vstd::prelude::*;
 use vstd::resource::Loc;
-use vstd::resource::ghost_var::GhostVar;
+use vstd::resource::algebra::Resource;
 #[cfg(verus_keep_ghost)]
-use vstd::resource::ghost_var::GhostVarAuth;
+use vstd::resource::algebra::ResourceAlgebra;
+use vstd::resource::frac::FractionRA;
 use vstd::thread::IsThread;
 
 verus! {
 
 broadcast use group_view_history;
 
-pub(crate) type Right = GhostVar<()>;
+pub(crate) type Right = Resource<FractionRA>;
+pub(crate) type Notification = (bool, Tracked<Option<Right>>);
 type Set = (bool, Tracked<Option<Right>>, Ghost<Event>, Tracked<IsThread>);
+type CloseStart = (bool, Tracked<Option<Right>>, Ghost<Option<(Event, Event)>>, Tracked<Option<IsThread>>);
 type Key = (CellId, nat, Loc);
 type State = (AtomicPointsTo<bool>, Option<Right>);
 struct FlagState;
@@ -33,7 +36,7 @@ impl InvariantPredicate<Key, State> for FlagState {
         &&& history.get_value(key.1) == Some(false)
         &&& forall|t: nat| #[trigger] history.get_value(t) == Some(false) ==> t == key.1
         &&& state.1.is_some() == !history.contains_timestamp(key.1 + 1)
-        &&& state.1 matches Some(right) ==> right.id() == key.2
+        &&& state.1 matches Some(right) ==> right.loc() == key.2 && right.value() == FractionRA::Frac(1real)
             && forall|t: nat| #[trigger] history.contains_timestamp(t) ==> t == key.1
     }
 }
@@ -62,11 +65,23 @@ impl EdgeFlag {
         self.invariant@.constant().2
     }
 
+    pub(crate) open spec fn authorizes(&self, right: Right) -> bool {
+        right.loc() == self.transition() && right.value() == FractionRA::Frac(1real)
+    }
+
+    pub(crate) proof fn excludes_duplicate(&self, tracked mut first: Right, tracked second: &Right)
+        requires self.authorizes(first), self.authorizes(*second),
+        ensures false,
+    {
+        first.validate_2(second);
+        assert(FractionRA::op(first.value(), second.value()) == FractionRA::Invalid);
+    }
+
     pub(crate) fn new() -> (flag: Self) {
         let (atomic, Tracked(point), Tracked(initial_view), Ghost(first)) =
             PAtomicWeakBool::new(false);
-        let tracked (_, right) = GhostVarAuth::new(());
-        let ghost key = (atomic.loc(), first, right.id());
+        let tracked right = Resource::alloc(FractionRA::Frac(1real));
+        let ghost key = (atomic.loc(), first, right.loc());
         proof {
             let history = point.hist();
             assert(history.get(first) == Some((false, initial_view@)));
@@ -119,7 +134,7 @@ impl EdgeFlag {
     ) -> (out: Set)
         ensures
             out.0 == out.1@.is_some(),
-            out.1@ matches Some(right) ==> right.id() == self.transition(),
+            out.1@ matches Some(right) ==> self.authorizes(right),
             records(*old(local), *final(local), out.3@, out.2@),
             out.2@.kind() matches EventKind::Write { location, timestamp, seq_cst }
                 && location == self.invariant@.constant().0 && seq_cst
@@ -164,40 +179,34 @@ impl EdgeFlag {
     }
 
     #[inline]
-    fn set(&self) -> (out: (bool, Tracked<Option<Right>>))
+    pub(crate) fn notify<T>(&self, receiver: Option<T>, callback: impl FnOnce(T))
+        -> (out: Notification)
+        requires receiver matches Some(target) ==> callback.requires((target,)),
         ensures
             out.0 == out.1@.is_some(),
-            out.1@ matches Some(right) ==> right.id() == self.transition(),
+            out.1@ matches Some(right) ==> self.authorizes(right),
+            out.0 ==> (receiver matches Some(target) && callback.ensures((target,), ())),
     {
+        let Some(target) = receiver else {
+            return (false, Tracked(None));
+        };
         let mut local = LocalOrder::begin();
         let tracked mut view = ViewSeen::new();
         let (won, right, _, _) = self.set_recorded(&mut local, Tracked(&mut view));
-        (won, right)
-    }
-
-    #[inline]
-    pub(crate) fn notify(&self, callback: impl FnOnce()) -> (out: (bool, Tracked<Option<Right>>))
-        requires callback.requires(()),
-        ensures
-            out.0 == out.1@.is_some(),
-            out.1@ matches Some(right) ==> right.id() == self.transition(),
-            out.0 ==> callback.ensures((), ()),
-    {
-        let (won, right) = self.set();
         if won {
-            callback();
+            callback(target);
         }
         (won, right)
     }
 
     #[inline]
     pub(crate) fn begin_close(&self, local: &mut LocalOrder)
-        -> (out: (bool, Tracked<Option<Right>>, Ghost<Option<(Event, Event)>>, Tracked<Option<IsThread>>))
+        -> (out: CloseStart)
         ensures
             out.0 == out.1@.is_some(),
             out.0 == out.2@.is_some(),
             out.0 == out.3@.is_some(),
-            out.1@ matches Some(right) ==> right.id() == self.transition(),
+            out.1@ matches Some(right) ==> self.authorizes(right),
             out.2@ matches Some((swap, fence)) ==> swap.occurred() && fence.occurred()
                 && swap.execution() == execution() && fence.execution() == execution()
                 && swap.kind() == (EventKind::Write {

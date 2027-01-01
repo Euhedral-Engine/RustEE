@@ -1,7 +1,7 @@
 // verus: proven
 //! The downstream slot moves its inline payload permission from empty to published.
 
-use super::edge_flag::EdgeFlag;
+use super::edge_flag::{EdgeFlag, Notification};
 use core::marker::PhantomData;
 use core::sync::atomic::Ordering;
 use euhedral_weak_memory::atomic_weak::full_fence::*;
@@ -26,6 +26,8 @@ use borrow::{Borrow, borrow_published};
 #[cfg(verus_keep_ghost)]
 #[path = "verus/edge_order.rs"]
 mod order;
+#[cfg(verus_keep_ghost)]
+pub(crate) use order::paired_notification;
 
 verus! {
 
@@ -141,6 +143,7 @@ impl<T> EdgeSlot<T> {
     }
 
     #[inline]
+    #[allow(clippy::redundant_pattern_matching, reason = "Verus rejects is_ok inside an open atomic invariant")]
     fn claim(&self) -> (out: (bool, Tracked<Ticket<T>>))
         ensures
             out.0 == out.1@.is_some(),
@@ -364,7 +367,7 @@ impl<T> EdgeSlot<T> {
     }
 
     #[inline]
-    pub(crate) fn install_receiver(&self, closed: &EdgeFlag, value: T)
+    fn install_receiver(&self, closed: &EdgeFlag, value: T)
         -> (out: (Result<Option<&T>, T>, Ghost<Option<AttachTrace>>))
         ensures
             match out.0 {
@@ -390,7 +393,7 @@ impl<T> EdgeSlot<T> {
     }
 
     #[inline]
-    pub(crate) fn close_and_get<'a>(&'a self, closed: &EdgeFlag)
+    fn close_and_get<'a>(&'a self, closed: &EdgeFlag)
         -> (out: (bool, Option<&'a T>, Ghost<Option<CloseTrace>>))
         ensures
             out.0 == out.2@.is_some(),
@@ -409,6 +412,73 @@ impl<T> EdgeSlot<T> {
         (true, value, Ghost(Some((swap, fence, read))))
     }
 
+
+    #[inline]
+    pub(crate) fn attach_and_notify<'a, R>(
+        &'a self, closed: &EdgeFlag, told: &EdgeFlag, value: T,
+        select: impl FnOnce(&'a T) -> Option<R>, callback: impl FnOnce(R),
+    ) -> (out: (Result<(), T>, Ghost<Option<(AttachTrace, bool)>>, Notification))
+        requires
+            forall|target: &'a T| #[trigger] select.requires((target,)),
+            forall|target: &'a T, receiver: R| #[trigger] select.ensures((target,), Some(receiver))
+                ==> callback.requires((receiver,)),
+        ensures
+            out.2.0 == out.2.1@.is_some(),
+            out.2.1@ matches Some(right) ==> told.authorizes(right),
+            match out.0 {
+                Err(refused) => refused == value && out.1@.is_none() && !out.2.0,
+                Ok(()) => out.1@ matches Some((trace, observed)) && self.attach_trace(closed, trace, observed)
+                    && (out.2.0 ==> observed),
+            },
+            out.2.0 ==> exists|target: &'a T, receiver: R|
+                #[trigger] select.ensures((target,), Some(receiver)) && callback.ensures((receiver,), ()),
+    {
+        let (installed, Ghost(trace)) = self.install_receiver(closed, value);
+        match installed {
+            Err(refused) => (Err(refused), Ghost(None), (false, Tracked(None))),
+            Ok(candidate) => {
+                let ghost observed = candidate.is_some();
+                let receiver = match candidate {
+                    Some(target) => select(target),
+                    None => None,
+                };
+                let notification = told.notify(receiver, callback);
+                (Ok(()), Ghost(Some((trace.unwrap(), observed))), notification)
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn close_and_notify<'a, R>(
+        &'a self, closed: &EdgeFlag, told: &EdgeFlag,
+        select: impl FnOnce(&'a T) -> Option<R>, callback: impl FnOnce(R),
+    ) -> (out: (bool, Ghost<Option<(CloseTrace, bool)>>, Notification))
+        requires
+            forall|target: &'a T| #[trigger] select.requires((target,)),
+            forall|target: &'a T, receiver: R| #[trigger] select.ensures((target,), Some(receiver))
+                ==> callback.requires((receiver,)),
+        ensures
+            out.0 == out.1@.is_some(),
+            out.2.0 == out.2.1@.is_some(),
+            out.2.1@ matches Some(right) ==> told.authorizes(right),
+            out.1@ matches Some((trace, observed)) ==> self.close_trace(closed, trace, observed)
+                && (out.2.0 ==> observed),
+            out.2.0 ==> exists|target: &'a T, receiver: R|
+                #[trigger] select.ensures((target,), Some(receiver)) && callback.ensures((receiver,), ()),
+    {
+        let (closed, candidate, Ghost(trace)) = self.close_and_get(closed);
+        let ghost observed = candidate.is_some();
+        let receiver = match candidate {
+            Some(target) => select(target),
+            None => None,
+        };
+        let notification = told.notify(receiver, callback);
+        let ghost receipt = match trace {
+            Some(receipt) => Some((receipt, observed)),
+            None => None,
+        };
+        (closed, Ghost(receipt), notification)
+    }
 
     #[inline]
     pub(crate) fn try_install(&self, value: T) -> (out: Result<(), T>)

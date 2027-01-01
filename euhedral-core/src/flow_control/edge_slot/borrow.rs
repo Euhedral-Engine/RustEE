@@ -53,9 +53,9 @@ impl<T> Borrow<T> {
 /// the returned reference even after the publication invariant has been closed.
 #[inline(always)]
 #[verifier::external_body]
-pub(super) fn borrow_published<'a, T>(
-    cell: &'a PCell<T>, Tracked(witness): Tracked<Borrow<T>>,
-) -> (value: &'a T)
+pub(super) fn borrow_published<T>(
+    cell: &PCell<T>, Tracked(witness): Tracked<Borrow<T>>,
+) -> (value: &T)
     requires witness.cell() == cell.id(),
     ensures *value == witness.value(),
     opens_invariants none

@@ -89,6 +89,13 @@ pub(crate) enum Downstream {
 }
 
 impl Downstream {
+    fn receiver(&self) -> Option<&dyn LatticeReceiver> {
+        match self {
+            Self::Receiver(receiver) => Some(receiver.as_ref()),
+            _ => None,
+        }
+    }
+
     fn from_node(node: Arc<dyn LatticeNode>) -> Self {
         match FastNode::from_node(node) {
             FastNode::Vertex(vertex) => Self::Vertex(vertex),
@@ -322,14 +329,15 @@ impl LatticeEdge {
     /// instead. A receiver added to an edge that has closed is told it completed, once, whether the edge took it or
     /// refused it.
     pub fn add_downstream(&self, receiver: Arc<dyn LatticeReceiver>) {
-        let (outcome, _) = self
-            .downstream
-            .install_receiver(&self.closed, Downstream::Receiver(receiver));
+        let (outcome, _, _) = self.downstream.attach_and_notify(
+            &self.closed,
+            &self.told,
+            Downstream::Receiver(receiver),
+            Downstream::receiver,
+            LatticeReceiver::on_complete,
+        );
         let receiver = match self.await_installation(outcome) {
-            Ok(receiver) => {
-                self.tell_complete(receiver);
-                return;
-            }
+            Ok(()) => return,
             Err(Downstream::Receiver(receiver)) => receiver,
             Err(_) => unreachable!("the value handed back is the receiver set"),
         };
@@ -438,24 +446,17 @@ impl LatticeEdge {
         self.downstream.live(&self.closed).0
     }
 
-    /// Tells the receiver below, if any, that the edge completed, unless something did already.
-    fn tell_complete(&self, downstream: Option<&Downstream>) {
-        if let Some(Downstream::Receiver(receiver)) = downstream {
-            self.told.notify(|| receiver.on_complete());
-        }
-    }
-
     /// Closes the edge for good: pushes stop reaching its downstream, and a receiver is told it is complete.
     /// Returns whether this call closed it.
     pub fn close_edge(&self) -> bool {
-        // A successful close fences before checking the slot. Either an attach observes closure
-        // or the close observes its publication.
-        let (closed, downstream, _) = self.downstream.close_and_get(&self.closed);
-        if !closed {
-            return false;
-        }
-        self.tell_complete(downstream);
-        true
+        self.downstream
+            .close_and_notify(
+                &self.closed,
+                &self.told,
+                Downstream::receiver,
+                LatticeReceiver::on_complete,
+            )
+            .0
     }
 
     /// Runs `action` once this edge can no longer receive frames from its parent: right away

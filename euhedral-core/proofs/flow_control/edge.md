@@ -25,8 +25,10 @@ sequentially consistent order would place ready before the closure check, the
 closure check before the closing swap, the swap before the fence, and the
 fence before ready. This contradicts the strict order. An installer that
 observes closure carries its publication view into the payload read so that it
-observes its own ready store. The native edge uses the acquired receiver and
-the notification flag to invoke the callback.
+observes its own ready store. Both paths select an eligible receiver from
+the acquired target and use the same notification flag. The callback winner
+returns the flag's exclusive transition right. The paired proof rules
+out two callback winners.
 
 # Frame handoff
 
