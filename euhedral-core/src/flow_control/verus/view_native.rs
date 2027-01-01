@@ -1,6 +1,7 @@
 // verus: trusted
 //! Standard reference-counted allocation operations used by views.
 
+use std::any::Any;
 #[cfg(verus_keep_ghost)]
 use std::cell::{Ref, RefCell};
 #[cfg(verus_keep_ghost)]
@@ -13,46 +14,83 @@ verus! {
 
 #[repr(transparent)]
 #[verifier::external_body]
-#[verifier::accept_recursive_types(T)]
-pub(in crate::flow_control) struct WeakRef<T: ?Sized>(Weak<T>);
+pub(in crate::flow_control) struct Value(Arc<dyn Any + Send + Sync>);
 
-pub uninterp spec fn strong_allocation<T: ?Sized>(value: &Arc<T>) -> nat;
-
-pub uninterp spec fn weak_allocation<T: ?Sized>(value: &WeakRef<T>) -> nat;
-
-#[inline]
+#[repr(transparent)]
 #[verifier::external_body]
-pub(in crate::flow_control) fn clone_strong<T: ?Sized>(value: &Arc<T>) -> (clone: Arc<T>)
-    ensures
-        strong_allocation(&clone) == strong_allocation(value),
-{
-    Arc::clone(value)
+pub(in crate::flow_control) struct WeakValue(Weak<dyn Any + Send + Sync>);
+
+pub uninterp spec fn strong_allocation(value: &Value) -> nat;
+
+pub uninterp spec fn weak_allocation(value: &WeakValue) -> nat;
+
+pub uninterp spec fn stored_type<T>(allocation: nat) -> bool;
+
+pub uninterp spec fn stored_value<T>(allocation: nat) -> T;
+
+impl Value {
+    #[inline]
+    #[verifier::external_body]
+    pub(in crate::flow_control) fn erase<T: Send + Sync + 'static>(owner: Arc<T>) -> (value: Self)
+        ensures
+            stored_type::<T>(strong_allocation(&value)),
+            stored_value::<T>(strong_allocation(&value)) == *owner,
+    {
+        Self(owner)
+    }
+
+    #[inline]
+    #[verifier::external_body]
+    pub(in crate::flow_control) fn project<T: Send + Sync + 'static>(&self) -> (value: Option<&T>)
+        ensures
+            value.is_some() <==> stored_type::<T>(strong_allocation(self)),
+            value.is_some() ==> *value.unwrap() == stored_value::<T>(strong_allocation(self)),
+    {
+        self.0.downcast_ref::<T>()
+    }
+
+    #[inline]
+    #[verifier::external_body]
+    pub(in crate::flow_control) fn downcast<T: Send + Sync + 'static>(self) -> (value: Option<Arc<T>>)
+        ensures
+            value.is_some() <==> stored_type::<T>(strong_allocation(&self)),
+            value.is_some() ==> *value.unwrap() == stored_value::<T>(strong_allocation(&self)),
+    {
+        self.0.downcast::<T>().ok()
+    }
 }
 
 #[inline]
 #[verifier::external_body]
-pub(in crate::flow_control) fn downgrade<T: ?Sized>(value: &Arc<T>) -> (weak: WeakRef<T>)
+pub(in crate::flow_control) fn clone_strong(value: &Value) -> (clone: Value)
+    ensures strong_allocation(&clone) == strong_allocation(value),
+{
+    Value(Arc::clone(&value.0))
+}
+
+#[inline]
+#[verifier::external_body]
+pub(in crate::flow_control) fn downgrade(value: &Value) -> (weak: WeakValue)
     ensures weak_allocation(&weak) == strong_allocation(value),
 {
-    WeakRef(Arc::downgrade(value))
+    WeakValue(Arc::downgrade(&value.0))
 }
 
 #[inline]
 #[verifier::external_body]
-pub(in crate::flow_control) fn upgrade<T: ?Sized>(weak: &WeakRef<T>) -> (value: Option<Arc<T>>)
+pub(in crate::flow_control) fn upgrade(weak: &WeakValue) -> (value: Option<Value>)
     ensures value.is_some() ==> strong_allocation(&value.unwrap()) == weak_allocation(weak),
 {
-    weak.0.upgrade()
+    weak.0.upgrade().map(Value)
 }
 
 #[inline]
 #[verifier::external_body]
-pub(in crate::flow_control) fn same_weak_allocation<T: ?Sized>(a: &WeakRef<T>, b: &WeakRef<T>) -> (same: bool)
+pub(in crate::flow_control) fn same_weak_allocation(a: &WeakValue, b: &WeakValue) -> (same: bool)
     ensures same <==> weak_allocation(a) == weak_allocation(b),
 {
     Weak::ptr_eq(&a.0, &b.0)
 }
-
 
 #[cfg(verus_keep_ghost)]
 #[verifier::external_type_specification]
@@ -83,7 +121,22 @@ pub assume_specification<'a, 'b, T: ?Sized>[<Ref<'a, T> as Deref>::deref](guard:
 } // verus!
 
 #[cfg(not(verus_keep_ghost))]
-impl<T: ?Sized> Clone for WeakRef<T> {
+impl Value {
+    #[inline]
+    pub(in crate::flow_control) fn as_ptr(&self) -> *const (dyn Any + Send + Sync) {
+        Arc::as_ptr(&self.0)
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+impl Clone for Value {
+    fn clone(&self) -> Self {
+        clone_strong(self)
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+impl Clone for WeakValue {
     fn clone(&self) -> Self {
         Self(self.0.clone())
     }

@@ -1,9 +1,11 @@
 // verus: proven
 //! Callback-local owners retain values by epoch.
 
-use self::native::{WeakRef, clone_strong, downgrade, upgrade};
+use self::native::{Value, WeakValue, clone_strong, downgrade, upgrade};
 #[cfg(verus_keep_ghost)]
-use self::native::{shared_owner, shared_value, strong_allocation, weak_allocation};
+use self::native::{
+    shared_owner, shared_value, stored_type, stored_value, strong_allocation, weak_allocation,
+};
 #[cfg(verus_keep_ghost)]
 use std::cell::Ref;
 use std::cell::RefCell;
@@ -181,20 +183,52 @@ impl<T> Slots<T> {
 }
 
 
-pub(super) enum SnapshotSlot<T: ?Sized> {
-    Empty,
-    Full(Arc<T>),
-    Light(WeakRef<T>),
+impl Slots<Value> {
+    pub(super) closed spec fn typed_at<T>(&self, id: usize, epoch: u64) -> bool {
+        &&& self.has_epoch(id, epoch)
+        &&& self.value_list()[id as int].is_some()
+        &&& stored_type::<T>(self.allocation(id))
+    }
+
+    pub(super) closed spec fn allocation(&self, id: usize) -> nat {
+        strong_allocation(&self.value_list()[id as int].unwrap())
+    }
+
+    pub(super) fn project<T: Send + Sync + 'static>(&self, id: usize, epoch: u64)
+        -> (value: Option<&T>)
+        requires self.valid(),
+        ensures
+            value.is_some() <==> self.typed_at::<T>(id, epoch),
+            value.is_some() ==> *value.unwrap() == stored_value::<T>(self.allocation(id)),
+    {
+        self.get(id, epoch)?.project()
+    }
+
+    pub(super) fn clone_typed<T: Send + Sync + 'static>(&self, id: usize, epoch: u64)
+        -> (value: Option<Arc<T>>)
+        requires self.valid(),
+        ensures
+            value.is_some() <==> self.typed_at::<T>(id, epoch),
+            value.is_some() ==> *value.unwrap() == stored_value::<T>(self.allocation(id)),
+    {
+        clone_strong(self.get(id, epoch)?).downcast()
+    }
 }
 
-pub(super) enum SlotRead<'a, T: ?Sized> {
+pub(super) enum SnapshotSlot {
     Empty,
-    Pinned(Arc<T>),
-    Expired(&'a WeakRef<T>),
+    Full(Value),
+    Light(WeakValue),
 }
 
-impl<T: ?Sized> SnapshotSlot<T> {
-    pub(super) fn for_reader(value: Option<&Arc<T>>, light: bool) -> (slot: Self)
+pub(super) enum SlotRead<'a> {
+    Empty,
+    Pinned(Value),
+    Expired(&'a WeakValue),
+}
+
+impl SnapshotSlot {
+    pub(super) fn for_reader(value: Option<&Value>, light: bool) -> (slot: Self)
         ensures
             match value {
                 None => slot is Empty,
@@ -211,7 +245,7 @@ impl<T: ?Sized> SnapshotSlot<T> {
         }
     }
 
-    pub(super) fn read(&self) -> (read: SlotRead<'_, T>)
+    pub(super) fn read(&self) -> (read: SlotRead<'_>)
         ensures
             match self {
                 Self::Empty => read is Empty,
@@ -459,7 +493,7 @@ impl<T> Drop for Held<T> {
 }
 
 #[cfg(not(verus_keep_ghost))]
-impl<T: ?Sized> Clone for SnapshotSlot<T> {
+impl Clone for SnapshotSlot {
     fn clone(&self) -> Self {
         match self {
             Self::Empty => Self::Empty,

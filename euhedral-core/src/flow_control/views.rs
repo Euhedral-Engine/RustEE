@@ -26,7 +26,7 @@ use super::identity::{IdentityAllocator, successor};
 use super::registry::UpstreamRegistry;
 #[cfg(test)]
 use super::view_storage::HELD_INLINE;
-use super::view_storage::native::same_weak_allocation;
+use super::view_storage::native::{Value, same_weak_allocation};
 use super::view_storage::{
     Held, SlotRead, Slots, SnapshotEntry, SnapshotSlot, install_snapshot, retained, snapshot_value,
     with_snapshot,
@@ -42,8 +42,6 @@ use std::sync::{Arc, Weak};
 /// Process-wide monotonic cell epoch generator starting at 1 (0 is reserved for `Entry::EMPTY`),
 /// ensuring no two `Cell<T>` instances across any registries can share an epoch.
 static NEXT_CELL_EPOCH: IdentityAllocator = IdentityAllocator::new();
-
-type Value = Arc<dyn Any + Send + Sync>;
 
 /// A slot of lattice state of type `T`, made by [`UpstreamRegistry::cell`].
 pub struct Cell<T> {
@@ -68,7 +66,7 @@ impl<T> std::fmt::Debug for Cell<T> {
 }
 
 /// The owner of one entry in a reader snapshot.
-type Slot = SnapshotSlot<dyn Any + Send + Sync>;
+type Slot = SnapshotSlot;
 
 /// One value sent to a reader.
 struct Update {
@@ -83,7 +81,7 @@ type Entry = SnapshotEntry<EntryValue>;
 
 #[derive(Clone)]
 struct EntryValue {
-    /// Data pointer derived from `Arc::as_ptr(&value).cast::<()>()` when `slot` is `Slot::Full`,
+    /// Data pointer derived from `value.as_ptr().cast::<()>()` when `slot` is `Slot::Full`,
     /// or null for `Slot::Empty` and `Slot::Light`.
     raw_ptr: *const (),
     slot: Slot,
@@ -101,7 +99,7 @@ impl Entry {
     #[inline]
     fn from_slot(epoch: u64, slot: Slot) -> Self {
         let raw_ptr = match &slot {
-            Slot::Full(value) => Arc::as_ptr(value).cast::<()>(),
+            Slot::Full(value) => value.as_ptr().cast::<()>(),
             Slot::Empty | Slot::Light(_) => std::ptr::null(),
         };
         Self {
@@ -466,7 +464,7 @@ impl UpstreamRegistry {
             "cell does not belong to this registry"
         );
         let _cold = HotScope::leave();
-        let value: Option<Value> = value.map(|value| value as Value);
+        let value: Option<Value> = value.map(Value::erase);
         let replaced = self.views().store.lock().replace(cell.id, value);
         // Outside the lock: dropping the last holder of a generation may take lifecycle locks of its own.
         drop(replaced);
@@ -491,12 +489,10 @@ impl UpstreamRegistry {
             "cell does not belong to this registry"
         );
         let _cold = HotScope::leave();
-        let value: Option<Value> = value.map(|value| value as Value);
+        let value: Option<Value> = value.map(Value::erase);
         let replaced = {
             let mut store = self.views().store.lock();
-            let held = store.slots.values()[cell.id]
-                .as_ref()
-                .and_then(|held| held.downcast_ref::<T>());
+            let held = store.slots.project::<T>(cell.id, cell.epoch);
             if !expected(held) {
                 return false;
             }
@@ -537,8 +533,7 @@ impl UpstreamRegistry {
         );
         let _cold = HotScope::leave();
         let store = self.views().store.lock();
-        let value = store.slots.values().get(cell.id)?.clone()?;
-        value.downcast::<T>().ok()
+        store.slots.clone_typed::<T>(cell.id, cell.epoch)
     }
 
     /// Makes the calling thread a full reader: it gets a mailbox and a view that holds the values, and reads the cells
@@ -955,12 +950,12 @@ impl View<'_> {
         held: &RefCell<Held<Value>>,
         cell: &Cell<T>,
     ) -> Option<&T> {
-        let existing = held.borrow().find(cell.epoch).map(Arc::as_ptr);
+        let existing = held.borrow().find(cell.epoch).map(Value::as_ptr);
         let pointer = match existing {
             Some(pointer) => pointer,
             None => match Self::upgrade(state, cell) {
                 Found::Value(value) => {
-                    let pointer = Arc::as_ptr(&value);
+                    let pointer = value.as_ptr();
                     held.borrow_mut().push(cell.epoch, value);
                     pointer
                 }
@@ -982,11 +977,11 @@ impl View<'_> {
             return None;
         }
         let mut cold = self.cold.take().unwrap_or_default();
-        let existing = retained(&cold, cell.epoch).map(Arc::as_ptr);
+        let existing = retained(&cold, cell.epoch).map(Value::as_ptr);
         let pointer = match existing {
             Some(pointer) => Some(pointer),
             None => cell.views.value(cell.id, cell.epoch).map(|value| {
-                let pointer = Arc::as_ptr(&value);
+                let pointer = value.as_ptr();
                 cold.push((cell.epoch, value));
                 pointer
             }),
