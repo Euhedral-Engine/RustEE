@@ -8,7 +8,10 @@ the [default Frame methods](proofs/frames/ownership.md#default-frame-methods),
 header updates and the local behavior of each frame form.
 
 The [generics proofs](proofs/README.md#generics) cover interface defaults,
-ownership transfer, execution and finalizer selection.
+ownership transfer, execution and finalizer selection. The
+`euhedral_core::generic_ordering` proof handles cover source access,
+receiver publication, admission and drain, key ownership and poll timing
+arithmetic.
 
 ## Boundaries
 

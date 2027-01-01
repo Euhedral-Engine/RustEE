@@ -149,6 +149,8 @@ Compact index of RustEE changes, newest first. Scan [Breaking Changes](#breaking
 
 | Date | Crates | Label | Upgrade Impact | Summary | Details |
 |---|---|---|---|---|---|
+| 2026-12-31 | weak-memory | `api` | Additive | Strong pointer comparison and Acquire swaps | [Details](docs/changelog/2026-12.md#strong-pointer-comparison-and-acquire-swaps-euhedral-weak-memory-2026-12-31) |
+| 2026-12-31 | core | `fix` | Behavior | Drop a displaced key before the debug assertion | [Details](docs/changelog/2026-12.md#drop-a-displaced-key-before-the-debug-assertion-euhedral-core-2026-12-31) |
 | 2026-12-31 | core | `fix` | Behavior | Finalize failed frames when logging panics | [Details](docs/changelog/2026-12.md#finalize-failed-frames-when-logging-panics-euhedral-core-2026-12-31) |
 | 2026-12-31 | core | `tests` | None | Generics and executor proofs | [Details](docs/changelog/2026-12.md#generics-and-executor-proofs-euhedral-core-2026-12-31) |
 | 2026-12-31 | io | `fix` | Behavior | Retry queued operations after a short io_uring submission | [Details](docs/changelog/2026-12.md#retry-queued-operations-after-a-short-io_uring-submission-2026-12-31) |

@@ -32,6 +32,17 @@ ordering handles exported by `euhedral_core::frame_ordering`.
 
 - [Interfaces](generics/interfaces.md) cover default behavior and ownership transfer.
 - [Executors](generics/executors.md) cover dispatch, finalizer selection, batch order and recovery.
+- [Source access](generics/source-cell.md) tracks the exclusive permit from claim to release.
+- [Receiver publication](generics/downstream-slot.md) identifies a single notification owner when
+  attachment and completion overlap. The caller supplies a valid order for the SeqCst events.
+- [Admission and drain](generics/drain-count.md) cover refusal, closing and the unique transition to closed and empty.
+- [Key ownership and pacing](generics/key-slot.md) cover key transfers, polling windows and deadlines.
+
+Verus clients import `ViewSeen` and the `source`, `downstream`, `drain`,
+`key` and `pacing` modules from `euhedral_core::generic_ordering`.
+Use `proof_with!` to supply the thread view and bind receipts on a call.
+For example, `drain::State::close` returns true exactly when the caller
+receives the drain permission.
 
 ## Verification scope
 
@@ -43,7 +54,10 @@ module declarations.
 
 The native source checks compare module declarations, dispatch bodies,
 arguments and result handling against the reviewed sources for
-[ingest](../../tests/verus_trust/ingest.rs) and [frames](../../tests/verus_trust/frames.rs). The [trust checks](../../docs/verus/trust-checks.md)
+[ingest](../../tests/verus_trust/ingest.rs),
+[frames](../../tests/verus_trust/frames.rs) and
+[generics](../../tests/verus_trust/generics.rs).
+The [trust checks](../../docs/verus/trust-checks.md)
 audit the boundary between the verified and native builds. Native callbacks
 require review.
 
