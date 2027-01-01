@@ -51,21 +51,26 @@ survives the refusal.
 
 The last release under a live vertex permanently retires an edge before
 starting its downstream close. The close runs outside the lifecycle lock.
-Close retirements wait for all registered generation references and pending
-downstream closes, including when a downstream reenters the close operation.
-Dropping a vertex without closing it leaves its downstreams alone. Surviving
-generations retain their routing identity until they release the edges.
+While the vertex is live, close retirements wait for all registered generation
+references and pending downstream closes, including on reentry. Dropping the
+last vertex owner hands off pending callbacks to a thread immediately. Held
+generations retain their identities until release and then leave downstreams
+alone.
 
 Remapping reserves its generation before setting parent links. Its final
 publication checks the close flag under the registry's publication lock.
-Closing sends an empty generation through the same lock. A generation refused
-at publication releases its reservations through the ordinary retirement path.
+Closing sends an empty generation through the same lock. Once reservation
+succeeds, the call reports acceptance even if close wins publication. The
+unpublished generation releases its reservations through ordinary retirement.
 
 ## Upstream registration
 
 Registration reserves the right to count an interceptor before offering it to
 worker queues. Completion before reservation skips both count updates. If
 completion wins during registration, registration balances its increment.
-Once registration settles, the first completion owns the decrement. An unwind
-from publication runs the same completion transition. Observers can sample the
-counter during a registering handle's settlement.
+A linear obligation follows the count through these transitions. The first
+completion of a settled registration takes the obligation and uses it to
+decrement. Publication unwind runs that same completion transition and
+schedules source release when it wins. Observers can sample the counter during
+settlement. Close ends the attachment drain wait and completes an attachment
+that reaches the registration decision after close.

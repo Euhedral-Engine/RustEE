@@ -3307,3 +3307,156 @@ fn external_interceptor_push_routes_while_open_and_stops_after_close() {
     assert_eq!(receiver.received(), [1, 2]);
     counts.assert_plainly_dropped(2);
 }
+
+#[test]
+fn a_reserved_mapping_is_accepted_when_close_wins_publication() {
+    struct ClosingChild {
+        edge: Arc<LatticeEdge>,
+        vertex: Weak<LatticeVertex>,
+        close_started: AtomicBool,
+    }
+
+    impl LatticeNode for ClosingChild {
+        fn edge(&self) -> &LatticeEdge {
+            if let Some(vertex) = self.vertex.upgrade()
+                && !self.close_started.load(Ordering::Acquire)
+            {
+                let reserved = vertex.book.lock().references.contains_key(&key(&self.edge));
+                if reserved && !self.close_started.swap(true, Ordering::AcqRel) {
+                    vertex.close();
+                }
+            }
+            &self.edge
+        }
+
+        fn push(&self, frame: FrameBox) {
+            self.edge.push(frame);
+        }
+
+        fn on_error(&self, error: Failure) {
+            self.edge.on_error(error);
+        }
+
+        fn close(&self) {
+            self.edge.close();
+        }
+
+        fn is_closed(&self) -> bool {
+            self.edge.is_edge_closed()
+        }
+    }
+
+    let registry = registry();
+    let vertex = LatticeVertex::new(&registry, "close-during-remap", 1);
+    let (edge, _) = receiving_edge(&registry);
+    let child = Arc::new(ClosingChild {
+        edge: edge.clone(),
+        vertex: Arc::downgrade(&vertex),
+        close_started: AtomicBool::new(false),
+    });
+    assert!(map(&vertex, &[0], &[Some(child)]));
+    assert!(vertex.is_closed());
+    assert!(edge.is_closed());
+    assert!(vertex.hold_routing().is_empty());
+}
+
+#[test]
+fn closing_a_draining_vertex_releases_an_attaching_source() {
+    struct ClosingSource {
+        vertex: Weak<LatticeVertex>,
+        completed: AtomicBool,
+    }
+
+    impl LatticeSource for ClosingSource {
+        fn add_downstream(self: Arc<Self>, downstream: Arc<dyn LatticeReceiver>) {
+            self.vertex
+                .upgrade()
+                .expect("live attaching vertex")
+                .close();
+            downstream.add_upstream(self);
+        }
+
+        fn pull(
+            &self,
+            _consumer: &mut dyn FnMut(FrameBox),
+            _stop: &mut dyn FnMut(&FrameBox) -> bool,
+            _demand: u64,
+        ) -> u64 {
+            0
+        }
+
+        fn request(&self, _demand: u64) {}
+
+        fn complete(&self) {
+            self.completed.store(true, Ordering::Release);
+        }
+
+        fn is_complete(&self) -> bool {
+            self.completed.load(Ordering::Acquire)
+        }
+    }
+
+    let registry = registry();
+    let vertex = LatticeVertex::new(&registry, "close-while-draining", 1);
+    vertex.set_drain(true);
+    let source = Arc::new(ClosingSource {
+        vertex: Arc::downgrade(&vertex),
+        completed: AtomicBool::new(false),
+    });
+    let (finished, result) = mpsc::channel();
+    let attaching = thread::spawn({
+        let vertex = vertex.clone();
+        let source = source.clone();
+        move || finished.send(vertex.ingest(source).err()).unwrap()
+    });
+    let result = result.recv_timeout(HANG);
+    vertex.set_drain(false);
+    attaching.join().unwrap();
+
+    assert_eq!(
+        result.expect("the attaching source did not settle after close"),
+        Some(IngestError::Closed)
+    );
+    assert!(source.is_complete());
+    assert_eq!(registry.upstream_handle_count(), 0);
+}
+
+#[test]
+fn a_panicking_close_payload_cannot_interrupt_other_downstream_closes() {
+    struct PanickingPayload;
+
+    impl Drop for PanickingPayload {
+        fn drop(&mut self) {
+            panic!("the close payload failed during disposal");
+        }
+    }
+
+    struct BrokenReceiver;
+
+    impl LatticeTerminal for BrokenReceiver {
+        fn add_upstream(&self, _upstream: Arc<dyn LatticeSource>) {}
+    }
+
+    impl LatticeReceiver for BrokenReceiver {
+        fn push(&self, _frame: FrameBox) {}
+
+        fn on_complete(&self) {
+            panic::panic_any(PanickingPayload);
+        }
+
+        fn on_error(&self, _error: Failure) {}
+    }
+
+    let registry = registry();
+    let vertex = LatticeVertex::new(&registry, "close-payload", 2);
+    let broken = LatticeEdge::new(&registry, Arc::new(AtomicBool::new(false)));
+    broken.add_downstream(Arc::new(BrokenReceiver));
+    let (ordinary, receiver) = receiving_edge(&registry);
+    assert!(map(&vertex, &[0, 1], &[node(&broken), node(&ordinary)]));
+    let (retired, after_close) = counter();
+
+    vertex.close_after_routes_retire(after_close);
+
+    assert!(receiver.is_completed());
+    assert_eq!(retired.load(Ordering::Acquire), 1);
+}
