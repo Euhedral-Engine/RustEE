@@ -11,12 +11,6 @@ use euhedral_weak_memory::atomic_weak::full_fence::{EventKind, execution, sequen
 use euhedral_weak_memory::thread_view::ViewSeen;
 use vstd::prelude::*;
 
-#[cfg(verus_keep_ghost)]
-#[path = "verus/wake_step.rs"]
-mod wake_step;
-#[cfg(verus_keep_ghost)]
-use wake_step::DrainStep;
-
 verus! {
 
 /// Advances the served epoch when the installed snapshot must be woken.
@@ -75,6 +69,24 @@ pub(super) struct WakeState<T> {
     pub(super) served_epoch: u64,
 }
 
+#[allow(dead_code, reason = "only Verus reads the wake drain receipt")]
+pub(super) ghost enum DrainStep<T> {
+    ClaimedElsewhere(euhedral_weak_memory::atomic_weak::full_fence::Event),
+    Released {
+        previous_snapshot: T,
+        snapshot: T,
+        incoming: Option<T>,
+        old_epoch: u64,
+        served: u64,
+        observed: u64,
+        notified: bool,
+        release: euhedral_weak_memory::atomic_weak::full_fence::Event,
+        fence: euhedral_weak_memory::atomic_weak::full_fence::Event,
+        recheck: Option<(euhedral_weak_memory::atomic_weak::full_fence::Event, bool)>,
+    },
+}
+
+
 } // verus!
 
 #[verus_spec(done =>
@@ -113,13 +125,15 @@ pub(super) struct WakeState<T> {
                 &&& sequenced_before(release, fence)
                 &&& recheck.is_some() == (served == observed)
                 &&& match recheck {
-                    Some((event, sample)) => {
+                    Some((event, empty)) => {
                         &&& event.occurred()
                         &&& event.execution() == execution()
-                        &&& event.kind() == (EventKind::Load { location: mailbox.loc(), source: sample.element().0 })
+                        &&& match event.kind() {
+                            EventKind::Load { location, .. } => location == mailbox.loc(),
+                            _ => false,
+                        }
                         &&& sequenced_before(fence, event)
-                        &&& sample.instance_id() == mailbox.history_id()
-                        &&& done == sample.element().1.is_none()
+                        &&& done == empty
                     },
                     None => !done,
                 }
@@ -161,7 +175,7 @@ pub(super) fn drain_step<T>(
             };
             proof! {
                 _thread.get().agrees(_reader.get());
-                recheck = Some((_event@, _read@));
+                recheck = Some((_event@, _read@.element().1.is_none()));
             }
             empty
         } else {

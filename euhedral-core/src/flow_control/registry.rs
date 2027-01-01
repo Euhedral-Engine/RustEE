@@ -2,7 +2,7 @@ use super::handoff::publish;
 use super::identity::IdentityAllocator;
 use super::registry_owner::RegistryOwner;
 use super::registry_workers::{
-    Worker, append_worker, publish_registered, withdraw_worker, worker_index,
+    Worker, append_worker, publish_all_registered, withdraw_worker, worker_index,
 };
 use super::upstream_handoff::UpstreamHandoff;
 use super::upstream_queue::{Entry, UpstreamHandle, UpstreamQueue};
@@ -330,9 +330,7 @@ impl UpstreamRegistry {
         if state.handles.len() >= state.next_compact_len {
             state.compact_handles();
         }
-        for index in 0..state.workers.len() {
-            publish_registered(&state.workers, index, Entry::new(handle.clone()));
-        }
+        publish_all_registered(&state.workers, || Entry::new(handle.clone()));
         state.handles.push(handle);
         self.upstream_count.increment_and_get();
         log::trace!("added an upstream handle");

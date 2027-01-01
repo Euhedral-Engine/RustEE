@@ -112,3 +112,87 @@ pub(super) fn publish_registered<T, E>(workers: &[Worker<T, E>], index: usize, i
     proof_with! { |= Tracked(receipt) }
     ()
 }
+
+#[cfg(verus_keep_ghost)]
+#[path = "verus/registry_broadcast.rs"]
+mod broadcast;
+#[cfg(verus_keep_ghost)]
+use broadcast::{BroadcastReceipts, WorkerOffers, can_publish};
+
+/// Publishes one new entry to each producer in the locked roster.
+#[verus_spec(
+    with Tracked(access): Tracked<&mut WorkerOffers<E>>
+        -> receipts: Tracked<BroadcastReceipts<E>>
+    requires
+        make_entry.requires(()),
+        forall|i: int| old(access).contains_key(i) <==> 0 <= i < workers@.len(),
+        forall|i: int| 0 <= i < workers@.len() ==> #[trigger] can_publish(&workers@[i].producer, old(access)[i])
+            && old(access)[i].1.remaining() >= 2,
+    ensures
+        forall|i: int| final(access).contains_key(i) <==> 0 <= i < workers@.len(),
+        forall|i: int| receipts@.contains_key(i) <==> 0 <= i < workers@.len(),
+        forall|i: int| 0 <= i < workers@.len() ==> {
+            &&& #[trigger] can_publish(&workers@[i].producer, final(access)[i])
+            &&& final(access)[i].0 == old(access)[i].0
+            &&& final(access)[i].2 == old(access)[i].2
+            &&& final(access)[i].1.remaining() == old(access)[i].1.remaining() - 2
+            &&& final(access)[i].3@.contains(old(access)[i].3@)
+            &&& receipts@[i].1.accepted()
+            &&& final(access)[i].0.published_offer(&receipts@[i].1, receipts@[i].0@)
+            &&& make_entry.ensures((), receipts@[i].0@)
+        },
+    opens_invariants any
+)]
+#[allow(
+    clippy::unused_unit,
+    reason = "Verus attaches the publication receipts to the unit return"
+)]
+pub(super) fn publish_all_registered<T, E>(workers: &[Worker<T, E>], make_entry: impl Fn() -> E) {
+    let mut index = 0;
+    proof_decl! {
+        let ghost initial = *access;
+        let tracked mut receipts: BroadcastReceipts<E> = Map::tracked_empty();
+    }
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant
+            index <= workers@.len(),
+            make_entry.requires(()),
+            forall|i: int| initial.contains_key(i) <==> 0 <= i < workers@.len(),
+            forall|i: int| 0 <= i < workers@.len() ==> #[trigger] can_publish(&workers@[i].producer, initial[i])
+                && initial[i].1.remaining() >= 2,
+            forall|i: int| access.contains_key(i) <==> 0 <= i < workers@.len(),
+            forall|i: int| receipts.contains_key(i) <==> 0 <= i < index,
+            forall|i: int| index <= i < workers@.len() ==> #[trigger] access[i] == initial[i],
+            forall|i: int| 0 <= i < index ==> {
+                &&& #[trigger] can_publish(&workers@[i].producer, access[i])
+                &&& access[i].0 == initial[i].0
+                &&& access[i].2 == initial[i].2
+                &&& access[i].1.remaining() == initial[i].1.remaining() - 2
+                &&& access[i].3@.contains(initial[i].3@)
+                &&& receipts[i].1.accepted()
+                &&& access[i].0.published_offer(&receipts[i].1, receipts[i].0@)
+                &&& make_entry.ensures((), receipts[i].0@)
+            },
+        decreases workers@.len() - index,
+    ))]
+    while index < workers.len() {
+        let item = make_entry();
+        proof_decl! {
+            let ghost published = item;
+            let tracked receipt;
+            assert(can_publish(&workers@[index as int].producer, access[index as int]));
+            let tracked (session, mut budget, observer, mut view) = access.tracked_remove(index as int);
+        }
+        let () = {
+            proof_with! { Tracked(&session), Tracked(&observer), Tracked(&mut budget), Tracked(&mut view) => Tracked(receipt) }
+            publish_registered(workers, index, item)
+        };
+        proof! {
+            access.tracked_insert(index as int, (session, budget, observer, view));
+            receipts.tracked_insert(index as int, (Ghost(published), receipt));
+        }
+        index += 1;
+    }
+    proof_with! { |= Tracked(receipts) }
+    ()
+}
