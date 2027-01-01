@@ -204,7 +204,7 @@ impl LatticeEdge {
     /// nothing replaces or frees it before the edge drops.
     #[inline]
     fn downstream(&self) -> Option<&Downstream> {
-        self.downstream.get()
+        self.downstream.get().0
     }
 
     pub fn registry(&self) -> &Arc<UpstreamRegistry> {
@@ -329,7 +329,7 @@ impl LatticeEdge {
     /// instead. A receiver added to an edge that has closed is told it completed, once, whether the edge took it or
     /// refused it.
     pub fn add_downstream(&self, receiver: Arc<dyn LatticeReceiver>) {
-        let (outcome, _, _) = self.downstream.attach_and_notify(
+        let (outcome, _, _, _) = self.downstream.attach_and_notify(
             &self.closed,
             &self.told,
             Downstream::Receiver(receiver),

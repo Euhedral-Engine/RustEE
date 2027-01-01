@@ -22,11 +22,11 @@ verus! {
 broadcast use group_view_history;
 
 pub(crate) type Right = Resource<FractionRA>;
-pub(crate) type Notification = (bool, Tracked<Option<Right>>);
-type Set = (bool, Tracked<Option<Right>>, Ghost<Event>, Tracked<IsThread>);
+pub(crate) type Notification = (bool, Tracked<Option<Right>>, Ghost<Option<(Event, Event)>>);
+type Set = (bool, Tracked<Option<Right>>, Ghost<Event>, Tracked<IsThread>, Ghost<Event>);
 type CloseStart = (bool, Tracked<Option<Right>>, Ghost<Option<(Event, Event)>>, Tracked<Option<IsThread>>);
 type Key = (CellId, nat, Loc);
-type State = (AtomicPointsTo<bool>, Option<Right>);
+type State = (AtomicPointsTo<bool>, (Option<Right>, Ghost<Option<Event>>));
 struct FlagState;
 
 impl InvariantPredicate<Key, State> for FlagState {
@@ -35,8 +35,11 @@ impl InvariantPredicate<Key, State> for FlagState {
         &&& state.0.loc() == key.0
         &&& history.get_value(key.1) == Some(false)
         &&& forall|t: nat| #[trigger] history.get_value(t) == Some(false) ==> t == key.1
-        &&& state.1.is_some() == !history.contains_timestamp(key.1 + 1)
-        &&& state.1 matches Some(right) ==> right.loc() == key.2 && right.value() == FractionRA::Frac(1real)
+        &&& state.1.0.is_some() == state.1.1@.is_none()
+        &&& state.1.1@ matches Some(winner) ==> winner.occurred()
+            && winner.kind() == (EventKind::Write { location: key.0, timestamp: key.1 + 1, seq_cst: true })
+        &&& state.1.0.is_some() == !history.contains_timestamp(key.1 + 1)
+        &&& state.1.0 matches Some(right) ==> right.loc() == key.2 && right.value() == FractionRA::Frac(1real)
             && forall|t: nat| #[trigger] history.contains_timestamp(t) ==> t == key.1
     }
 }
@@ -93,9 +96,9 @@ impl EdgeFlag {
                 implies t == first by {
                 assert(history.contains_timestamp(t));
             }
-            assert(FlagState::inv(key, (point, Some(right))));
+            assert(FlagState::inv(key, (point, (Some(right), Ghost(None)))));
         }
-        let tracked invariant = ObjectiveInvariant::new(key, (point, Some(right)), 0);
+        let tracked invariant = ObjectiveInvariant::new(key, (point, (Some(right), Ghost(None))), 0);
         Self { atomic, invariant: Tracked(invariant) }
     }
 
@@ -136,6 +139,7 @@ impl EdgeFlag {
             out.0 == out.1@.is_some(),
             out.1@ matches Some(right) ==> self.authorizes(right),
             records(*old(local), *final(local), out.3@, out.2@),
+            self.attempt((out.2@, out.4@), out.0),
             out.2@.kind() matches EventKind::Write { location, timestamp, seq_cst }
                 && location == self.invariant@.constant().0 && seq_cst
                 && (out.0 == (timestamp == self.invariant@.constant().1 + 1)),
@@ -144,6 +148,7 @@ impl EdgeFlag {
         let ghost key = self.invariant@.constant();
         let taken;
         let ghost swap;
+        let ghost winner;
         let tracked site;
         let tracked mut right = None;
         open_atomic_invariant!(self.invariant.borrow().inner() => state => {
@@ -161,21 +166,34 @@ impl EdgeFlag {
                 if !previous {
                     assert(read == key.1);
                     assert(!before.contains_timestamp(key.1 + 1));
-                    right = state.1;
-                    state.1 = None;
+                    right = state.1.0;
+                    state.1 = (None, Ghost(Some(event)));
                 } else {
                     assert(read != key.1);
-                    assert(!state.1.is_some());
+                    assert(!state.1.0.is_some());
                 }
                 assert forall|t: nat| #[trigger] after.get_value(t) == Some(false)
                     implies t == key.1 by {
                     assert(t != read + 1);
                     assert(before.get_value(t) == Some(false));
                 }
+                winner = state.1.1@.unwrap();
                 assert(FlagState::inv(key, state));
             }
         });
-        (taken, Tracked(right), Ghost(swap), Tracked(site))
+        (taken, Tracked(right), Ghost(swap), Tracked(site), Ghost(winner))
+    }
+
+    pub(crate) open spec fn attempt(&self, events: (Event, Event), won: bool) -> bool {
+        let (swap, winner) = events;
+        &&& winner.occurred()
+        &&& winner.kind() == (EventKind::Write {
+            location: self.location(), timestamp: self.initial() + 1, seq_cst: true,
+        })
+        &&& swap.occurred()
+        &&& swap.kind() matches EventKind::Write { location, timestamp, seq_cst }
+            && location == self.location() && seq_cst && (won == (timestamp == self.initial() + 1))
+        &&& won == (swap == winner)
     }
 
     #[inline]
@@ -185,18 +203,20 @@ impl EdgeFlag {
         ensures
             out.0 == out.1@.is_some(),
             out.1@ matches Some(right) ==> self.authorizes(right),
+            out.2@.is_some() == receiver.is_some(),
+            out.2@ matches Some(events) ==> self.attempt(events, out.0),
             out.0 ==> (receiver matches Some(target) && callback.ensures((target,), ())),
     {
         let Some(target) = receiver else {
-            return (false, Tracked(None));
+            return (false, Tracked(None), Ghost(None));
         };
         let mut local = LocalOrder::begin();
         let tracked mut view = ViewSeen::new();
-        let (won, right, _, _) = self.set_recorded(&mut local, Tracked(&mut view));
+        let (won, right, Ghost(swap), _, Ghost(winner)) = self.set_recorded(&mut local, Tracked(&mut view));
         if won {
             callback(target);
         }
-        (won, right)
+        (won, right, Ghost(Some((swap, winner))))
     }
 
     #[inline]
@@ -218,7 +238,7 @@ impl EdgeFlag {
                 && fence.thread() == out.3@.unwrap()@ && final(local).last() == Some(fence),
     {
         let tracked mut view = ViewSeen::new();
-        let (won, right, Ghost(swap), Tracked(set_thread)) =
+        let (won, right, Ghost(swap), Tracked(set_thread), _) =
             self.set_recorded(local, Tracked(&mut view));
         if !won {
             return (false, right, Ghost(None), Tracked(None));

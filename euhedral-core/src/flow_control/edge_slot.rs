@@ -26,8 +26,13 @@ use borrow::{Borrow, borrow_published};
 #[cfg(verus_keep_ghost)]
 #[path = "verus/edge_order.rs"]
 mod order;
+#[path = "verus/edge_publication.rs"]
+mod publication;
 #[cfg(verus_keep_ghost)]
 pub(crate) use order::paired_notification;
+#[cfg(verus_keep_ghost)]
+use publication::Seal;
+use publication::Stamp;
 
 verus! {
 
@@ -45,14 +50,21 @@ pub(crate) ghost enum Phase {
 }
 
 type Install = GhostVar<Phase>;
-type Key = (CellId, nat, Loc, CellId, AtomicPointsTo<u8>);
-type State<T> = (AtomicPointsTo<u8>, (Option<Install>, (GhostVarAuth<Phase>, Option<ViewAt<PointsTo<T>>>)));
+type Key = (CellId, nat, Loc, CellId, AtomicPointsTo<u8>, Loc);
+type State<T> = (AtomicPointsTo<u8>, (Option<Install>, (GhostVarAuth<Phase>, (Option<ViewAt<PointsTo<T>>>, Stamp<T>))));
 type Ticket<T> = Option<(Install, PointsTo<T>, ViewSeen)>;
-type Publication = (Ghost<StoreData>, Ghost<Event>, Tracked<IsThread>, Tracked<ViewSeen>);
+type Publication<T> = (Ghost<StoreData>, Ghost<Event>, Tracked<IsThread>, Tracked<ViewSeen>, Tracked<Stamp<T>>);
 pub(crate) type AttachTrace = (Event, Event);
 pub(crate) type CloseTrace = (Event, Event, Event);
-type AttachNotification<T> = (Result<(), T>, Ghost<Option<(AttachTrace, bool)>>, Notification);
-type Observation<T> = (u8, Ghost<LoadData>, Ghost<Event>, Tracked<IsThread>, Tracked<Option<Borrow<T>>>);
+type AttachNotification<T> = (Result<(), T>, Ghost<Option<(AttachTrace, bool)>>, Notification, Tracked<Option<Stamp<T>>>);
+type RecordedRead<'a, T> = (Option<&'a T>, Ghost<Event>, Tracked<IsThread>, Ghost<Option<(StoreData, T)>>, Tracked<Option<Stamp<T>>>);
+type AcquiredTarget<'a, T> = (Option<&'a T>, Ghost<Option<(StoreData, T)>>);
+type LiveTarget<'a, T> = (Option<&'a T>, Ghost<LoadData>, Ghost<Option<(StoreData, T)>>, Ghost<Option<Event>>);
+type Handoff<'a, T> = (Ghost<Option<&'a T>>, Ghost<LoadData>, Ghost<Option<(StoreData, T)>>, Ghost<Option<Event>>);
+type Attachment<'a, T> = (Result<Option<&'a T>, T>, Ghost<Option<AttachTrace>>, Tracked<Option<Stamp<T>>>);
+type Closing<'a, T> = (bool, Option<&'a T>, Ghost<Option<CloseTrace>>, Tracked<Option<Stamp<T>>>);
+type CloseNotification<T> = (bool, Ghost<Option<(CloseTrace, bool)>>, Notification, Tracked<Option<Stamp<T>>>);
+type Observation<T> = (u8, Ghost<LoadData>, Ghost<Event>, Tracked<IsThread>, Tracked<Option<Borrow<T>>>, Tracked<Option<Stamp<T>>>);
 struct TagState;
 
 impl<T> InvariantPredicate<Key, State<T>> for TagState {
@@ -60,6 +72,11 @@ impl<T> InvariantPredicate<Key, State<T>> for TagState {
         let history = state.0.hist();
         &&& state.0.loc() == key.0
         &&& key.4.loc() == key.0
+        &&& state.1.1.1.1.loc() == key.5
+        &&& state.1.1.1.1.value() == match state.1.1.0@ {
+            Phase::Ready(write) => Seal::Published(write, state.1.1.1.0.unwrap().value().value()),
+            _ => Seal::Empty,
+        }
         &&& history.get_value(key.1) == Some(EMPTY)
         &&& state.1.0.is_some() == !history.contains_timestamp(key.1 + 1)
         &&& state.1.1.0.id() == key.2
@@ -67,12 +84,12 @@ impl<T> InvariantPredicate<Key, State<T>> for TagState {
         &&& state.1.0 matches Some(install) ==> install.id() == key.2
             && install@ is Empty
         &&& state.1.0.is_none() ==> history.get_value(key.1 + 1) == Some(INSTALLING)
-        &&& state.1.1.1.is_none() == (state.1.1.0@ is Installing)
+        &&& state.1.1.1.0.is_none() == (state.1.1.0@ is Installing)
         &&& state.1.1.0@ matches Phase::Installing(view) ==> {
             &&& state.0.get_timestamp(view).is_some()
             &&& state.0.get_timestamp(view).unwrap() >= key.1 + 1
         }
-        &&& state.1.1.1 matches Some(payload) ==> payload.value().id() == key.3
+        &&& state.1.1.1.0 matches Some(payload) ==> payload.value().id() == key.3
             && match state.1.1.0@ {
                 Phase::Empty => payload.value().is_uninit()
                     && history.thread_view(key.1).contains(payload.thread_view()),
@@ -111,6 +128,8 @@ impl<T> EdgeSlot<T> {
         self.invariant@.constant().0
     }
 
+    pub(crate) closed spec fn publication(&self) -> Loc { self.invariant@.constant().5 }
+
     pub(crate) closed spec fn installing_stamp(&self) -> nat {
         self.invariant@.constant().1 + 1
     }
@@ -129,7 +148,8 @@ impl<T> EdgeSlot<T> {
         let (atomic, Tracked(point), Tracked(view), Ghost(first)) =
             PAtomicWeakU8::new_incl(EMPTY, Tracked(seen));
         let tracked (authority, install) = GhostVarAuth::new(Phase::Empty);
-        let ghost key = (atomic.loc(), first, install.id(), payload.id(), point);
+        let tracked stamp = Stamp::<T>::alloc(Seal::Empty);
+        let ghost key = (atomic.loc(), first, install.id(), payload.id(), point, stamp.loc());
         proof {
             let history = point.hist();
             assert(history.get(first) == Some((EMPTY, view@)));
@@ -137,9 +157,9 @@ impl<T> EdgeSlot<T> {
                 implies t == first by {
                 assert(history.get(t).is_some());
             }
-            assert(TagState::inv(key, (point, (Some(install), (authority, Some(vacant))))));
+            assert(TagState::inv(key, (point, (Some(install), (authority, (Some(vacant), stamp))))));
         }
-        let tracked invariant = ObjectiveInvariant::new(key, (point, (Some(install), (authority, Some(vacant)))), 0);
+        let tracked invariant = ObjectiveInvariant::new(key, (point, (Some(install), (authority, (Some(vacant), stamp)))), 0);
         Self { atomic, payload, ownership: PhantomData, invariant: Tracked(invariant) }
     }
 
@@ -173,7 +193,7 @@ impl<T> EdgeSlot<T> {
                     let tracked mut right = state.1.0.tracked_unwrap();
                     state.1.0 = None;
                     state.1.1.0.update(&mut right, Phase::Installing(view@));
-                    let tracked payload = state.1.1.1.tracked_take();
+                    let tracked payload = state.1.1.1.0.tracked_take();
                     let tracked vacant = payload.into_inner(view);
                     install = Some((right, vacant, view));
                     assert forall|t: nat| #[trigger] after.contains_timestamp(t)
@@ -191,10 +211,12 @@ impl<T> EdgeSlot<T> {
 
     #[inline]
     fn publish(&self, value: T, local: &mut LocalOrder, Tracked(ticket): Tracked<Ticket<T>>)
-        -> (receipt: Publication)
+        -> (receipt: Publication<T>)
         requires ticket matches Some((install, vacant, seen)) && install.id() == self.installer()
             && install@ == Phase::Installing(seen@) && vacant.id() == self.payload.id() && vacant.is_uninit(),
         ensures
+            receipt.4@.loc() == self.publication(),
+            receipt.4@.value() == Seal::Published(receipt.0@, value),
             receipt.0@.order == Ordering::SeqCst,
             receipt.0@.timestamp > self.installing_stamp(),
             self.stamp(receipt.3@@).is_some(),
@@ -212,6 +234,7 @@ impl<T> EdgeSlot<T> {
         let ghost write_receipt;
         let ghost event_receipt;
         let tracked thread_receipt;
+        let tracked published;
         open_atomic_invariant!(self.invariant.borrow().inner() => state => {
             let ghost before = state.0.hist();
             proof {
@@ -225,7 +248,9 @@ impl<T> EdgeSlot<T> {
                 write_receipt = write;
                 event_receipt = event;
                 thread_receipt = thread;
-                state.1.1.1 = Some(payload);
+                state.1.1.1.0 = Some(payload);
+                publication::publish(&mut state.1.1.1.1, write, value);
+                published = publication::copy(&state.1.1.1.1);
                 state.1.1.0.update(&mut install, Phase::Ready(write));
                 let after = state.0.hist();
                 assert(after == before.insert(write.timestamp, READY, write.message_view));
@@ -239,7 +264,7 @@ impl<T> EdgeSlot<T> {
                 assert(TagState::inv(key, state));
             }
         });
-        (Ghost(write_receipt), Ghost(event_receipt), Tracked(thread_receipt), Tracked(view))
+        (Ghost(write_receipt), Ghost(event_receipt), Tracked(thread_receipt), Tracked(view), Tracked(published))
     }
 
     #[inline]
@@ -253,6 +278,9 @@ impl<T> EdgeSlot<T> {
             self.stamp(old(view)@).is_some() ==> out.1@.timestamp >= self.stamp(old(view)@).unwrap(),
             records(*old(local), *final(local), out.3@, out.2@),
             (out.0 == READY) == out.4@.is_some(),
+            out.4@.is_some() == out.5@.is_some(),
+            out.5@ matches Some(stamp) ==> stamp.loc() == self.publication()
+                && stamp.value() == Seal::Published(out.4@.unwrap().publication(), out.4@.unwrap().value()),
             out.4@ matches Some(borrow) ==> borrow.cell() == self.payload.id()
                 && borrow.publication().order == Ordering::SeqCst
                 && borrow.publication().timestamp == out.1@.timestamp
@@ -266,6 +294,7 @@ impl<T> EdgeSlot<T> {
         let ghost event_receipt;
         let tracked thread_receipt;
         let tracked permission;
+        let tracked stamp;
         open_atomic_invariant!(self.invariant.borrow().inner() => state => {
             let (tag, Ghost(load), Ghost(event), Tracked(thread)) =
                 self.atomic.load_acquire_event(local, Tracked(view), Tracked(&state.0));
@@ -277,8 +306,9 @@ impl<T> EdgeSlot<T> {
                 thread_receipt = thread;
                 assert(state.0.hist().get_value(load.timestamp) == Some(value));
                 assert(state.0.hist().contains_timestamp(load.timestamp));
+                stamp = if value == READY { Some(publication::copy(&state.1.1.1.1)) } else { None };
                 permission = if value == READY {
-                    let tracked payload = state.1.1.1.tracked_borrow();
+                    let tracked payload = state.1.1.1.0.tracked_borrow();
                     let write = match state.1.1.0@ {
                         Phase::Ready(write) => write,
                         _ => arbitrary(),
@@ -289,13 +319,20 @@ impl<T> EdgeSlot<T> {
                 };
             }
         });
-        (value, Ghost(receipt), Ghost(event_receipt), Tracked(thread_receipt), Tracked(permission))
+        (value, Ghost(receipt), Ghost(event_receipt), Tracked(thread_receipt), Tracked(permission), Tracked(stamp))
     }
 
     #[inline]
     fn get_recorded(&self, local: &mut LocalOrder, Tracked(view): Tracked<&mut ViewSeen>)
-        -> (out: (Option<&T>, Ghost<Event>, Tracked<IsThread>))
+        -> (out: RecordedRead<'_, T>)
         ensures
+            out.0.is_some() == out.3@.is_some(),
+            out.3@ matches Some((write, payload)) ==> *out.0.unwrap() == payload
+                && write.order == Ordering::SeqCst
+                && out.1@.kind() == (EventKind::Load { location: self.location(), source: write.timestamp }),
+            out.3@.is_some() == out.4@.is_some(),
+            out.4@ matches Some(stamp) ==> stamp.loc() == self.publication()
+                && stamp.value() == Seal::Published(out.3@.unwrap().0, out.3@.unwrap().1),
             records(*old(local), *final(local), out.2@, out.1@),
             self.stamp(old(view)@).is_some() && self.stamp(old(view)@).unwrap() > self.installing_stamp()
                 ==> out.0.is_some(),
@@ -303,44 +340,79 @@ impl<T> EdgeSlot<T> {
                 && location == self.location() && (out.0.is_some() == (source > self.installing_stamp())),
     {
         proof { use_type_invariant(self); }
-        let (tag, _, event, thread, Tracked(permission)) = self.load(local, Tracked(view));
+        let (tag, _, event, thread, Tracked(permission), stamp) = self.load(local, Tracked(view));
+        let ghost acquired = if permission.is_some() {
+            Some((permission.unwrap().publication(), permission.unwrap().value()))
+        } else {
+            None
+        };
         let value = if tag == READY {
             let tracked witness = permission.tracked_unwrap();
             Some(borrow_published(&self.payload, Tracked(witness)))
         } else {
             None
         };
-        (value, event, thread)
+        (value, event, thread, Ghost(acquired), stamp)
     }
 
     #[inline]
-    pub(crate) fn get(&self) -> Option<&T> {
+    pub(crate) fn get(&self) -> (out: AcquiredTarget<'_, T>)
+        ensures out.0.is_some() == out.1@.is_some(),
+            out.1@ matches Some((write, payload)) ==> *out.0.unwrap() == payload
+                && write.order == Ordering::SeqCst,
+    {
         let mut local = LocalOrder::begin();
         let tracked mut view = ViewSeen::new();
-        self.get_recorded(&mut local, Tracked(&mut view)).0
+        let (value, _, _, receipt, _) = self.get_recorded(&mut local, Tracked(&mut view));
+        (value, receipt)
     }
+
+    pub(crate) open spec fn live_read(&self, closed: &EdgeFlag, sample: LoadData,
+        read: Option<Event>, publication: Option<(StoreData, T)>) -> bool
+    {
+        &&& sample.order == Ordering::Relaxed
+        &&& read.is_some() == (sample.timestamp == closed.initial())
+        &&& read matches Some(event) ==> event.occurred()
+            && (event.kind() matches EventKind::Load { location, source }
+                && location == self.location() && (publication.is_some() == (source > self.installing_stamp()))
+                && (publication matches Some((write, _)) ==> source == write.timestamp))
+        &&& publication.is_some() ==> read.is_some()
+    }
+
     #[inline]
-    pub(crate) fn live(&self, closed: &EdgeFlag) -> (out: (Option<&T>, Ghost<LoadData>))
-        ensures out.0.is_some() ==> out.1@.timestamp == closed.initial(),
+    pub(crate) fn live(&self, closed: &EdgeFlag)
+        -> (out: LiveTarget<'_, T>)
+        ensures self.live_read(closed, out.1@, out.3@, out.2@),
+            out.0.is_some() == out.2@.is_some(),
+            out.2@ matches Some((write, payload)) ==> *out.0.unwrap() == payload
+                && write.order == Ordering::SeqCst,
     {
         let (stopped, sample) = closed.sample(Ordering::Relaxed);
         if stopped {
-            return (None, sample);
+            return (None, sample, Ghost(None), Ghost(None));
         }
-        (self.get(), sample)
+        let mut local = LocalOrder::begin();
+        let tracked mut view = ViewSeen::new();
+        let (value, Ghost(read), _, receipt, _) =
+            self.get_recorded(&mut local, Tracked(&mut view));
+        (value, sample, receipt, Ghost(Some(read)))
     }
 
     #[inline(always)]
     pub(crate) fn send<F>(&self, closed: &EdgeFlag, frame: F, dispatch: impl FnOnce(&T, F))
-        -> (out: Ghost<Option<&T>>)
+        -> (out: Handoff<'_, T>)
         requires forall|target: &T| #[trigger] dispatch.requires((target, frame)),
-        ensures out@ matches Some(target) ==> dispatch.ensures((target, frame), ()),
+        ensures self.live_read(closed, out.1@, out.3@, out.2@),
+            out.0@.is_some() == out.2@.is_some(),
+            out.2@ matches Some((write, payload)) ==> out.1@.timestamp == closed.initial()
+                && write.order == Ordering::SeqCst && *out.0@.unwrap() == payload
+                && dispatch.ensures((out.0@.unwrap(), frame), ()),
     {
-        let (target, _) = self.live(closed);
+        let (target, sample, receipt, read) = self.live(closed);
         if let Some(target) = target {
             dispatch(target, frame);
         }
-        Ghost(target)
+        (Ghost(target), sample, receipt, read)
     }
 
     pub(crate) open spec fn attach_trace(&self, closed: &EdgeFlag, trace: AttachTrace, observed: bool) -> bool {
@@ -369,48 +441,56 @@ impl<T> EdgeSlot<T> {
 
     #[inline]
     fn install_receiver(&self, closed: &EdgeFlag, value: T)
-        -> (out: (Result<Option<&T>, T>, Ghost<Option<AttachTrace>>))
+        -> (out: Attachment<'_, T>)
         ensures
             match out.0 {
-                Err(refused) => refused == value && out.1@.is_none(),
-                Ok(value) => out.1@ matches Some(trace) && self.attach_trace(closed, trace, value.is_some()),
+                Err(refused) => refused == value && out.1@.is_none() && out.2@.is_none(),
+                Ok(target) => out.1@ matches Some(trace) && self.attach_trace(closed, trace, target.is_some())
+                    && (out.2@ matches Some(stamp) && stamp.loc() == self.publication()
+                        && (stamp.value() matches Seal::Published(_, payload) && payload == value))
+                    && (target matches Some(reference) ==> *reference == value),
             },
     {
         let (claimed, ticket) = self.claim();
         if !claimed {
-            return (Err(value), Ghost(None));
+            return (Err(value), Ghost(None), Tracked(None));
         }
         let mut local = LocalOrder::begin();
-        let (_, Ghost(store), Tracked(install_thread), Tracked(mut view)) =
+        let (_, Ghost(store), Tracked(install_thread), Tracked(mut view), Tracked(sent)) =
             self.publish(value, &mut local, ticket);
         let (observed, Ghost(check), Tracked(check_thread)) = closed.load_sc(&mut local);
         proof { install_thread.agrees(check_thread); }
         let receiver = if observed {
-            self.get_recorded(&mut local, Tracked(&mut view)).0
+            let (target, _, _, _, Tracked(acquired)) = self.get_recorded(&mut local, Tracked(&mut view));
+            proof { publication::agree(&sent, acquired.tracked_borrow()); }
+            target
         } else {
             None
         };
-        (Ok(receiver), Ghost(Some((store, check))))
+        (Ok(receiver), Ghost(Some((store, check))), Tracked(Some(sent)))
     }
 
     #[inline]
     fn close_and_get<'a>(&'a self, closed: &EdgeFlag)
-        -> (out: (bool, Option<&'a T>, Ghost<Option<CloseTrace>>))
+        -> (out: Closing<'a, T>)
         ensures
             out.0 == out.2@.is_some(),
+            out.1.is_some() == out.3@.is_some(),
+            out.3@ matches Some(stamp) ==> stamp.loc() == self.publication()
+                && (stamp.value() matches Seal::Published(_, payload) && payload == *out.1.unwrap()),
             out.2@ matches Some(trace) ==> self.close_trace(closed, trace, out.1.is_some()),
     {
         let mut local = LocalOrder::begin();
         let (won, _, Ghost(closure), Tracked(thread)) = closed.begin_close(&mut local);
         if !won {
-            return (false, None, Ghost(None));
+            return (false, None, Ghost(None), Tracked(None));
         }
         let tracked mut view = ViewSeen::new();
-        let (value, Ghost(read), Tracked(read_thread)) =
+        let (value, Ghost(read), Tracked(read_thread), _, stamp) =
             self.get_recorded(&mut local, Tracked(&mut view));
         proof { thread.tracked_unwrap().agrees(read_thread); }
         let ghost (swap, fence) = closure.unwrap();
-        (true, value, Ghost(Some((swap, fence, read))))
+        (true, value, Ghost(Some((swap, fence, read))), stamp)
     }
 
 
@@ -426,17 +506,22 @@ impl<T> EdgeSlot<T> {
         ensures
             out.2.0 == out.2.1@.is_some(),
             out.2.1@ matches Some(right) ==> told.authorizes(right),
+            out.2.2@ matches Some(events) ==> told.attempt(events, out.2.0),
             match out.0 {
                 Err(refused) => refused == value && out.1@.is_none() && !out.2.0,
                 Ok(()) => out.1@ matches Some((trace, observed)) && self.attach_trace(closed, trace, observed)
-                    && (out.2.0 ==> observed),
+                    && (out.2.0 ==> observed)
+                    && (out.3@ matches Some(stamp) && stamp.loc() == self.publication()
+                        && (stamp.value() matches Seal::Published(_, payload) && payload == value))
+                    && (observed && out.2.2@.is_none() ==> exists|target: &'a T|
+                        *target == value && #[trigger] select.ensures((target,), None)),
             },
             out.2.0 ==> exists|target: &'a T, receiver: R|
-                #[trigger] select.ensures((target,), Some(receiver)) && callback.ensures((receiver,), ()),
+                *target == value && #[trigger] select.ensures((target,), Some(receiver)) && callback.ensures((receiver,), ()),
     {
-        let (installed, Ghost(trace)) = self.install_receiver(closed, value);
+        let (installed, Ghost(trace), stamp) = self.install_receiver(closed, value);
         match installed {
-            Err(refused) => (Err(refused), Ghost(None), (false, Tracked(None))),
+            Err(refused) => (Err(refused), Ghost(None), (false, Tracked(None), Ghost(None)), stamp),
             Ok(candidate) => {
                 let ghost observed = candidate.is_some();
                 let receiver = match candidate {
@@ -444,7 +529,7 @@ impl<T> EdgeSlot<T> {
                     None => None,
                 };
                 let notification = told.notify(receiver, callback);
-                (Ok(()), Ghost(Some((trace.unwrap(), observed))), notification)
+                (Ok(()), Ghost(Some((trace.unwrap(), observed))), notification, stamp)
             }
         }
     }
@@ -453,7 +538,7 @@ impl<T> EdgeSlot<T> {
     pub(crate) fn close_and_notify<'a, R>(
         &'a self, closed: &EdgeFlag, told: &EdgeFlag,
         select: impl FnOnce(&'a T) -> Option<R>, callback: impl FnOnce(R),
-    ) -> (out: (bool, Ghost<Option<(CloseTrace, bool)>>, Notification))
+    ) -> (out: CloseNotification<T>)
         requires
             forall|target: &'a T| #[trigger] select.requires((target,)),
             forall|target: &'a T, receiver: R| #[trigger] select.ensures((target,), Some(receiver))
@@ -462,12 +547,19 @@ impl<T> EdgeSlot<T> {
             out.0 == out.1@.is_some(),
             out.2.0 == out.2.1@.is_some(),
             out.2.1@ matches Some(right) ==> told.authorizes(right),
+            out.2.2@ matches Some(events) ==> told.attempt(events, out.2.0),
             out.1@ matches Some((trace, observed)) ==> self.close_trace(closed, trace, observed)
-                && (out.2.0 ==> observed),
+                && (out.2.0 ==> observed)
+                && observed == out.3@.is_some(),
+            out.3@ matches Some(stamp) ==> stamp.loc() == self.publication() && stamp.value() is Published,
+            out.3@ matches Some(stamp) ==> out.2.2@.is_none() ==> exists|target: &'a T|
+                (stamp.value() matches Seal::Published(_, payload) && payload == *target)
+                    && #[trigger] select.ensures((target,), None),
             out.2.0 ==> exists|target: &'a T, receiver: R|
-                #[trigger] select.ensures((target,), Some(receiver)) && callback.ensures((receiver,), ()),
+                (out.3@.unwrap().value() matches Seal::Published(_, payload) && payload == *target)
+                    && #[trigger] select.ensures((target,), Some(receiver)) && callback.ensures((receiver,), ()),
     {
-        let (closed, candidate, Ghost(trace)) = self.close_and_get(closed);
+        let (closed, candidate, Ghost(trace), stamp) = self.close_and_get(closed);
         let ghost observed = candidate.is_some();
         let receiver = match candidate {
             Some(target) => select(target),
@@ -478,7 +570,7 @@ impl<T> EdgeSlot<T> {
             Some(receipt) => Some((receipt, observed)),
             None => None,
         };
-        (closed, Ghost(receipt), notification)
+        (closed, Ghost(receipt), notification, stamp)
     }
 
     #[inline]
@@ -516,12 +608,12 @@ fn take_for_drop<T>(
         TagState::inv(key, state),
         !(state.1.1.0@ is Installing),
         state.1.1.0@ is Ready
-            ==> seen@.contains(state.1.1.1.unwrap().thread_view()),
+            ==> seen@.contains(state.1.1.1.0.unwrap().thread_view()),
     ensures
         removed.is_some() == (state.1.1.0@ is Ready),
-        state.1.1.0@ is Ready ==> removed == Some(state.1.1.1.unwrap().value().value()),
+        state.1.1.0@ is Ready ==> removed == Some(state.1.1.1.0.unwrap().value().value()),
 {
-    let tracked (point, (_, (phase, custody))) = state;
+    let tracked (point, (_, (phase, (custody, _)))) = state;
     let ghost tip = match phase@ {
         Phase::Ready(write) => write.timestamp,
         _ => key.1,
