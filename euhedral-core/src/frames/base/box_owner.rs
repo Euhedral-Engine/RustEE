@@ -1,22 +1,21 @@
 // verus: trusted
 
 use vstd::prelude::*;
-#[cfg(verus_keep_ghost)]
 use vstd::raw_ptr::PointsTo;
 
-#[cfg(verus_keep_ghost)]
 verus! {
 
-pub(super) tracked struct BoxOwner<T> {
+pub(crate) tracked struct BoxOwner<T> {
+    #[allow(dead_code, reason = "erased allocation authority")]
     tracked points: PointsTo<T>,
 }
 
 impl<T> BoxOwner<T> {
-    pub(super) closed spec fn ptr(&self) -> *mut T { self.points.ptr() }
-    pub(super) closed spec fn is_init(&self) -> bool { self.points.is_init() }
-    pub(super) closed spec fn value(&self) -> T { self.points.value() }
+    pub(crate) closed spec fn ptr(&self) -> *mut T { self.points.ptr() }
+    pub(crate) closed spec fn is_init(&self) -> bool { self.points.is_init() }
+    pub(crate) closed spec fn value(&self) -> T { self.points.value() }
 
-    pub(super) proof fn readable(tracked &self) -> (tracked permission: &PointsTo<T>)
+    pub(crate) proof fn readable(tracked &self) -> (tracked permission: &PointsTo<T>)
         ensures permission.ptr() == self.ptr(), permission.is_init() == self.is_init(),
             self.is_init() ==> permission.value() == self.value(),
     {
@@ -38,7 +37,7 @@ impl<T> BoxOwner<T> {
         custody@.is_init(),
         custody@.value() == *owner,
 )]
-pub(super) fn into_raw<T>(owner: Box<T>) -> *mut T {
+pub(crate) fn into_raw<T>(owner: Box<T>) -> *mut T {
     proof_with! { |= Tracked::assume_new() }
     Box::into_raw(owner)
 }
@@ -51,7 +50,7 @@ pub(super) fn into_raw<T>(owner: Box<T>) -> *mut T {
     requires custody.ptr() == pointer, custody.is_init(),
     ensures *owner == custody.value(),
 )]
-pub(super) unsafe fn from_raw<T>(pointer: *mut T) -> Box<T> {
+pub(crate) unsafe fn from_raw<T>(pointer: *mut T) -> Box<T> {
     // SAFETY: The caller transfers the exact allocation previously exposed by into_raw.
     unsafe { Box::from_raw(pointer) }
 }

@@ -17,7 +17,7 @@
     reason = "links are kept until the source drops, so the pointer a pusher read stays valid"
 )]
 
-use crate::frames::{Failure, FrameBox};
+use crate::frames::{Failure, FrameBox, box_owner};
 use crate::generics::{
     AlreadyAttached, FastReceiver, LatticeReceiver, LatticeSource, SourceComplete,
     contain_completion_panic,
@@ -29,9 +29,12 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicPtr, Ordering};
 use std::thread;
 
+#[path = "hot_source/slot.rs"]
+mod slot;
 #[path = "hot_source/word.rs"]
 mod word;
 
+use slot::Slot;
 use word::{Refusal, State};
 
 type BeforeEach = Box<dyn Fn(&FrameBox) + Send + Sync>;
@@ -96,7 +99,7 @@ pub struct LatticeHotSource {
     before_each: Option<BeforeEach>,
     after_each: Option<AfterEach>,
     /// Null, a published link, or [`COMPLETE`].
-    downstream: AtomicPtr<Link>,
+    downstream: Slot<Link>,
     /// The link that was installed and then removed, once, by the call that completed the source.
     retired: AtomicPtr<Link>,
     /// Fires when the source completes.
@@ -129,7 +132,7 @@ impl LatticeHotSource {
     #[inline]
     pub fn accept(&self, frame: FrameBox) {
         // SAFETY: `&self` borrows the source.
-        let link = unsafe { link_in(self.downstream.load(Ordering::Acquire)) };
+        let link = unsafe { link_in(self.downstream.observe().0) };
         if self.before_each.is_none() && self.after_each.is_none() {
             if let Some(link) = link {
                 link.receiver.push(frame);
@@ -148,7 +151,7 @@ impl LatticeHotSource {
             return;
         }
         // SAFETY: `&self` borrows the source.
-        let link = unsafe { link_in(self.downstream.load(Ordering::Acquire)) };
+        let link = unsafe { link_in(self.downstream.observe().0) };
         if self.before_each.is_none() && self.after_each.is_none() {
             match link {
                 Some(link) => link.receiver.push_batch(frames),
@@ -171,7 +174,7 @@ impl LatticeHotSource {
         let _after = AfterGuard(self.after_each.as_ref());
         // Read again after the hook, as Java does: the source may have completed meanwhile.
         // SAFETY: `&self` borrows the source.
-        if let Some(link) = unsafe { link_in(self.downstream.load(Ordering::Acquire)) } {
+        if let Some(link) = unsafe { link_in(self.downstream.observe().0) } {
             link.receiver.push(frame);
         }
     }
@@ -181,7 +184,7 @@ impl LatticeHotSource {
     fn accept_batch_with_hooks(&self, frames: &mut Vec<FrameBox>) {
         for frame in frames.drain(..) {
             // SAFETY: `&self` borrows the source.
-            let link = unsafe { link_in(self.downstream.load(Ordering::Acquire)) };
+            let link = unsafe { link_in(self.downstream.observe().0) };
             self.accept_with_hooks(frame, link);
         }
     }
@@ -195,7 +198,7 @@ impl LatticeHotSource {
 
 impl Drop for LatticeHotSource {
     fn drop(&mut self) {
-        let installed = *self.downstream.get_mut();
+        let installed = self.downstream.take_for_drop().0;
         let installed = if installed == COMPLETE {
             ptr::null_mut()
         } else {
@@ -208,7 +211,7 @@ impl Drop for LatticeHotSource {
             if !link.is_null() {
                 // SAFETY: `&mut self` means no pusher or lifecycle call is running. The link is either installed
                 // or retired, never both, and was made by `Box::into_raw`.
-                drop(unsafe { Box::from_raw(link) });
+                drop(unsafe { box_owner::from_raw(link) });
             }
         }
     }
@@ -219,21 +222,17 @@ impl LatticeSource for LatticeHotSource {
     /// [`AlreadyAttached`] through `on_error`; a complete one, which stays complete, tells it [`SourceComplete`].
     /// Either way the refused `downstream` is left untouched and the source unchanged.
     fn add_downstream(self: Arc<Self>, downstream: Arc<dyn LatticeReceiver>) {
-        let link = Box::into_raw(Box::new(Link {
+        let link = box_owner::into_raw(Box::new(Link {
             receiver: FastReceiver::from_receiver(downstream.clone()),
         }));
-        let observed = self.downstream.load(Ordering::Acquire);
-        let installed = word::attach(observed, |empty| {
-            self.downstream
-                .compare_exchange(empty, link, Ordering::SeqCst, Ordering::SeqCst)
-        });
+        let installed = self.downstream.attach(link);
         if let Err(refusal) = installed {
             let failure = match refusal {
                 Refusal::Complete => Failure::from(SourceComplete),
                 Refusal::AlreadyAttached => Failure::from(AlreadyAttached),
             };
             // SAFETY: the link was made above and no compare-and-set installed it.
-            drop(unsafe { Box::from_raw(link) });
+            drop(unsafe { box_owner::from_raw(link) });
             downstream.on_error(failure);
             return;
         }
@@ -257,7 +256,7 @@ impl LatticeSource for LatticeHotSource {
     /// notification. Receiver and callback panics on this path are caught and logged. An overlapping
     /// registration can run the stored callback after this call returns.
     fn complete(&self) {
-        let word = self.downstream.swap(COMPLETE, Ordering::SeqCst);
+        let word = self.downstream.close(COMPLETE).0;
         word::finish(
             word,
             |link| {
@@ -275,7 +274,7 @@ impl LatticeSource for LatticeHotSource {
     }
 
     fn is_complete(&self) -> bool {
-        self.downstream.load(Ordering::Acquire) == COMPLETE
+        self.downstream.observe().0 == COMPLETE
     }
 
     fn on_complete(&self, callback: Callback) -> Result<(), Callback> {

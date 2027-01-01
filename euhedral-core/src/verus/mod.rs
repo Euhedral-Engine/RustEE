@@ -17,7 +17,7 @@ mod batch;
 #[path = "../frames/benchmark/routing.rs"]
 mod benchmark_routing;
 #[path = "../frames/base/box_owner.rs"]
-mod box_owner;
+pub(crate) mod box_owner;
 #[path = "../utils/calibration/run.rs"]
 mod calibration;
 #[path = "../utils/verus/calibration.rs"]
@@ -72,6 +72,8 @@ mod header_flags;
 mod header_proof;
 #[path = "../frames/base/header_values.rs"]
 pub(crate) mod header_values;
+#[path = "../flow_control/hot_source/slot.rs"]
+mod hot_source_slot;
 #[path = "../flow_control/hot_source/word.rs"]
 mod hot_source_word;
 #[path = "../ingest/verus/array.rs"]
@@ -122,6 +124,8 @@ mod signal;
 mod slot;
 #[path = "../generics/source_cell/claim.rs"]
 pub(crate) mod source_claim;
+#[path = "../flow_control/verus/source_history.rs"]
+mod source_history;
 #[path = "../utils/spin_wait.rs"]
 pub(crate) mod spin_wait;
 #[path = "../frames/step/terminal.rs"]
