@@ -49,10 +49,22 @@ Use `proof_with!` to supply the thread view and bind receipts on a call.
 For example, `drain::State::close` returns true exactly when the caller
 receives the drain permission.
 
+## Utilities
+
+- [Sampling and waiting](utils/time.md) cover stopwatch cadence, deadline selection and wait phases.
+- [Random draws](utils/random.md) cover the thread-local state transition and returned value.
+- [Calibration](utils/calibration.md) covers work rounds, timed samples and median selection.
+- [Flow statistics](utils/flow.md) cover recorder updates and per-thread counters.
+- [Task pool](utils/task-pool.md) covers submission, dispatch and shutdown.
+
+The pure arithmetic in [math.rs](../src/utils/math.rs) is trusted.
+The sampling and calibration proofs rely on standard clock and duration
+contracts. The flow and random proofs rely on a single owner per thread-local cell.
+
 ## Verification scope
 
-The [core proof module](../src/verus/mod.rs) loads production ingest, frame
-and generics operations by path with ghost state enabled. Native builds load those
+The [core proof module](../src/verus/mod.rs) loads production ingest, frame,
+generics and utility operations by path with ghost state enabled. Native builds load those
 operations through adapters. The [file manifest](../verus-files.toml) lists
 checked files and pins the erased permission alias, crate root and proof
 module declarations.

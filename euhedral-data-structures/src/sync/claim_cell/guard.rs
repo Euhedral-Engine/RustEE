@@ -2,7 +2,7 @@
 //! Binds the claim token to the Rust guard and consumes it through the native release.
 
 #[cfg(verus_keep_ghost)]
-use super::FlagRead;
+use super::flag::ViewPredicate;
 use super::flag::{ClaimCursor, ClaimFlag, FlagRelease, Previous, ReleaseValue};
 #[cfg(verus_keep_ghost)]
 use super::slot_occupancy::SlotSide;
@@ -10,6 +10,8 @@ use super::{
     ClaimCell, ClaimGuard, ClaimPayload, ClaimToken, FailedRead, IsThread, PayloadPointsTo,
     RecordedSite, ReleaseOwner, ReleaseSite, ReleasedMessage, UnsharedMode,
 };
+#[cfg(verus_keep_ghost)]
+use super::{FlagRead, ReleaseData};
 use super::{SlotToken, Visit};
 use core::marker::PhantomData;
 use core::ops::{Deref, DerefMut};
@@ -97,9 +99,9 @@ impl<T> UnsharedClaimCell<T> {
         let mut payload = ClaimPayload::initialize(value);
         let tracked permission = payload.initialized.borrow_mut().tracked_take();
         let (claimed, Tracked(unshared)) = ClaimFlag::new_unshared(
-            Tracked(permission),
+            Tracked((permission, ViewSeen::new())),
             Ghost(namespace),
-            Ghost(|_: T| true),
+            Ghost((|_: T| true, |_: T, _: ThreadView| true)),
             Ghost(None),
             Ghost(|payload: T, owner: Option<ReleaseOwner>| owner.is_none() ==> payload == initial),
             Tracked(None),
@@ -593,6 +595,10 @@ impl<T> ClaimCell<T> {
         self.claimed.valid(value)
     }
 
+    pub closed spec fn valid_at(&self, value: T, view: ThreadView) -> bool {
+        self.claimed.valid_at(value, view)
+    }
+
     pub(in crate::sync) const fn new_with_namespace(value: T, Ghost(namespace): Ghost<int>) -> (cell: Self)
         ensures
             cell.wf(), cell.standalone(), cell.initial(value),
@@ -640,7 +646,10 @@ impl<T> ClaimCell<T> {
     {
         let mut value = ClaimPayload::initialize(value);
         let tracked permission = value.initialized.borrow_mut().tracked_take();
-        let claimed = ClaimFlag::new(Tracked(permission), Ghost(namespace), Ghost(predicate), Ghost(registry), Ghost(release), occupancy, Ghost(access));
+        let claimed = ClaimFlag::new(
+            Tracked((permission, ViewSeen::new())), Ghost(namespace), Ghost((predicate, |_: T, _: ThreadView| true)),
+            Ghost(registry), Ghost(release), occupancy, Ghost(access),
+        );
         Self { claimed, value }
     }
 
@@ -656,6 +665,18 @@ impl<T> ClaimCell<T> {
             &&& guard.unwrap().active()
             &&& self.valid(*guard.unwrap().payload_value())
             &&& guard.unwrap().ready(after)
+            &&& guard.unwrap().previous_release().is_none()
+                == (guard.unwrap().claim_timestamp() == self.local_edit() + 1)
+            &&& guard.unwrap().previous_release().is_some() ==> {
+                let source = guard.unwrap().previous_release().unwrap();
+                &&& source.stamp + 1 == guard.unwrap().claim_timestamp()
+                &&& after.contains(source.view)
+            }
+            &&& guard.unwrap().published() ==> {
+                let v = guard.unwrap().publication_view();
+                &&& after.contains(v)
+                &&& self.valid_at(*guard.unwrap().payload_value(), v)
+            }
             &&& guard.unwrap().claim_view().contains(after)
             &&& attempt.kind() == (EventKind::Write {
                 location: self.location(), timestamp: guard.unwrap().claim_timestamp(), seq_cst: true,
@@ -792,6 +813,23 @@ impl<T> ClaimGuard<'_, T> {
         self.token.0@.unwrap().0.value().1
     }
 
+    /// The predecessor of this claim, except at construction or after an exclusive edit.
+    pub closed spec fn previous_release(&self) -> Option<ReleaseData> {
+        if self.claim_timestamp() == self.cell().local_edit() + 1 {
+            None
+        } else {
+            self.token.0@.unwrap().0.value().2
+        }
+    }
+
+    pub closed spec fn publication_view(&self) -> ThreadView {
+        self.cell.claimed.publication_view(self.token.0@.unwrap().0)
+    }
+
+    pub open spec fn published(&self) -> bool {
+        self.previous_release().is_none() || self.previous_release().unwrap().published
+    }
+
     pub proof fn acquire_includes_release(
         tracked &self,
         tracked credit: OpenInvariantCredit,
@@ -802,7 +840,10 @@ impl<T> ClaimGuard<'_, T> {
             self.active(),
             self.cell().witnesses_release(*message, write),
             message.element().stamp < self.claim_timestamp(),
-        ensures self.claim_view().contains(message.element().view),
+        ensures
+            self.claim_view().contains(message.element().view),
+            self.cell().local_edit() < message.element().stamp && message.element().stamp + 1 == self.claim_timestamp()
+                ==> self.previous_release() == Some(message.element()),
         opens_invariants [self.cell().namespace()]
     {
         let tracked (ref held, _) = *self.token.0.borrow().tracked_borrow();
@@ -881,6 +922,7 @@ impl<T> ClaimGuard<'_, T> {
         ensures
             self.cell().lends(final(visit)@),
             self.cell().witnesses_release(message@, write@),
+            !message@.element().published,
             self.claim_timestamp() < message@.element().stamp,
             message@.element().owner == owner,
             message@.element().acquired == (self.claim_timestamp(), self.claim_view()),
@@ -891,10 +933,38 @@ impl<T> ClaimGuard<'_, T> {
         let (cell, mut token, mut occupancy) = self.into_parts();
         let tracked mut view = view;
         let (write, _, message, _, _) = release_parts_with_view(
-            cell, &mut token, &mut occupancy, order, Tracked(&mut view), Tracked((Ghost(owner), None)), Tracked(&mut None),
+            cell, &mut token, &mut occupancy, order, Tracked(&mut view), Tracked((Ghost(owner), None, Ghost(false))), Tracked(&mut None),
         );
         proof { tracked_swap(visit.borrow_mut(), occupancy.borrow_mut()); }
         (write, message)
+    }
+
+    pub open spec fn fenced_release(
+        &self,
+        unlock: Event,
+        fence: Event,
+        thread: IsThread,
+        view: ThreadView,
+        last: Option<Event>,
+    ) -> bool {
+        &&& unlock.occurred()
+        &&& fence.occurred()
+        &&& unlock.execution() == fence.execution()
+        &&& fence.execution() == execution()
+        &&& fence.kind() == EventKind::Fence
+        &&& unlock.thread() == thread@
+        &&& fence.thread() == thread@
+        &&& last == Some(fence)
+        &&& sequenced_before(unlock, fence)
+        &&& match unlock.kind() {
+            EventKind::Write { location, timestamp, seq_cst } =>
+                location == self.cell().location()
+                && self.claim_timestamp() < timestamp
+                && !seq_cst
+                && self.cell().timestamp(view).is_some()
+                && timestamp <= self.cell().timestamp(view).unwrap(),
+            _ => false,
+        }
     }
 
     #[doc(hidden)]
@@ -908,23 +978,8 @@ impl<T> ClaimGuard<'_, T> {
             self.cell().valid_release(*self.payload_value(), Some(ReleaseOwner::standalone())),
         ensures
             self.cell().witnesses_release(message@, unlock@),
-            unlock@.occurred(),
-            fence@.occurred(),
-            unlock@.execution() == fence@.execution(),
-            fence@.execution() == execution(),
-            fence@.kind() == EventKind::Fence,
-            fence@.thread() == thread@@,
-            final(order).last() == Some(fence@),
-            sequenced_before(unlock@, fence@),
-            match unlock@.kind() {
-                EventKind::Write { location, timestamp, seq_cst } =>
-                    location == self.cell().location()
-                    && self.claim_timestamp() < timestamp
-                    && !seq_cst
-                    && self.cell().timestamp(view@@).is_some()
-                    && timestamp <= self.cell().timestamp(view@@).unwrap(),
-                _ => false,
-            },
+            !message@.element().published,
+            self.fenced_release(unlock@, fence@, thread@, view@@, final(order).last()),
         opens_invariants [self.cell().namespace()]
         no_unwind
     {
@@ -932,7 +987,50 @@ impl<T> ClaimGuard<'_, T> {
         let view = self.use_view();
         let tracked mut visit: Visit;
         proof { visit = Tracked(None); }
-        let (unlock, fence, thread, view, message, _, _) = self.release_seq_cst_with_view(order, view, Ghost(ReleaseOwner::standalone()), Tracked(None), Tracked(&mut visit), Tracked(&mut None));
+        let (unlock, fence, thread, view, message, _, _) = self.release_seq_cst_with_view(
+            order, view, Ghost((ReleaseOwner::standalone(), false)), Tracked(None),
+            Tracked(&mut visit), Tracked(&mut None),
+        );
+        (unlock, fence, thread, view, message)
+    }
+
+    #[doc(hidden)]
+    #[inline]
+    pub fn release_seq_cst_event_with_view(
+        self,
+        order: &mut LocalOrder,
+        Tracked(seen): Tracked<&mut ViewSeen>,
+    )
+        -> ((unlock, fence, thread, view, message): StandaloneRelease)
+        requires
+            self.active(),
+            self.ready(old(seen)@),
+            self.cell().valid_at(*self.payload_value(), old(seen)@),
+            self.cell().wf(),
+            self.cell().valid(*self.payload_value()),
+            self.cell().valid_release(*self.payload_value(), Some(ReleaseOwner::standalone())),
+        ensures
+            self.cell().witnesses_release(message@, unlock@),
+            message@.element().published,
+            message@.element().publication_view == old(seen)@,
+            self.cell().local_edit() < message@.element().stamp,
+            message@.element().acquired == (self.claim_timestamp(), self.claim_view()),
+            message@.element().owner == ReleaseOwner::standalone(),
+            message@.element().view.contains(old(seen)@),
+            final(seen)@ == view@@,
+            final(seen)@.contains(old(seen)@),
+            self.fenced_release(unlock@, fence@, thread@, view@@, final(order).last()),
+        opens_invariants [self.cell().namespace()]
+        no_unwind
+    {
+        proof { self.tracker_matches_cell(); }
+        let tracked mut visit: Visit;
+        proof { visit = Tracked(None); }
+        let (unlock, fence, thread, view, message, _, _) = self.release_seq_cst_with_view(
+            order, Tracked(*seen), Ghost((ReleaseOwner::standalone(), true)), Tracked(None),
+            Tracked(&mut visit), Tracked(&mut None),
+        );
+        proof { *seen = view.get(); }
         (unlock, fence, thread, view, message)
     }
 
@@ -941,15 +1039,16 @@ impl<T> ClaimGuard<'_, T> {
         self,
         order: &mut LocalOrder,
         Tracked(initial_view): Tracked<ViewSeen>,
-        Ghost(owner): Ghost<ReleaseOwner>,
+        Ghost(target): Ghost<(ReleaseOwner, bool)>,
         _site: Tracked<Option<ReleaseSite>>,
         Tracked(visit): Tracked<&mut Visit>,
         Tracked(cursor): Tracked<&mut Option<ClaimCursor<T>>>,
     )
         -> ((unlock, fence, thread, view, message, recorded, released): FencedRelease<T>)
         requires self.active(), self.ready(initial_view@), self.cell().valid(*self.payload_value()),
-            self.cell().valid_release(*self.payload_value(), Some(owner)),
-            self.cell().valid_site(owner, _site@), self.custody_matches(),
+            self.cell().valid_release(*self.payload_value(), Some(target.0)),
+            self.cell().valid_site(target.0, _site@), self.custody_matches(),
+            target.1 ==> self.cell().valid_at(*self.payload_value(), initial_view@),
             self.cell().returning(*old(cursor), self.claim_timestamp()),
         ensures
             final(cursor).is_some() == old(cursor).is_some(),
@@ -966,30 +1065,17 @@ impl<T> ClaimGuard<'_, T> {
             view@@.contains(initial_view@),
             self.cell().witnesses_release(message@, unlock@),
             self.claim_timestamp() < message@.element().stamp,
-            message@.element().owner == owner,
+            message@.element().owner == target.0,
+            message@.element().published == target.1,
+            message@.element().publication_view == initial_view@,
+            message@.element().view.contains(initial_view@),
             recorded@.is_some() == _site@.is_some(),
             recorded@.is_some() ==> {
                 &&& Some(recorded@.unwrap().instance_id()) == self.cell().registry()
-                &&& recorded@.unwrap().element() == (owner.operation, Some(message@.element()))
+                &&& recorded@.unwrap().element() == (target.0.operation, Some(message@.element()))
             },
             message@.element().acquired == (self.claim_timestamp(), self.claim_view()),
-            unlock@.occurred(),
-            fence@.occurred(),
-            unlock@.execution() == fence@.execution(),
-            fence@.execution() == execution(),
-            fence@.kind() == EventKind::Fence,
-            fence@.thread() == thread@@,
-            final(order).last() == Some(fence@),
-            sequenced_before(unlock@, fence@),
-            match unlock@.kind() {
-                EventKind::Write { location, timestamp, seq_cst } =>
-                    location == self.cell().location()
-                    && self.claim_timestamp() < timestamp
-                    && !seq_cst
-                    && self.cell().timestamp(view@@).is_some()
-                    && timestamp <= self.cell().timestamp(view@@).unwrap(),
-                _ => false,
-            },
+            self.fenced_release(unlock@, fence@, thread@, view@@, final(order).last()),
         opens_invariants [self.cell().namespace()]
         no_unwind
     {
@@ -997,7 +1083,7 @@ impl<T> ClaimGuard<'_, T> {
         let (cell, mut token, mut occupancy) = self.into_parts();
         let tracked mut current_view = initial_view;
         let (unlock, _releasing, message, recorded, released) = release_parts_with_view(
-            cell, &mut token, &mut occupancy, order, Tracked(&mut current_view), Tracked((Ghost(owner), _site.get())), Tracked(cursor),
+            cell, &mut token, &mut occupancy, order, Tracked(&mut current_view), Tracked((Ghost(target.0), _site.get(), Ghost(target.1))), Tracked(cursor),
         );
         let ghost released_at = current_view@;
         let (barrier, _fencing) = fence_sc(order, Tracked(&mut current_view));
@@ -1054,7 +1140,7 @@ pub(super) fn release_parts<T>(
 {
     let tracked mut view = view;
     let (unlock, thread, _, _, _) = release_parts_with_view(
-        cell, token, occupancy, order, Tracked(&mut view), Tracked((Ghost(ReleaseOwner::standalone()), None)), Tracked(&mut None),
+        cell, token, occupancy, order, Tracked(&mut view), Tracked((Ghost(ReleaseOwner::standalone()), None, Ghost(false))), Tracked(&mut None),
     );
     (unlock, thread, Tracked(view))
 }
@@ -1066,7 +1152,7 @@ fn release_parts_with_view<T>(
     _occupancy: &mut Tracked<Option<SlotToken>>,
     order: &mut LocalOrder,
     Tracked(view): Tracked<&mut ViewSeen>,
-    Tracked(target): Tracked<(Ghost<ReleaseOwner>, Option<ReleaseSite>)>,
+    Tracked(target): Tracked<(Ghost<ReleaseOwner>, Option<ReleaseSite>, Ghost<bool>)>,
     Tracked(cursor): Tracked<&mut Option<ClaimCursor<T>>>,
 ) -> ((unlock, thread, message, recorded, released): FlagRelease<T>)
     requires
@@ -1079,6 +1165,7 @@ fn release_parts_with_view<T>(
         old(view)@.contains(old(_token).0@.unwrap().0.value().1),
         cell.valid(*old(_token).0@.unwrap().1.value()),
         cell.valid_release(*old(_token).0@.unwrap().1.value(), Some(target.0@)),
+        target.2@ ==> cell.valid_at(*old(_token).0@.unwrap().1.value(), old(view)@),
         cell.valid_site(target.0@, target.1), cell.returning(*old(cursor), old(_token).0@.unwrap().0.value().0),
         old(_occupancy)@.is_some() == cell.occupant_owner().is_some(),
         old(_occupancy)@.is_some() ==> {
@@ -1106,7 +1193,9 @@ fn release_parts_with_view<T>(
             &&& Some(recorded@.unwrap().instance_id()) == cell.registry()
             &&& recorded@.unwrap().element() == (target.0@.operation, Some(message@.element()))
         },
-        message@.element().acquired == old(_token).0@.unwrap().0.value(),
+        message@.element().acquired == (old(_token).0@.unwrap().0.value().0, old(_token).0@.unwrap().0.value().1),
+        message@.element().published == target.2@,
+        message@.element().publication_view == old(view)@,
         message@.element().view == final(view)@,
         unlock@.occurred(),
         unlock@.execution() == execution(),
@@ -1158,6 +1247,39 @@ impl<T> DerefMut for ClaimGuard<'_, T> {
 
 #[verus_verify]
 impl<T> ClaimCell<T> {
+    /// A shared cell whose initial value satisfies a predicate at the supplied view.
+    #[doc(hidden)]
+    #[verus_spec(cell =>
+        with Ghost(predicate): Ghost<ViewPredicate<T>>,
+            Tracked(initial): Tracked<ViewSeen>, Ghost(namespace): Ghost<int>
+        requires predicate(value, initial@),
+        ensures
+            cell.wf(), cell.standalone(), cell.shared_access(),
+            cell.namespace() == namespace,
+            forall|v: T| #[trigger] cell.valid(v),
+            forall|v: T, owner: ReleaseOwner| #[trigger] cell.valid_release(v, Some(owner)),
+            forall|v: T, view: ThreadView| #[trigger] cell.valid_at(v, view) == predicate(v, view),
+    )]
+    pub fn new_for_view(value: T) -> Self {
+        #[allow(
+            unused_mut,
+            reason = "the constructor moves the erased permission into the flag"
+        )]
+        let mut payload = ClaimPayload::initialize(value);
+        proof_decl! {
+            let tracked permission = payload.initialized.borrow_mut().tracked_take();
+        }
+        let claimed = verus_exec_expr! { ClaimFlag::new(
+            Tracked((permission, initial)), Ghost(namespace), Ghost((|_: T| true, predicate)),
+            Ghost(None), Ghost(|v: T, owner: Option<ReleaseOwner>| owner.is_none() ==> v == value),
+            Tracked(None), Ghost((|_: T| None, false)),
+        ) };
+        Self {
+            claimed,
+            value: payload,
+        }
+    }
+
     /// A free cell holding `value`.
     #[verus_spec(cell =>
         with Ghost(namespace): Ghost<int>
@@ -1301,6 +1423,7 @@ impl<T> ClaimGuard<'_, T> {
                 &&& final(cursor).unwrap()@.unwrap().0 == outcome@.4.element().stamp
             },
             self.cell().witnesses_release(outcome@.4, outcome@.0@),
+            !outcome@.4.element().published,
             self.cell().follows(Some((&outcome@.4, &outcome@.5)), outcome@.3@),
             outcome@.5@@ == *self.payload_value(),
             self.claim_timestamp() < outcome@.4.element().stamp,
@@ -1309,6 +1432,7 @@ impl<T> ClaimGuard<'_, T> {
             outcome@.0@.execution() == outcome@.1@.execution(),
             outcome@.1@.execution() == execution(),
             outcome@.1@.kind() == EventKind::Fence,
+            outcome@.0@.thread() == outcome@.2@,
             outcome@.1@.thread() == outcome@.2@,
             sequenced_before(outcome@.0@, outcome@.1@),
             match outcome@.0@.kind() {
@@ -1328,7 +1452,7 @@ impl<T> ClaimGuard<'_, T> {
         proof_decl! { let tracked mut visit: Visit; }
         proof! { visit = Tracked(None); }
         let (_unlock, _fence, _thread, _view, _message, _, _released) = verus_exec_expr! {
-            self.release_seq_cst_with_view(&mut order, view, Ghost(ReleaseOwner::standalone()), Tracked(None), Tracked(&mut visit), Tracked(cursor))
+            self.release_seq_cst_with_view(&mut order, view, Ghost((ReleaseOwner::standalone(), false)), Tracked(None), Tracked(&mut visit), Tracked(cursor))
         };
         proof_decl! {
             let tracked outcome = (_unlock, _fence, _thread.get(), _view.get(), _message.get(), _released.get());

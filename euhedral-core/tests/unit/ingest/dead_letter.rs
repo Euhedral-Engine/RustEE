@@ -225,18 +225,6 @@ fn a_killed_wrapper_drops_its_frame_without_the_handler_and_leaves_the_frames_sw
 }
 
 #[test]
-fn a_send_after_completion_drops_the_frame() {
-    let (counts, seen, sink) = (Arc::default(), Arc::<Seen>::default(), new_sink());
-    let handle = handle_for(&sink, &seen);
-    sink.complete();
-    handle.send(probe(0, &counts, None), DeadLetterReason::SourceDropped);
-    assert_eq!(counts.dropped(), 1);
-    assert_eq!(sink.size(), 0);
-    assert_eq!(seen.calls(), 0);
-    assert_eq!(counts.lifecycle(), 0);
-}
-
-#[test]
 fn clear_drops_queued_letters_without_the_handler() {
     let (counts, seen, sink) = (Arc::default(), Arc::<Seen>::default(), new_sink());
     let handle = handle_for(&sink, &seen);

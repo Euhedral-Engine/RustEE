@@ -44,6 +44,8 @@ ROOTS = {"weak": "euhedral_weak_memory", "structures": "euhedral_data_structures
 FILE_LIST = "verus-files.toml"
 PROOF_CLIENTS = "tests/unit/"
 CORE = "euhedral-core"
+VSTD_VERSION = tomllib.loads((ROOT / CORE / "Cargo.toml").read_text())["dependencies"]["vstd"].removeprefix("=")
+VSTD_CMP = f"vstd-{VSTD_VERSION}/std_specs/cmp.rs"
 INGEST_CLIENTS = PROOF_CLIENTS + "ingest/"
 FRAME_BATCH = "src/frames/base/batch.rs"
 FRAME_CLIENTS = {
@@ -90,7 +92,36 @@ INGEST_PROOFS = {
     "src/ingest/verus/single_use.rs": "ingest_single_use",
     "src/ingest/pipeline_runner/verus/chain.rs": "pipeline_chain",
 }
-CORE_MODULES = FRAME_MODULES | FRAME_CLIENTS | GENERIC_MODULES | INGEST_PROOFS
+UTILITY_MODULES = {
+    "src/utils/average_flow.rs": "average_flow",
+    "src/utils/calibration/run.rs": "calibration",
+    "src/utils/flow_context/mod.rs": "flow_context",
+    "src/utils/flow_context/verus/permissions.rs": "flow_context::permissions",
+    "src/utils/flow_recorder/mod.rs": "flow_recorder",
+    "src/utils/flow_recorder/verus/state.rs": "flow_recorder::state",
+    "src/utils/random/splitmix.rs": "random",
+    "src/utils/spin_wait.rs": "spin_wait",
+    "src/utils/stop_watch.rs": "stop_watch",
+    "src/utils/task_pool/gate.rs": "task_pool::gate",
+    "src/utils/task_pool/protocol.rs": "task_pool",
+    "src/utils/task_pool/signals.rs": "task_pool::signals",
+    "src/utils/task_pool/verus/dispatch.rs": "task_pool::dispatch",
+    "src/utils/task_pool/verus/ledger.rs": "task_pool::gate::ledger",
+    "src/utils/task_pool/worker.rs": "task_pool::worker",
+    "src/utils/verus/measurement.rs": "measurement",
+    "src/utils/verus/random.rs": "random_stream",
+}
+# These modules declare only specification functions or ghost data.
+UTILITY_SPECS = {
+    "euhedral-core/src/utils/flow_context/verus/permissions.rs",
+    "euhedral-core/src/utils/flow_recorder/verus/state.rs",
+    "euhedral-core/src/utils/verus/random.rs",
+}
+RECORDER_ADAPTERS = {
+    "euhedral_core::verus::flow_recorder::arithmetic": "euhedral-core/src/utils/flow_recorder/arithmetic.rs",
+    "euhedral_core::verus::flow_recorder::weight_error": "euhedral-core/src/utils/flow_recorder/weight_error.rs",
+}
+CORE_MODULES = FRAME_MODULES | FRAME_CLIENTS | GENERIC_MODULES | INGEST_PROOFS | UTILITY_MODULES
 PATTERNS = (
     "external_body",
     "fn_specification",
@@ -178,6 +209,13 @@ CORE_ENUM_RESOLUTIONS = {
 # Each row pins the method's VIR impl and the origin of its enum scrutinee.
 # None is a verifier-created temporary. A string is a named Rust local.
 SCOPED_ENUM_MOVES = {
+    "euhedral_core::verus::task_pool": {
+        "execute_or_run": (("result_value", "result"),),
+        "impl&%5::_VERUS_VERIFIED_poll_claimed": (("option_value", "task"),),
+    },
+    "euhedral_core::verus::task_pool::worker": {
+        "impl&%3::_VERUS_VERIFIED_step": (("poll_task", "outcome"), ("reader_guard", "guard")),
+    },
     "euhedral_data_structures::sync::completion_hook::registration": {
         "impl&%2::register_call": (("hook_claim", "decision"),),
         "begin": (("slot_claim", "claim"),),
@@ -254,7 +292,27 @@ SLOT_CLAIM = [
     "Typ", "Datatype", ["Dt", "Path", "euhedral_data_structures::t%sync::t%claim_cell::t%ClaimGuard"],
     [["Typ", "Datatype", ["Dt", "Path", "core::t%option::t%Option"], [OFFERED_ENTRY], []]], [],
 ]
+POLL_OUTCOME = "euhedral_core::t%verus::t%task_pool::t%PollOutcome"
+QUEUE_ROLES = "euhedral_data_structures::t%queues::t%queue::t%role_types"
+QUEUE_CHUNK = "euhedral_data_structures::t%queues::t%chunk"
+TASK_READER = [
+    "Typ", "Datatype", ["Dt", "Path", QUEUE_ROLES + "::t%Consumer"],
+    [
+        POOL_PARAM,
+        ["Typ", "Datatype", ["Dt", "Path", QUEUE_ROLES + "::t%Single"], [], []],
+        ["Typ", "Datatype", ["Dt", "Path", QUEUE_CHUNK + "::t%tagged_payload::t%TaggedSlot"], [POOL_PARAM], []],
+    ],
+    [
+        ["ImplPath", "TraitImplPath", QUEUE_ROLES + "::impl&%2"],
+        ["ImplPath", "TraitImplPath", QUEUE_CHUNK + "::impl&%4"],
+    ],
+]
 SCOPED_ENUM_PAYLOAD = {
+    "poll_task": ('"Task"', POOL_PARAM),
+    "reader_guard": ('"Some"', [
+        "Typ", "Datatype", ["Dt", "Path", "euhedral_data_structures::t%sync::t%claim_cell::t%ClaimGuard"],
+        [TASK_READER], [],
+    ]),
     "slot_claim": ('"Some"', SLOT_CLAIM),
     "hook_claim": ('"Held"', SLOT_CLAIM),
     "slot_callback": ('"Some"', OFFERED_ENTRY),
@@ -372,6 +430,8 @@ def is_resolved_enum_temporary(expr, scoped_moves=()):
     )
     registration = "euhedral_data_structures::t%sync::t%completion_hook::t%registration::t%Registration"
     match datatype, variant:
+        case ["Dt", "Path", name], '"Task"' if "poll_task" in move_kinds and name == POLL_OUTCOME:
+            arity = 1
         case ["Dt", "Path", name], '"Held"' if "hook_claim" in move_kinds and name == registration:
             arity = 1
         case ["Dt", "Path", "core::t%option::t%Option"], '"Some"':
@@ -730,7 +790,7 @@ def read_proven(root, *, only=None):
                 if relative in CORE_MODULES:
                     production[relative] = CORE_MODULES[relative]
                 elif not relative.startswith(("src/ingest/", INGEST_CLIENTS)):
-                    raise ValueError(f"{member}/{relative}: expected an ingest, frame or generics proof input")
+                    raise ValueError(f"{member}/{relative}: expected an ingest, frame, generics or utility proof input")
                 elif relative.startswith("src/ingest/") and "/verus/" not in relative:
                     production[relative] = pathlib.PurePosixPath(relative).stem
             elif not relative.startswith(PROOF_CLIENTS):
@@ -885,6 +945,23 @@ def nearest_module(module, modules):
     return module
 
 
+def recorder_adapter(record):
+    return (RECORDER_ADAPTERS.get(record.owner) == record.source
+            and record.path.rpartition("::")[0] == record.owner)
+
+
+def derived_average_equality(record):
+    if record.owner != "euhedral_core::verus::average_flow" or record.mode != "Spec" or record.external:
+        return False
+    owner, _, name = record.path.rpartition("::")
+    if owner != record.owner or not re.fullmatch(r"default%extension_impl%impl&%[0-9]+%%%obeys_eq_spec", name):
+        return False
+    # Direct Verus uses a crate-relative span. Cargo uses a registry or versioned vendor directory.
+    source = pathlib.PurePosixPath(record.source)
+    return (record.source == "std_specs/cmp.rs" or source.match(f"registry/src/*/{VSTD_CMP}")
+            or source.match(f"vendor/{VSTD_CMP}"))
+
+
 def check_clients(files, records):
     """Require mounted clients to supply a body and keep all records inside their exact module."""
     clients = {file.module: file for file in files if file.requires_body}
@@ -895,6 +972,8 @@ def check_clients(files, records):
     mounted = set()
     with_bodies = set()
     for record in records:
+        if recorder_adapter(record) or derived_average_equality(record):
+            continue
         source, path, owner_name = record.source, record.path, record.owner
         module, _, _ = path.rpartition("::")
         # An unknown descendant must still answer to its nearest mounted client.
@@ -924,6 +1003,8 @@ def check_clients(files, records):
         if record.has_body:
             with_bodies.add(file.module)
     for file in clients.values():
+        if file.path in UTILITY_SPECS and all(f.mode == "Spec" for f in file.functions):
+            continue
         if file.module not in with_bodies:
             problems.append(f"{file.path}: no Exec or Proof function body in its module `{file.module}`")
     return problems

@@ -1,42 +1,119 @@
+// verus: proven
+#[cfg(verus_keep_ghost)]
+use super::clock::{added, nanos};
 use std::hint;
 use std::thread;
 use std::time::{Duration, Instant};
+use vstd::prelude::*;
+
+verus! {
 
 /// Busy-spins this many checks before yielding.
 const SPINS: u32 = 128;
 /// Yields until this many checks before parking.
 const YIELDS: u32 = 512;
-/// How long each park lasts once spinning and yielding have not been enough.
-const PARK: Duration = Duration::from_micros(10);
 
-/// How far ahead [`deadline_after`] puts a deadline whose timeout does not fit in an [`Instant`].
-const FAR_AHEAD: Duration = Duration::from_secs(100 * 365 * 24 * 60 * 60);
+exec const PARK: Duration
+    ensures nanos(PARK) == 10_000,
+{
+    Duration::from_micros(10)
+}
+
+exec const FAR_AHEAD: Duration
+    ensures nanos(FAR_AHEAD) == 100 * 365 * 24 * 60 * 60 * 1_000_000_000,
+{
+    Duration::from_secs(100 * 365 * 24 * 60 * 60)
+}
 
 /// The instant `timeout` from now, or one about a hundred years from now when that does not fit.
-pub fn deadline_after(timeout: Duration) -> Instant {
+pub fn deadline_after(timeout: Duration) -> (deadline: Instant)
+    ensures exists|now: Instant, far: Duration|
+        nanos(far) == 100 * 365 * 24 * 60 * 60 * 1_000_000_000
+            && deadline == #[trigger] deadline_from(now, timeout, far),
+{
     let now = Instant::now();
-    now.checked_add(timeout)
-        .or_else(|| now.checked_add(FAR_AHEAD))
-        .unwrap_or(now)
+    let far = FAR_AHEAD;
+    let deadline = match now.checked_add(timeout) {
+        Some(time) => time,
+        None => now.checked_add(far).unwrap_or(now),
+    };
+    proof { assert(deadline == deadline_from(now, timeout, far)); }
+    deadline
 }
 
-/// Waits while `condition` is true: spins briefly, then yields, then parks in short naps.
-pub fn await_while(mut condition: impl FnMut() -> bool) {
-    let mut checks: u32 = 0;
-    while condition() {
-        if checks < SPINS {
-            #[allow(clippy::disallowed_methods, reason = "JAVA-BACKOFF")]
-            hint::spin_loop();
-        } else if checks < YIELDS {
-            #[allow(clippy::disallowed_methods, reason = "JAVA-BACKOFF")]
-            thread::yield_now();
-        } else {
-            #[allow(clippy::disallowed_methods, reason = "JAVA-BACKOFF")]
-            thread::park_timeout(PARK);
-        }
-        checks = checks.saturating_add(1);
+pub closed spec fn deadline_from(now: Instant, timeout: Duration, far: Duration) -> Instant {
+    match added(now, timeout) {
+        Some(deadline) => deadline,
+        None => match added(now, far) { Some(value) => value, None => now },
     }
 }
+
+enum Backoff {
+    Spin,
+    Yield,
+    Park,
+}
+
+#[inline]
+fn backoff(checks: u32) -> (action: Backoff)
+    ensures
+        action is Spin == (checks < 128),
+        action is Yield == (128 <= checks < 512),
+        action is Park == (checks >= 512),
+{
+    if checks < SPINS {
+        Backoff::Spin
+    } else if checks < YIELDS {
+        Backoff::Yield
+    } else {
+        Backoff::Park
+    }
+}
+
+/// Waits while `condition` is true. Spins briefly, then yields, then parks in short naps.
+#[verifier::exec_allows_no_decreases_clause]
+pub fn await_while(condition: impl FnMut() -> bool)
+    requires condition.requires(()),
+    ensures condition.ensures((), false),
+{
+    let mut checks: u32 = 0;
+    let ghost mut attempts: nat = 0;
+    let mut test = condition;
+    loop
+        invariant
+            test == condition,
+            condition.requires(()),
+            checks == if attempts < u32::MAX { attempts } else { u32::MAX as nat },
+    {
+        let again = test();
+        proof { assert(test.ensures((), again)); }
+        if !again {
+            return;
+        }
+        match backoff(checks) {
+            Backoff::Spin => {
+                proof { assert(attempts < 128); }
+                #[allow(clippy::disallowed_methods, reason = "JAVA-BACKOFF")]
+                hint::spin_loop();
+            },
+            Backoff::Yield => {
+                proof { assert(128 <= attempts < 512); }
+                #[allow(clippy::disallowed_methods, reason = "JAVA-BACKOFF")]
+                thread::yield_now();
+            },
+            Backoff::Park => {
+                let duration = PARK;
+                proof { assert(attempts >= 512 && nanos(duration) == 10_000); }
+                #[allow(clippy::disallowed_methods, reason = "JAVA-BACKOFF")]
+                thread::park_timeout(duration);
+            },
+        }
+        checks = checks.saturating_add(1);
+        proof { attempts = attempts + 1; }
+    }
+}
+
+} // verus!
 
 #[cfg(test)]
 #[path = "../../tests/unit/utils/spin_wait.rs"]

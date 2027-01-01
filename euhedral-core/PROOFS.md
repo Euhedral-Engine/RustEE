@@ -19,6 +19,9 @@ third-party method bodies or overrides. The
 receiver publication, admission and drain, key ownership and poll timing
 arithmetic.
 
+The [utility proofs](proofs/README.md#utilities) cover sampling, waiting,
+calibration, per-thread random draws, flow statistics and task dispatch.
+
 ## Boundaries
 
 The [file manifest](verus-files.toml) lists the proved operations and pins

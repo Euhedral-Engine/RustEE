@@ -9,19 +9,14 @@ fn attached(ids: std::ops::Range<u64>) -> (ArrayIngestSink, Arc<TestReceiver>) {
 }
 
 #[test]
-fn a_partial_request_leaves_the_batch_open_with_the_remaining_frames() {
-    let (sink, receiver) = attached(0..5);
-    let source = sink.delegate();
-    assert!(receiver.upstream.lock().unwrap().is_some());
-    source.request(2);
-    assert_eq!(sink.remaining(), 3);
-    assert!(!sink.is_complete());
-}
-
-#[test]
 fn taking_the_last_frame_completes_the_sink() {
     let (sink, receiver) = attached(0..3);
-    sink.delegate().request(10);
+    let source = receiver.upstream.lock().unwrap().clone().unwrap();
+    source.request(2);
+    assert_eq!(sink.remaining(), 1);
+    assert!(!sink.is_complete());
+
+    source.request(10);
     assert_eq!(receiver.received(), [0, 1, 2]);
     assert!(sink.is_complete());
     assert!(receiver.is_completed());

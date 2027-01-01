@@ -255,14 +255,16 @@ pub(super) fn proven_problems(
                         || mp_reserve_retry_attribute(path, tokens, start)
                         || allows_consumer_clear_attribute(path, tokens, start)
                 });
-            let frame_loop = attribute == "exec_allows_no_decreases_clause"
+            let partial_loop = attribute == "exec_allows_no_decreases_clause"
                 && at.checked_sub(2).is_some_and(|start| {
                     super::frames::allows_batch_annotation(path, tokens, start, attribute)
+                        || allows_utility_wait(path, tokens, start)
                 });
             let prophetic = attribute == "prophetic"
                 && at.checked_sub(2).is_some_and(|start| {
                     allows_owned_write_transition(path, tokens, start)
                         || allows_collection_prophecy(path, tokens, start)
+                        || allows_task_pool_prophecy(path, tokens, start)
                         || super::generics::allows_dispatch_prophecy(path, tokens, start)
                         || (ghost_only
                             && path.starts_with("euhedral-core/src/ingest/")
@@ -281,7 +283,7 @@ pub(super) fn proven_problems(
                 && !cas_retry
                 && !guarded_retry
                 && !prophetic
-                && !frame_loop
+                && !partial_loop
                 && !release
             {
                 add(
@@ -339,6 +341,7 @@ pub(super) fn proven_problems(
                         || allows_pool_retry_attribute(path, tokens, start)
                         || allows_consumer_clear_attribute(path, tokens, start)
                         || allows_pool_loop_invariant(path, tokens, start)
+                        || allows_task_pool_start_invariant(path, tokens, start)
                         || mp_reserve_retry_attribute(path, tokens, start)
                         || mp_reserve_loop_invariant(path, tokens, start)
                         || queue_allocation_loop_start(path, tokens, start).is_some()
@@ -361,6 +364,7 @@ pub(super) fn proven_problems(
                         || allows_pool_retry_attribute(path, tokens, start)
                         || allows_consumer_clear_attribute(path, tokens, start)
                         || allows_pool_loop_invariant(path, tokens, start)
+                        || allows_task_pool_start_invariant(path, tokens, start)
                         || mp_reserve_retry_attribute(path, tokens, start)
                         || mp_reserve_loop_invariant(path, tokens, start)
                         || queue_allocation_loop_start(path, tokens, start).is_some()
@@ -427,6 +431,20 @@ pub(super) fn proven_problems(
                     "vstd::resource::algebra::Resource"
                         | "vstd::resource::algebra::ResourceAlgebra"
                 );
+            let task_pool = matches!(
+                (path, name.as_str()),
+                (
+                    TASK_GATE,
+                    "vstd::resource::algebra::Resource"
+                        | "vstd::resource::algebra::ResourceAlgebra"
+                        | "vstd::wrapping::u64_specs"
+                ) | (
+                    TASK_SIGNALS,
+                    "vstd::resource::algebra::Resource"
+                        | "vstd::resource::algebra::ResourceAlgebra"
+                        | "vstd::resource::exclusive::ExclusiveRA"
+                ) | (TASK_PROTOCOL, "vstd::arithmetic::power2::lemma2_to64")
+            );
             let signal_history = matches!(
                 path,
                 "euhedral-core/src/ingest/queue/signal.rs"
@@ -439,6 +457,7 @@ pub(super) fn proven_problems(
             let signal_record = path == "euhedral-core/src/ingest/queue/signal.rs"
                 && name == "vstd::resource::algebra::Resource";
             if !ALLOWED_VSTD.contains(&name.as_str())
+                && !task_pool
                 && !signal_history
                 && !signal_record
                 && !chain_balance
@@ -4375,6 +4394,56 @@ fn closes_at_end(part: &[&str]) -> bool {
         }
     }
     false
+}
+
+const TASK_GATE: &str = "euhedral-core/src/utils/task_pool/gate.rs";
+const TASK_PROTOCOL: &str = "euhedral-core/src/utils/task_pool/protocol.rs";
+const TASK_SIGNALS: &str = "euhedral-core/src/utils/task_pool/signals.rs";
+const TASK_WORKER: &str = "euhedral-core/src/utils/task_pool/worker.rs";
+
+fn allows_task_pool_prophecy(path: &str, tokens: &[Token], start: usize) -> bool {
+    let names: &[&str] = match path {
+        TASK_SIGNALS => &["awakened", "callable"],
+        TASK_PROTOCOL => &["polled"],
+        TASK_WORKER => &["attempted", "stepped"],
+        _ => return false,
+    };
+    let head = super::tokens::tokens("#[verifier::prophetic] pub open spec fn");
+    token_prefix_eq(&tokens[start..], &head)
+        && names.iter().any(|method| {
+            method_bounds(tokens, method, None)
+                .is_some_and(|(at, _, _)| at + 1 == start + head.len())
+        })
+}
+
+fn allows_utility_wait(path: &str, tokens: &[Token], start: usize) -> bool {
+    let method = match path {
+        "euhedral-core/src/utils/spin_wait.rs" => "await_while",
+        TASK_GATE => "enter",
+        _ => return false,
+    };
+    let head = super::tokens::tokens("#[verifier::exec_allows_no_decreases_clause] pub fn");
+    token_prefix_eq(&tokens[start..], &head)
+        && method_bounds(tokens, method, None)
+            .is_some_and(|(at, _, _)| at + 1 == start + head.len())
+}
+
+fn allows_task_pool_start_invariant(path: &str, tokens: &[Token], start: usize) -> bool {
+    if path != TASK_PROTOCOL {
+        return false;
+    }
+    let head = super::tokens::tokens("#[cfg_attr(verus_keep_ghost, verus_spec(invariant");
+    if !token_prefix_eq(&tokens[start..], &head) {
+        return false;
+    }
+    let end = close_of(tokens, start + head.len() - 2);
+    tokens[end..]
+        .iter()
+        .take(4)
+        .map(|t| t.text.as_str())
+        .eq([")", ")", "]", "while"])
+        && method_bounds(tokens, "start", None)
+            .is_some_and(|(_, open, close)| open < start && end < close)
 }
 
 /// Only `Consumer<T, Single, S>::clear` in `queue/spsc.rs` may omit a decreases clause, because a
