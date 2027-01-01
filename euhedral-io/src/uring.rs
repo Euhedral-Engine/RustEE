@@ -1313,7 +1313,10 @@ impl UringTransport {
                 )
             })
         };
-        if expired || cell.link_failed() || cell.is_cancelled() || !self.recovers_sockets() {
+        if !self.recovers_sockets() {
+            return Rearm::Busy;
+        }
+        if expired || cell.link_failed() || cell.is_cancelled() {
             return Rearm::Ended(1 + usize::from(linked));
         }
         let Some(guard) = ring.sq.try_claim() else {
@@ -1355,6 +1358,23 @@ enum Rearm {
 }
 
 impl Ring {
+    /// Only a parked token has retired all its SQEs. Other slots can still be in DMA.
+    fn abandon_interrupted(&self) {
+        let Some(mut interrupted) = self.cq.try_enter() else {
+            return;
+        };
+        let Some(token) = interrupted.take() else {
+            return;
+        };
+        let cell = self.ops.interrupted(token);
+        let (slot, _) = unpack_user_data(token);
+        let op = self.ops.complete(slot, cell);
+        self.in_kernel
+            .fetch_sub(1 + usize::from(op.limit.is_some()), Ordering::AcqRel);
+        drop(interrupted);
+        drop(op);
+    }
+
     fn finish(
         &self,
         token: u64,
@@ -1624,8 +1644,16 @@ impl Transport for UringTransport {
     }
 
     fn abandon_all(&self) {
-        self.socket_recovery
-            .store(SocketRecovery::Closed as u8, Ordering::Release);
+        // Pair with the reader's release and recheck if it is parking a token.
+        if self
+            .socket_recovery
+            .swap(SocketRecovery::Closed as u8, Ordering::SeqCst)
+            == SocketRecovery::Enabled as u8
+        {
+            for ring in self.rings.iter().filter_map(OnceLock::get) {
+                ring.abandon_interrupted();
+            }
+        }
     }
 
     fn has_aux_pending(&self) -> bool {
@@ -1747,6 +1775,12 @@ impl Transport for UringTransport {
                 }
                 ring.finish(user_data, cell, result, 1 + usize::from(link_reaped), sink);
                 reaped += 1;
+            }
+            if interrupted.is_some() {
+                interrupted.release_seq_cst();
+                if !self.recovers_sockets() {
+                    ring.abandon_interrupted();
+                }
             }
             if cqe_count > 0 {
                 ring.timeline.advance(cqe_count);
