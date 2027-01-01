@@ -1,0 +1,128 @@
+//! A separate test binary keeps the process-wide logger private to these tests.
+#![cfg(not(loom))]
+
+use euhedral_core::frames::{Frame, FrameBox, FrameError, FrameHeader, RunnableFrame, TypedFrame};
+use euhedral_core::generics::AbstractExecutor;
+use euhedral_core::impls::DefaultExecutor;
+use log::{LevelFilter, Log, Metadata, Record, set_logger, set_max_level};
+use std::cell::Cell;
+use std::error::Error;
+use std::fmt;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Once};
+
+struct FormattingLogger;
+
+thread_local! {
+    static REPORTS: Cell<usize> = const { Cell::new(0) };
+}
+
+impl Log for FormattingLogger {
+    fn enabled(&self, _: &Metadata<'_>) -> bool {
+        true
+    }
+
+    fn log(&self, record: &Record<'_>) {
+        REPORTS.set(REPORTS.get() + 1);
+        let _ = record.args().to_string();
+        panic!("logger failed after formatting");
+    }
+
+    fn flush(&self) {}
+}
+
+#[derive(Debug)]
+struct Original {
+    panic_in_display: bool,
+    formats: AtomicUsize,
+    finalized: AtomicUsize,
+    received_original: AtomicUsize,
+}
+
+impl Original {
+    fn frame(panic_in_display: bool) -> (FrameBox, Arc<Self>) {
+        static INSTALL: Once = Once::new();
+        INSTALL.call_once(|| {
+            set_logger(&FormattingLogger).unwrap();
+            set_max_level(LevelFilter::Error);
+        });
+        REPORTS.set(0);
+        let error = Arc::new(Self {
+            panic_in_display,
+            formats: AtomicUsize::new(0),
+            finalized: AtomicUsize::new(0),
+            received_original: AtomicUsize::new(0),
+        });
+        (
+            FrameBox::new(FrameHeader::new(0), Fail(error.clone())),
+            error,
+        )
+    }
+
+    fn check(&self) {
+        assert_eq!(self.formats.load(Ordering::Relaxed), 1);
+        assert_eq!(self.finalized.load(Ordering::Relaxed), 1);
+        assert_eq!(self.received_original.load(Ordering::Relaxed), 1);
+        assert_eq!(REPORTS.get(), 1);
+    }
+}
+
+impl Error for Original {}
+
+impl fmt::Display for Original {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.formats.fetch_add(1, Ordering::Relaxed);
+        if self.panic_in_display {
+            panic!("error formatting failed");
+        }
+        f.write_str("failure")
+    }
+}
+
+struct Fail(Arc<Original>);
+
+impl Frame for Fail {
+    fn execute(&mut self, _: &mut FrameHeader) -> Result<(), FrameError> {
+        Err(FrameError::failed(self.0.clone()))
+    }
+
+    fn do_finally_with_error(frame: TypedFrame<Self>, error: FrameError) {
+        frame.0.finalized.fetch_add(1, Ordering::Relaxed);
+        if let Some(original) = error
+            .source()
+            .and_then(|e| e.downcast_ref::<Arc<Original>>())
+            && Arc::ptr_eq(original, &frame.0)
+        {
+            frame.0.received_original.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+#[test]
+fn a_failed_frame_receives_its_original_error_when_logging_panics() {
+    for panic_in_display in [true, false] {
+        let (frame, error) = Original::frame(panic_in_display);
+        DefaultExecutor::new().run(frame);
+        error.check();
+    }
+}
+
+#[test]
+fn a_batch_finalizes_the_failed_frame_and_runs_the_suffix_when_logging_panics() {
+    for panic_in_display in [true, false] {
+        let (frame, error) = Original::frame(panic_in_display);
+        let ran = Arc::new(AtomicUsize::new(0));
+        let count = ran.clone();
+        let next = RunnableFrame::new(
+            1,
+            Arc::new(move || {
+                count.fetch_add(1, Ordering::Relaxed);
+            }),
+        );
+        let mut frames = vec![frame, next.into_box()];
+        DefaultExecutor::new().run_batch(&mut frames);
+        error.check();
+        assert_eq!(ran.load(Ordering::Relaxed), 1);
+        assert!(frames.is_empty());
+    }
+}

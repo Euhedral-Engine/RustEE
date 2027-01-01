@@ -2,7 +2,7 @@
 //! simpler hand-off points frames use themselves.
 
 use crate::frames::runnable::invoke;
-use crate::frames::{discard, dispatch_owner};
+use crate::frames::{discard, dispatch_owner, on_error};
 
 #[path = "base/batch.rs"]
 mod generic_batch;

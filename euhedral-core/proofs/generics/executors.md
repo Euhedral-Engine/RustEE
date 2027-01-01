@@ -29,7 +29,16 @@ After an unwind the recovery operation takes the active frame if present
 and passes it to the panic handler. With an empty slot it reports the
 panic without dispatching another frame. Recovery leaves the slot empty
 and selects continuation exactly for an unwind. The completion and
-finalizer helpers pass caught payloads to their reporters.
+finalizer helpers pass caught payloads to their reporters through the
+[same error handoff](../../src/frames/base/ownership.rs) as a refused offer.
+
+A diagnostic borrows its inputs. If formatting or the logger unwinds,
+the adapter discards that panic without logging it. The error finalizer
+still receives the original error. If disposing of a panic payload
+unwinds, the adapter forgets the secondary payload to avoid another
+unwind. The [executor tests](../../tests/executor_logging.rs) check
+error identity, finalization counts and progress through the remaining
+batch after a diagnostic panic.
 
 ## Native boundary
 

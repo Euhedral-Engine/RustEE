@@ -1,5 +1,6 @@
 // verus: proven
 
+pub(super) use super::on_error as report_unwind;
 use vstd::prelude::*;
 
 verus! {
@@ -143,16 +144,6 @@ pub(super) fn recover<F, P>(
         None => report(panic),
     }
     true
-}
-
-#[inline]
-pub(super) fn report_unwind<P>(result: Result<(), P>, log: impl FnOnce(P))
-    requires result matches Err(panic) ==> log.requires((panic,)),
-    ensures result matches Err(panic) ==> log.ensures((panic,), ()),
-{
-    if let Err(panic) = result {
-        log(panic);
-    }
 }
 
 } // verus!

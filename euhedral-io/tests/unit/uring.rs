@@ -39,7 +39,7 @@ impl Ring {
     }
 
     fn push_raw_entry_for_test(&self, entry: squeue::Entry, enter: &Enter) {
-        let guard = self.sq.try_claim().expect("test ring sq is free");
+        let mut guard = self.sq.try_claim().expect("test ring sq is free");
         {
             // SAFETY: `guard` holds exclusive access to `self.sq`; test passes a `Nop` entry.
             let mut sq = unsafe { self.uring.submission_shared() };
@@ -49,7 +49,7 @@ impl Ring {
             sq.sync();
             self.in_kernel.fetch_add(1, Ordering::AcqRel);
         }
-        self.submit_sq(enter);
+        self.submit_sq(&mut guard, enter);
         guard.release_seq_cst();
     }
 }
@@ -789,6 +789,301 @@ fn a_refused_enter_is_handed_over_by_a_later_poll_and_completes_once() {
     assert_eq!(done.buf.bytes, data[4096..]);
     assert!(calls.load(Ordering::Acquire) >= 2, "the poll entered again");
     assert_eq!(io.pending(), 0);
+}
+
+#[test]
+fn polling_submits_only_the_remaining_read_after_a_short_enter() {
+    let (_guard, file) = temp_file("short-enter", b"abcd");
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counted = calls.clone();
+    let io = AsyncIo::open_with(
+        Box::new(
+            move |submitter| match counted.fetch_add(1, Ordering::Relaxed) {
+                0 => Err(io::Error::from_raw_os_error(libc::EBUSY)),
+                // SAFETY: submit just the first of two independent pinned reads, without waiting.
+                1 => unsafe { submitter.enter::<libc::sigset_t>(1, 0, 0, None) },
+                2 => {
+                    let submitted = submitter.submit()?;
+                    assert_eq!(submitted, 1, "only the second read remains");
+                    Ok(submitted)
+                }
+                _ => panic!("both reads were already submitted"),
+            },
+        ),
+        MAX_PIECE,
+    )
+    .unwrap();
+    io.read(file.as_raw_fd(), 0, buf(2), then(1)).unwrap();
+    io.read(file.as_raw_fd(), 2, buf(2), then(2)).unwrap();
+    assert_eq!(calls.load(Ordering::Relaxed), 2);
+    io.reap();
+    assert_eq!(
+        calls.load(Ordering::Relaxed),
+        3,
+        "the poll must submit the second read"
+    );
+
+    let mut frames = poll(&io, 2);
+    frames.sort_unstable_by_key(|(tag, _)| *tag);
+    assert_eq!(frames.len(), 2);
+    for ((tag, frame), (id, bytes)) in frames.into_iter().zip([(1, b"ab"), (2, b"cd")]) {
+        assert_eq!(tag, id);
+        let done = frame.done.unwrap();
+        assert_eq!(done.result.unwrap(), 2);
+        assert_eq!(done.buf.bytes, bytes);
+    }
+    assert_eq!(io.pending(), 0);
+    assert!(!uring_of(&io).has_aux_pending());
+}
+
+#[test]
+fn polling_retries_a_queued_cancel_after_a_zero_progress_enter() {
+    let (ours, _silent) = socket_pair(4096);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counted = calls.clone();
+    let io = AsyncIo::open_sized(
+        Box::new(
+            move |submitter| match counted.fetch_add(1, Ordering::Relaxed) {
+                0 => Err(io::Error::from_raw_os_error(libc::EBUSY)),
+                // SAFETY: submit the pinned receive and its linked timeout together, leaving the cancel.
+                1 => unsafe { submitter.enter::<libc::sigset_t>(2, 0, 0, None) },
+                2 => Ok(0),
+                3 => submitter.submit(),
+                _ => panic!("the cancel was already submitted"),
+            },
+        ),
+        MAX_PIECE,
+        4,
+    )
+    .unwrap();
+    let id = io
+        .recv_with(
+            ours.as_raw_fd(),
+            buf(1),
+            OpOptions {
+                limit: Some(Duration::from_secs(3600)),
+            },
+            then(7),
+        )
+        .unwrap();
+    io.cancel(id);
+    let transport = uring_of(&io);
+    let ring = transport.rings[0].get().unwrap();
+    assert_eq!(io.reap(), 0);
+    assert_eq!(
+        calls.load(Ordering::Relaxed),
+        3,
+        "yield after one retry without progress"
+    );
+    assert_eq!(ring.in_kernel.load(Ordering::Acquire), 3);
+    assert_eq!(transport.aux_in_kernel.load(Ordering::Acquire), 2);
+    io.reap();
+    assert_eq!(
+        calls.load(Ordering::Relaxed),
+        4,
+        "the next poll must submit the cancel"
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while ring.in_kernel.load(Ordering::Acquire) > 0 {
+        assert!(
+            Instant::now() < deadline,
+            "receive, timeout and cancel did not all complete"
+        );
+        io.reap();
+    }
+    assert_eq!(ring.timeline.completed(), 3);
+    assert!(!transport.has_aux_pending());
+    let mut frames = pull_all(&io);
+    assert_eq!(frames.len(), 1);
+    let (tag, frame) = frames.pop().unwrap();
+    assert_eq!(tag, 7);
+    assert!(Cancelled::is(&frame.done.unwrap().result.unwrap_err()));
+    assert_eq!(io.pending(), 0);
+}
+
+#[test]
+fn a_completed_receive_keeps_its_timeout_alive_through_slot_reuse() {
+    let (ours, mut peer) = socket_pair(4096);
+    peer.write_all(&[9]).unwrap();
+    let first = AtomicBool::new(true);
+    let release = Arc::new(AtomicBool::new(false));
+    let released = release.clone();
+    let io = AsyncIo::open_with(
+        Box::new(move |submitter| {
+            if first.swap(false, Ordering::Relaxed) {
+                // SAFETY: the pinned receive is first. Keep the timeout queued after it.
+                return unsafe { submitter.enter::<libc::sigset_t>(1, 0, 0, None) };
+            }
+            if !released.load(Ordering::Acquire) {
+                return Err(io::Error::from_raw_os_error(libc::EBUSY));
+            }
+            submitter.submit()
+        }),
+        MAX_PIECE,
+    )
+    .unwrap();
+    let fd = ours.as_raw_fd();
+    io.recv_with(
+        fd,
+        buf(1),
+        OpOptions {
+            limit: Some(Duration::from_secs(3600)),
+        },
+        then(1),
+    )
+    .unwrap();
+    let mut first = poll(&io, 1);
+    let (tag, frame) = first.pop().unwrap();
+    assert_eq!(tag, 1);
+    let done = frame.done.unwrap();
+    assert_eq!(done.result.unwrap(), 1);
+    assert_eq!(done.buf.bytes, [9]);
+    let transport = uring_of(&io);
+    let ring = transport.ring().unwrap();
+    let weak = {
+        let reaper = ring.cq.try_enter().unwrap();
+        let limit = reaper
+            .trailing_limits
+            .values()
+            .next()
+            .expect("the queued timeout must stay pinned");
+        Arc::downgrade(limit)
+    };
+    assert_eq!(ring.in_kernel.load(Ordering::Acquire), 1);
+    io.recv(fd, buf(1), then(2)).unwrap();
+    assert_eq!(ring.in_kernel.load(Ordering::Acquire), 2);
+    assert!(weak.upgrade().is_some());
+    release.store(true, Ordering::Release);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while transport.has_aux_pending() {
+        assert!(Instant::now() < deadline, "the old timeout never retired");
+        io.reap();
+    }
+    assert!(weak.upgrade().is_none());
+    assert_eq!(ring.in_kernel.load(Ordering::Acquire), 1);
+    peer.write_all(&[8]).unwrap();
+    let mut second = poll(&io, 1);
+    let (tag, frame) = second.pop().unwrap();
+    assert_eq!(tag, 2);
+    let done = frame.done.unwrap();
+    assert_eq!(done.result.unwrap(), 1);
+    assert_eq!(done.buf.bytes, [8]);
+    assert_eq!(ring.in_kernel.load(Ordering::Acquire), 0);
+    assert_eq!(io.pending(), 0);
+}
+
+/// Submit the receive and timeout separately. Let the test decide when a cancel can enter.
+fn split_receive(fd: RawFd, limit: Duration) -> (Arc<AsyncIo>, OpId, Arc<AtomicBool>) {
+    let calls = AtomicUsize::new(0);
+    let release = Arc::new(AtomicBool::new(false));
+    let released = release.clone();
+    let io = AsyncIo::open_with(
+        Box::new(move |submitter| {
+            match calls.fetch_add(1, Ordering::Relaxed) {
+                // SAFETY: the first entry is a pinned receive, submitted without waiting.
+                0 => unsafe { submitter.enter::<libc::sigset_t>(1, 0, 0, None) },
+                1 => submitter.submit(),
+                _ if !released.load(Ordering::Acquire) => {
+                    Err(io::Error::from_raw_os_error(libc::EBUSY))
+                }
+                _ => submitter.submit(),
+            }
+        }),
+        MAX_PIECE,
+    )
+    .unwrap();
+    let id = io
+        .recv_with(fd, buf(1), OpOptions { limit: Some(limit) }, then(3))
+        .unwrap();
+    let ring = uring_of(&io).ring().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while ring.timeline.completed() == 0 {
+        assert!(
+            Instant::now() < deadline,
+            "the detached timeout never completed"
+        );
+        io.reap();
+    }
+    assert_eq!(ring.timeline.completed(), 1);
+    (io, id, release)
+}
+
+fn finish_split_receive(io: &AsyncIo, release: &AtomicBool) -> IoDone {
+    let transport = uring_of(io);
+    let ring = transport.ring().unwrap();
+    assert_eq!(
+        transport.aux_in_kernel.load(Ordering::Acquire),
+        1,
+        "one queued cancel"
+    );
+    release.store(true, Ordering::Release);
+    let mut frames = poll(io, 1);
+    let (tag, frame) = frames.pop().unwrap();
+    assert_eq!(tag, 3);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while transport.has_aux_pending() {
+        assert!(
+            Instant::now() < deadline,
+            "the cancel acknowledgment never arrived"
+        );
+        io.reap();
+    }
+    assert_eq!(ring.timeline.completed(), 3);
+    assert_eq!(ring.in_kernel.load(Ordering::Acquire), 0);
+    assert!(ring.cq.try_enter().unwrap().detached.is_empty());
+    assert_eq!(io.pending(), 0);
+    frame.done.unwrap()
+}
+
+#[test]
+fn a_silent_receive_observes_its_deadline_after_a_split_timeout() {
+    let (ours, _silent) = socket_pair(4096);
+    let (io, _, release) = split_receive(ours.as_raw_fd(), Duration::ZERO);
+    assert_eq!(io.reap(), 0);
+    let error = finish_split_receive(&io, &release).result.unwrap_err();
+    assert!(LimitPassed::is(&error), "{error:?}");
+}
+
+#[test]
+fn data_that_beats_a_detached_timeout_cancel_is_delivered() {
+    let (ours, mut peer) = socket_pair(4096);
+    let (io, _, release) = split_receive(ours.as_raw_fd(), Duration::ZERO);
+    peer.write_all(&[42]).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while io.unreaped_count() > 0 {
+        assert!(
+            Instant::now() < deadline,
+            "the ready receive did not complete before cancellation"
+        );
+        io.reap();
+    }
+    let done = finish_split_receive(&io, &release);
+    assert_eq!(done.result.unwrap(), 1);
+    assert_eq!(done.buf.bytes, [42]);
+}
+
+#[test]
+fn a_user_cancel_before_a_detached_deadline_stays_cancelled() {
+    let (ours, _silent) = socket_pair(4096);
+    let (io, id, release) = split_receive(ours.as_raw_fd(), Duration::from_secs(3600));
+    assert_eq!(io.reap(), 0);
+    let transport = uring_of(&io);
+    assert_eq!(transport.aux_in_kernel.load(Ordering::Acquire), 0);
+    assert_eq!(
+        transport
+            .ring()
+            .unwrap()
+            .cq
+            .try_enter()
+            .unwrap()
+            .detached
+            .len(),
+        1
+    );
+    io.cancel(id);
+    let error = finish_split_receive(&io, &release).result.unwrap_err();
+    assert!(Cancelled::is(&error), "{error:?}");
 }
 
 /// The stand-in backend with pieces of at most `max_piece` bytes: every read, write and send
@@ -3682,6 +3977,151 @@ mod submitter_exit {
             );
             io.reap();
         }
+    }
+
+    fn interrupted_split_receive(
+        timeout_first: bool,
+    ) -> (Arc<AsyncIo>, OpId, UnixStream, UnixStream) {
+        let calls = AtomicUsize::new(0);
+        let release = Arc::new(AtomicBool::new(false));
+        let released = release.clone();
+        let io = AsyncIo::open_with(
+            Box::new(
+                move |submitter| match calls.fetch_add(1, Ordering::Relaxed) {
+                    0 => Err(io::Error::from_raw_os_error(libc::EBUSY)),
+                    // SAFETY: submit one pinned receive with no wait or signal mask.
+                    1 => unsafe { submitter.enter::<libc::sigset_t>(1, 0, 0, None) },
+                    2 => submitter.submit(),
+                    _ if !released.load(Ordering::Acquire) => {
+                        Err(io::Error::from_raw_os_error(libc::EBUSY))
+                    }
+                    _ => submitter.submit(),
+                },
+            ),
+            MAX_PIECE,
+        )
+        .unwrap();
+        io.preserve_socket_operations_on_thread_exit();
+        let (mut ours, mut peer) = UnixStream::pair().unwrap();
+        let (id, original) = thread::scope(|s| {
+            s.spawn(|| {
+                let id = io
+                    .recv_with(
+                        ours.as_raw_fd(),
+                        buf(1),
+                        OpOptions {
+                            limit: Some(Duration::from_secs(3600)),
+                        },
+                        then(1),
+                    )
+                    .unwrap();
+                let ring = uring_of(&io).ring().unwrap();
+                let original = Arc::downgrade(&ring.sq.try_claim().unwrap()[0].limit);
+                io.reap();
+                if timeout_first {
+                    reap_to(&io, 1);
+                    assert_eq!(ring.cq.try_enter().unwrap().detached.len(), 1);
+                }
+                (id, original)
+            })
+            .join()
+            .unwrap()
+        });
+        let ring = uring_of(&io).rings[0].get().unwrap();
+        // Wake the old driver without letting a replacement consume the wake byte.
+        let guard = ring.sq.try_claim().unwrap();
+        peer.write_all(&[7]).unwrap();
+        reap_to(&io, if timeout_first { 2 } else { 1 });
+        if timeout_first {
+            let reaper = ring.cq.try_enter().unwrap();
+            assert!(reaper.interrupted.is_some());
+            assert!(
+                reaper.detached.is_empty(),
+                "a parked receive has no kernel operation to cancel"
+            );
+        }
+        assert_eq!(io.unreaped_count(), 1);
+        ours.set_nonblocking(true).unwrap();
+        ours.read_exact(&mut [0]).unwrap();
+        ours.set_nonblocking(false).unwrap();
+        drop(guard);
+        reap_to(&io, 2);
+        io.reap();
+        assert_eq!(
+            io.unreaped_count(),
+            1,
+            "the successor must own the interrupted receive"
+        );
+        assert!(ring.cq.try_enter().unwrap().detached.is_empty());
+        {
+            let links = ring.sq.try_claim().unwrap();
+            assert_eq!(links.len(), 1);
+            assert!(Arc::ptr_eq(&links[0].limit, &original.upgrade().unwrap()));
+            assert!(!links[0].limit.split.load(Ordering::Acquire));
+        }
+        release.store(true, Ordering::Release);
+        io.reap();
+        (io, id, ours, peer)
+    }
+
+    #[test]
+    fn a_same_batch_link_rejection_ends_the_interrupted_receive() {
+        use crate::transport::DirectKind;
+        let io = single_ring();
+        let transport = uring_of(&io);
+        let ring = transport.ring().unwrap();
+        let (ours, _silent) = socket_pair(4096);
+        let op = Op {
+            kind: OpKind::Recv {
+                fd: ours.as_raw_fd(),
+            },
+            buf: buf(1).into(),
+            target: OpTarget::Direct(DirectCompletion {
+                then: Then::Io(then(1)),
+                kind: DirectKind::Single,
+                deadline: None,
+                hash: None,
+                cancel: None,
+            }),
+            limit: Some(Limit::after(Duration::from_secs(3600))),
+        };
+        // Model a failed linked pair without sending an invalid SQE to the kernel.
+        let slot = ring.ops.alloc().unwrap();
+        let (token, generation, piece, ()) = ring.ops.open(slot, op, |_, _| ());
+        assert!(!ring.ops.finish_issue(slot, generation, piece));
+        let (_, _, cell) = ring.ops.take_busy(token).unwrap();
+        assert!(matches!(
+            ring.ops.reap_link(token, false),
+            LinkState::Interrupted
+        ));
+        let _reaper = ring.cq.try_enter().unwrap();
+        assert!(matches!(transport.rearm(&ring, token), Rearm::Ended(2)));
+        drop(ring.ops.complete(slot, cell));
+    }
+
+    #[test]
+    fn split_receives_survive_submitter_exit_in_both_completion_orders() {
+        for timeout_first in [false, true] {
+            let (io, _, _ours, mut peer) = interrupted_split_receive(timeout_first);
+            peer.write_all(&[42]).unwrap();
+            let mut frames = poll(&io, 1);
+            let (tag, frame) = frames.pop().unwrap();
+            assert_eq!(tag, 1);
+            let done = frame.done.unwrap();
+            assert_eq!(done.result.unwrap(), 1);
+            assert_eq!(done.buf.bytes, [42]);
+            reap_to(&io, 4);
+            assert_eq!(io.pending(), 0);
+        }
+    }
+
+    #[test]
+    fn a_rearmed_split_receive_keeps_its_original_cancel_id() {
+        let (io, id, _ours, _silent) = interrupted_split_receive(true);
+        io.cancel(id);
+        assert!(Cancelled::is(&only_result(&io)));
+        reap_to(&io, 5);
+        assert_eq!(io.pending(), 0);
     }
 
     #[test]

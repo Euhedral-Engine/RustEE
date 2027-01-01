@@ -10,8 +10,9 @@ use std::sync::Arc;
 mod terminal;
 mod transfer;
 
+use super::ownership::on_error as settle_offer;
 use terminal::{reset_and_recycle, retire};
-use transfer::{Action, dispatch, settle_offer};
+use transfer::{Action, dispatch};
 
 /// What a stepped frame does after its current step.
 pub enum NextStep<S: Stepper> {
