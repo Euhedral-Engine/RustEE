@@ -105,3 +105,20 @@ fn counters_saturate() {
     .join()
     .unwrap();
 }
+
+#[test]
+fn activating_a_cleared_context_starts_at_zero_after_nested_writes() {
+    FlowContext::initialize();
+    FlowContext::with(|outer| {
+        let context = outer.unwrap();
+        FlowContext::clear();
+        context.add_satisfied_request(3);
+        context.set_original_request(4);
+        context.add_satisfied_pull(5);
+        context.set_original_pull(6);
+        assert_eq!(counters(), None);
+        FlowContext::initialize();
+        assert_eq!(counters(), Some([0; 4]));
+    });
+    FlowContext::clear();
+}
