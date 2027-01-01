@@ -11,19 +11,21 @@
 //! the readers hold an `Arc`: the last holder of a generation to let go of it, the store or a worker's view, drops
 //! it, and the drop releases the downstreams no later generation routes to.
 
-use super::RoutingPolicy;
 use super::edge::{Downstream, FastNode, LatticeEdge, LatticeNode, Retirement};
 use super::identity::IdentityAllocator;
 use super::placement::{Placement, SetBeforeStart};
 use super::registry::UpstreamRegistry;
 use super::upstream_queue::{Claim, ClaimKey, UpstreamHandle, note_routed_push};
+use super::vertex_operations::{
+    active_slot, apply_valid_mapping, dispatch_slot, forward_placed_frame, materialize_routes,
+    prefers_core_origin, prefers_socket_origin, route_core_hash_index, route_hash_index,
+};
 use super::views::Cell;
 use super::views::View;
 use crate::control_plane::locality_allows;
 use crate::frames::{Failure, FrameBox};
 use crate::generics::{LatticeReceiver, LatticeSource, LatticeTerminal, SourceCell};
 use crate::ingest::{QueueSource, SingleUseSource};
-use crate::utils::math::unsigned_multiply_high;
 use euhedral_data_structures::atomics::CachePadded;
 use euhedral_data_structures::queues::{Consumer, MpscQueue, Multi, Producer, Single};
 use euhedral_data_structures::sync::{HotScope, LifecycleMutex};
@@ -60,13 +62,13 @@ pub enum Router {
 #[inline]
 fn route_to_socket(frame: &FrameBox, state: &RoutingState) -> usize {
     let header = frame.header();
-    if header.routing_policy() > RoutingPolicy::Anywhere
+    if prefers_socket_origin(header.routing_policy())
         && let Some(origin) = header.origin()
         && let Some(index) = state.active_index(origin.socket)
     {
         return index;
     }
-    unsigned_multiply_high(header.routing_hash(), state.len() as u64) as usize
+    route_hash_index(header.routing_hash(), state.len())
 }
 
 /// Routes to the origin's core for a cache-local frame whose core is active, otherwise by hash.
@@ -74,21 +76,20 @@ fn route_to_socket(frame: &FrameBox, state: &RoutingState) -> usize {
 #[inline]
 fn route_to_core(frame: &FrameBox, state: &RoutingState) -> usize {
     let header = frame.header();
-    if header.routing_policy() > RoutingPolicy::SocketLocal
+    if prefers_core_origin(header.routing_policy())
         && let Some(origin) = header.origin()
         && let Some(index) = state.active_index(origin.core)
     {
         return index;
     }
-    let rotated = header.routing_hash().rotate_left(31);
-    unsigned_multiply_high(rotated, state.len() as u64) as usize
+    route_core_hash_index(header.routing_hash(), state.len())
 }
 
 /// The default routing: spreads frames over `map_size` slots by their routing hash, so frames with
 /// the same routing hash take the same slot.
 #[inline]
 pub fn route_by_hash(frame: &FrameBox, map_size: usize) -> usize {
-    unsigned_multiply_high(frame.header().routing_hash(), map_size as u64) as usize
+    route_hash_index(frame.header().routing_hash(), map_size)
 }
 
 /// Returned when a closed vertex is asked to take on an upstream.
@@ -260,12 +261,12 @@ impl RoutingCore {
     /// Picks the active downstream for `frame` in `view`, assuming the caller already checked
     /// that this vertex is open.
     #[inline(always)]
-    fn route_one_open<'v>(
+    fn select_open<'v>(
         &self,
         view: &'v View<'_>,
         frame: &mut FrameBox,
         place: bool,
-    ) -> Option<&'v FastNode> {
+    ) -> Option<(&'v [FastNode], usize)> {
         let state = view.get(&self.routing)?;
         // The very first thing a routed frame meets: the placement policy, if one was set. Whether
         // the policy placed the frame changes nothing here: the routing honours whatever origin
@@ -295,10 +296,7 @@ impl RoutingCore {
             }
         };
         debug_assert!(index < active_fast.len());
-        // SAFETY: `active_fast` is non-empty; built-in routers return either a stored
-        // `active_index` in `0..active_fast.len()` or `unsigned_multiply_high(h, len) < len`,
-        // and `Router::Custom` asserted `index < active_fast.len()` above.
-        Some(unsafe { active_fast.get_unchecked(index) })
+        Some((active_fast, index))
     }
 
     /// Picks the active downstream for `frame` in `view`, returning `None` if this vertex is
@@ -313,7 +311,8 @@ impl RoutingCore {
         if self.closed.load(Ordering::Acquire) {
             return None;
         }
-        self.route_one_open(view, frame, place)
+        let (slots, index) = self.select_open(view, frame, place)?;
+        active_slot(slots, index)
     }
 
     /// Routes `frame`, running the placement policy first if `place` and the vertex has a policy
@@ -331,16 +330,13 @@ impl RoutingCore {
             return Err(frame);
         }
         registry.with_view(move |view| {
-            let Some(first) = self.route_one_open(view, &mut frame, place) else {
-                return Err(frame);
-            };
-            match first {
+            let selected = self.select_open(view, &mut frame, place);
+            dispatch_slot(selected, frame, |node, frame| match node {
                 FastNode::Vertex(shard) => shard.push_in_view(view, frame),
                 FastNode::Edge(edge) => edge.push_in_view(view, frame),
                 FastNode::Cache(cache) => cache.push_direct(frame),
                 FastNode::Custom(node) => node.push(frame),
-            }
-            Ok(())
+            })
         })
     }
 }
@@ -541,7 +537,7 @@ impl LatticeVertex {
     ///
     /// # Panics
     ///
-    /// Panics if an active handle belongs to another registry.
+    /// Panics if an active handle belongs to another registry or links the vertex to itself.
     pub fn set_downstream_mapping(
         &self,
         active: &[usize],
@@ -556,23 +552,43 @@ impl LatticeVertex {
         if !valid {
             return false;
         }
-        let this: Arc<dyn LatticeNode> = self.this.upgrade().expect("a live vertex is shared");
-        for &id in &mappings {
-            let handle = handles[id].as_ref().expect("validated above");
-            assert!(
-                Arc::ptr_eq(self.edge.registry(), handle.edge().registry()),
-                "linked edges must share one upstream registry"
-            );
-        }
+        apply_valid_mapping(
+            mappings,
+            |mappings| {
+                for &id in mappings {
+                    let handle = handles[id].as_ref().expect("validated above");
+                    let edge = handle.edge();
+                    if !Arc::ptr_eq(self.edge.registry(), edge.registry()) {
+                        return Err("linked edges must share one upstream registry");
+                    }
+                    if ptr::eq(&self.edge, edge) {
+                        return Err("a lattice edge cannot be linked to itself");
+                    }
+                }
+                Ok(())
+            },
+            |mappings| self.install_mapping(mappings, handles),
+        )
+        .unwrap_or_else(|error| panic!("{error}"))
+    }
 
+    fn install_mapping(
+        &self,
+        mappings: Vec<usize>,
+        handles: &[Option<Arc<dyn LatticeNode>>],
+    ) -> bool {
+        let this: Arc<dyn LatticeNode> = self.this.upgrade().expect("a live vertex is shared");
         let mut table = Table::empty(self.downstream_count);
-        let mut active_fast = Vec::with_capacity(mappings.len());
-        for (index, &id) in mappings.iter().enumerate() {
-            let handle = handles[id].clone().expect("validated above");
-            table.active_indexes[id] = Some(index);
-            active_fast.push(FastNode::from_node(handle.clone()));
-            table.handles[id] = Some(handle);
-        }
+        let active_fast = materialize_routes(
+            &mappings,
+            &mut table.active_indexes,
+            &mut table.handles,
+            |id| {
+                let handle = handles[id].clone().expect("validated above");
+                let fast = FastNode::from_node(handle.clone());
+                (handle, fast)
+            },
+        );
         table.active_fast = active_fast.into_boxed_slice();
         table.mappings = mappings;
 
@@ -1445,14 +1461,15 @@ impl UpstreamInterceptor {
                 let here = registry.worker_location();
                 placement.within(registry, |placement| {
                     let mut place_or_route = |mut frame: FrameBox| {
-                        if placement.apply(&mut frame)
-                            && !here.is_some_and(|here| locality_allows(&frame, here, None))
-                        {
-                            let routed = vertex.core.route_frame(registry, frame, false).is_ok();
-                            note_routed_push(self.claim_key.id(), routed);
-                        } else {
-                            consumer(frame);
-                        }
+                        let redirect = placement.apply(&mut frame)
+                            && !here.is_some_and(|here| locality_allows(&frame, here, None));
+                        forward_placed_frame(
+                            frame,
+                            redirect,
+                            |frame| vertex.core.route_frame(registry, frame, false).is_ok(),
+                            |routed| note_routed_push(self.claim_key.id(), routed),
+                            &mut *consumer,
+                        );
                     };
                     upstream.pull(&mut place_or_route, stop, demand)
                 })

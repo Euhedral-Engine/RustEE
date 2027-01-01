@@ -29,6 +29,8 @@ pub(crate) mod testing;
 pub mod upstream_queue;
 #[cfg(not(verus_keep_ghost))]
 pub mod vertex;
+#[path = "vertex/operations.rs"]
+mod vertex_operations;
 #[cfg(not(verus_keep_ghost))]
 pub mod views;
 
