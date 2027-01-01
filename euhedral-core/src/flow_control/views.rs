@@ -28,8 +28,8 @@ use super::registry::UpstreamRegistry;
 use super::view_storage::HELD_INLINE;
 use super::view_storage::native::{Value, same_weak_allocation};
 use super::view_storage::{
-    EntryValue, Held, SlotRead, Slots, SnapshotEntry, SnapshotSlot, install_snapshot, retained,
-    snapshot_value, with_snapshot,
+    EntryValue, FullRead, Held, SlotRead, Slots, SnapshotEntry, SnapshotSlot, install_snapshot,
+    promote_snapshot, read_full, retained, snapshot_value, with_snapshot,
 };
 use euhedral_data_structures::queues::{Consumer, MpscQueue, Multi, Producer, Single};
 use euhedral_data_structures::sync::{HotScope, LifecycleMutex};
@@ -775,12 +775,7 @@ impl UpstreamRegistry {
             if values.len() < store.slots.values().len() {
                 values.resize(store.slots.values().len(), Entry::EMPTY);
             }
-            for (entry, (val, &epoch)) in values
-                .iter_mut()
-                .zip(store.slots.values().iter().zip(store.slots.epochs()))
-            {
-                *entry = Entry::from_slot(epoch, Store::slot(val, false));
-            }
+            promote_snapshot(&mut values, &store.slots);
         }
         drop(mailbox);
         drop(values);
@@ -911,11 +906,13 @@ impl View<'_> {
     #[inline]
     pub fn get<T: Send + Sync + 'static>(&self, cell: &Cell<T>) -> Option<&T> {
         match &self.source {
-            Source::Full(entries) => match snapshot_value(entries, cell.id, cell.epoch) {
+            Source::Full(entries) => {
                 // SAFETY: the matching epoch identifies the Cell<T> that installed the value.
-                Some(entry) => unsafe { entry.project_full() },
-                None => self.cold_get(cell),
-            },
+                match unsafe { read_full(entries, cell.id, cell.epoch) } {
+                    FullRead::Present(value) => value,
+                    FullRead::Missing => self.cold_get(cell),
+                }
+            }
             Source::Light { state, held } => self.light_get(state, held, cell),
         }
     }

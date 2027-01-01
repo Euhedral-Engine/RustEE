@@ -272,6 +272,89 @@ impl EntryValue {
     }
 }
 
+pub(super) enum FullRead<'a, T> {
+    Missing,
+    Present(Option<&'a T>),
+}
+
+pub(super) closed spec fn typed_entry<T>(
+    entries: &[SnapshotEntry<EntryValue>], id: usize, epoch: u64,
+) -> bool {
+    id < entries@.len() && entries@[id as int].epoch == epoch ==> {
+        let entry = entries@[id as int].value;
+        &&& entry.valid()
+        &&& entry.owned_slot() is Full
+            ==> stored_type::<T>(strong_allocation(&entry.owned_slot()->Full_0))
+    }
+}
+
+#[inline]
+pub(super) unsafe fn read_full<T: Send + Sync + 'static>(
+    entries: &[SnapshotEntry<EntryValue>], id: usize, epoch: u64,
+) -> (read: FullRead<'_, T>)
+    requires typed_entry::<T>(entries, id, epoch),
+    ensures
+        read is Missing <==> !(id < entries@.len() && entries@[id as int].epoch == epoch),
+        read is Present ==> {
+            let slot = entries@[id as int].value.owned_slot();
+            &&& read->Present_0.is_some() <==> slot is Full
+            &&& read->Present_0.is_some()
+                ==> *read->Present_0.unwrap() == stored_value::<T>(strong_allocation(&slot->Full_0))
+        },
+{
+    match snapshot_value(entries, id, epoch) {
+        // SAFETY: the epoch identifies the type of the owner installed in the borrowed entry.
+        Some(entry) => FullRead::Present(unsafe { entry.project_full() }),
+        None => FullRead::Missing,
+    }
+}
+
+pub(super) closed spec fn published_full(
+    entry: SnapshotEntry<EntryValue>, source: Option<Value>, epoch: u64,
+) -> bool {
+    &&& entry.epoch == epoch
+    &&& entry.value.valid()
+    &&& match source {
+        Some(value) => entry.value.owned_slot() is Full
+            && strong_allocation(&entry.value.owned_slot()->Full_0) == strong_allocation(&value),
+        None => entry.value.owned_slot() is Empty,
+    }
+}
+
+pub(super) fn promote_snapshot(entries: &mut Vec<SnapshotEntry<EntryValue>>, slots: &Slots<Value>)
+    requires slots.valid(), old(entries)@.len() >= slots.epoch_list().len(),
+    ensures
+        final(entries)@.len() == old(entries)@.len(),
+        forall|i: int| 0 <= i < slots.epoch_list().len()
+            ==> published_full(#[trigger] final(entries)@[i], slots.value_list()[i], slots.epoch_list()[i]),
+        forall|i: int| slots.epoch_list().len() <= i < old(entries)@.len()
+            ==> (#[trigger] final(entries)@[i]) == old(entries)@[i],
+{
+    let epochs = slots.epochs();
+    let values = slots.values();
+    let mut i = 0;
+    while i < epochs.len()
+        invariant
+            i <= epochs.len(),
+            epochs@ == slots.epoch_list(),
+            values@ == slots.value_list(),
+            epochs.len() == values.len(),
+            epochs.len() <= entries@.len(),
+            entries@.len() == old(entries)@.len(),
+            forall|j: int| 0 <= j < i ==> published_full(#[trigger] entries@[j], values@[j], epochs@[j]),
+            forall|j: int| i <= j < entries@.len() ==> (#[trigger] entries@[j]) == old(entries)@[j],
+        decreases epochs.len() - i,
+    {
+        let entry = SnapshotEntry {
+            epoch: epochs[i],
+            value: EntryValue::new(SnapshotSlot::for_reader(values[i].as_ref(), false)),
+        };
+        proof { assert(published_full(entry, values@[i as int], epochs@[i as int])); }
+        entries.set(i, entry);
+        i += 1;
+    }
+}
+
 pub(super) enum SlotRead<'a> {
     Empty,
     Pinned(Value),
