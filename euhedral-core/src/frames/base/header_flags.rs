@@ -1,6 +1,7 @@
 // verus: proven
 
 use super::header_values::NO_CPU;
+use crate::flow_control::RoutingPolicy;
 use vstd::prelude::*;
 
 verus! {
@@ -11,6 +12,17 @@ pub(super) const POLICY_MARKED_BIT: u8 = 0b0001_0000;
 pub(super) const ORIGIN_MARKED_BIT: u8 = 0b0010_0000;
 pub(super) const KILL_SWITCH_LENT_BIT: u8 = 0b0100_0000;
 pub(super) const PLACEMENT_MASK: u8 = 0b0011_1100;
+
+#[inline]
+pub(super) const fn routing_policy_from_bits(bits: u8) -> (policy: RoutingPolicy)
+    ensures policy.spec_level() == match bits & POLICY_MASK { 1 => 1nat, 2 => 2nat, _ => 0nat },
+{
+    match bits & POLICY_MASK {
+        1 => RoutingPolicy::SocketLocal,
+        2 => RoutingPolicy::CacheLocal,
+        _ => RoutingPolicy::Anywhere,
+    }
+}
 
 #[inline]
 pub(super) fn write_origin(flags: u8) -> (updated: u8)

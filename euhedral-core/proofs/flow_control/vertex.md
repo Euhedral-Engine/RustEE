@@ -1,22 +1,25 @@
 # Vertex routing
 
-Routing reads one immutable table generation from the current registry view. The
-slot index and dense dispatch slice travel together. The verified lookup
-selects exactly that slice entry when the index is in bounds. Dispatch hands
-that entry and the owned frame to the downstream adapter. An absent route
-returns the original frame.
+Routing reads one immutable table generation from the current registry view.
+The verified dispatcher applies the routing choice to that generation's dense
+dispatch slice. It hands the resulting entry and the owned frame to the
+downstream adapter. An absent route returns that frame to the caller.
 
 The default router maps the header hash with multiply-high. The socket router
-prefers an active origin socket for socket-local and cache-local frames. The
-core router prefers an active origin core for cache-local frames and rotates
-the fallback hash by 31 bits. Both hash operations produce an in-bounds index
-for every nonempty table and zero for an empty table.
+prefers the origin socket for socket-local and cache-local frames. The core
+router prefers the origin core for cache-local frames and rotates the fallback
+hash by 31 bits. The header policy decoder uses the packed policy bits. Origin
+fields are read only when the policy prefers the origin. The verified selector
+decodes the packed origin and uses the same inverse index array that mapping
+construction fills. If the origin is inactive or absent, the selector uses
+the hash; its index is in bounds for every nonempty table.
 
-Frame header access, registry view acquisition, placement, and downstream
-callback behavior are native boundaries. The custom routing result is checked
-against the selected generation. Dispatch guarantees the arguments at the
-adapter boundary. It makes no guarantee about progress or delivery inside a
-downstream callback. Multi-hop traversal depends on an acyclic topology.
+The direct frame header borrow and its field reads, registry view acquisition,
+and placement policy effects remain native. The native code checks the custom
+routing result against the selected generation. Dispatch guarantees the
+arguments at the adapter boundary. Downstream progress and eventual delivery
+depend on the callback and the topology. Multi-hop traversal depends on an
+acyclic topology.
 
 ## Mapping construction
 
