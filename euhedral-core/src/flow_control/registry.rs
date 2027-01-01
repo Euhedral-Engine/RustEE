@@ -1,9 +1,10 @@
-use super::handoff::{new_registered_queue, publish};
+use super::handoff::publish;
 use super::identity::IdentityAllocator;
 use super::registry_owner::RegistryOwner;
 use super::registry_workers::{
     Worker, append_worker, publish_all_registered, withdraw_worker, worker_index,
 };
+use super::upstream_handoff::UpstreamHandoff;
 use super::upstream_queue::{Entry, UpstreamHandle, UpstreamQueue};
 use super::views::Views;
 use super::wake::{WakeState, drain_step};
@@ -370,11 +371,10 @@ impl UpstreamRegistry {
         // A full shuffle can hold another pending pull and the current entry.
         // Allow for a partially used chunk at the edge of the batch.
         let pooled_chunks = (self.shuffle_window + 2).div_ceil(HANDLE_QUEUE_CHUNK - 1) + 1;
-        let (producer, consumer) = new_registered_queue(HANDLE_QUEUE_CHUNK, pooled_chunks);
+        let (producer, handoff) = UpstreamHandoff::new(HANDLE_QUEUE_CHUNK, pooled_chunks);
         let queue = UpstreamQueue::new(
             cpu,
-            consumer,
-            producer.clone(),
+            handoff,
             self.upstream_count.clone(),
             self.shuffle_window,
         );

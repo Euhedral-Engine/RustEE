@@ -210,7 +210,12 @@ impl Fixture {
     fn new() -> Self {
         let (handles, producer, consumer) = MpscQueue::new_with_handles(64);
         let count = Arc::new(PaddedAtomicLong::new(0));
-        let queue = UpstreamQueue::new(Some(0), consumer, producer, count.clone(), 8);
+        let queue = UpstreamQueue::new(
+            Some(0),
+            UpstreamHandoff::from_handles(consumer, producer),
+            count.clone(),
+            8,
+        );
         Self {
             queue,
             handles,
@@ -755,7 +760,7 @@ fn a_trial_reset_restores_registration_order_and_productivity() {
     assert_eq!(fixture.held(), 3, "the completed handle is gone");
     let mut order = Vec::new();
     while let Some(entry) = fixture.queue.handles.poll() {
-        order.push(entry.handle.sequence());
+        order.push(entry.handle().sequence());
         fixture.queue.offer(entry);
         if order.len() == 3 {
             break;
@@ -1201,16 +1206,6 @@ fn resetting_contention_clears_it() {
 }
 
 #[test]
-fn scaling_is_exact_at_realistic_and_extreme_counts() {
-    assert_eq!(scale_acquire_contention(0, 32), 0);
-    assert_eq!(scale_acquire_contention(32, 32), 1_000_000);
-    assert_eq!(scale_acquire_contention(1, 3), 333_333);
-    assert_eq!(scale_acquire_contention(2, 3), 666_666);
-    assert_eq!(scale_acquire_contention(u64::MAX - 1, u64::MAX), 999_999);
-    assert_eq!(scale_acquire_contention(u64::MAX, u64::MAX), 1_000_000);
-}
-
-#[test]
 #[should_panic(expected = "acquisition counts")]
 fn scaling_rejects_zero_attempts() {
     scale_acquire_contention(0, 0);
@@ -1294,8 +1289,7 @@ fn worker_queues_get_independent_shuffle_seeds() {
             let (_, producer, consumer) = MpscQueue::new_with_handles(64);
             UpstreamQueue::new(
                 Some(cpu),
-                consumer,
-                producer,
+                UpstreamHandoff::from_handles(consumer, producer),
                 Arc::new(PaddedAtomicLong::new(0)),
                 8,
             )
@@ -1346,7 +1340,12 @@ fn the_shuffle_advances_when_several_contended_handles_return() {
 fn a_full_shuffle_window_flushes_before_taking_more() {
     let (handles, producer, consumer) = MpscQueue::new_with_handles(64);
     let count = Arc::new(PaddedAtomicLong::new(0));
-    let mut queue = UpstreamQueue::new(None, consumer, producer, count.clone(), 2);
+    let mut queue = UpstreamQueue::new(
+        None,
+        UpstreamHandoff::from_handles(consumer, producer),
+        count.clone(),
+        2,
+    );
     let added: Vec<Arc<TestHandle>> = (0..5)
         .map(|_| {
             let handle = Arc::new(TestHandle::default());

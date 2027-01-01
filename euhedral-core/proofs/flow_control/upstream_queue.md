@@ -21,8 +21,34 @@ lies within the accumulator's scale.
 Shuffle selects an in-range index for each nonempty window using the high word
 of the seed and window-length product.
 
-The pull result remains a callback observation. A service-level demand bound
-requires the handle to honor its documented limit and report a count at most its
-assigned budget. Exact attempt and diagnostic arithmetic requires representable
-sums. Queue ownership, callback execution, and release claims require separate
-composition with the queue and atomic receipts.
+A service acquisition spends one bucket before calling the handle. The service
+loop preserves the bound on delivered frames plus remaining demand across
+retries and misses, and across successful iterations whose callback returns
+at most its assigned budget. A successful acquisition strictly decreases a
+positive remaining budget. The loop uses the worker's current handle count
+for the miss limit. Exact diagnostic totals require representable sums.
+
+Claim keys are allocated from the persistent claim identity allocator. Minting
+preserves the key identity and ownership checks compare that identity exactly.
+The built-in release validates and consumes the claim before giving back the
+interceptor's hold. The queue finalizer passes the claim to the same entry's
+release callback, then preserves or replaces the pending entry and returns the
+exact displaced entry for shuffle. The claim identity describes origin. The
+handle's acquisition and release protocol supplies exclusive access.
+
+The queue constructor binds its worker's producer and consumer to the same
+growing publication session. The worker keeps the session and both observation
+views with the queue endpoints. A successful poll authenticates the received
+entry in that session, and a return publication authenticates the offered
+entry in the same session, spending two units of the publication budget.
+
+The dequeued entry retains its receipt while held for a later request or
+shuffled. Updating productivity preserves both the handle and the receipt.
+Release preserves provenance for both the pending and returned entries.
+Shuffle selection preserves provenance for the removed entry and the remaining
+window. Return publication requires that provenance for the same session and
+publishes the resulting entry with its updated productivity.
+
+The loop proof takes the native service dispatch return bound as a callback
+contract. The built-in interceptor's exclusion protocol and the finite
+publication budget are separate obligations.
