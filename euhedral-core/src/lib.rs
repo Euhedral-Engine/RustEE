@@ -83,3 +83,35 @@ pub mod frame_ordering {
     pub use crate::verus::pipeline_routing::{_VERUS_VERIFIED_draw_seed as draw_seed, new_seed};
     pub use euhedral_weak_memory::thread_view::ViewSeen;
 }
+
+#[cfg(verus_keep_ghost)]
+pub mod generic_ordering {
+    pub mod downstream {
+        pub use crate::verus::downstream_publication::{
+            Finish, Notice, Post, Publication, Writer, actual, order, sc_write,
+        };
+    }
+
+    pub mod drain {
+        pub use crate::verus::drain_state::{
+            CLOSED, Change, Decision, ResultOfChange, State, acquires, permitted,
+        };
+    }
+
+    pub mod key {
+        pub use crate::verus::key_home::{Exchange, Home, Update, owns};
+    }
+
+    pub mod pacing {
+        pub use crate::verus::key_pacing::{
+            Backoff, Pacing, Reset, clamp, deadline, duration, initial, nanos, ready, valid,
+            window, wrote,
+        };
+    }
+
+    pub mod source {
+        pub use crate::verus::source_claim::{Attempt, Gate, Permit, Release};
+    }
+
+    pub use euhedral_weak_memory::thread_view::ViewSeen;
+}
