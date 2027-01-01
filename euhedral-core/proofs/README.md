@@ -33,8 +33,10 @@ ordering handles exported by `euhedral_core::frame_ordering`.
 - [Interfaces](generics/interfaces.md) cover default behavior and ownership transfer.
 - [Executors](generics/executors.md) cover dispatch, finalizer selection, batch order and recovery.
 - [Source access](generics/source-cell.md) tracks the exclusive permit from claim to release.
-- [Receiver publication](generics/downstream-slot.md) identifies a single notification owner when
-  attachment and completion overlap. The caller supplies a valid order for the SeqCst events.
+- [Receiver publication](generics/downstream-slot.md) connects a live observation or
+  notifying completion to the installer's original view. For overlapping attachment
+  and completion, the proof identifies one notification owner given a valid order
+  of SeqCst events and agreement on the history entries they read.
 - [Admission and drain](generics/drain-count.md) cover refusal, closing and the unique transition to closed and empty.
 - [Key ownership and pacing](generics/key-slot.md) cover key transfers, polling windows and deadlines.
 
