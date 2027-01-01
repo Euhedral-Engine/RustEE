@@ -238,6 +238,7 @@ impl<T> PAtomicWeakPtr<T> {
     }
 
     /// Returns the pointer actually read. A successful comparison establishes equality of addresses.
+    /// Success uses AcqRel. Failure is Relaxed and does not acquire the observed publication.
     #[inline(always)]
     #[verifier::external_body]
     #[verifier::atomic]
