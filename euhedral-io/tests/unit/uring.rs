@@ -1572,6 +1572,72 @@ fn a_cancel_between_two_pieces_ends_the_send_with_moved_prefix() {
     }
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn tiny_rings_deliver_every_frame_and_cancel_silent_peers_with_zero_extra_reserve() {
+    const COUNT: usize = 64;
+    for ring_entries in [2, 4] {
+        let io = AsyncIo::open_with_options(AsyncIoOptions {
+            ring_entries,
+            cq_multiplier: 1,
+            cancel_reserve_divisor: 0,
+            ioring_flush_entries: 2,
+            work_pool_chunk_size: 4,
+            ..AsyncIoOptions::default()
+        })
+        .unwrap();
+        assert_eq!(io.backend(), IoBackend::IoUring);
+        let (ours, mut peer) = socket_pair(4096);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        for silent in [false, true] {
+            for i in 0..COUNT {
+                let limit = (i % 2 == 0).then_some(Duration::from_secs(3600));
+                io.recv_with(
+                    ours.as_raw_fd(),
+                    buf(1),
+                    OpOptions { limit },
+                    then(i as u64),
+                )
+                .unwrap();
+            }
+            let ring = uring_of(&io).rings[0].get().unwrap();
+            if silent {
+                let before = ring.in_kernel.load(Ordering::Acquire);
+                io.kill_all_and_complete();
+                assert!(
+                    ring.in_kernel.load(Ordering::Acquire) > before,
+                    "cancellation must reach the kernel without peer activity"
+                );
+            } else {
+                peer.write_all(&[1; COUNT]).unwrap();
+            }
+
+            // Reap the entire batch before accepting any delivery.
+            let mut reaped = 0;
+            while reaped < COUNT || ring.in_kernel.load(Ordering::Acquire) > 0 {
+                assert!(Instant::now() < deadline, "the ring did not drain");
+                reaped += io.reap();
+            }
+            assert_eq!(io.pending(), COUNT);
+            let mut frames = pull_all(&io);
+            assert_eq!(frames.len(), COUNT);
+            frames.sort_unstable_by_key(|(tag, _)| *tag);
+            for (i, (tag, frame)) in frames.into_iter().enumerate() {
+                assert_eq!(tag, i as u64);
+                let done = frame.done.unwrap();
+                if silent {
+                    assert!(Cancelled::is(&done.result.unwrap_err()));
+                } else {
+                    assert_eq!(done.result.unwrap(), 1);
+                    assert_eq!(done.buf.bytes[0], 1);
+                }
+            }
+            assert_eq!(io.pending(), 0);
+        }
+        assert!(io.is_complete());
+    }
+}
+
 /// Cancels have a reserve in the completion queue: with every completion entry an operation may
 /// use taken by operations that wait on silent peers, a cancel still goes in, and ends its
 /// operation without any peer speaking.

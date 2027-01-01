@@ -78,6 +78,11 @@ All fields of `AsyncIoOptions` are validated at construction and exposed via `As
 - **Backend selection and sizing:** `positional_io` (Linux/Android fallback selection), `windows_ioring` (Windows kernel IoRing toggle), `partitions`, `ring_entries`, `cq_multiplier`, `cancel_reserve_divisor`, `max_rings`, `max_ops_per_slab`, `slab_min_chunk`, `slab_max_chunk`, `work_pool_chunk_size`, `frame_pool_capacity`, `iocp_batch`, `ioring_flush_entries`, and `epoll_events`.
 - **Timing, backoff, clock, and dead letters:** `retry_backstop`, `poll_pacing_base` / `poll_pacing_max` (set both to `Duration::ZERO` to disable pacing), `open_backoff_base` / `open_backoff_max` (contended FIFO/lease open retries on the positional backend; set both to `Duration::ZERO` to yield immediately), `clock` (`euhedral_graph::Clock`), and `dead_letters` (`Option<DeadLetterHandle>`).
 
+Completed frames can accumulate until the caller takes them. On `io_uring`, the
+kernel ring size limits how much work runs at once. Setting `cancel_reserve_divisor`
+to zero keeps only the minimum space for cancellation, so shutdown can still
+cancel receives on silent sockets.
+
 ## Platforms
 
 - **Linux and Android:** Linux defaults to `io_uring`. Android defaults to `IoBackend::Positional` (`epoll` for sockets and worker-executed file/filesystem calls). On Android systems that allow `io_uring`, set `AsyncIoOptions::positional_io` to `false` to try it. Both platforms fall back to positional I/O when a probe returns `EPERM`, `EACCES`, or `ENOSYS`. Under `io_uring`, a thread releases its ring for reuse on exit. By default its pending operations can end with `ECANCELED` or `EINTR`. Under `Positional`, non-seekable streams (`ESPIPE`, such as pipes and TTYs) run as streams and contended FIFO or leased-file opens retry without blocking workers.

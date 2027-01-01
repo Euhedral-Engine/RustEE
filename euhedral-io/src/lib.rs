@@ -572,14 +572,15 @@ pub struct AsyncIoOptions {
     /// `2..=MAX_RING_ENTRIES` (`32_768`), and `ring_entries * cq_multiplier` must not overflow
     /// `u32`. Default [`DEFAULT_RING_ENTRIES`] (`256`).
     pub ring_entries: u32,
-    /// Completion-queue size multiplier relative to [`ring_entries`](Self::ring_entries). Must be
-    /// in `1..=8`. Linux io_uring only; ignored on other engines. Default
-    /// [`DEFAULT_CQ_MULTIPLIER`] (`2`).
+    /// Kernel completion queue multiplier relative to [`ring_entries`](Self::ring_entries).
+    /// Must be in `1..=8`. io_uring uses at least four entries. The number of completed
+    /// frames waiting for delivery can grow with submissions. Ignored on other engines.
+    /// Default [`DEFAULT_CQ_MULTIPLIER`] (`2`).
     pub cq_multiplier: u32,
-    /// Fraction divisor of completion-queue capacity reserved for kernel cancellations (`0`
-    /// disables the reserve; otherwise must be at least `2`, and `ring_entries * cq_multiplier`
-    /// must be at least `3`). Linux io_uring only; ignored on other engines. Default
-    /// [`DEFAULT_CANCEL_RESERVE_DIVISOR`] (`8`).
+    /// Divisor of kernel completion queue capacity reserved for io_uring cancellations.
+    /// `0` keeps only the one entry needed for cancellation progress. Otherwise the divisor
+    /// must be at least `2` and `ring_entries * cq_multiplier` at least `3`.
+    /// Ignored on other engines. Default [`DEFAULT_CANCEL_RESERVE_DIVISOR`] (`8`).
     pub cancel_reserve_divisor: u32,
     /// Maximum number of per-thread kernel rings. On io_uring a thread releases its ring
     /// for reuse when it exits. Must be in `1..=u16::MAX as usize` (Windows

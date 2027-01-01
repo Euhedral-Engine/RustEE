@@ -789,7 +789,8 @@ fn build_uring(ring_entries: u32, cq_multiplier: u32) -> io::Result<IoUring> {
                 ),
             )
         })?;
-        builder.setup_cqsize(cq_entries);
+        // The smallest power of two that holds a linked pair and its cancel.
+        builder.setup_cqsize(cq_entries.max(4));
     }
     builder.build(ring_entries)
 }
@@ -805,9 +806,9 @@ impl Ring {
         slab_max_chunk: u32,
     ) -> Self {
         let capacity = uring.params().cq_entries() as usize;
-        // A linked pair must always fit between the operations' room and the cancel reserve.
+        // Even silent peers must be cancellable without first completing an operation.
         let reserve = if cancel_reserve_divisor == 0 {
-            0
+            1
         } else {
             (capacity / cancel_reserve_divisor as usize)
                 .max(1)

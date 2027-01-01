@@ -698,7 +698,7 @@ mod linux_wiring {
 
     #[test]
     fn uring_and_positional_operate_with_minimum_and_custom_ring_options() {
-        // Minimum ring_entries=2 with cq_multiplier=1 and cancel_reserve_divisor=0 (unreserved).
+        // Minimum ring_entries=2 with cq_multiplier=1 and cancel_reserve_divisor=0 (no extra reserve).
         let min_uring = AsyncIo::open_with_options(AsyncIoOptions {
             ring_entries: 2,
             cq_multiplier: 1,
