@@ -37,6 +37,10 @@ broadcast use group_thread_view_axioms;
         session.published_offer(&receipt@, item),
     opens_invariants any
 )]
+#[allow(
+    clippy::unused_unit,
+    reason = "the verified signature returns a tracked receipt"
+)]
 pub(super) fn publish<T>(producer: &Producer<T, Multi>, item: T) {
     proof_with! { Tracked(session), Tracked(observer), Tracked(budget), Tracked(view) => Tracked(receipt) }
     let result = producer.offer(item);
