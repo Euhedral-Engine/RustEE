@@ -19,6 +19,25 @@ pub(in crate::flow_control) open spec fn roster_matches<T, E>(
     &&& forall|i: int| 0 <= i < workers.len() ==> #[trigger] can_publish(&workers[i].producer, access[i])
 }
 
+pub(in crate::flow_control) open spec fn fanout_effect<T, E>(
+    workers: Seq<Worker<T, E>>,
+    before: WorkerOffers<E>,
+    after: WorkerOffers<E>,
+    receipts: BroadcastReceipts<E>,
+) -> bool {
+    &&& roster_matches(workers, after)
+    &&& forall|i: int| receipts.contains_key(i) <==> 0 <= i < workers.len()
+    &&& forall|i: int| 0 <= i < workers.len() ==> {
+        &&& #[trigger] can_publish(&workers[i].producer, after[i])
+        &&& after[i].0 == before[i].0
+        &&& after[i].2 == before[i].2
+        &&& after[i].1.remaining() == before[i].1.remaining() - 2
+        &&& after[i].3@.contains(before[i].3@)
+        &&& receipts[i].1.accepted()
+        &&& after[i].0.published_offer(&receipts[i].1, receipts[i].0@)
+    }
+}
+
 pub(in crate::flow_control) proof fn append_offer<T, E>(
     workers: Seq<Worker<T, E>>,
     worker: Worker<T, E>,

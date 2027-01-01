@@ -1379,7 +1379,7 @@ impl UpstreamInterceptor {
                     interceptor: self,
                     armed: true,
                 };
-                self.registry.publish_handle(handle, || {});
+                self.registry.publish_counted_handle(handle);
                 abort.armed = false;
             },
         );

@@ -8,8 +8,12 @@ use vstd::prelude::*;
 use vstd::thread::IsThread;
 #[cfg(verus_keep_ghost)]
 use vstd::thread::{ThreadId, ghost_thread_id};
+#[cfg(verus_keep_ghost)]
+use vstd::wrapping::u64_specs;
 
-use super::{AtomicPointsTo, LoadData, PAtomicWeakBool, PAtomicWeakU8, StoreData, UpdateData};
+use super::{
+    AtomicPointsTo, LoadData, PAtomicWeakBool, PAtomicWeakU8, PAtomicWeakU64, StoreData, UpdateData,
+};
 #[cfg(verus_keep_ghost)]
 use super::{load_acquire, store_release, update_fail, update_success};
 use crate::thread_view::ViewSeen;
@@ -196,6 +200,67 @@ impl PAtomicWeakBool {
         Tracked(view): Tracked<&mut ViewSeen>,
         Tracked(points_to): Tracked<&AtomicPointsTo<bool>>,
     ) -> ((value, load, event, thread): (bool, Ghost<LoadData>, Ghost<Event>, Tracked<IsThread>))
+        requires
+            self.loc() == points_to.loc(),
+        ensures
+            load@.order == Ordering::SeqCst,
+            event@.is_sc_load(),
+            load_acquire(
+                *points_to, old(view)@, final(view)@, value, load@.timestamp, load@.message_view,
+            ),
+            records(*old(_local), *final(_local), thread@, event@),
+            event@.kind() == (EventKind::Load { location: self.loc(), source: load@.timestamp }),
+        opens_invariants none
+        no_unwind
+    {
+        let (value, load) = self.load(Ordering::SeqCst, Tracked(view), Tracked(points_to));
+        let tracked thread = ghost_thread_id();
+        (value, load, Ghost::assume_new(), Tracked(thread))
+    }
+}
+
+impl PAtomicWeakU64 {
+    #[inline(always)]
+    #[verifier::external_body]
+    #[verifier::atomic]
+    pub fn fetch_add_sc_event(
+        &self,
+        increment: u64,
+        _local: &mut LocalOrder,
+        Tracked(view): Tracked<&mut ViewSeen>,
+        Tracked(points_to): Tracked<&mut AtomicPointsTo<u64>>,
+    ) -> ((previous, update, event, thread): (u64, Ghost<UpdateData>, Ghost<Event>, Tracked<IsThread>))
+        requires
+            self.loc() == old(points_to).loc(),
+        ensures
+            update@.success_order == Ordering::SeqCst,
+            update@.failure_order.is_none(),
+            update@.weak.is_none(),
+            update_success(
+                *old(points_to), *final(points_to), old(view)@, final(view)@,
+                previous, u64_specs::wrapping_add(previous, increment), Ordering::SeqCst, update@,
+            ),
+            records(*old(_local), *final(_local), thread@, event@),
+            event@.kind() == (EventKind::Write {
+                location: self.loc(), timestamp: update@.load_timestamp + 1, seq_cst: true,
+            }),
+        opens_invariants none
+        no_unwind
+    {
+        let (previous, update) = self.fetch_add_wrapping(increment, Ordering::SeqCst, Tracked(view), Tracked(points_to));
+        let tracked thread = ghost_thread_id();
+        (previous, update, Ghost::assume_new(), Tracked(thread))
+    }
+
+    #[inline(always)]
+    #[verifier::external_body]
+    #[verifier::atomic]
+    pub fn load_sc_event(
+        &self,
+        _local: &mut LocalOrder,
+        Tracked(view): Tracked<&mut ViewSeen>,
+        Tracked(points_to): Tracked<&AtomicPointsTo<u64>>,
+    ) -> ((value, load, event, thread): (u64, Ghost<LoadData>, Ghost<Event>, Tracked<IsThread>))
         requires
             self.loc() == points_to.loc(),
         ensures

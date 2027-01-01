@@ -31,12 +31,31 @@
   supplies one receipt per entry, and moves the remaining share into the
   roster. Native TLS and lock entry still need to deliver the constructor's
   witness to registration and establish the roster invariant across callers.
-- A wake drain iteration claims the slot, installs the exact snapshot
-  removed from its mailbox, and evaluates the wake decision against the first
-  sampled epoch. The claim release is followed by an SC fence. If the second
-  epoch sample still equals the served epoch, the same thread checks the
-  mailbox after the fence. The iteration stops on a failed claim or on that
-  empty mailbox observation. The receipt tracks the snapshot, both observed
-  epochs, and the release, fence, and mailbox recheck events. Epoch loads are
-  callback observations. Their SC event identities, wake publication ordering,
-  and operating-system thread unparking remain outside this proof.
+- Native registry callbacks prepare entries and sample completion outside the
+  lifecycle lock. Queue IDs identify prepared fan-out entries. Retained
+  registration objects identify seeds even when the same handle was added
+  more than once. The roster publishes only to its current members, in roster
+  order. Registration remains pending until its current seed list is ready.
+  Each seed is checked for completion outside the lock, including when a
+  different thread owns the compaction scan.
+  Compaction excludes overlapping scans, removes only the completed entries
+  in its captured prefix, and releases their ownership outside the lock. The
+  stored witness proof starts at the prepared publication boundary.
+- A wake call publishes one SC increment to its registry epoch. A drain
+  iteration claims the slot, installs the exact snapshot removed from its
+  mailbox, and evaluates the wake decision against the first epoch observation.
+  The release is followed by an SC fence and an epoch recheck. If the epoch
+  still equals the served value, the same thread checks the SC mailbox after
+  both the fence and the epoch recheck. Mailbox publication and recheck identify
+  that same mailbox location. The iteration stops on a failed claim or on an
+  unchanged epoch and empty mailbox observation.
+- Under the per-registry bound of at most `u64::MAX` wake calls, an observed
+  epoch equals its modification timestamp minus the initial timestamp. If a
+  publisher's failed claim observes the slot held before a later release,
+  the trusted `recheck_after_publication` axiom in
+  [full_fence/verus/proofs.rs](../../../euhedral-weak-memory/src/atomic_weak/full_fence/verus/proofs.rs#L83)
+  requires that release's post-fence epoch
+  recheck to observe the publication or a later increment. Equal bounded
+  served and rechecked epoch values identify the same modification. The
+  proof does not impose a runtime call limit. OS thread unparking and the
+  cross-thread liveness of retrying drains remain outside this proof.
