@@ -56,5 +56,7 @@ light read either pins the same allocation or returns the expired weak holder.
 - Standard Arc and Weak reference counting, RefCell guard exclusion,
   Any projection, and payload destructors supply their native semantics.
   Placement replacement requires synchronized exclusive access. Both
-  callback paths borrow the current policy under that premise. CPU
-  publication, fallback selection, and user policy effects remain native.
+  callback paths borrow the current policy under that premise and invoke
+  the callback with the selected CPU set. The fallback is used when the
+  view returns no CPU set. The registry's CPU publication and the effects
+  of the user policy remain native.
