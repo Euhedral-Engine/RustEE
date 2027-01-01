@@ -1253,8 +1253,14 @@ struct RegistrationAbort<'a> {
 
 impl Drop for RegistrationAbort<'_> {
     fn drop(&mut self) {
-        if self.armed {
-            self.interceptor.finish();
+        if self.armed
+            && self.interceptor.finish()
+            && let Err(payload) = panic::catch_unwind(AssertUnwindSafe(|| {
+                self.interceptor.let_go_of_the_source(true);
+            }))
+        {
+            // A cleanup panic or its payload must not replace the publication panic.
+            std::mem::forget(payload);
         }
     }
 }
