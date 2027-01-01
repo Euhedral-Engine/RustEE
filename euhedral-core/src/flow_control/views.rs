@@ -885,6 +885,28 @@ pub struct View<'a> {
 /// Values a read took under the lock; boxed so that the view holds one word for them.
 type ColdValues = Box<Vec<(u64, Value)>>;
 
+struct RestoreColdValues<'a> {
+    cell: &'a std::cell::Cell<Option<ColdValues>>,
+    values: Option<ColdValues>,
+}
+
+impl<'a> RestoreColdValues<'a> {
+    fn take(cell: &'a std::cell::Cell<Option<ColdValues>>) -> Self {
+        Self {
+            cell,
+            values: cell.take(),
+        }
+    }
+}
+
+impl Drop for RestoreColdValues<'_> {
+    fn drop(&mut self) {
+        if let Some(values) = self.values.take() {
+            self.cell.set(Some(values));
+        }
+    }
+}
+
 /// What a light read found for a cell.
 enum Found {
     Value(Value),
@@ -937,19 +959,27 @@ impl View<'_> {
         if !std::ptr::eq(Arc::as_ptr(&cell.views), self.views) {
             return None;
         }
-        let mut cold = self.cold.take().unwrap_or_default();
-        let existing = cold_pin(&cold, cell.epoch);
-        let pointer = match existing {
-            Some(pointer) => Some(pointer),
-            None => cell
-                .views
-                .value(cell.id, cell.epoch)
-                .map(|value| retain_cold(&mut cold, cell.epoch, value)),
+        let existing = {
+            let cache = RestoreColdValues::take(&self.cold);
+            cache
+                .values
+                .as_ref()
+                .and_then(|entries| cold_pin(entries, cell.epoch))
         };
-        self.cold.set(Some(cold));
-        // SAFETY: `cold` keeps a clone of the `Arc` for the whole call, so the value lives as long as `self`; an entry
-        // is only ever added, and a value is an `Arc` allocation, which does not move (the vector may).
-        unsafe { (&*pointer?.as_ptr()).downcast_ref::<T>() }
+        let pointer = match existing {
+            Some(pointer) => pointer,
+            None => {
+                let value = cell.views.value(cell.id, cell.epoch)?;
+                let mut cache = RestoreColdValues::take(&self.cold);
+                retain_cold(
+                    cache.values.get_or_insert_with(Default::default),
+                    cell.epoch,
+                    value,
+                )
+            }
+        };
+        // SAFETY: the restored cache keeps the strong owner throughout this callback.
+        unsafe { (&*pointer.as_ptr()).downcast_ref::<T>() }
     }
 
     /// Upgrades the light reader's reference to a cell's value (one reference-count update, and no copy of the weak

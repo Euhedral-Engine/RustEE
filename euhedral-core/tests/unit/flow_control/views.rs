@@ -185,6 +185,13 @@ fn a_full_reader_keeps_its_cold_borrow_after_reusing_the_slot() {
         drop(old);
         assert_eq!(drops.load(Ordering::SeqCst), 0);
 
+        let unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _cache = RestoreColdValues::take(&view.cold);
+            panic!("interrupt the cold cache update");
+        }));
+        assert!(unwind.is_err());
+        assert_eq!(drops.load(Ordering::SeqCst), 0);
+
         let replacement = registry.cell::<u64>();
         assert_eq!(replacement.id, id);
         registry.set_cell(&replacement, Some(Arc::new(9)));
