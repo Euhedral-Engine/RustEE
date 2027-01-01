@@ -18,7 +18,7 @@ use super::registry::UpstreamRegistry;
 use super::upstream_queue::{Claim, ClaimKey, UpstreamHandle, note_routed_push};
 use super::vertex_operations::{
     RouteIndex, apply_valid_mapping, dispatch_route, forward_placed_frame, materialize_routes,
-    prefers_core_origin, prefers_socket_origin, route_hash_index, select_route,
+    prefers_core_origin, prefers_socket_origin, route_hash_index, route_nonempty, select_route,
 };
 use super::views::Cell;
 use super::views::View;
@@ -233,13 +233,13 @@ impl RoutingCore {
     /// Picks the active downstream for `frame` in `view`, assuming the caller already checked
     /// that this vertex is open.
     #[inline(always)]
-    fn select_open<'v>(
+    fn select_in_state<'v>(
         &self,
         view: &'v View<'_>,
+        state: &'v RoutingState,
         frame: &mut FrameBox,
         place: bool,
-    ) -> Option<(&'v [FastNode], RouteIndex<'v>)> {
-        let state = view.get(&self.routing)?;
+    ) -> RouteIndex<'v> {
         // The very first thing a routed frame meets: the placement policy, if one was set. Whether
         // the policy placed the frame changes nothing here: the routing honours whatever origin
         // the frame has.
@@ -249,13 +249,9 @@ impl RoutingCore {
         {
             placement.apply_in(view, frame);
         }
-        let active_fast = &state.table().active_fast;
-        if active_fast.is_empty() {
-            return None;
-        }
         let header = frame.header();
         let indexes = &state.table().active_indexes;
-        let route = match &self.router {
+        match &self.router {
             Router::ByHash => RouteIndex::Hash(header.routing_hash()),
             Router::Socket => RouteIndex::Socket(
                 indexes,
@@ -270,14 +266,13 @@ impl RoutingCore {
             Router::Custom(route) => {
                 let index = route(frame, state);
                 assert!(
-                    index < active_fast.len(),
+                    index < state.len(),
                     "the routing function chose index {index} of {} active downstreams",
-                    active_fast.len()
+                    state.len()
                 );
                 RouteIndex::Custom(index)
             }
-        };
-        Some((active_fast, route))
+        }
     }
 
     /// Picks the active downstream for `frame` in `view`, returning `None` if this vertex is
@@ -292,8 +287,12 @@ impl RoutingCore {
         if self.closed.load(Ordering::Acquire) {
             return None;
         }
-        let (slots, route) = self.select_open(view, frame, place)?;
-        select_route(slots, route)
+        let state = view.get(&self.routing)?;
+        let slots = &state.table().active_fast;
+        if slots.is_empty() {
+            return None;
+        }
+        select_route(slots, self.select_in_state(view, state, frame, place))
     }
 
     /// Routes `frame`, running the placement policy first if `place` and the vertex has a policy
@@ -303,7 +302,7 @@ impl RoutingCore {
     fn route_frame(
         &self,
         registry: &Arc<UpstreamRegistry>,
-        mut frame: FrameBox,
+        frame: FrameBox,
         place: bool,
     ) -> Result<(), FrameBox> {
         let _hot = HotScope::enter();
@@ -311,12 +310,18 @@ impl RoutingCore {
             return Err(frame);
         }
         registry.with_view(move |view| {
-            let selected = self.select_open(view, &mut frame, place);
-            dispatch_route(selected, frame, |node, frame| match node {
-                FastNode::Vertex(shard) => shard.push_in_view(view, frame),
-                FastNode::Edge(edge) => edge.push_in_view(view, frame),
-                FastNode::Cache(cache) => cache.push_direct(frame),
-                FastNode::Custom(node) => node.push(frame),
+            let Some(state) = view.get(&self.routing) else {
+                return Err(frame);
+            };
+            let slots: &[FastNode] = &state.table().active_fast;
+            route_nonempty(slots.len(), frame, |mut frame| {
+                let route = self.select_in_state(view, state, &mut frame, place);
+                dispatch_route(Some((slots, route)), frame, |node, frame| match node {
+                    FastNode::Vertex(shard) => shard.push_in_view(view, frame),
+                    FastNode::Edge(edge) => edge.push_in_view(view, frame),
+                    FastNode::Cache(cache) => cache.push_direct(frame),
+                    FastNode::Custom(node) => node.push(frame),
+                })
             })
         })
     }

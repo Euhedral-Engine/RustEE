@@ -245,6 +245,23 @@ pub(super) fn select_route<'a, T>(slots: &'a [T], route: RouteIndex<'_>) -> (slo
 }
 
 #[inline(always)]
+pub(super) fn route_nonempty<F>(
+    slot_count: usize,
+    frame: F,
+    route: impl FnOnce(F) -> Result<(), F>,
+) -> (result: Result<(), F>)
+    requires slot_count > 0 ==> route.requires((frame,)),
+    ensures
+        slot_count == 0 ==> result == Err(frame),
+        slot_count > 0 ==> route.ensures((frame,), result),
+{
+    if slot_count == 0 {
+        return Err(frame);
+    }
+    route(frame)
+}
+
+#[inline(always)]
 pub(super) fn dispatch_route<T, F>(
     route: Option<(&[T], RouteIndex<'_>)>,
     frame: F,
