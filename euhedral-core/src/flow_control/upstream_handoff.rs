@@ -9,7 +9,13 @@ use euhedral_data_structures::queues::{MpDequeue, MpLiveSession, TaggedSlot};
 use euhedral_data_structures::queues::{MpOfferReceipt, MpscQueue};
 #[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::thread_view::ViewSeen;
+#[cfg(verus_keep_ghost)]
+use vstd::multiset::group_multiset_axioms;
 use vstd::prelude::*;
+#[cfg(verus_keep_ghost)]
+use vstd::seq_lib::group_seq_properties;
+
+verus! { broadcast use {group_seq_properties, group_multiset_axioms}; }
 
 #[inline]
 #[verus_spec(result =>
@@ -100,6 +106,58 @@ impl<H> Dequeued<H> {
     }
 }
 
+#[verifier::reject_recursive_types(H)]
+pub(super) struct AcquiredEntry<H> {
+    entry: Dequeued<H>,
+    claim: Claim,
+}
+
+impl<H> AcquiredEntry<H> {
+    pub(super) closed spec fn entry(&self) -> Dequeued<H> {
+        self.entry
+    }
+
+    pub(super) closed spec fn claim(&self) -> Claim {
+        self.claim
+    }
+
+    #[inline]
+    pub(super) fn for_service(&mut self) -> (parts: (&mut Dequeued<H>, &mut Claim))
+        ensures
+            *parts.0 == old(self).entry(),
+            *parts.1 == old(self).claim(),
+    {
+        (&mut self.entry, &mut self.claim)
+    }
+
+    #[inline]
+    pub(super) fn into_parts(self) -> (parts: (Dequeued<H>, Claim))
+        ensures parts.0 == self.entry(), parts.1 == self.claim(),
+    {
+        (self.entry, self.claim)
+    }
+}
+
+#[inline]
+pub(super) fn acquire_dequeued<H>(
+    entry: Dequeued<H>,
+    acquire: impl FnOnce(&H) -> Option<Claim>,
+) -> (result: Result<AcquiredEntry<H>, Dequeued<H>>)
+    requires acquire.requires((&entry.payload().handle,)),
+    ensures
+        match result {
+            Ok(held) => held.entry() == entry
+                && acquire.ensures((&entry.payload().handle,), Some(held.claim())),
+            Err(returned) => returned == entry
+                && acquire.ensures((&entry.payload().handle,), None),
+        },
+{
+    match acquire(entry.handle()) {
+        Some(claim) => Ok(AcquiredEntry { entry, claim }),
+        None => Err(entry),
+    }
+}
+
 #[verifier::reject_recursive_types(T)]
 pub(super) struct UpstreamHandoff<T> {
     consumer: Consumer<QueueEntry<T>, Single>,
@@ -157,13 +215,32 @@ impl<T> UpstreamHandoff<T> {
     }
 
     #[inline]
+    #[verus_spec(size =>
+        requires old(self).linked(),
+        ensures final(self).linked(), final(self).session() == old(self).session(),
+            final(self).budget() == old(self).budget(), size < (1u64 << 63),
+        opens_invariants any
+    )]
+    #[allow(
+        clippy::let_and_return,
+        reason = "the binding projects the native size from its erased proof receipt"
+    )]
+    pub(super) fn size_long(&mut self) -> u64 {
+        proof_decl! { let tracked setup = self.setup.borrow_mut(); }
+        proof_with! { Tracked(&mut setup.5), Tracked(None) => Ghost(_size) }
+        let size = self.consumer.size_long();
+        size
+    }
+
+    #[inline]
     #[verus_spec(result =>
         requires old(self).linked(),
         ensures
             final(self).linked(),
             final(self).session() == old(self).session(),
             final(self).budget() == old(self).budget(),
-            result matches Some(item) ==> item.from_session(&final(self).session()),
+            result matches Some(item) ==> item.from_session(&final(self).session())
+                && item.observation().item() == item.payload(),
         opens_invariants any
     )]
     #[allow(
@@ -217,21 +294,6 @@ impl<T> UpstreamHandoff<T> {
     }
 }
 
-#[cfg(not(verus_keep_ghost))]
-impl<T> UpstreamHandoff<T> {
-    pub(super) fn size_long(&self) -> u64 {
-        self.consumer.size_long()
-    }
-
-    #[cfg(test)]
-    pub(super) fn from_handles(
-        consumer: Consumer<QueueEntry<T>, Single>,
-        producer: Producer<QueueEntry<T>, Multi>,
-    ) -> Self {
-        Self { consumer, producer }
-    }
-}
-
 #[inline]
 #[verus_spec(selected =>
     with Ghost(session): Ghost<MpLiveSession<QueueEntry<H>, TaggedSlot<QueueEntry<H>>>>
@@ -240,6 +302,14 @@ impl<T> UpstreamHandoff<T> {
         forall|i: int| 0 <= i < old(entries)@.len() ==> #[trigger] old(entries)@[i].from_session(&session),
     ensures
         selected.from_session(&session),
+        final(entries)@.to_multiset().insert(selected) =~= old(entries)@.to_multiset(),
+        ({
+            let index = (seed as int * old(entries)@.len()) / 0x1_0000_0000_0000_0000;
+            &&& 0 <= index < old(entries)@.len()
+            &&& selected == old(entries)@[index]
+            &&& final(entries)@ ==
+                old(entries)@.update(index, old(entries)@.last()).drop_last()
+        }),
         final(entries)@.len() + 1 == old(entries)@.len(),
         forall|i: int| 0 <= i < final(entries)@.len() ==> #[trigger] final(entries)@[i].from_session(&session),
 )]
@@ -247,6 +317,20 @@ pub(super) fn shuffle_dequeued<H>(entries: &mut Vec<Dequeued<H>>, seed: u64) -> 
     let selected = take_shuffled(entries, seed);
     proof_decl! {
         let ghost index = (seed as int * old(entries)@.len()) / 0x1_0000_0000_0000_0000;
+        let ghost before = old(entries)@;
+        let ghost swapped = before.update(index, before.last());
+        assert(swapped == swapped.drop_last().push(before.last()));
+        assert(swapped.to_multiset() =~= before.to_multiset().insert(before.last()).remove(selected));
+        assert(before.to_multiset().count(selected) > 0);
+        assert forall|item: Dequeued<H>|
+            final(entries)@.to_multiset().insert(selected).count(item)
+                == before.to_multiset().count(item) by {
+            assert(swapped.to_multiset().count(item)
+                == final(entries)@.to_multiset().insert(before.last()).count(item));
+            assert(swapped.to_multiset().count(item)
+                == before.to_multiset().insert(before.last()).remove(selected).count(item));
+        }
+        assert(final(entries)@.to_multiset().insert(selected) =~= before.to_multiset());
         assert forall|i: int| 0 <= i < final(entries)@.len()
             implies #[trigger] final(entries)@[i].from_session(&session) by {
             if i == index {
@@ -298,4 +382,274 @@ pub(super) fn finish_dequeued<H>(
         hold,
         stopped,
     )
+}
+
+#[cfg(test)]
+#[path = "../../tests/unit/flow_control/upstream_handoff_fixtures.rs"]
+mod fixtures;
+
+#[inline]
+#[verus_verify]
+#[verus_spec(
+    with -> published: Ghost<Seq<Dequeued<H>>>,
+        receipts: Ghost<Seq<MpOfferReceipt<QueueEntry<H>, TaggedSlot<QueueEntry<H>>>>>
+    requires
+        old(queue).linked(),
+        old(entries)@.len() <= u64::MAX,
+        old(queue).budget() >= 2 * old(entries)@.len(),
+        forall|hash: u64| #[trigger] mix.requires((hash,)),
+        forall|i: int| 0 <= i < old(entries)@.len()
+            ==> #[trigger] old(entries)@[i].from_session(&old(queue).session()),
+    ensures
+        final(queue).linked(),
+        final(queue).session() == old(queue).session(),
+        final(queue).budget() + 2 * old(entries)@.len() == old(queue).budget(),
+        final(entries)@.len() == 0,
+        published@.to_multiset() =~= old(entries)@.to_multiset(),
+        published@.len() == old(entries)@.len(),
+        receipts@.len() == published@.len(),
+        forall|i: int| 0 <= i < published@.len() ==>
+            #[trigger] final(queue).session().published_offer(&receipts@[i], published@[i].payload()),
+    opens_invariants any
+)]
+#[allow(
+    clippy::unused_unit,
+    reason = "the verified signature returns the publication trace"
+)]
+pub(super) fn flush_dequeued<H>(
+    queue: &mut UpstreamHandoff<H>,
+    entries: &mut Vec<Dequeued<H>>,
+    seed: &mut u64,
+    mix: impl Fn(u64) -> u64,
+) {
+    proof_decl! {
+        let ghost mut trace = Seq::<Dequeued<H>>::empty();
+        let ghost mut offers = Seq::<MpOfferReceipt<QueueEntry<H>, TaggedSlot<QueueEntry<H>>>>::empty();
+    }
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant
+            queue.linked(),
+            queue.session() == old(queue).session(),
+            entries@.len() <= old(entries)@.len(),
+            queue.budget() >= 2 * entries@.len(),
+            queue.budget() + 2 * trace.len() == old(queue).budget(),
+            trace.len() + entries@.len() == old(entries)@.len(),
+            offers.len() == trace.len(),
+            forall|i: int| 0 <= i < trace.len() ==>
+                #[trigger] queue.session().published_offer(&offers[i], trace[i].payload()),
+            entries@.to_multiset().add(trace.to_multiset()) =~= old(entries)@.to_multiset(),
+            forall|hash: u64| #[trigger] mix.requires((hash,)),
+            forall|i: int| 0 <= i < entries@.len()
+                ==> #[trigger] entries@[i].from_session(&queue.session()),
+        decreases entries@.len()
+    ))]
+    while entries.len() > 1 {
+        *seed = mix(seed.wrapping_add(1));
+        proof_with! { Ghost(queue.session()) }
+        let entry = shuffle_dequeued(entries, *seed);
+        proof_decl! { let ghost item = entry; }
+        proof_with! { => Tracked(receipt) }
+        let () = queue.offer(entry);
+        proof_decl! {
+            trace = trace.push(item);
+            offers = offers.push(receipt);
+        }
+    }
+    proof_decl! { let ghost last = entries@; }
+    if let Some(entry) = entries.pop() {
+        proof_decl! {
+            let ghost item = entry;
+            assert(last == entries@.push(item));
+        }
+        proof_with! { => Tracked(receipt) }
+        let () = queue.offer(entry);
+        proof_decl! {
+            trace = trace.push(item);
+            offers = offers.push(receipt);
+        }
+    }
+    proof_decl! {
+        assert(entries@ == Seq::<Dequeued<H>>::empty());
+        assert(entries@.to_multiset() == vstd::multiset::Multiset::<Dequeued<H>>::empty());
+        assert(trace.to_multiset() =~= old(entries)@.to_multiset());
+    }
+    proof_with! { |= (Ghost(trace), Ghost(offers)) }
+    ()
+}
+
+#[inline]
+#[verus_spec(result =>
+    requires
+        old(queue).linked(),
+        (*old(pending)) matches Some(held) ==> held.from_session(&old(queue).session()),
+    ensures
+        final(queue).linked(),
+        final(queue).session() == old(queue).session(),
+        final(queue).budget() == old(queue).budget(),
+        result matches Some(item) ==> item.from_session(&final(queue).session()),
+        !pulling && old(pending).is_some() ==> result == *old(pending),
+        *final(pending) == if pulling { *old(pending) } else { None },
+    opens_invariants any
+)]
+pub(super) fn next_dequeued<H>(
+    queue: &mut UpstreamHandoff<H>,
+    pending: &mut Option<Dequeued<H>>,
+    pulling: bool,
+) -> Option<Dequeued<H>> {
+    if !pulling {
+        let preferred = pending.take();
+        if preferred.is_some() {
+            return preferred;
+        }
+    }
+    queue.poll()
+}
+
+#[inline]
+#[verus_spec(
+    with -> published: Ghost<Seq<Dequeued<H>>>,
+        receipts: Ghost<Seq<MpOfferReceipt<QueueEntry<H>, TaggedSlot<QueueEntry<H>>>>>
+    requires
+        old(queue).linked(),
+        old(entries)@.len() <= window,
+        window > 0,
+        old(queue).budget() >= 2 * old(entries)@.len(),
+        entry.from_session(&old(queue).session()),
+        forall|hash: u64| #[trigger] mix.requires((hash,)),
+        forall|i: int| 0 <= i < old(entries)@.len()
+            ==> #[trigger] old(entries)@[i].from_session(&old(queue).session()),
+    ensures
+        final(queue).linked(),
+        final(queue).session() == old(queue).session(),
+        final(queue).budget() + 2 * published@.len() == old(queue).budget(),
+        if old(entries)@.len() == window {
+            &&& published@.to_multiset() =~= old(entries)@.to_multiset()
+            &&& final(entries)@ =~= seq![entry]
+        } else {
+            &&& published@.len() == 0
+            &&& final(entries)@ == old(entries)@.push(entry)
+        },
+        receipts@.len() == published@.len(),
+        forall|i: int| 0 <= i < published@.len() ==>
+            #[trigger] final(queue).session().published_offer(&receipts@[i], published@[i].payload()),
+        forall|i: int| 0 <= i < final(entries)@.len()
+            ==> #[trigger] final(entries)@[i].from_session(&final(queue).session()),
+    opens_invariants any
+)]
+#[allow(
+    clippy::unused_unit,
+    reason = "the verified signature returns publication evidence"
+)]
+pub(super) fn buffer_dequeued<H>(
+    queue: &mut UpstreamHandoff<H>,
+    entries: &mut Vec<Dequeued<H>>,
+    seed: &mut u64,
+    window: usize,
+    mix: impl Fn(u64) -> u64,
+    entry: Dequeued<H>,
+) {
+    proof_decl! {
+        let ghost mut trace = Seq::<Dequeued<H>>::empty();
+        let ghost mut offers = Seq::<MpOfferReceipt<QueueEntry<H>, TaggedSlot<QueueEntry<H>>>>::empty();
+    }
+    if entries.len() == window {
+        proof_with! { => (Ghost(flushed), Ghost(published_receipts)) }
+        let () = flush_dequeued(queue, entries, seed, mix);
+        proof_decl! {
+            trace = flushed;
+            offers = published_receipts;
+            assert(entries@ == Seq::<Dequeued<H>>::empty());
+            assert(queue.budget() + 2 * trace.len() == old(queue).budget());
+        }
+    }
+    entries.push(entry);
+    proof_with! { |= (Ghost(trace), Ghost(offers)) }
+    ()
+}
+
+verus! {
+
+#[verifier::reject_recursive_types(H)]
+pub(super) enum Selection<H> {
+    Empty,
+    Flushed,
+    Contended,
+    Retired(Dequeued<H>),
+    Acquired(AcquiredEntry<H>),
+}
+
+} // verus!
+
+#[inline]
+#[verus_spec(result =>
+    requires
+        old(queue).linked(),
+        old(shuffle)@.len() <= window,
+        window > 0,
+        old(queue).budget() >= 2 * old(shuffle)@.len(),
+        (*old(pending)) matches Some(entry) ==> entry.from_session(&old(queue).session()),
+        forall|i: int| 0 <= i < old(shuffle)@.len()
+            ==> #[trigger] old(shuffle)@[i].from_session(&old(queue).session()),
+        forall|hash: u64| #[trigger] mix.requires((hash,)),
+        forall|handle: &H| #[trigger] complete.requires((handle,)),
+        forall|handle: &H| #[trigger] acquire.requires((handle,)),
+    ensures
+        final(queue).linked(),
+        final(queue).session() == old(queue).session(),
+        final(shuffle)@.len() <= window,
+        *final(pending) == if pulling { *old(pending) } else { None },
+        (*final(pending)) matches Some(entry) ==> entry.from_session(&final(queue).session()),
+        forall|i: int| 0 <= i < final(shuffle)@.len()
+            ==> #[trigger] final(shuffle)@[i].from_session(&final(queue).session()),
+        match result {
+            Selection::Empty => old(shuffle)@.len() == 0 && final(shuffle)@.len() == 0,
+            Selection::Flushed => old(shuffle)@.len() > 0 && final(shuffle)@.len() == 0
+                && final(queue).budget() + 2 * old(shuffle)@.len() == old(queue).budget(),
+            Selection::Contended => final(shuffle)@.len() > 0
+                && (if old(shuffle)@.len() == window { final(shuffle)@.len() == 1 }
+                    else { final(shuffle)@.len() == old(shuffle)@.len() + 1 }),
+            Selection::Retired(entry) => entry.from_session(&final(queue).session())
+                && complete.ensures((&entry.payload().handle,), true)
+                && final(shuffle)@ == old(shuffle)@,
+            Selection::Acquired(acquired) => acquired.entry().from_session(&final(queue).session())
+                && complete.ensures((&acquired.entry().payload().handle,), false)
+                && acquire.ensures((&acquired.entry().payload().handle,), Some(acquired.claim()))
+                && final(shuffle)@ == old(shuffle)@,
+        },
+    opens_invariants any
+)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "loans the existing worker fields without moving their ownership"
+)]
+pub(super) fn select_for_service<H>(
+    queue: &mut UpstreamHandoff<H>,
+    pending: &mut Option<Dequeued<H>>,
+    shuffle: &mut Vec<Dequeued<H>>,
+    seed: &mut u64,
+    window: usize,
+    pulling: bool,
+    mix: impl Fn(u64) -> u64,
+    complete: impl Fn(&H) -> bool,
+    acquire: impl Fn(&H) -> Option<Claim>,
+) -> Selection<H> {
+    let Some(entry) = next_dequeued(queue, pending, pulling) else {
+        if shuffle.is_empty() {
+            return Selection::Empty;
+        }
+        proof_with! { => (Ghost(_published), Ghost(_offers)) }
+        let () = flush_dequeued(queue, shuffle, seed, mix);
+        return Selection::Flushed;
+    };
+    if complete(entry.handle()) {
+        return Selection::Retired(entry);
+    }
+    match acquire_dequeued(entry, acquire) {
+        Ok(acquired) => Selection::Acquired(acquired),
+        Err(entry) => {
+            proof_with! { => (Ghost(_published), Ghost(_offers)) }
+            let () = buffer_dequeued(queue, shuffle, seed, window, mix, entry);
+            Selection::Contended
+        }
+    }
 }

@@ -99,29 +99,6 @@ impl Claim {
 
 } // verus!
 
-#[cfg(not(verus_keep_ghost))]
-/// Monotonic id generator for [`ClaimKey`]s. Zero is reserved for the default
-/// [`UpstreamHandle::try_acquire`](super::upstream_queue::UpstreamHandle::try_acquire).
-static CLAIM_IDS: IdentityAllocator = IdentityAllocator::new();
-
-#[cfg(not(verus_keep_ghost))]
-impl ClaimKey {
-    /// Allocates a fresh, globally unique claim key.
-    pub fn new() -> Self {
-        Self::issue(&CLAIM_IDS).expect("flow control identities exhausted")
-    }
-}
-
-#[cfg(not(verus_keep_ghost))]
-impl Default for ClaimKey {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 #[cfg(test)]
-impl Claim {
-    pub(crate) fn new(owner: u64) -> Self {
-        Self { owner }
-    }
-}
+#[path = "../../tests/unit/flow_control/claim_fixtures.rs"]
+mod fixtures;
