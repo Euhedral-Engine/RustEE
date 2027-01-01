@@ -164,6 +164,8 @@ pub(super) fn problems(sources: &[Source]) -> Vec<String> {
             && unique_item_start(items, &tokens("mod generics;")).is_some()
             && unconditional_item_start(items, &tokens("#[cfg(not(verus_keep_ghost))] pub mod impls;")).is_some()
             && unique_item_start(items, &tokens("mod impls;")).is_some()
+            && unconditional_item_start(items, &tokens("#[cfg(not(verus_keep_ghost))] pub mod utils;")).is_some()
+            && unique_item_start(items, &tokens("mod utils;")).is_some()
             && unconditional_module_item(
                 items, "#[cfg(verus_keep_ghost)] pub mod generic_ordering {",
                 "pub mod downstream {
@@ -181,7 +183,7 @@ pub(super) fn problems(sources: &[Source]) -> Vec<String> {
             )
     }) {
         problems
-            .push("euhedral-core/src/lib.rs:1: expected the native generics and impls modules and public proof handles".to_owned());
+            .push("euhedral-core/src/lib.rs:1: expected the native generics, impls and utils modules and public proof handles".to_owned());
     }
     let impls = "euhedral-core/src/impls/mod.rs";
     if !source(impls).is_some_and(|root| {
@@ -262,6 +264,11 @@ fn generic_dispatch_uses_the_checked_interfaces_and_callbacks() {
             "lib.rs",
             "pub mod generics;",
             "mod other { use crate::frames; #[cfg(not(verus_keep_ghost))] pub mod generics; }",
+        ),
+        (
+            "lib.rs",
+            "pub mod utils;",
+            "#[path = \"other.rs\"] pub mod utils;",
         ),
         (
             "lib.rs",
