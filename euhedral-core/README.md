@@ -3,7 +3,7 @@
 The RustEE runtime: frames, the lattice that runs them, and the sources that feed it. See [`../wiki/using/frames-and-lattice.md`](../wiki/using/frames-and-lattice.md) for application usage and contracts, and [`../wiki/internals/crates/euhedral-core/INDEX.md`](../wiki/internals/crates/euhedral-core/INDEX.md) for this crate's implementation internals.
 
 See the [proof overview](PROOFS.md) for verification scope and the
-[ingest proof index](proofs/README.md) for guarantees by topic.
+[proof index](proofs/README.md) for guarantees by topic.
 
 ## How work moves
 

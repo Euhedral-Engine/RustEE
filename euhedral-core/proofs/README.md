@@ -28,10 +28,15 @@ The [switch](frames/header.md#ordering-proof-handles) and
 [seed](frames/pipeline.md#seed-ordering-proof-handles) proofs use the
 ordering handles exported by `euhedral_core::frame_ordering`.
 
+## Generics
+
+- [Interfaces](generics/interfaces.md) cover default behavior and ownership transfer.
+- [Executors](generics/executors.md) cover dispatch, finalizer selection, batch order and recovery.
+
 ## Verification scope
 
-The [core proof module](../src/verus/mod.rs) loads production ingest and frame
-operations by path with ghost state enabled. Native builds load those
+The [core proof module](../src/verus/mod.rs) loads production ingest, frame
+and generics operations by path with ghost state enabled. Native builds load those
 operations through adapters. The [file manifest](../verus-files.toml) lists
 checked files and pins the erased permission alias, crate root and proof
 module declarations.
