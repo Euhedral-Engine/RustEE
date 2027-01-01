@@ -135,19 +135,19 @@ const BINDINGS: &[(&str, &str)] = &[
     ),
     (
         "src/ingest/verus/array.rs",
-        "55004a6e39f21c995589774eacbfd6f8f02745d8a99051e63bc4dba371ff8828",
+        "d0599414094cbdd4bc529ff28e0050acf706b43178970609fc7ee56882081b18",
     ),
     (
         "src/ingest/verus/dead_letter.rs",
-        "3377f99467272bab485dc683cf5850f1a7d9505235e400b94605c96385ab9030",
+        "e5f870c6c2aa559e1e0724fca1dda0a9731b956d6488495adfa3eedfaa5c5223",
     ),
     (
         "src/ingest/verus/queue.rs",
-        "cdc8a448f42df51b90ae4a0220bbb3b3c14a41ff7763c495c6667a0eda59788b",
+        "88ff7c5fd6e5415b08da38fd610a69ee7d5ce64c6d92a5ad638792e66c298a22",
     ),
     (
         "src/ingest/verus/single_use.rs",
-        "495947831dfd70ea4c4d2d16e827c67b964c5699dde970882751c447679a2eab",
+        "3b2d0582bba38df9395234aa3d90820035fa320a8de600932c146a23f2ac7d29",
     ),
     (
         "src/ingest/pipeline_runner/verus/chain.rs",
@@ -375,12 +375,14 @@ fn ingest_clients_keep_their_dispatch_arguments_and_receipts() {
             "publications[i - 1].slot_position() < publications[i].slot_position()",
             "true",
         ),
+        (array, "a.5.1@ == Some(publications[k])", "true"),
         (array, "mut_ref_future(prior.2)", "mut_ref_current(prior.2)"),
         (
             letter,
             "call_ensures(sample_liveness,",
             "call_ensures(other,",
         ),
+        (letter, "a.5.1@.unwrap().item() == Some(w)", "true"),
         (letter, "mut_ref_future(*letter).is_none()", "true"),
         (queue, "r.item() == Some(frame)", "true"),
         (queue, "call_ensures(consume, (f,), ())", "true"),
@@ -391,7 +393,23 @@ fn ingest_clients_keep_their_dispatch_arguments_and_receipts() {
             "session.dequeued_matches_offer(",
             "session.alternate(",
         ),
-        (queue, "removed.id() == count.id()", "true"),
+        (queue, "handle.id() == removed.handle_id()", "true"),
+        (queue, "Tracked(prefixes)", "Tracked(None)"),
+        (
+            queue,
+            "taken.position() == publication.slot_position()",
+            "true",
+        ),
+        (
+            queue,
+            "batches[p].after.contains(publication.completed_at())",
+            "true",
+        ),
+        (
+            queue,
+            "call_requires(_VERUS_VERIFIED_publish_counted, args)",
+            "true",
+        ),
         (single, "order::acquired(", "order::alternate("),
         (single, "push.ensures((receiver, frame), ())", "true"),
         (single, "fire.ensures((), ())", "true"),
