@@ -323,13 +323,25 @@ impl UpstreamRegistry {
     /// Adds `handle`: every worker's queue receives it, and it counts as live until
     /// [`remove_handle`](Self::remove_handle) reports it complete.
     pub fn add_handle(&self, handle: Arc<dyn UpstreamHandle>) {
+        self.publish_handle(handle, || self.count_handle());
+    }
+
+    pub(super) fn count_handle(&self) {
+        self.upstream_count.increment_and_get();
+    }
+
+    pub(super) fn publish_handle(
+        &self,
+        handle: Arc<dyn UpstreamHandle>,
+        before_publish: impl FnOnce(),
+    ) {
         let mut state = self.state.lock();
         if state.handles.len() >= state.next_compact_len {
             state.compact_handles();
         }
+        before_publish();
         state.workers.publish_all(|| Entry::new(handle.clone()));
         state.handles.push(handle);
-        self.upstream_count.increment_and_get();
         log::trace!("added an upstream handle");
     }
 

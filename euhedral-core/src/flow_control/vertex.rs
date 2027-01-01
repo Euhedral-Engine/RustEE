@@ -17,8 +17,10 @@ use super::placement::{Placement, SetBeforeStart};
 use super::registry::UpstreamRegistry;
 use super::upstream_queue::{Claim, ClaimKey, UpstreamHandle, note_routed_push};
 use super::vertex_operations::{
-    RouteIndex, apply_valid_mapping, dispatch_route, forward_placed_frame, materialize_routes,
-    prefers_core_origin, prefers_socket_origin, route_hash_index, route_nonempty, select_route,
+    COMPLETE, REGISTERED, REGISTERING, RetirementGate, RouteIndex, UNREGISTERED,
+    apply_valid_mapping, close_then, complete_registration, dispatch_route, forward_placed_frame,
+    materialize_routes, prefers_core_origin, prefers_socket_origin, publish_registration,
+    route_hash_index, route_nonempty, select_route,
 };
 use super::views::Cell;
 use super::views::View;
@@ -204,7 +206,7 @@ struct Reference {
 /// The rebalance state, under the vertex's lifecycle lock (Java's `routingUpdateLock`).
 struct Book {
     references: HashMap<usize, Reference>,
-    routing_closed: bool,
+    retirement: RetirementGate,
     close_retirements: Vec<Retirement>,
 }
 
@@ -450,7 +452,7 @@ impl LatticeVertex {
             core,
             book: LifecycleMutex::new(Book {
                 references: HashMap::new(),
-                routing_closed: false,
+                retirement: RetirementGate::new(),
                 close_retirements: Vec::new(),
             }),
             upstream_sequence: AtomicU64::new(0),
@@ -620,7 +622,6 @@ impl LatticeVertex {
         let _cold = HotScope::leave();
         let mut closing = Vec::new();
         let mut retirements = Vec::new();
-        let mut close_retirements = Vec::new();
         {
             let mut book = self.book.lock();
             for handle in table.unique_handles() {
@@ -635,18 +636,33 @@ impl LatticeVertex {
                     retirements.extend(reference.retirements);
                 }
             }
-            if self.is_closed() && book.references.is_empty() && !book.routing_closed {
-                book.routing_closed = true;
-                close_retirements = std::mem::take(&mut book.close_retirements);
+            if !closing.is_empty() {
+                book.retirement.start_close();
             }
         }
         // The generation's handles go with it, outside the lock.
         drop(table);
-        for handle in closing {
-            if panic::catch_unwind(AssertUnwindSafe(|| handle.close())).is_err() {
-                log::error!(target: &self.name, "failed to close a retired downstream");
-            }
-        }
+        let close_retirements = close_then(
+            &closing,
+            |handle| {
+                if panic::catch_unwind(AssertUnwindSafe(|| handle.close())).is_err() {
+                    log::error!(target: &self.name, "failed to close a retired downstream");
+                }
+            },
+            || {
+                let mut book = self.book.lock();
+                if !closing.is_empty() {
+                    book.retirement.finish_close();
+                }
+                let no_routes = book.references.is_empty();
+                if book.retirement.release_waiters(self.is_closed(), no_routes) {
+                    std::mem::take(&mut book.close_retirements)
+                } else {
+                    Vec::new()
+                }
+            },
+        );
+        drop(closing);
         let deferred: Vec<Retirement> = retirements.into_iter().chain(close_retirements).collect();
         if deferred.is_empty() {
             return;
@@ -675,7 +691,7 @@ impl LatticeVertex {
         {
             let mut book = self.book.lock();
             if self.core.closed.load(Ordering::Acquire) {
-                if !book.routing_closed {
+                if !book.retirement.ready() {
                     book.close_retirements.push(after_routes_retire);
                     return;
                 }
@@ -1195,8 +1211,21 @@ pub struct UpstreamInterceptor {
     ///
     /// A leaked `Box` installed once by a compare-and-set and freed when the interceptor drops; null until then.
     identity: AtomicPtr<Weak<dyn LatticeSource>>,
-    complete: AtomicBool,
+    registration: AtomicU8,
     this: Weak<UpstreamInterceptor>,
+}
+
+struct RegistrationAbort<'a> {
+    interceptor: &'a UpstreamInterceptor,
+    armed: bool,
+}
+
+impl Drop for RegistrationAbort<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.interceptor.finish();
+        }
+    }
 }
 
 impl Drop for UpstreamInterceptor {
@@ -1227,7 +1256,7 @@ impl UpstreamInterceptor {
             drain: SourceCell::new(actions_consumer),
             upstream: UpstreamSlot::new(),
             identity: AtomicPtr::new(ptr::null_mut()),
-            complete: AtomicBool::new(false),
+            registration: AtomicU8::new(UNREGISTERED),
             this: this.clone(),
         })
     }
@@ -1287,18 +1316,51 @@ impl UpstreamInterceptor {
         // The interceptor may have finished before the source arrived, with nothing to release.
         // Either the finisher's release sees the source installed above, or this check sees the
         // finish: both sides are sequentially consistent.
-        if self.complete.load(Ordering::SeqCst) {
+        if self.registration.load(Ordering::SeqCst) == COMPLETE {
             self.let_go_of_the_source(true);
         }
         let vertex = self.vertex.upgrade();
-        match &vertex {
-            Some(vertex) => vertex.edge.add_upstream_handle(handle),
-            None => self.registry.add_handle(handle),
+        if let Some(vertex) = &vertex {
+            crate::utils::spin_wait::await_while(|| {
+                !self.is_complete_direct() && vertex.is_draining()
+            });
         }
+        self.register_handle(handle);
         if vertex.is_none_or(|vertex| vertex.is_closed()) {
             self.complete();
         }
         true
+    }
+
+    fn register_handle(&self, handle: Arc<dyn UpstreamHandle>) {
+        publish_registration(
+            handle,
+            || {
+                self.registration
+                    .compare_exchange(
+                        UNREGISTERED,
+                        REGISTERING,
+                        Ordering::SeqCst,
+                        Ordering::SeqCst,
+                    )
+                    .is_ok()
+            },
+            || self.registry.count_handle(),
+            || {
+                self.registration
+                    .compare_exchange(REGISTERING, REGISTERED, Ordering::SeqCst, Ordering::SeqCst)
+                    .is_ok()
+            },
+            || self.registry.remove_handle(),
+            |handle| {
+                let mut abort = RegistrationAbort {
+                    interceptor: self,
+                    armed: true,
+                };
+                self.registry.publish_handle(handle, || {});
+                abort.armed = false;
+            },
+        );
     }
 
     /// Completes the interceptor and its source, and stops counting it as a live handle.
@@ -1311,11 +1373,8 @@ impl UpstreamInterceptor {
 
     /// Marks the interceptor complete; returns whether this call did.
     fn finish(&self) -> bool {
-        let finished = !self.complete.swap(true, Ordering::SeqCst);
-        if finished {
-            self.registry.remove_handle();
-        }
-        finished
+        let previous = self.registration.swap(COMPLETE, Ordering::SeqCst);
+        complete_registration(previous, || self.registry.remove_handle())
     }
 
     /// Drops the source, after completing it if `complete_it`, once no `pull` or `request` of it
@@ -1399,7 +1458,7 @@ impl UpstreamInterceptor {
 
     #[inline]
     pub(crate) fn is_complete_direct(&self) -> bool {
-        self.complete.load(Ordering::Acquire)
+        self.registration.load(Ordering::Acquire) == COMPLETE
     }
 
     #[inline]

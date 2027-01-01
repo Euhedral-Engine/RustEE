@@ -48,6 +48,137 @@ pub(super) fn route_core_hash_index(hash: u64, size: usize) -> (index: usize)
     route_hash_index(hash.rotate_left(31), size)
 }
 
+pub(super) const UNREGISTERED: u8 = 0;
+pub(super) const REGISTERING: u8 = 1;
+pub(super) const REGISTERED: u8 = 2;
+pub(super) const COMPLETE: u8 = 3;
+
+pub(super) fn complete_registration(owner: u8, remove: impl FnOnce()) -> (first: bool)
+    requires owner == REGISTERED ==> remove.requires(()),
+    ensures
+        first == (owner != COMPLETE),
+        owner == REGISTERED ==> remove.ensures((), ()),
+{
+    if owner == REGISTERED {
+        remove();
+    }
+    owner != COMPLETE
+}
+
+pub(super) fn publish_registration<H>(
+    handle: H,
+    begin: impl FnOnce() -> bool,
+    increment: impl FnOnce(),
+    settle: impl FnOnce() -> bool,
+    decrement: impl FnOnce(),
+    publish: impl FnOnce(H),
+) -> (published: bool)
+    requires
+        begin.requires(()),
+        begin.ensures((), true) ==> increment.requires(()) && settle.requires(()),
+        begin.ensures((), true) && settle.ensures((), true) ==> publish.requires((handle,)),
+        begin.ensures((), true) && settle.ensures((), false) ==> decrement.requires(()),
+    ensures
+        published ==> begin.ensures((), true) && increment.ensures((), ())
+            && settle.ensures((), true) && publish.ensures((handle,), ()),
+        !published ==> begin.ensures((), false)
+            || (begin.ensures((), true) && increment.ensures((), ())
+                && settle.ensures((), false) && decrement.ensures((), ())),
+{
+    if !begin() {
+        return false;
+    }
+    increment();
+    if !settle() {
+        decrement();
+        return false;
+    }
+    publish(handle);
+    true
+}
+
+pub(super) fn close_then<T, R>(
+    closing: &[T],
+    close: impl Fn(&T),
+    after: impl FnOnce() -> R,
+) -> (result: R)
+    requires
+        forall|index: int| 0 <= index < closing@.len() ==>
+            #[trigger] close.requires((&closing@[index],)),
+        after.requires(()),
+    ensures
+        forall|index: int| 0 <= index < closing@.len() ==>
+            #[trigger] close.ensures((&closing@[index],), ()),
+        after.ensures((), result),
+{
+    let mut index = 0;
+    while index < closing.len()
+        invariant
+            index <= closing@.len(),
+            forall|i: int| 0 <= i < closing@.len() ==> #[trigger] close.requires((&closing@[i],)),
+            forall|i: int| 0 <= i < index ==> #[trigger] close.ensures((&closing@[i],), ()),
+        decreases closing@.len() - index,
+    {
+        close(&closing[index]);
+        index += 1;
+    }
+    after()
+}
+
+pub(super) struct RetirementGate {
+    pending: usize,
+    ready: bool,
+}
+
+impl RetirementGate {
+    pub(super) const fn new() -> (gate: Self)
+        ensures gate.pending_closes() == 0, !gate.is_ready(),
+    {
+        Self { pending: 0, ready: false }
+    }
+
+    pub(super) closed spec fn pending_closes(self) -> nat { self.pending as nat }
+
+    pub(super) closed spec fn is_ready(self) -> bool { self.ready }
+
+    pub(super) fn ready(&self) -> (ready: bool)
+        ensures ready == self.is_ready(),
+    {
+        self.ready
+    }
+
+    pub(super) fn start_close(&mut self)
+        requires old(self).pending_closes() < usize::MAX, !old(self).is_ready(),
+        ensures
+            final(self).pending_closes() == old(self).pending_closes() + 1,
+            !final(self).is_ready(),
+    {
+        self.pending += 1;
+    }
+
+    pub(super) fn finish_close(&mut self)
+        requires old(self).pending_closes() > 0, !old(self).is_ready(),
+        ensures
+            final(self).pending_closes() + 1 == old(self).pending_closes(),
+            !final(self).is_ready(),
+    {
+        self.pending -= 1;
+    }
+
+    pub(super) fn release_waiters(&mut self, closed: bool, no_routes: bool) -> (release: bool)
+        ensures
+            release == (closed && no_routes && old(self).pending_closes() == 0 && !old(self).is_ready()),
+            final(self).pending_closes() == old(self).pending_closes(),
+            final(self).is_ready() == (old(self).is_ready() || release),
+    {
+        if closed && no_routes && self.pending == 0 && !self.ready {
+            self.ready = true;
+            return true;
+        }
+        false
+    }
+}
+
 pub(super) fn apply_valid_mapping<M, R, E>(
     mapping: M,
     preflight: impl FnOnce(&M) -> Result<(), E>,
