@@ -114,16 +114,37 @@ impl<T> SetBeforeStart<T> {
 
     #[inline]
     #[verus_spec(result =>
-        with Tracked(access): Tracked<&Access<T>>
+        with Tracked(access): Tracked<&'policy Access<T>>
+            -> arguments: Ghost<(&'policy T, Option<&'cpu C>, &'cpu C)>
         requires
             self.readable(access),
-            forall|value: &T| *value == access.value() ==> run.requires((value,)),
-        ensures exists|value: &T| *value == access.value() && run.ensures((value,), result),
+            select.requires(()),
+            fallback.requires(()),
+            forall|policy: &T, cpus: &'cpu C| *policy == access.value()
+                ==> run.requires((policy, cpus)),
+        ensures
+            *arguments@.0 == access.value(),
+            select.ensures((), arguments@.1),
+            arguments@.1.is_some() ==> arguments@.2 == arguments@.1.unwrap(),
+            arguments@.1.is_none() ==> fallback.ensures((), arguments@.2),
+            run.ensures((arguments@.0, arguments@.2), result),
     )]
-    fn with_value<R>(&self, run: impl FnOnce(&T) -> R) -> R {
+    fn with_selection<'policy, 'cpu, C: 'cpu, R>(
+        &'policy self,
+        select: impl FnOnce() -> Option<&'cpu C>,
+        fallback: impl FnOnce() -> &'cpu C,
+        run: impl FnOnce(&T, &'cpu C) -> R,
+    ) -> R {
         proof_with! { Tracked(access) }
-        let value = self.get();
-        run(value)
+        let policy = self.get();
+        let selected = select();
+        let cpus = match selected {
+            Some(cpus) => cpus,
+            None => fallback(),
+        };
+        let result = run(policy, cpus);
+        proof_with! { |= Ghost((policy, selected, cpus)) }
+        result
     }
 
     /// Replaces the value.
@@ -188,8 +209,11 @@ impl Placement {
     /// frame inside a read of its routing generation). Returns whether the policy placed the frame.
     #[inline]
     pub fn apply_in(&self, view: &View<'_>, frame: &mut FrameBox) -> bool {
-        self.policy
-            .with_value(|policy| policy(frame, view.get(&self.cpus).unwrap_or(&NO_CPUS)))
+        self.policy.with_selection(
+            || view.get(&self.cpus),
+            || &*NO_CPUS,
+            |policy, cpus| policy(frame, cpus),
+        )
     }
 
     /// Runs `f` inside one read of the view, with the policy and the CPUs as that read sees them, for a stretch of work
@@ -202,12 +226,16 @@ impl Placement {
         f: impl FnOnce(&PlacementView<'_>) -> R,
     ) -> R {
         registry.with_view(|view| {
-            self.policy.with_value(|policy| {
-                f(&PlacementView {
-                    policy: &**policy,
-                    cpus: view.get(&self.cpus).unwrap_or(&NO_CPUS),
-                })
-            })
+            self.policy.with_selection(
+                || view.get(&self.cpus),
+                || &*NO_CPUS,
+                |policy, cpus| {
+                    f(&PlacementView {
+                        policy: &**policy,
+                        cpus,
+                    })
+                },
+            )
         })
     }
 
