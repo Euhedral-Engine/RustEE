@@ -54,7 +54,9 @@ impl TaskPool {
         let shared = Arc::new(Shared::new(workers));
         let valid = !name.contains('\0');
         if !valid {
-            log::error!("could not start task pool: thread name contains NUL byte");
+            contain_unwind(|| {
+                log::error!("could not start task pool: thread name contains NUL byte")
+            });
         }
         shared.start(valid, |index| {
             let worker_shared = Arc::clone(&shared);
@@ -67,7 +69,7 @@ impl TaskPool {
                     true
                 }
                 Err(error) => {
-                    log::error!("could not start a {name} thread: {error}");
+                    contain_unwind(|| log::error!("could not start a {name} thread: {error}"));
                     false
                 }
             }

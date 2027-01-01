@@ -84,7 +84,10 @@ The [logging regression](../../tests/executor_logging.rs) checks that the
 same worker continues to the next queued task. The worker-step proof
 assumes the runner returns normally.
 
-The proof counts successful starts and closes a pool with none. It assumes
+Startup diagnostics use the same native unwind containment. An invalid
+thread name or a failed spawn can therefore be reported without
+interrupting startup. The proof counts successful starts and closes a
+pool with none. It assumes
 the slot array fits its allocation and that the native callbacks honor
 their contracts. It provides no fairness or termination guarantee for
 contended retry, scheduling, parking or arbitrary task code.
