@@ -78,7 +78,7 @@ const BINDINGS: &[(&str, &str)] = &[
     ),
     (
         "source_cell.rs",
-        "0027a72fb907b5b9b758bb748d9b082a67098f3de28cb476a861c835d0d54bec",
+        "3bb555e3036be9db6a652c12c213b9a894cda5508cff967aebde24b05d3cfa45",
     ),
     (
         "source_cell/claim.rs",
@@ -102,7 +102,7 @@ const BINDINGS: &[(&str, &str)] = &[
     ),
     (
         "downstream_slot/publication.rs",
-        "ef97ec6818877e40e40640ecd7970a54ce0b3a729c7dc1a7c58e88a713ff5f0b",
+        "789eef0f41287fd68d60b175a6920327be3cb3cc7dfa3654dd02df5cba6911ee",
     ),
     (
         "verus/interfaces.rs",
@@ -114,7 +114,7 @@ const BINDINGS: &[(&str, &str)] = &[
     ),
     (
         "downstream_slot/verus/order.rs",
-        "3bf61090136395de916ed7de49c685607049ad500b21f326b87e047b98672ed7",
+        "2655dd5abd1bf18d905d9673ad4253f43e816b4c38a91019ec38a78e7a2088e9",
     ),
     (
         "drain_count/verus/history.rs",
@@ -377,6 +377,11 @@ fn generic_dispatch_uses_the_checked_interfaces_and_callbacks() {
         ),
         (
             "generics/downstream_slot/publication.rs",
+            "out = (done, event, thread);",
+            "out = (!done, event, thread);",
+        ),
+        (
+            "generics/downstream_slot/publication.rs",
             "self.complete.read(Ordering::Acquire",
             "self.complete.read(Ordering::Relaxed",
         ),
@@ -610,6 +615,22 @@ fn key_permissions_and_clock_arithmetic_are_confined_to_their_own_modules() {
                 module == allowed,
                 "{path}: {import}, {issues:?}"
             );
+        }
+    }
+}
+
+#[test]
+fn publication_resources_stay_with_their_checked_owners() {
+    for (file, resource, algebra) in [
+        ("downstream_slot/publication.rs", true, true),
+        ("downstream_slot/verus/order.rs", false, true),
+        ("drain_count/verus/history.rs", false, false),
+    ] {
+        let path = format!("{ROOT}{file}");
+        for (name, allowed) in [("Resource", resource), ("ResourceAlgebra", algebra)] {
+            let body = tokens(&format!("use vstd::resource::algebra::{name};"));
+            let issues = super::rules::proven_problems(&path, &body, false, true, None);
+            assert_eq!(issues.is_empty(), allowed, "{path}: {name}, {issues:?}");
         }
     }
 }

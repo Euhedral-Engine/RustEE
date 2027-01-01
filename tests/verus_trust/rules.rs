@@ -405,6 +405,11 @@ pub(super) fn proven_problems(
                     "vstd::std_specs::bits::axiom_u128_leading_zeros"
                         | "vstd::std_specs::bits::u128_leading_zeros"
                 );
+            let publication = path == "euhedral-core/src/generics/downstream_slot/publication.rs";
+            let publication_resource = publication && name == "vstd::resource::algebra::Resource";
+            let publication_algebra = (publication
+                || path == "euhedral-core/src/generics/downstream_slot/verus/order.rs")
+                && name == "vstd::resource::algebra::ResourceAlgebra";
             let frame_owner_client = path == "euhedral-core/src/frames/verus/ownership.rs"
                 && matches!(
                     name.as_str(),
@@ -437,6 +442,8 @@ pub(super) fn proven_problems(
                 && !frame_owner_client
                 && !key_home
                 && !key_pacing
+                && !publication_resource
+                && !publication_algebra
                 && !queue_raw_owner
                 && !bounded_head_permission
                 && !is_tagged_cell
