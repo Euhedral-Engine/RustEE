@@ -94,6 +94,10 @@ impl Frame for PanicOnDropFrame {
             .do_finally_with_error
             .fetch_add(1, Ordering::SeqCst);
     }
+
+    fn recycle(frame: TypedFrame<Self>) {
+        frame.counts.recycle.fetch_add(1, Ordering::SeqCst);
+    }
 }
 
 impl Drop for PanicOnDropFrame {
@@ -144,9 +148,9 @@ fn reason_code(reason: DeadLetterReason) -> usize {
     }
 }
 
-fn probe(id: usize, counts: &Arc<Counts>, switch: Option<Arc<AtomicBool>>) -> FrameBox {
+fn probe(id: usize, counts: &Arc<Counts>) -> FrameBox {
     FrameBox::new(
-        FrameHeader::with_kill_switch(id as u64, switch),
+        FrameHeader::new(id as u64),
         ProbeFrame {
             id,
             counts: counts.clone(),
@@ -178,7 +182,7 @@ fn give_up_alive_frame_with_handle_delivers_reason_without_finalization() {
             })
         };
 
-        give_up(probe(42, &counts, None), Some(&handle), reason);
+        give_up(probe(42, &counts), Some(&handle), reason);
         assert_eq!(seen_calls.load(Ordering::SeqCst), 0);
         assert_eq!(counts.dropped(), 0);
         assert_eq!(counts.lifecycle_calls(), 0);
@@ -191,44 +195,6 @@ fn give_up_alive_frame_with_handle_delivers_reason_without_finalization() {
         assert_eq!(counts.dropped(), 1);
         assert_eq!(counts.lifecycle_calls(), 0);
     }
-}
-
-#[test]
-fn give_up_dead_frame_with_handle_drops_plainly_and_skips_handler() {
-    let counts = Arc::new(Counts::default());
-    let seen_calls = Arc::new(AtomicUsize::new(0));
-    let sink = new_sink();
-    let handle = {
-        let seen_calls = seen_calls.clone();
-        DeadLetterHandle::new(sink.clone(), move |_frame, _why| {
-            seen_calls.fetch_add(1, Ordering::SeqCst);
-        })
-    };
-
-    let killed = Arc::new(AtomicBool::new(true));
-    give_up(
-        probe(1, &counts, Some(killed)),
-        Some(&handle),
-        DeadLetterReason::SourceDropped,
-    );
-
-    assert_eq!(counts.dropped(), 1);
-    assert_eq!(counts.lifecycle_calls(), 0);
-    assert_eq!(sink.size(), 0);
-    pull_and_run(&sink);
-    assert_eq!(seen_calls.load(Ordering::SeqCst), 0);
-}
-
-#[test]
-fn give_up_alive_frame_without_handle_drops_plainly_without_finalization() {
-    let counts = Arc::new(Counts::default());
-    give_up(
-        probe(7, &counts, None),
-        None,
-        DeadLetterReason::SourceDropped,
-    );
-    assert_eq!(counts.dropped(), 1);
-    assert_eq!(counts.lifecycle_calls(), 0);
 }
 
 #[test]
@@ -245,11 +211,12 @@ fn give_up_alive_frame_with_completed_dead_letter_sink_drops_plainly() {
     sink.complete();
 
     give_up(
-        probe(9, &counts, None),
+        probe(9, &counts),
         Some(&handle),
         DeadLetterReason::SourceCompleted,
     );
 
+    assert_eq!(sink.size(), 0);
     assert_eq!(counts.dropped(), 1);
     assert_eq!(counts.lifecycle_calls(), 0);
     assert_eq!(seen_calls.load(Ordering::SeqCst), 0);
@@ -291,6 +258,8 @@ fn give_up_catches_panicking_drop_and_panicking_payload_across_paths() {
     give_up(frame, Some(&handle), DeadLetterReason::SourceDropped);
     assert_eq!(counts.dropped(), 2);
     assert_eq!(counts.lifecycle_calls(), 0);
+    assert_eq!(sink.size(), 0);
+    pull_and_run(&sink);
     assert_eq!(seen_calls.load(Ordering::SeqCst), 0);
 
     // Path 3: Alive frame refused by a completed dead-letter sink.

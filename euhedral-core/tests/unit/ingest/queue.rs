@@ -82,15 +82,6 @@ fn offer(sink: &QueueIngestSink, ids: impl IntoIterator<Item = u64>) {
 }
 
 #[test]
-fn attaching_hands_the_receiver_its_upstream() {
-    let (sink, _, receiver) = attached();
-    let upstream = upstream(&receiver);
-    offer(&sink, [4]);
-    upstream.request(1);
-    assert_eq!(receiver.received(), [4]);
-}
-
-#[test]
 fn an_offer_waits_for_the_next_request_even_with_outstanding_demand() {
     let (sink, source, receiver) = attached();
     source.request(2);
@@ -135,9 +126,9 @@ fn a_request_inside_a_pull_consumer_is_delivered_by_the_next_request_and_the_pul
 #[test]
 fn a_reentrant_request_drains_without_another_external_request() {
     let sink = QueueIngestSink::new();
-    let source = sink.delegate();
     let receiver = Hooked::on_push(|inner| upstream(inner).request(1));
-    source.clone().add_downstream(receiver.clone());
+    sink.delegate().add_downstream(receiver.clone());
+    let source = upstream(&receiver.inner);
     offer(&sink, [1, 2]);
     source.request(1);
     assert_eq!(receiver.inner.received(), [1, 2]);

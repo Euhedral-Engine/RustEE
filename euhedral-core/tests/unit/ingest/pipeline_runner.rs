@@ -535,18 +535,6 @@ fn an_invalid_partition_reports_the_requested_index_and_partition_count() {
     };
 }
 
-#[test]
-fn completion_during_a_request_leaves_no_demand() {
-    let mut runner = PipelineRunner::new(&PipelineFrame::<i32>::builder(), drop, true);
-    let source = executed(&runner);
-    let outcome = runner.submit(1).unwrap();
-    runner.complete_gracefully();
-    source.request(1);
-    assert_eq!(status(outcome), Status::Success);
-    assert!(runner.is_complete());
-    assert_eq!(runner.demand(), 0);
-}
-
 /// Fails when told of completion.
 struct FailingCompletion;
 
@@ -817,9 +805,11 @@ fn a_graceful_completion_fires_the_callback_when_the_last_chain_has_ended() {
     );
     runner.complete_gracefully();
     assert_eq!(seen.load(Ordering::SeqCst), 0, "a chain is still queued");
-    drive(&runner, &source);
+    source.request(1);
     assert_eq!(seen.load(Ordering::SeqCst), 1 + 1);
     assert_eq!(status(outcome), Status::Success);
+    assert!(runner.is_complete());
+    assert_eq!(runner.demand(), 0);
 }
 
 #[test]
