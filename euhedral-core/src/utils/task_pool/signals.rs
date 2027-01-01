@@ -350,7 +350,7 @@ pub open spec fn awakened<H, F: Fn(&H)>(slots: &[WorkerSlot<H>], notify: F, w: W
     &&& match w.1 {
         Err(marks) => {
             &&& marks.len() == slots.len()
-            &&& forall|i: int| 0 <= i < slots.len() ==> {
+            &&& forall|i: int| 0 <= i < marks.len() ==> {
                 &&& slots[i].parked.written(#[trigger] marks[i], false, false)
                 &&& call_ensures(notify, (&slots[i].thread,), ())
             }
@@ -490,7 +490,7 @@ pub fn wake_all<H, F: Fn(&H)>(slots: &[WorkerSlot<H>], notify: F, order: &mut Lo
             fence.occurred(), fence.execution() == execution(), fence.kind() == EventKind::Fence,
             index <= slots.len(), marks.len() == index, callable(slots, notify),
             view@.contains(old(view)@),
-            forall|i: int| 0 <= i < index ==> {
+            forall|i: int| 0 <= i < marks.len() ==> {
                 &&& slots[i].parked.written(#[trigger] marks[i], false, false)
                 &&& call_ensures(notify, (&slots[i].thread,), ())
             },
@@ -499,15 +499,26 @@ pub fn wake_all<H, F: Fn(&H)>(slots: &[WorkerSlot<H>], notify: F, order: &mut Lo
         let slot = &slots[index];
         let (Ghost(mark), _) = slot.parked.mark(false, Ordering::Release, order, Tracked(&mut *view));
         notify(&slot.thread);
-        proof { marks = marks.push(mark); }
+        proof {
+            let next = marks.push(mark);
+            assert forall|i: int| 0 <= i < next.len() implies {
+                &&& slots[i].parked.written(#[trigger] next[i], false, false)
+                &&& call_ensures(notify, (&slots[i].thread,), ())
+            } by {
+                if i == index {
+                    assert(next[i] == mark && slots[i] == *slot);
+                } else {
+                    assert(i < marks.len() && next[i] == marks[i]);
+                    assert(slots[i].parked.written(marks[i], false, false));
+                    assert(call_ensures(notify, (&slots[i].thread,), ()));
+                }
+            }
+            marks = next;
+        }
         index += 1;
     }
+    assert(index == slots.len());
     assert(marks.len() == slots.len());
-    assert forall|i: int| 0 <= i < slots.len() implies {
-        &&& slots[i].parked.written(#[trigger] marks[i], false, false)
-        &&& call_ensures(notify, (&slots[i].thread,), ())
-    } by {}
-    assert(awakened(slots, notify, (fence, Err(marks)), None));
     Ghost((fence, Err(marks)))
 }
 
