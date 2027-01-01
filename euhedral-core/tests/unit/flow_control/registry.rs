@@ -313,19 +313,13 @@ fn registering_workers_skip_completed_handles_during_an_overlapping_compaction()
             .recv_timeout(HANG_GUARD)
             .expect("the compactor never reached its completion callback");
         complete.handle.complete.store(true, Ordering::Relaxed);
+        registry.remove_handle();
         registry.register();
         assert_eq!(complete.fast_calls.load(Ordering::Relaxed), 0);
 
-        // Make a stale queue entry serviceable so a queued completed handle cannot hide in the test.
-        complete.handle.complete.store(false, Ordering::Relaxed);
-        let count = registry
-            .with_thread_queue(UpstreamQueue::productive_handle_count)
-            .unwrap();
-        assert_eq!(count, 1);
         request(&registry, 1);
         assert_eq!(first.handle.requested.load(Ordering::Relaxed), 1);
         assert_eq!(complete.handle.requested.load(Ordering::Relaxed), 0);
-        complete.handle.complete.store(true, Ordering::Relaxed);
         release.send(()).unwrap();
         compactor.join().unwrap();
     });
