@@ -12,6 +12,7 @@ use std::fmt;
 use std::panic::panic_any;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Once, mpsc};
+use std::thread;
 use std::time::Duration;
 
 struct FormattingLogger;
@@ -197,15 +198,9 @@ fn an_invalid_worker_name_returns_a_closed_pool_when_logging_panics() {
     REPORTS.set(0);
     let pool = TaskPool::new("invalid\0name", 1);
 
-    let calls = Arc::new(AtomicUsize::new(0));
-    let task_calls = calls.clone();
-    let Err(task) = pool.execute(move || {
-        task_calls.fetch_add(1, Ordering::Relaxed);
-    }) else {
-        panic!("pool with an invalid worker name accepted a task");
-    };
-    assert_eq!(calls.load(Ordering::Relaxed), 0);
-    task();
-    assert_eq!(calls.load(Ordering::Relaxed), 1);
+    let caller = thread::current().id();
+    let (ran, callback_thread) = mpsc::channel();
+    pool.execute_or_run(move || ran.send(thread::current().id()).unwrap());
+    assert_eq!(callback_thread.try_recv(), Ok(caller));
     assert_eq!(REPORTS.get(), 1);
 }
