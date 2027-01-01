@@ -1,7 +1,7 @@
 // verus: proven
 //! The downstream slot moves its inline payload permission from empty to published.
 
-use super::edge_flag::{EdgeFlag, Notification};
+use super::edge_flag::{EdgeFlag, FlagSample, Notification};
 use core::marker::PhantomData;
 use core::sync::atomic::Ordering;
 use euhedral_weak_memory::atomic_weak::full_fence::*;
@@ -32,7 +32,9 @@ mod publication;
 pub(crate) use order::paired_notification;
 #[cfg(verus_keep_ghost)]
 use publication::Seal;
-use publication::Stamp;
+pub(crate) use publication::Stamp;
+#[cfg(verus_keep_ghost)]
+pub(crate) use publication::agree as agree_publication;
 
 verus! {
 
@@ -58,9 +60,9 @@ pub(crate) type AttachTrace = (Event, Event);
 pub(crate) type CloseTrace = (Event, Event, Event);
 type AttachNotification<T> = (Result<(), T>, Ghost<Option<(AttachTrace, bool)>>, Notification, Tracked<Option<Stamp<T>>>);
 type RecordedRead<'a, T> = (Option<&'a T>, Ghost<Event>, Tracked<IsThread>, Ghost<Option<(StoreData, T)>>, Tracked<Option<Stamp<T>>>);
-type AcquiredTarget<'a, T> = (Option<&'a T>, Ghost<Option<(StoreData, T)>>);
-type LiveTarget<'a, T> = (Option<&'a T>, Ghost<LoadData>, Ghost<Option<(StoreData, T)>>, Ghost<Option<Event>>);
-type Handoff<'a, T> = (Ghost<Option<&'a T>>, Ghost<LoadData>, Ghost<Option<(StoreData, T)>>, Ghost<Option<Event>>);
+type AcquiredTarget<'a, T> = (Option<&'a T>, Ghost<Option<(StoreData, T)>>, Tracked<Option<Stamp<T>>>);
+type LiveTarget<'a, T> = (Option<&'a T>, Tracked<FlagSample>, Ghost<Option<(StoreData, T)>>, Ghost<Option<Event>>, Tracked<Option<Stamp<T>>>);
+type Handoff<'a, T> = (Ghost<Option<&'a T>>, Tracked<FlagSample>, Ghost<Option<(StoreData, T)>>, Ghost<Option<Event>>, Tracked<Option<Stamp<T>>>);
 type Attachment<'a, T> = (Result<Option<&'a T>, T>, Ghost<Option<AttachTrace>>, Tracked<Option<Stamp<T>>>);
 type Closing<'a, T> = (bool, Option<&'a T>, Ghost<Option<CloseTrace>>, Tracked<Option<Stamp<T>>>);
 type CloseNotification<T> = (bool, Ghost<Option<(CloseTrace, bool)>>, Notification, Tracked<Option<Stamp<T>>>);
@@ -355,23 +357,31 @@ impl<T> EdgeSlot<T> {
         (value, event, thread, Ghost(acquired), stamp)
     }
 
+    pub(crate) open spec fn stamp_matches(&self, stamp: Option<Stamp<T>>, receipt: Option<(StoreData, T)>) -> bool {
+        &&& stamp.is_some() == receipt.is_some()
+        &&& stamp matches Some(published) ==> published.loc() == self.publication()
+            && published.value() == Seal::Published(receipt.unwrap().0, receipt.unwrap().1)
+    }
+
     #[inline]
     pub(crate) fn get(&self) -> (out: AcquiredTarget<'_, T>)
         ensures out.0.is_some() == out.1@.is_some(),
+            self.stamp_matches(out.2@, out.1@),
             out.1@ matches Some((write, payload)) ==> *out.0.unwrap() == payload
                 && write.order == Ordering::SeqCst,
     {
         let mut local = LocalOrder::begin();
         let tracked mut view = ViewSeen::new();
-        let (value, _, _, receipt, _) = self.get_recorded(&mut local, Tracked(&mut view));
-        (value, receipt)
+        let (value, _, _, receipt, stamp) = self.get_recorded(&mut local, Tracked(&mut view));
+        (value, receipt, stamp)
     }
 
-    pub(crate) open spec fn live_read(&self, closed: &EdgeFlag, sample: LoadData,
+    pub(crate) open spec fn live_read(&self, closed: &EdgeFlag, sample: FlagSample,
         read: Option<Event>, publication: Option<(StoreData, T)>) -> bool
     {
-        &&& sample.order == Ordering::Relaxed
-        &&& read.is_some() == (sample.timestamp == closed.initial())
+        &&& sample.location() == closed.location()
+        &&& sample.load().order == Ordering::Relaxed
+        &&& read.is_some() == (sample.load().timestamp == closed.initial())
         &&& read matches Some(event) ==> event.occurred()
             && (event.kind() matches EventKind::Load { location, source }
                 && location == self.location() && (publication.is_some() == (source > self.installing_stamp()))
@@ -383,19 +393,20 @@ impl<T> EdgeSlot<T> {
     pub(crate) fn live(&self, closed: &EdgeFlag)
         -> (out: LiveTarget<'_, T>)
         ensures self.live_read(closed, out.1@, out.3@, out.2@),
+            self.stamp_matches(out.4@, out.2@),
             out.0.is_some() == out.2@.is_some(),
             out.2@ matches Some((write, payload)) ==> *out.0.unwrap() == payload
                 && write.order == Ordering::SeqCst,
     {
         let (stopped, sample) = closed.sample(Ordering::Relaxed);
         if stopped {
-            return (None, sample, Ghost(None), Ghost(None));
+            return (None, sample, Ghost(None), Ghost(None), Tracked(None));
         }
         let mut local = LocalOrder::begin();
         let tracked mut view = ViewSeen::new();
-        let (value, Ghost(read), _, receipt, _) =
+        let (value, Ghost(read), _, receipt, stamp) =
             self.get_recorded(&mut local, Tracked(&mut view));
-        (value, sample, receipt, Ghost(Some(read)))
+        (value, sample, receipt, Ghost(Some(read)), stamp)
     }
 
     #[inline(always)]
@@ -403,16 +414,17 @@ impl<T> EdgeSlot<T> {
         -> (out: Handoff<'_, T>)
         requires forall|target: &T| #[trigger] dispatch.requires((target, frame)),
         ensures self.live_read(closed, out.1@, out.3@, out.2@),
+            self.stamp_matches(out.4@, out.2@),
             out.0@.is_some() == out.2@.is_some(),
-            out.2@ matches Some((write, payload)) ==> out.1@.timestamp == closed.initial()
+            out.2@ matches Some((write, payload)) ==> out.1@.load().timestamp == closed.initial()
                 && write.order == Ordering::SeqCst && *out.0@.unwrap() == payload
                 && dispatch.ensures((out.0@.unwrap(), frame), ()),
     {
-        let (target, sample, receipt, read) = self.live(closed);
+        let (target, sample, receipt, read, stamp) = self.live(closed);
         if let Some(target) = target {
             dispatch(target, frame);
         }
-        (Ghost(target), sample, receipt, read)
+        (Ghost(target), sample, receipt, read, stamp)
     }
 
     pub(crate) open spec fn attach_trace(&self, closed: &EdgeFlag, trace: AttachTrace, observed: bool) -> bool {

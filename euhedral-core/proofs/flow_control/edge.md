@@ -57,7 +57,7 @@ callers of its notification flag. Every attempted notification identifies
 the first winning transition, including an attempt that lost. Callback
 completion assumes that the winning callback returns normally.
 
-The in-view handoff carries the relaxed closure sample, the acquired
-publication, and the original frame into dispatch. The public
+The in-view handoff carries an opaque relaxed sample from its closure flag, the acquired
+publication stamp, and the original frame into dispatch. The public
 `push_downstream` traversal remains native and uses the verified live
 lookup at each edge.
