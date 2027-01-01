@@ -72,6 +72,8 @@ mod header_flags;
 mod header_proof;
 #[path = "../frames/base/header_values.rs"]
 pub(crate) mod header_values;
+#[path = "../flow_control/hot_source/word.rs"]
+mod hot_source_word;
 #[path = "../ingest/verus/array.rs"]
 mod ingest_array;
 #[path = "../ingest/verus/dead_letter.rs"]

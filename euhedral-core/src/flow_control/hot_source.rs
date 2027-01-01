@@ -29,11 +29,16 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicPtr, Ordering};
 use std::thread;
 
+#[path = "hot_source/word.rs"]
+mod word;
+
+use word::{Refusal, State};
+
 type BeforeEach = Box<dyn Fn(&FrameBox) + Send + Sync>;
 type AfterEach = Box<dyn Fn() + Send + Sync>;
 
 /// The `downstream` word of a completed source. Never the address of a link: no allocation sits at address 8.
-const COMPLETE: *mut Link = ptr::without_provenance_mut(8);
+const COMPLETE: *mut Link = ptr::without_provenance_mut(word::COMPLETE_ADDRESS);
 
 /// The receiver the source installed. Its allocation lives until the source drops.
 struct Link {
@@ -51,9 +56,9 @@ const _: () = {
 /// # Safety
 /// `word` was read from a source's `downstream`, which the caller still borrows.
 unsafe fn link_in<'a>(word: *mut Link) -> Option<&'a Link> {
-    if word.is_null() || word == COMPLETE {
+    let State::Attached(word) = word::classify(word) else {
         return None;
-    }
+    };
     // SAFETY: every other value of the word is a link that was published by a compare-and-set, and a published link
     // is freed only when the source drops.
     Some(unsafe { &*word })
@@ -217,29 +222,19 @@ impl LatticeSource for LatticeHotSource {
         let link = Box::into_raw(Box::new(Link {
             receiver: FastReceiver::from_receiver(downstream.clone()),
         }));
-        let mut observed = self.downstream.load(Ordering::Acquire);
-        loop {
-            let refusal = if observed == COMPLETE {
-                Failure::from(SourceComplete)
-            } else if !observed.is_null() {
-                Failure::from(AlreadyAttached)
-            } else {
-                match self.downstream.compare_exchange(
-                    observed,
-                    link,
-                    Ordering::SeqCst,
-                    Ordering::SeqCst,
-                ) {
-                    Ok(_) => break,
-                    Err(current) => {
-                        observed = current;
-                        continue;
-                    }
-                }
+        let observed = self.downstream.load(Ordering::Acquire);
+        let installed = word::attach(observed, |empty| {
+            self.downstream
+                .compare_exchange(empty, link, Ordering::SeqCst, Ordering::SeqCst)
+        });
+        if let Err(refusal) = installed {
+            let failure = match refusal {
+                Refusal::Complete => Failure::from(SourceComplete),
+                Refusal::AlreadyAttached => Failure::from(AlreadyAttached),
             };
             // SAFETY: the link was made above and no compare-and-set installed it.
             drop(unsafe { Box::from_raw(link) });
-            downstream.on_error(refusal);
+            downstream.on_error(failure);
             return;
         }
         downstream.add_upstream(self);
@@ -263,18 +258,20 @@ impl LatticeSource for LatticeHotSource {
     /// registration can run the stored callback after this call returns.
     fn complete(&self) {
         let word = self.downstream.swap(COMPLETE, Ordering::SeqCst);
-        // SAFETY: `&self` borrows the source.
-        if let Some(removed) = unsafe { link_in(word) } {
-            // The swap made this call the link's remover.
-            let receiver = removed.receiver.clone();
-            self.retire(word);
-            contain_completion_panic(|| receiver.on_complete());
-        }
-        if word != COMPLETE {
-            contain_completion_panic(|| {
-                self.hook.fire();
-            });
-        }
+        word::finish(
+            word,
+            |link| {
+                // SAFETY: the swap made this call the link's remover and `&self` keeps the allocation live.
+                let receiver = unsafe { &*link }.receiver.clone();
+                self.retire(link);
+                contain_completion_panic(|| receiver.on_complete());
+            },
+            || {
+                contain_completion_panic(|| {
+                    self.hook.fire();
+                });
+            },
+        );
     }
 
     fn is_complete(&self) -> bool {
