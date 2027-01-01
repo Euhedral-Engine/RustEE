@@ -54,6 +54,13 @@ impl Cancellation {
         key.0.get_timestamp(view).is_some() && key.0.get_timestamp(view).unwrap() >= key.1
     }
 
+    pub(super) proof fn known_later(&self, before: ThreadView, after: ThreadView)
+        requires self.known(before), after.contains(before),
+        ensures self.known(after),
+    {
+        self.inv@.constant().0.get_timestamp_monotonic(after, before);
+    }
+
     pub(super) closed spec fn enabled(&self, view: ThreadView) -> bool {
         let key = self.inv@.constant();
         key.0.get_timestamp(view).is_some() && key.0.get_timestamp(view).unwrap() > key.1
@@ -92,6 +99,7 @@ impl Cancellation {
         -> (out: Publication)
         requires self.known(old(view)@),
         ensures
+            final(view)@.contains(old(view)@),
             self.published(out.0@.0, out.0@.1),
             out.1.0, self.observed(out.1.1@.0, out.1.1@.1, true),
             sequenced_before(out.0@.0, out.1.1@.0),
@@ -133,6 +141,7 @@ impl Cancellation {
     pub(super) fn recheck(&self, order: &mut LocalOrder, Tracked(view): Tracked<&mut ViewSeen>)
         -> (out: Observation)
         ensures
+            final(view)@.contains(old(view)@),
             records(*old(order), *final(order), out.2@, out.1@.0),
             self.observed(out.1@.0, out.1@.1, out.0),
             self.enabled(old(view)@) ==> out.0,

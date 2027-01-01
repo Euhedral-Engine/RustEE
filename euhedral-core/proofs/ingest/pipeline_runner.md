@@ -11,6 +11,9 @@ Two bounded ghost resources account for capacity and active chains. Entry
 trades one unit of capacity for one completion right. A refusal keeps the
 capacity. Finishing consumes the right, restores capacity and requests
 completion exactly when the prior word was closed with one entry left.
+The completion receipt records the consumed credit. These units are
+fungible within a gate. The prepared root and the slot's unique
+publication grant identify a submission.
 Graceful close also requests completion when it observes zero entries.
 Repeated close can reach completion again. Callback registration and
 once-only notification belong to the downstream lifecycle.
@@ -66,18 +69,39 @@ The default, seeded and directed paths delegate to the corresponding
 [queue operation](queue.md). If the queue closes after admission, the
 runner drops the returned root and still reports successful admission.
 
-The [composition client](../../tests/unit/ingest/pipeline_runner/submission.rs)
-uses a compact pointer root and a two-partition queue. For any of the three
-destinations it checks the selected partition and the exact frame in a
-successful publication receipt. Closing the queue before the offer supplies
-a close receipt that forces refusal and preserves the dispatch history.
-A refusal returns the same frame, balances the queue entry and leaves
-the chain's completion right available. The
-client uses that right and the slot grant to model the frame's cancellation
-callback. For either a new or an exclusively reset slot, the sole reader
-with the publication view observes the set state and takes that cancellation.
-The queue and submission contracts separately quantify over the general
-partition count and the native frame preparation and disposal callbacks.
+The [submission client](../../tests/unit/ingest/pipeline_runner/submission.rs)
+checks counted offers and close before publication with a fresh or
+exclusively reset slot. The [chain proof](../../src/ingest/pipeline_runner/verus/chain.rs)
+links an admitted input to its prepared root, original slot and switch,
+the counted offer and the completion credit. A visible close forces
+refusal, leaves the queue history unchanged and balances the entry.
+Disposal reports cancellation directly. A run without a slot also
+reaches completion on disposal. A closed admission returns the input
+and retains its free unit.
+
+## Frame handoff and disposition
+
+For an accepted offer, the consumer must see that publication at the
+selected partition's FIFO head. The checked poll returns the prepared
+root. The frame handoff keeps the same owner and uses the runner switch
+for the Acquire sample. A dead frame is abandoned. A live frame follows
+the stage's cancellation and filter flags. Otherwise it succeeds on the
+last stage or advances one stage with the same owner.
+
+The advance proof stops at the next handoff. For a terminal step,
+retirement passes the result and original handles through recycling.
+The report publishes that result to the original slot and invokes
+completion. The sole reader's view includes the admission, offer, poll
+and frame sample. Its take returns the reported outcome. Completion
+returns a unit of capacity to the same admission word.
+
+The cancellation proof matches the runner's SeqCst store of true to
+the frame's Acquire sample on the same switch history. Reading that
+write imports its writer view. A reader that already covers the write
+cannot read an older value. This requires later writes to keep the
+switch set. A concurrent reader may still see an older live state.
+The close callback closes the source count and resets demand. The
+cancellation-ready flag has a separate history and local event order.
 
 ## Outcome ownership
 
@@ -110,6 +134,10 @@ The callback retains the shared owner so that a pull releasing the queue after
 cancellation can still upgrade the weak owner and discard the remaining chains.
 The source itself keeps only a weak owner. As before, callers must complete
 the runner before dropping it because queued frames retain their sink.
-Pool recycling, weak upgrades, destructor
-and panic behavior, kill-switch observation and
-eventual execution or disposal remain outside these proofs.
+
+The chain proof matches the shared operations' return receipts. Native
+callbacks must preserve the prepared root, keep its switch and slot,
+supply the stage flags and outcome mapping, and report abandonment on
+disposal. Handoffs require matching histories, permissions and thread
+views. Callback internals, pool reuse, unwinding, cross-callback SC
+order and eventual delivery or disposal are outside these guarantees.

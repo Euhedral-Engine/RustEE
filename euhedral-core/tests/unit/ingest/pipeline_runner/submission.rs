@@ -26,6 +26,7 @@ fn submitted_root_keeps_its_slot<T: CompactPointer, O>(
     reuse: bool,
 ) {
     let (gate, _available) = Admission::new();
+    proof_decl! { let tracked mut entry_view = ViewSeen::new(); }
     proof_decl! { let tracked (space, _) = gate.split_capacity(_available.get(), (CLOSED - 1) as nat); }
     let (mut slot, fresh) = {
         proof_with! { Ghost(true) }
@@ -48,6 +49,7 @@ fn submitted_root_keeps_its_slot<T: CompactPointer, O>(
         slot,
         prepare,
         verus_exec_expr! { Tracked(space) },
+        verus_exec_expr! { Tracked(&mut entry_view) },
     );
     if accepted.is_err() {
         proof! { assert(accepted == Err(frame)); }
@@ -89,7 +91,7 @@ fn submitted_root_keeps_its_slot<T: CompactPointer, O>(
         let tracked (mut offers, _) = histories;
         let tracked (mut writers, mut heads, initial) = queue.start_live_mp(0, births);
         writers.bind_producers(queue.configured(), producer.producer_partitions(), initial@);
-        let tracked mut view = close_view.join(initial);
+        let tracked mut view = close_view.join(initial).join(entry_view);
         writers.ready_later(producer.producer_partitions(), initial@, view@);
         let tracked prior = if close_before_offer { Some(witness.tracked_borrow()) } else { None };
         let ghost before = offers.events();
@@ -147,10 +149,10 @@ fn submitted_root_keeps_its_slot<T: CompactPointer, O>(
         }
         proof_decl! { let tracked published; }
         {
-            proof_with! { _grant => Tracked(published) }
+            proof_with! { _grant, Tracked(view) => Tracked(published) }
             reporter.publish(cancelled);
         }
-        let (_, _space, _) = gate.finish(_entry);
+        let (_, _space, _) = gate.finish(_entry, verus_exec_expr! { Tracked(&mut view) });
         proof_decl! { let tracked (identity, reader) = published.tracked_unwrap(); }
         let (visible, _) = {
             proof_with! { Tracked(Some(reader.tracked_borrow())) }
@@ -185,9 +187,10 @@ fn cancellation_attempts_discard_after_a_close_error() {
     let close = verus_exec_expr! { || -> (out: Result<(), u8>) ensures out == Err(1u8) { Err(1) } };
     let discard =
         verus_exec_expr! { || -> (out: Result<(), u8>) ensures out == Err(2u8) { Err(2) } };
+    let (switch, _, _, _) = euhedral_weak_memory::atomic_weak::PAtomicWeakBool::new(false);
     let (closed, cancelled, _) = {
         proof_with! { Tracked(space), Tracked(&mut view) => (Tracked(returned), _, Ghost(published), Ghost(observed)) }
-        gate.cancel(|| {}, close, &ready, discard)
+        gate.cancel(&switch, |_, _, _| {}, close, &ready, discard)
     };
     proof! {
         assert(closed == Err(1u8));
@@ -207,7 +210,7 @@ fn competing_readers_take_the_published_outcome_at_most_once<T>(value: T) {
     };
     proof_decl! { let tracked published; }
     {
-        proof_with! { grant => Tracked(published) }
+        proof_with! { grant, Tracked(ViewSeen::new()) => Tracked(published) }
         slot.publish(value);
     }
     let (a, first) = {
