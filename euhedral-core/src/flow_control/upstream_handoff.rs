@@ -402,10 +402,6 @@ pub(super) fn finish_dequeued<H>(
     )
 }
 
-#[cfg(test)]
-#[path = "../../tests/unit/flow_control/upstream_handoff.rs"]
-mod tests;
-
 #[inline]
 #[verus_verify]
 #[verus_spec(
@@ -829,3 +825,7 @@ pub(super) fn dispatch_selected<H, State>(
         }
     }
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/flow_control/upstream_handoff.rs"]
+mod tests;

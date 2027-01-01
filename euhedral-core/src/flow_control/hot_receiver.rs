@@ -36,21 +36,16 @@ fn split_response<T>(response: Response<T>) -> (split: Result<Response<T>, T>)
     }
 }
 
-#[verifier::prophetic]
-spec fn retry_path<T>(frame: T, hook: impl Fn(T) -> Response<T>, trace: Seq<T>) -> bool {
-    &&& trace.len() > 0
-    &&& trace[0] == frame
-    &&& forall|i: int| 0 <= i < trace.len() - 1 ==>
-        #[trigger] hook.ensures((trace[i],), Response::Retry(trace[i + 1]))
-}
-
 #[inline]
 fn offer<T>(frame: T, hook: impl Fn(T) -> Response<T>)
     -> ((terminal, trace): (Response<T>, Ghost<Seq<T>>))
     requires forall|pending: T| #[trigger] hook.requires((pending,)),
     ensures
         !(terminal is Retry),
-        retry_path(frame, hook, trace@),
+        trace@.len() > 0,
+        trace@[0] == frame,
+        forall|i: int| 0 <= i < trace@.len() - 1 ==>
+            #[trigger] hook.ensures((trace@[i],), Response::Retry(trace@[i + 1])),
         hook.ensures((trace@.last(),), terminal),
 {
     let attempt = |pending: T| -> (split: Result<Response<T>, T>)
@@ -82,7 +77,10 @@ fn push_with<T>(
         forall|pending: T| #[trigger] hook.requires((pending,)),
         forall|refused: T| #[trigger] terminate.requires((refused,)),
     ensures exists|trace: Seq<T>, response: Response<T>|
-        retry_path(frame, hook, trace)
+        trace.len() > 0
+        && trace[0] == frame
+        && (forall|i: int| 0 <= i < trace.len() - 1 ==>
+            #[trigger] hook.ensures((trace[i],), Response::Retry(trace[i + 1])))
         && #[trigger] hook.ensures((trace.last(),), response)
         && !(response is Retry)
         && (response matches Response::Terminate(refused) ==> terminate.ensures((refused,), ())),

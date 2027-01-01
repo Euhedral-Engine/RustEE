@@ -3,7 +3,8 @@
 
 use euhedral_weak_memory::atomic_weak::StoreData;
 use vstd::prelude::*;
-use vstd::resource::algebra::{Resource, ResourceAlgebra};
+use vstd::resource::algebra::Resource;
+use vstd::resource::algebra::ResourceAlgebra;
 
 verus! {
 

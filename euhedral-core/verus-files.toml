@@ -2,6 +2,7 @@
 # the workspace trust check. Set VERUS_FILES_UPDATE=1 when running it to rewrite this file.
 # A proven file is checked by Verus; a trusted file is reviewed by hand, pinned here by its SHA-256.
 proven = [
+    "src/flow_control/claim.rs",
     "src/flow_control/edge_flag.rs",
     "src/flow_control/edge_slot.rs",
     "src/flow_control/handoff.rs",
@@ -12,9 +13,13 @@ proven = [
     "src/flow_control/mod.rs",
     "src/flow_control/registry_owner.rs",
     "src/flow_control/registry_workers.rs",
+    "src/flow_control/upstream_handoff.rs",
     "src/flow_control/upstream_schedule.rs",
     "src/flow_control/vertex/operations.rs",
     "src/flow_control/verus/edge_order.rs",
+    "src/flow_control/verus/edge_publication.rs",
+    "src/flow_control/verus/handoff_setup.rs",
+    "src/flow_control/verus/registry_broadcast.rs",
     "src/flow_control/verus/source_history.rs",
     "src/flow_control/view_storage.rs",
     "src/flow_control/wake.rs",
@@ -107,4 +112,4 @@ proven = [
 "src/utils/verus/calibration.rs" = "eb526071d13d395f68099a8f7c26e63c4d846348a6e78a38a8b313f74079cdc8"
 "src/utils/verus/clock.rs" = "188ffdf4572edd5e89e30007876bb7309b3a233821f544004cc008c099d04843"
 "src/utils/verus/spin_wait.rs" = "89fd9a56fa872397c977756dc7688bb6078fc7a614ac9e62f16aafb625255d8a"
-"src/verus/mod.rs" = "c3af0df90c1c58a9127aadc7aa0d135379682482bd752119259f8b3a47cfa65a"
+"src/verus/mod.rs" = "7c8d5107136972d3898331b9abcef334ffc5f8cbd89c2df9ffc423b7d57ea26f"

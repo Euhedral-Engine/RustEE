@@ -260,6 +260,7 @@ pub(super) fn proven_problems(
                     super::frames::allows_batch_annotation(path, tokens, start, attribute)
                         || allows_utility_wait(path, tokens, start)
                         || super::flow_control::allows_identity_retry(path, tokens, start)
+                        || super::flow_control::allows_service_retry(path, tokens, start)
                 });
             let prophetic = attribute == "prophetic"
                 && at.checked_sub(2).is_some_and(|start| {
@@ -352,6 +353,7 @@ pub(super) fn proven_problems(
                         || allows_consumer_clear_attribute(path, tokens, start)
                         || allows_pool_loop_invariant(path, tokens, start)
                         || allows_task_pool_start_invariant(path, tokens, start)
+                        || super::flow_control::allows_flow_loop_invariant(path, tokens, start)
                         || mp_reserve_retry_attribute(path, tokens, start)
                         || mp_reserve_loop_invariant(path, tokens, start)
                         || queue_allocation_loop_start(path, tokens, start).is_some()
@@ -381,6 +383,7 @@ pub(super) fn proven_problems(
                         || allows_consumer_clear_attribute(path, tokens, start)
                         || allows_pool_loop_invariant(path, tokens, start)
                         || allows_task_pool_start_invariant(path, tokens, start)
+                        || super::flow_control::allows_flow_loop_invariant(path, tokens, start)
                         || mp_reserve_retry_attribute(path, tokens, start)
                         || mp_reserve_loop_invariant(path, tokens, start)
                         || queue_allocation_loop_start(path, tokens, start).is_some()
@@ -479,6 +482,14 @@ pub(super) fn proven_problems(
                     "vstd::resource::algebra::Resource"
                         | "vstd::resource::algebra::ResourceAlgebra"
                         | "vstd::resource::frac::FractionRA"
+                ) | (
+                    "euhedral-core/src/flow_control/identity.rs",
+                    "vstd::resource::algebra::Resource"
+                        | "vstd::resource::algebra::ResourceAlgebra"
+                ) | (
+                    "euhedral-core/src/flow_control/verus/edge_publication.rs",
+                    "vstd::resource::algebra::Resource"
+                        | "vstd::resource::algebra::ResourceAlgebra"
                 ) | (
                     "euhedral-core/src/flow_control/edge_slot.rs",
                     "vstd::cell::pcell_maybe_uninit::PCell"
@@ -5866,7 +5877,7 @@ fn ghost_only_problems(
     }
     for at in 0..tokens.len() {
         if !is_keep_ghost_attribute(tokens, at)
-            || super::flow_control::allows_queue_start_alias(path, tokens, at)
+            || super::flow_control::allows_upstream_custody(path, tokens, at)
         {
             continue;
         }

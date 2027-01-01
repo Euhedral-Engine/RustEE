@@ -40,7 +40,7 @@ const NATIVE_BINDINGS: &[(&str, &[&str])] = &[
         &[
             "use super::edge_flag::EdgeFlag;",
             "use super::edge_slot::EdgeSlot;",
-            "let (outcome, _, _) = self.downstream.attach_and_notify(
+            "let (outcome, _, _, _) = self.downstream.attach_and_notify(
             &self.closed, &self.told, Downstream::Receiver(receiver),
             Downstream::receiver, LatticeReceiver::on_complete,
         );",
@@ -69,11 +69,18 @@ const NATIVE_BINDINGS: &[(&str, &[&str])] = &[
     (
         "euhedral-core/src/flow_control/registry.rs",
         &[
-            "let (producer, consumer) = new_queue(HANDLE_QUEUE_CHUNK, pooled_chunks);",
+            "let (producer, handoff) = UpstreamHandoff::new(HANDLE_QUEUE_CHUNK, pooled_chunks);",
+            "while !drain_step(
+                &self.wake_handles.threads, &self.wake_handles.pending,
+                || self.wake_epoch.load(Ordering::SeqCst),
+                |threads| {
+                    for worker in threads.iter() {
+                        if worker.id() != current { worker.unpark(); }
+                    }
+                },
+            ) {}",
             "append_worker(&mut state.workers, worker);",
-            "let updated = install_snapshot(&self.wake_handles.pending, &mut state.threads);",
-            "if serve_epoch(&mut state.served_epoch, epoch, updated) {",
-            "publish_registered(&state.workers, index, Entry::new(handle.clone()));",
+            "publish_all_registered(&state.workers, || Entry::new(handle.clone()));",
             "if withdraw_worker(&mut state.workers, queue_id).is_none() {",
         ],
     ),
@@ -101,22 +108,45 @@ const NATIVE_QUEUE_CALLS: &[(&str, &str)] = &[
     (
         "reclassify",
         "self.nonproductive_count =
-        reclassified_count(self.nonproductive_count, entry.productive, productive);
-        entry.productive = productive;",
-    ),
-    (
-        "hold_for_request",
-        "if let Some(previous) = hold_for_request(
-        &mut self.pending_request, &mut self.pending_stopped, entry, stopped,
-    ) { self.buffer_for_requeue(previous); }",
+        reclassified_count(self.nonproductive_count, entry.productive(), productive);
+        entry.set_productive(productive);",
     ),
     (
         "flush_shuffle",
-        "while self.shuffle.len() > 1 {
-        self.seed = hasher_api::mix(self.seed.wrapping_add(1));
-        let entry = take_shuffled(&mut self.shuffle, self.seed);
-        self.offer(entry);
-    }",
+        "flush_dequeued(
+            &mut self.handles, &mut self.shuffle, &mut self.seed, hasher_api::mix,
+        );",
+    ),
+    (
+        "service_cycle",
+        r#"let selection = select_for_service(
+            &mut self.handles,
+            &mut self.pending_request,
+            &mut self.shuffle,
+            &mut self.seed,
+            self.shuffle_window,
+            pull.is_some(),
+            hasher_api::mix,
+            FastHandle::is_complete,
+            FastHandle::try_acquire,
+        );
+        let (_, outcome) = dispatch_selected(
+            self,
+            selection,
+            |queue, entry| {
+                queue.observe_removal(&entry);
+                queue
+            },
+            |queue, acquired, request| {
+                let pulled = Acquired::new(queue, acquired).service(pull.as_mut(), request);
+                (queue, pulled)
+            },
+            attempts,
+            failed,
+            bucket,
+            limit,
+        );
+        outcome"#,
     ),
     (
         "pull_buckets",
@@ -127,7 +157,7 @@ const NATIVE_QUEUE_CALLS: &[(&str, &str)] = &[
     ),
     (
         "scale_acquire_contention",
-        "upstream_schedule::scale_acquire_contention(
+        "super::upstream_schedule::scale_acquire_contention(
         failed, attempts, ACQUIRE_CONTENTION_SCALE)",
     ),
 ];
@@ -220,8 +250,15 @@ pub(super) fn allows_leaf_mount(path: &str, body: &[Token], at: usize) -> bool {
             r#"#[path = "edge_slot/borrow.rs"] mod borrow;"#,
             r#"#[path = "edge_slot/teardown.rs"] mod teardown;"#,
             r#"#[path = "verus/edge_order.rs"] mod order;"#,
+            r#"#[path = "verus/edge_publication.rs"] mod publication;"#,
         ],
         MODULE => &[r#"#[path = "vertex/operations.rs"] mod vertex_operations;"#],
+        "euhedral-core/src/flow_control/handoff.rs" => {
+            &[r#"#[path = "verus/handoff_setup.rs"] mod handoff_setup;"#]
+        }
+        "euhedral-core/src/flow_control/registry_workers.rs" => {
+            &[r#"#[path = "verus/registry_broadcast.rs"] mod broadcast;"#]
+        }
         _ => return false,
     };
     mounts
@@ -234,8 +271,8 @@ pub(super) fn allows_identity_retry(path: &str, body: &[Token], start: usize) ->
         && unique_item_start(
             body,
             &tokens(
-                "#[verifier::exec_allows_no_decreases_clause] pub(super) fn try_allocate(&self)
-                -> (identity: Option<u64>)",
+                "#[verifier::exec_allows_no_decreases_clause] pub(super) fn try_allocate_with_receipt(&self)
+                -> (outcome: (Option<u64>, Tracked<Option<AllocationReceipt>>))",
             ),
         ) == Some(start)
 }
@@ -269,17 +306,109 @@ pub(super) fn allows_initialized_slot(path: &str, body: &[Token], at: usize) -> 
     })
 }
 
-pub(super) fn allows_queue_start_alias(path: &str, body: &[Token], at: usize) -> bool {
-    path == "euhedral-core/src/flow_control/handoff.rs"
+pub(super) fn allows_flow_loop_invariant(path: &str, body: &[Token], start: usize) -> bool {
+    let (method, expected) = match path {
+        "euhedral-core/src/flow_control/upstream_handoff.rs" => (
+            "flush_dequeued",
+            r#"#[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant
+            queue.linked(),
+            queue.session() == old(queue).session(),
+            entries@.len() <= old(entries)@.len(),
+            queue.budget() >= 2 * entries@.len(),
+            queue.budget() + 2 * trace.len() == old(queue).budget(),
+            trace.len() + entries@.len() == old(entries)@.len(),
+            offers.len() == trace.len(),
+            forall|i: int| 0 <= i < trace.len() ==>
+                #[trigger] queue.session().published_offer(&offers[i], trace[i].payload()),
+            entries@.to_multiset().add(trace.to_multiset()) =~= old(entries)@.to_multiset(),
+            forall|hash: u64| #[trigger] mix.requires((hash,)),
+            forall|i: int| 0 <= i < entries@.len()
+                ==> #[trigger] entries@[i].from_session(&queue.session()),
+        decreases entries@.len()
+    ))]
+    while entries.len() > 1 {"#,
+        ),
+        "euhedral-core/src/flow_control/registry_workers.rs" => (
+            "publish_all_registered",
+            r#"#[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant
+            index <= workers@.len(),
+            make_entry.requires(()),
+            forall|i: int| initial.contains_key(i) <==> 0 <= i < workers@.len(),
+            forall|i: int| 0 <= i < workers@.len() ==> #[trigger] can_publish(&workers@[i].producer, initial[i])
+                && initial[i].1.remaining() >= 2,
+            forall|i: int| access.contains_key(i) <==> 0 <= i < workers@.len(),
+            forall|i: int| receipts.contains_key(i) <==> 0 <= i < index,
+            forall|i: int| index <= i < workers@.len() ==> #[trigger] access[i] == initial[i],
+            forall|i: int| 0 <= i < index ==> {
+                &&& #[trigger] can_publish(&workers@[i].producer, access[i])
+                &&& access[i].0 == initial[i].0
+                &&& access[i].2 == initial[i].2
+                &&& access[i].1.remaining() == initial[i].1.remaining() - 2
+                &&& access[i].3@.contains(initial[i].3@)
+                &&& receipts[i].1.accepted()
+                &&& access[i].0.published_offer(&receipts[i].1, receipts[i].0@)
+                &&& make_entry.ensures((), receipts[i].0@)
+            },
+        decreases workers@.len() - index,
+    ))]
+    while index < workers.len() {"#,
+        ),
+        _ => return false,
+    };
+    unique_item_start(body, &tokens(expected)) == Some(start)
+        && super::rules::method_body(body, method)
+            .is_some_and(|method| method.iter().any(|token| std::ptr::eq(token, &body[start])))
+}
+
+pub(super) fn allows_service_retry(path: &str, body: &[Token], start: usize) -> bool {
+    path == SCHEDULE
         && unique_item_start(
             body,
             &tokens(
-                "#[cfg(verus_keep_ghost)] type QueueStart<T> = (
-                MpLiveSession<T, TaggedSlot<T>>, MpCycleBudget, MpCycleObserver,
-                MpConsumerHead<T, TaggedSlot<T>>, ViewSeen, ViewSeen,
-            );",
+                "#[verifier::exec_allows_no_decreases_clause]
+            pub(super) fn run_service<State>(
+                mut state: State, demand: u64,
+                handle_count: impl Fn(&State) -> u64,
+                step: impl Fn(State, u64) -> (State, ServiceCycle),
+            ) -> (result: (State, u64))",
             ),
-        ) == Some(at)
+        ) == Some(start)
+}
+
+pub(super) fn allows_upstream_custody(path: &str, body: &[Token], at: usize) -> bool {
+    if path != "euhedral-core/src/flow_control/upstream_handoff.rs" {
+        return false;
+    }
+    [
+        "pub(super) struct Dequeued<H> {
+            entry: QueueEntry<H>,
+            #[cfg(verus_keep_ghost)]
+            receipt: Tracked<MpDequeue<QueueEntry<H>, TaggedSlot<QueueEntry<H>>>>,
+        }",
+        r#"pub(super) struct UpstreamHandoff<T> {
+            consumer: Consumer<QueueEntry<T>, Single>,
+            producer: Producer<QueueEntry<T>, Multi>,
+            #[allow(dead_code, reason = "erased queue custody")]
+            #[cfg(verus_keep_ghost)]
+            setup: Tracked<super::handoff::QueueStart<QueueEntry<T>>>,
+        }"#,
+        "Self { consumer, producer,
+            #[cfg(verus_keep_ghost)] setup: verus_exec_expr! { Tracked(setup) },
+        }",
+        "Some(Dequeued { entry,
+            #[cfg(verus_keep_ghost)] receipt: verus_exec_expr! { Tracked(receipt) },
+        })",
+    ]
+    .iter()
+    .any(|item| {
+        let item = tokens(item);
+        let marker = tokens("#[cfg(verus_keep_ghost)]");
+        unique_item_start(body, &item).is_some_and(|start| {
+            unique_item_start(&item, &marker).is_some_and(|offset| start + offset == at)
+        })
+    })
 }
 
 pub(super) fn routing_levels(body: &[Token]) -> bool {
@@ -372,16 +501,45 @@ pub(super) fn problems(sources: &[Source]) -> Vec<String> {
     if !sources.iter().find(|source| source.path == QUEUE).is_some_and(|source| {
         let body = tokens(&source.text);
         [
-            r#"#[path = "upstream_schedule.rs"] mod upstream_schedule;"#,
-            "use upstream_schedule::{
-                hold_for_request, pull_bucket, pull_outcome, reclassified_count, take_bucket, take_shuffled,
+            r#"use super::upstream_handoff::{
+    AcquiredEntry, Dequeued, QueueEntry, UpstreamHandoff, dispatch_selected, flush_dequeued,
+    return_acquired, select_for_service,
+};"#,
+            "use super::upstream_schedule::{
+                ServiceCycle, pull_bucket, pull_outcome, reclassified_count, run_service,
             };",
+            "if demand == 0 { return 0; }
+            if self.cached_up_count == 0 {
+                self.remove_completed_handles();
+                return 0;
+            }",
+            "let ((queue, _, attempts, failed), total) = run_service(
+                (self, pull, 0, 0), demand, |state| state.0.cached_up_count,
+                |(queue, mut pull, mut attempts, mut failed), limit| {
+                    let outcome = queue.service_cycle(&mut pull, &mut attempts, &mut failed, bucket, limit);
+                    ((queue, pull, attempts, failed), outcome)
+                },
+            ); queue.record_acquisition_cycle(attempts, failed); queue.flush_shuffle(); total",
+            r#"let Some(acquired) = self.acquired.take() else {
+            return;
+        };
+        return_acquired(
+            &mut self.queue.handles,
+            &mut self.queue.pending_request,
+            &mut self.queue.pending_stopped,
+            &mut self.queue.shuffle,
+            &mut self.queue.seed,
+            self.queue.shuffle_window,
+            hasher_api::mix,
+            acquired,
+            self.hold_for_request,
+            self.stopped,
+            |entry, claim| entry.handle().release(claim),
+        );"#,
             "let (pulled, hold, productive) = pull_outcome(
                 result, stopped, was_productive, result == Some(0) && !stopped && observing.pushed(),
             ); *hold_for_request = hold; (pulled, productive)",
-            "let (request, remaining) = take_bucket(limit, bucket);
-            limit = remaining;
-            total += Acquired::new(self, entry, claim).service(pull.as_mut(), request);",
+
         ]
         .iter()
         .all(|site| unique_item_start(&body, &tokens(site)).is_some())

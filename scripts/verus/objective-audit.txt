@@ -1,3 +1,7 @@
+euhedral-core/src/flow_control/edge_flag.rs FlagSample objective
+euhedral-core/src/flow_control/identity.rs AllocationReceipt objective
+euhedral-core/src/flow_control/verus/edge_publication.rs Seal objective
+euhedral-core/src/flow_control/wake.rs DrainStep objective
 euhedral-core/src/flow_control/edge_slot.rs Phase objective
 euhedral-core/src/flow_control/edge_slot/borrow.rs Borrow objective
 euhedral-core/src/frames/base/box_owner.rs BoxOwner contains-negative

@@ -122,6 +122,12 @@ RECORDER_ADAPTERS = {
     "euhedral_core::verus::flow_recorder::weight_error": "euhedral-core/src/utils/flow_recorder/weight_error.rs",
 }
 FLOW_MODULES = {
+    "src/flow_control/verus/handoff_setup.rs": "flow_control::handoff::handoff_setup",
+    "src/flow_control/verus/registry_broadcast.rs": "flow_control::registry_workers::broadcast",
+    "src/flow_control/verus/edge_publication.rs": "flow_control::edge_slot::publication",
+    "src/flow_control/upstream_schedule.rs": "flow_control::upstream_schedule",
+    "src/flow_control/upstream_handoff.rs": "flow_control::upstream_handoff",
+    "src/flow_control/claim.rs": "flow_control::claim",
     "src/flow_control/hot_receiver.rs": "flow_control::hot_receiver",
     "src/flow_control/mod.rs": "flow_control",
     "src/flow_control/edge_flag.rs": "flow_control::edge_flag",
@@ -144,7 +150,6 @@ FLOW_ADAPTER_MODULES = {
     "src/flow_control/hot_source/slot.rs": "hot_source_slot",
     "src/flow_control/hot_source/word.rs": "hot_source_word",
     "src/flow_control/verus/source_history.rs": "source_history",
-    "src/flow_control/upstream_schedule.rs": "upstream_schedule",
     "src/utils/math/multiply_high.rs": "math::multiply_high",
 }
 CORE_MODULES = FLOW_MODULES | FLOW_ADAPTER_MODULES | FRAME_MODULES | FRAME_CLIENTS | GENERIC_MODULES | INGEST_PROOFS | UTILITY_MODULES
@@ -240,14 +245,14 @@ CORE_ENUM_RESOLUTIONS = {
         "6ce7fb2d27808d9d90c79bb061d83907550eca66137b056c4a488aa9421e8ce1",
     ),
     "euhedral_core::verus::spin_wait::retry": (
-        "8dd65f91f9a813ef1744e8c66ce667871017f2b5c784e80d9b7e10c2198074a8",
-        "27569d1185c7dcc6350c73cc6d8e7a142554256ac9b3020a6530030f8252496d",
+        "9efc4e143a3b4d7e6cb7cd57b56a6eab49ee401e36accd433facd58fe452eab1",
+        "9ab43a28b7dd368dc7896762cd2a8c2f77d98c1821a6ab23e368145d13bf500d",
     ),
-    "euhedral_core::flow_control::edge_flag::impl&%1::notify": (
+    "euhedral_core::flow_control::edge_flag::impl&%2::notify": (
         "953106e6e178d318a21c5108aaa4bab24db3e3111d1b8db75cda45c825d3359a",
     ),
     "euhedral_core::flow_control::edge_slot::impl&%2::attach_and_notify": (
-        "e63259efa298af9c5dfcb0c6d6e5b531476f924b5c34b19206c8c64abe5b552c",
+        "ee9dac652dad0b0f791dfef3d1e9430c821fb88d4d3ccbc1f0c2f09a601a9cdc",
     ),
     "euhedral_core::flow_control::vertex_operations::apply_valid_mapping": (
         "d7a684a13506f2dca5511f0306b990e8c578d53bb9b0ccc1ca38c1b52af77d8e",
