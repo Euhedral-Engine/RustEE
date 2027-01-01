@@ -227,7 +227,7 @@ impl UpstreamRegistry {
             queue_id,
         };
         self.compact_handles(true);
-        let prepared = RefCell::new(BTreeMap::<_, (Arc<RegisteredHandle>, Entry)>::new());
+        let prepared = RefCell::new(BTreeMap::<_, (Arc<RegisteredHandle>, Option<Entry>)>::new());
         loop {
             let mut guard = self.state.lock();
             let state = &mut *guard;
@@ -241,15 +241,19 @@ impl UpstreamRegistry {
                 .cloned()
                 .collect();
             if missing.is_empty() {
-                state
-                    .workers
-                    .register_seeded(worker, &state.handles, |handle| {
-                        prepared
-                            .borrow_mut()
-                            .remove(&Arc::as_ptr(handle))
-                            .unwrap()
-                            .1
-                    });
+                let seeds: Vec<_> = state
+                    .handles
+                    .iter()
+                    .filter(|handle| prepared.borrow()[&Arc::as_ptr(handle)].1.is_some())
+                    .collect();
+                state.workers.register_seeded(worker, &seeds, |handle| {
+                    prepared
+                        .borrow_mut()
+                        .remove(&Arc::as_ptr(handle))
+                        .unwrap()
+                        .1
+                        .unwrap()
+                });
                 self.thread_count.fetch_add(1, Ordering::Relaxed);
                 self.rank_cpus(state);
                 self.publish_worker_threads(state);
@@ -258,7 +262,7 @@ impl UpstreamRegistry {
             }
             drop(guard);
             for handle in missing {
-                let entry = Entry::new(handle.0.clone());
+                let entry = (!handle.0.is_complete()).then(|| Entry::new(handle.0.clone()));
                 prepared
                     .borrow_mut()
                     .insert(Arc::as_ptr(&handle), (handle, entry));
@@ -509,7 +513,6 @@ impl UpstreamRegistry {
             self.thread_count.fetch_sub(1, Ordering::Relaxed);
             self.rank_cpus(&state);
             self.publish_worker_threads(&state);
-            log::trace!("removed a worker thread");
             !state.workers.as_slice().is_empty()
         };
         if has_remaining {
@@ -520,6 +523,7 @@ impl UpstreamRegistry {
             // dropped promptly without swallowing any concurrent wake_workers() call.
             self.drain_wakes();
         }
+        log::trace!("removed a worker thread");
     }
 
     /// Publishes the registered worker thread handles to `self.wake_handles.pending`.

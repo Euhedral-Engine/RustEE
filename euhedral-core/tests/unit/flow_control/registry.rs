@@ -249,6 +249,89 @@ fn a_thread_that_never_registers_sees_no_handles() {
 }
 
 #[test]
+fn registering_workers_skip_completed_handles_during_an_overlapping_compaction() {
+    use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
+    use std::time::Duration;
+
+    const HANG_GUARD: Duration = Duration::from_secs(15);
+
+    struct GatedCompletion {
+        handle: Handle,
+        paused: AtomicBool,
+        entered: SyncSender<()>,
+        resume: LifecycleMutex<Receiver<()>>,
+    }
+
+    impl UpstreamHandle for GatedCompletion {
+        fn sequence(&self) -> u64 {
+            self.handle.sequence()
+        }
+
+        fn pull(
+            &self,
+            claim: &mut Claim,
+            consumer: &mut dyn FnMut(FrameBox),
+            stop: &mut dyn FnMut(&FrameBox) -> bool,
+            demand: u64,
+        ) -> Option<u64> {
+            self.handle.pull(claim, consumer, stop, demand)
+        }
+
+        fn request(&self, claim: &mut Claim, demand: u64) {
+            self.handle.request(claim, demand);
+        }
+
+        fn is_complete(&self) -> bool {
+            if !self.paused.swap(true, Ordering::Relaxed) {
+                self.entered.send(()).unwrap();
+                self.resume
+                    .lock()
+                    .recv_timeout(HANG_GUARD)
+                    .expect("the overlapping registration never released the compactor");
+            }
+            false
+        }
+    }
+
+    let registry = registry();
+    let (entered, waiting) = sync_channel(1);
+    let (release, resume) = sync_channel(1);
+    let first = Arc::new(GatedCompletion {
+        handle: Handle::default(),
+        paused: AtomicBool::new(false),
+        entered,
+        resume: LifecycleMutex::new(resume),
+    });
+    let complete = ReentrantHandle::new(&registry, ReentrySite::Register);
+    registry.add_handle(first.clone());
+    registry.add_handle(complete.clone());
+
+    thread::scope(|scope| {
+        let first_registry = registry.clone();
+        let compactor = scope.spawn(move || first_registry.register());
+        waiting
+            .recv_timeout(HANG_GUARD)
+            .expect("the compactor never reached its completion callback");
+        complete.handle.complete.store(true, Ordering::Relaxed);
+        registry.register();
+        assert_eq!(complete.fast_calls.load(Ordering::Relaxed), 0);
+
+        // Make a stale queue entry serviceable so a queued completed handle cannot hide in the test.
+        complete.handle.complete.store(false, Ordering::Relaxed);
+        let count = registry
+            .with_thread_queue(UpstreamQueue::productive_handle_count)
+            .unwrap();
+        assert_eq!(count, 1);
+        request(&registry, 1);
+        assert_eq!(first.handle.requested.load(Ordering::Relaxed), 1);
+        assert_eq!(complete.handle.requested.load(Ordering::Relaxed), 0);
+        complete.handle.complete.store(true, Ordering::Relaxed);
+        release.send(()).unwrap();
+        compactor.join().unwrap();
+    });
+}
+
+#[test]
 fn complete_handles_are_not_handed_to_new_workers() {
     let registry = registry();
     let complete = Handle::new(0);
@@ -751,6 +834,7 @@ enum ReentrySite {
     Completion,
     FastDispatch,
     Register,
+    RegisterFromCompletion,
     Drop,
 }
 
@@ -788,6 +872,16 @@ impl ReentrantHandle {
             registry.add_handle(self.nested.clone());
         }
     }
+    fn register_again(&self, site: ReentrySite) {
+        if self.site == site && !self.reentered.swap(true, Ordering::Relaxed) {
+            let registry = self.registry.upgrade().unwrap();
+            assert!(
+                registry.state.try_lock().is_some(),
+                "register callback ran under the registry lock"
+            );
+            registry.register();
+        }
+    }
 }
 
 impl UpstreamHandle for ReentrantHandle {
@@ -811,20 +905,14 @@ impl UpstreamHandle for ReentrantHandle {
 
     fn is_complete(&self) -> bool {
         self.add_nested(ReentrySite::Completion);
+        self.register_again(ReentrySite::RegisterFromCompletion);
         self.handle.is_complete()
     }
 
     fn fast_handle_erased(&self) -> Option<Box<dyn std::any::Any>> {
         self.fast_calls.fetch_add(1, Ordering::Relaxed);
         self.add_nested(ReentrySite::FastDispatch);
-        if self.site == ReentrySite::Register && !self.reentered.swap(true, Ordering::Relaxed) {
-            let registry = self.registry.upgrade().unwrap();
-            assert!(
-                registry.state.try_lock().is_some(),
-                "register callback ran under the registry lock"
-            );
-            registry.register();
-        }
+        self.register_again(ReentrySite::Register);
         None
     }
 }
@@ -880,6 +968,21 @@ fn registering_workers_receive_handles_added_by_removed_handle_drop() {
 
     assert_eq!(registry.upstream_handle_count(), 1);
     assert_eq!(nested.requested.load(Ordering::Relaxed), 1);
+}
+
+#[test]
+fn a_worker_is_seeded_once_when_its_completion_callback_registers_again() {
+    let registry = registry();
+    let handle = ReentrantHandle::new(&registry, ReentrySite::RegisterFromCompletion);
+    registry.add_handle(handle.clone());
+
+    registry.register();
+    request(&registry, 1);
+
+    assert!(handle.reentered.load(Ordering::Relaxed));
+    assert_eq!(registry.thread_count(), 1);
+    assert_eq!(handle.fast_calls.load(Ordering::Relaxed), 1);
+    assert_eq!(handle.handle.requested.load(Ordering::Relaxed), 1);
 }
 
 #[test]
