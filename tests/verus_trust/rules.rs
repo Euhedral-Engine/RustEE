@@ -354,6 +354,7 @@ pub(super) fn proven_problems(
                         || allows_pool_loop_invariant(path, tokens, start)
                         || allows_task_pool_start_invariant(path, tokens, start)
                         || super::flow_control::allows_flow_loop_invariant(path, tokens, start)
+                        || super::flow_control::allows_registry_seed_invariant(path, tokens, start)
                         || mp_reserve_retry_attribute(path, tokens, start)
                         || mp_reserve_loop_invariant(path, tokens, start)
                         || queue_allocation_loop_start(path, tokens, start).is_some()
@@ -384,6 +385,7 @@ pub(super) fn proven_problems(
                         || allows_pool_loop_invariant(path, tokens, start)
                         || allows_task_pool_start_invariant(path, tokens, start)
                         || super::flow_control::allows_flow_loop_invariant(path, tokens, start)
+                        || super::flow_control::allows_registry_seed_invariant(path, tokens, start)
                         || mp_reserve_retry_attribute(path, tokens, start)
                         || mp_reserve_loop_invariant(path, tokens, start)
                         || queue_allocation_loop_start(path, tokens, start).is_some()
@@ -5878,6 +5880,7 @@ fn ghost_only_problems(
     for at in 0..tokens.len() {
         if !is_keep_ghost_attribute(tokens, at)
             || super::flow_control::allows_upstream_custody(path, tokens, at)
+            || super::flow_control::allows_roster_custody(path, tokens, at)
         {
             continue;
         }

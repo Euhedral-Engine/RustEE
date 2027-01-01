@@ -1,4 +1,4 @@
-//! Guard the flow-control module mounts and native receiver adapter.
+//! Guard flow-control mounts and the native adapters that call verified operations.
 
 use super::Source;
 use super::rules::{unconditional_item_start, unique_item_body, unique_item_start};
@@ -7,7 +7,6 @@ use super::tokens::{Token, tokens};
 const MODULE: &str = "euhedral-core/src/flow_control/mod.rs";
 const RECEIVER: &str = "euhedral-core/src/flow_control/hot_receiver.rs";
 const SCHEDULE: &str = "euhedral-core/src/flow_control/upstream_schedule.rs";
-const QUEUE: &str = "euhedral-core/src/flow_control/upstream_queue.rs";
 const HOT_SLOT: &str = "euhedral-core/src/flow_control/hot_source/slot.rs";
 const IDENTITY: &str = "euhedral-core/src/flow_control/identity.rs";
 const VIEW_STORAGE: &str = "euhedral-core/src/flow_control/view_storage.rs";
@@ -34,131 +33,27 @@ const NATIVE_VIEW_STORAGE: &[&str] = &["impl<T> Drop for Held<T> {
 }"];
 const NATIVE_VERTEX_OPERATIONS: &[&str] = &["use crate::utils::math::unsigned_multiply_high;"];
 const NATIVE_SCHEDULE: &[&str] = &["use crate::utils::math::unsigned_multiply_high;"];
-const NATIVE_BINDINGS: &[(&str, &[&str])] = &[
+// These native adapters own the callbacks, control flow and argument binding.
+const NATIVE_BINDINGS: &[(&str, &str)] = &[
     (
         "euhedral-core/src/flow_control/edge.rs",
-        &[
-            "use super::edge_flag::EdgeFlag;",
-            "use super::edge_slot::EdgeSlot;",
-            "let (outcome, _, _, _) = self.downstream.attach_and_notify(
-            &self.closed, &self.told, Downstream::Receiver(receiver),
-            Downstream::receiver, LatticeReceiver::on_complete,
-        );",
-            "self.downstream.close_and_notify(
-            &self.closed, &self.told, Downstream::receiver, LatticeReceiver::on_complete,
-        ).0",
-            "self.downstream.send(&self.closed, frame, |downstream, frame| match downstream {
-            Downstream::Vertex(vertex) => vertex.push_in_view(view, frame),
-            Downstream::Cache(cache) => cache.push_direct(frame),
-            Downstream::Receiver(receiver) => receiver.push(frame),
-            Downstream::CustomNode(node) => node.push(frame),
-            Downstream::Edge(next) => LatticeVertex::push_edge_in_view_loop(view, next, frame),
-        });",
-        ],
+        "89c968351cab7d0eecb604f6961c6edd3251cc70decab2629cd4637991ae8799",
     ),
     (
         "euhedral-core/src/flow_control/hot_source.rs",
-        &[
-            r#"#[path = "hot_source/slot.rs"] mod slot;"#,
-            r#"#[path = "hot_source/word.rs"] mod word;"#,
-            "use slot::Slot;",
-            "let installed = self.downstream.attach(link);",
-            "let word = self.downstream.close(COMPLETE).0; word::finish(",
-        ],
+        "211c72bafefe7dbf917623664ea81e524419cd8286fe047f8607b5ebeee7b45f",
     ),
     (
         "euhedral-core/src/flow_control/registry.rs",
-        &[
-            "let (producer, handoff) = UpstreamHandoff::new(HANDLE_QUEUE_CHUNK, pooled_chunks);",
-            "while !drain_step(
-                &self.wake_handles.threads, &self.wake_handles.pending,
-                || self.wake_epoch.load(Ordering::SeqCst),
-                |threads| {
-                    for worker in threads.iter() {
-                        if worker.id() != current { worker.unpark(); }
-                    }
-                },
-            ) {}",
-            "append_worker(&mut state.workers, worker);",
-            "publish_all_registered(&state.workers, || Entry::new(handle.clone()));",
-            "if withdraw_worker(&mut state.workers, queue_id).is_none() {",
-        ],
+        "acb75ebc5d283da2c2b1e5ece457fb78e72d18349b8fe13fe9225f8093fe47b0",
+    ),
+    (
+        "euhedral-core/src/flow_control/upstream_queue.rs",
+        "7e8ebdafb7a875f8723f52746299bb22840843debd311487cdd40a6020c95889",
     ),
     (
         "euhedral-core/src/flow_control/vertex.rs",
-        &[
-            "let active_fast = materialize_routes(
-            &mappings, &mut table.active_indexes, &mut table.handles,
-            |id| {
-                let handle = handles[id].clone().expect(\"validated above\");
-                let fast = FastNode::from_node(handle.clone());
-                (handle, fast)
-            },
-        );",
-            "forward_placed_frame(
-            frame, redirect,
-            |frame| vertex.core.route_frame(registry, frame, false).is_ok(),
-            |routed| note_routed_push(self.claim_key.id(), routed),
-            &mut *consumer,
-        );",
-        ],
-    ),
-];
-const NATIVE_QUEUE_CALLS: &[(&str, &str)] = &[
-    (
-        "reclassify",
-        "self.nonproductive_count =
-        reclassified_count(self.nonproductive_count, entry.productive(), productive);
-        entry.set_productive(productive);",
-    ),
-    (
-        "flush_shuffle",
-        "flush_dequeued(
-            &mut self.handles, &mut self.shuffle, &mut self.seed, hasher_api::mix,
-        );",
-    ),
-    (
-        "service_cycle",
-        r#"let selection = select_for_service(
-            &mut self.handles,
-            &mut self.pending_request,
-            &mut self.shuffle,
-            &mut self.seed,
-            self.shuffle_window,
-            pull.is_some(),
-            hasher_api::mix,
-            FastHandle::is_complete,
-            FastHandle::try_acquire,
-        );
-        let (_, outcome) = dispatch_selected(
-            self,
-            selection,
-            |queue, entry| {
-                queue.observe_removal(&entry);
-                queue
-            },
-            |queue, acquired, request| {
-                let pulled = Acquired::new(queue, acquired).service(pull.as_mut(), request);
-                (queue, pulled)
-            },
-            attempts,
-            failed,
-            bucket,
-            limit,
-        );
-        outcome"#,
-    ),
-    (
-        "pull_buckets",
-        "pull_bucket(
-        demand, self.pull_bucket_target.get(), self.cached_up_count,
-        self.pull_bucket_division_mode == PullBucketDivisionMode::Ceil,
-    )",
-    ),
-    (
-        "scale_acquire_contention",
-        "super::upstream_schedule::scale_acquire_contention(
-        failed, attempts, ACQUIRE_CONTENTION_SCALE)",
+        "1a952f821f8e2871b0b3dba921dc3114529c175a73b1199f30cb053ba22968df",
     ),
 ];
 const NATIVE_RECEIVER: &[&str] = &[
@@ -362,6 +257,64 @@ pub(super) fn allows_flow_loop_invariant(path: &str, body: &[Token], start: usiz
             .is_some_and(|method| method.iter().any(|token| std::ptr::eq(token, &body[start])))
 }
 
+pub(super) fn allows_registry_seed_invariant(path: &str, body: &[Token], start: usize) -> bool {
+    if path != "euhedral-core/src/flow_control/registry_workers.rs" {
+        return false;
+    }
+    let expected = tokens(
+        r##"#[cfg_attr(verus_keep_ghost, verus_spec(
+            invariant
+                index <= seeds@.len(),
+                session == initial.0,
+                observer == initial.2,
+                session.matches_producer(&worker.producer),
+                !session.is_bounded(),
+                session.owns_budget(&budget),
+                session.observer_ready(&observer, view@),
+                view@.contains(initial.3@),
+                initial.1.remaining() >= 2 * seeds@.len(),
+                budget.remaining() == initial.1.remaining() - 2 * index,
+                forall|i: int| 0 <= i < seeds@.len() ==> #[trigger] make_entry.requires((&seeds@[i],)),
+                forall|i: int| receipts.contains_key(i) <==> 0 <= i < index,
+                forall|i: int| 0 <= i < index ==> {
+                    &&& #[trigger] receipts[i].1.accepted()
+                    &&& session.published_offer(&receipts[i].1, receipts[i].0@)
+                    &&& make_entry.ensures((&seeds@[i],), receipts[i].0@)
+                },
+            decreases seeds@.len() - index,
+        ))]
+        while index < seeds.len() {"##,
+    );
+    unique_item_start(body, &expected) == Some(start)
+        && super::rules::method_body(body, "register_seeded")
+            .is_some_and(|method| method.iter().any(|token| std::ptr::eq(token, &body[start])))
+}
+
+pub(super) fn allows_roster_custody(path: &str, body: &[Token], at: usize) -> bool {
+    if path != "euhedral-core/src/flow_control/registry_workers.rs" {
+        return false;
+    }
+    [
+        r#"pub(super) struct WorkerRoster<T, E> {
+            workers: Vec<Worker<T, E>>,
+            #[cfg(verus_keep_ghost)]
+            #[allow(dead_code, reason = "erased publication custody")]
+            publication: Tracked<WorkerOffers<E>>,
+        }"#,
+        "Self { workers: Vec::new(),
+            #[cfg(verus_keep_ghost)] publication: Tracked(publication),
+        }",
+    ]
+    .iter()
+    .any(|item| {
+        let item = tokens(item);
+        let marker = tokens("#[cfg(verus_keep_ghost)]");
+        unique_item_start(body, &item).is_some_and(|start| {
+            unique_item_start(&item, &marker).is_some_and(|offset| start + offset == at)
+        })
+    })
+}
+
 pub(super) fn allows_service_retry(path: &str, body: &[Token], start: usize) -> bool {
     path == SCHEDULE
         && unique_item_start(
@@ -433,6 +386,39 @@ pub(super) fn routing_levels(body: &[Token]) -> bool {
         })
 }
 
+fn shared_root_mount(mut body: &[Token]) -> bool {
+    // These inner attributes set a feature or a lint; neither can switch modules.
+    for (condition, attribute) in [("verus_keep_ghost", "feature"), ("test", "allow")] {
+        let head = [
+            "#", "!", "[", "cfg_attr", "(", condition, ",", attribute, "(",
+        ];
+        if !body
+            .iter()
+            .take(head.len())
+            .map(|token| token.text.as_str())
+            .eq(head)
+        {
+            continue;
+        }
+        let close = super::rules::close_of(body, head.len() - 1);
+        if !body
+            .get(close + 1..close + 3)
+            .is_some_and(|end| end.iter().map(|token| token.text.as_str()).eq([")", "]"]))
+        {
+            return false;
+        }
+        body = &body[close + 3..];
+    }
+    unique_item_start(body, &tokens("mod flow_control")).is_some()
+        && unconditional_item_start(body, &tokens("pub mod flow_control;")).is_some()
+        && !body.windows(4).any(|site| {
+            site.iter()
+                .map(|token| token.text.as_str())
+                .eq(["mod", "r", "#", "flow_control"])
+        })
+        && !super::rules::can_introduce_module_macro(body)
+}
+
 pub(super) fn problems(sources: &[Source]) -> Vec<String> {
     let mut problems = Vec::new();
     for (path, native_items, shared_item) in [
@@ -453,7 +439,7 @@ pub(super) fn problems(sources: &[Source]) -> Vec<String> {
         if unconditional_item_start(&body, &tokens(shared_item)).is_none()
             || native_items
                 .iter()
-                .any(|item| unique_item_start(&body, &native_item(item)).is_none())
+                .any(|item| unconditional_item_start(&body, &native_item(item)).is_none())
         {
             problems.push(format!(
                 "{path}:1: flow-control module mount or native adapter differs from the reviewed source"
@@ -464,21 +450,27 @@ pub(super) fn problems(sources: &[Source]) -> Vec<String> {
     if !sources
         .iter()
         .find(|source| source.path == root)
-        .is_some_and(|source| {
-            unique_item_start(
-                &tokens(&source.text),
-                &tokens("pub mod control_plane; pub mod flow_control;"),
-            )
-            .is_some()
-        })
+        .is_some_and(|source| shared_root_mount(&tokens(&source.text)))
     {
         problems.push(format!(
-            "{root}:1: flow-control module is not shared by both builds"
+            "{root}:1: expected one active flow-control root declaration"
         ));
     }
     for (path, items) in [(
         MODULE,
         &[
+            "mod claim;",
+            "mod edge_flag;",
+            "mod edge_slot;",
+            "mod handoff;",
+            "mod identity;",
+            "mod registry_owner;",
+            "mod registry_workers;",
+            "mod upstream_handoff;",
+            "mod upstream_schedule;",
+            r#"#[path = "vertex/operations.rs"] mod vertex_operations;"#,
+            "mod view_storage;",
+            "mod wake;",
             "mod routing_policy;",
             "pub use routing_policy::RoutingPolicy;",
         ],
@@ -498,93 +490,32 @@ pub(super) fn problems(sources: &[Source]) -> Vec<String> {
             ));
         }
     }
-    if !sources.iter().find(|source| source.path == QUEUE).is_some_and(|source| {
-        let body = tokens(&source.text);
-        [
-            r#"use super::upstream_handoff::{
-    AcquiredEntry, Dequeued, QueueEntry, UpstreamHandoff, dispatch_selected, flush_dequeued,
-    return_acquired, select_for_service,
-};"#,
-            "use super::upstream_schedule::{
-                ServiceCycle, pull_bucket, pull_outcome, reclassified_count, run_service,
-            };",
-            "if demand == 0 { return 0; }
-            if self.cached_up_count == 0 {
-                self.remove_completed_handles();
-                return 0;
-            }",
-            "let ((queue, _, attempts, failed), total) = run_service(
-                (self, pull, 0, 0), demand, |state| state.0.cached_up_count,
-                |(queue, mut pull, mut attempts, mut failed), limit| {
-                    let outcome = queue.service_cycle(&mut pull, &mut attempts, &mut failed, bucket, limit);
-                    ((queue, pull, attempts, failed), outcome)
-                },
-            ); queue.record_acquisition_cycle(attempts, failed); queue.flush_shuffle(); total",
-            r#"let Some(acquired) = self.acquired.take() else {
-            return;
-        };
-        return_acquired(
-            &mut self.queue.handles,
-            &mut self.queue.pending_request,
-            &mut self.queue.pending_stopped,
-            &mut self.queue.shuffle,
-            &mut self.queue.seed,
-            self.queue.shuffle_window,
-            hasher_api::mix,
-            acquired,
-            self.hold_for_request,
-            self.stopped,
-            |entry, claim| entry.handle().release(claim),
-        );"#,
-            "let (pulled, hold, productive) = pull_outcome(
-                result, stopped, was_productive, result == Some(0) && !stopped && observing.pushed(),
-            ); *hold_for_request = hold; (pulled, productive)",
-
-        ]
-        .iter()
-        .all(|site| unique_item_start(&body, &tokens(site)).is_some())
-            && NATIVE_QUEUE_CALLS.iter().all(|(method, site)| {
-                super::rules::method_body(&body, method)
-                    .is_some_and(|body| unique_item_start(body, &tokens(site)).is_some())
-            })
-    }) {
-        problems.push(format!("{QUEUE}:1: upstream scheduling calls differ from the audited adapter"));
-    }
     let math = "euhedral-core/src/utils/math.rs";
     if !sources
         .iter()
         .find(|source| source.path == math)
         .is_some_and(|source| {
             let body = tokens(&source.text);
-            unique_item_start(
-                &body,
-                &tokens(
-                    r#"
-            #[path = "math/multiply_high.rs"] mod multiply_high;
-            pub use multiply_high::unsigned_multiply_high;
-        "#,
-                ),
-            )
-            .is_some()
+            [
+                r#"#[path = "math/multiply_high.rs"] mod multiply_high;"#,
+                "pub use multiply_high::unsigned_multiply_high;",
+            ]
+            .iter()
+            .all(|item| unconditional_item_start(&body, &tokens(item)).is_some())
         })
     {
         problems.push(format!(
             "{math}:1: multiply-high must re-export the verified function"
         ));
     }
-    for (path, sites) in NATIVE_BINDINGS {
+    for (path, digest) in NATIVE_BINDINGS {
         if !sources
             .iter()
             .find(|source| source.path == *path)
-            .is_some_and(|source| {
-                let body = tokens(&source.text);
-                sites
-                    .iter()
-                    .all(|site| unique_item_start(&body, &tokens(site)).is_some())
-            })
+            .is_some_and(|source| super::sha256(source.text.as_bytes()) == *digest)
         {
             problems.push(format!(
-                "{path}:1: flow-control operation differs from its native bindings"
+                "{path}:1: native flow-control adapter differs from its reviewed source"
             ));
         }
     }
