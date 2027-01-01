@@ -24,11 +24,11 @@
   alongside the worker, and fan-out updates the stored map in place. Each
   fan-out receipt identifies the entry and matching MPSC session. Each offer
   preserves that worker's session and observer, debits two credits, and
-  advances its view. Native TLS and lock entry still need to deliver the
-  constructor's witness to append and establish the roster invariant across
-  callers. Registration still needs to account for its seed offers before
-  append. A checked seed loop needs two credits per existing handle and
-  must carry the remaining share into the roster.
+  advances its view. Registration publishes the compacted handle list before
+  appending the worker. The seed loop requires two credits per retained handle,
+  supplies one receipt per entry, and moves the remaining share into the
+  roster. Native TLS and lock entry still need to deliver the constructor's
+  witness to registration and establish the roster invariant across callers.
 - A wake drain iteration claims the slot, installs the exact snapshot
   removed from its mailbox, and evaluates the wake decision against the first
   sampled epoch. The claim release is followed by an SC fence. If the second

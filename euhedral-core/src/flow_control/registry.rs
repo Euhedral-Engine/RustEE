@@ -1,4 +1,3 @@
-use super::handoff::publish;
 use super::identity::IdentityAllocator;
 use super::registry_owner::RegistryOwner;
 use super::registry_workers::{Worker, WorkerRoster, worker_index};
@@ -221,13 +220,13 @@ impl UpstreamRegistry {
             return;
         }
         state.compact_handles();
-        for handle in &state.handles {
-            offer(&worker.producer, handle);
-        }
-        state.workers.append(worker);
+        let state = &mut *state;
+        state
+            .workers
+            .register_seeded(worker, &state.handles, |handle| Entry::new(handle.clone()));
         self.thread_count.fetch_add(1, Ordering::Relaxed);
-        self.rank_cpus(&state);
-        self.publish_worker_threads(&state);
+        self.rank_cpus(state);
+        self.publish_worker_threads(state);
         log::trace!("registered a worker thread");
     }
 
@@ -439,10 +438,6 @@ impl UpstreamRegistry {
             slot.store(rank, Ordering::Release);
         }
     }
-}
-
-fn offer(producer: &Producer<Entry, Multi>, handle: &Arc<dyn UpstreamHandle>) {
-    publish(producer, Entry::new(handle.clone()));
 }
 
 #[cfg(test)]
