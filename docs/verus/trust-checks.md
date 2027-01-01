@@ -442,14 +442,18 @@ wrappers cannot drop the environment variables that tell Verus which crates to c
 
 Three required jobs verify weak memory with vstd, data structures and
 core independently. The [core proof module](../../euhedral-core/src/verus/mod.rs)
-loads production ingest and frame operations by path. These sources must
+loads production ingest, frame and selected flow-control operations by path.
+The shared flow-control module supplies the other verified operations. These sources must
 appear in the core file list and supply checked bodies at their production
 paths. Frame adapters and the batch cursor are pinned to the native calls
 and argument bindings reviewed for the proof. For the
 [default frame methods](../../euhedral-core/proofs/frames/ownership.md#default-frame-methods),
 the source checks tie the trait bodies to the checked operations for success,
 forwarding and consumption. The effects of a recycle override and native
-destructors remain outside the proof.
+destructors remain outside the proof. The
+[flow-control proof index](../../euhedral-core/proofs/README.md#flow-control)
+describes the verified ownership and routing operations and their native
+callback boundaries.
 
 The release audit compares the
 pinned verifier's inferred enum-field resolutions in frame operations with

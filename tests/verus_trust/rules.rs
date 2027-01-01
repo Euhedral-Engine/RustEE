@@ -5635,9 +5635,7 @@ pub(super) fn plain_problems(tokens: &[Token]) -> Vec<(usize, String)> {
 pub(super) fn ghost_mounts(tokens: &[Token]) -> Vec<String> {
     let mut found = Vec::new();
     for at in 0..tokens.len() {
-        if !is_keep_ghost_attribute(tokens, at)
-            || super::flow_control::allows_queue_start_alias(path, tokens, at)
-        {
+        if !is_keep_ghost_attribute(tokens, at) {
             continue;
         }
         let item = skip_attributes_and_visibility(tokens, at + 7);
