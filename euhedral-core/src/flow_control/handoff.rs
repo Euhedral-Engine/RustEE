@@ -55,7 +55,7 @@ pub(super) fn publish<T>(producer: &Producer<T, Multi>, item: T) {
 #[path = "verus/handoff_setup.rs"]
 mod handoff_setup;
 #[cfg(verus_keep_ghost)]
-pub(super) use handoff_setup::{QueueStart, queue_start_ready};
+pub(super) use handoff_setup::{QueueStart, WorkerOffer, can_publish, queue_start_ready};
 
 /// Constructs both handles and binds them to the same growing publication session.
 #[verus_spec(handles =>
@@ -88,4 +88,42 @@ pub(super) fn new_queue<T>(
     }
     proof_with! { |= Tracked(setup) }
     (producer, consumer)
+}
+
+#[cfg(verus_keep_ghost)]
+use handoff_setup::split_queue_start;
+#[cfg(verus_keep_ghost)]
+use vstd::invariant::create_open_invariant_credit;
+
+/// Constructs a queue and reserves a separate observer and credit share for registry offers.
+#[verus_spec(handles =>
+    with Ghost(requested): Ghost<nat> -> shares: (Tracked<QueueStart<T>>, Tracked<WorkerOffer<T>>, Ghost<nat>)
+    requires MpscQueue::<T>::supported_pool_limit(pooled_chunks),
+    ensures
+        queue_start_ready(handles, shares.0@),
+        can_publish(&handles.0, shares.1@),
+        shares.1@.0.same_session(&shares.0@.0),
+        shares.0@.1.remaining() + shares.1@.1.remaining() == shares.2@,
+        shares.1@.1.remaining() == if requested < shares.2@ { requested } else { shares.2@ },
+        shares.0@.2.id() != shares.1@.2.id(),
+        shares.0@.2.share() == shares.1@.2.share(),
+    opens_invariants any
+)]
+pub(super) fn new_registered_queue<T>(
+    chunk_size: usize,
+    pooled_chunks: usize,
+) -> (Producer<T, Multi>, Consumer<T, Single>) {
+    proof_decl! { let tracked setup; }
+    let handles = {
+        proof_with! { => Tracked(setup) }
+        new_queue(chunk_size, pooled_chunks)
+    };
+    proof_decl! {
+        let ghost total = setup.1.remaining();
+        let ghost reserved = if requested < total { requested } else { total };
+        let tracked (worker, publisher) =
+            split_queue_start(handles, setup, create_open_invariant_credit(), reserved);
+    }
+    proof_with! { |= (Tracked(worker), Tracked(publisher), Ghost(total)) }
+    handles
 }
