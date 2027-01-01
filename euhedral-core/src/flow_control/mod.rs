@@ -13,6 +13,7 @@
 #[cfg(not(verus_keep_ghost))]
 pub mod edge;
 mod edge_flag;
+mod edge_tag;
 pub mod hot_receiver;
 #[cfg(not(verus_keep_ghost))]
 pub mod hot_source;

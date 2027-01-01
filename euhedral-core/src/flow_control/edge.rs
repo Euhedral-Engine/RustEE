@@ -1,4 +1,5 @@
 use super::edge_flag::EdgeFlag;
+use super::edge_tag::{EdgeTag, INSTALLING, READY};
 use super::registry::UpstreamRegistry;
 use super::upstream_queue::UpstreamHandle;
 use super::vertex::LatticeVertex;
@@ -10,7 +11,7 @@ use crate::utils::spin_wait;
 use std::any::Any;
 use std::cell::UnsafeCell;
 use std::mem::MaybeUninit;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering, fence};
+use std::sync::atomic::{AtomicBool, Ordering, fence};
 use std::sync::{Arc, Weak};
 
 /// Work to run once a retiring edge can no longer receive frames.
@@ -124,10 +125,6 @@ impl Downstream {
 /// its parent alive. [`LatticeEdge::parent`] upgrades it and returns `None` once the parent has dropped.
 pub(crate) struct ParentRef(Weak<dyn LatticeNode>);
 
-const DOWNSTREAM_EMPTY: u8 = 0;
-const DOWNSTREAM_INSTALLING: u8 = 1;
-const DOWNSTREAM_READY: u8 = 2;
-
 /// The link every lattice node is built on, and the plain node that only links.
 ///
 /// An edge has at most one downstream: a receiver, which is the floor of the edge's branch, or
@@ -150,7 +147,7 @@ pub struct LatticeEdge {
     self_edge: Weak<LatticeEdge>,
     parent: Cell<ParentRef>,
     /// Publication state for the inline `downstream` slot (`EMPTY` -> `INSTALLING` -> `READY`).
-    downstream_state: AtomicU8,
+    downstream_state: EdgeTag,
     /// Inline downstream installed once by `install_downstream` and dropped when the edge drops.
     downstream: UnsafeCell<MaybeUninit<Downstream>>,
     closed: EdgeFlag,
@@ -160,9 +157,9 @@ pub struct LatticeEdge {
 }
 
 // SAFETY: `downstream` is written once by the single thread that transitions `downstream_state`
-// from `DOWNSTREAM_EMPTY` to `DOWNSTREAM_INSTALLING`, published via a `SeqCst` store of
-// `DOWNSTREAM_READY`, and thereafter only read through shared references after an `Acquire` load
-// observes `DOWNSTREAM_READY`. `Downstream` is `Send + Sync`.
+// from `EMPTY` to `INSTALLING`, published via a `SeqCst` store of
+// `READY`, and thereafter only read through shared references after an `Acquire` load
+// observes `READY`. `Downstream` is `Send + Sync`.
 unsafe impl Sync for LatticeEdge {}
 
 impl LatticeEdge {
@@ -187,7 +184,7 @@ impl LatticeEdge {
             node,
             self_edge: Weak::new(),
             parent: registry.cell(),
-            downstream_state: AtomicU8::new(DOWNSTREAM_EMPTY),
+            downstream_state: EdgeTag::new(),
             downstream: UnsafeCell::new(MaybeUninit::uninit()),
             closed: EdgeFlag::new(),
             told: EdgeFlag::new(),
@@ -198,28 +195,18 @@ impl LatticeEdge {
     /// after the winning installation finishes publishing. Sequentially consistent, as Java's
     /// `compareAndSet` is: [`close_edge`](Self::close_edge) pairs with it.
     fn install_downstream(&self, downstream: Downstream) -> Result<(), Downstream> {
-        match self.downstream_state.compare_exchange(
-            DOWNSTREAM_EMPTY,
-            DOWNSTREAM_INSTALLING,
-            Ordering::Acquire,
-            Ordering::Acquire,
-        ) {
-            Ok(_) => {
-                // SAFETY: winning `EMPTY -> INSTALLING` grants exclusive write access to
-                // `downstream`; no reader accesses it until `DOWNSTREAM_READY` is stored below.
-                unsafe {
-                    (*self.downstream.get()).write(downstream);
-                }
-                self.downstream_state
-                    .store(DOWNSTREAM_READY, Ordering::SeqCst);
-                Ok(())
+        let (claimed, install) = self.downstream_state.claim();
+        if claimed {
+            // SAFETY: winning `EMPTY -> INSTALLING` grants exclusive write access to
+            // `downstream`; no reader accesses it until `READY` is stored below.
+            unsafe {
+                (*self.downstream.get()).write(downstream);
             }
-            Err(_) => {
-                spin_wait::await_while(|| {
-                    self.downstream_state.load(Ordering::Acquire) == DOWNSTREAM_INSTALLING
-                });
-                Err(downstream)
-            }
+            self.downstream_state.publish(install);
+            Ok(())
+        } else {
+            spin_wait::await_while(|| self.downstream_state.load().0 == INSTALLING);
+            Err(downstream)
         }
     }
 
@@ -227,8 +214,8 @@ impl LatticeEdge {
     /// nothing replaces or frees it before the edge drops.
     #[inline]
     fn downstream(&self) -> Option<&Downstream> {
-        if self.downstream_state.load(Ordering::Acquire) == DOWNSTREAM_READY {
-            // SAFETY: `DOWNSTREAM_READY` is stored with `SeqCst` (Release) only after
+        if self.downstream_state.load().0 == READY {
+            // SAFETY: `READY` is stored with `SeqCst` (Release) only after
             // `downstream` is initialized, and nothing mutates it again before `Drop`, which the
             // borrow of `self` rules out.
             Some(unsafe { (*self.downstream.get()).assume_init_ref() })
@@ -514,8 +501,8 @@ impl LatticeEdge {
 
 impl Drop for LatticeEdge {
     fn drop(&mut self) {
-        if *self.downstream_state.get_mut() == DOWNSTREAM_READY {
-            // SAFETY: `&mut self` rules out any concurrent access, and `DOWNSTREAM_READY` proves
+        if self.downstream_state.tag_for_drop() == READY {
+            // SAFETY: `&mut self` rules out any concurrent access, and `READY` proves
             // `downstream` was initialized and not yet dropped.
             unsafe {
                 self.downstream.get_mut().assume_init_drop();

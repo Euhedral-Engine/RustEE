@@ -23,3 +23,12 @@ links concurrently.
 For custom nodes, topology reasoning assumes that repeated calls to `edge`
 identify the same edge and that an override of `fast_node_erased` represents
 the same node and edge. Built-in nodes supply these associations directly.
+
+# Downstream publication
+
+The live byte tag starts empty. An acquire compare-and-exchange admits one
+installer and transfers its installation ticket. Only that ticket can
+advance the tag with a sequentially consistent store to ready. An acquire
+observation of ready matches the timestamp and message view of that store.
+The tag proof covers admission and publication; the payload's inline
+initialization, borrow, and destruction remain Rust safety obligations.
