@@ -897,6 +897,7 @@ impl<H, Hooks: ServiceHooks<H>> CycleRecord<H, Hooks> {
             &&& record.entry.payload().handle == record.acquired.entry().payload().handle
             &&& record.entry.observation() == record.acquired.entry().observation()
             &&& record.claim == record.acquired.claim()
+            &&& record.entry.payload().productive == record.observation.productive
             &&& self.release_hooks.discharged(&record.entry.payload().handle, record.claim)
             &&& record.prior.pending == if pulling { self.before.pending } else { None }
             &&& record.prior.pending_stopped == self.before.pending_stopped
@@ -1332,12 +1333,14 @@ impl<H> ServiceCustody<H> {
             prelude@ matches Some(receipt) ==> old(self).pending matches Some(entry)
                 && origin@.handles.session().published_offer(&receipt, entry.payload()),
             origin@.handles.budget() + if prelude@.is_some() { 2nat } else { 0nat } == old(self).handles.budget(),
-            trace@.len() == 0 ==> *final(self) == origin@,
-            trace@.len() > 0 ==> trace@[0].before == origin@ && trace@.last().after == *final(self),
+            trace@.len() == 0 ==> *final(self) == origin@ && *final(hooks) == *old(hooks),
+            trace@.len() > 0 ==> trace@[0].before == origin@ && trace@.last().after == *final(self)
+                && trace@[0].selection_hooks == *old(hooks) && trace@.last().release_hooks == *final(hooks),
             offers@.len() == trace@.len(),
             forall|i: int| 0 <= i < trace@.len() ==>
                 #[trigger] trace@[i].valid(pulling) && trace@[i].authenticated(offers@[i]),
-            forall|i: int| 0 < i < trace@.len() ==> (#[trigger] trace@[i]).before == trace@[i - 1].after,
+            forall|i: int| 0 < i < trace@.len() ==> (#[trigger] trace@[i]).before == trace@[i - 1].after
+                && trace@[i].selection_hooks == trace@[i - 1].release_hooks,
 
             final(self).handles.session() == old(self).handles.session(),
             final(self).handles.budget() >= 2 * final(self).shuffle@.len(),
@@ -1415,12 +1418,14 @@ impl<H> ServiceCustody<H> {
             routed matches Some(receipt) ==> old(self).pending matches Some(entry)
                 && origin.handles.session().published_offer(&receipt, entry.payload()),
             origin.handles.budget() + if routed.is_some() { 2nat } else { 0nat } == old(self).handles.budget(),
-            trace.len() == 0 ==> *self == origin,
-            trace.len() > 0 ==> trace[0].before == origin && trace.last().after == *self,
+            trace.len() == 0 ==> *self == origin && *hooks == *old(hooks),
+            trace.len() > 0 ==> trace[0].before == origin && trace.last().after == *self
+                && trace[0].selection_hooks == *old(hooks) && trace.last().release_hooks == *hooks,
             offers.len() == trace.len(),
             forall|i: int| 0 <= i < trace.len() ==>
                 #[trigger] trace[i].valid(pulling) && trace[i].authenticated(offers[i]),
-            forall|i: int| 0 < i < trace.len() ==> (#[trigger] trace[i]).before == trace[i - 1].after,
+            forall|i: int| 0 < i < trace.len() ==> (#[trigger] trace[i]).before == trace[i - 1].after
+                && trace[i].selection_hooks == trace[i - 1].release_hooks,
 
                 bucket > 0, cap > 0,
                 cap == handle_count as int + 1,
