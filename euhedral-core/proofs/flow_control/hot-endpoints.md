@@ -9,8 +9,9 @@ Verus. Its standard Rust derives have their own reviewed boundary.
 ## Receiver
 
 Each attempt moves the pending value into the hook. A retry moves exactly the
-returned value into the next attempt. Backoff uses the existing spin, yield,
-and park sequence. The first terminal response ends the retry loop.
+returned value into the next attempt. The retry trace starts at the input
+frame and records each returned retry value through the terminal offer.
+Backoff uses the existing spin, yield, and park sequence. The first terminal response ends the retry loop.
 `Terminate` gives the returned value to the termination adapter, which converts
 it into a frame and kills it. `Cancel` drops the returned value plainly.
 
@@ -35,7 +36,8 @@ still use it.
 
 The source's native adapter retains the detached link until exclusive teardown.
 The slot's teardown receipt identifies the one published allocation and recovers
-its custody, whether it is still attached or detached. Raw link dereferences,
+its custody, whether it is still attached or detached. The receipt binds
+that custody to the original publication in the terminal history. Raw link dereferences,
 the relaxed retired-pointer store, and selecting that pointer for deallocation
 remain native lifetime obligations. The adapter relies on address 8 being
 reserved for the completion sentinel. Receiver dispatch, panic containment,
