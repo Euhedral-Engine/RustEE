@@ -71,6 +71,13 @@ impl<H: HttpService> TcpConnSource<H> {
                 head,
                 end_stream,
             } => {
+                if state
+                    .conn
+                    .as_ref()
+                    .is_some_and(|conn| conn.close_when_flushed)
+                {
+                    return;
+                }
                 state.record_request();
                 let Some(service) = state.service.as_ref() else {
                     return;
@@ -94,6 +101,15 @@ impl<H: HttpService> TcpConnSource<H> {
                                     h2.stop_recv_after_response(stream_id, H2ErrorCode::NoError);
                                 }
                             }
+                        }
+                        if resp_head.close_connection {
+                            if let Some(conn) = state.conn.as_mut()
+                                && let ConnProto::Http2(h2) = &mut conn.proto
+                            {
+                                h2.close_after_responses(Some(stream_id));
+                                conn.close_when_flushed = true;
+                            }
+                            self.finish_connection_close(state);
                         }
                     }
                     RouteDecision::Handle {
@@ -504,6 +520,7 @@ impl<H: HttpService> TcpConnSource<H> {
             request_ended: end_stream,
             response_head_sent: false,
             response_done: false,
+            close_after_response: false,
             h1_is_head: false,
             h1_version: Version::Http2,
             h1_keep_alive: true,
@@ -690,6 +707,7 @@ impl<H: HttpService> TcpConnSource<H> {
                 if let Some(s) = conn.streams.get_mut(&gen_id) {
                     s.response_head_sent = true;
                     s.response_done = end_stream;
+                    s.close_after_response = end_stream && head.close_connection;
                 }
                 if let ConnProto::Http2(h2) = &mut conn.proto {
                     let has_body = !body.is_empty();
@@ -710,6 +728,7 @@ impl<H: HttpService> TcpConnSource<H> {
                 };
                 if let Some(s) = conn.streams.get_mut(&gen_id) {
                     s.response_head_sent = true;
+                    s.close_after_response = head.close_connection;
                 }
                 if let ConnProto::Http2(h2) = &mut conn.proto {
                     let _ = h2.send_response(stream_id, &head, false);
@@ -791,6 +810,16 @@ impl<H: HttpService> TcpConnSource<H> {
             }
         }
 
+        if finished
+            && state
+                .conn
+                .as_ref()
+                .and_then(|c| c.streams.get(&gen_id))
+                .is_some_and(|s| s.close_after_response)
+        {
+            self.on_close_conn(state, gen_id);
+            return;
+        }
         if finished && let Some(conn) = state.conn.as_mut() {
             if let Some(s) = conn.streams.get_mut(&gen_id) {
                 s.response_done = true;
@@ -870,7 +899,7 @@ impl<H: HttpService> TcpConnSource<H> {
                     }
                 }
             }
-            if (h2.is_drained() || conn.close_when_flushed) && !h2.has_pending_write() {
+            if h2.is_drained() || (conn.close_when_flushed && h2.responses_flushed()) {
                 conn.closing_after_tx = true;
             }
         }

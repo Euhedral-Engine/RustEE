@@ -422,23 +422,30 @@ the stream has responded or ended, and return `Ok` once the command is accepted:
 changes anything is in the table. `Err(RefuseReason::QueueFull)` only when a caller-supplied
 bounded command queue is full.
 
-`close_connection()` writes what is queued first (the caller's own earlier sends included), then
-HTTP/2 sends `GOAWAY`, HTTP/3 closes with `H3_NO_ERROR`, and HTTP/1.1 stops answering; the
-transport closes and the `max_connections` slot is free. It waits for the peer to take the bytes,
-bounded only by `write_limit`, so a peer that never reads holds the slot when that is `None`.
-`abort_connection()` drops unsent data and closes at once; use it for a peer the service has judged
-dead (for example on its own `Clock`). `idle_limit` is the HTTP/1.1 keep-alive limit only.
+Use `ResponseHead::new(200).with_connection_close()` with `EarlyResponse` or a responder to
+close the connection after the response. For a streaming response, complete the body or send
+trailers to start the close.
 
-Every other stream on the connection is canceled: its `CancelHandle` fires, its sends are refused
+HTTP/1 sends `Connection: close` even on a keep-alive request. The server stops accepting
+new requests and writes earlier replies in order through the closing response. Later pipeline
+responses are discarded. A separate `close_connection()` command can still mark a queued
+response for close, but it cannot change a head the server already encoded.
+
+HTTP/2 and HTTP/3 use `GOAWAY` to stop new streams. HTTP/2 continues to process window updates
+until queued responses flush. HTTP/3 waits for QUIC to acknowledge completed responses before
+closing with `H3_NO_ERROR`. The transport then releases its `max_connections` slot.
+`abort_connection()` drops unsent data and closes at once on all protocols.
+
+The server cancels remaining streams. Each stream's `CancelHandle` fires, its sends are refused
 with `Canceled`, and a client-streaming request still open receives
 `ServerInbound::StreamAborted { reason: StreamAbortReason::LocalCancel }`.
 
 | State when asked | `close_connection()` | `abort_connection()` |
 |---|---|---|
-| Open, several streams | Others canceled; queued bytes written, then closed. | Everything dropped, closed now. |
+| Open, several streams | Earlier HTTP/1 replies and queued writes flush before close. | Everything dropped, closed now. |
 | Open, only this stream | Queued bytes written, then closed. | Closed now. |
 | Stream already responded or ended | Same as open. | Same as open. |
-| Close already asked | Ignored. | Closes now, unless already aborting. |
+| Close already asked | An earlier HTTP/1 slot can still request close. | Closes now, unless already aborting. |
 | Peer closed or reset first | Ignored; streams ended with `PeerClosed`. | Ignored. |
 | Server draining (`stop`) | Closes; the drain no longer waits for it. | Closes now. |
 | Server escalated (`stop_now`) | Ignored; already torn down. | Ignored. |
