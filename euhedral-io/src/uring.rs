@@ -132,7 +132,7 @@ struct Ring {
     registered: AtomicBool,
     /// Exclusive non-blocking access to the submission queue.
     sq: ClaimCell<()>,
-    /// Set when `enter` failed or unwound with SQEs queued in the submission ring.
+    /// Set while the kernel may still have published SQEs to consume.
     unsubmitted: AtomicBool,
     /// Dekker flag indicating one or more slots in `ops` have `CANCEL_NEEDED` set.
     has_pending_cancels: AtomicBool,
@@ -843,12 +843,16 @@ impl Ring {
             && sq_cap.saturating_sub(sq_len) >= needed
     }
 
-    /// Calls `enter` while holding `self.sq`, marking `unsubmitted = true` first so a panic inside
-    /// a test hook leaves queued SQEs recoverable by a later poll.
+    /// The caller holds `self.sq` and has dropped the publishing SQ view.
     fn submit_sq(&self, enter: &Enter) {
+        // Leave retries enabled across errors and unwinding.
         self.unsubmitted.store(true, Ordering::Release);
-        let err = enter(&self.uring.submitter()).is_err();
-        self.unsubmitted.store(err, Ordering::Release);
+        if enter(&self.uring.submitter()).is_ok() {
+            // SAFETY: the SQ claim is exclusive and no other SQ view is live.
+            // A successful enter may have consumed only a prefix.
+            let empty = unsafe { self.uring.submission_shared() }.is_empty();
+            self.unsubmitted.store(!empty, Ordering::Release);
+        }
     }
 
     /// Drains `CANCEL_NEEDED` slots from `self.ops` into `sq` while room exists.

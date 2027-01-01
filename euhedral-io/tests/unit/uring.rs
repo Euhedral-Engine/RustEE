@@ -791,6 +791,117 @@ fn a_refused_enter_is_handed_over_by_a_later_poll_and_completes_once() {
     assert_eq!(io.pending(), 0);
 }
 
+#[test]
+fn polling_submits_only_the_remaining_read_after_a_short_enter() {
+    let (_guard, file) = temp_file("short-enter", b"abcd");
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counted = calls.clone();
+    let io = AsyncIo::open_with(
+        Box::new(
+            move |submitter| match counted.fetch_add(1, Ordering::Relaxed) {
+                0 => Err(io::Error::from_raw_os_error(libc::EBUSY)),
+                // SAFETY: submit just the first of two independent pinned reads, without waiting.
+                1 => unsafe { submitter.enter::<libc::sigset_t>(1, 0, 0, None) },
+                2 => {
+                    let submitted = submitter.submit()?;
+                    assert_eq!(submitted, 1, "only the second read remains");
+                    Ok(submitted)
+                }
+                _ => panic!("both reads were already submitted"),
+            },
+        ),
+        MAX_PIECE,
+    )
+    .unwrap();
+    io.read(file.as_raw_fd(), 0, buf(2), then(1)).unwrap();
+    io.read(file.as_raw_fd(), 2, buf(2), then(2)).unwrap();
+    assert_eq!(calls.load(Ordering::Relaxed), 2);
+    io.reap();
+    assert_eq!(
+        calls.load(Ordering::Relaxed),
+        3,
+        "the poll must submit the second read"
+    );
+
+    let mut frames = poll(&io, 2);
+    frames.sort_unstable_by_key(|(tag, _)| *tag);
+    assert_eq!(frames.len(), 2);
+    for ((tag, frame), (id, bytes)) in frames.into_iter().zip([(1, b"ab"), (2, b"cd")]) {
+        assert_eq!(tag, id);
+        let done = frame.done.unwrap();
+        assert_eq!(done.result.unwrap(), 2);
+        assert_eq!(done.buf.bytes, bytes);
+    }
+    assert_eq!(io.pending(), 0);
+    assert!(!uring_of(&io).has_aux_pending());
+}
+
+#[test]
+fn polling_retries_a_queued_cancel_after_a_zero_progress_enter() {
+    let (ours, _silent) = socket_pair(4096);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counted = calls.clone();
+    let io = AsyncIo::open_sized(
+        Box::new(
+            move |submitter| match counted.fetch_add(1, Ordering::Relaxed) {
+                0 => Err(io::Error::from_raw_os_error(libc::EBUSY)),
+                // SAFETY: submit the pinned receive and its linked timeout together, leaving the cancel.
+                1 => unsafe { submitter.enter::<libc::sigset_t>(2, 0, 0, None) },
+                2 => Ok(0),
+                3 => submitter.submit(),
+                _ => panic!("the cancel was already submitted"),
+            },
+        ),
+        MAX_PIECE,
+        4,
+    )
+    .unwrap();
+    let id = io
+        .recv_with(
+            ours.as_raw_fd(),
+            buf(1),
+            OpOptions {
+                limit: Some(Duration::from_secs(3600)),
+            },
+            then(7),
+        )
+        .unwrap();
+    io.cancel(id);
+    let transport = uring_of(&io);
+    let ring = transport.rings[0].get().unwrap();
+    assert_eq!(io.reap(), 0);
+    assert_eq!(
+        calls.load(Ordering::Relaxed),
+        3,
+        "yield after one retry without progress"
+    );
+    assert_eq!(ring.in_kernel.load(Ordering::Acquire), 3);
+    assert_eq!(transport.aux_in_kernel.load(Ordering::Acquire), 2);
+    io.reap();
+    assert_eq!(
+        calls.load(Ordering::Relaxed),
+        4,
+        "the next poll must submit the cancel"
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while ring.in_kernel.load(Ordering::Acquire) > 0 {
+        assert!(
+            Instant::now() < deadline,
+            "receive, timeout and cancel did not all complete"
+        );
+        io.reap();
+    }
+    assert_eq!(ring.timeline.completed(), 3);
+    assert!(!transport.has_aux_pending());
+    let mut frames = pull_all(&io);
+    assert_eq!(frames.len(), 1);
+    let (tag, frame) = frames.pop().unwrap();
+    assert_eq!(tag, 7);
+    assert!(Cancelled::is(&frame.done.unwrap().result.unwrap_err()));
+    assert_eq!(io.pending(), 0);
+}
+
 /// The stand-in backend with pieces of at most `max_piece` bytes: every read, write and send
 /// longer than that completes short and is resubmitted for the rest.
 fn short_pieces(max_piece: usize) -> Arc<AsyncIo> {
