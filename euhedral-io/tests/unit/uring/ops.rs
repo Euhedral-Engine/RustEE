@@ -198,9 +198,13 @@ fn alloc_reuse_bumps_generation_and_stale_tokens_are_ignored() {
 fn interrupted_links_join_in_either_order_and_ignore_retired_generations() {
     let slab = OpSlab::new(1);
     let slot = slab.alloc().unwrap();
+    slab.set_deadline(slot, 123);
     let (token, generation, piece, ()) = slab.open(slot, 42, |_, _| ());
     assert!(!slab.finish_issue(slot, generation, piece));
-    assert!(matches!(slab.reap_link(token, true), LinkState::InFlight));
+    assert!(matches!(
+        slab.reap_link(token, true),
+        LinkState::InFlight(123)
+    ));
     let (_, _, cell) = slab.take_busy(token).unwrap();
     assert!(cell.link_reaped());
     assert!(!cell.link_failed());

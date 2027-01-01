@@ -164,6 +164,8 @@ pub(super) enum CancelAction {
 /// One slot in [`OpSlab`]: its atomic state word and operation payload.
 pub(super) struct OpCell<T> {
     word: AtomicU64,
+    /// Published with the issuing word. The CQ reader cannot borrow the in-flight payload.
+    deadline_ns: AtomicU64,
     op: UnsafeCell<Option<T>>,
 }
 
@@ -176,6 +178,7 @@ impl<T> OpCell<T> {
     fn new() -> Self {
         Self {
             word: AtomicU64::new(Word::idle(0).0),
+            deadline_ns: AtomicU64::new(0),
             op: UnsafeCell::new(None),
         }
     }
@@ -307,7 +310,7 @@ impl<T> OpCell<T> {
 /// The main operation when its linked timeout is reaped by the single CQ reader.
 pub(super) enum LinkState {
     Retired,
-    InFlight,
+    InFlight(u64),
     Interrupted,
 }
 
@@ -462,6 +465,14 @@ impl<T> OpSlab<T> {
         Some(unsafe { &*base.add(at) })
     }
 
+    /// The SQ owner sets this before publishing a linked operation. Rearms keep the same limit.
+    pub(super) fn set_deadline(&self, slot: u32, deadline_ns: u64) {
+        self.cell(slot)
+            .expect("allocated slot")
+            .deadline_ns
+            .store(deadline_ns, Ordering::Relaxed);
+    }
+
     /// Populates an idle slot returned by [`alloc`](Self::alloc), builds its submission entry
     /// via `build`, and publishes the slot in [`State::Issuing`].
     ///
@@ -544,7 +555,7 @@ impl<T> OpSlab<T> {
                 return if seen.state() == State::Busy {
                     LinkState::Interrupted
                 } else {
-                    LinkState::InFlight
+                    LinkState::InFlight(cell.deadline_ns.load(Ordering::Relaxed))
                 };
             }
         }
