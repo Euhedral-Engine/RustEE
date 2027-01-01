@@ -18,9 +18,12 @@
   and view, the lower offer supplies an accepted publication receipt for that
   queue and item. The native roster does not carry those witnesses across
   every offer in a traversal or worker removal.
-- A wake drain installs the exact snapshot taken from its mailbox, or retains
-  the current snapshot on an empty observation. The epoch decision advances
-  the served epoch and selects a wake for a differing epoch or for a replaced
-  snapshot at a nonzero epoch. Atomic observations, the claim and final
-  recheck protocol, and operating-system thread unparking remain outside these
-  registry proofs.
+- A wake drain iteration claims the slot, installs the exact snapshot
+  removed from its mailbox, and evaluates the wake decision against the first
+  sampled epoch. The claim release is followed by an SC fence. If the second
+  epoch sample still equals the served epoch, the same thread checks the
+  mailbox after the fence. The iteration stops on a failed claim or on that
+  empty mailbox observation. The receipt tracks the snapshot, both observed
+  epochs, and the release, fence, and mailbox recheck events. Epoch loads are
+  callback observations. Their SC event identities, wake publication ordering,
+  and operating-system thread unparking remain outside this proof.
