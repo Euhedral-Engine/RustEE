@@ -535,18 +535,6 @@ fn an_invalid_partition_reports_the_requested_index_and_partition_count() {
     };
 }
 
-#[test]
-fn completion_during_a_request_leaves_no_demand() {
-    let mut runner = PipelineRunner::new(&PipelineFrame::<i32>::builder(), drop, true);
-    let source = executed(&runner);
-    let outcome = runner.submit(1).unwrap();
-    runner.complete_gracefully();
-    source.request(1);
-    assert_eq!(status(outcome), Status::Success);
-    assert!(runner.is_complete());
-    assert_eq!(runner.demand(), 0);
-}
-
 /// Fails when told of completion.
 struct FailingCompletion;
 
@@ -597,36 +585,6 @@ fn admission_racing_completion_never_strands_a_submission() {
         assert_eq!(runner.size(), 0);
         assert!(runner.is_complete());
     }
-}
-
-#[test]
-fn completing_while_a_stage_runs_cancels_its_chain_when_it_returns() {
-    let gate = Gate::new();
-    let entering = gate.clone();
-    let mut runner = PipelineRunner::new(
-        &PipelineFrame::<i32>::builder().fan_out(move |value| {
-            entering.pass();
-            value
-        }),
-        |_| panic!("a cancelled chain reached the consumer"),
-        true,
-    );
-    let source = executed(&runner);
-    let active = runner.submit(1).unwrap();
-    let queued = runner.submit(2).unwrap();
-    thread::scope(|scope| {
-        let source = source.clone();
-        let requesting = scope.spawn(move || source.request(1));
-        gate.await_entered();
-        runner.complete();
-        assert!(pending(&active));
-        assert!(pending(&queued));
-        gate.release();
-        requesting.join().unwrap();
-    });
-    assert_eq!(status(active), Status::Cancelled);
-    assert_eq!(status(queued), Status::Cancelled);
-    assert_eq!(runner.size(), 0);
 }
 
 #[test]
@@ -796,12 +754,15 @@ fn a_kill_fires_the_callback_only_once_the_running_chain_has_ended() {
         gate.await_entered();
         runner.complete();
         assert_eq!(seen.load(Ordering::SeqCst), 0, "a chain is still running");
+        assert!(pending(&active));
+        assert!(pending(&queued));
         gate.release();
         requesting.join().unwrap();
     });
     assert_eq!(seen.load(Ordering::SeqCst), 0b11 + 1, "both ended first");
     assert_eq!(status(active), Status::Cancelled);
     assert_eq!(status(queued), Status::Cancelled);
+    assert_eq!(runner.size(), 0);
 }
 
 #[test]
@@ -817,9 +778,11 @@ fn a_graceful_completion_fires_the_callback_when_the_last_chain_has_ended() {
     );
     runner.complete_gracefully();
     assert_eq!(seen.load(Ordering::SeqCst), 0, "a chain is still queued");
-    drive(&runner, &source);
+    source.request(1);
     assert_eq!(seen.load(Ordering::SeqCst), 1 + 1);
     assert_eq!(status(outcome), Status::Success);
+    assert!(runner.is_complete());
+    assert_eq!(runner.demand(), 0);
 }
 
 #[test]

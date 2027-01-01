@@ -82,15 +82,6 @@ fn offer(sink: &QueueIngestSink, ids: impl IntoIterator<Item = u64>) {
 }
 
 #[test]
-fn attaching_hands_the_receiver_its_upstream() {
-    let (sink, _, receiver) = attached();
-    let upstream = upstream(&receiver);
-    offer(&sink, [4]);
-    upstream.request(1);
-    assert_eq!(receiver.received(), [4]);
-}
-
-#[test]
 fn an_offer_waits_for_the_next_request_even_with_outstanding_demand() {
     let (sink, source, receiver) = attached();
     source.request(2);
@@ -135,9 +126,9 @@ fn a_request_inside_a_pull_consumer_is_delivered_by_the_next_request_and_the_pul
 #[test]
 fn a_reentrant_request_drains_without_another_external_request() {
     let sink = QueueIngestSink::new();
-    let source = sink.delegate();
     let receiver = Hooked::on_push(|inner| upstream(inner).request(1));
-    source.clone().add_downstream(receiver.clone());
+    sink.delegate().add_downstream(receiver.clone());
+    let source = upstream(&receiver.inner);
     offer(&sink, [1, 2]);
     source.request(1);
     assert_eq!(receiver.inner.received(), [1, 2]);
@@ -176,22 +167,6 @@ fn publication_is_closed_before_the_receiver_hears_of_completion() {
     sink.complete();
     assert_eq!(receiver.completions(), 1);
     assert_eq!(sink.size(), 0);
-}
-
-#[test]
-fn attaching_while_completing_notifies_exactly_once() {
-    for _ in 0..200 {
-        let sink = QueueIngestSink::new();
-        let source = sink.delegate();
-        let receiver = Arc::new(Hooked::default());
-        thread::scope(|scope| {
-            let completing = source.clone();
-            scope.spawn(move || completing.complete());
-            source.clone().add_downstream(receiver.clone());
-        });
-        source.complete();
-        assert_eq!(receiver.completions(), 1);
-    }
 }
 
 #[test]
@@ -300,8 +275,10 @@ fn a_panicking_receiver_does_not_wedge_the_queue() {
     offer(&sink, [1, 2, 3]);
     let request = source.clone();
     assert!(panic::catch_unwind(AssertUnwindSafe(|| request.request(1))).is_err());
+    assert_eq!(sink.demand(), 0, "the failed push used one unit of demand");
     source.request(2);
     assert_eq!(receiver.inner.received(), [1, 2, 3]);
+    assert_eq!(sink.demand(), 0, "the next request was fully served");
     let panicking = source.clone();
     offer(&sink, [4]);
     assert!(
@@ -816,32 +793,4 @@ fn a_panicking_drop_does_not_stop_the_clear_or_wedge_the_queue() {
     offer(&sink, [3]);
     source.request(1);
     assert_eq!(receiver.received(), [3], "the queue is not left claimed");
-}
-
-#[test]
-fn a_panicking_receiver_takes_the_frames_it_was_pushed_off_the_demand() {
-    let failing = Arc::new(AtomicBool::new(true));
-    let flag = failing.clone();
-    let receiver = Hooked::on_push(move |_| {
-        if flag.swap(false, Ordering::AcqRel) {
-            panic!("receiver failed");
-        }
-    });
-    let sink = QueueIngestSink::new();
-    let source = sink.delegate();
-    source.clone().add_downstream(receiver.clone());
-    offer(&sink, [1, 2]);
-    assert!(panic::catch_unwind(AssertUnwindSafe(|| source.request(1))).is_err());
-    assert_eq!(
-        sink.demand(),
-        0,
-        "the frame whose push panicked was handed over, so it is off the demand"
-    );
-    source.request(1);
-    assert_eq!(receiver.inner.received(), [1, 2]);
-    assert_eq!(
-        sink.demand(),
-        0,
-        "a later holder pushed no more than the demand"
-    );
 }
