@@ -19,6 +19,20 @@ pub(in crate::flow_control) struct Value(Arc<dyn Any + Send + Sync>);
 #[verifier::external_body]
 pub(in crate::flow_control) struct WeakValue(Weak<dyn Any + Send + Sync>);
 
+#[repr(transparent)]
+#[verifier::external_body]
+pub(in crate::flow_control) struct ErasedPtr(*const (dyn Any + Send + Sync));
+
+pub uninterp spec fn pointer_allocation(pointer: &ErasedPtr) -> nat;
+
+#[inline]
+#[verifier::external_body]
+pub(in crate::flow_control) fn erased_ptr(owner: &Value) -> (pointer: ErasedPtr)
+    ensures pointer_allocation(&pointer) == strong_allocation(owner),
+{
+    ErasedPtr(Arc::as_ptr(&owner.0))
+}
+
 pub uninterp spec fn strong_allocation(value: &Value) -> nat;
 
 pub uninterp spec fn weak_allocation(value: &WeakValue) -> nat;
@@ -179,14 +193,6 @@ pub assume_specification<'a, 'b, T: ?Sized>[<RefMut<'a, T> as DerefMut>::deref_m
 } // verus!
 
 #[cfg(not(verus_keep_ghost))]
-impl Value {
-    #[inline]
-    pub(in crate::flow_control) fn as_ptr(&self) -> *const (dyn Any + Send + Sync) {
-        Arc::as_ptr(&self.0)
-    }
-}
-
-#[cfg(not(verus_keep_ghost))]
 impl Clone for Value {
     fn clone(&self) -> Self {
         clone_strong(self)
@@ -198,4 +204,21 @@ impl Clone for WeakValue {
     fn clone(&self) -> Self {
         Self(self.0.clone())
     }
+}
+
+#[verus_verify]
+#[cfg_attr(verus_keep_ghost, verifier::external_body)]
+#[inline]
+#[verus_spec(value =>
+    with Ghost(owner): Ghost<&'a Value>
+    requires pointer_allocation(&pointer) == strong_allocation(owner),
+    ensures
+        value.is_some() <==> stored_type::<T>(strong_allocation(owner)),
+        value.is_some() ==> *value.unwrap() == stored_value::<T>(strong_allocation(owner)),
+)]
+pub(in crate::flow_control) unsafe fn project_retained<'a, T: Send + Sync + 'static>(
+    pointer: ErasedPtr,
+) -> Option<&'a T> {
+    // SAFETY: the caller retains the allocation and traits of the pointer for the returned borrow.
+    unsafe { (&*pointer.0).downcast_ref::<T>() }
 }

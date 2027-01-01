@@ -1,11 +1,14 @@
 // verus: proven
 //! Callback-local owners retain values by epoch.
 
-use self::native::{Value, WeakValue, clone_strong, data_ptr, downgrade, project_data, upgrade};
+use self::native::{
+    ErasedPtr, Value, WeakValue, clone_strong, data_ptr, downgrade, erased_ptr, project_data,
+    upgrade,
+};
 #[cfg(verus_keep_ghost)]
 use self::native::{
-    data_address, exclusive_owner, exclusive_value, shared_owner, shared_value, stored_type,
-    stored_value, strong_allocation, weak_allocation,
+    data_address, exclusive_owner, exclusive_value, pointer_allocation, shared_owner, shared_value,
+    stored_type, stored_value, strong_allocation, weak_allocation,
 };
 #[cfg(verus_keep_ghost)]
 use std::cell::Ref;
@@ -590,6 +593,62 @@ impl<T> Held<T> {
         self.used = 0;
     }
 
+}
+
+impl Held<Value> {
+    #[inline]
+    pub(super) fn pin(&self, epoch: u64) -> (pointer: Option<ErasedPtr>)
+        requires self.initialized(),
+        ensures retained_pointer(self.entries(), epoch, pointer),
+    {
+        let owner = self.find(epoch)?;
+        Some(erased_ptr(owner))
+    }
+
+    #[inline]
+    pub(super) fn retain(&mut self, epoch: u64, owner: Value) -> (pointer: ErasedPtr)
+        requires old(self).appendable(),
+        ensures
+            final(self).appendable(),
+            final(self).entries() == old(self).entries().push((epoch, owner)),
+            pointer_allocation(&pointer) == strong_allocation(&owner),
+    {
+        let pointer = erased_ptr(&owner);
+        self.push(epoch, owner);
+        pointer
+    }
+}
+
+pub(super) closed spec fn retained_pointer(
+    entries: Seq<(u64, Value)>, epoch: u64, pointer: Option<ErasedPtr>,
+) -> bool {
+    match pointer {
+        Some(pointer) => exists|i: int| 0 <= i < entries.len()
+            && (#[trigger] entries[i]).0 == epoch
+            && pointer_allocation(&pointer) == strong_allocation(&entries[i].1)
+            && forall|j: int| 0 <= j < i ==> (#[trigger] entries[j]).0 != epoch,
+        None => forall|i: int| 0 <= i < entries.len() ==> (#[trigger] entries[i]).0 != epoch,
+    }
+}
+
+#[inline]
+pub(super) fn cold_pin(entries: &[(u64, Value)], epoch: u64) -> (pointer: Option<ErasedPtr>)
+    ensures retained_pointer(entries@, epoch, pointer),
+{
+    let owner = retained(entries, epoch)?;
+    Some(erased_ptr(owner))
+}
+
+#[inline]
+pub(super) fn retain_cold(entries: &mut Vec<(u64, Value)>, epoch: u64, owner: Value)
+    -> (pointer: ErasedPtr)
+    ensures
+        final(entries)@ == old(entries)@.push((epoch, owner)),
+        pointer_allocation(&pointer) == strong_allocation(&owner),
+{
+    let pointer = erased_ptr(&owner);
+    entries.push((epoch, owner));
+    pointer
 }
 
 pub(super) closed spec fn retained_value<T>(entries: Seq<(u64, T)>, epoch: u64, value: Option<&T>) -> bool {

@@ -26,14 +26,13 @@ use super::identity::{IdentityAllocator, successor};
 use super::registry::UpstreamRegistry;
 #[cfg(test)]
 use super::view_storage::HELD_INLINE;
-use super::view_storage::native::{Value, same_weak_allocation, try_exclusive};
+use super::view_storage::native::{Value, project_retained, same_weak_allocation, try_exclusive};
 use super::view_storage::{
-    EntryValue, FullRead, Held, SlotRead, Slots, SnapshotEntry, SnapshotSlot, install_snapshot,
-    promote_snapshot, read_full, retained, snapshot_value, with_snapshot,
+    EntryValue, FullRead, Held, SlotRead, Slots, SnapshotEntry, SnapshotSlot, cold_pin,
+    install_snapshot, promote_snapshot, read_full, retain_cold, snapshot_value, with_snapshot,
 };
 use euhedral_data_structures::queues::{Consumer, MpscQueue, Multi, Producer, Single};
 use euhedral_data_structures::sync::{HotScope, LifecycleMutex};
-use std::any::Any;
 use std::cell::RefCell;
 use std::marker::PhantomData;
 use std::sync::atomic::{AtomicBool, Ordering, fence};
@@ -927,23 +926,18 @@ impl View<'_> {
         held: &RefCell<Held<Value>>,
         cell: &Cell<T>,
     ) -> Option<&T> {
-        let existing = held.borrow().find(cell.epoch).map(Value::as_ptr);
+        let existing = held.borrow().pin(cell.epoch);
         let pointer = match existing {
             Some(pointer) => pointer,
             None => match Self::upgrade(state, cell) {
-                Found::Value(value) => {
-                    let pointer = value.as_ptr();
-                    held.borrow_mut().push(cell.epoch, value);
-                    pointer
-                }
+                Found::Value(value) => held.borrow_mut().retain(cell.epoch, value),
                 Found::Cold => return self.cold_get(cell),
                 Found::Nothing => return None,
             },
         };
         // SAFETY: `held` keeps a clone of the `Arc` for the whole call, so the value lives as long as `self`;
         // an entry is only ever added, and a value is an `Arc` allocation, which does not move.
-        let value: &(dyn Any + Send + Sync) = unsafe { &*pointer };
-        value.downcast_ref::<T>()
+        unsafe { project_retained(pointer) }
     }
 
     /// The cell's current value under the lock, kept for the rest of the call.
@@ -954,20 +948,18 @@ impl View<'_> {
             return None;
         }
         let mut cold = self.cold.take().unwrap_or_default();
-        let existing = retained(&cold, cell.epoch).map(Value::as_ptr);
+        let existing = cold_pin(&cold, cell.epoch);
         let pointer = match existing {
             Some(pointer) => Some(pointer),
-            None => cell.views.value(cell.id, cell.epoch).map(|value| {
-                let pointer = value.as_ptr();
-                cold.push((cell.epoch, value));
-                pointer
-            }),
+            None => cell
+                .views
+                .value(cell.id, cell.epoch)
+                .map(|value| retain_cold(&mut cold, cell.epoch, value)),
         };
         self.cold.set(Some(cold));
         // SAFETY: `cold` keeps a clone of the `Arc` for the whole call, so the value lives as long as `self`; an entry
         // is only ever added, and a value is an `Arc` allocation, which does not move (the vector may).
-        let value: &(dyn Any + Send + Sync) = unsafe { &*pointer? };
-        value.downcast_ref::<T>()
+        unsafe { project_retained(pointer?) }
     }
 
     /// Upgrades the light reader's reference to a cell's value (one reference-count update, and no copy of the weak
