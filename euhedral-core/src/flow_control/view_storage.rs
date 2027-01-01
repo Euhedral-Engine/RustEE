@@ -1,6 +1,9 @@
 // verus: proven
 //! Callback-local owners retain values by epoch.
 
+#[cfg(verus_keep_ghost)]
+use self::native::CellContents;
+use self::native::{borrow_contents, borrow_shared_contents, release_shared, return_contents};
 use self::native::{
     ErasedPtr, Value, WeakValue, clone_strong, data_ptr, downgrade, erased_ptr, project_data,
     upgrade,
@@ -596,6 +599,18 @@ impl<T> Held<T> {
 
 }
 
+/// The light callback owns this cache until its references expire.
+#[repr(transparent)]
+pub(super) struct RetainedCache {
+    cell: RefCell<Held<Value>>,
+}
+
+impl RetainedCache {
+    pub(super) closed spec fn owns(&self, contents: &CellContents<Held<Value>>) -> bool {
+        contents.matches(&self.cell) && contents.value().appendable()
+    }
+}
+
 impl Held<Value> {
     #[inline]
     pub(super) fn pin(&self, epoch: u64) -> (pointer: Option<ErasedPtr>)
@@ -709,5 +724,54 @@ impl Clone for EntryValue {
             raw_ptr: self.raw_ptr,
             slot: self.slot.clone(),
         }
+    }
+}
+
+#[verus_verify]
+impl RetainedCache {
+    #[inline]
+    #[verus_spec(cache =>
+        with -> contents: Tracked<CellContents<Held<Value>>>
+        ensures cache.owns(&contents@), contents@.value().entries().len() == 0,
+    )]
+    pub(super) fn new() -> Self {
+        proof_decl! { let tracked contents; }
+        let cell = {
+            proof_with! { => Tracked(contents) }
+            native::new_contents(Held::new())
+        };
+        proof_with! { |= Tracked(contents) }
+        Self { cell }
+    }
+
+    #[inline]
+    #[verus_spec(pointer =>
+        with Tracked(contents): Tracked<&CellContents<Held<Value>>>
+        requires self.owns(contents),
+        ensures retained_pointer(contents.value().entries(), epoch, pointer),
+    )]
+    pub(super) fn pin(&self, epoch: u64) -> Option<ErasedPtr> {
+        let guard = verus_exec_expr! { borrow_shared_contents(&self.cell, Tracked(contents)) };
+        let pointer = guard.pin(epoch);
+        release_shared(guard);
+        pointer
+    }
+
+    #[inline]
+    #[verus_spec(pointer =>
+        with Tracked(contents): Tracked<CellContents<Held<Value>>>
+            -> after: Tracked<CellContents<Held<Value>>>
+        requires self.owns(&contents),
+        ensures
+            self.owns(&after@),
+            after@.value().entries() == contents.value().entries().push((epoch, value)),
+            pointer_allocation(&pointer) == strong_allocation(&value),
+    )]
+    pub(super) fn retain(&self, epoch: u64, value: Value) -> ErasedPtr {
+        let mut guard = verus_exec_expr! { borrow_contents(&self.cell, Tracked(contents)) };
+        let pointer = guard.get_mut().retain(epoch, value);
+        let _after = return_contents(guard);
+        proof_with! { |= _after }
+        pointer
     }
 }

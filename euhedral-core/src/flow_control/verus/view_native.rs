@@ -2,9 +2,7 @@
 //! Standard reference-counted allocation operations used by views.
 
 use std::any::Any;
-#[cfg(verus_keep_ghost)]
-use std::cell::Ref;
-use std::cell::{RefCell, RefMut};
+use std::cell::{Ref, RefCell, RefMut};
 #[cfg(verus_keep_ghost)]
 use std::ops::{Deref, DerefMut};
 use std::sync::Arc;
@@ -189,6 +187,90 @@ pub assume_specification<'a, 'b, T: ?Sized>[<RefMut<'a, T> as DerefMut>::deref_m
         exclusive_owner(final(guard)) == exclusive_owner(old(guard)),
 ;
 
+
+/// Exclusive proof ownership of the contents between successful borrows.
+#[allow(dead_code, reason = "erased RefCell continuity permission")]
+pub tracked struct CellContents<T> {
+    cell: RefCell<T>,
+    value: T,
+}
+
+impl<T> CellContents<T> {
+    pub closed spec fn matches(&self, cell: &RefCell<T>) -> bool { self.cell == *cell }
+
+    pub closed spec fn value(&self) -> T { self.value }
+}
+
+pub(in crate::flow_control) struct BorrowedContents<'a, T> {
+    guard: RefMut<'a, T>,
+}
+
+impl<'a, T> BorrowedContents<'a, T> {
+    pub closed spec fn owner(&self) -> &'a RefCell<T> {
+        exclusive_owner(&self.guard)
+    }
+
+    pub closed spec fn value(&self) -> T {
+        *exclusive_value(&self.guard)
+    }
+
+    #[inline]
+    pub(in crate::flow_control) fn get_mut(&mut self) -> (value: &mut T)
+        ensures
+            *value == old(self).value(),
+            *final(value) == final(self).value(),
+            final(self).owner() == old(self).owner(),
+    {
+        &mut self.guard
+    }
+}
+
+/// Read the contents held by a live shared guard.
+#[verifier::external_body]
+#[inline]
+pub(in crate::flow_control) fn borrow_shared_contents<'a, T>(
+    cell: &'a RefCell<T>,
+    Tracked(contents): Tracked<&'a CellContents<T>>,
+) -> (guard: Ref<'a, T>)
+    requires contents.matches(cell),
+    ensures shared_owner(&guard) == cell, *shared_value(&guard) == contents.value(),
+{
+    cell.borrow()
+}
+
+#[verifier::external_body]
+#[inline]
+pub(in crate::flow_control) fn release_shared<T>(guard: Ref<'_, T>)
+    no_unwind
+{
+    drop(guard);
+}
+
+/// Move proof ownership of the contents into a live native guard.
+#[verifier::external_body]
+#[inline]
+pub(in crate::flow_control) fn borrow_contents<'a, T>(
+    cell: &'a RefCell<T>,
+    Tracked(contents): Tracked<CellContents<T>>,
+) -> (borrowed: BorrowedContents<'a, T>)
+    requires contents.matches(cell),
+    ensures borrowed.owner() == cell, borrowed.value() == contents.value(),
+{
+    BorrowedContents { guard: cell.borrow_mut() }
+}
+
+/// Consume the guard that holds proof ownership and return that ownership to the cell.
+#[verifier::external_body]
+#[inline]
+pub(in crate::flow_control) fn return_contents<T>(
+    borrowed: BorrowedContents<'_, T>,
+) -> (out: Tracked<CellContents<T>>)
+    ensures out@.matches(borrowed.owner()), out@.value() == borrowed.value(),
+{
+    drop(borrowed);
+    Tracked::assume_new()
+}
+
 } // verus!
 
 #[cfg(not(verus_keep_ghost))]
@@ -211,4 +293,16 @@ impl ErasedPtr {
     pub(in crate::flow_control) fn as_ptr(&self) -> *const (dyn Any + Send + Sync) {
         self.0
     }
+}
+
+#[verus_verify]
+#[cfg_attr(verus_keep_ghost, verifier::external_body)]
+#[inline]
+#[verus_spec(cell =>
+    with -> contents: Tracked<CellContents<T>>
+    ensures contents@.matches(&cell), contents@.value() == value,
+)]
+pub(in crate::flow_control) fn new_contents<T>(value: T) -> RefCell<T> {
+    proof_with! { |= Tracked::assume_new() }
+    RefCell::new(value)
 }
