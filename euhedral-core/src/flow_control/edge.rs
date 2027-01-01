@@ -1,5 +1,5 @@
 use super::edge_flag::EdgeFlag;
-use super::edge_tag::{EdgeTag, INSTALLING, READY};
+use super::edge_slot::EdgeSlot;
 use super::registry::UpstreamRegistry;
 use super::upstream_queue::UpstreamHandle;
 use super::vertex::LatticeVertex;
@@ -9,8 +9,6 @@ use crate::frames::{Failure, FrameBox};
 use crate::generics::LatticeReceiver;
 use crate::utils::spin_wait;
 use std::any::Any;
-use std::cell::UnsafeCell;
-use std::mem::MaybeUninit;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
 
@@ -146,21 +144,12 @@ pub struct LatticeEdge {
     /// concrete internal dispatch.
     self_edge: Weak<LatticeEdge>,
     parent: Cell<ParentRef>,
-    /// Publication state for the inline `downstream` slot (`EMPTY` -> `INSTALLING` -> `READY`).
-    downstream_state: EdgeTag,
-    /// Inline downstream installed once by `install_downstream` and dropped when the edge drops.
-    downstream: UnsafeCell<MaybeUninit<Downstream>>,
+    downstream: EdgeSlot<Downstream>,
     closed: EdgeFlag,
     /// Whether the receiver below was told the edge completed: the closing thread and an attach that finds the
     /// edge closed both try, and the first to take the flag tells.
     told: EdgeFlag,
 }
-
-// SAFETY: `downstream` is written once by the single thread that transitions `downstream_state`
-// from `EMPTY` to `INSTALLING`, published via a `SeqCst` store of
-// `READY`, and thereafter only read through shared references after an `Acquire` load
-// observes `READY`. `Downstream` is `Send + Sync`.
-unsafe impl Sync for LatticeEdge {}
 
 impl LatticeEdge {
     /// A plain edge in `registry`, ignoring demand while `drain` is set.
@@ -184,8 +173,7 @@ impl LatticeEdge {
             node,
             self_edge: Weak::new(),
             parent: registry.cell(),
-            downstream_state: EdgeTag::new(),
-            downstream: UnsafeCell::new(MaybeUninit::uninit()),
+            downstream: EdgeSlot::new(),
             closed: EdgeFlag::new(),
             told: EdgeFlag::new(),
         }
@@ -195,33 +183,21 @@ impl LatticeEdge {
     /// after the winning installation finishes publishing. Sequentially consistent, as Java's
     /// `compareAndSet` is: [`close_edge`](Self::close_edge) pairs with it.
     fn install_downstream(&self, downstream: Downstream) -> Result<(), Downstream> {
-        let (claimed, install) = self.downstream_state.claim();
-        if claimed {
-            // SAFETY: winning `EMPTY -> INSTALLING` grants exclusive write access to
-            // `downstream`; no reader accesses it until `READY` is stored below.
-            unsafe {
-                (*self.downstream.get()).write(downstream);
-            }
-            self.downstream_state.publish(install);
-            Ok(())
-        } else {
-            spin_wait::await_while(|| self.downstream_state.load().0 == INSTALLING);
-            Err(downstream)
+        self.await_installation(self.downstream.try_install(downstream))
+    }
+
+    fn await_installation<T>(&self, outcome: Result<T, Downstream>) -> Result<T, Downstream> {
+        if outcome.is_err() {
+            spin_wait::await_while(|| self.downstream.installing());
         }
+        outcome
     }
 
     /// The downstream, if one is installed (Java's `getAcquire`). It lives as long as the edge:
     /// nothing replaces or frees it before the edge drops.
     #[inline]
     fn downstream(&self) -> Option<&Downstream> {
-        if self.downstream_state.load().0 == READY {
-            // SAFETY: `READY` is stored with `SeqCst` (Release) only after
-            // `downstream` is initialized, and nothing mutates it again before `Drop`, which the
-            // borrow of `self` rules out.
-            Some(unsafe { (*self.downstream.get()).assume_init_ref() })
-        } else {
-            None
-        }
+        self.downstream.get()
     }
 
     pub fn registry(&self) -> &Arc<UpstreamRegistry> {
@@ -346,12 +322,12 @@ impl LatticeEdge {
     /// instead. A receiver added to an edge that has closed is told it completed, once, whether the edge took it or
     /// refused it.
     pub fn add_downstream(&self, receiver: Arc<dyn LatticeReceiver>) {
-        let receiver = match self.install_downstream(Downstream::Receiver(receiver)) {
-            Ok(()) => {
-                // The close may have run before the receiver was installed and found nobody to tell.
-                if self.closed.load(Ordering::SeqCst) {
-                    self.tell_complete();
-                }
+        let (outcome, _) = self
+            .downstream
+            .install_receiver(&self.closed, Downstream::Receiver(receiver));
+        let receiver = match self.await_installation(outcome) {
+            Ok(receiver) => {
+                self.tell_complete(receiver);
                 return;
             }
             Err(Downstream::Receiver(receiver)) => receiver,
@@ -433,16 +409,14 @@ impl LatticeEdge {
     /// or drops it plainly if there is none or the edge has closed.
     #[inline(always)]
     pub(crate) fn push_in_view(&self, view: &View<'_>, frame: FrameBox) {
-        match self.live_downstream() {
-            Some(Downstream::Vertex(vertex)) => vertex.push_in_view(view, frame),
-            Some(Downstream::Cache(cache)) => cache.push_direct(frame),
-            Some(Downstream::Receiver(receiver)) => receiver.push(frame),
-            Some(Downstream::CustomNode(node)) => node.push(frame),
-            Some(Downstream::Edge(next)) => {
-                LatticeVertex::push_edge_in_view_loop(view, next, frame)
-            }
-            None => {}
-        }
+        self.downstream
+            .send(&self.closed, frame, |downstream, frame| match downstream {
+                Downstream::Vertex(vertex) => vertex.push_in_view(view, frame),
+                Downstream::Cache(cache) => cache.push_direct(frame),
+                Downstream::Receiver(receiver) => receiver.push(frame),
+                Downstream::CustomNode(node) => node.push(frame),
+                Downstream::Edge(next) => LatticeVertex::push_edge_in_view_loop(view, next, frame),
+            });
     }
 
     /// Passes `error` to the downstream, if any.
@@ -461,18 +435,13 @@ impl LatticeEdge {
     /// load of the slot. No reference count: the slot's value lives as long as the edge.
     #[inline]
     pub(crate) fn live_downstream(&self) -> Option<&Downstream> {
-        if self.closed.load(Ordering::Relaxed) {
-            return None;
-        }
-        self.downstream()
+        self.downstream.live(&self.closed).0
     }
 
     /// Tells the receiver below, if any, that the edge completed, unless something did already.
-    fn tell_complete(&self) {
-        if let Some(Downstream::Receiver(receiver)) = self.downstream()
-            && self.told.set().0
-        {
-            receiver.on_complete();
+    fn tell_complete(&self, downstream: Option<&Downstream>) {
+        if let Some(Downstream::Receiver(receiver)) = downstream {
+            self.told.notify(|| receiver.on_complete());
         }
     }
 
@@ -481,10 +450,11 @@ impl LatticeEdge {
     pub fn close_edge(&self) -> bool {
         // A successful close fences before checking the slot. Either an attach observes closure
         // or the close observes its publication.
-        if !self.closed.begin_close().0 {
+        let (closed, downstream, _) = self.downstream.close_and_get(&self.closed);
+        if !closed {
             return false;
         }
-        self.tell_complete();
+        self.tell_complete(downstream);
         true
     }
 
@@ -494,18 +464,6 @@ impl LatticeEdge {
         match self.parent() {
             Some(parent) => parent.defer_child_retirement(self, action),
             None => action(),
-        }
-    }
-}
-
-impl Drop for LatticeEdge {
-    fn drop(&mut self) {
-        if self.downstream_state.tag_for_drop() == READY {
-            // SAFETY: `&mut self` rules out any concurrent access, and `READY` proves
-            // `downstream` was initialized and not yet dropped.
-            unsafe {
-                self.downstream.get_mut().assume_init_drop();
-            }
         }
     }
 }

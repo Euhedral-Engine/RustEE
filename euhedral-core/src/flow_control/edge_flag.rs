@@ -2,8 +2,8 @@
 //! The first set owns the transition right.
 
 use core::sync::atomic::Ordering;
-use euhedral_weak_memory::atomic_weak::*;
 use euhedral_weak_memory::atomic_weak::full_fence::*;
+use euhedral_weak_memory::atomic_weak::*;
 use euhedral_weak_memory::invariant::ObjectiveInvariant;
 use euhedral_weak_memory::thread_view::ViewSeen;
 use vstd::cell::CellId;
@@ -11,10 +11,10 @@ use vstd::invariant::InvariantPredicate;
 use vstd::open_atomic_invariant;
 use vstd::prelude::*;
 use vstd::resource::Loc;
-use vstd::thread::IsThread;
 use vstd::resource::ghost_var::GhostVar;
 #[cfg(verus_keep_ghost)]
 use vstd::resource::ghost_var::GhostVarAuth;
+use vstd::thread::IsThread;
 
 verus! {
 
@@ -85,16 +85,32 @@ impl EdgeFlag {
     }
 
     #[inline]
+    pub(crate) fn sample(&self, order: Ordering) -> (out: (bool, Ghost<LoadData>))
+        requires order == Ordering::Acquire || order == Ordering::Relaxed || order == Ordering::SeqCst,
+        ensures out.1@.order == order, out.0 == (out.1@.timestamp != self.initial()),
+    {
+        proof { use_type_invariant(self); }
+        let ghost initial = self.initial();
+        let tracked mut view = ViewSeen::new();
+        let value;
+        let ghost receipt;
+        open_atomic_invariant!(self.invariant.borrow().inner() => state => {
+            let (seen, Ghost(load)) = self.atomic.load(order, Tracked(&mut view), Tracked(&state.0));
+            value = seen;
+            proof {
+                receipt = load;
+                assert(state.0.hist().get_value(load.timestamp) == Some(seen));
+                assert(state.0.hist().get_value(initial) == Some(false));
+            }
+        });
+        (value, Ghost(receipt))
+    }
+
+    #[inline]
     pub(crate) fn load(&self, order: Ordering) -> bool
         requires order == Ordering::Acquire || order == Ordering::Relaxed || order == Ordering::SeqCst,
     {
-        proof { use_type_invariant(self); }
-        let tracked mut view = ViewSeen::new();
-        let value;
-        open_atomic_invariant!(self.invariant.borrow().inner() => state => {
-            value = self.atomic.load(order, Tracked(&mut view), Tracked(&state.0)).0;
-        });
-        value
+        self.sample(order).0
     }
 
     #[inline]
@@ -148,7 +164,7 @@ impl EdgeFlag {
     }
 
     #[inline]
-    pub(crate) fn set(&self) -> (out: (bool, Tracked<Option<Right>>))
+    fn set(&self) -> (out: (bool, Tracked<Option<Right>>))
         ensures
             out.0 == out.1@.is_some(),
             out.1@ matches Some(right) ==> right.id() == self.transition(),
@@ -160,11 +176,27 @@ impl EdgeFlag {
     }
 
     #[inline]
-    pub(crate) fn begin_close(&self)
-        -> (out: (bool, Tracked<Option<Right>>, Ghost<Option<(Event, Event)>>))
+    pub(crate) fn notify(&self, callback: impl FnOnce()) -> (out: (bool, Tracked<Option<Right>>))
+        requires callback.requires(()),
+        ensures
+            out.0 == out.1@.is_some(),
+            out.1@ matches Some(right) ==> right.id() == self.transition(),
+            out.0 ==> callback.ensures((), ()),
+    {
+        let (won, right) = self.set();
+        if won {
+            callback();
+        }
+        (won, right)
+    }
+
+    #[inline]
+    pub(crate) fn begin_close(&self, local: &mut LocalOrder)
+        -> (out: (bool, Tracked<Option<Right>>, Ghost<Option<(Event, Event)>>, Tracked<Option<IsThread>>))
         ensures
             out.0 == out.1@.is_some(),
             out.0 == out.2@.is_some(),
+            out.0 == out.3@.is_some(),
             out.1@ matches Some(right) ==> right.id() == self.transition(),
             out.2@ matches Some((swap, fence)) ==> swap.occurred() && fence.occurred()
                 && swap.execution() == execution() && fence.execution() == execution()
@@ -173,19 +205,48 @@ impl EdgeFlag {
                     timestamp: self.initial() + 1,
                     seq_cst: true,
                 })
-                && fence.kind() == EventKind::Fence && sequenced_before(swap, fence),
+                && fence.kind() == EventKind::Fence && sequenced_before(swap, fence)
+                && fence.thread() == out.3@.unwrap()@ && final(local).last() == Some(fence),
     {
-        let mut local = LocalOrder::begin();
         let tracked mut view = ViewSeen::new();
         let (won, right, Ghost(swap), Tracked(set_thread)) =
-            self.set_recorded(&mut local, Tracked(&mut view));
+            self.set_recorded(local, Tracked(&mut view));
         if !won {
-            return (false, right, Ghost(None));
+            return (false, right, Ghost(None), Tracked(None));
         }
-        let (Ghost(fence), Tracked(fence_thread)) = fence_sc(&mut local, Tracked(&mut view));
+        let (Ghost(fence), Tracked(fence_thread)) = fence_sc(local, Tracked(&mut view));
         proof { set_thread.agrees(fence_thread); }
-        (true, right, Ghost(Some((swap, fence))))
+        (true, right, Ghost(Some((swap, fence))), Tracked(Some(fence_thread)))
     }
+    #[inline]
+    pub(crate) fn load_sc(&self, local: &mut LocalOrder)
+        -> (out: (bool, Ghost<Event>, Tracked<IsThread>))
+        ensures
+            records(*old(local), *final(local), out.2@, out.1@),
+            out.1@.is_sc_load(),
+            out.1@.kind() matches EventKind::Load { location, source }
+                && location == self.location() && (out.0 == (source != self.initial())),
+    {
+        proof { use_type_invariant(self); }
+        let ghost initial = self.initial();
+        let tracked mut view = ViewSeen::new();
+        let value;
+        let ghost receipt;
+        let tracked thread;
+        open_atomic_invariant!(self.invariant.borrow().inner() => state => {
+            let (seen, Ghost(load), Ghost(event), Tracked(id)) =
+                self.atomic.load_sc_event(local, Tracked(&mut view), Tracked(&state.0));
+            value = seen;
+            proof {
+                receipt = event;
+                thread = id;
+                assert(state.0.hist().get_value(load.timestamp) == Some(seen));
+                assert(state.0.hist().get_value(initial) == Some(false));
+            }
+        });
+        (value, Ghost(receipt), Tracked(thread))
+    }
+
 }
 
 } // verus!
