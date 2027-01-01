@@ -2,6 +2,11 @@
 
 [Verus](https://github.com/verus-lang/verus) checks the release operations
 for [ingest](proofs/README.md#ingest) and selected ingest callers.
+The [queue](proofs/ingest/queue.md#receiver-handoff) and
+[single-use](proofs/ingest/single-use.md#stop-and-retry) proofs follow a
+frame to the consumer or receiver callback. The
+[pipeline](proofs/ingest/pipeline_runner.md) connects submission to
+frame disposition and reporting.
 
 The [frame proofs](proofs/README.md#frames) cover exclusive ownership,
 the [default Frame methods](proofs/frames/ownership.md#default-frame-methods),

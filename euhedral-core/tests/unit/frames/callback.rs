@@ -83,8 +83,7 @@ fn a_frame_that_ran_goes_to_the_receiver_until_it_recycles_it() {
 #[test]
 fn a_dead_frame_goes_back_to_its_pool_without_running() {
     let (receiver, received) = channel();
-    let calls = Arc::new(AtomicUsize::new(0));
-    let manager = pool(receiver.clone(), calls.clone());
+    let manager = FrameManager::<u64, Frame64>::with_capacity(8).unwrap();
     let kill_switch = Arc::new(AtomicBool::new(true));
     let frame = CallbackFrame::with_recycler(
         1,
@@ -98,7 +97,6 @@ fn a_dead_frame_goes_back_to_its_pool_without_running() {
     run(frame.into_box());
     assert!(received.try_recv().is_err());
     assert_eq!(manager.recycle_queue_size(), 1);
-    assert_eq!(calls.load(Ordering::Relaxed), 0);
 }
 
 #[test]

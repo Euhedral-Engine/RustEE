@@ -5,7 +5,7 @@ use crate::frames::{Failure, FrameError, Status};
 use crate::generics::{AbstractExecutor, CloneableObject, LatticeReceiver, LatticeTerminal};
 use crate::impls::DefaultExecutor;
 use euhedral_data_structures::sync::Callback;
-use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Barrier, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};

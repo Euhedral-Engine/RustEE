@@ -31,15 +31,15 @@ pub(super) const CLOSED: u8 = 2;
 pub(super) const WAITING: u8 = 3;  // CLOSED | HELD
 pub(super) const ARRIVED: u8 = 7;  // WAITING with one party finished
 
-type Right = (GhostVarAuth<bool>, GhostVar<bool>);
+pub(super) type Right = (GhostVarAuth<bool>, GhostVar<bool>);
 type Held<T> = (Access<T>, Right);
-type Outcome<N> = (N, Tracked<Option<Right>>, Ghost<Option<(u8, bool)>>, Ghost<Option<Transition>>);
+pub(super) type Outcome<N> = (N, Tracked<Option<Right>>, Ghost<Option<(u8, bool)>>, Ghost<Option<Transition>>);
 type Closing = (bool, Ghost<Transition>, Tracked<Option<Right>>, Tracked<Option<Right>>);
 type Transition = (AtomicHistory<u8>, nat);
 type Claim<T> = (Option<T>, Tracked<Option<Held<T>>>, Ghost<Option<Transition>>, u8, Tracked<Option<Right>>);
 // The first arrival records whether the holder arrived before notification.
 type Phase = (u8, nat, bool, Option<bool>);
-type Cursor = Option<(GhostVar<Phase>, ViewSeen)>;
+pub(super) type Cursor = Option<(GhostVar<Phase>, ViewSeen)>;
 type Book = Option<GhostVarAuth<Phase>>;
 type Key<T> = (CellId, Loc, nat, T, Loc, Loc, Option<Loc>, AtomicPointsTo<u8>);
 pub(super) closed spec fn phase(c: Cursor) -> u8 { c.unwrap().0@.0 }
@@ -265,7 +265,8 @@ impl<T> Slot<T> {
                 (demand == 0 ==> phase(final(witness)@) == READY) &&
                 (demand > 0 ==> out.2@.unwrap().0 == READY) &&
                 (out.0 == 0 ==> phase(final(witness)@) == READY && out.1@.is_none()) &&
-                (out.0 == 1 ==> phase(final(witness)@) >= CLOSED && fired(final(witness)@))),
+                (out.0 == 1 ==> phase(final(witness)@) >= CLOSED && fired(final(witness)@)
+                    && callbacks.0.ensures((), ()) && callbacks.2.ensures((), ()))),
             old(witness)@.is_some() && phase(old(witness)@) != READY ==>
                 out.0 == 0 && out.1@.is_none() && phase(final(witness)@) == phase(old(witness)@),
             out.3@.is_some() == (out.0 == 1 || (out.2@ == Some((READY, true)) && out.1@.is_none())),
@@ -329,7 +330,8 @@ impl<T> Slot<T> {
             old(witness)@.is_some() ==> phase(old(witness)@) == READY ==> (
                 (demand > 0 && out.2@.unwrap().1 ==> out.0) &&
                 (!out.0 ==> phase(final(witness)@) == READY) &&
-                (out.0 ==> phase(final(witness)@) >= CLOSED && fired(final(witness)@))),
+                (out.0 ==> phase(final(witness)@) >= CLOSED && fired(final(witness)@)
+                    && callbacks.0.ensures((), ()) && callbacks.2.ensures((), ()))),
             out.3@.is_some() == out.0,
             out.0 == out.1@.is_some(),
             out.3@ matches Some((h, time)) ==> Self::observed(true, h, time)

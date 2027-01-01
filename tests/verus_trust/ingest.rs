@@ -74,11 +74,11 @@ const HOSTS: &[Adapter] = &[
 const SINGLE_USE_DISPATCH: &[(&str, &str)] = &[
     (
         "pull",
-        "61075e8f5369b6f0f6f00957ac1e2faa79c63cf70ef986d952f15150c32b85a8",
+        "5363e057f3416c69e935b5b4202170637a51d7b9833fe4abf655cdc275ae7fad",
     ),
     (
         "request",
-        "3bf824ff2575797491956b376f656c1829b8941f9103f2b89554062db696a5d8",
+        "f93d4f33810078c53c160da563b15f059aa6716962d5594a96e074cba35f7994",
     ),
     (
         "dispose",

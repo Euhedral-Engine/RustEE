@@ -60,6 +60,14 @@ mod header_flags;
 mod header_proof;
 #[path = "../frames/base/header_values.rs"]
 pub(crate) mod header_values;
+#[path = "../ingest/verus/array.rs"]
+mod ingest_array;
+#[path = "../ingest/verus/dead_letter.rs"]
+mod ingest_dead_letter;
+#[path = "../ingest/verus/queue.rs"]
+mod ingest_queue;
+#[path = "../ingest/verus/single_use.rs"]
+mod ingest_single_use;
 #[path = "../generics/key_slot/home.rs"]
 pub(crate) mod key_home;
 #[path = "../generics/key_slot/pacing.rs"]
@@ -68,6 +76,8 @@ pub(crate) mod key_pacing;
 mod once_continuation;
 #[path = "../ingest/pipeline_runner/outcome.rs"]
 mod outcome;
+#[path = "../ingest/pipeline_runner/verus/chain.rs"]
+mod pipeline_chain;
 #[path = "../frames/pipeline/payload.rs"]
 mod pipeline_payload;
 #[path = "../frames/pipeline/report.rs"]

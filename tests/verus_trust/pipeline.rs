@@ -1,7 +1,7 @@
 //! The public runner may only use the checked admission, submission and outcome protocols.
 
 use super::rules::{
-    required_effects, unconditional_item_start, unconditional_module_item,
+    method_body, required_effects, unconditional_item_start, unconditional_module_item,
     unconditional_private_module, unique_item_body, unsafe_impl_count,
 };
 use super::tokens::tokens;
@@ -30,7 +30,7 @@ const METHODS: &[(&str, &str)] = &[
     ),
     (
         "kill",
-        "let (closed, cancelled, last) = self.admission.cancel( || self.kill_switch.store(true, Ordering::SeqCst), || panic::catch_unwind(AssertUnwindSafe(|| self.source.close_unfired())), &self.cancellation_ready, || { panic::catch_unwind(AssertUnwindSafe(|| { self.source.discard_queued(::core::mem::drop) })) }, ); let finished = panic::catch_unwind(AssertUnwindSafe(|| { if last { self.end(); } })); if let Err(panic) = closed.and(cancelled).and(finished) { panic::resume_unwind(panic); }",
+        "let (closed, cancelled, last) = self.admission.cancel( &self.kill_switch, AtomicBool::store, || panic::catch_unwind(AssertUnwindSafe(|| self.source.close_unfired())), &self.cancellation_ready, || { panic::catch_unwind(AssertUnwindSafe(|| { self.source.discard_queued(::core::mem::drop) })) }, ); let finished = panic::catch_unwind(AssertUnwindSafe(|| { if last { self.end(); } })); if let Err(panic) = closed.and(cancelled).and(finished) { panic::resume_unwind(panic); }",
     ),
     (
         "cancel_queued",
@@ -111,6 +111,16 @@ pub(super) fn problems(sources: &[Source]) -> Vec<String> {
     {
         issues.push("missing pipeline exports".to_owned());
     }
+    let admission = contents("euhedral-core/src/ingest/pipeline_runner/admission.rs");
+    let store = tokens("kill(switch, true, Ordering::SeqCst);");
+    if unconditional_item_start(&admission, &tokens("use core::sync::atomic::Ordering;")).is_none()
+        || method_body(&admission, "cancel").and_then(|body| unconditional_item_start(body, &store))
+            != Some(0)
+    {
+        issues.push(format!(
+            "{RUNNER}: cancellation must store the kill switch first"
+        ));
+    }
     let body = contents(RUNNER);
     for module in ["admission", "submission", "outcome", "cancellation"] {
         let path = format!("euhedral-core/src/ingest/pipeline_runner/{module}.rs");
@@ -150,7 +160,7 @@ pub(super) fn problems(sources: &[Source]) -> Vec<String> {
         "use super::queue::{DEFAULT_CHUNK, Ending, Owner, QueueSource};",
         "use admission::Admission;",
         "use cancellation::Cancellation;",
-        "use std::sync::atomic::{AtomicBool, Ordering};",
+        "use std::sync::atomic::AtomicBool;",
         "use std::sync::Arc;",
         "use crate::frames::{Chain, FrameBox, Outcome, PipelineBuilder, PipelineFrame};",
     ] {

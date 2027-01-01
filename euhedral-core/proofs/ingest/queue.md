@@ -150,3 +150,20 @@ The final destructor uses an ordinary scan once exclusive ownership makes
 further count observations impossible. Initial batch acceptance and a
 global equality between the count and all outstanding items remain open.
 The [core proof boundaries](../../PROOFS.md) apply throughout.
+
+## Receiver handoff
+
+The [handoff proof](../../src/ingest/verus/queue.rs) joins a successful
+counted offer to a scan of the same partition, count and producer
+session. When the scan reaches the published position, its dequeue
+receipt authenticates the original item and the publication view.
+The consumer gets that item and the scan debits one held entry per
+delivery. Acceptance alone does not guarantee a later scan.
+
+Pull combines the completion check with the caller's mutable stop test.
+A stateful test can return different answers on successive visits.
+Both checks are negative for each delivered item. A retained front has a positive
+completion check or a positive stop test. The next partition can still
+use the remaining budget. Request checks completion only. The callback
+contracts apply on normal return and leave the consumer's behavior
+after handoff open.

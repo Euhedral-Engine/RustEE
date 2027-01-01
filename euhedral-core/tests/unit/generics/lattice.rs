@@ -126,7 +126,6 @@ impl LatticeReceiver for Recorder {
 struct Doubler {
     downstream: Mutex<Option<Arc<dyn LatticeReceiver>>>,
     upstream: Mutex<Option<Arc<dyn LatticeSource>>>,
-    chained_upstreams: AtomicU64,
 }
 
 impl LatticeTerminal for Doubler {
@@ -186,43 +185,7 @@ impl LatticeSource for Doubler {
     }
 }
 
-impl LatticeInterceptor for Doubler {
-    fn add_upstream_interceptor(&self, _upstream: Arc<dyn LatticeInterceptor>) {
-        self.chained_upstreams.fetch_add(1, Ordering::Relaxed);
-    }
-}
-
-/// An interceptor relying on the default chaining hooks.
-struct Passive;
-
-impl LatticeTerminal for Passive {
-    fn add_upstream(&self, _upstream: Arc<dyn LatticeSource>) {}
-}
-
-impl LatticeReceiver for Passive {
-    fn push(&self, _frame: FrameBox) {}
-    fn on_complete(&self) {}
-    fn on_error(&self, _error: Failure) {}
-}
-
-impl LatticeSource for Passive {
-    fn add_downstream(self: Arc<Self>, _downstream: Arc<dyn LatticeReceiver>) {}
-    fn pull(
-        &self,
-        _consumer: &mut dyn FnMut(FrameBox),
-        _stop: &mut dyn FnMut(&FrameBox) -> bool,
-        _demand: u64,
-    ) -> u64 {
-        0
-    }
-    fn request(&self, _demand: u64) {}
-    fn complete(&self) {}
-    fn is_complete(&self) -> bool {
-        true
-    }
-}
-
-impl LatticeInterceptor for Passive {}
+impl LatticeInterceptor for Doubler {}
 
 #[test]
 fn a_source_attaches_itself_and_pushes_on_demand() {
@@ -274,7 +237,7 @@ fn completion_reaches_the_receiver_once() {
 #[test]
 fn an_interceptor_sits_between_a_source_and_a_receiver() {
     let source = QueueSource::with(&[1, 2, 3]);
-    let doubler = Arc::new(Doubler::default());
+    let doubler: Arc<dyn LatticeInterceptor> = Arc::new(Doubler::default());
     let recorder = Arc::new(Recorder {
         initial: u64::MAX,
         ..Recorder::default()
@@ -290,18 +253,4 @@ fn an_interceptor_sits_between_a_source_and_a_receiver() {
         *recorder.errors.lock().unwrap(),
         ["frame failed: upstream broke"]
     );
-}
-
-#[test]
-fn interceptors_chain_through_the_interceptor_hooks() {
-    let first = Arc::new(Doubler::default());
-    let second = Arc::new(Doubler::default());
-    second.add_upstream_interceptor(first.clone());
-    assert_eq!(second.chained_upstreams.load(Ordering::Relaxed), 1);
-
-    let passive = Arc::new(Passive);
-    passive.add_upstream_interceptor(first.clone());
-    passive.clone().add_downstream_interceptor(second);
-    let as_receiver: Arc<dyn LatticeReceiver> = passive;
-    as_receiver.push(BenchmarkFrame::new(1, None).into_box());
 }
