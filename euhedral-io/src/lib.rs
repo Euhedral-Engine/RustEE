@@ -572,16 +572,18 @@ pub struct AsyncIoOptions {
     /// `2..=MAX_RING_ENTRIES` (`32_768`), and `ring_entries * cq_multiplier` must not overflow
     /// `u32`. Default [`DEFAULT_RING_ENTRIES`] (`256`).
     pub ring_entries: u32,
-    /// Completion-queue size multiplier relative to [`ring_entries`](Self::ring_entries). Must be
-    /// in `1..=8`. Linux io_uring only; ignored on other engines. Default
-    /// [`DEFAULT_CQ_MULTIPLIER`] (`2`).
+    /// Kernel completion queue multiplier relative to [`ring_entries`](Self::ring_entries).
+    /// Must be in `1..=8`. io_uring uses at least four entries. The number of completed
+    /// frames waiting for delivery can grow with submissions. Ignored on other engines.
+    /// Default [`DEFAULT_CQ_MULTIPLIER`] (`2`).
     pub cq_multiplier: u32,
-    /// Fraction divisor of completion-queue capacity reserved for kernel cancellations (`0`
-    /// disables the reserve; otherwise must be at least `2`, and `ring_entries * cq_multiplier`
-    /// must be at least `3`). Linux io_uring only; ignored on other engines. Default
-    /// [`DEFAULT_CANCEL_RESERVE_DIVISOR`] (`8`).
+    /// Divisor of kernel completion queue capacity reserved for io_uring cancellations.
+    /// `0` keeps only the one entry needed for cancellation progress. Otherwise the divisor
+    /// must be at least `2` and `ring_entries * cq_multiplier` at least `3`.
+    /// Ignored on other engines. Default [`DEFAULT_CANCEL_RESERVE_DIVISOR`] (`8`).
     pub cancel_reserve_divisor: u32,
-    /// Maximum number of per-thread kernel rings. Must be in `1..=u16::MAX as usize` (Windows
+    /// Maximum number of per-thread kernel rings. On io_uring a thread releases its ring
+    /// for reuse when it exits. Must be in `1..=u16::MAX as usize` (Windows
     /// IoRing supports at most `256` rings). Default [`DEFAULT_MAX_RINGS`] (`256`).
     pub max_rings: usize,
     /// Maximum concurrent operations per operation slab. Must be in `64..=((1 << 20) - 1)`.
@@ -1782,10 +1784,11 @@ enum AsyncIoInner {
 ///   block the worker); `then` and any buffer are returned uncalled instead of dropped. When the
 ///   kernel ring is momentarily full or contended, the operation is accepted and retried
 ///   automatically until it completes once.
-/// - **An operation belongs to the thread that submitted it:** io_uring cancels it (`ECANCELED`, or
-///   `EINTR`) if that thread exits first. Lattice workers live as long as the lattice. On
-///   Windows an operation is not cancelled when its thread exits (a ring is not tied to a thread,
-///   and a handle joined to a completion port keeps its I/O), but rely only on the contract above.
+/// - **Thread exit:** by default io_uring can cancel pending operations with `ECANCELED` or
+///   `EINTR` if the submitting thread exits. See
+///   [`preserve_socket_operations_on_thread_exit`](Self::preserve_socket_operations_on_thread_exit)
+///   for sockets that move between drivers. Windows keeps pending I/O on thread exit.
+/// - Keep borrowed sockets open until their operations finish, including after a cancel request.
 /// - **Handles on Windows** must be opened for overlapped I/O (`FILE_FLAG_OVERLAPPED`: [`open_path`]
 ///   does, and Rust's sockets are) and must not skip the port on success
 ///   (`FILE_SKIP_COMPLETION_PORT_ON_SUCCESS`): a handle of either kind is refused with
@@ -2678,6 +2681,21 @@ impl AsyncIo {
                 options,
                 attached: false,
             }))
+        }
+    }
+
+    /// Keeps accepts, receives and sends alive across submitting thread exits on io_uring.
+    ///
+    /// Thread safe and permanent for this engine. Applies to pending and future socket
+    /// operations, including UDP and kernel TLS. Call before switching drivers and keep
+    /// polling the same engine. Explicit cancellation, deadlines and progress are preserved.
+    /// Connects and file operations retain their default behavior. Other backends are unchanged.
+    pub fn preserve_socket_operations_on_thread_exit(&self) {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        if let AsyncIoInner::Uring(engine) = &self.inner {
+            engine
+                .transport()
+                .preserve_socket_operations_on_thread_exit();
         }
     }
 

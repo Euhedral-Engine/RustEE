@@ -20,16 +20,16 @@ use std::fmt;
 use std::io;
 use std::os::fd::RawFd;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::Duration;
 
-use euhedral_core::generics::SourceCell;
+use euhedral_core::generics::{SourceCell, contain_completion_panic};
 use euhedral_data_structures::sync::ClaimCell;
 use euhedral_graph::{Gate, Timeline};
 use io_uring::{IoUring, Probe, Submitter, opcode, squeue, types};
 
-use self::ops::{CancelAction, OpSlab};
+use self::ops::{CancelAction, LinkState, OpCell, OpSlab, unpack_user_data};
 use super::ktls::{self, TLS_CMSG_BYTES, TLS_CMSG_WORDS, TlsRecordType};
 use super::linux::read_dir_chunk_linux;
 use super::transport::{
@@ -45,19 +45,27 @@ use super::{
 /// Replaces `io_uring_enter`: the native call, or a test stand-in.
 type Enter = dyn Fn(&Submitter<'_>) -> io::Result<usize> + Send + Sync;
 
+#[repr(u8)]
+enum SocketRecovery {
+    Disabled = 0,
+    Enabled = 1,
+    Closed = 2,
+}
+
 /// The `io_uring` transport: one kernel ring per submitting thread, implementing [`Transport`].
 ///
 /// Thread safe: submissions, cancellations, and partition polls may run concurrently from any
 /// worker thread without blocking.
 pub(crate) struct UringTransport {
     id: usize,
+    socket_recovery: AtomicU8,
     /// Per-thread rings by lane index; each slot initializes once after reserving its index in
     /// `ring_count`.
     rings: Box<[OnceLock<Arc<Ring>>]>,
     ring_count: AtomicUsize,
     /// Monotonic CQE completion counters shared with `StageGraph`'s `LanePool` (`len >= 1`).
     timelines: Box<[Arc<IoTimeline>]>,
-    /// Auxiliary kernel entries (`IGNORED` CQEs from `LinkTimeout` and `AsyncCancel`) currently in
+    /// Auxiliary kernel entries (CQEs from `LinkTimeout` and `AsyncCancel`) currently in
     /// flight across all rings.
     aux_in_kernel: AtomicUsize,
     enter: Box<Enter>,
@@ -84,15 +92,30 @@ impl fmt::Debug for UringTransport {
     }
 }
 
-/// User data for auxiliary SQEs whose completion carries no user operation (`IORING_OP_ASYNC_CANCEL`
-/// and `IORING_OP_LINK_TIMEOUT`).
+/// Cancellation acknowledgments have no user operation.
 const IGNORED: u64 = u64::MAX;
+/// Outside the 20-bit slab index. The upper 32 bits still identify the generation.
+const LINK_TIMEOUT: u64 = 1 << 31;
 
 static NEXT_ID: AtomicUsize = AtomicUsize::new(1);
 
 thread_local! {
     /// Calling thread's ring for each live `UringTransport` (keyed by `id`).
-    static MINE: RefCell<Vec<(usize, Weak<Ring>)>> = const { RefCell::new(Vec::new()) };
+    static MINE: RefCell<Vec<RingLease>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Thread exit releases registration without pinning a closed engine or replacing its slab.
+struct RingLease {
+    engine: usize,
+    ring: Weak<Ring>,
+}
+
+impl Drop for RingLease {
+    fn drop(&mut self) {
+        if let Some(ring) = self.ring.upgrade() {
+            ring.registered.store(false, Ordering::Release);
+        }
+    }
 }
 
 /// One submitting thread's kernel ring and in-flight operation slab.
@@ -105,17 +128,19 @@ struct Ring {
     index: u32,
     /// Monotonic CQE completion counter advanced on every reaped CQE.
     timeline: Arc<IoTimeline>,
+    /// One submitting thread per registration. Pollers and cancellers still share the SQ.
+    registered: AtomicBool,
     /// Exclusive non-blocking access to the submission queue.
     sq: ClaimCell<()>,
     /// Set when `enter` failed or unwound with SQEs queued in the submission ring.
     unsubmitted: AtomicBool,
     /// Dekker flag indicating one or more slots in `ops` have `CANCEL_NEEDED` set.
     has_pending_cancels: AtomicBool,
-    /// Single-poller gate for reading the completion queue.
-    cq: SourceCell<()>,
+    /// The CQ reader keeps one interrupted token across SQ contention.
+    cq: SourceCell<Option<u64>>,
     /// Lock-free generation-tagged table of active kernel operations on this ring.
     ops: OpSlab<Op>,
-    /// Entries currently in the kernel ring (submitted and not yet reaped); `<= capacity`.
+    /// Reserved CQ credits, including interrupted operations awaiting resubmission.
     in_kernel: AtomicUsize,
     capacity: usize,
     /// Completion-queue entries reserved exclusively for `IORING_OP_ASYNC_CANCEL`.
@@ -417,6 +442,23 @@ enum OpKind {
 }
 
 impl OpKind {
+    // A negative result moved no bytes or accepted no descriptor. A connect can still
+    // be in progress on the socket after interruption.
+    fn can_rearm(&self) -> bool {
+        matches!(
+            self,
+            Self::Accept { .. }
+                | Self::Recv { .. }
+                | Self::RecvUdp { .. }
+                | Self::RecvTls { .. }
+                | Self::Send { .. }
+                | Self::SendVectored { .. }
+                | Self::SendTo { .. }
+                | Self::SendUdp { .. }
+                | Self::SendTlsControl { .. }
+        )
+    }
+
     fn moved_before(&self) -> usize {
         match self {
             Self::Read { buf_offset, .. }
@@ -484,6 +526,20 @@ enum BuiltSqe {
     Linked([squeue::Entry; 2]),
 }
 
+impl BuiltSqe {
+    /// # Safety
+    /// The caller reserved SQ room and keeps the operation pinned until reap.
+    unsafe fn push(self, sq: &mut squeue::SubmissionQueue<'_>) {
+        let ok = match self {
+            // SAFETY: every pointer targets the pinned operation or its owned buffer.
+            Self::One(entry) => unsafe { sq.push(&entry) }.is_ok(),
+            // SAFETY: the timeout also lives in the pinned operation.
+            Self::Linked(pair) => unsafe { sq.push_multiple(&pair) }.is_ok(),
+        };
+        assert!(ok, "SQ push failed after room check");
+    }
+}
+
 impl Op {
     fn build_sqes(&mut self, user_data: u64, max_piece: usize) -> BuiltSqe {
         let entry = self.entry(user_data, max_piece);
@@ -493,7 +549,7 @@ impl Op {
                 let timeout = opcode::LinkTimeout::new(&raw const limit.spec)
                     .flags(types::TimeoutFlags::ABS)
                     .build()
-                    .user_data(IGNORED);
+                    .user_data(user_data | LINK_TIMEOUT);
                 BuiltSqe::Linked([entry.flags(squeue::Flags::IO_LINK), timeout])
             }
         }
@@ -733,7 +789,8 @@ fn build_uring(ring_entries: u32, cq_multiplier: u32) -> io::Result<IoUring> {
                 ),
             )
         })?;
-        builder.setup_cqsize(cq_entries);
+        // The smallest power of two that holds a linked pair and its cancel.
+        builder.setup_cqsize(cq_entries.max(4));
     }
     builder.build(ring_entries)
 }
@@ -749,9 +806,9 @@ impl Ring {
         slab_max_chunk: u32,
     ) -> Self {
         let capacity = uring.params().cq_entries() as usize;
-        // A linked pair must always fit between the operations' room and the cancel reserve.
+        // Even silent peers must be cancellable without first completing an operation.
         let reserve = if cancel_reserve_divisor == 0 {
-            0
+            1
         } else {
             (capacity / cancel_reserve_divisor as usize)
                 .max(1)
@@ -765,10 +822,11 @@ impl Ring {
             uring,
             index,
             timeline,
+            registered: AtomicBool::new(true),
             sq: ClaimCell::new(()),
             unsubmitted: AtomicBool::new(false),
             has_pending_cancels: AtomicBool::new(false),
-            cq: SourceCell::new(()),
+            cq: SourceCell::new(None),
             ops: OpSlab::with_chunks(max_ops_per_slab, slab_min_chunk, slab_max_chunk),
             in_kernel: AtomicUsize::new(0),
             capacity,
@@ -1010,6 +1068,7 @@ impl UringTransport {
             .collect();
         Ok(Self {
             id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
+            socket_recovery: AtomicU8::new(SocketRecovery::Disabled as u8),
             rings: (0..options.max_rings).map(|_| OnceLock::new()).collect(),
             ring_count: AtomicUsize::new(0),
             timelines,
@@ -1026,6 +1085,19 @@ impl UringTransport {
         })
     }
 
+    pub(super) fn preserve_socket_operations_on_thread_exit(&self) {
+        let _ = self.socket_recovery.compare_exchange(
+            SocketRecovery::Disabled as u8,
+            SocketRecovery::Enabled as u8,
+            Ordering::Release,
+            Ordering::Relaxed,
+        );
+    }
+
+    fn recovers_sockets(&self) -> bool {
+        self.socket_recovery.load(Ordering::Acquire) == SocketRecovery::Enabled as u8
+    }
+
     /// Whether the kernel advertises `IORING_OP_FTRUNCATE`.
     pub(crate) fn supports_ftruncate(&self) -> bool {
         self.supports_ftruncate
@@ -1034,43 +1106,62 @@ impl UringTransport {
     /// Calling thread's ring, created lazily on first use without locking.
     fn ring(&self) -> io::Result<Arc<Ring>> {
         MINE.with_borrow_mut(|mine| {
-            mine.retain(|(_, ring)| ring.strong_count() > 0);
+            mine.retain(|lease| lease.ring.strong_count() > 0);
             if let Some(ring) = mine
                 .iter()
-                .find(|(id, _)| *id == self.id)
-                .and_then(|(_, ring)| ring.upgrade())
+                .find(|lease| lease.engine == self.id)
+                .and_then(|lease| lease.ring.upgrade())
             {
                 return Ok(ring);
             }
-            let max_rings = self.rings.len();
-            if self.ring_count.load(Ordering::Acquire) >= max_rings {
-                return Err(io::Error::other("too many threads submit to this AsyncIo"));
-            }
-            // Build the kernel ring before reserving a slot so setup failure never wastes a slot.
-            let uring = build_uring(self.ring_entries, self.cq_multiplier)?;
-            let Ok(index) = self
-                .ring_count
-                .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
-                    (n < max_rings).then_some(n + 1)
-                })
-            else {
-                return Err(io::Error::other("too many threads submit to this AsyncIo"));
-            };
-            let timeline = self.timelines[index % self.timelines.len()].clone();
-            let ring = Arc::new(Ring::from_uring(
-                uring,
-                index as u32,
-                timeline,
-                self.cancel_reserve_divisor,
-                self.max_ops_per_slab,
-                self.slab_min_chunk,
-                self.slab_max_chunk,
-            ));
-            let installed = self.rings[index].set(ring.clone());
-            debug_assert!(installed.is_ok(), "reserved ring slot already initialized");
-            mine.push((self.id, Arc::downgrade(&ring)));
+            let ring = self.register_ring()?;
+            mine.push(RingLease {
+                engine: self.id,
+                ring: Arc::downgrade(&ring),
+            });
             Ok(ring)
         })
+    }
+
+    #[cold]
+    fn register_ring(&self) -> io::Result<Arc<Ring>> {
+        let count = self.ring_count.load(Ordering::Acquire);
+        for ring in self.rings[..count].iter().filter_map(OnceLock::get) {
+            if ring
+                .registered
+                .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+                .is_ok()
+            {
+                return Ok(ring.clone());
+            }
+        }
+        let max_rings = self.rings.len();
+        if count >= max_rings {
+            return Err(io::Error::other("too many threads submit to this AsyncIo"));
+        }
+        // Build the kernel ring before reserving a slot so setup failure never wastes a slot.
+        let uring = build_uring(self.ring_entries, self.cq_multiplier)?;
+        let Ok(index) = self
+            .ring_count
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                (n < max_rings).then_some(n + 1)
+            })
+        else {
+            return Err(io::Error::other("too many threads submit to this AsyncIo"));
+        };
+        let timeline = self.timelines[index % self.timelines.len()].clone();
+        let ring = Arc::new(Ring::from_uring(
+            uring,
+            index as u32,
+            timeline,
+            self.cancel_reserve_divisor,
+            self.max_ops_per_slab,
+            self.slab_min_chunk,
+            self.slab_max_chunk,
+        ));
+        let installed = self.rings[index].set(ring.clone());
+        debug_assert!(installed.is_ok(), "reserved ring slot already initialized");
+        Ok(ring)
     }
 
     fn prepare_kind(&self, op: &PrimitiveOp, slice_count: usize) -> io::Result<OpKind> {
@@ -1208,6 +1299,110 @@ impl UringTransport {
                 ));
             }
         })
+    }
+
+    /// The CQ reader owns the interrupted slot and retains its CQ credits. A full or
+    /// contended SQ leaves it Busy for the next visit, still cancellable by the same id.
+    fn rearm(&self, ring: &Ring, token: u64) -> Rearm {
+        let cell = ring.ops.interrupted(token);
+        // SAFETY: the CQ reader owns this Busy slot and both linked entries have ended.
+        let (expired, linked) = unsafe {
+            cell.with_op_mut(|op| {
+                (
+                    op.limit.as_ref().is_some_and(|l| l.passed()),
+                    op.limit.is_some(),
+                )
+            })
+        };
+        if !self.recovers_sockets() {
+            return Rearm::Busy;
+        }
+        if expired || cell.link_failed() || cell.is_cancelled() {
+            return Rearm::Ended(1 + usize::from(linked));
+        }
+        let Some(guard) = ring.sq.try_claim() else {
+            return Rearm::Busy;
+        };
+        // SAFETY: guard grants exclusive SQ access.
+        let mut sq = unsafe { ring.uring.submission_shared() };
+        if sq.capacity() - sq.len() < 1 + usize::from(linked) {
+            return Rearm::Busy;
+        }
+        // SAFETY: the Busy slot stays pinned and building ends before publication.
+        let built = unsafe { cell.with_op_mut(|op| op.build_sqes(token, self.max_piece)) };
+        let (_, generation) = unpack_user_data(token);
+        let Ok(piece) = cell.begin_resubmit(generation) else {
+            return Rearm::Ended(1 + usize::from(linked));
+        };
+        // SAFETY: same slot, buffer and absolute deadline. We reserved both SQ and CQ room.
+        unsafe { built.push(&mut sq) };
+        if linked {
+            self.aux_in_kernel.fetch_add(1, Ordering::AcqRel);
+        }
+        if cell.finish_issue(generation, piece) {
+            ring.has_pending_cancels.store(true, Ordering::SeqCst);
+        }
+        drop(sq);
+        ring.submit_sq(&*self.enter);
+        guard.release_seq_cst();
+        if ring.can_retry_cancel_drain() {
+            ring.flush_cancels_and_unsubmitted(&*self.enter, &self.aux_in_kernel);
+        }
+        Rearm::Submitted
+    }
+}
+
+enum Rearm {
+    Busy,
+    Submitted,
+    Ended(usize),
+}
+
+impl Ring {
+    /// Only a parked token has retired all its SQEs. Other slots can still be in DMA.
+    fn abandon_interrupted(&self) {
+        let Some(mut interrupted) = self.cq.try_enter() else {
+            return;
+        };
+        let Some(token) = interrupted.take() else {
+            return;
+        };
+        let cell = self.ops.interrupted(token);
+        let (slot, _) = unpack_user_data(token);
+        let op = self.ops.complete(slot, cell);
+        self.in_kernel
+            .fetch_sub(1 + usize::from(op.limit.is_some()), Ordering::AcqRel);
+        drop(interrupted);
+        contain_completion_panic(|| drop(op));
+    }
+
+    fn finish(
+        &self,
+        token: u64,
+        cell: &OpCell<Op>,
+        result: i32,
+        credits: usize,
+        sink: &mut dyn PollEmit,
+    ) {
+        self.in_kernel.fetch_sub(credits, Ordering::AcqRel);
+        // SAFETY: the CQ reader exclusively owns the Busy slot until complete takes the op.
+        let outcome = unsafe {
+            cell.with_op_mut(|op| {
+                op.reap_result(result, cell.is_cancelled(), cell.is_aborted_cancel())
+            })
+        };
+        let (slot, _) = unpack_user_data(token);
+        let op = self.ops.complete(slot, cell);
+        match op.target {
+            OpTarget::Direct(direct) => direct.finish(op.buf, outcome, sink),
+            OpTarget::Stepped { slot, gate } => {
+                slot.write(StepCompletion {
+                    buf: Some(op.buf),
+                    result: outcome,
+                });
+                gate.release();
+            }
+        }
     }
 }
 
@@ -1358,19 +1553,8 @@ impl Transport for UringTransport {
                 debug_assert!(ok, "Nop SQ push failed after room check");
                 ring.in_kernel.fetch_add(1, Ordering::AcqRel);
             } else {
-                let ok = match built {
-                    BuiltSqe::One(entry) => {
-                        // SAFETY: every pointer in `entry` targets heap-owned or inline `OpCell`
-                        // memory kept alive until reaped (and leaked by `OpSlab::drop` if active).
-                        unsafe { sq.push(&entry) }.is_ok()
-                    }
-                    BuiltSqe::Linked(pair) => {
-                        // SAFETY: every pointer in `pair` targets heap-owned or inline `OpCell`
-                        // memory kept alive until reaped (and leaked by `OpSlab::drop` if active).
-                        unsafe { sq.push_multiple(&pair[..]) }.is_ok()
-                    }
-                };
-                debug_assert!(ok, "SQ push failed after room check");
+                // SAFETY: the slot stays pinned through reap and we checked SQ room.
+                unsafe { built.push(&mut sq) };
                 ring.in_kernel.fetch_add(needed, Ordering::AcqRel);
                 if needed == 2 {
                     self.aux_in_kernel.fetch_add(1, Ordering::AcqRel);
@@ -1460,6 +1644,19 @@ impl Transport for UringTransport {
         }
     }
 
+    fn abandon_all(&self) {
+        // Pair with the reader's release and recheck if it is parking a token.
+        if self
+            .socket_recovery
+            .swap(SocketRecovery::Closed as u8, Ordering::SeqCst)
+            == SocketRecovery::Enabled as u8
+        {
+            for ring in self.rings.iter().filter_map(OnceLock::get) {
+                ring.abandon_interrupted();
+            }
+        }
+    }
+
     fn has_aux_pending(&self) -> bool {
         if self.aux_in_kernel.load(Ordering::Acquire) > 0 {
             return true;
@@ -1505,11 +1702,26 @@ impl Transport for UringTransport {
             {
                 ring.flush_cancels_and_unsubmitted(&*self.enter, &self.aux_in_kernel);
             }
-            let Some(_reaping) = ring.cq.try_enter() else {
+            let Some(mut interrupted) = ring.cq.try_enter() else {
                 continue;
             };
             let mut cqe_count = 0u64;
             while (reaped as u64) < limit {
+                if let Some(token) = interrupted.take() {
+                    match self.rearm(ring, token) {
+                        Rearm::Busy => {
+                            *interrupted = Some(token);
+                            break;
+                        }
+                        Rearm::Submitted => break,
+                        Rearm::Ended(credits) => {
+                            let cell = ring.ops.interrupted(token);
+                            ring.finish(token, cell, -libc::ECANCELED, credits, sink);
+                            reaped += 1;
+                            continue;
+                        }
+                    }
+                }
                 let next = {
                     // SAFETY: `ring.cq` is entered via `SourceCell`, so this is the only
                     // `CompletionQueue` reader of the ring; dropping publishes the new CQ head
@@ -1520,36 +1732,55 @@ impl Transport for UringTransport {
                 let Some((user_data, result)) = next else {
                     break;
                 };
-                ring.in_kernel.fetch_sub(1, Ordering::AcqRel);
                 cqe_count += 1;
                 if user_data == IGNORED {
+                    ring.in_kernel.fetch_sub(1, Ordering::AcqRel);
                     self.aux_in_kernel.fetch_sub(1, Ordering::AcqRel);
                     continue;
                 }
-                let Some((slot, _generation, cell)) = ring.ops.take_busy(user_data) else {
+                if user_data & LINK_TIMEOUT != 0 {
+                    self.aux_in_kernel.fetch_sub(1, Ordering::AcqRel);
+                    let token = user_data & !LINK_TIMEOUT;
+                    // A rejected timeout can cancel its linked operation. Never replay it.
+                    let cancelled = result == -libc::ECANCELED || result == -libc::EINTR;
+                    match ring.ops.reap_link(token, cancelled) {
+                        LinkState::Retired => {
+                            ring.in_kernel.fetch_sub(1, Ordering::AcqRel);
+                        }
+                        LinkState::InFlight => {}
+                        LinkState::Interrupted => *interrupted = Some(token),
+                    }
+                    continue;
+                }
+                let Some((_, _, cell)) = ring.ops.take_busy(user_data) else {
+                    ring.in_kernel.fetch_sub(1, Ordering::AcqRel);
                     note_stray("a completion", user_data);
                     continue;
                 };
-                let cancelled = cell.is_cancelled();
-                let aborted_cancel = cell.is_aborted_cancel();
-                // SAFETY: `take_busy` moved the slot to `State::Busy`, granting exclusive access
-                // to `cell.op` at its stable address (required for `msghdr.msg_control` pointers).
-                let outcome = unsafe {
-                    cell.with_op_mut(|op| op.reap_result(result, cancelled, aborted_cancel))
-                };
-                let op = ring.ops.complete(slot, cell);
+                let link_reaped = cell.link_reaped();
+                if (result == -libc::ECANCELED || result == -libc::EINTR)
+                    && self.recovers_sockets()
+                    && !cell.is_cancelled()
+                {
+                    // SAFETY: the main CQE handed the Busy slot to this reader.
+                    let (eligible, linked) =
+                        unsafe { cell.with_op_mut(|op| (op.kind.can_rearm(), op.limit.is_some())) };
+                    if eligible {
+                        // The other CQE may arrive first. Never rebuild a linked pair until
+                        // both entries have retired and both CQ credits are ours again.
+                        if !linked || link_reaped {
+                            *interrupted = Some(user_data);
+                        }
+                        continue;
+                    }
+                }
+                ring.finish(user_data, cell, result, 1 + usize::from(link_reaped), sink);
                 reaped += 1;
-                match op.target {
-                    OpTarget::Direct(direct) => {
-                        direct.finish(op.buf, outcome, sink);
-                    }
-                    OpTarget::Stepped { slot, gate } => {
-                        slot.write(StepCompletion {
-                            buf: Some(op.buf),
-                            result: outcome,
-                        });
-                        gate.release();
-                    }
+            }
+            if interrupted.is_some() {
+                interrupted.release_seq_cst();
+                if !self.recovers_sockets() {
+                    ring.abandon_interrupted();
                 }
             }
             if cqe_count > 0 {

@@ -70,8 +70,12 @@ pub(super) fn write_all_eintr<S: Write>(stream: &mut S, mut data: &[u8]) -> io::
 }
 
 pub(super) fn start_lattice() -> Arc<ControlPlaneLattice> {
+    start_lattice_with_cpu_limit(2)
+}
+
+pub(super) fn start_lattice_with_cpu_limit(limit: usize) -> Arc<ControlPlaneLattice> {
     let allowed = affinity::base_mask();
-    let cpus: Vec<usize> = allowed.iter().take(2).collect();
+    let cpus: Vec<usize> = allowed.iter().take(limit).collect();
     assert!(!cpus.is_empty(), "this process must have at least one CPU");
     let park = Duration::from_micros(100);
     let idle = IdlePolicy::fixed(park, IdlePolicy::DEFAULT_CONTENTION_HALF_LIFE)

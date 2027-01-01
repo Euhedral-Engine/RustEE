@@ -11,7 +11,9 @@
 //! - bit `2`: `CANCELLED` flag (set at most once per generation)
 //! - bit `3`: `CANCEL_NEEDED` flag (set when `IORING_OP_ASYNC_CANCEL` must still be submitted)
 //! - bit `4`: `CANCEL_ABORTED` flag (set when a raced cancel replaced the SQE with a `Nop`)
-//! - bits `5..32`: 27-bit `piece` counter
+//! - bit `5`: `LINK_REAPED` flag (the linked timeout was reaped before the main CQE)
+//! - bit `6`: `LINK_FAILED` (an invalid or expired link cannot be reissued)
+//! - bits `7..32`: 25-bit `piece` counter
 //! - bits `32..64`: 32-bit `generation` (incremented on every new operation in the slot)
 //!
 //! Ownership of `op` follows the state word strictly:
@@ -26,7 +28,8 @@
 //!   `CANCELLED | CANCEL_NEEDED` in `InFlight` receives [`CancelAction::OfferCancel`] and submits
 //!   `IORING_OP_ASYNC_CANCEL` (or signals the ring to drain `CANCEL_NEEDED` slots).
 //! - `Busy`: exclusively owned by the reaping thread after [`OpSlab::take_busy`] transitions
-//!   `Issuing | InFlight -> Busy`. When the operation ends, [`OpSlab::complete`] takes `op`,
+//!   `Issuing | InFlight -> Busy`. An interrupted slot may return to `Issuing` with
+//!   the next piece and the same generation. When the operation ends, [`OpSlab::complete`] takes `op`,
 //!   publishes `Idle` with `Release`, and returns the slot to the free queue.
 //!
 //! This module makes no system calls, so all of its tests run under Miri.
@@ -69,8 +72,10 @@ const STATE_MASK: u64 = 0b11;
 const CANCELLED: u64 = 1 << 2;
 const CANCEL_NEEDED: u64 = 1 << 3;
 const CANCEL_ABORTED: u64 = 1 << 4;
-const PIECE_SHIFT: u32 = 5;
-const PIECE_BITS: u32 = 27;
+const LINK_REAPED: u64 = 1 << 5;
+const LINK_FAILED: u64 = 1 << 6;
+const PIECE_SHIFT: u32 = 7;
+const PIECE_BITS: u32 = 25;
 const PIECE_VALUE_MASK: u32 = (1 << PIECE_BITS) - 1;
 const PIECE_MASK: u64 = (PIECE_VALUE_MASK as u64) << PIECE_SHIFT;
 const GENERATION_SHIFT: u32 = 32;
@@ -185,6 +190,14 @@ impl<T> OpCell<T> {
             .is_ok()
     }
 
+    pub(super) fn link_failed(&self) -> bool {
+        self.load().0 & LINK_FAILED != 0
+    }
+
+    pub(super) fn link_reaped(&self) -> bool {
+        self.load().0 & LINK_REAPED != 0
+    }
+
     /// Whether cancellation has been requested for the active operation in this slot.
     pub(super) fn is_cancelled(&self) -> bool {
         self.load().cancelled()
@@ -256,6 +269,46 @@ impl<T> OpCell<T> {
         self.word
             .store(Word::idle(seen.generation()).0, Ordering::Release);
     }
+}
+
+impl Word {
+    fn with_piece(self, piece: u32) -> Self {
+        let masked = u64::from(piece & PIECE_VALUE_MASK) << PIECE_SHIFT;
+        Self((self.0 & !PIECE_MASK) | masked)
+    }
+
+    fn next_piece(self) -> Self {
+        self.with_piece(self.piece().wrapping_add(1))
+    }
+}
+
+impl<T> OpCell<T> {
+    /// Transitions `Busy -> Issuing` for the next piece, incrementing the piece counter.
+    ///
+    /// Returns `Ok(next_piece)` when the slot is now `Issuing`, or `Err(())` if cancelled.
+    pub(super) fn begin_resubmit(&self, expected_gen: u32) -> Result<u32, ()> {
+        loop {
+            let seen = self.load();
+            debug_assert_eq!(seen.state(), State::Busy);
+            debug_assert_eq!(seen.generation(), expected_gen);
+            if seen.cancelled() {
+                return Err(());
+            }
+            let next = Word(seen.0 & !(LINK_REAPED | LINK_FAILED))
+                .next_piece()
+                .with_state(State::Issuing);
+            if self.swap(seen, next) {
+                return Ok(next.piece());
+            }
+        }
+    }
+}
+
+/// The main operation when its linked timeout is reaped by the single CQ reader.
+pub(super) enum LinkState {
+    Retired,
+    InFlight,
+    Interrupted,
 }
 
 /// Immutable chunk doubling geometry derived once at slab construction.
@@ -468,6 +521,43 @@ impl<T> OpSlab<T> {
                 return Some((slot, expected_gen, cell));
             }
         }
+    }
+
+    /// Only the CQ reader transitions ownership on completion. Keep both CQ credits for
+    /// an interrupted pair until its second completion, in either order.
+    pub(super) fn reap_link(&self, user_data: u64, interrupted: bool) -> LinkState {
+        let (slot, generation) = unpack_user_data(user_data);
+        let Some(cell) = self.cell(slot) else {
+            return LinkState::Retired;
+        };
+        loop {
+            let seen = cell.load();
+            if seen.generation() != generation || seen.state() == State::Idle {
+                return LinkState::Retired;
+            }
+            let flags = if interrupted {
+                LINK_REAPED
+            } else {
+                LINK_REAPED | LINK_FAILED
+            };
+            if cell.swap(seen, Word(seen.0 | flags)) {
+                return if seen.state() == State::Busy {
+                    LinkState::Interrupted
+                } else {
+                    LinkState::InFlight
+                };
+            }
+        }
+    }
+
+    /// Returns the interrupted slot retained by this ring's single CQ reader.
+    pub(super) fn interrupted(&self, user_data: u64) -> &OpCell<T> {
+        let (slot, generation) = unpack_user_data(user_data);
+        let cell = self.cell(slot).expect("interrupted slot is allocated");
+        let seen = cell.load();
+        assert_eq!(seen.generation(), generation);
+        assert_eq!(seen.state(), State::Busy);
+        cell
     }
 
     /// Takes the operation out of a `Busy` slot, transitions it to `Idle`, and recycles `slot`.

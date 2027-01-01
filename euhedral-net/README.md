@@ -354,6 +354,12 @@ body and the wrapper, which includes the frame's finalization. Ordinary
 `attach` dispatches the original frames directly. Both methods return the
 driver on refusal.
 
+A successful `attach_live` keeps pending and future socket transfers and
+accepts alive when the submitting threads exit. This stays enabled on the
+dedicated I/O engine across manual driving, reattachment and reuse of that
+engine through `serve_manual_with_sockets`. A refused attachment, ordinary
+`attach` and serving with shared I/O do not enable it.
+
 Between exchanges, settle application work such as detached responders and
 independent stream subgraphs. Call `handle.detach_live()` and keep the old
 lattice running until `completion.try_take()` returns a `ManualHttpServer`

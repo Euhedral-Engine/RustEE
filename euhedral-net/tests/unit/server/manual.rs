@@ -7,7 +7,7 @@ use euhedral_graph::clock::Clock;
 use euhedral_io::{AsyncIo, AsyncIoOptions};
 use std::net::TcpListener;
 use std::sync::Weak;
-use std::sync::atomic::{AtomicBool, AtomicUsize};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::server::test_support::NoService;
@@ -18,7 +18,7 @@ use super::*;
 
 fn attached(driver: Arc<ServerDriver>, barrier: Arc<StopBarrier>) -> Arc<AttachedDriver> {
     let source = Arc::new(AttachedDriver::fixed(driver, barrier));
-    source.state.store(ATTACHED, Ordering::Release);
+    assert!(source.activate());
     source
 }
 
@@ -264,7 +264,7 @@ fn live_source() -> (Arc<AttachedDriver>, Arc<LatticeHotSource>) {
         driver,
         StopBarrier::with_driver(0, true),
     ));
-    source.state.store(ATTACHED, Ordering::Release);
+    assert!(source.activate());
     (source, feeder)
 }
 
@@ -472,7 +472,7 @@ fn a_failed_live_detach_releases_the_listener_while_the_completion_is_retained()
         barrier.clone(),
     ));
     *barrier.live.enter() = Arc::downgrade(&source);
-    source.state.store(ATTACHED, Ordering::Release);
+    assert!(source.activate());
 
     let mut completion = server.handle().detach_live().unwrap();
     assert!(!completion.is_failed());

@@ -200,8 +200,8 @@ impl LatticeReceiver for DriverReceiver {
     fn on_error(&self, _error: Failure) {}
 }
 
-pub(super) const REGISTERING: u8 = 0;
-pub(super) const ATTACHED: u8 = 1;
+const REGISTERING: u8 = 0;
+const ATTACHED: u8 = 1;
 const COMPLETE: u8 = 2;
 const RETIRED: u8 = 3;
 const PAUSED: u8 = 4;
@@ -282,7 +282,7 @@ pub(in crate::server) struct AttachedDriver {
     driver: Arc<ServerDriver>,
     barrier: Arc<StopBarrier>,
     downstream: DownstreamSlot,
-    pub(super) state: AtomicU8,
+    state: AtomicU8,
     dispatch: Option<SourceCell<Dispatch>>,
 }
 
@@ -306,6 +306,22 @@ impl AttachedDriver {
 
     pub(super) fn supports_live_detach(&self) -> bool {
         self.dispatch.is_some()
+    }
+
+    pub(super) fn activate(&self) -> bool {
+        // Exclude the first live visit until the dedicated engine covers pending I/O.
+        let visit = self.dispatch.as_ref().map(SourceCell::enter);
+        if self
+            .state
+            .compare_exchange(REGISTERING, ATTACHED, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return false;
+        }
+        if visit.is_some() {
+            self.driver.io.preserve_socket_operations_on_thread_exit();
+        }
+        true
     }
 
     pub(super) fn pause(&self) -> bool {
