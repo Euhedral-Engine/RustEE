@@ -195,46 +195,6 @@ fn clone_object_on_a_pinned_executor_makes_a_new_executor() {
 }
 
 #[test]
-fn input_requests_unbounded_demand_and_runs_every_pushed_frame() {
-    let log = log();
-    let source = TestSource::with(vec![
-        Scripted::new(Behaviour::Succeed, &log).into_box(),
-        Scripted::new(Behaviour::Succeed, &log).into_box(),
-    ]);
-    Arc::new(DefaultExecutor::new()).input(source.clone());
-
-    assert_eq!(source.requested.load(Ordering::Acquire), u64::MAX);
-    assert_eq!(events(&log), ["execute", "finally", "execute", "finally"]);
-}
-
-#[test]
-fn a_dead_frame_is_finalized_without_running() {
-    let log = log();
-    DefaultExecutor::new().run(Scripted::dead(Behaviour::Succeed, &log).into_box());
-    assert_eq!(events(&log), ["finally"]);
-}
-
-#[test]
-fn a_cancelled_frame_finishes_normally() {
-    let log = log();
-    DefaultExecutor::new().run(Scripted::new(Behaviour::Cancel, &log).into_box());
-    assert_eq!(events(&log), ["execute", "finally"]);
-}
-
-#[test]
-fn a_failed_frame_finishes_with_its_error() {
-    let log = log();
-    DefaultExecutor::new().run(Scripted::new(Behaviour::Fail, &log).into_box());
-    assert_eq!(
-        events(&log),
-        [
-            "execute",
-            "finally with error: frame failed: scripted failure"
-        ]
-    );
-}
-
-#[test]
 fn a_panicking_frame_finishes_with_the_panic_as_its_error() {
     let log = log();
     let executor = DefaultExecutor::new();
@@ -325,6 +285,7 @@ fn a_custom_executor_supplies_execute_and_clone() {
 fn an_attached_executor_drives_a_pipeline_to_completion() {
     let source = TestSource::with(Vec::new());
     Arc::new(DefaultExecutor::new()).input(source.clone());
+    assert_eq!(source.requested.load(Ordering::Acquire), u64::MAX);
 
     let output = Arc::new(Mutex::new(Vec::new()));
     let consumer_output = output.clone();

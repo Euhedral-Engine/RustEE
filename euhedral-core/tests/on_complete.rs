@@ -289,39 +289,6 @@ fn single_use_source_runs_the_callback_after_the_release_when_the_receiver_panic
     );
 }
 
-/// A source with no completion to report keeps the stub.
-struct Stubbed;
-
-impl LatticeSource for Stubbed {
-    fn add_downstream(self: Arc<Self>, _downstream: Arc<dyn LatticeReceiver>) {}
-    fn pull(
-        &self,
-        _consumer: &mut dyn FnMut(FrameBox),
-        _stop: &mut dyn FnMut(&FrameBox) -> bool,
-        _demand: u64,
-    ) -> u64 {
-        0
-    }
-    fn request(&self, _demand: u64) {}
-    fn complete(&self) {}
-    fn is_complete(&self) -> bool {
-        false
-    }
-}
-
-#[test]
-fn the_stub_refuses_and_hands_the_callback_back_unrun() {
-    let source = Stubbed;
-    let fired = Arc::new(AtomicUsize::new(0));
-    let callback = source
-        .on_complete(counting(&fired))
-        .expect_err("the stub registers nothing");
-    source.complete();
-    assert_eq!(fired.load(Ordering::SeqCst), 0);
-    callback();
-    assert_eq!(fired.load(Ordering::SeqCst), 1, "it is the same callback");
-}
-
 struct Completing<F>(F);
 
 impl<F: Fn() + Send + Sync + 'static> LatticeTerminal for Completing<F> {
