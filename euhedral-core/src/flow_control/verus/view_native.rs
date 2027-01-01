@@ -2,7 +2,9 @@
 //! Standard reference-counted allocation operations used by views.
 
 use std::any::Any;
-use std::cell::{Ref, RefCell, RefMut};
+#[cfg(verus_keep_ghost)]
+use std::cell::Ref;
+use std::cell::{RefCell, RefMut};
 #[cfg(verus_keep_ghost)]
 use std::ops::{Deref, DerefMut};
 use std::sync::Arc;
@@ -55,12 +57,12 @@ pub(in crate::flow_control) fn data_ptr(owner: &Value) -> (pointer: *const ())
 #[verifier::external_body]
 pub(in crate::flow_control) unsafe fn project_data<T: Send + Sync + 'static>(
     pointer: *const (),
-    Ghost(owner): Ghost<&Value>,
+    _owner: &Value,
 ) -> (value: &T)
     requires
-        pointer == data_address(owner),
-        stored_type::<T>(strong_allocation(owner)),
-    ensures *value == stored_value::<T>(strong_allocation(owner)),
+        pointer == data_address(_owner),
+        stored_type::<T>(strong_allocation(_owner)),
+    ensures *value == stored_value::<T>(strong_allocation(_owner)),
 {
     // SAFETY: the matching typed allocation is retained by the borrowed owner.
     unsafe { &*pointer.cast::<T>() }
@@ -167,16 +169,13 @@ pub uninterp spec fn exclusive_owner<'a, T: ?Sized>(guard: &RefMut<'a, T>) -> &'
 
 pub uninterp spec fn exclusive_value<'a, 'b, T: ?Sized>(guard: &'b RefMut<'a, T>) -> &'b T;
 
-/// A successful standard mutable borrow excludes a live shared borrow of the same cell.
+/// Returns the standard exclusive guard when the cell is available.
 #[inline]
 #[verifier::external_body]
-pub(in crate::flow_control) fn try_exclusive<'a, T: ?Sized>(
-    cell: &'a RefCell<T>,
-    Ghost(shared): Ghost<Option<&Ref<'a, T>>>,
-) -> (guard: Option<RefMut<'a, T>>)
-    ensures
-        guard.is_some() ==> exclusive_owner(&guard.unwrap()) == cell,
-        shared.is_some() && shared_owner(shared.unwrap()) == cell ==> guard.is_none(),
+pub(in crate::flow_control) fn try_exclusive<T: ?Sized>(
+    cell: &RefCell<T>,
+) -> (guard: Option<RefMut<'_, T>>)
+    ensures guard.is_some() ==> exclusive_owner(&guard.unwrap()) == cell,
 {
     cell.try_borrow_mut().ok()
 }
@@ -206,19 +205,10 @@ impl Clone for WeakValue {
     }
 }
 
-#[verus_verify]
-#[cfg_attr(verus_keep_ghost, verifier::external_body)]
-#[inline]
-#[verus_spec(value =>
-    with Ghost(owner): Ghost<&'a Value>
-    requires pointer_allocation(&pointer) == strong_allocation(owner),
-    ensures
-        value.is_some() <==> stored_type::<T>(strong_allocation(owner)),
-        value.is_some() ==> *value.unwrap() == stored_value::<T>(strong_allocation(owner)),
-)]
-pub(in crate::flow_control) unsafe fn project_retained<'a, T: Send + Sync + 'static>(
-    pointer: ErasedPtr,
-) -> Option<&'a T> {
-    // SAFETY: the caller retains the allocation and traits of the pointer for the returned borrow.
-    unsafe { (&*pointer.0).downcast_ref::<T>() }
+#[cfg(not(verus_keep_ghost))]
+impl ErasedPtr {
+    #[inline]
+    pub(in crate::flow_control) fn as_ptr(&self) -> *const (dyn Any + Send + Sync) {
+        self.0
+    }
 }

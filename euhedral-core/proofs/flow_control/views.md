@@ -20,7 +20,9 @@ index or a mismatched epoch.
 
 A full reader borrows the entry array until its callback returns. Borrowing
 the array prevents mailbox drain from replacing entries. Both full read
-paths invoke their callback under the guard for the selected snapshot. A
+paths invoke their callback under the guard for the selected snapshot.
+A thread exiting after its TLS is unavailable instead owns a snapshot
+taken under the store lock and uses it without a RefCell guard. A
 populated full entry couples its data pointer to the strong reference in the same entry.
 Mailbox drain installs an entry at the selected index and takes ownership
 of the displaced entry. A full read returns the value for its matched
