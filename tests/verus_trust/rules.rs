@@ -1255,9 +1255,10 @@ fn slot_word_problems(path: &str, tokens: &[Token]) -> Vec<(usize, String)> {
     const TAGS: &str = "euhedral-data-structures/src/queues/chunk/slot_link.rs";
     const BYTE: &str = "euhedral-weak-memory/src/atomic_weak.rs";
     const POINTER: &str = "euhedral-weak-memory/src/atomic_weak/pointer.rs";
+    const EDGE_SLOT: &str = "euhedral-core/src/flow_control/edge_slot.rs";
     let (drop_sites, peek_sites) = match path {
         CHUNK => (0, 0),
-        TAGGED_PAYLOAD => (1, 0),
+        TAGGED_PAYLOAD | EDGE_SLOT => (1, 0),
         COMPACT => (1, 1),
         TAGS => (4, 2),
         BYTE => (1, 0),
@@ -1272,6 +1273,20 @@ fn slot_word_problems(path: &str, tokens: &[Token]) -> Vec<(usize, String)> {
         if tokens.iter().filter(|token| token.text == name).count() != sites {
             problems.push((1, format!("slot word access: unexpected use of {name}")));
         }
+    }
+    if path == EDGE_SLOT
+        && !method_body(tokens, "take_for_drop").is_some_and(|body| {
+            unique_item_start(
+                body,
+                &super::tokens::tokens("atomic.word_for_drop(Tracked(point), Ghost(tip))"),
+            )
+            .is_some()
+        })
+    {
+        problems.push((
+            1,
+            "slot word access: edge teardown must read its owned tag".to_owned(),
+        ));
     }
     if path == COMPACT
         && method_bounds(tokens, "peek_payload", None)

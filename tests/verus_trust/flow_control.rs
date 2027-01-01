@@ -12,6 +12,9 @@ const HOT_SLOT: &str = "euhedral-core/src/flow_control/hot_source/slot.rs";
 const IDENTITY: &str = "euhedral-core/src/flow_control/identity.rs";
 const VIEW_STORAGE: &str = "euhedral-core/src/flow_control/view_storage.rs";
 const EDGE_SLOT: &str = "euhedral-core/src/flow_control/edge_slot.rs";
+const EDGE_TEARDOWN: &str = "euhedral-core/src/flow_control/edge_slot/teardown.rs";
+const EDGE_TEARDOWN_SHA: &str = "1889eeb65e6f8f622d709ae963595e48f1b1cafd92ec784249e74d8e5eb19d88";
+const NATIVE_EDGE_SLOT: &[&str] = &[r#"#[path = "edge_slot/teardown.rs"] mod teardown;"#];
 const VERTEX_OPERATIONS: &str = "euhedral-core/src/flow_control/vertex/operations.rs";
 const NATIVE_HOT_SLOT: &[&str] = &[
     "use super::word::{Refusal, State, classify};",
@@ -190,6 +193,7 @@ pub(super) fn allows_native_item(path: &str, body: &[Token], start: usize) -> bo
         HOT_SLOT => NATIVE_HOT_SLOT,
         IDENTITY => NATIVE_IDENTITY,
         VIEW_STORAGE => NATIVE_VIEW_STORAGE,
+        EDGE_SLOT => NATIVE_EDGE_SLOT,
         VERTEX_OPERATIONS => NATIVE_VERTEX_OPERATIONS,
         _ => return false,
     };
@@ -214,6 +218,7 @@ pub(super) fn allows_leaf_mount(path: &str, body: &[Token], at: usize) -> bool {
     let mounts: &[&str] = match path {
         EDGE_SLOT => &[
             r#"#[path = "edge_slot/borrow.rs"] mod borrow;"#,
+            r#"#[path = "edge_slot/teardown.rs"] mod teardown;"#,
             r#"#[path = "verus/edge_order.rs"] mod order;"#,
         ],
         MODULE => &[r#"#[path = "vertex/operations.rs"] mod vertex_operations;"#],
@@ -308,6 +313,7 @@ pub(super) fn problems(sources: &[Source]) -> Vec<String> {
         (HOT_SLOT, NATIVE_HOT_SLOT, "verus! {"),
         (IDENTITY, NATIVE_IDENTITY, "verus! {"),
         (VIEW_STORAGE, NATIVE_VIEW_STORAGE, "verus! {"),
+        (EDGE_SLOT, NATIVE_EDGE_SLOT, "verus! {"),
         (VERTEX_OPERATIONS, NATIVE_VERTEX_OPERATIONS, "verus! {"),
     ] {
         let Some(source) = sources.iter().find(|source| source.path == path) else {
@@ -423,6 +429,15 @@ pub(super) fn problems(sources: &[Source]) -> Vec<String> {
                 "{path}:1: flow-control operation differs from its native bindings"
             ));
         }
+    }
+    if !sources
+        .iter()
+        .find(|source| source.path == EDGE_TEARDOWN)
+        .is_some_and(|source| super::sha256(source.text.as_bytes()) == EDGE_TEARDOWN_SHA)
+    {
+        problems.push(format!(
+            "{EDGE_TEARDOWN}:1: edge teardown adapter differs from its reviewed binding"
+        ));
     }
     problems
 }
