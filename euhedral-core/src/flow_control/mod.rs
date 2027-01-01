@@ -17,6 +17,8 @@ pub mod hot_receiver;
 #[cfg(not(verus_keep_ghost))]
 pub mod hot_source;
 #[cfg(not(verus_keep_ghost))]
+mod identity;
+#[cfg(not(verus_keep_ghost))]
 pub mod placement;
 #[cfg(not(verus_keep_ghost))]
 pub mod registry;

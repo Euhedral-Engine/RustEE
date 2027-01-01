@@ -1,3 +1,4 @@
+use super::identity::IdentityAllocator;
 use super::vertex::UpstreamInterceptor;
 use crate::frames::FrameBox;
 use crate::utils::{ACQUIRE_CONTENTION_SCALE, AverageFlow, FlowContext};
@@ -10,7 +11,6 @@ use std::cell::Cell;
 use std::f64::consts::LN_2;
 use std::num::NonZeroU64;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use upstream_schedule::{
     hold_for_request, pull_bucket, pull_outcome, reclassified_count, take_bucket, take_shuffled,
@@ -90,7 +90,7 @@ fn satisfied_request() -> u64 {
 
 /// Monotonic id generator for [`ClaimKey`]s. Zero is reserved for the default
 /// [`UpstreamHandle::try_acquire`].
-static CLAIM_IDS: AtomicU64 = AtomicU64::new(1);
+static CLAIM_IDS: IdentityAllocator = IdentityAllocator::new();
 
 /// Unforgeable capability that mints and verifies [`Claim`]s for one [`UpstreamHandle`].
 ///
@@ -105,9 +105,7 @@ pub struct ClaimKey(u64);
 impl ClaimKey {
     /// Allocates a fresh, globally unique claim key.
     pub fn new() -> Self {
-        let id = CLAIM_IDS.fetch_add(1, Ordering::Relaxed);
-        assert!(id != 0, "claim key ids exhausted");
-        Self(id)
+        Self(CLAIM_IDS.allocate())
     }
 
     /// Mints a [`Claim`] owned by this key.

@@ -13,6 +13,7 @@
 
 use super::RoutingPolicy;
 use super::edge::{Downstream, FastNode, LatticeEdge, LatticeNode, Retirement};
+use super::identity::IdentityAllocator;
 use super::placement::{Placement, SetBeforeStart};
 use super::registry::UpstreamRegistry;
 use super::upstream_queue::{Claim, ClaimKey, UpstreamHandle, note_routed_push};
@@ -986,9 +987,9 @@ fn hand_off_with(
 /// A token for the calling thread: nonzero, and different from every other thread's.
 #[inline]
 fn thread_token() -> u64 {
-    static NEXT: AtomicU64 = AtomicU64::new(1);
+    static NEXT: IdentityAllocator = IdentityAllocator::new();
     thread_local! {
-        static TOKEN: u64 = NEXT.fetch_add(1, Ordering::Relaxed);
+        static TOKEN: u64 = NEXT.allocate();
     }
     TOKEN.with(|token| *token)
 }
