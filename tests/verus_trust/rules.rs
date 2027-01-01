@@ -254,13 +254,13 @@ pub(super) fn proven_problems(
                     allows_pool_retry_attribute(path, tokens, start)
                         || mp_reserve_retry_attribute(path, tokens, start)
                         || allows_consumer_clear_attribute(path, tokens, start)
+                        || super::flow_control::allows_service_retry(path, tokens, start)
                 });
             let partial_loop = attribute == "exec_allows_no_decreases_clause"
                 && at.checked_sub(2).is_some_and(|start| {
                     super::frames::allows_batch_annotation(path, tokens, start, attribute)
                         || allows_utility_wait(path, tokens, start)
                         || super::flow_control::allows_identity_retry(path, tokens, start)
-                        || super::flow_control::allows_service_retry(path, tokens, start)
                 });
             let prophetic = attribute == "prophetic"
                 && at.checked_sub(2).is_some_and(|start| {
@@ -355,6 +355,8 @@ pub(super) fn proven_problems(
                         || allows_task_pool_start_invariant(path, tokens, start)
                         || super::flow_control::allows_flow_loop_invariant(path, tokens, start)
                         || super::flow_control::allows_registry_seed_invariant(path, tokens, start)
+                        || super::flow_control::allows_service_run_invariant(path, tokens, start)
+                        || super::flow_control::allows_service_retry(path, tokens, start)
                         || mp_reserve_retry_attribute(path, tokens, start)
                         || mp_reserve_loop_invariant(path, tokens, start)
                         || queue_allocation_loop_start(path, tokens, start).is_some()
@@ -386,6 +388,8 @@ pub(super) fn proven_problems(
                         || allows_task_pool_start_invariant(path, tokens, start)
                         || super::flow_control::allows_flow_loop_invariant(path, tokens, start)
                         || super::flow_control::allows_registry_seed_invariant(path, tokens, start)
+                        || super::flow_control::allows_service_run_invariant(path, tokens, start)
+                        || super::flow_control::allows_service_retry(path, tokens, start)
                         || mp_reserve_retry_attribute(path, tokens, start)
                         || mp_reserve_loop_invariant(path, tokens, start)
                         || queue_allocation_loop_start(path, tokens, start).is_some()

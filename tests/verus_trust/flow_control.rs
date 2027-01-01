@@ -49,7 +49,7 @@ const NATIVE_BINDINGS: &[(&str, &str)] = &[
     ),
     (
         "euhedral-core/src/flow_control/upstream_queue.rs",
-        "7e8ebdafb7a875f8723f52746299bb22840843debd311487cdd40a6020c95889",
+        "d237f9384ec10b9f013e5b3f32cfda723017d263a7d8dd858154c700c1c7beb6",
     ),
     (
         "euhedral-core/src/flow_control/vertex.rs",
@@ -257,6 +257,41 @@ pub(super) fn allows_flow_loop_invariant(path: &str, body: &[Token], start: usiz
             .is_some_and(|method| method.iter().any(|token| std::ptr::eq(token, &body[start])))
 }
 
+pub(super) fn allows_service_run_invariant(path: &str, body: &[Token], start: usize) -> bool {
+    if path != "euhedral-core/src/flow_control/upstream_handoff.rs" {
+        return false;
+    }
+    let expected = tokens(
+        r##"#[cfg_attr(verus_keep_ghost, verus_spec(
+            invariant
+                self.ready(),
+                bucket > 0, cap > 0,
+                cap == handle_count as int + 1,
+                max_attempts == (demand as int + 1) * cap,
+                max_attempts <= u64::MAX as int,
+                old(self).nonproductive_count as int + demand as int <= u64::MAX as int,
+                old(self).handles.budget() as int >= 4 * old(self).shuffle_window as int
+                    + 2 * (max_attempts + old(self).shuffle@.len() as int + 1),
+                self.handles.session() == old(self).handles.session(),
+                self.shuffle_window == old(self).shuffle_window,
+                total as int + remaining as int <= demand as int,
+                cycles <= handle_count,
+                failed <= attempts,
+                attempts as int <= (demand as int - remaining as int) * (handle_count as int + 1) + cycles as int,
+                self.nonproductive_count as int <= old(self).nonproductive_count as int
+                    + demand as int - remaining as int,
+                self.handles.budget() as int + 2 * attempts as int
+                    + 2 * old(self).shuffle@.len() as int + 2 >= old(self).handles.budget() as int
+                    + 2 * self.shuffle@.len() as int,
+                forall|hash: u64| #[trigger] mix.requires((hash,)),
+        ))]
+        while cycles < handle_count && remaining > 0 {"##,
+    );
+    unique_item_start(body, &expected) == Some(start)
+        && super::rules::method_body(body, "run")
+            .is_some_and(|method| method.iter().any(|token| std::ptr::eq(token, &body[start])))
+}
+
 pub(super) fn allows_registry_seed_invariant(path: &str, body: &[Token], start: usize) -> bool {
     if path != "euhedral-core/src/flow_control/registry_workers.rs" {
         return false;
@@ -316,16 +351,24 @@ pub(super) fn allows_roster_custody(path: &str, body: &[Token], at: usize) -> bo
 }
 
 pub(super) fn allows_service_retry(path: &str, body: &[Token], start: usize) -> bool {
-    path == SCHEDULE
+    path == "euhedral-core/src/flow_control/upstream_handoff.rs"
         && unique_item_start(
             body,
             &tokens(
-                "#[verifier::exec_allows_no_decreases_clause]
-            pub(super) fn run_service<State>(
-                mut state: State, demand: u64,
-                handle_count: impl Fn(&State) -> u64,
-                step: impl Fn(State, u64) -> (State, ServiceCycle),
-            ) -> (result: (State, u64))",
+                r##"#[cfg_attr(verus_keep_ghost, verifier::exec_allows_no_decreases_clause)]
+    #[allow(
+        clippy::collapsible_if,
+        reason = "Verus checks the pending take without a let chain"
+    )]
+    pub(super) fn run(
+        &mut self,
+        hooks: &mut impl ServiceHooks<H>,
+        demand: u64,
+        bucket: u64,
+        handle_count: u64,
+        pulling: bool,
+        mix: impl Fn(u64) -> u64 + Copy,
+    ) -> (u64, u64, u64) {"##,
             ),
         ) == Some(start)
 }
@@ -456,39 +499,34 @@ pub(super) fn problems(sources: &[Source]) -> Vec<String> {
             "{root}:1: expected one active flow-control root declaration"
         ));
     }
-    for (path, items) in [(
-        MODULE,
-        &[
-            "mod claim;",
-            "mod edge_flag;",
-            "mod edge_slot;",
-            "mod handoff;",
-            "mod identity;",
-            "mod registry_owner;",
-            "mod registry_workers;",
-            "mod upstream_handoff;",
-            "mod upstream_schedule;",
-            r#"#[path = "vertex/operations.rs"] mod vertex_operations;"#,
-            "mod view_storage;",
-            "mod wake;",
-            "mod routing_policy;",
-            "pub use routing_policy::RoutingPolicy;",
-        ],
-    )] {
-        if !sources
+    if !sources
+        .iter()
+        .find(|source| source.path == MODULE)
+        .is_some_and(|source| {
+            let body = tokens(&source.text);
+            [
+                "mod claim;",
+                "mod edge_flag;",
+                "mod edge_slot;",
+                "mod handoff;",
+                "mod identity;",
+                "mod registry_owner;",
+                "mod registry_workers;",
+                "mod upstream_handoff;",
+                "mod upstream_schedule;",
+                r#"#[path = "vertex/operations.rs"] mod vertex_operations;"#,
+                "mod view_storage;",
+                "mod wake;",
+                "mod routing_policy;",
+                "pub use routing_policy::RoutingPolicy;",
+            ]
             .iter()
-            .find(|source| source.path == path)
-            .is_some_and(|source| {
-                let body = tokens(&source.text);
-                items
-                    .iter()
-                    .all(|item| unconditional_item_start(&body, &tokens(item)).is_some())
-            })
-        {
-            problems.push(format!(
-                "{path}:1: flow-control policy is not mounted in both builds"
-            ));
-        }
+            .all(|item| unconditional_item_start(&body, &tokens(item)).is_some())
+        })
+    {
+        problems.push(format!(
+            "{MODULE}:1: shared flow-control mounts differ from their reviewed declarations"
+        ));
     }
     let math = "euhedral-core/src/utils/math.rs";
     if !sources
