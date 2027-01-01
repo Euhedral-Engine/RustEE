@@ -38,6 +38,8 @@ mod upstream_schedule;
 pub mod vertex;
 #[path = "vertex/operations.rs"]
 mod vertex_operations;
+#[path = "vertex/registration.rs"]
+mod vertex_registration;
 mod view_storage;
 #[cfg(not(verus_keep_ghost))]
 pub mod views;

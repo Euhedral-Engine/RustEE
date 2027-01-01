@@ -17,11 +17,11 @@ use super::placement::{Placement, SetBeforeStart};
 use super::registry::UpstreamRegistry;
 use super::upstream_queue::{Claim, ClaimKey, UpstreamHandle, note_routed_push};
 use super::vertex_operations::{
-    COMPLETE, REGISTERED, REGISTERING, RetirementGate, RouteIndex, UNREGISTERED,
-    apply_valid_mapping, close_then, complete_registration, dispatch_route, forward_placed_frame,
-    materialize_routes, prefers_core_origin, prefers_socket_origin, publish_registration,
+    RetirementGate, RouteIndex, apply_valid_mapping, close_then, dispatch_route,
+    forward_placed_frame, materialize_routes, prefers_core_origin, prefers_socket_origin,
     reserve_routing, route_hash_index, route_nonempty, select_route,
 };
+use super::vertex_registration::Registration;
 use super::views::Cell;
 use super::views::View;
 use crate::control_plane::locality_allows;
@@ -1242,7 +1242,7 @@ pub struct UpstreamInterceptor {
     ///
     /// A leaked `Box` installed once by a compare-and-set and freed when the interceptor drops; null until then.
     identity: AtomicPtr<Weak<dyn LatticeSource>>,
-    registration: AtomicU8,
+    registration: Registration,
     this: Weak<UpstreamInterceptor>,
 }
 
@@ -1293,7 +1293,7 @@ impl UpstreamInterceptor {
             drain: SourceCell::new(actions_consumer),
             upstream: UpstreamSlot::new(),
             identity: AtomicPtr::new(ptr::null_mut()),
-            registration: AtomicU8::new(UNREGISTERED),
+            registration: Registration::new(),
             this: this.clone(),
         })
     }
@@ -1353,7 +1353,7 @@ impl UpstreamInterceptor {
         // The interceptor may have finished before the source arrived, with nothing to release.
         // Either the finisher's release sees the source installed above, or this check sees the
         // finish: both sides are sequentially consistent.
-        if self.registration.load(Ordering::SeqCst) == COMPLETE {
+        if self.registration.is_complete(Ordering::SeqCst) {
             self.let_go_of_the_source(true);
         }
         let vertex = self.vertex.upgrade();
@@ -1370,24 +1370,9 @@ impl UpstreamInterceptor {
     }
 
     fn register_handle(&self, handle: Arc<dyn UpstreamHandle>) {
-        publish_registration(
+        let _ = self.registration.publish(
             handle,
-            || {
-                self.registration
-                    .compare_exchange(
-                        UNREGISTERED,
-                        REGISTERING,
-                        Ordering::SeqCst,
-                        Ordering::SeqCst,
-                    )
-                    .is_ok()
-            },
             || self.registry.count_handle(),
-            || {
-                self.registration
-                    .compare_exchange(REGISTERING, REGISTERED, Ordering::SeqCst, Ordering::SeqCst)
-                    .is_ok()
-            },
             || self.registry.remove_handle(),
             |handle| {
                 let mut abort = RegistrationAbort {
@@ -1410,8 +1395,7 @@ impl UpstreamInterceptor {
 
     /// Marks the interceptor complete; returns whether this call did.
     fn finish(&self) -> bool {
-        let previous = self.registration.swap(COMPLETE, Ordering::SeqCst);
-        complete_registration(previous, || self.registry.remove_handle())
+        self.registration.finish(|| self.registry.remove_handle()).0
     }
 
     /// Drops the source, after completing it if `complete_it`, once no `pull` or `request` of it
@@ -1495,7 +1479,7 @@ impl UpstreamInterceptor {
 
     #[inline]
     pub(crate) fn is_complete_direct(&self) -> bool {
-        self.registration.load(Ordering::Acquire) == COMPLETE
+        self.registration.is_complete(Ordering::Acquire)
     }
 
     #[inline]
