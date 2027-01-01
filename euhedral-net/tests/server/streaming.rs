@@ -39,7 +39,9 @@ use euhedral_net::proto::h2::{H2Config, H2Conn, H2Role};
 use euhedral_net::proto::h3::frame::H3ErrorCode;
 #[cfg(feature = "http2")]
 use euhedral_net::server::HttpServerConfig;
-use euhedral_net::server::{EuhedralHttpServer, StopPolicy};
+use euhedral_net::server::{
+    EuhedralHttpServer, HttpServerLiveDetach, ManualHttpServer, StopPolicy,
+};
 #[cfg(feature = "http2")]
 use std::collections::HashMap;
 #[cfg(feature = "http2")]
@@ -48,7 +50,7 @@ use std::net::{Shutdown, TcpStream};
 #[cfg(feature = "http2")]
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
-use std::thread::{self, ThreadId};
+use std::thread;
 use std::time::{Duration, Instant};
 
 #[cfg(feature = "http2")]
@@ -1781,12 +1783,13 @@ fn h3_unanswered_sync_server_stream_and_ordered_bidi_emit_responder_dropped() {
 }
 
 #[derive(Clone)]
-struct BidiEcho {
+struct BidiEcho<T> {
     service: TestService,
-    received: mpsc::Sender<(Vec<u8>, ThreadId)>,
+    received: mpsc::Sender<(Vec<u8>, T)>,
+    current_thread: fn() -> T,
 }
 
-impl HttpService for BidiEcho {
+impl<T: Clone + Send + 'static> HttpService for BidiEcho<T> {
     fn classify(&self, head: &RequestHead) -> RouteDecision {
         self.service.classify(head)
     }
@@ -1803,10 +1806,25 @@ impl HttpService for BidiEcho {
         {
             let _ = self
                 .received
-                .send((chain_to_vec(pieces), thread::current().id()));
+                .send((chain_to_vec(pieces), (self.current_thread)()));
         }
         self.service
             .execute_frame(header, method, inbound, responder)
+    }
+}
+
+fn take_live_driver(pending: &mut HttpServerLiveDetach) -> ManualHttpServer {
+    let deadline = Instant::now() + PATIENCE;
+    loop {
+        if let Some(server) = pending.try_take() {
+            return server;
+        }
+        assert!(!pending.is_failed());
+        assert!(
+            Instant::now() < deadline,
+            "the lattice did not release the live driver"
+        );
+        std::thread::yield_now();
     }
 }
 
@@ -1824,6 +1842,7 @@ fn live_detach_keeps_bidi_messages_in_order_across_manual_drive_and_reattachment
         BidiEcho {
             service: TestService::new(),
             received: tx,
+            current_thread: || thread::current().id(),
         },
     )
     .unwrap();
@@ -1852,18 +1871,7 @@ fn live_detach_keeps_bidi_messages_in_order_across_manual_drive_and_reattachment
     let mut pending = original.detach_live().unwrap();
     assert!(handle.detach_live().is_err());
     write_all_eintr(&mut client, b"1\r\nb\r\n").unwrap();
-    let deadline = Instant::now() + PATIENCE;
-    let mut manual = loop {
-        if let Some(server) = pending.try_take() {
-            break server;
-        }
-        assert!(!pending.is_failed());
-        assert!(
-            Instant::now() < deadline,
-            "the lattice did not release the live driver"
-        );
-        std::thread::yield_now();
-    };
+    let mut manual = take_live_driver(&mut pending);
     assert!(pending.try_take().is_none());
     assert_eq!(lattice.registry().upstream_handle_count(), before);
     assert!(Arc::ptr_eq(manual.handle().counters(), original.counters()));
@@ -1909,6 +1917,115 @@ fn live_detach_keeps_bidi_messages_in_order_across_manual_drive_and_reattachment
     assert!(interrupted.is_failed());
     assert!(original.detach_live().is_err());
     lattice.close().wait();
+}
+
+#[cfg(all(feature = "http2", target_os = "linux"))]
+#[test]
+fn live_detach_preserves_h2_bidi_and_new_connections_after_worker_exit() {
+    use super::h2_wire::H2DrainOutcome;
+    use super::support::start_lattice_with_cpu_limit;
+    use euhedral_graph::testing::StepClock;
+    use std::fs;
+    use std::num::NonZeroU64;
+
+    // One worker owns both the outstanding accept and the stream's receive.
+    let old = start_lattice_with_cpu_limit(1);
+    let mut cfg = tcp_config(loopback_ephemeral());
+    cfg.h2.enable_h2c_prior_knowledge = true;
+    let service = TestService::new();
+    let aborted = service.set_aborted_gate();
+    let (tx, rx) = mpsc::channel();
+    let server = EuhedralHttpServer::serve_manual(
+        cfg,
+        AsyncIoOptions::default(),
+        // A canceled accept cannot recover by waiting out the listener backoff.
+        Clock::stepped(StepClock::new()),
+        BidiEcho {
+            service,
+            received: tx,
+            current_thread: || fs::canonicalize("/proc/thread-self").unwrap(),
+        },
+    )
+    .unwrap();
+    let handle = server.attach_live(&old).unwrap();
+    let addr = handle.tcp_addr().unwrap();
+    let connect = || {
+        let tcp = TcpStream::connect(addr).unwrap();
+        tcp.set_read_timeout(Some(PATIENCE)).unwrap();
+        tcp.set_write_timeout(Some(PATIENCE)).unwrap();
+        H2LoopbackClient::new(tcp)
+    };
+    let mut client = connect();
+    let sid = client.send_request(Method::Post, "/bidi", false);
+    let send = |client: &mut H2LoopbackClient<TcpStream>, bytes, end| {
+        client
+            .h2
+            .send_data(sid, PieceChain::single(Piece::from_static(bytes)), end)
+            .unwrap();
+        client.flush_out();
+    };
+    send(&mut client, b"a", false);
+    // Hold SETTINGS ACK and window updates so they cannot satisfy the next receive.
+    assert_eq!(
+        client.drain_read_only_until("first echo", |c| {
+            c.streams.get(&sid).is_some_and(|s| s.body == b"echo:a")
+        }),
+        H2DrainOutcome::Matched
+    );
+    let (first, worker) = recv_patience(&rx, "old lattice echo");
+    assert_eq!(first, b"a");
+    assert!(worker.try_exists().unwrap());
+
+    let mut manual = take_live_driver(&mut handle.detach_live().unwrap());
+    old.close_gracefully(PATIENCE).wait();
+    // Closing the lattice requests worker shutdown before Linux finishes task exit.
+    let deadline = Instant::now() + PATIENCE;
+    while worker.try_exists().unwrap() {
+        assert!(Instant::now() < deadline, "old worker did not exit");
+        thread::yield_now();
+    }
+
+    send(&mut client, b"b", false);
+    let deadline = Instant::now() + PATIENCE;
+    loop {
+        manual.drive(NonZeroU64::MIN);
+        if let Ok(notice) = aborted.try_recv() {
+            panic!("live HTTP/2 stream aborted after worker exit: {notice:?}");
+        }
+        if let Ok((bytes, caller)) = rx.try_recv() {
+            assert_eq!(bytes, b"b");
+            assert_eq!(caller, fs::canonicalize("/proc/thread-self").unwrap());
+            break;
+        }
+        assert!(Instant::now() < deadline, "manual drive did not deliver b");
+    }
+
+    let fresh = start_lattice();
+    let reattached = manual.attach_live(&fresh).unwrap();
+    send(&mut client, b"c", true);
+    client.drive_until("last echo on the same HTTP/2 stream", |c| {
+        c.streams[&sid].ended
+    });
+    let reply = &client.streams[&sid];
+    assert!(!reply.reset);
+    assert_eq!(reply.status, Some(200));
+    assert_eq!(reply.body, b"echo:aecho:becho:c");
+    assert_eq!(recv_patience(&rx, "fresh lattice echo").0, b"c");
+
+    let mut second = connect();
+    let unary = second.send_request(Method::Get, "/unary", true);
+    second.drive_until("new connection after live reattachment", |c| {
+        c.streams.get(&unary).is_some_and(|s| s.ended)
+    });
+    let reply = &second.streams[&unary];
+    assert!(!reply.reset);
+    assert_eq!(reply.status, Some(200));
+    assert_eq!(reply.body, b"unary:");
+
+    let (stopped, done) = SignalFrame::pair();
+    reattached.stop_now(stopped);
+    recv_patience(&done, "reattached server to stop");
+    fresh.close().wait();
 }
 
 #[test]
