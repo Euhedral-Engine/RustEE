@@ -87,4 +87,21 @@ pub proof fn append(h: AtomicHistory<u64>, base: nat, tip: nat, source: nat, val
     }
 }
 
+
+impl Gate {
+    pub open spec fn capacity(&self, credit: Credit, units: nat) -> bool {
+        &&& credit.loc() == self.bank()
+        &&& credit.value() == (Balance { active: 0, free: units })
+    }
+
+    /// Separate one submitter's right without duplicating the remaining capacity.
+    pub proof fn split(&self, tracked capacity: Credit, units: nat)
+        -> (tracked pair: (Credit, Credit))
+        requires self.capacity(capacity, units), units > 0
+        ensures self.token(pair.0, false), self.capacity(pair.1, (units - 1) as nat)
+    {
+        capacity.split(ticket(false), Balance { active: 0, free: (units - 1) as nat })
+    }
+}
+
 } // verus!

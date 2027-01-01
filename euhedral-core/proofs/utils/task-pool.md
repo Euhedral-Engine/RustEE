@@ -12,7 +12,9 @@ one offer. Closing preserves the count. The first close and the last
 retirement after close wake all workers.
 
 Each concurrent submitter needs one transferable credit out of the
-63-bit capacity. The queue requires its live session, a current observer
+63-bit capacity. Startup provides the full capacity. A submitter can split
+off one unit at a time and reuse it after refusal or retirement. The first
+split combines the gate and queue views. The queue requires its live session, a current observer
 and two units of cycle budget per accepted offer. These are proof
 prerequisites. No counter, token or budget is added to the native path.
 
@@ -31,7 +33,12 @@ A worker missing its first claim posts a poll signal, marks itself parked
 and attempts one more claim before parking. A worker that polled empty
 rechecks the signal and gate after publishing its intent to park. The
 SC events identify the corresponding flag, claim and release order.
-A single wake scans from a rotating offset through the first successful
+When the retry observes a claim before its holder releases, the holder's
+post-fence recheck must read the contender's signal or a later write.
+A later clear can supersede the signal.
+
+Each single wake advances a wrapping cursor by one. The prior cursor
+value modulo the slot count starts the scan through the first successful
 parked-flag claim or the whole array. A broadcast clears every parked flag
 and calls every slot's notifier.
 

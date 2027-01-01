@@ -149,7 +149,7 @@ impl<T,H> Shared<T,H> {
         let retried = step.attempt.1.is_some();
         &&& self.attempted(slot, park, step.guard, retried, step.attempt)
         &&& step.guard.is_some() == step.poll.is_some()
-        &&& step.exit matches Some(w) ==> awakened(&self.workers, notify, w, true)
+        &&& step.exit matches Some(w) ==> awakened(&self.workers, notify, w, None)
         &&& step.idle matches Some((first, check)) ==> {
             &&& self.needs_poll.read(first)
             &&& check.is_some() == !first.3
