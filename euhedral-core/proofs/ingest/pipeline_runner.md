@@ -87,9 +87,11 @@ exhausts its demand. For a delivered item, the proof matches its
 partition, session and FIFO position to the publication in the
 submitted prefix. The claimed drain charges the same count, tests
 the prepared root without stopping and hands it to the consumer.
-The frame receives the selected item's publication view even when the
-consumer continues draining the same partition. It samples the runner switch
-with Acquire. A dead frame is abandoned. A live frame follows the
+The frame's initial view must include the publication view recorded
+by that item's dequeue. This allows the consumer to keep draining
+the partition after handoff. The proof ties that view to the counted
+offer and shows that the frame's Acquire sample of the runner switch
+preserves it. A dead frame is abandoned. A live frame follows the
 stage's cancellation and filter flags. Otherwise it succeeds on
 the last stage or advances one stage.
 
@@ -102,9 +104,9 @@ origin. The slot grant and active count remain available at handoff.
 
 For a terminal step, retirement passes the result and original handles
 through recycling. The report publishes that result to the original
-slot and invokes completion. The sole reader's view includes admission,
-offer, delivery and frame sample. Its take returns the reported
-outcome. Completion returns a unit of capacity to the same admission
+slot and invokes completion. The report writer must carry the frame's
+view after sampling. The sole reader then observes the admission,
+offer and frame sample. Its take returns the reported outcome. Completion returns a unit of capacity to the same admission
 word.
 
 The cancellation proof matches the runner's SeqCst store of true to
@@ -150,6 +152,7 @@ the runner before dropping it because queued frames retain their sink.
 The chain proof matches the shared operations' return receipts. Native
 callbacks must preserve the prepared root, keep its switch and slot,
 supply the stage flags, route, nonzero mixer, CPU and outcome mapping,
-and report abandonment on disposal. Handoffs require matching histories, permissions and thread
-views. Callback internals, pool reuse, unwinding, cross-callback SC
-order and eventual delivery or disposal are outside these guarantees.
+and report abandonment on disposal. Handoffs require matching histories,
+permissions and thread views. Callback internals, pool reuse, unwinding,
+cross-callback SC order and eventual delivery or disposal are outside
+these guarantees.
