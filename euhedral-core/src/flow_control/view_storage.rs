@@ -1,10 +1,11 @@
 // verus: proven
 //! Callback-local owners retain values by epoch.
 
-use self::native::{Value, WeakValue, clone_strong, downgrade, upgrade};
+use self::native::{Value, WeakValue, clone_strong, data_ptr, downgrade, project_data, upgrade};
 #[cfg(verus_keep_ghost)]
 use self::native::{
-    shared_owner, shared_value, stored_type, stored_value, strong_allocation, weak_allocation,
+    data_address, shared_owner, shared_value, stored_type, stored_value, strong_allocation,
+    weak_allocation,
 };
 #[cfg(verus_keep_ghost)]
 use std::cell::Ref;
@@ -219,6 +220,56 @@ pub(super) enum SnapshotSlot {
     Empty,
     Full(Value),
     Light(WeakValue),
+}
+
+pub(super) struct EntryValue {
+    raw_ptr: *const (),
+    pub(super) slot: SnapshotSlot,
+}
+
+impl EntryValue {
+    pub(super) closed spec fn owned_slot(&self) -> SnapshotSlot { self.slot }
+
+    pub(super) closed spec fn valid(&self) -> bool {
+        match &self.slot {
+            SnapshotSlot::Full(owner) => self.raw_ptr == data_address(owner) && self.raw_ptr.addr() != 0,
+            _ => self.raw_ptr.addr() == 0,
+        }
+    }
+
+    pub(super) const fn empty() -> (entry: Self)
+        ensures entry.valid(), entry.owned_slot() is Empty,
+    {
+        Self { raw_ptr: core::ptr::null(), slot: SnapshotSlot::Empty }
+    }
+
+    #[inline]
+    pub(super) fn new(slot: SnapshotSlot) -> (entry: Self)
+        ensures entry.valid(), entry.owned_slot() == slot,
+    {
+        let raw_ptr = match &slot {
+            SnapshotSlot::Full(owner) => data_ptr(owner),
+            _ => core::ptr::null(),
+        };
+        Self { raw_ptr, slot }
+    }
+
+    /// Projects an entry whose matching epoch has established the payload type.
+    #[inline]
+    pub(super) unsafe fn project_full<T: Send + Sync + 'static>(&self) -> (value: Option<&T>)
+        requires
+            self.valid(),
+            self.owned_slot() is Full ==> stored_type::<T>(strong_allocation(&self.owned_slot()->Full_0)),
+        ensures
+            value.is_some() <==> self.owned_slot() is Full,
+            value.is_some() ==> *value.unwrap() == stored_value::<T>(strong_allocation(&self.owned_slot()->Full_0)),
+    {
+        if self.raw_ptr.addr() == 0 {
+            return None;
+        }
+        // SAFETY: the entry retains the owner with the selected epoch's type.
+        Some(unsafe { project_data(self.raw_ptr, Ghost(&self.slot->Full_0)) })
+    }
 }
 
 pub(super) enum SlotRead<'a> {
@@ -499,6 +550,16 @@ impl Clone for SnapshotSlot {
             Self::Empty => Self::Empty,
             Self::Full(owner) => Self::Full(owner.clone()),
             Self::Light(weak) => Self::Light(weak.clone()),
+        }
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+impl Clone for EntryValue {
+    fn clone(&self) -> Self {
+        Self {
+            raw_ptr: self.raw_ptr,
+            slot: self.slot.clone(),
         }
     }
 }

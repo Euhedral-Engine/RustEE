@@ -28,8 +28,8 @@ use super::registry::UpstreamRegistry;
 use super::view_storage::HELD_INLINE;
 use super::view_storage::native::{Value, same_weak_allocation};
 use super::view_storage::{
-    Held, SlotRead, Slots, SnapshotEntry, SnapshotSlot, install_snapshot, retained, snapshot_value,
-    with_snapshot,
+    EntryValue, Held, SlotRead, Slots, SnapshotEntry, SnapshotSlot, install_snapshot, retained,
+    snapshot_value, with_snapshot,
 };
 use euhedral_data_structures::queues::{Consumer, MpscQueue, Multi, Producer, Single};
 use euhedral_data_structures::sync::{HotScope, LifecycleMutex};
@@ -79,32 +79,17 @@ struct Update {
 /// and the epoch of the cell that value belongs to.
 type Entry = SnapshotEntry<EntryValue>;
 
-#[derive(Clone)]
-struct EntryValue {
-    /// Data pointer derived from `value.as_ptr().cast::<()>()` when `slot` is `Slot::Full`,
-    /// or null for `Slot::Empty` and `Slot::Light`.
-    raw_ptr: *const (),
-    slot: Slot,
-}
-
 impl Entry {
     const EMPTY: Entry = Entry {
         epoch: 0,
-        value: EntryValue {
-            raw_ptr: std::ptr::null(),
-            slot: Slot::Empty,
-        },
+        value: EntryValue::empty(),
     };
 
     #[inline]
     fn from_slot(epoch: u64, slot: Slot) -> Self {
-        let raw_ptr = match &slot {
-            Slot::Full(value) => value.as_ptr().cast::<()>(),
-            Slot::Empty | Slot::Light(_) => std::ptr::null(),
-        };
         Self {
             epoch,
-            value: EntryValue { raw_ptr, slot },
+            value: EntryValue::new(slot),
         }
     }
 }
@@ -927,15 +912,8 @@ impl View<'_> {
     pub fn get<T: Send + Sync + 'static>(&self, cell: &Cell<T>) -> Option<&T> {
         match &self.source {
             Source::Full(entries) => match snapshot_value(entries, cell.id, cell.epoch) {
-                Some(entry) => {
-                    if entry.raw_ptr.is_null() {
-                        None
-                    } else {
-                        // SAFETY: the matching epoch identifies the Cell<T> that wrote this slot.
-                        // The borrowed entry retains the Arc from which raw_ptr was derived.
-                        Some(unsafe { &*entry.raw_ptr.cast::<T>() })
-                    }
-                }
+                // SAFETY: the matching epoch identifies the Cell<T> that installed the value.
+                Some(entry) => unsafe { entry.project_full() },
                 None => self.cold_get(cell),
             },
             Source::Light { state, held } => self.light_get(state, held, cell),

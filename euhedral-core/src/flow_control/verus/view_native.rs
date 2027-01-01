@@ -28,6 +28,31 @@ pub uninterp spec fn stored_type<T>(allocation: nat) -> bool;
 
 pub uninterp spec fn stored_value<T>(allocation: nat) -> T;
 
+pub uninterp spec fn data_address(owner: &Value) -> *const ();
+
+#[inline]
+#[verifier::external_body]
+pub(in crate::flow_control) fn data_ptr(owner: &Value) -> (pointer: *const ())
+    ensures pointer == data_address(owner), pointer.addr() != 0,
+{
+    Arc::as_ptr(&owner.0).cast::<()>()
+}
+
+#[inline]
+#[verifier::external_body]
+pub(in crate::flow_control) unsafe fn project_data<T: Send + Sync + 'static>(
+    pointer: *const (),
+    Ghost(owner): Ghost<&Value>,
+) -> (value: &T)
+    requires
+        pointer == data_address(owner),
+        stored_type::<T>(strong_allocation(owner)),
+    ensures *value == stored_value::<T>(strong_allocation(owner)),
+{
+    // SAFETY: the matching typed allocation is retained by the borrowed owner.
+    unsafe { &*pointer.cast::<T>() }
+}
+
 impl Value {
     #[inline]
     #[verifier::external_body]
