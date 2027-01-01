@@ -16,14 +16,26 @@ verus! {
 
 broadcast use group_view_history;
 
-const UNREGISTERED: u8 = 0;
+pub(super) const UNREGISTERED: u8 = 0;
 const REGISTERING: u8 = 1;
 pub(super) const REGISTERED: u8 = 2;
 pub(super) const COMPLETE: u8 = 3;
 
-pub(super) type CountObligation = Resource<FractionRA>;
-type State = (AtomicPointsTo<u8>, (Ghost<nat>, Option<CountObligation>));
+pub(super) tracked struct IncrementPermit {
+    tracked _resource: Resource<FractionRA>,
+}
+
+pub(super) tracked struct CountObligation {
+    tracked _resource: Resource<FractionRA>,
+}
+
+type State = (AtomicPointsTo<u8>, (Ghost<nat>, (Option<Resource<FractionRA>>, Option<Resource<FractionRA>>)));
 type Key = (CellId, nat, Loc);
+type PhaseUpdate = (Result<u8, u8>, Tracked<Option<IncrementPermit>>, Tracked<Option<CountObligation>>);
+
+spec fn owns_resource(resource: Resource<FractionRA>, id: Loc) -> bool {
+    resource.loc() == id && resource.value() == FractionRA::Frac(1real)
+}
 
 spec fn valid_step(before: u8, after: u8) -> bool {
     after == COMPLETE || (after <= REGISTERED && after as int == before as int + 1)
@@ -46,11 +58,10 @@ impl InvariantPredicate<Key, State> for RegistrationState {
     closed spec fn inv(key: Key, state: State) -> bool {
         &&& state.0.loc() == key.0
         &&& ordered_state(state.0.hist(), key.1, state.1.0@)
-        &&& state.1.1.is_some() == (
-            state.0.hist().value(state.1.0@) == REGISTERED
-            || state.0.hist().value(state.1.0@) == UNREGISTERED
-        )
-        &&& state.1.1 matches Some(count) ==> count.loc() == key.2 && count.value() == FractionRA::Frac(1real)
+        &&& state.1.1.0.is_some() == (state.0.hist().value(state.1.0@) == UNREGISTERED)
+        &&& state.1.1.1.is_some() == (state.0.hist().value(state.1.0@) == REGISTERED)
+        &&& state.1.1.0 matches Some(reservation) ==> owns_resource(reservation, key.2)
+        &&& state.1.1.1 matches Some(count) ==> owns_resource(count, key.2)
     }
 }
 
@@ -136,21 +147,43 @@ impl Registration {
                 }
             }
         }
-        let tracked history = ObjectiveInvariant::new(key, (points, (Ghost(start), Some(count))), 0);
+        let tracked history = ObjectiveInvariant::new(key, (points, (Ghost(start), (Some(count), None))), 0);
         Self { phase, history: Tracked(history) }
     }
 
     pub(super) closed spec fn obligation(&self) -> Loc { self.history@.constant().2 }
 
-    pub(super) open spec fn owns_count(&self, count: CountObligation) -> bool {
-        count.loc() == self.obligation() && count.value() == FractionRA::Frac(1real)
+    pub(super) closed spec fn owns_count(&self, count: CountObligation) -> bool {
+        owns_resource(count._resource, self.obligation())
+    }
+
+    pub(super) closed spec fn owns_increment(&self, permit: IncrementPermit) -> bool {
+        owns_resource(permit._resource, self.obligation())
+    }
+
+    fn increment(
+        &self,
+        Tracked(permit): Tracked<IncrementPermit>,
+        increment: impl FnOnce(Tracked<&IncrementPermit>),
+    ) -> (count: Tracked<CountObligation>)
+        requires
+            self.owns_increment(permit),
+            forall|p: Tracked<&IncrementPermit>| self.owns_increment(*p@) ==>
+                #[trigger] increment.requires((p,)),
+        ensures
+            self.owns_count(count@),
+            exists|p: Tracked<&IncrementPermit>| self.owns_increment(*p@)
+                && #[trigger] increment.ensures((p,), ()),
+    {
+        increment(Tracked(&permit));
+        Tracked(CountObligation { _resource: permit._resource })
     }
 
     fn advance(
         &self, current: u8, next: u8, Tracked(view): Tracked<&mut ViewSeen>,
         Tracked(input): Tracked<Option<CountObligation>>,
     )
-        -> (result: (Result<u8, u8>, Tracked<Option<CountObligation>>))
+        -> (result: PhaseUpdate)
         requires
             next <= REGISTERED, valid_step(current, next),
             input.is_some() == (next == REGISTERED),
@@ -159,11 +192,14 @@ impl Registration {
             match result.0 {
                 Ok(observed) => observed == current
                     && result.1@.is_some() == (next == REGISTERING)
-                    && (result.1@ matches Some(obligation) ==> self.owns_count(obligation)),
-                Err(observed) => observed <= COMPLETE && observed != current && result.1@ == input,
+                    && (result.1@ matches Some(permit) ==> self.owns_increment(permit))
+                    && result.2@.is_none(),
+                Err(observed) => observed <= COMPLETE && observed != current
+                    && result.1@.is_none() && result.2@ == input,
             },
     {
         let tracked mut count = input;
+        let tracked mut permit = None;
         proof { use_type_invariant(self); }
         let result;
         open_atomic_invariant!(self.history.borrow().inner() => state => {
@@ -184,9 +220,9 @@ impl Registration {
                         state.1.0 = Ghost(tip + 1);
                         assert(before.value(tip) == observed);
                         if next == REGISTERED {
-                            state.1.1 = Some(count.tracked_take());
+                            state.1.1.1 = Some(count.tracked_take()._resource);
                         } else {
-                            count = Some(state.1.1.tracked_take());
+                            permit = Some(IncrementPermit { _resource: state.1.1.0.tracked_take() });
                         }
                     },
                     Err(observed) => {
@@ -196,7 +232,7 @@ impl Registration {
                 }
             }
         });
-        (result, Tracked(count))
+        (result, Tracked(permit), Tracked(count))
     }
 
     #[inline]
@@ -216,38 +252,44 @@ impl Registration {
     pub(super) fn publish<H>(
         &self,
         handle: H,
-        increment: impl FnOnce(),
+        increment: impl FnOnce(Tracked<&IncrementPermit>),
         decrement: impl FnOnce(Tracked<CountObligation>),
         publish: impl FnOnce(H),
-    ) -> (outcome: Option<bool>)
+    ) -> (outcome: (Option<bool>, Ghost<Option<u8>>))
         requires
-            increment.requires(()), publish.requires((handle,)),
+            publish.requires((handle,)),
+            forall|permit: Tracked<&IncrementPermit>| self.owns_increment(*permit@) ==>
+                #[trigger] increment.requires((permit,)),
             forall|count: Tracked<CountObligation>| self.owns_count(count@) ==>
                 #[trigger] decrement.requires((count,)),
         ensures
-            outcome == Some(true) ==> increment.ensures((), ()) && publish.ensures((handle,), ()),
-            outcome == Some(false) ==> increment.ensures((), ())
-                && exists|count: Tracked<CountObligation>| self.owns_count(count@)
-                    && #[trigger] decrement.ensures((count,), ()),
+            outcome.0.is_none() == outcome.1@.is_some(),
+            outcome.1@ matches Some(observed) ==> UNREGISTERED < observed <= COMPLETE,
+            outcome.0 == Some(true) ==> publish.ensures((handle,), ()),
+            outcome.0.is_some() ==> exists|permit: Tracked<&IncrementPermit>|
+                self.owns_increment(*permit@) && #[trigger] increment.ensures((permit,), ()),
+            outcome.0 == Some(false) ==> exists|count: Tracked<CountObligation>|
+                self.owns_count(count@) && #[trigger] decrement.ensures((count,), ()),
     {
         let tracked mut view = ViewSeen::new();
-        let (started, Tracked(count)) = self.advance(
+        let (started, Tracked(permit), _) = self.advance(
             UNREGISTERED, REGISTERING, Tracked(&mut view), Tracked(None),
         );
-        if started.is_err() {
-            return None;
+        if let Err(_observed) = started {
+            return (None, Ghost(Some(_observed)));
         }
-        increment();
-        let (settled, Tracked(count)) = self.advance(
-            REGISTERING, REGISTERED, Tracked(&mut view), Tracked(count),
+        let tracked permit = permit.tracked_unwrap();
+        let Tracked(count) = self.increment(Tracked(permit), increment);
+        let (settled, _, Tracked(count)) = self.advance(
+            REGISTERING, REGISTERED, Tracked(&mut view), Tracked(Some(count)),
         );
         if settled.is_err() {
             let tracked remaining = count.tracked_unwrap();
             decrement(Tracked(remaining));
-            return Some(false);
+            return (Some(false), Ghost(None));
         }
         publish(handle);
-        Some(true)
+        (Some(true), Ghost(None))
     }
 
     pub(super) fn finish(
@@ -285,9 +327,9 @@ impl Registration {
                 append_state(before, state.0.hist(), start, tip, source, COMPLETE, update);
                 state.1.0 = Ghost(tip + 1);
                 if observed == REGISTERED {
-                    count = Some(state.1.1.tracked_take());
+                    count = Some(CountObligation { _resource: state.1.1.1.tracked_take() });
                 } else {
-                    state.1.1 = None;
+                    state.1.1.0 = None;
                 }
             }
         });
