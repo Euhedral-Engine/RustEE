@@ -100,5 +100,5 @@ impl Claim {
 } // verus!
 
 #[cfg(test)]
-#[path = "../../tests/unit/flow_control/claim_fixtures.rs"]
-mod fixtures;
+#[path = "../../tests/unit/flow_control/claim.rs"]
+mod tests;

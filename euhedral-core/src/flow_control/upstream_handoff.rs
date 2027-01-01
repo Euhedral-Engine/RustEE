@@ -1,7 +1,7 @@
 // verus: proven
 
 use super::claim::Claim;
-use super::upstream_schedule::{release_serviced, take_shuffled};
+use super::upstream_schedule::{ServiceCycle, release_serviced, take_bucket, take_shuffled};
 use euhedral_data_structures::queues::{Consumer, Multi, Producer, Single};
 #[cfg(verus_keep_ghost)]
 use euhedral_data_structures::queues::{MpDequeue, MpLiveSession, TaggedSlot};
@@ -385,8 +385,8 @@ pub(super) fn finish_dequeued<H>(
 }
 
 #[cfg(test)]
-#[path = "../../tests/unit/flow_control/upstream_handoff_fixtures.rs"]
-mod fixtures;
+#[path = "../../tests/unit/flow_control/upstream_handoff.rs"]
+mod tests;
 
 #[inline]
 #[verus_verify]
@@ -470,7 +470,7 @@ pub(super) fn flush_dequeued<H>(
     }
     proof_decl! {
         assert(entries@ == Seq::<Dequeued<H>>::empty());
-        assert(entries@.to_multiset() == vstd::multiset::Multiset::<Dequeued<H>>::empty());
+        assert(entries@.to_multiset() == Seq::<Dequeued<H>>::empty().to_multiset());
         assert(trace.to_multiset() =~= old(entries)@.to_multiset());
     }
     proof_with! { |= (Ghost(trace), Ghost(offers)) }
@@ -583,6 +583,8 @@ pub(super) enum Selection<H> {
 
 #[inline]
 #[verus_spec(result =>
+    with -> selected: Ghost<Option<Dequeued<H>>>, published: Ghost<Seq<Dequeued<H>>>,
+        receipts: Ghost<Seq<MpOfferReceipt<QueueEntry<H>, TaggedSlot<QueueEntry<H>>>>>
     requires
         old(queue).linked(),
         old(shuffle)@.len() <= window,
@@ -602,17 +604,32 @@ pub(super) enum Selection<H> {
         (*final(pending)) matches Some(entry) ==> entry.from_session(&final(queue).session()),
         forall|i: int| 0 <= i < final(shuffle)@.len()
             ==> #[trigger] final(shuffle)@[i].from_session(&final(queue).session()),
+        receipts@.len() == published@.len(),
+        final(queue).budget() + 2 * published@.len() == old(queue).budget(),
+        !pulling && old(pending).is_some() ==> selected@ == *old(pending),
+        selected@ matches Some(entry) ==> entry.from_session(&final(queue).session()),
+        forall|i: int| 0 <= i < published@.len() ==>
+            #[trigger] final(queue).session().published_offer(&receipts@[i], published@[i].payload()),
         match result {
-            Selection::Empty => old(shuffle)@.len() == 0 && final(shuffle)@.len() == 0,
-            Selection::Flushed => old(shuffle)@.len() > 0 && final(shuffle)@.len() == 0
+            Selection::Empty => selected@.is_none() && published@.len() == 0 && old(shuffle)@.len() == 0 && final(shuffle)@.len() == 0,
+            Selection::Flushed => selected@.is_none()
+                && published@.to_multiset() =~= old(shuffle)@.to_multiset()
+                && old(shuffle)@.len() > 0 && final(shuffle)@.len() == 0
                 && final(queue).budget() + 2 * old(shuffle)@.len() == old(queue).budget(),
-            Selection::Contended => final(shuffle)@.len() > 0
-                && (if old(shuffle)@.len() == window { final(shuffle)@.len() == 1 }
-                    else { final(shuffle)@.len() == old(shuffle)@.len() + 1 }),
-            Selection::Retired(entry) => entry.from_session(&final(queue).session())
+            Selection::Contended => selected@ matches Some(entry)
+                && complete.ensures((&entry.payload().handle,), false)
+                && acquire.ensures((&entry.payload().handle,), None)
+                && if old(shuffle)@.len() == window {
+                    &&& final(shuffle)@ =~= seq![entry]
+                    &&& published@.to_multiset() =~= old(shuffle)@.to_multiset()
+                } else {
+                    &&& final(shuffle)@ == old(shuffle)@.push(entry)
+                    &&& published@.len() == 0
+                },
+            Selection::Retired(entry) => selected@ == Some(entry) && published@.len() == 0 && entry.from_session(&final(queue).session())
                 && complete.ensures((&entry.payload().handle,), true)
                 && final(shuffle)@ == old(shuffle)@,
-            Selection::Acquired(acquired) => acquired.entry().from_session(&final(queue).session())
+            Selection::Acquired(acquired) => selected@ == Some(acquired.entry()) && published@.len() == 0 && acquired.entry().from_session(&final(queue).session())
                 && complete.ensures((&acquired.entry().payload().handle,), false)
                 && acquire.ensures((&acquired.entry().payload().handle,), Some(acquired.claim()))
                 && final(shuffle)@ == old(shuffle)@,
@@ -634,25 +651,33 @@ pub(super) fn select_for_service<H>(
     complete: impl Fn(&H) -> bool,
     acquire: impl Fn(&H) -> Option<Claim>,
 ) -> Selection<H> {
-    let Some(entry) = next_dequeued(queue, pending, pulling) else {
-        if shuffle.is_empty() {
-            return Selection::Empty;
+    proof_decl! {
+        let ghost mut trace = Seq::<Dequeued<H>>::empty();
+        let ghost mut offers = Seq::<MpOfferReceipt<QueueEntry<H>, TaggedSlot<QueueEntry<H>>>>::empty();
+    }
+    let selected_entry = next_dequeued(queue, pending, pulling);
+    proof_decl! { let ghost selected = selected_entry; }
+    let outcome = match selected_entry {
+        None if shuffle.is_empty() => Selection::Empty,
+        None => {
+            proof_with! { => (Ghost(published), Ghost(receipts)) }
+            let () = flush_dequeued(queue, shuffle, seed, mix);
+            proof_decl! { trace = published; offers = receipts; }
+            Selection::Flushed
         }
-        proof_with! { => (Ghost(_published), Ghost(_offers)) }
-        let () = flush_dequeued(queue, shuffle, seed, mix);
-        return Selection::Flushed;
+        Some(entry) if complete(entry.handle()) => Selection::Retired(entry),
+        Some(entry) => match acquire_dequeued(entry, acquire) {
+            Ok(acquired) => Selection::Acquired(acquired),
+            Err(entry) => {
+                proof_with! { => (Ghost(published), Ghost(receipts)) }
+                let () = buffer_dequeued(queue, shuffle, seed, window, mix, entry);
+                proof_decl! { trace = published; offers = receipts; }
+                Selection::Contended
+            }
+        },
     };
-    if complete(entry.handle()) {
-        return Selection::Retired(entry);
-    }
-    match acquire_dequeued(entry, acquire) {
-        Ok(acquired) => Selection::Acquired(acquired),
-        Err(entry) => {
-            proof_with! { => (Ghost(_published), Ghost(_offers)) }
-            let () = buffer_dequeued(queue, shuffle, seed, window, mix, entry);
-            Selection::Contended
-        }
-    }
+    proof_with! { |= (Ghost(selected), Ghost(trace), Ghost(offers)) }
+    outcome
 }
 
 #[inline]
@@ -725,5 +750,64 @@ pub(super) fn return_acquired<H>(
     if let Some(entry) = requeue {
         proof_with! { => (Ghost(_published), Ghost(_offers)) }
         let () = buffer_dequeued(queue, shuffle, seed, window, mix, entry);
+    }
+}
+
+#[inline]
+#[verus_spec(out =>
+    requires
+        selection matches Selection::Retired(entry) ==> retire.requires((state, entry)),
+        selection matches Selection::Acquired(acquired) ==> {
+            let request = if limit < bucket { limit } else { bucket };
+            service.requires((state, acquired, request))
+        },
+        forall|s: State, held: AcquiredEntry<H>, request: u64, next: (State, u64)|
+            #[trigger] service.ensures((s, held, request), next) ==> next.1 <= request,
+        selection is Contended ==> *old(failed) < u64::MAX,
+        selection is Contended || selection is Acquired ==> *old(attempts) < u64::MAX,
+    ensures
+        *final(attempts) as int == *old(attempts) as int
+            + if selection is Contended || selection is Acquired { 1int } else { 0int },
+        *final(failed) as int == *old(failed) as int + if selection is Contended { 1int } else { 0int },
+        match selection {
+            Selection::Empty | Selection::Contended => out.1 == ServiceCycle::Miss,
+            Selection::Flushed => out.1 == ServiceCycle::Retry,
+            Selection::Retired(entry) => out.1 == ServiceCycle::Retry
+                && retire.ensures((state, entry), out.0),
+            Selection::Acquired(acquired) => out.1 matches ServiceCycle::Served { remaining, pulled }
+                && remaining as int + pulled as int <= limit as int
+                && (limit > 0 && bucket > 0 ==> remaining < limit)
+                && service.ensures((state, acquired, (limit - remaining) as u64), (out.0, pulled)),
+        },
+)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the existing diagnostic counters are borrowed separately from callback state"
+)]
+pub(super) fn dispatch_selected<H, State>(
+    state: State,
+    selection: Selection<H>,
+    retire: impl FnOnce(State, Dequeued<H>) -> State,
+    service: impl FnOnce(State, AcquiredEntry<H>, u64) -> (State, u64),
+    attempts: &mut u64,
+    failed: &mut u64,
+    bucket: u64,
+    limit: u64,
+) -> (State, ServiceCycle) {
+    match selection {
+        Selection::Empty => (state, ServiceCycle::Miss),
+        Selection::Flushed => (state, ServiceCycle::Retry),
+        Selection::Retired(entry) => (retire(state, entry), ServiceCycle::Retry),
+        Selection::Contended => {
+            *attempts += 1;
+            *failed += 1;
+            (state, ServiceCycle::Miss)
+        }
+        Selection::Acquired(acquired) => {
+            *attempts += 1;
+            let (request, remaining) = take_bucket(limit, bucket);
+            let (state, pulled) = service(state, acquired, request);
+            (state, ServiceCycle::Served { remaining, pulled })
+        }
     }
 }

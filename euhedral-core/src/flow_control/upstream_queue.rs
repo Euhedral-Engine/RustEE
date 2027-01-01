@@ -1,11 +1,11 @@
 pub use super::claim::{Claim, ClaimKey};
 use super::identity::IdentityAllocator;
 use super::upstream_handoff::{
-    AcquiredEntry, Dequeued, QueueEntry, Selection, UpstreamHandoff, flush_dequeued,
+    AcquiredEntry, Dequeued, QueueEntry, UpstreamHandoff, dispatch_selected, flush_dequeued,
     return_acquired, select_for_service,
 };
 use super::upstream_schedule::{
-    ServiceCycle, pull_bucket, pull_outcome, reclassified_count, run_service, service_bucket,
+    ServiceCycle, pull_bucket, pull_outcome, reclassified_count, run_service,
 };
 use super::vertex::UpstreamInterceptor;
 use crate::frames::FrameBox;
@@ -637,7 +637,7 @@ impl UpstreamQueue {
         C: FnMut(FrameBox),
         S: FnMut(&FrameBox) -> bool,
     {
-        let acquired = match select_for_service(
+        let selection = select_for_service(
             &mut self.handles,
             &mut self.pending_request,
             &mut self.shuffle,
@@ -647,26 +647,24 @@ impl UpstreamQueue {
             hasher_api::mix,
             FastHandle::is_complete,
             FastHandle::try_acquire,
-        ) {
-            Selection::Empty => return ServiceCycle::Miss,
-            Selection::Flushed => return ServiceCycle::Retry,
-            Selection::Retired(entry) => {
-                self.observe_removal(&entry);
-                return ServiceCycle::Retry;
-            }
-            Selection::Contended => {
-                *attempts += 1;
-                *failed += 1;
-                return ServiceCycle::Miss;
-            }
-            Selection::Acquired(acquired) => acquired,
-        };
-        *attempts += 1;
-
-        let (remaining, pulled) = service_bucket(limit, 0, bucket, |request| {
-            Acquired::new(self, acquired).service(pull.as_mut(), request)
-        });
-        ServiceCycle::Served { remaining, pulled }
+        );
+        let (_, outcome) = dispatch_selected(
+            self,
+            selection,
+            |queue, entry| {
+                queue.observe_removal(&entry);
+                queue
+            },
+            |queue, acquired, request| {
+                let pulled = Acquired::new(queue, acquired).service(pull.as_mut(), request);
+                (queue, pulled)
+            },
+            attempts,
+            failed,
+            bucket,
+            limit,
+        );
+        outcome
     }
 
     #[inline]

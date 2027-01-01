@@ -173,30 +173,6 @@ pub(super) fn take_bucket(limit: u64, bucket: u64) -> (split: (u64, u64))
     (request, limit - request)
 }
 
-#[inline]
-pub(super) fn service_bucket(
-    remaining: u64,
-    total: u64,
-    bucket: u64,
-    service: impl FnOnce(u64) -> u64,
-) -> (next: (u64, u64))
-    requires
-        remaining as int + total as int <= u64::MAX,
-        forall|request: u64| #[trigger] service.requires((request,)),
-        forall|request: u64, pulled: u64|
-            #[trigger] service.ensures((request,), pulled) ==> pulled <= request,
-    ensures
-        next.0 <= remaining,
-        remaining > 0 && bucket > 0 ==> next.0 < remaining,
-        total <= next.1,
-        next.0 as int + next.1 as int <= remaining as int + total as int,
-        service.ensures(((remaining - next.0) as u64,), (next.1 - total) as u64),
-{
-    let (request, remaining) = take_bucket(remaining, bucket);
-    let pulled = service(request);
-    (remaining, total + pulled)
-}
-
 pub(super) enum ServiceCycle {
     Retry,
     Miss,
