@@ -2,10 +2,9 @@
 //! Standard reference-counted allocation operations used by views.
 
 use std::any::Any;
+use std::cell::{Ref, RefCell, RefMut};
 #[cfg(verus_keep_ghost)]
-use std::cell::{Ref, RefCell};
-#[cfg(verus_keep_ghost)]
-use std::ops::Deref;
+use std::ops::{Deref, DerefMut};
 use std::sync::Arc;
 use std::sync::Weak;
 use vstd::prelude::*;
@@ -141,6 +140,40 @@ pub assume_specification<'a, T: ?Sized>[RefCell::<T>::borrow](cell: &'a RefCell<
 pub assume_specification<'a, 'b, T: ?Sized>[<Ref<'a, T> as Deref>::deref](guard: &'b Ref<'a, T>)
     -> (value: &'b T)
     ensures value == shared_value(guard),
+;
+
+
+#[cfg(verus_keep_ghost)]
+#[verifier::external_type_specification]
+#[verifier::external_body]
+#[verifier::accept_recursive_types(T)]
+pub struct ExRefMut<'a, T: ?Sized + 'a>(RefMut<'a, T>);
+
+pub uninterp spec fn exclusive_owner<'a, T: ?Sized>(guard: &RefMut<'a, T>) -> &'a RefCell<T>;
+
+pub uninterp spec fn exclusive_value<'a, 'b, T: ?Sized>(guard: &'b RefMut<'a, T>) -> &'b T;
+
+/// A successful standard mutable borrow excludes a live shared borrow of the same cell.
+#[inline]
+#[verifier::external_body]
+pub(in crate::flow_control) fn try_exclusive<'a, T: ?Sized>(
+    cell: &'a RefCell<T>,
+    Ghost(shared): Ghost<Option<&Ref<'a, T>>>,
+) -> (guard: Option<RefMut<'a, T>>)
+    ensures
+        guard.is_some() ==> exclusive_owner(&guard.unwrap()) == cell,
+        shared.is_some() && shared_owner(shared.unwrap()) == cell ==> guard.is_none(),
+{
+    cell.try_borrow_mut().ok()
+}
+
+pub assume_specification<'a, 'b, T: ?Sized>[<RefMut<'a, T> as DerefMut>::deref_mut](
+    guard: &'b mut RefMut<'a, T>,
+) -> (value: &'b mut T)
+    ensures
+        &*value == exclusive_value(old(guard)),
+        &*final(value) == exclusive_value(final(guard)),
+        exclusive_owner(final(guard)) == exclusive_owner(old(guard)),
 ;
 
 } // verus!
