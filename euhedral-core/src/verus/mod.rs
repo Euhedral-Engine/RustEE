@@ -134,6 +134,8 @@ mod submission;
 mod task_pool;
 #[path = "../ingest/queue/transfer.rs"]
 mod transfer;
+#[path = "../flow_control/upstream_handoff.rs"]
+mod upstream_handoff;
 #[path = "../flow_control/upstream_schedule.rs"]
 mod upstream_schedule;
 

@@ -1,4 +1,4 @@
-use super::identity::IdentityAllocator;
+pub use super::claim::{Claim, ClaimKey};
 use super::vertex::UpstreamInterceptor;
 use crate::frames::FrameBox;
 use crate::utils::{ACQUIRE_CONTENTION_SCALE, AverageFlow, FlowContext};
@@ -13,7 +13,7 @@ use std::num::NonZeroU64;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use upstream_schedule::{
-    hold_for_request, pull_bucket, pull_outcome, reclassified_count, take_bucket, take_shuffled,
+    pull_bucket, pull_outcome, reclassified_count, release_serviced, service_bucket, take_shuffled,
 };
 
 /// What one worker observes of the handle it is servicing: whether a frame was routed through that
@@ -88,78 +88,6 @@ fn satisfied_request() -> u64 {
     FlowContext::with(|context| context.map_or(0, |context| context.satisfied_request()))
 }
 
-/// Monotonic id generator for [`ClaimKey`]s. Zero is reserved for the default
-/// [`UpstreamHandle::try_acquire`].
-static CLAIM_IDS: IdentityAllocator = IdentityAllocator::new();
-
-/// Unforgeable capability that mints and verifies [`Claim`]s for one [`UpstreamHandle`].
-///
-/// Not `Copy` or `Clone`: each handle constructs its own `ClaimKey`, calls [`mint`](Self::mint)
-/// when [`UpstreamHandle::try_acquire`] succeeds, and verifies callers with [`owns`](Self::owns)
-/// in [`UpstreamHandle::pull`], [`UpstreamHandle::request`], and [`UpstreamHandle::release`].
-///
-/// Thread safe.
-#[derive(Debug)]
-pub struct ClaimKey(u64);
-
-impl ClaimKey {
-    /// Allocates a fresh, globally unique claim key.
-    pub fn new() -> Self {
-        Self(CLAIM_IDS.allocate())
-    }
-
-    /// Mints a [`Claim`] owned by this key.
-    #[inline]
-    pub fn mint(&self) -> Claim {
-        Claim::new(self.0)
-    }
-
-    /// Returns whether `claim` was minted by this key.
-    #[inline]
-    pub fn owns(&self, claim: &Claim) -> bool {
-        claim.owner() == self.0
-    }
-
-    #[inline]
-    pub(crate) fn id(&self) -> u64 {
-        self.0
-    }
-}
-
-impl Default for ClaimKey {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-/// The proof that a worker holds a handle's claim.
-///
-/// [`UpstreamHandle::try_acquire`] returns one when it takes the claim. [`pull`](UpstreamHandle::pull)
-/// and [`request`](UpstreamHandle::request) borrow it, and [`release`](UpstreamHandle::release)
-/// consumes it, so a handle's source is entered only by the worker that holds the claim, and the
-/// claim is given back only by that worker. A claim can only be minted through a [`ClaimKey`], so
-/// callers cannot forge a claim for another handle, and each handle verifies ownership via
-/// [`ClaimKey::owns`].
-///
-/// A claim that is dropped without `release` leaves its handle claimed for good.
-#[derive(Debug)]
-#[must_use = "a claim that is not released leaves the handle claimed"]
-pub struct Claim {
-    owner: u64,
-}
-
-impl Claim {
-    /// A claim on the handle that calls itself `owner`.
-    pub(crate) fn new(owner: u64) -> Self {
-        Self { owner }
-    }
-
-    /// The identity of the handle this claim was taken from.
-    pub(crate) fn owner(&self) -> u64 {
-        self.owner
-    }
-}
-
 /// An upstream source as an [`UpstreamQueue`] sees it.
 ///
 /// One handle sits in the queue of every worker that may service it. A worker services a handle
@@ -189,7 +117,7 @@ pub trait UpstreamHandle: Send + Sync {
     /// Takes the handle's claim, or returns `None` if another worker holds it. The default never
     /// contends.
     fn try_acquire(&self) -> Option<Claim> {
-        Some(Claim::new(0))
+        Some(Claim::anonymous())
     }
 
     /// Gives back the claim taken by [`try_acquire`](Self::try_acquire).
@@ -678,7 +606,8 @@ impl UpstreamQueue {
             } else {
                 None
             };
-            let Some(entry) = preferred.or_else(|| self.handles.poll()) else {
+            let Some(entry) = preferred.or_else(|| upstream_handoff::poll(&mut self.handles))
+            else {
                 if self.shuffle.is_empty() {
                     cycles += 1;
                 } else {
@@ -699,9 +628,9 @@ impl UpstreamQueue {
                 continue;
             };
 
-            let (request, remaining) = take_bucket(limit, bucket);
-            limit = remaining;
-            total += Acquired::new(self, entry, claim).service(pull.as_mut(), request);
+            (limit, total) = service_bucket(limit, total, bucket, |request| {
+                Acquired::new(self, entry, claim).service(pull.as_mut(), request)
+            });
             cycles = 0;
         }
         self.record_acquisition_cycle(attempts, failed);
@@ -737,20 +666,6 @@ impl UpstreamQueue {
         self.nonproductive_count =
             reclassified_count(self.nonproductive_count, entry.productive, productive);
         entry.productive = productive;
-    }
-
-    /// Holds `entry` back for the next request, returning any handle held before to the queue. A
-    /// handle that found nothing does not displace one that stopped at a frame.
-    #[inline]
-    fn hold_for_request(&mut self, entry: Entry, stopped: bool) {
-        if let Some(previous) = hold_for_request(
-            &mut self.pending_request,
-            &mut self.pending_stopped,
-            entry,
-            stopped,
-        ) {
-            self.buffer_for_requeue(previous);
-        }
     }
 
     /// Returns a serviced or contended handle to the queue through the shuffle window.
@@ -981,12 +896,15 @@ impl Drop for Acquired<'_> {
         let Some(entry) = self.entry.take() else {
             return;
         };
-        if let Some(claim) = self.claim.take() {
-            entry.handle.release(claim);
-        }
-        if self.hold_for_request {
-            self.queue.hold_for_request(entry, self.stopped);
-        } else {
+        if let Some(entry) = release_serviced(
+            self.claim.take(),
+            |entry, claim| entry.handle.release(claim),
+            &mut self.queue.pending_request,
+            &mut self.queue.pending_stopped,
+            entry,
+            self.hold_for_request,
+            self.stopped,
+        ) {
             self.queue.buffer_for_requeue(entry);
         }
     }
@@ -1029,3 +947,6 @@ fn scale_acquire_contention(failed: u64, attempts: u64) -> u64 {
 mod tests;
 #[path = "upstream_schedule.rs"]
 mod upstream_schedule;
+
+#[path = "upstream_handoff.rs"]
+mod upstream_handoff;

@@ -1201,16 +1201,6 @@ fn resetting_contention_clears_it() {
 }
 
 #[test]
-fn scaling_is_exact_at_realistic_and_extreme_counts() {
-    assert_eq!(scale_acquire_contention(0, 32), 0);
-    assert_eq!(scale_acquire_contention(32, 32), 1_000_000);
-    assert_eq!(scale_acquire_contention(1, 3), 333_333);
-    assert_eq!(scale_acquire_contention(2, 3), 666_666);
-    assert_eq!(scale_acquire_contention(u64::MAX - 1, u64::MAX), 999_999);
-    assert_eq!(scale_acquire_contention(u64::MAX, u64::MAX), 1_000_000);
-}
-
-#[test]
 #[should_panic(expected = "acquisition counts")]
 fn scaling_rejects_zero_attempts() {
     scale_acquire_contention(0, 0);

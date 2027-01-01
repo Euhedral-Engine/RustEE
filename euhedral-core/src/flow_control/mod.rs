@@ -11,6 +11,7 @@
 //! - [`UpstreamRegistry`]: the [`UpstreamHandle`]s feeding a lattice and the workers servicing
 //!   them, each through its own [`UpstreamQueue`].
 
+mod claim;
 #[cfg(not(verus_keep_ghost))]
 pub mod edge;
 pub mod hot_receiver;
