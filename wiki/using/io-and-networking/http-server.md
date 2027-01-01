@@ -76,6 +76,11 @@ Ordinary `attach` dispatches frames directly and does not allow live detach.
    again. Connections, protocol state, queued frames and pending I/O move
    with it. Timeouts keep running during the handoff.
 
+After a successful handoff the old workers may exit. A successful
+`attach_live` enables socket recovery for the life of the dedicated I/O
+engine, including manual driving, reattachment and socket reuse with
+the same engine.
+
 Shutdown can preempt the handoff. Losing a dispatched frame can also cause
 failure. Dropping the completion before taking the server resumes the old
 attachment if still paused. If shutdown starts after transfer, keep driving

@@ -4,6 +4,13 @@
 
 On Linux and Android, `AsyncIo::open()` uses `io_uring` (`IoBackend::IoUring`) and falls back to `IoBackend::Positional` only when the kernel refuses it with `EPERM`, `EACCES` or `ENOSYS` (such as a container seccomp policy). Other errors, such as `ENOMEM`, fail the open. On Windows it uses `IoBackend::IoRing` on Windows 11 22H2+, or `IoBackend::Iocp` when `AsyncIoOptions::windows_ioring` is `false`.
 
+On io_uring a thread releases its ring for reuse on exit. By default pending
+operations can fail when the submitting thread exits. Call the thread-safe
+`io.preserve_socket_operations_on_thread_exit()` before handing off a driver
+to keep pending and future accepts, receives and sends alive. This choice
+lasts for the life of that engine. Keep borrowed sockets open until completion.
+Connects and file operations keep their original behavior.
+
 ## Submission, Refusal, and Continuation Contracts
 
 Every submission has one of two outcomes:

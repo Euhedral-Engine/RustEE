@@ -13,37 +13,6 @@ fn slot_of(user_data: u64) -> u32 {
     user_data as u32
 }
 
-impl Word {
-    fn with_piece(self, piece: u32) -> Self {
-        let masked = u64::from(piece & PIECE_VALUE_MASK) << PIECE_SHIFT;
-        Self((self.0 & !PIECE_MASK) | masked)
-    }
-
-    fn next_piece(self) -> Self {
-        self.with_piece(self.piece().wrapping_add(1))
-    }
-}
-
-impl<T> OpCell<T> {
-    /// Transitions `Busy -> Issuing` for the next piece, incrementing the piece counter.
-    ///
-    /// Returns `Ok(next_piece)` when the slot is now `Issuing`, or `Err(())` if cancelled.
-    fn begin_resubmit(&self, expected_gen: u32) -> Result<u32, ()> {
-        loop {
-            let seen = self.load();
-            debug_assert_eq!(seen.state(), State::Busy);
-            debug_assert_eq!(seen.generation(), expected_gen);
-            if seen.cancelled() {
-                return Err(());
-            }
-            let next = seen.next_piece().with_state(State::Issuing);
-            if self.swap(seen, next) {
-                return Ok(next.piece());
-            }
-        }
-    }
-}
-
 impl<T> OpSlab<T> {
     fn new(max: u32) -> Self {
         Self::with_chunks(max, FIRST_CHUNK, LARGEST_CHUNK)
@@ -93,7 +62,7 @@ fn word_state_discriminants_and_fields_round_trip() {
         assert_eq!(w.generation(), 0xDEAD_BEEF);
     }
 
-    // Piece counter wraps cleanly within 27 bits without touching state, flags, or gen.
+    // Piece counter wraps cleanly within 25 bits without touching state, flags, or gen.
     let max_piece = Word::issuing(0xABCD_1234)
         .with_piece(PIECE_VALUE_MASK)
         .with_cancelled();
@@ -223,6 +192,36 @@ fn alloc_reuse_bumps_generation_and_stale_tokens_are_ignored() {
     assert!(slab.take_busy(ud1).is_none());
     let (s, _, c) = slab.take_busy(ud2).unwrap();
     assert_eq!(slab.complete(s, c), 200);
+}
+
+#[test]
+fn interrupted_links_join_in_either_order_and_ignore_retired_generations() {
+    let slab = OpSlab::new(1);
+    let slot = slab.alloc().unwrap();
+    let (token, generation, piece, ()) = slab.open(slot, 42, |_, _| ());
+    assert!(!slab.finish_issue(slot, generation, piece));
+    assert!(matches!(slab.reap_link(token, true), LinkState::InFlight));
+    let (_, _, cell) = slab.take_busy(token).unwrap();
+    assert!(cell.link_reaped());
+    assert!(!cell.link_failed());
+    let next = cell.begin_resubmit(generation).unwrap();
+    assert!(!cell.finish_issue(generation, next));
+    let (_, _, cell) = slab.take_busy(token).unwrap();
+    assert!(!cell.link_reaped());
+    assert!(matches!(
+        slab.reap_link(token, false),
+        LinkState::Interrupted
+    ));
+    assert!(cell.link_failed());
+    assert_eq!(slab.complete(slot, cell), 42);
+
+    let slot = slab.alloc().unwrap();
+    let (new, generation, piece, ()) = slab.open(slot, 43, |_, _| ());
+    assert!(!slab.finish_issue(slot, generation, piece));
+    assert!(matches!(slab.reap_link(token, false), LinkState::Retired));
+    let (_, _, cell) = slab.take_busy(new).unwrap();
+    assert!(!cell.link_reaped());
+    assert_eq!(slab.complete(slot, cell), 43);
 }
 
 #[test]

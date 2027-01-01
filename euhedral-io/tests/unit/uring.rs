@@ -1,8 +1,11 @@
 #![allow(clippy::disallowed_methods)] // Test fixtures write files and open sockets synchronously, outside any lattice.
 use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream, UdpSocket};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use euhedral_core::frames::{Frame, FrameBox, FrameHeader, RunnableFrame};
@@ -3513,6 +3516,266 @@ fn a_reap_inside_a_continuation_leaves_the_enclosing_reaps_stray_check() {
     assert!(reaped.is_err(), "the stray completion failed the check");
 }
 
+fn single_ring() -> Arc<AsyncIo> {
+    let io = AsyncIo::unattached(AsyncIoOptions {
+        max_rings: 1,
+        ..AsyncIoOptions::default()
+    })
+    .unwrap();
+    assert_eq!(io.backend(), IoBackend::IoUring);
+    io.preserve_socket_operations_on_thread_exit();
+    io
+}
+
+#[test]
+fn submitter_exit_releases_the_ring_for_successive_threads() {
+    let io = single_ring();
+    let transport = uring_of(&io);
+    let mut first = None;
+    for _ in 0..16 {
+        let ring = thread::scope(|s| s.spawn(|| transport.ring().unwrap()).join().unwrap());
+        assert!(Arc::ptr_eq(
+            first.get_or_insert_with(|| ring.clone()),
+            &ring
+        ));
+    }
+    assert_eq!(transport.ring_count.load(Ordering::Acquire), 1);
+}
+
+#[test]
+fn submitter_exit_preserves_a_receive_and_its_buffer() {
+    let io = AsyncIo::open().unwrap();
+    assert_eq!(io.backend(), IoBackend::IoUring);
+    let (ours, mut peer) = socket_pair(4096);
+    let buffer = buf(32);
+    let bytes = buffer.bytes.as_ptr();
+    thread::scope(|s| {
+        s.spawn(|| io.recv(ours.as_raw_fd(), buffer, then(1)).unwrap())
+            .join()
+            .unwrap();
+    });
+    io.preserve_socket_operations_on_thread_exit();
+    peer.write_all(b"hello").unwrap();
+    let mut frames = poll(&io, 1);
+    assert_eq!(frames.len(), 1);
+    let done = frames.pop().unwrap().1.done.unwrap();
+    assert_eq!(done.result.unwrap(), 5);
+    assert_eq!(done.buf.bytes.as_ptr(), bytes);
+    assert_eq!(&done.buf.bytes[..done.buf.filled], b"hello");
+    assert_eq!(io.pending(), 0);
+}
+
+#[test]
+fn submitter_exit_preserves_a_pending_accept() {
+    let io = single_ring();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    thread::scope(|s| {
+        s.spawn(|| {
+            io.accept(
+                listener.as_raw_fd(),
+                Box::new(|fd| Done::boxed(2, None, Some(fd))),
+            )
+            .unwrap()
+        })
+        .join()
+        .unwrap();
+    });
+    let peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let mut frames = poll(&io, 1);
+    assert_eq!(frames.len(), 1);
+    let accepted = frames.pop().unwrap().1.accepted.unwrap().unwrap();
+    assert_eq!(
+        TcpStream::from(accepted).peer_addr().unwrap(),
+        peer.local_addr().unwrap()
+    );
+    assert_eq!(io.pending(), 0);
+}
+
+fn receive_before_exit(io: &AsyncIo, fd: RawFd, limit: Option<Duration>) -> OpId {
+    thread::scope(|s| {
+        s.spawn(|| {
+            io.recv_with(fd, buf(32), OpOptions { limit }, then(1))
+                .unwrap()
+        })
+        .join()
+        .unwrap()
+    })
+}
+
+fn reap_to(io: &AsyncIo, target: u64) {
+    let timeline = &uring_of(io).timelines[0];
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while timeline.completed() < target {
+        assert!(
+            Instant::now() < deadline,
+            "submitter exit CQEs did not arrive"
+        );
+        io.reap();
+    }
+}
+
+#[test]
+fn submitter_exit_keeps_the_original_cancel_id_across_multiple_linked_receives() {
+    let io = single_ring();
+    let (ours, mut peer) = socket_pair(4096);
+    let mut ours = UnixStream::from(ours);
+    let id = receive_before_exit(&io, ours.as_raw_fd(), Some(Duration::from_secs(3600)));
+    let ring = uring_of(&io).rings[0].get().unwrap();
+    for target in [2, 4, 6, 8] {
+        // Linux can post the cancellation only when the socket becomes readable.
+        // Hold the SQ while consuming the wake byte so the next receive stays pending.
+        let guard = ring.sq.try_claim().unwrap();
+        peer.write_all(&[1]).unwrap();
+        reap_to(&io, target);
+        assert_eq!(io.unreaped_count(), 1);
+        ours.set_nonblocking(true).unwrap();
+        ours.read_exact(&mut [0]).unwrap();
+        ours.set_nonblocking(false).unwrap();
+        drop(guard);
+        thread::scope(|s| s.spawn(|| io.reap()).join().unwrap());
+    }
+    io.cancel(id);
+    assert!(Cancelled::is(&only_result(&io)));
+    assert_eq!(io.pending(), 0);
+    let transport = uring_of(&io);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while transport.has_aux_pending() {
+        assert!(
+            Instant::now() < deadline,
+            "linked cancellation did not drain"
+        );
+        io.reap();
+    }
+    assert_eq!(
+        transport.rings[0]
+            .get()
+            .unwrap()
+            .in_kernel
+            .load(Ordering::Acquire),
+        0
+    );
+}
+
+#[test]
+fn submitter_exit_allows_shutdown_to_cancel_a_receive_waiting_for_the_sq() {
+    let io = single_ring();
+    let (ours, mut peer) = socket_pair(4096);
+    receive_before_exit(&io, ours.as_raw_fd(), None);
+    peer.write_all(&[1]).unwrap();
+    let ring = uring_of(&io).rings[0].get().unwrap();
+    let _guard = ring.sq.try_claim().unwrap();
+    reap_to(&io, 1);
+    assert_eq!(io.unreaped_count(), 1);
+    io.kill_all_and_complete();
+    assert!(Cancelled::is(&only_result(&io)));
+    assert!(io.is_complete());
+    assert_eq!(ring.in_kernel.load(Ordering::Acquire), 0);
+}
+
+#[test]
+fn submitter_exit_preserves_a_passed_limit() {
+    let io = single_ring();
+    let (ours, _peer) = socket_pair(4096);
+    receive_before_exit(&io, ours.as_raw_fd(), Some(Duration::ZERO));
+    assert!(LimitPassed::is(&only_result(&io)));
+    assert_eq!(io.pending(), 0);
+}
+
+#[test]
+fn submitter_exit_preserves_an_explicit_cancel_before_reap() {
+    let io = single_ring();
+    let (ours, _peer) = socket_pair(4096);
+    let id = receive_before_exit(&io, ours.as_raw_fd(), None);
+    io.cancel(id);
+    assert!(Cancelled::is(&only_result(&io)));
+    assert_eq!(io.pending(), 0);
+}
+
+#[test]
+fn submitter_exit_reports_the_kernel_error_without_recovery() {
+    let io = AsyncIo::open().unwrap();
+    let (ours, mut peer) = socket_pair(4096);
+    receive_before_exit(&io, ours.as_raw_fd(), None);
+    peer.write_all(&[1]).unwrap();
+    assert!(matches!(
+        only_result(&io).raw_os_error(),
+        Some(libc::ECANCELED | libc::EINTR)
+    ));
+}
+
+#[test]
+fn submitter_exit_preserves_udp_data_and_the_sender() {
+    let io = single_ring();
+    let ours = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let peer = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let result = Arc::new(OnceLock::new());
+    let out = result.clone();
+    thread::scope(|s| {
+        s.spawn(|| {
+            io.recv_udp_with(
+                ours.as_raw_fd(),
+                buf(64),
+                OpOptions::default(),
+                Box::new(move |done| {
+                    out.set(done).unwrap();
+                    Done::boxed(4, None, None)
+                }),
+            )
+            .unwrap()
+        })
+        .join()
+        .unwrap();
+    });
+    peer.send_to(b"datagram", ours.local_addr().unwrap())
+        .unwrap();
+    assert_eq!(poll(&io, 1).len(), 1);
+    let done = result.get().unwrap();
+    let meta = done.result.as_ref().unwrap();
+    assert_eq!(meta.peer, peer.local_addr().unwrap());
+    assert_eq!(&done.buf.bytes[..meta.bytes_received], b"datagram");
+    assert_eq!(io.pending(), 0);
+}
+
+#[test]
+fn submitter_exit_delivers_a_blocked_send_once() {
+    let io = single_ring();
+    let (ours, mut peer) = socket_pair(4096);
+    let mut ours = UnixStream::from(ours);
+    ours.set_nonblocking(true).unwrap();
+    let mut prefix = 0;
+    loop {
+        match ours.write(&[0; 4096]) {
+            Ok(n) if n > 0 => prefix += n,
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+            other => panic!("unexpected socket write {other:?}"),
+        }
+    }
+    ours.set_nonblocking(false).unwrap();
+    thread::scope(|s| {
+        s.spawn(|| {
+            io.send(
+                ours.as_raw_fd(),
+                IoBuf {
+                    bytes: b"end".to_vec(),
+                    filled: 3,
+                },
+                then(3),
+            )
+            .unwrap()
+        })
+        .join()
+        .unwrap();
+    });
+    peer.set_nonblocking(true).unwrap();
+    peer.read_exact(&mut vec![0; prefix]).unwrap();
+    let completed = poll(&io, 1).pop().unwrap().1.done.unwrap();
+    assert_eq!(completed.result.unwrap(), 3);
+    let mut bytes = [0; 4];
+    assert_eq!(peer.read(&mut bytes).unwrap(), 3);
+    assert_eq!(&bytes[..3], b"end");
+    assert_eq!(io.pending(), 0);
+}
+
 /// Ring-table slot reservation never overshoots `MAX_RINGS`, never wastes a slot when
 /// `io_uring_setup` fails, and `poll_partition` cleanly skips any slot reserved but not yet
 /// initialized.
@@ -3528,6 +3791,7 @@ fn ring_table_never_overshoots_max_rings_and_skips_uninitialized_slots() {
     // 1. A failed `io_uring_setup` (entries = 0 -> EINVAL) must not increment `ring_count`.
     let failing_uring = UringTransport {
         id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
+        socket_recovery: AtomicU8::new(SocketRecovery::Disabled as u8),
         rings: (0..MAX_RINGS).map(|_| OnceLock::new()).collect(),
         ring_count: AtomicUsize::new(0),
         timelines: vec![Arc::new(IoTimeline::new("test-fail"))].into_boxed_slice(),
@@ -3566,6 +3830,7 @@ fn ring_table_never_overshoots_max_rings_and_skips_uninitialized_slots() {
     // exactly one wins, the other seven are refused, and `ring_count` stays at `MAX_RINGS`.
     const RACERS: usize = 8;
     let ready = AtomicUsize::new(0);
+    let attempted = AtomicUsize::new(0);
     let abort = AtomicBool::new(false);
     let deadline = Instant::now() + Duration::from_secs(10);
     struct AbortOnDrop<'a>(&'a AtomicBool);
@@ -3587,6 +3852,12 @@ fn ring_table_never_overshoots_max_rings_and_skips_uninitialized_slots() {
                         std::thread::yield_now();
                     }
                     let ok = engine.ring().is_ok();
+                    attempted.fetch_add(1, Ordering::AcqRel);
+                    while attempted.load(Ordering::Acquire) < RACERS {
+                        assert!(!abort.load(Ordering::Acquire), "racer aborted");
+                        assert!(Instant::now() < deadline, "racers did not try to register");
+                        thread::yield_now();
+                    }
                     if let Some(g) = guard.take() {
                         std::mem::forget(g);
                     }

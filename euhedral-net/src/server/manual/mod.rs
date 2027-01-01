@@ -2,7 +2,6 @@
 
 mod driver;
 
-use std::sync::atomic::Ordering;
 use std::sync::{Arc, Weak};
 use std::{fmt, io, net::TcpStream, num::NonZeroU64};
 
@@ -12,7 +11,7 @@ use euhedral_core::impls::DefaultExecutor;
 use euhedral_core::ingest::{DeadLetterReason, give_up};
 
 use super::{HttpServerHandle, StopBarrier};
-use driver::{ATTACHED, REGISTERING, wait_for_shutdown_progress};
+use driver::wait_for_shutdown_progress;
 pub(super) use driver::{AttachedDriver, ServerDriver};
 
 /// Owns the caller-thread driver of a running HTTP server.
@@ -109,7 +108,9 @@ impl ManualHttpServer {
 
     /// Attaches this driver with support for [live detach](HttpServerHandle::detach_live).
     ///
-    /// Preserves open connections and pending operations. Every dispatched frame travels
+    /// On success the dedicated I/O engine keeps pending and future socket transfers
+    /// and accepts alive across worker exits for the rest of its lifetime.
+    /// Every dispatched frame travels
     /// in a pooled envelope with its original routing and cancellation header. Custom
     /// lattice executors see the envelope, which runs the payload using the default
     /// executor. With worker service timing enabled, normal execution records both
@@ -145,11 +146,7 @@ impl ManualHttpServer {
         if let Err(error) = lattice.add_upstream(source.clone()) {
             return Err((io::Error::other(error), self));
         }
-        if source
-            .state
-            .compare_exchange(REGISTERING, ATTACHED, Ordering::AcqRel, Ordering::Acquire)
-            .is_err()
-        {
+        if !source.activate() {
             return Err((
                 io::Error::other("the lattice closed during attachment"),
                 self,

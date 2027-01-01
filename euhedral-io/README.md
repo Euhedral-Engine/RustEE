@@ -80,9 +80,17 @@ All fields of `AsyncIoOptions` are validated at construction and exposed via `As
 
 ## Platforms
 
-- **Linux and Android:** Linux defaults to `io_uring`. Android defaults to `IoBackend::Positional` (`epoll` for sockets and worker-executed file/filesystem calls). On Android systems that allow `io_uring`, set `AsyncIoOptions::positional_io` to `false` to try it. Both platforms fall back to positional I/O when a probe returns `EPERM`, `EACCES`, or `ENOSYS`. Under `io_uring`, operations belong to their submitting thread and are cancelled if that thread exits. Under `Positional`, non-seekable streams (`ESPIPE`, such as pipes and TTYs) run as streams and contended FIFO or leased-file opens retry without blocking workers.
+- **Linux and Android:** Linux defaults to `io_uring`. Android defaults to `IoBackend::Positional` (`epoll` for sockets and worker-executed file/filesystem calls). On Android systems that allow `io_uring`, set `AsyncIoOptions::positional_io` to `false` to try it. Both platforms fall back to positional I/O when a probe returns `EPERM`, `EACCES`, or `ENOSYS`. Under `io_uring`, a thread releases its ring for reuse on exit. By default its pending operations can end with `ECANCELED` or `EINTR`. Under `Positional`, non-seekable streams (`ESPIPE`, such as pipes and TTYs) run as streams and contended FIFO or leased-file opens retry without blocking workers.
 - **Windows:** Uses kernel `IoRing` (`IoBackend::IoRing`) for file reads and writes on Windows 11 22H2+ and I/O completion ports (`IoBackend::Iocp`) for sockets and remaining file operations; synchronous file and directory metadata operations (`open_path`, `rename`, `rename_durable`, `file_len`, `sync_data`, `sync_all`, `truncate`, `unlink`, `list`, `create_dir`, `create_dir_all`) run on the OS thread pool. Handles must be opened overlapped (`FILE_FLAG_OVERLAPPED`) and must not skip the port on success; a handle can serve only one `AsyncIo`. For caller-created handles (or handles created by another `AsyncIo`), call `forget_socket(raw)` or `forget_file(raw)` with zero operations in flight before closing them (no-op on other platforms).
 - **macOS:** No backend yet.
+
+### Moving sockets between drivers
+
+Call `io.preserve_socket_operations_on_thread_exit()` before switching drivers
+if submitting threads can exit. The call is thread safe and applies to pending
+and future accepts, receives and sends for the lifetime of this engine. It
+includes UDP and kernel TLS. Keep polling the engine and keep borrowed sockets
+open through completion. Connects, files and other backends are unchanged.
 
 ## Time Limits and Cancel
 
