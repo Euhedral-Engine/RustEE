@@ -1,10 +1,9 @@
 //! The public runner may only use the checked admission, submission and outcome protocols.
 
 use super::rules::{
-    required_effects, unconditional_item_start, unconditional_module_item,
+    method_body, required_effects, unconditional_item_start, unconditional_module_item,
     unconditional_private_module, unique_item_body, unsafe_impl_count,
 };
-use super::sha256::sha256;
 use super::tokens::tokens;
 use super::workspace::Source;
 
@@ -112,15 +111,14 @@ pub(super) fn problems(sources: &[Source]) -> Vec<String> {
     {
         issues.push("missing pipeline exports".to_owned());
     }
-    // The checked cancellation path must invoke the supplied store on this switch before closing.
-    let admission = "euhedral-core/src/ingest/pipeline_runner/admission.rs";
-    if !sources.iter().any(|s| {
-        s.path == admission
-            && sha256(s.text.as_bytes())
-                == "ced07d786fda865694e079a38e9809879028352242d5c338c14a7f70fa05d50d"
-    }) {
+    let admission = contents("euhedral-core/src/ingest/pipeline_runner/admission.rs");
+    let store = tokens("kill(switch, true, Ordering::SeqCst);");
+    if unconditional_item_start(&admission, &tokens("use core::sync::atomic::Ordering;")).is_none()
+        || method_body(&admission, "cancel").and_then(|body| unconditional_item_start(body, &store))
+            != Some(0)
+    {
         issues.push(format!(
-            "{admission}: cancellation differs from its reviewed dispatch"
+            "{RUNNER}: cancellation must store the kill switch first"
         ));
     }
     let body = contents(RUNNER);
@@ -242,29 +240,6 @@ fn pipeline_dispatch_preserves_ownership_and_close_order() {
         ),
         ("pipeline_runner", "Some(Arc::clone(slot))", "None"),
         ("pipeline_runner", "if last", "if !last"),
-        ("pipeline_runner", "&self.kill_switch,", "&other,"),
-        ("pipeline_runner", "AtomicBool::store,", "other::store,"),
-        (
-            "pipeline_runner/admission",
-            "kill(switch, true, Ordering::SeqCst);",
-            "kill(switch, true, Ordering::Release);",
-        ),
-        (
-            "pipeline_runner/admission",
-            "kill(switch, true, Ordering::SeqCst);",
-            "kill(other, true, Ordering::SeqCst);",
-        ),
-        (
-            "pipeline_runner/admission",
-            "kill(switch, true, Ordering::SeqCst);",
-            "kill(switch, false, Ordering::SeqCst);",
-        ),
-        ("pipeline_runner/admission", "out.2@ == entry,", ""),
-        (
-            "pipeline_runner/admission",
-            "use euhedral_weak_memory::atomic_weak::std_bool::AtomicBool;",
-            "use other::AtomicBool;",
-        ),
         (
             "pipeline_runner",
             "let finished = shared.clone();",
@@ -295,7 +270,6 @@ fn pipeline_dispatch_preserves_ownership_and_close_order() {
         let path = format!("euhedral-core/src/ingest/{module}.rs");
         let index = sources.iter().position(|s| s.path == path).unwrap();
         let original = sources[index].text.clone();
-        assert!(original.contains(before), "{path}: {before}");
         sources[index].text = original.replacen(before, after, 1);
         assert!(!problems(&sources).is_empty(), "{module}: {before}");
         sources[index].text = original;

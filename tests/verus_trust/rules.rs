@@ -265,7 +265,8 @@ pub(super) fn proven_problems(
                         || allows_collection_prophecy(path, tokens, start)
                         || super::generics::allows_dispatch_prophecy(path, tokens, start)
                         || (ghost_only
-                            && super::ingest::allows_handoff_prophecy(path, tokens, start))
+                            && path.starts_with("euhedral-core/src/ingest/")
+                            && drain_prophecy(path, tokens, start))
                         || super::frames::allows_batch_annotation(path, tokens, start, attribute)
                 });
             let release = attribute == "atomic" && release_attribute == Some(at);
@@ -716,7 +717,7 @@ pub(super) fn method_sha(
     Some(sha256(source.as_bytes()))
 }
 
-fn method_body<'a>(tokens: &'a [Token], method: &str) -> Option<&'a [Token]> {
+pub(super) fn method_body<'a>(tokens: &'a [Token], method: &str) -> Option<&'a [Token]> {
     let (_, open, end) = method_bounds(tokens, method, None)?;
     tokens.get(open + 1..end)
 }
@@ -5349,6 +5350,10 @@ fn drain_prophecy(path: &str, tokens: &[Token], start: usize) -> bool {
         unconditional_item_start(scope, &declaration).is_some_and(|index| offset + index == start)
     };
     match path {
+        "euhedral-core/src/ingest/verus/queue.rs" => at("", "pub(super) open spec fn offered<T: CompactPointer>("),
+        "euhedral-core/src/ingest/pipeline_runner/verus/chain.rs" => {
+            at("", "spec fn frame_step<F, O, R, C>(") || at("", "spec fn routed<F, R, C>(")
+        }
         "queues/queue/role_types/single_consumer.rs" => at(
             "impl<T, F, G: FnMut(&T) -> bool> SpscDrainTrace<T, F, G> {",
             "pub open spec fn checked_prefix(&self, stop: G, count: u64) -> bool {",

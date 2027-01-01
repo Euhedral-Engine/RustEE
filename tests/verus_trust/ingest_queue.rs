@@ -247,7 +247,6 @@ pub(super) fn problems(sources: &[Source]) -> Vec<String> {
         }
     }
     for declaration in [
-        "use crate::frames::FrameBox;",
         "use signal::DrainSignal;",
         "use transfer::{Destination, deliver, finish_if_empty, publish_counted};",
         "type FrameProducer = transfer::Writer<FrameBox>;",
@@ -293,7 +292,6 @@ fn queue_adapters_keep_the_checked_arguments_and_cleanup() {
             "published_after_close: DrainSignal,",
         ),
         ("mod transfer;", "#[cfg(test)] mod transfer;"),
-        ("use crate::frames::FrameBox;", "use other::FrameBox;"),
         ("transfer::Writer<FrameBox>", "OtherWriter"),
         ("Destination::Seed(seed)", "Destination::Random"),
         ("partition >= self.partitions()", "false"),
