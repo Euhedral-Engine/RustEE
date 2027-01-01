@@ -28,7 +28,7 @@ use super::registry::UpstreamRegistry;
 use super::view_storage::HELD_INLINE;
 use super::view_storage::native::{Value, same_weak_allocation, try_exclusive};
 use super::view_storage::{
-    EntryValue, FullRead, Held, SlotRead, Slots, SnapshotEntry, SnapshotSlot, cold_pin,
+    EntryValue, FullRead, RetainedCache, SlotRead, Slots, SnapshotEntry, SnapshotSlot, cold_pin,
     install_snapshot, promote_snapshot, read_full, retain_cold, snapshot_value, with_snapshot,
 };
 use euhedral_data_structures::queues::{Consumer, MpscQueue, Multi, Producer, Single};
@@ -850,7 +850,7 @@ impl UpstreamRegistry {
     }
 }
 
-/// Out-of-line light-reader execution so full-reader frames never allocate [`Held`] on their stack.
+/// Out-of-line light-reader execution so full-reader frames never allocate a cache on their stack.
 #[cold]
 #[inline(never)]
 fn with_light_view<R>(state: &ViewState, views: &Views, f: impl FnOnce(&View<'_>) -> R) -> R {
@@ -858,7 +858,7 @@ fn with_light_view<R>(state: &ViewState, views: &Views, f: impl FnOnce(&View<'_>
     // Declared first, so it ends after the view: the values this read upgraded are let go of in a reader
     // context.
     let _reader = ReaderContext::enter();
-    let held = RefCell::new(Held::new());
+    let held = RetainedCache::new();
     f(&View {
         source: Source::Light { state, held: &held },
         views,
@@ -871,7 +871,7 @@ enum Source<'a> {
     /// A light reader's view: values upgraded during this call, kept until it ends.
     Light {
         state: &'a ViewState,
-        held: &'a RefCell<Held<Value>>,
+        held: &'a RetainedCache,
     },
 }
 
@@ -921,14 +921,14 @@ impl View<'_> {
     fn light_get<T: Send + Sync + 'static>(
         &self,
         state: &ViewState,
-        held: &RefCell<Held<Value>>,
+        held: &RetainedCache,
         cell: &Cell<T>,
     ) -> Option<&T> {
-        let existing = held.borrow().pin(cell.epoch);
+        let existing = held.pin(cell.epoch);
         let pointer = match existing {
             Some(pointer) => pointer,
             None => match Self::upgrade(state, cell) {
-                Found::Value(value) => held.borrow_mut().retain(cell.epoch, value),
+                Found::Value(value) => held.retain(cell.epoch, value),
                 Found::Cold => return self.cold_get(cell),
                 Found::Nothing => return None,
             },
