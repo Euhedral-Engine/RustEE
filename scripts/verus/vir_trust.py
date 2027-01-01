@@ -74,6 +74,7 @@ GENERIC_MODULES = {
     "src/generics/base/defaults.rs": "generic_defaults",
     "src/generics/base/execution.rs": "generic_execution",
     "src/generics/downstream_slot/publication.rs": "downstream_publication",
+    "src/generics/downstream_slot/verus/order.rs": "downstream_publication::order",
     "src/generics/drain_count/state.rs": "drain_state",
     "src/generics/drain_count/verus/history.rs": "drain_state::history",
     "src/generics/key_slot/home.rs": "key_home",

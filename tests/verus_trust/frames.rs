@@ -123,7 +123,7 @@ const ADAPTERS: &[(&str, &str)] = &[
     ),
     (
         "runnable.rs",
-        "cc948ff602237449fd02f852bb3d8eaaf2e19fec407d49556f23001b640c0d72",
+        "6dc2ac022fa587b68370effea200133264d0b67d8e75524bb42bc6fbda4198a5",
     ),
     (
         "pipeline.rs",
@@ -344,6 +344,7 @@ pub(super) fn problems(sources: &[Source]) -> Vec<String> {
                 "pub(crate) use error::RawExecResult;",
                 "pub(crate) use header::PlacementMark;",
                 "use header::randomized_hash;",
+                "pub(crate) use ownership::{discard, dispatch_owner};",
             ]
             .iter()
             .all(|binding| unconditional_item_start(&body, &tokens(binding)).is_some())
@@ -375,6 +376,19 @@ pub(super) fn problems(sources: &[Source]) -> Vec<String> {
                 "{path}:1: native owner dispatch differs from reviewed item `{head}`"
             ));
         }
+    }
+    let task_path = "euhedral-core/src/frames/runnable/task.rs";
+    if !source(task_path).is_some_and(|source| {
+        super::rules::required_effects(
+            &tokens(&source.text),
+            &[("run", "task();")],
+            "runnable task",
+        )
+        .is_empty()
+    }) {
+        problems.push(format!(
+            "{task_path}:1: the shared task must invoke the supplied action once"
+        ));
     }
     let owner_path = "euhedral-core/src/frames/base/ownership.rs";
     if !source(owner_path).is_some_and(|source| {
@@ -522,6 +536,17 @@ fn native_frame_bindings_reject_missing_or_redirected_calls() {
     for (file, before, after) in [
         ("base/error.rs", "matches!(self, Self::Cancelled)", "true"),
         ("mod.rs", "base/box_owner.rs", "base/alternate.rs"),
+        (
+            "mod.rs",
+            "pub(crate) use ownership::{discard, dispatch_owner};",
+            "pub(crate) use other::{discard, dispatch_owner};",
+        ),
+        (
+            "runnable.rs",
+            "pub(crate) use task::run as invoke;",
+            "pub(crate) use other::run as invoke;",
+        ),
+        ("runnable/task.rs", "    task();", "    drop(task);"),
         ("mod.rs", "pub mod benchmark;", "pub mod alternate;"),
         (
             "mod.rs",

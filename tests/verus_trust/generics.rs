@@ -1,7 +1,9 @@
 //! Keep the native generic interfaces bound to the checked operations.
 
 use super::labels::{Label, label};
-use super::rules::{unconditional_item_start, unique_item_start};
+use super::rules::{
+    close_of, unconditional_item_start, unconditional_module_item, unique_item_start,
+};
 use super::sha256::sha256;
 use super::tokens::{Token, tokens};
 use super::workspace::Source;
@@ -13,7 +15,7 @@ const EXECUTION: &str = "euhedral-core/src/generics/base/execution.rs";
 const BINDINGS: &[(&str, &str)] = &[
     (
         "mod.rs",
-        "7f0660c39c289299421ff6571b73eee518c9f06432571118a69558b491e8a3ec",
+        "70a5380b7099727d5a5dde63591a9363bd6c01d3c7480d208fbcccec3f04764f",
     ),
     (
         "lattice.rs",
@@ -25,7 +27,7 @@ const BINDINGS: &[(&str, &str)] = &[
     ),
     (
         "lattice/receiver.rs",
-        "482e4cc98d48316745ffa201f9a76f8c49db1f48b58729705f0e1f2ba1b1c804",
+        "1d5ff2e44050915733477051b2ca2db5b08305eeb99943f6cb31a8f74f586cad",
     ),
     (
         "lattice/source.rs",
@@ -37,7 +39,7 @@ const BINDINGS: &[(&str, &str)] = &[
     ),
     (
         "cloneable.rs",
-        "02719a2026b697a8a78836c41b505d57758ba41b8f99fff9d349d2256aa941bf",
+        "2d88fb4fb4a424879a7094678e0f2eaa4a5f998eb3e679347c0523020262bf7a",
     ),
     (
         "frame_pusher.rs",
@@ -53,7 +55,7 @@ const BINDINGS: &[(&str, &str)] = &[
     ),
     (
         "base/defaults.rs",
-        "c130d0694231538c7ddff0e38d69a27d7cacd8a9b8bbc0178f52d50fa8355fe5",
+        "850778a66e8fae38836ca87b08aa91eee4c9a29b5ec593993e97a8e888731aae",
     ),
     (
         "base/execution.rs",
@@ -65,7 +67,7 @@ const BINDINGS: &[(&str, &str)] = &[
     ),
     (
         "drain_count.rs",
-        "3c7d6db02defbb5d6460ad9cb464165bfd075d3212136f6ca5d9e1f64124499c",
+        "9a8c9e1c50eaaf4536820c46502e504a3af3b9f20d31709aff8534357cb7c027",
     ),
     (
         "drain_count/state.rs",
@@ -78,6 +80,26 @@ const BINDINGS: &[(&str, &str)] = &[
     (
         "source_cell/claim.rs",
         "6aff90d2b6f66d0ac14305267fec92472b4199b5a244bbeaff303212021dc00b",
+    ),
+    (
+        "key_slot.rs",
+        "99efad090f0996089e8664577cab78c6d196f1c5e88ec560dcc8dbba2ea58025",
+    ),
+    (
+        "key_slot/home.rs",
+        "8480bd24a3a0e30169c839adbbe840eea734fe8f5e856fa8daa398cea229ae82",
+    ),
+    (
+        "key_slot/pacing.rs",
+        "3fba9373e7d39c63bf48e45e6e089054cd8ad654dcce44f81fcab38926a00cc0",
+    ),
+    (
+        "downstream_slot.rs",
+        "5dd006254a13682717dede497ad54ab36079153294f68a498eaffe42ab3e01e9",
+    ),
+    (
+        "downstream_slot/publication.rs",
+        "80a8e70819f0591b70a6e627a189c5c626cc1753b83ff963cc3a6382909cf48e",
     ),
 ];
 
@@ -95,15 +117,52 @@ pub(super) fn problems(sources: &[Source]) -> Vec<String> {
     let mut problems = Vec::new();
     if !source("euhedral-core/src/lib.rs").is_some_and(|root| {
         let body = tokens(&root.text);
-        unique_item_start(
-            &body,
-            &tokens("; #[cfg(not(verus_keep_ghost))] pub mod generics;"),
+        let mut items = body.as_slice();
+        while let [hash, bang, open, ..] = items
+            && hash.text == "#"
+            && bang.text == "!"
+            && open.text == "["
+        {
+            items = &items[close_of(items, 2) + 1..];
+        }
+        unconditional_item_start(
+            items,
+            &tokens("#[cfg(not(verus_keep_ghost))] pub mod generics;"),
         )
         .is_some()
-            && unique_item_start(&body, &tokens("mod generics;")).is_some()
+            && unique_item_start(items, &tokens("mod generics;")).is_some()
+            && unconditional_module_item(
+                items, "#[cfg(verus_keep_ghost)] pub mod generic_ordering {",
+                "pub mod downstream {
+                    pub use crate::verus::downstream_publication::{Finish, Notice, Post, Publication, Writer, actual, order, sc_write,};
+                }
+                pub mod drain {
+                    pub use crate::verus::drain_state::{CLOSED, Change, Decision, ResultOfChange, State, permitted,};
+                }
+                pub mod key { pub use crate::verus::key_home::{Exchange, Home, Update, owns}; }
+                pub mod pacing {
+                    pub use crate::verus::key_pacing::{Backoff, Pacing, Reset, clamp, deadline, duration, initial, nanos, ready, valid, window, wrote,};
+                }
+                pub mod source { pub use crate::verus::source_claim::{Attempt, Gate, Permit, Release}; }
+                pub use euhedral_weak_memory::thread_view::ViewSeen; }",
+            )
     }) {
         problems
-            .push("euhedral-core/src/lib.rs:1: missing public native generics module".to_owned());
+            .push("euhedral-core/src/lib.rs:1: expected the native generics module and its public proof handles".to_owned());
+    }
+    let proof_root = "euhedral-core/src/verus/mod.rs";
+    if !source(proof_root).is_some_and(|root| {
+        let body = tokens(&root.text);
+        [
+            "use frame_ownership::{discard, dispatch_owner};",
+            "use runnable_task::run as invoke;",
+        ]
+        .iter()
+        .all(|binding| unconditional_item_start(&body, &tokens(binding)).is_some())
+    }) {
+        problems.push(format!(
+            "{proof_root}:1: generics must import the checked frame operations"
+        ));
     }
     for (file, digest) in BINDINGS {
         let path = format!("{ROOT}{file}");
@@ -137,6 +196,21 @@ fn generic_dispatch_uses_the_checked_interfaces_and_callbacks() {
             "lib.rs",
             "pub mod generics;",
             "#[path = \"other.rs\"] pub mod generics;",
+        ),
+        (
+            "lib.rs",
+            "pub mod generics;",
+            "mod other { use crate::frames; #[cfg(not(verus_keep_ghost))] pub mod generics; }",
+        ),
+        (
+            "lib.rs",
+            "pub mod generic_ordering {",
+            "mod generic_ordering {",
+        ),
+        (
+            "lib.rs",
+            "use crate::verus::downstream_publication::",
+            "use crate::verus::other::",
         ),
         ("generics/mod.rs", "base/execution.rs", "base/copy.rs"),
         (
@@ -206,6 +280,79 @@ fn generic_dispatch_uses_the_checked_interfaces_and_callbacks() {
             "0, token, Ordering::SeqCst",
             "0, token, Ordering::Relaxed",
         ),
+        (
+            "generics/key_slot.rs",
+            "self.home.take()",
+            "std::ptr::null_mut()",
+        ),
+        (
+            "generics/key_slot.rs",
+            "self.home.put(key.into_raw())",
+            "std::ptr::null_mut()",
+        ),
+        (
+            "generics/key_slot.rs",
+            "drop(unsafe { TypedFrame::<K>::from_raw(previous) });",
+            "",
+        ),
+        ("generics/key_slot.rs", "disarm(&mut key);", ""),
+        (
+            "generics/key_slot.rs",
+            "self.home.take_for_drop()",
+            "std::ptr::null_mut()",
+        ),
+        ("generics/key_slot.rs", "self.state.delay(", "other.delay("),
+        (
+            "generics/key_slot/home.rs",
+            "self.word.compare_exchange(",
+            "other.compare_exchange(",
+        ),
+        ("generics/key_slot/pacing.rs", "deadline(now, wait)", "now"),
+        (
+            "generics/downstream_slot.rs",
+            "if !self.publication.admit()",
+            "if false",
+        ),
+        (
+            "generics/downstream_slot.rs",
+            "if self.publication.publish()",
+            "if false",
+        ),
+        (
+            "generics/downstream_slot.rs",
+            "if self.publication.observe()",
+            "if true",
+        ),
+        (
+            "generics/downstream_slot.rs",
+            "receiver.add_upstream(source);",
+            "",
+        ),
+        (
+            "generics/downstream_slot.rs",
+            "executor.run_batch(frames)",
+            "frames.clear()",
+        ),
+        (
+            "generics/downstream_slot/publication.rs",
+            "self.complete.read(Ordering::Acquire",
+            "self.complete.read(Ordering::Relaxed",
+        ),
+        (
+            "generics/downstream_slot/publication.rs",
+            "self.live.store_event(true, Ordering::SeqCst",
+            "self.live.store_event(false, Ordering::Relaxed",
+        ),
+        (
+            "generics/downstream_slot/publication.rs",
+            "self.live.swap_sc_event(false,",
+            "self.live.swap_sc_event(true,",
+        ),
+        (
+            "generics/downstream_slot/publication.rs",
+            "self.word.compare_exchange_sc_event(",
+            "other.compare_exchange_sc_event(",
+        ),
         ("generics/executor.rs", "FrameBox::is_alive", "|_| true"),
         (
             "generics/executor.rs",
@@ -240,7 +387,31 @@ fn generic_dispatch_uses_the_checked_interfaces_and_callbacks() {
         ),
         ("generics/base/execution.rs", "dead(frame);", "drop(frame);"),
         ("generics/base/batch.rs", "iter.next()", "None"),
-        ("generics/base/defaults.rs", "action();", "drop(action);"),
+        (
+            "generics/base/defaults.rs",
+            "dispatch_owner as forward",
+            "other as forward",
+        ),
+        (
+            "generics/base/defaults.rs",
+            "ignore(deadline);",
+            "drop(deadline);",
+        ),
+        (
+            "generics/mod.rs",
+            "use crate::frames::runnable::invoke;",
+            "use crate::frames::other::invoke;",
+        ),
+        (
+            "verus/mod.rs",
+            "use runnable_task::run as invoke;",
+            "use alternate::run as invoke;",
+        ),
+        (
+            "verus/mod.rs",
+            "use frame_ownership::{discard, dispatch_owner};",
+            "use alternate::{discard, dispatch_owner};",
+        ),
     ] {
         let path = format!("euhedral-core/src/{file}");
         let index = sources.iter().position(|s| s.path == path).unwrap();
