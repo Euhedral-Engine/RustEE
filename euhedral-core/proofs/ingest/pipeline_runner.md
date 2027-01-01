@@ -75,25 +75,36 @@ exclusively reset slot. The [chain proof](../../src/ingest/pipeline_runner/verus
 links an admitted input to its prepared root, original slot and switch,
 the counted offer and the completion credit. A visible close forces
 refusal, leaves the queue history unchanged and balances the entry.
-Disposal reports cancellation directly. A run without a slot also
-reaches completion on disposal. A closed admission returns the input
-and retains its free unit.
+Disposal reports cancellation directly. A run without a slot follows
+the same counted refusal with random routing and reaches completion
+on disposal. A closed admission returns the input and retains its
+free unit.
 
 ## Frame handoff and disposition
 
-For an accepted offer, the consumer must see that publication at the
-selected partition's FIFO head. The checked poll returns the prepared
-root. The frame handoff keeps the same owner and uses the runner switch
-for the Acquire sample. A dead frame is abandoned. A live frame follows
-the stage's cancellation and filter flags. Otherwise it succeeds on the
-last stage or advances one stage with the same owner.
+An accepted offer can remain queued when the consumer stops or
+exhausts its demand. For a delivered item, the proof matches its
+partition, session and FIFO position to the publication in the
+submitted prefix. The claimed drain charges the same count, tests
+the prepared root without stopping and hands it to the consumer.
+The frame handoff keeps the same owner and samples the runner switch
+with Acquire. A dead frame is abandoned. A live frame follows the
+stage's cancellation and filter flags. Otherwise it succeeds on
+the last stage or advances one stage.
 
-The advance proof stops at the next handoff. For a terminal step,
-retirement passes the result and original handles through recycling.
-The report publishes that result to the original slot and invokes
-completion. The sole reader's view includes the admission, offer, poll
-and frame sample. Its take returns the reported outcome. Completion
-returns a unit of capacity to the same admission word.
+An advance hands the same owner to the next stage with its routing
+hash and optional placement. An ordered stage uses the identity hash.
+Other stages combine that hash with a nonzero mix of the stage seed.
+A new policy overrides the old one. Leaving a routed stage restores
+the default policy, and a change of policy carries the supplied CPU
+origin. The slot grant and active count remain available at handoff.
+
+For a terminal step, retirement passes the result and original handles
+through recycling. The report publishes that result to the original
+slot and invokes completion. The sole reader's view includes admission,
+offer, delivery and frame sample. Its take returns the reported
+outcome. Completion returns a unit of capacity to the same admission
+word.
 
 The cancellation proof matches the runner's SeqCst store of true to
 the frame's Acquire sample on the same switch history. Reading that
@@ -137,7 +148,7 @@ the runner before dropping it because queued frames retain their sink.
 
 The chain proof matches the shared operations' return receipts. Native
 callbacks must preserve the prepared root, keep its switch and slot,
-supply the stage flags and outcome mapping, and report abandonment on
-disposal. Handoffs require matching histories, permissions and thread
+supply the stage flags, route, nonzero mixer, CPU and outcome mapping,
+and report abandonment on disposal. Handoffs require matching histories, permissions and thread
 views. Callback internals, pool reuse, unwinding, cross-callback SC
 order and eventual delivery or disposal are outside these guarantees.
