@@ -1,8 +1,12 @@
 use super::identity::IdentityAllocator;
+use super::registry_owner::RegistryOwner;
+use super::registry_workers::{Worker, WorkerRoster, worker_index};
+use super::upstream_handoff::UpstreamHandoff;
 use super::upstream_queue::{Entry, UpstreamHandle, UpstreamQueue};
 use super::views::Views;
+use super::wake::{WakeState, drain_step};
 use euhedral_data_structures::atomics::{CachePadded, PaddedAtomicLong};
-use euhedral_data_structures::queues::{MpscQueue, Multi, Producer};
+use euhedral_data_structures::queues::{Multi, Producer};
 use euhedral_data_structures::sync::{ClaimCell, LifecycleMutex, Mailbox};
 use euhedral_hardware_utils::affinity;
 use euhedral_hardware_utils::topology::Topology;
@@ -65,15 +69,13 @@ impl Drop for ThreadQueue {
 }
 
 /// A registered worker: where new handles are sent for it.
-struct Worker {
-    queue_id: u64,
+struct WorkerData {
     cpu: Option<usize>,
-    producer: Producer<Entry, Multi>,
     thread: Thread,
 }
 
 struct State {
-    workers: Vec<Worker>,
+    workers: WorkerRoster<WorkerData, Entry>,
     /// Handles added so far, so a worker registering later starts with all of them.
     handles: Vec<Arc<dyn UpstreamHandle>>,
     /// Length of `handles` at which `add_handle` compacts completed entries.
@@ -83,7 +85,7 @@ struct State {
 impl Default for State {
     fn default() -> Self {
         Self {
-            workers: Vec::new(),
+            workers: WorkerRoster::new(),
             handles: Vec::new(),
             next_compact_len: MIN_COMPACT_HANDLES,
         }
@@ -101,18 +103,22 @@ impl State {
     }
 }
 
-/// Snapshot of registered worker threads and the latest wake epoch already served for them.
-#[derive(Default)]
-struct WakeState {
-    threads: Box<[Thread]>,
-    served_epoch: u64,
+/// Lock-free wake hand-off state isolated on its own cache line from read-mostly registry fields.
+struct WakeHandles {
+    threads: ClaimCell<WakeState<Box<[Thread]>>>,
+    pending: Mailbox<Box<[Thread]>>,
 }
 
-/// Lock-free wake hand-off state isolated on its own cache line from read-mostly registry fields.
-#[derive(Default)]
-struct WakeHandles {
-    threads: ClaimCell<WakeState>,
-    pending: Mailbox<Box<[Thread]>>,
+impl Default for WakeHandles {
+    fn default() -> Self {
+        Self {
+            threads: ClaimCell::new(WakeState {
+                threads: Box::default(),
+                served_epoch: 0,
+            }),
+            pending: Mailbox::default(),
+        }
+    }
 }
 
 /// The upstream handles feeding one lattice, and the workers servicing them.
@@ -126,8 +132,7 @@ struct WakeHandles {
 /// The registry also owns the lattice's cells (see [`Cell`](super::views::Cell)): the values its workers read on every
 /// frame and that change only when the lattice is rebuilt. They reach the workers through queues.
 pub struct UpstreamRegistry {
-    id: u64,
-    views: Arc<Views>,
+    owner: RegistryOwner<Arc<Views>>,
     upstream_count: Arc<PaddedAtomicLong>,
     thread_count: AtomicUsize,
     /// One past each CPU's rank among the workers' CPUs, or zero for a CPU without workers.
@@ -149,8 +154,7 @@ impl UpstreamRegistry {
     /// A registry for CPU ids below `cpu_span`, ranking the CPUs in `p_cpus` first.
     pub fn with_topology(cpu_span: usize, p_cpus: CpuSet) -> Arc<Self> {
         Arc::new(Self {
-            id: NEXT_ID.allocate(),
-            views: Arc::new(Views::new()),
+            owner: RegistryOwner::new(NEXT_ID.allocate(), Arc::new(Views::new())),
             upstream_count: Arc::new(PaddedAtomicLong::new(0)),
             thread_count: AtomicUsize::new(0),
             ranks: (0..cpu_span).map(|_| AtomicUsize::new(0)).collect(),
@@ -184,11 +188,11 @@ impl UpstreamRegistry {
     }
 
     pub(super) fn id(&self) -> u64 {
-        self.id
+        self.owner.id()
     }
 
     pub(super) fn views(&self) -> &Arc<Views> {
-        &self.views
+        self.owner.views()
     }
 
     /// Makes the calling thread a worker. Does nothing if it already is one.
@@ -200,9 +204,11 @@ impl UpstreamRegistry {
     pub(crate) fn register_with(self: &Arc<Self>, cpu: impl FnOnce() -> Option<usize>) {
         let worker = self.thread_queue(cpu, |queue| Worker {
             queue_id: queue.queue_id,
-            cpu: queue.cpu,
             producer: queue.producer.clone(),
-            thread: thread::current(),
+            data: WorkerData {
+                cpu: queue.cpu,
+                thread: thread::current(),
+            },
         });
         let Some(worker) = worker else {
             return;
@@ -210,21 +216,17 @@ impl UpstreamRegistry {
         // A worker reads the lattice's cells from a view of its own.
         self.register_reader();
         let mut state = self.state.lock();
-        if state
-            .workers
-            .iter()
-            .any(|known| known.queue_id == worker.queue_id)
-        {
+        if worker_index(state.workers.as_slice(), worker.queue_id).is_some() {
             return;
         }
         state.compact_handles();
-        for handle in &state.handles {
-            offer(&worker.producer, handle);
-        }
-        state.workers.push(worker);
+        let state = &mut *state;
+        state
+            .workers
+            .register_seeded(worker, &state.handles, |handle| Entry::new(handle.clone()));
         self.thread_count.fetch_add(1, Ordering::Relaxed);
-        self.rank_cpus(&state);
-        self.publish_worker_threads(&state);
+        self.rank_cpus(state);
+        self.publish_worker_threads(state);
         log::trace!("registered a worker thread");
     }
 
@@ -236,7 +238,7 @@ impl UpstreamRegistry {
                 let mut queues = queues.borrow_mut();
                 let (removed, kept) = queues
                     .drain(..)
-                    .partition(|queue| queue.registry_id == self.id);
+                    .partition(|queue| queue.registry_id == self.id());
                 *queues = kept;
                 removed
             })
@@ -259,7 +261,7 @@ impl UpstreamRegistry {
                 queues
                     .borrow()
                     .iter()
-                    .find(|queue| queue.registry_id == self.id)
+                    .find(|queue| queue.registry_id == self.id())
                     .and_then(|queue| queue.location.get())
             })
             .ok()
@@ -304,33 +306,18 @@ impl UpstreamRegistry {
     /// `SeqCst` Dekker pairing with [`ClaimCell`] and [`Mailbox`].
     fn drain_wakes(&self) {
         let current = thread::current().id();
-        loop {
-            let Some(mut state) = self.wake_handles.threads.try_claim() else {
-                return;
-            };
-            let updated = if let Some(latest) = self.wake_handles.pending.take() {
-                state.threads = latest;
-                true
-            } else {
-                false
-            };
-            let epoch = self.wake_epoch.load(Ordering::SeqCst);
-            if epoch != state.served_epoch || (updated && epoch != 0) {
-                state.served_epoch = epoch;
-                for worker in state.threads.iter() {
+        while !drain_step(
+            &self.wake_handles.threads,
+            &self.wake_handles.pending,
+            || self.wake_epoch.load(Ordering::SeqCst),
+            |threads| {
+                for worker in threads.iter() {
                     if worker.id() != current {
                         worker.unpark();
                     }
                 }
-            }
-            let served = state.served_epoch;
-            state.release_seq_cst();
-            if self.wake_epoch.load(Ordering::SeqCst) == served
-                && self.wake_handles.pending.is_empty_seq_cst()
-            {
-                return;
-            }
-        }
+            },
+        ) {}
     }
 
     /// Adds `handle`: every worker's queue receives it, and it counts as live until
@@ -340,9 +327,7 @@ impl UpstreamRegistry {
         if state.handles.len() >= state.next_compact_len {
             state.compact_handles();
         }
-        for worker in &state.workers {
-            offer(&worker.producer, &handle);
-        }
+        state.workers.publish_all(|| Entry::new(handle.clone()));
         state.handles.push(handle);
         self.upstream_count.increment_and_get();
         log::trace!("added an upstream handle");
@@ -363,7 +348,10 @@ impl UpstreamRegistry {
         THREAD_QUEUES
             .try_with(|queues| {
                 let mut queues = queues.borrow_mut();
-                let index = match queues.iter().position(|queue| queue.registry_id == self.id) {
+                let index = match queues
+                    .iter()
+                    .position(|queue| queue.registry_id == self.id())
+                {
                     Some(index) => index,
                     None => {
                         queues.retain(|queue| queue.registry.strong_count() > 0);
@@ -380,18 +368,16 @@ impl UpstreamRegistry {
         // A full shuffle can hold another pending pull and the current entry.
         // Allow for a partially used chunk at the edge of the batch.
         let pooled_chunks = (self.shuffle_window + 2).div_ceil(HANDLE_QUEUE_CHUNK - 1) + 1;
-        let (_, producer, consumer) =
-            MpscQueue::with_pool_and_handles(HANDLE_QUEUE_CHUNK, pooled_chunks);
+        let (producer, handoff) = UpstreamHandoff::new(HANDLE_QUEUE_CHUNK, pooled_chunks);
         let queue = UpstreamQueue::new(
             cpu,
-            consumer,
-            producer.clone(),
+            handoff,
             self.upstream_count.clone(),
             self.shuffle_window,
         );
         ThreadQueue {
             registry: Arc::downgrade(self),
-            registry_id: self.id,
+            registry_id: self.id(),
             queue_id: NEXT_ID.allocate(),
             cpu,
             queue: Rc::new(RefCell::new(queue)),
@@ -403,19 +389,14 @@ impl UpstreamRegistry {
     fn unregister(&self, queue_id: u64) {
         let has_remaining = {
             let mut state = self.state.lock();
-            let Some(index) = state
-                .workers
-                .iter()
-                .position(|worker| worker.queue_id == queue_id)
-            else {
+            if state.workers.withdraw(queue_id).is_none() {
                 return;
-            };
-            state.workers.swap_remove(index);
+            }
             self.thread_count.fetch_sub(1, Ordering::Relaxed);
             self.rank_cpus(&state);
             self.publish_worker_threads(&state);
             log::trace!("removed a worker thread");
-            !state.workers.is_empty()
+            !state.workers.as_slice().is_empty()
         };
         if has_remaining {
             // Wake remaining workers so a newly promoted rank-1 primary worker exits ExternalWake.
@@ -432,8 +413,9 @@ impl UpstreamRegistry {
     fn publish_worker_threads(&self, state: &State) {
         let threads: Box<[Thread]> = state
             .workers
+            .as_slice()
             .iter()
-            .map(|worker| worker.thread.clone())
+            .map(|worker| worker.data.thread.clone())
             .collect();
         self.wake_handles.pending.replace_seq_cst(threads);
     }
@@ -441,8 +423,9 @@ impl UpstreamRegistry {
     fn rank_cpus(&self, state: &State) {
         let cpus: BTreeSet<usize> = state
             .workers
+            .as_slice()
             .iter()
-            .filter_map(|worker| worker.cpu)
+            .filter_map(|worker| worker.data.cpu)
             .filter(|&cpu| cpu < self.ranks.len())
             .collect();
         let mut ranks = vec![0; self.ranks.len()];
@@ -454,12 +437,6 @@ impl UpstreamRegistry {
         for (slot, rank) in self.ranks.iter().zip(ranks) {
             slot.store(rank, Ordering::Release);
         }
-    }
-}
-
-fn offer(producer: &Producer<Entry, Multi>, handle: &Arc<dyn UpstreamHandle>) {
-    if producer.offer(Entry::new(handle.clone())).is_err() {
-        unreachable!("upstream handle queues are unbounded");
     }
 }
 

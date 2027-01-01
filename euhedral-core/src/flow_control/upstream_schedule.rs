@@ -1,9 +1,9 @@
 // verus: proven
 
-#[cfg(verus_keep_ghost)]
-use super::math::unsigned_multiply_high;
 #[cfg(not(verus_keep_ghost))]
 use crate::utils::math::unsigned_multiply_high;
+#[cfg(verus_keep_ghost)]
+use crate::verus::math::unsigned_multiply_high;
 use vstd::prelude::*;
 
 verus! {
@@ -130,6 +130,39 @@ pub(super) fn hold_for_request<T>(
 }
 
 #[inline]
+pub(super) fn release_serviced<T, C>(
+    claim: Option<C>,
+    release: impl FnOnce(&T, C),
+    pending: &mut Option<T>,
+    pending_stopped: &mut bool,
+    entry: T,
+    hold: bool,
+    stopped: bool,
+) -> (requeue: Option<T>)
+    requires claim.is_some() ==> release.requires((&entry, claim.unwrap())),
+    ensures
+        claim.is_some() ==> release.ensures((&entry, claim.unwrap()), ()),
+        if !hold || (!stopped && *old(pending_stopped) && old(pending).is_some()) {
+            &&& *final(pending) == *old(pending)
+            &&& *final(pending_stopped) == *old(pending_stopped)
+            &&& requeue == Some(entry)
+        } else {
+            &&& *final(pending) == Some(entry)
+            &&& *final(pending_stopped) == stopped
+            &&& requeue == *old(pending)
+        },
+{
+    if let Some(claim) = claim {
+        release(&entry, claim);
+    }
+    if hold {
+        hold_for_request(pending, pending_stopped, entry, stopped)
+    } else {
+        Some(entry)
+    }
+}
+
+#[inline]
 pub(super) fn take_bucket(limit: u64, bucket: u64) -> (split: (u64, u64))
     ensures
         split.0 == if limit < bucket { limit } else { bucket },
@@ -138,6 +171,12 @@ pub(super) fn take_bucket(limit: u64, bucket: u64) -> (split: (u64, u64))
 {
     let request = if limit < bucket { limit } else { bucket };
     (request, limit - request)
+}
+
+pub(super) enum ServiceCycle {
+    Retry,
+    Miss,
+    Served { remaining: u64, pulled: u64 },
 }
 
 #[inline]

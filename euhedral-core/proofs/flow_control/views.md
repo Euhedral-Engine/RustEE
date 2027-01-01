@@ -2,23 +2,38 @@
 
 A cell allocation has a process-wide epoch. Slot indices can be recycled.
 A recycled slot gets a fresh epoch before a new cell is returned. Retirement
-publishes an empty slot with epoch zero and uses no new identity. The allocator attaches each successful relaxed compare-and-exchange to the
-tip of its atomic history. The successor advances by exactly one. At the
+publishes an empty slot with epoch zero and uses no new identity. The
+allocator attaches each successful relaxed compare-and-exchange to the tip
+of its atomic history. The successor advances by exactly one. At the
 maximum, allocation refuses without changing the history. Earlier history
-entries have strictly smaller identities.
+entries have strictly smaller identities. A successful allocation also
+returns an erased receipt for that identity. Two receipts in the same
+allocator domain prove their identities distinct.
+
+The authoritative slot store maintains matching lengths for the value and
+epoch arrays. A slot is vacant exactly when its index appears in the free
+list, where each vacant index appears once. Allocation removes the last
+free index or appends a new slot at the old array length. Retirement
+clears the slot, returns the old owner, and appends the index to the free
+list. Both preserve every other slot. A
+lookup rejects an out-of-range index or a mismatched epoch.
 
 A full reader borrows the entry array until its callback returns. Borrowing
 the array prevents mailbox drain from replacing entries. A populated full
 entry couples its data pointer to the strong reference in the same entry.
-The epoch match selects the type of the cell that installed the value.
+The verified snapshot lookup returns an entry only when its epoch matches.
+That match identifies the cell that installed the value.
 
 Light and cold reads keep strong references in a cache owned by the
 callback. The cache keys references by epoch, so a new allocation can be
-read while a borrow from the previous allocation remains valid. A nested
+read while a borrow from the previous allocation remains valid. The cache
+proof establishes that lookup finds the first matching epoch and that an
+append preserves all previously retained owners. On drop, the inline
+prefix is drained in order, and each initialized owner is moved out once. A nested
 read can promote the reader in place. An outer light read resolves a
 populated full entry by cloning its strong reference into the outer cache.
 
 Reference counting and dynamic type erasure, thread-local reader access,
 borrow and destructor behavior, and placement publication remain native
-boundaries. Placement replacement requires exclusive access during
-the write, followed by synchronization with later readers.
+boundaries. Placement replacement requires exclusive access
+during the write, followed by synchronization with later readers.

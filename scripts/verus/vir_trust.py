@@ -122,13 +122,34 @@ RECORDER_ADAPTERS = {
     "euhedral_core::verus::flow_recorder::weight_error": "euhedral-core/src/utils/flow_recorder/weight_error.rs",
 }
 FLOW_MODULES = {
+    "src/flow_control/verus/handoff_setup.rs": "flow_control::handoff::handoff_setup",
+    "src/flow_control/verus/registry_broadcast.rs": "flow_control::registry_workers::broadcast",
+    "src/flow_control/verus/edge_publication.rs": "flow_control::edge_slot::publication",
+    "src/flow_control/upstream_schedule.rs": "flow_control::upstream_schedule",
+    "src/flow_control/upstream_handoff.rs": "flow_control::upstream_handoff",
+    "src/flow_control/claim.rs": "flow_control::claim",
     "src/flow_control/hot_receiver.rs": "flow_control::hot_receiver",
     "src/flow_control/mod.rs": "flow_control",
+    "src/flow_control/edge_flag.rs": "flow_control::edge_flag",
+    "src/flow_control/edge_slot.rs": "flow_control::edge_slot",
+    "src/flow_control/handoff.rs": "flow_control::handoff",
+    "src/flow_control/identity.rs": "flow_control::identity",
+    "src/flow_control/registry_owner.rs": "flow_control::registry_owner",
+    "src/flow_control/registry_workers.rs": "flow_control::registry_workers",
+    "src/flow_control/verus/edge_order.rs": "flow_control::edge_slot::order",
+    "src/flow_control/vertex/operations.rs": "flow_control::vertex_operations",
+    "src/flow_control/view_storage.rs": "flow_control::view_storage",
+    "src/flow_control/wake.rs": "flow_control::wake",
 }
-ROUTING_POLICY = "src/flow_control/routing_policy.rs"
 ROUTING_POLICY_MODULE = "euhedral_core::flow_control::routing_policy"
+TRUSTED_FLOW_MODULES = {
+    ROUTING_POLICY_MODULE: "src/flow_control/routing_policy.rs",
+    "euhedral_core::flow_control::edge_slot::borrow": "src/flow_control/edge_slot/borrow.rs",
+}
 FLOW_ADAPTER_MODULES = {
-    "src/flow_control/upstream_schedule.rs": "upstream_schedule",
+    "src/flow_control/hot_source/slot.rs": "hot_source_slot",
+    "src/flow_control/hot_source/word.rs": "hot_source_word",
+    "src/flow_control/verus/source_history.rs": "source_history",
     "src/utils/math/multiply_high.rs": "math::multiply_high",
 }
 CORE_MODULES = FLOW_MODULES | FLOW_ADAPTER_MODULES | FRAME_MODULES | FRAME_CLIENTS | GENERIC_MODULES | INGEST_PROOFS | UTILITY_MODULES
@@ -224,8 +245,55 @@ CORE_ENUM_RESOLUTIONS = {
         "6ce7fb2d27808d9d90c79bb061d83907550eca66137b056c4a488aa9421e8ce1",
     ),
     "euhedral_core::verus::spin_wait::retry": (
-        "8dd65f91f9a813ef1744e8c66ce667871017f2b5c784e80d9b7e10c2198074a8",
-        "27569d1185c7dcc6350c73cc6d8e7a142554256ac9b3020a6530030f8252496d",
+        "9efc4e143a3b4d7e6cb7cd57b56a6eab49ee401e36accd433facd58fe452eab1",
+        "9ab43a28b7dd368dc7896762cd2a8c2f77d98c1821a6ab23e368145d13bf500d",
+    ),
+    "euhedral_core::flow_control::edge_flag::impl&%2::notify": (
+        "953106e6e178d318a21c5108aaa4bab24db3e3111d1b8db75cda45c825d3359a",
+    ),
+    "euhedral_core::flow_control::edge_slot::impl&%2::attach_and_notify": (
+        "ee9dac652dad0b0f791dfef3d1e9430c821fb88d4d3ccbc1f0c2f09a601a9cdc",
+    ),
+    "euhedral_core::flow_control::vertex_operations::apply_valid_mapping": (
+        "d7a684a13506f2dca5511f0306b990e8c578d53bb9b0ccc1ca38c1b52af77d8e",
+    ),
+    "euhedral_core::flow_control::wake::_VERUS_VERIFIED_install_snapshot": (
+        "dda69e460f7d5f1826a2d6c0475598f088402c65e4f4d98a3d5c3603db6a48bb",
+    ),
+    "euhedral_core::flow_control::upstream_handoff::_VERUS_VERIFIED_flush_dequeued": (
+        "6c2209e3401aeed46b33f3a32a966b7dfd865f0a6f1342b2eb053c0f4212f3a0",
+    ),
+    "euhedral_core::flow_control::upstream_handoff::_VERUS_VERIFIED_select_for_service": (
+        "6c409ae83a93bfa82f478fce6517d55cd44d7e949cdaea3e2412674ca111954e",
+        "6c409ae83a93bfa82f478fce6517d55cd44d7e949cdaea3e2412674ca111954e",
+        "bfbd9eb38ae20563102013fce04c92782641b740d670c5d3f13fe143a9eb40d2",
+        "420e29883f4167f908a65bd9220e4840f5806b28ad41d85df72c52708ba76ee6",
+    ),
+    "euhedral_core::flow_control::upstream_handoff::impl&%3::poll": (
+        "1a4300d4e1f0b4310638264045181d9a5a8f1cf4ab996f031a0bf28636adf89c",
+    ),
+    "euhedral_core::flow_control::upstream_handoff::impl&%7::_VERUS_VERIFIED_service_cycle": (
+        "c0a2360d74f6fcf467f2e31734c4c8052e7618f909be1afbc178870b5b5dcd2d",
+        "c38cb4be76253f4c2aa47d588a9284da29102fdd58cdb1e848229ea92d7b9bed",
+        "c0a2360d74f6fcf467f2e31734c4c8052e7618f909be1afbc178870b5b5dcd2d",
+        "c38cb4be76253f4c2aa47d588a9284da29102fdd58cdb1e848229ea92d7b9bed",
+        "c38cb4be76253f4c2aa47d588a9284da29102fdd58cdb1e848229ea92d7b9bed",
+        "c0a2360d74f6fcf467f2e31734c4c8052e7618f909be1afbc178870b5b5dcd2d",
+        "c38cb4be76253f4c2aa47d588a9284da29102fdd58cdb1e848229ea92d7b9bed",
+        "c0a2360d74f6fcf467f2e31734c4c8052e7618f909be1afbc178870b5b5dcd2d",
+    ),
+    "euhedral_core::flow_control::upstream_handoff::_VERUS_VERIFIED_return_acquired": (
+        "0b94e754ff4decbd06c1cd2fa92f73f53b3ebcc67e31621cb072c09a3b37c340",
+    ),
+    "euhedral_core::flow_control::upstream_schedule::release_serviced": (
+        "e1958b585298e6ef4620414badc93b92b4b69a1cf84f48b4c5029b9d789e4802",
+    ),
+    "euhedral_core::flow_control::wake::_VERUS_VERIFIED_drain_step": (
+        "05866bd9150ba624dd546d288139e7325f2b8e84e19d7dfb889447322d9458d9",
+        "a546fcbdbda30634a8a6d82cb506a0c5204a47e3f28a308a6a486332dfc61680",
+    ),
+    "euhedral_core::flow_control::upstream_handoff::impl&%7::_VERUS_VERIFIED_run": (
+        "43de1bdf8a594f82382ba34d3e96d668bb8587125eb35546493bf9e836ca5dfd",
     ),
 }
 
@@ -830,13 +898,16 @@ def read_proven(root, *, only=None):
         rules = {}
         modules = modules_of(crate, texts, inherited_rules=rules)
         sourced[crate] = set(modules.values())
-        if member == CORE and ROUTING_POLICY in modules:
+        if member == CORE:
             pins = tomllib.loads((member_dir / FILE_LIST).read_text()).get("trusted", {})
-            policy = member_dir / ROUTING_POLICY
-            if (modules[ROUTING_POLICY] != ROUTING_POLICY_MODULE
-                    or not texts[ROUTING_POLICY].startswith("// verus: trusted\n")
-                    or sha256(policy.read_bytes()).hexdigest() != pins.get(ROUTING_POLICY)):
-                raise ValueError(f"{CORE}/{ROUTING_POLICY}: routing policy trust pin or module differs")
+            for expected_module, relative in TRUSTED_FLOW_MODULES.items():
+                if relative not in modules:
+                    continue
+                source = member_dir / relative
+                if (modules[relative] != expected_module
+                        or not texts[relative].startswith("// verus: trusted\n")
+                        or sha256(source.read_bytes()).hexdigest() != pins.get(relative)):
+                    raise ValueError(f"{CORE}/{relative}: trusted flow-control pin or module differs")
         externs = crate_externs(texts.get("src/lib.rs", texts.get("src/main.rs", "")))
         for relative in proven:
             if relative not in modules:
@@ -997,6 +1068,47 @@ def comparison_standard_source(record):
             or source.match(f"vendor/{VSTD_CMP}"))
 
 
+def routing_comparison_default(record):
+    if record.owner != ROUTING_POLICY_MODULE or record.external or not comparison_standard_source(record):
+        return False
+    owner, _, name = record.path.rpartition("::")
+    if owner != record.owner:
+        return False
+    if record.mode == "Spec":
+        return record.inherited is None and re.fullmatch(
+            r"default%extension_impl%impl&%[0-9]+%%%obeys_(?:eq|partial_cmp|cmp)_spec", name
+        ) is not None
+    # The pinned compiler also emits the exact inherited Ord and PartialOrd declarations.
+    inherited = record.inherited
+    if record.mode != "Exec" or record.has_body or inherited not in {
+        "core::cmp::Ord::max", "core::cmp::Ord::min",
+        "core::cmp::PartialOrd::lt", "core::cmp::PartialOrd::le",
+        "core::cmp::PartialOrd::gt", "core::cmp::PartialOrd::ge",
+    }:
+        return False
+    method = re.escape(inherited.rpartition("::")[2])
+    return re.fullmatch(rf"default%impl&%[0-9]+%%%{method}", name) is not None
+
+
+def service_hook_declaration(file, record, local_name):
+    if (file.path != f"{CORE}/src/flow_control/upstream_handoff.rs"
+            or record.external or record.has_body
+            or local_name not in {
+                "ServiceHooks::complete", "ServiceHooks::acquire",
+                "ServiceHooks::release", "ServiceHooks::observe", "ServiceHooks::discharged",
+                "ServiceHooks::completed_observation",
+            }):
+        return False
+    spec_declarations = {"ServiceHooks::discharged", "ServiceHooks::completed_observation"}
+    expected_mode = "Spec" if local_name in spec_declarations else "Exec"
+    return record.mode == expected_mode and any(
+        definition.declaration
+        and local_name == f"{definition.parent}::{definition.name}"
+        and record.matches(definition)
+        for definition in file.functions
+    )
+
+
 def check_clients(files, records, sourced=()):
     """Require mounted clients to supply a body and keep all records inside their exact module."""
     clients = {file.module: file for file in files if file.requires_body}
@@ -1010,10 +1122,12 @@ def check_clients(files, records, sourced=()):
         if recorder_adapter(record) or derived_average_equality(record):
             continue
         source, path, owner_name = record.source, record.path, record.owner
-        if (owner_name == ROUTING_POLICY_MODULE and owner_name in sourced
-                and path.startswith(owner_name + "::")
-                and (source == f"{CORE}/{ROUTING_POLICY}" or comparison_standard_source(record))):
-            continue  # The source inventory checks this reviewed child module's trust pin.
+        trusted = TRUSTED_FLOW_MODULES.get(owner_name)
+        if trusted and owner_name in sourced and path.startswith(owner_name + "::"):
+            local_name = within(path, owner_name)
+            if (source == f"{CORE}/{trusted}" and re.fullmatch(r"(?:impl&%[0-9]+::)?[^:]+", local_name)
+                    or routing_comparison_default(record)):
+                continue  # Only direct or impl members of inventory-pinned trusted child modules.
         module, _, _ = path.rpartition("::")
         # An unknown descendant must still answer to its nearest mounted client.
         file = sources.get(source) or clients.get(nearest_module(module, clients))
@@ -1028,7 +1142,8 @@ def check_clients(files, records, sourced=()):
         if (
             source != file.path
             or owner_name != owner
-            or not re.fullmatch(r"(?:impl&%[0-9]+::)?[^:]+", local_name)
+            or (not re.fullmatch(r"(?:impl&%[0-9]+::)?[^:]+", local_name)
+                and not service_hook_declaration(file, record, local_name))
         ):
             problems.append(
                 f"{file.path}: VIR function `{path}` has source `{source}` and owner {owner_name!r}, "

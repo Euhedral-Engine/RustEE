@@ -1404,7 +1404,10 @@ impl UpstreamInterceptor {
 
     #[inline]
     pub(crate) fn release_direct(&self, claim: Claim) {
-        self.assert_own(&claim);
+        assert!(
+            self.claim_key.authorize_release(claim),
+            "a claim is serviced only by the handle it was taken from"
+        );
         self.release_claim();
     }
 

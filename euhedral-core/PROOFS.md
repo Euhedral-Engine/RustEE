@@ -23,7 +23,8 @@ The [utility proofs](proofs/README.md#utilities) cover sampling, waiting,
 calibration, per-thread random draws, flow statistics and task dispatch.
 
 The [flow-control proofs](proofs/README.md#flow-control) cover routing
-strength, hot receiver retry disposition and upstream scheduling operations.
+strength, endpoint ownership, edges, views, registry publication, upstream
+scheduling and vertex routing.
 
 ## Boundaries
 

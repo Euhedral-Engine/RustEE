@@ -17,7 +17,7 @@ mod batch;
 #[path = "../frames/benchmark/routing.rs"]
 mod benchmark_routing;
 #[path = "../frames/base/box_owner.rs"]
-mod box_owner;
+pub(crate) mod box_owner;
 #[path = "../utils/calibration/run.rs"]
 mod calibration;
 #[path = "../utils/verus/calibration.rs"]
@@ -72,6 +72,10 @@ mod header_flags;
 mod header_proof;
 #[path = "../frames/base/header_values.rs"]
 pub(crate) mod header_values;
+#[path = "../flow_control/hot_source/slot.rs"]
+mod hot_source_slot;
+#[path = "../flow_control/hot_source/word.rs"]
+mod hot_source_word;
 #[path = "../ingest/verus/array.rs"]
 mod ingest_array;
 #[path = "../ingest/verus/dead_letter.rs"]
@@ -89,7 +93,7 @@ pub(crate) mod key_pacing;
 #[path = "../utils/local_cell.rs"]
 mod local_cell;
 #[path = "../utils/math.rs"]
-mod math;
+pub(crate) mod math;
 #[path = "../utils/verus/measurement.rs"]
 mod measurement;
 #[path = "../frames/once/continuation.rs"]
@@ -120,6 +124,8 @@ mod signal;
 mod slot;
 #[path = "../generics/source_cell/claim.rs"]
 pub(crate) mod source_claim;
+#[path = "../flow_control/verus/source_history.rs"]
+mod source_history;
 #[path = "../utils/spin_wait.rs"]
 pub(crate) mod spin_wait;
 #[path = "../frames/step/terminal.rs"]
@@ -134,8 +140,6 @@ mod submission;
 mod task_pool;
 #[path = "../ingest/queue/transfer.rs"]
 mod transfer;
-#[path = "../flow_control/upstream_schedule.rs"]
-mod upstream_schedule;
 
 #[cfg(verus_keep_ghost)]
 const _: fn() = || {
