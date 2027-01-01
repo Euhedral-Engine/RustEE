@@ -1,9 +1,6 @@
-use super::handoff::publish;
 use super::identity::IdentityAllocator;
 use super::registry_owner::RegistryOwner;
-use super::registry_workers::{
-    Worker, append_worker, publish_all_registered, withdraw_worker, worker_index,
-};
+use super::registry_workers::{Worker, WorkerRoster, worker_index};
 use super::upstream_handoff::UpstreamHandoff;
 use super::upstream_queue::{Entry, UpstreamHandle, UpstreamQueue};
 use super::views::Views;
@@ -78,7 +75,7 @@ struct WorkerData {
 }
 
 struct State {
-    workers: Vec<Worker<WorkerData, Entry>>,
+    workers: WorkerRoster<WorkerData, Entry>,
     /// Handles added so far, so a worker registering later starts with all of them.
     handles: Vec<Arc<dyn UpstreamHandle>>,
     /// Length of `handles` at which `add_handle` compacts completed entries.
@@ -88,7 +85,7 @@ struct State {
 impl Default for State {
     fn default() -> Self {
         Self {
-            workers: Vec::new(),
+            workers: WorkerRoster::new(),
             handles: Vec::new(),
             next_compact_len: MIN_COMPACT_HANDLES,
         }
@@ -219,17 +216,17 @@ impl UpstreamRegistry {
         // A worker reads the lattice's cells from a view of its own.
         self.register_reader();
         let mut state = self.state.lock();
-        if worker_index(&state.workers, worker.queue_id).is_some() {
+        if worker_index(state.workers.as_slice(), worker.queue_id).is_some() {
             return;
         }
         state.compact_handles();
-        for handle in &state.handles {
-            offer(&worker.producer, handle);
-        }
-        append_worker(&mut state.workers, worker);
+        let state = &mut *state;
+        state
+            .workers
+            .register_seeded(worker, &state.handles, |handle| Entry::new(handle.clone()));
         self.thread_count.fetch_add(1, Ordering::Relaxed);
-        self.rank_cpus(&state);
-        self.publish_worker_threads(&state);
+        self.rank_cpus(state);
+        self.publish_worker_threads(state);
         log::trace!("registered a worker thread");
     }
 
@@ -330,7 +327,7 @@ impl UpstreamRegistry {
         if state.handles.len() >= state.next_compact_len {
             state.compact_handles();
         }
-        publish_all_registered(&state.workers, || Entry::new(handle.clone()));
+        state.workers.publish_all(|| Entry::new(handle.clone()));
         state.handles.push(handle);
         self.upstream_count.increment_and_get();
         log::trace!("added an upstream handle");
@@ -392,14 +389,14 @@ impl UpstreamRegistry {
     fn unregister(&self, queue_id: u64) {
         let has_remaining = {
             let mut state = self.state.lock();
-            if withdraw_worker(&mut state.workers, queue_id).is_none() {
+            if state.workers.withdraw(queue_id).is_none() {
                 return;
             }
             self.thread_count.fetch_sub(1, Ordering::Relaxed);
             self.rank_cpus(&state);
             self.publish_worker_threads(&state);
             log::trace!("removed a worker thread");
-            !state.workers.is_empty()
+            !state.workers.as_slice().is_empty()
         };
         if has_remaining {
             // Wake remaining workers so a newly promoted rank-1 primary worker exits ExternalWake.
@@ -416,6 +413,7 @@ impl UpstreamRegistry {
     fn publish_worker_threads(&self, state: &State) {
         let threads: Box<[Thread]> = state
             .workers
+            .as_slice()
             .iter()
             .map(|worker| worker.data.thread.clone())
             .collect();
@@ -425,6 +423,7 @@ impl UpstreamRegistry {
     fn rank_cpus(&self, state: &State) {
         let cpus: BTreeSet<usize> = state
             .workers
+            .as_slice()
             .iter()
             .filter_map(|worker| worker.data.cpu)
             .filter(|&cpu| cpu < self.ranks.len())
@@ -439,10 +438,6 @@ impl UpstreamRegistry {
             slot.store(rank, Ordering::Release);
         }
     }
-}
-
-fn offer(producer: &Producer<Entry, Multi>, handle: &Arc<dyn UpstreamHandle>) {
-    publish(producer, Entry::new(handle.clone()));
 }
 
 #[cfg(test)]

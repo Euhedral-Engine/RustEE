@@ -55,13 +55,17 @@ pub(super) fn publish<T>(producer: &Producer<T, Multi>, item: T) {
 #[path = "verus/handoff_setup.rs"]
 mod handoff_setup;
 #[cfg(verus_keep_ghost)]
-pub(super) use handoff_setup::{QueueStart, WorkerOffer, can_publish, queue_start_ready};
+pub(super) use handoff_setup::{
+    QueueStart, WorkerOffer, can_publish, initial_queue_budget, queue_start_ready,
+};
 
 /// Constructs both handles and binds them to the same growing publication session.
 #[verus_spec(handles =>
     with -> setup: Tracked<QueueStart<T>>
     requires MpscQueue::<T>::supported_pool_limit(pooled_chunks),
-    ensures queue_start_ready(handles, setup@),
+    ensures
+        queue_start_ready(handles, setup@),
+        setup@.1.remaining() == initial_queue_budget(chunk_size),
 )]
 pub(super) fn new_queue<T>(
     chunk_size: usize,
@@ -103,7 +107,9 @@ use vstd::invariant::create_open_invariant_credit;
         queue_start_ready(handles, shares.0@),
         can_publish(&handles.0, shares.1@),
         shares.1@.0.same_session(&shares.0@.0),
+        shares.2@ == initial_queue_budget(chunk_size),
         shares.0@.1.remaining() + shares.1@.1.remaining() == shares.2@,
+        shares.0@.1.remaining() == shares.2@ - shares.1@.1.remaining(),
         shares.1@.1.remaining() == if requested < shares.2@ { requested } else { shares.2@ },
         shares.0@.2.id() != shares.1@.2.id(),
         shares.0@.2.share() == shares.1@.2.share(),

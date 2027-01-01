@@ -16,14 +16,21 @@
   Registry queue construction derives a peer observer and a disjoint credit
   share for registry offers. Each share retains the same session identity.
   The registry reserve is the lesser of the requested credits and total
-  credits. Callers must prove enough credits for planned offers, including
+  credits. Both constructor contracts expose the initial credit formula from
+  the lower queue, including its rounded chunk size. Callers must prove enough
+  credits for planned offers, including
   two credits per seeded or broadcast entry.
-- The registered fan-out visits every roster position and publishes an entry
-  to its producer. Each receipt names the matching MPSC session and the entry
-  made for that worker. The traversal preserves the session and observer for
-  each queue, debits two credits, and advances that queue's view. Its contract
-  takes a per-worker map of matching witnesses. Native registration, TLS, and
-  lock ownership do not yet establish or retain that map.
+- The roster owns the worker vector and an erased map of publication
+  witnesses. Construction starts with an empty matching map. Verified append
+  stores the new worker's witness, withdrawal moves the last worker's witness
+  alongside the worker, and fan-out updates the stored map in place. Each
+  fan-out receipt identifies the entry and matching MPSC session. Each offer
+  preserves that worker's session and observer, debits two credits, and
+  advances its view. Registration publishes the compacted handle list before
+  appending the worker. The seed loop requires two credits per retained handle,
+  supplies one receipt per entry, and moves the remaining share into the
+  roster. Native TLS and lock entry still need to deliver the constructor's
+  witness to registration and establish the roster invariant across callers.
 - A wake drain iteration claims the slot, installs the exact snapshot
   removed from its mailbox, and evaluates the wake decision against the first
   sampled epoch. The claim release is followed by an SC fence. If the second

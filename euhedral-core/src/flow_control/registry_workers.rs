@@ -8,7 +8,7 @@ use euhedral_data_structures::queues::{
 };
 use euhedral_data_structures::queues::{Multi, Producer};
 #[cfg(verus_keep_ghost)]
-use euhedral_weak_memory::thread_view::ViewSeen;
+use euhedral_weak_memory::thread_view::{ThreadView, ViewSeen};
 use vstd::prelude::*;
 
 verus! {
@@ -230,4 +230,237 @@ pub(super) fn publish_all_registered<T, E>(workers: &[Worker<T, E>], make_entry:
     }
     proof_with! { |= Tracked(receipts) }
     ()
+}
+
+verus! {
+
+#[verifier::reject_recursive_types(E)]
+pub(super) struct WorkerRoster<T, E> {
+    workers: Vec<Worker<T, E>>,
+    #[cfg(verus_keep_ghost)]
+    #[allow(dead_code, reason = "erased publication custody")]
+    publication: Tracked<WorkerOffers<E>>,
+}
+
+impl<T, E> WorkerRoster<T, E> {
+    pub(super) closed spec fn entries(&self) -> Seq<Worker<T, E>> {
+        self.workers@
+    }
+
+    pub(super) closed spec fn witnesses(&self) -> WorkerOffers<E> {
+        self.publication@
+    }
+
+    pub(super) closed spec fn linked(&self) -> bool {
+        roster_matches(self.entries(), self.witnesses())
+    }
+
+    pub(super) fn new() -> (out: Self)
+        ensures out.linked(), out.entries().len() == 0,
+    {
+        let tracked publication = Map::tracked_empty();
+        Self {
+            workers: Vec::new(),
+            #[cfg(verus_keep_ghost)]
+            publication: Tracked(publication),
+        }
+    }
+
+    #[inline]
+    pub(super) fn as_slice(&self) -> (workers: &[Worker<T, E>])
+        ensures workers@ == self.entries(),
+    {
+        &self.workers
+    }
+}
+
+} // verus!
+
+#[verus_verify]
+impl<T, E> WorkerRoster<T, E> {
+    #[verus_spec(
+        with Tracked(added): Tracked<WorkerOffer<E>>
+        requires
+            old(self).linked(),
+            worker_absent(old(self).entries(), worker.queue_id),
+            can_publish(&worker.producer, added),
+        ensures
+            final(self).linked(),
+            final(self).entries() == old(self).entries().push(worker),
+            final(self).witnesses() == old(self).witnesses().insert(old(self).entries().len() as int, added),
+    )]
+    pub(super) fn append(&mut self, worker: Worker<T, E>) {
+        proof_with! { Tracked(self.publication.borrow_mut()), Tracked(added) }
+        append_worker(&mut self.workers, worker);
+    }
+
+    /// Publishes each retained handle before exposing the worker to roster fan-out.
+    #[verus_spec(
+        with Tracked(added): Tracked<WorkerOffer<E>> -> receipts: Tracked<BroadcastReceipts<E>>
+        requires
+            old(self).linked(),
+            worker_absent(old(self).entries(), worker.queue_id),
+            can_publish(&worker.producer, added),
+            added.1.remaining() >= 2 * seeds@.len(),
+            forall|i: int| 0 <= i < seeds@.len() ==> #[trigger] make_entry.requires((&seeds@[i],)),
+        ensures
+            final(self).linked(),
+            final(self).entries() == old(self).entries().push(worker),
+            ({
+                let i = old(self).entries().len() as int;
+                let witness = final(self).witnesses()[i];
+                &&& final(self).witnesses() == old(self).witnesses().insert(i, witness)
+                &&& witness.0 == added.0
+                &&& witness.2 == added.2
+                &&& witness.1.remaining() == added.1.remaining() - 2 * seeds@.len()
+                &&& witness.3@.contains(added.3@)
+            }),
+            forall|i: int| receipts@.contains_key(i) <==> 0 <= i < seeds@.len(),
+            forall|i: int| 0 <= i < seeds@.len() ==> {
+                &&& #[trigger] receipts@[i].1.accepted()
+                &&& added.0.published_offer(&receipts@[i].1, receipts@[i].0@)
+                &&& make_entry.ensures((&seeds@[i],), receipts@[i].0@)
+            },
+        opens_invariants any
+    )]
+    #[allow(
+        clippy::unused_unit,
+        reason = "Verus attaches the seed receipts to the unit return"
+    )]
+    pub(super) fn register_seeded<H>(
+        &mut self,
+        worker: Worker<T, E>,
+        seeds: &[H],
+        make_entry: impl Fn(&H) -> E,
+    ) {
+        let mut index = 0;
+        proof_decl! {
+            let ghost initial = added;
+            let tracked (session, mut budget, observer, mut view) = added;
+            ThreadView::contains_refl(view@);
+            let tracked mut receipts: BroadcastReceipts<E> = Map::tracked_empty();
+        }
+        #[cfg_attr(verus_keep_ghost, verus_spec(
+            invariant
+                index <= seeds@.len(),
+                session == initial.0,
+                observer == initial.2,
+                session.matches_producer(&worker.producer),
+                !session.is_bounded(),
+                session.owns_budget(&budget),
+                session.observer_ready(&observer, view@),
+                view@.contains(initial.3@),
+                initial.1.remaining() >= 2 * seeds@.len(),
+                budget.remaining() == initial.1.remaining() - 2 * index,
+                forall|i: int| 0 <= i < seeds@.len() ==> #[trigger] make_entry.requires((&seeds@[i],)),
+                forall|i: int| receipts.contains_key(i) <==> 0 <= i < index,
+                forall|i: int| 0 <= i < index ==> {
+                    &&& #[trigger] receipts[i].1.accepted()
+                    &&& session.published_offer(&receipts[i].1, receipts[i].0@)
+                    &&& make_entry.ensures((&seeds@[i],), receipts[i].0@)
+                },
+            decreases seeds@.len() - index,
+        ))]
+        while index < seeds.len() {
+            let entry = make_entry(&seeds[index]);
+            proof_decl! { let ghost seeded = entry; let ghost prior = view@; let tracked receipt; }
+            let () = {
+                proof_with! { Tracked(&session), Tracked(&observer), Tracked(&mut budget), Tracked(&mut view) => Tracked(receipt) }
+                publish(&worker.producer, entry)
+            };
+            proof! {
+                ThreadView::contains_trans(view@, prior, initial.3@);
+                receipts.tracked_insert(index as int, (Ghost(seeded), receipt));
+            }
+            index += 1;
+        }
+        proof_decl! { let tracked remainder = (session, budget, observer, view); }
+        proof_with! { Tracked(remainder) }
+        self.append(worker);
+        proof_with! { |= Tracked(receipts) }
+        ()
+    }
+
+    #[verus_spec(worker =>
+        with -> removed: Tracked<Option<WorkerOffer<E>>>
+        requires old(self).linked(),
+        ensures
+            final(self).linked(),
+            worker.is_none() <==> worker_absent(old(self).entries(), queue_id),
+            removed@.is_some() == worker.is_some(),
+            worker.is_none() ==> final(self).entries() == old(self).entries()
+                && final(self).witnesses() == old(self).witnesses(),
+            worker.is_some() ==> {
+                &&& worker.unwrap().queue_id == queue_id
+                &&& exists|i: int| 0 <= i < old(self).entries().len()
+                    && #[trigger] old(self).entries()[i] == worker.unwrap()
+                    && removed@ == Some(old(self).witnesses()[i])
+                    && final(self).entries() == old(self).entries().update(i, old(self).entries().last()).drop_last()
+                    && final(self).witnesses() == if i == old(self).entries().len() - 1 {
+                        old(self).witnesses().remove(i)
+                    } else {
+                        old(self).witnesses().remove(old(self).entries().len() as int - 1)
+                            .insert(i, old(self).witnesses()[old(self).entries().len() as int - 1])
+                    }
+            },
+    )]
+    pub(super) fn withdraw(&mut self, queue_id: u64) -> Option<Worker<T, E>> {
+        proof_decl! { let tracked removed; }
+        let worker = {
+            proof_with! { Tracked(self.publication.borrow_mut()) => Tracked(removed) }
+            withdraw_worker(&mut self.workers, queue_id)
+        };
+        proof_with! { |= Tracked(removed) }
+        worker
+    }
+
+    #[verus_spec(
+        with -> receipts: Tracked<BroadcastReceipts<E>>
+        requires
+            old(self).linked(),
+            make_entry.requires(()),
+            forall|i: int| 0 <= i < old(self).entries().len()
+                ==> #[trigger] old(self).witnesses()[i].1.remaining() >= 2,
+        ensures
+            final(self).linked(),
+            final(self).entries() == old(self).entries(),
+            forall|i: int| receipts@.contains_key(i) <==> 0 <= i < final(self).entries().len(),
+            forall|i: int| 0 <= i < final(self).entries().len() ==> {
+                &&& #[trigger] can_publish(&final(self).entries()[i].producer, final(self).witnesses()[i])
+                &&& final(self).witnesses()[i].0 == old(self).witnesses()[i].0
+                &&& final(self).witnesses()[i].2 == old(self).witnesses()[i].2
+                &&& final(self).witnesses()[i].1.remaining() == old(self).witnesses()[i].1.remaining() - 2
+                &&& final(self).witnesses()[i].3@.contains(old(self).witnesses()[i].3@)
+                &&& receipts@[i].1.accepted()
+                &&& final(self).witnesses()[i].0.published_offer(&receipts@[i].1, receipts@[i].0@)
+                &&& make_entry.ensures((), receipts@[i].0@)
+            },
+        opens_invariants any
+    )]
+    #[allow(
+        clippy::unused_unit,
+        reason = "Verus attaches the publication receipts to the unit return"
+    )]
+    pub(super) fn publish_all(&mut self, make_entry: impl Fn() -> E) {
+        proof_decl! { let tracked receipts; }
+        let () = {
+            proof_with! { Tracked(self.publication.borrow_mut()) => Tracked(receipts) }
+            publish_all_registered(&self.workers, make_entry)
+        };
+        proof! {
+            assert forall|i: int| 0 <= i < self.entries().len() implies
+                #[trigger] can_publish(&self.entries()[i].producer, self.witnesses()[i])
+                && self.witnesses()[i].0 == old(self).witnesses()[i].0
+                && self.witnesses()[i].2 == old(self).witnesses()[i].2
+                && self.witnesses()[i].1.remaining() == old(self).witnesses()[i].1.remaining() - 2
+                && self.witnesses()[i].3@.contains(old(self).witnesses()[i].3@)
+                && receipts[i].1.accepted()
+                && self.witnesses()[i].0.published_offer(&receipts[i].1, receipts[i].0@)
+                && make_entry.ensures((), receipts[i].0@) by {
+                assert(can_publish(&self.workers@[i].producer, self.publication@[i]));
+            }
+        }
+        proof_with! { |= Tracked(receipts) }
+        ()
+    }
 }
