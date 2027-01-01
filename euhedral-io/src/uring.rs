@@ -24,7 +24,7 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::Duration;
 
-use euhedral_core::generics::SourceCell;
+use euhedral_core::generics::{SourceCell, contain_completion_panic};
 use euhedral_data_structures::sync::ClaimCell;
 use euhedral_graph::{Gate, Timeline};
 use io_uring::{IoUring, Probe, Submitter, opcode, squeue, types};
@@ -1372,7 +1372,7 @@ impl Ring {
         self.in_kernel
             .fetch_sub(1 + usize::from(op.limit.is_some()), Ordering::AcqRel);
         drop(interrupted);
-        drop(op);
+        contain_completion_panic(|| drop(op));
     }
 
     fn finish(

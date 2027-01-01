@@ -3781,40 +3781,68 @@ mod submitter_exit {
     }
 
     #[test]
-    fn forced_close_releases_an_interrupted_receive_without_calling_its_continuation() {
-        let io = single_ring();
-        let (ours, mut peer) = socket_pair(4096);
+    fn forced_close_releases_all_parked_receives_even_if_a_capture_panics_on_drop() {
+        struct Capture(Arc<AtomicUsize>);
+
+        impl Drop for Capture {
+            fn drop(&mut self) {
+                if self.0.fetch_add(1, Ordering::AcqRel) == 0 {
+                    panic!("first continuation's capture panicked on drop");
+                }
+            }
+        }
+
+        let io = AsyncIo::open().unwrap();
+        io.preserve_socket_operations_on_thread_exit();
+        let (first, mut peer) = socket_pair(4096);
+        let (second, mut other) = socket_pair(4096);
+        let dropped = Arc::new(AtomicUsize::new(0));
         let called = Arc::new(AtomicBool::new(false));
-        let observed = called.clone();
+        let submit = |fd| {
+            let observed = called.clone();
+            let capture = Capture(dropped.clone());
+            io.recv(
+                fd,
+                buf(32),
+                Box::new(move |_| {
+                    observed.store(true, Ordering::Release);
+                    drop(capture);
+                    Done::boxed(1, None, None)
+                }),
+            )
+            .unwrap();
+        };
+        // Keep the first lease until the second submitter has its own ring.
         thread::scope(|s| {
             s.spawn(|| {
-                io.recv(
-                    ours.as_raw_fd(),
-                    buf(32),
-                    Box::new(move |_| {
-                        observed.store(true, Ordering::Release);
-                        Done::boxed(1, None, None)
-                    }),
-                )
-                .unwrap()
+                submit(first.as_raw_fd());
+                s.spawn(|| submit(second.as_raw_fd())).join().unwrap();
             })
             .join()
             .unwrap();
         });
-        let ring = uring_of(&io).rings[0].get().unwrap();
-        let _guard = ring.sq.try_claim().unwrap();
+        let rings = &uring_of(&io).rings;
+        let first_ring = rings[0].get().unwrap();
+        let second_ring = rings[1].get().unwrap();
+        let _first = first_ring.sq.try_claim().unwrap();
+        let _second = second_ring.sq.try_claim().unwrap();
         peer.write_all(&[1]).unwrap();
-        reap_to(&io, 1);
-        assert_eq!(io.unreaped_count(), 1);
-        io.complete();
-        assert!(io.is_complete());
-        assert!(!called.load(Ordering::Acquire));
-        assert_eq!(
-            Arc::strong_count(&called),
-            1,
-            "parked receive kept its continuation"
+        other.write_all(&[1]).unwrap();
+        reap_to(&io, 2);
+        assert_eq!(io.unreaped_count(), 2);
+        assert_eq!(dropped.load(Ordering::Acquire), 0);
+        let completed = Arc::new(AtomicBool::new(false));
+        let observed = completed.clone();
+        assert!(
+            io.on_complete(Box::new(move || observed.store(true, Ordering::Release)))
+                .is_ok()
         );
-        assert_eq!(ring.in_kernel.load(Ordering::Acquire), 0);
+        io.complete();
+        assert!(completed.load(Ordering::Acquire));
+        assert!(!called.load(Ordering::Acquire));
+        assert_eq!(dropped.load(Ordering::Acquire), 2);
+        assert_eq!(first_ring.in_kernel.load(Ordering::Acquire), 0);
+        assert_eq!(second_ring.in_kernel.load(Ordering::Acquire), 0);
     }
 }
 
