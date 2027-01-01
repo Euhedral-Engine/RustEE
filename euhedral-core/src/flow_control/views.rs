@@ -26,7 +26,7 @@ use super::identity::{IdentityAllocator, successor};
 use super::registry::UpstreamRegistry;
 #[cfg(test)]
 use super::view_storage::HELD_INLINE;
-use super::view_storage::native::{Value, project_retained, same_weak_allocation, try_exclusive};
+use super::view_storage::native::{Value, same_weak_allocation, try_exclusive};
 use super::view_storage::{
     EntryValue, FullRead, Held, SlotRead, Slots, SnapshotEntry, SnapshotSlot, cold_pin,
     install_snapshot, promote_snapshot, read_full, retain_cold, snapshot_value, with_snapshot,
@@ -37,7 +37,6 @@ use std::cell::RefCell;
 use std::marker::PhantomData;
 use std::sync::atomic::{AtomicBool, Ordering, fence};
 use std::sync::{Arc, Weak};
-use vstd::prelude::verus_exec_expr;
 
 /// Process-wide monotonic cell epoch generator starting at 1 (0 is reserved for `Entry::EMPTY`),
 /// ensuring no two `Cell<T>` instances across any registries can share an epoch.
@@ -394,8 +393,7 @@ impl ViewState {
     fn drain_slow(&self) {
         let mut replaced = Vec::new();
         {
-            let Some(mut values) = verus_exec_expr!(try_exclusive(&self.values, Ghost(None)))
-            else {
+            let Some(mut values) = try_exclusive(&self.values) else {
                 return;
             };
             let Ok(mut mailbox) = self.mailbox.try_borrow_mut() else {
@@ -745,7 +743,7 @@ impl UpstreamRegistry {
     /// reusing its mailbox, `ViewState`, and `values` buffer with zero heap allocations.
     /// Returns `true` if promotion succeeded.
     fn promote_light_in_place(&self, state: &Arc<ViewState>) -> bool {
-        let Some(mut values) = verus_exec_expr!(try_exclusive(&state.values, Ghost(None))) else {
+        let Some(mut values) = try_exclusive(&state.values) else {
             return false;
         };
         let Ok(mut mailbox) = state.mailbox.try_borrow_mut() else {
@@ -937,7 +935,7 @@ impl View<'_> {
         };
         // SAFETY: `held` keeps a clone of the `Arc` for the whole call, so the value lives as long as `self`;
         // an entry is only ever added, and a value is an `Arc` allocation, which does not move.
-        unsafe { project_retained(pointer) }
+        unsafe { (&*pointer.as_ptr()).downcast_ref::<T>() }
     }
 
     /// The cell's current value under the lock, kept for the rest of the call.
@@ -959,7 +957,7 @@ impl View<'_> {
         self.cold.set(Some(cold));
         // SAFETY: `cold` keeps a clone of the `Arc` for the whole call, so the value lives as long as `self`; an entry
         // is only ever added, and a value is an `Arc` allocation, which does not move (the vector may).
-        unsafe { project_retained(pointer?) }
+        unsafe { (&*pointer?.as_ptr()).downcast_ref::<T>() }
     }
 
     /// Upgrades the light reader's reference to a cell's value (one reference-count update, and no copy of the weak

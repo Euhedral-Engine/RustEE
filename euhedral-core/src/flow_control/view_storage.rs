@@ -267,11 +267,11 @@ impl EntryValue {
             value.is_some() <==> self.owned_slot() is Full,
             value.is_some() ==> *value.unwrap() == stored_value::<T>(strong_allocation(&self.owned_slot()->Full_0)),
     {
-        if self.raw_ptr.addr() == 0 {
-            return None;
+        match &self.slot {
+            // SAFETY: a real borrow retains the Arc with the selected epoch's type.
+            SnapshotSlot::Full(owner) => Some(unsafe { project_data(self.raw_ptr, owner) }),
+            _ => None,
         }
-        // SAFETY: the entry retains the owner with the selected epoch's type.
-        Some(unsafe { project_data(self.raw_ptr, Ghost(&self.slot->Full_0)) })
     }
 }
 
@@ -286,6 +286,7 @@ pub(super) closed spec fn typed_entry<T>(
     id < entries@.len() && entries@[id as int].epoch == epoch ==> {
         let entry = entries@[id as int].value;
         &&& entry.valid()
+        &&& !(entry.owned_slot() is Light)
         &&& entry.owned_slot() is Full
             ==> stored_type::<T>(strong_allocation(&entry.owned_slot()->Full_0))
     }
@@ -420,7 +421,10 @@ pub(super) fn with_snapshot<T, R>(
     entries: &RefCell<Vec<SnapshotEntry<T>>>,
     guarded: impl FnOnce(&[SnapshotEntry<T>]) -> R,
 ) -> (result: R)
-    requires forall|snapshot: &[SnapshotEntry<T>]| guarded.requires((snapshot,)),
+    requires forall|guard: Ref<'_, Vec<SnapshotEntry<T>>>, snapshot: &[SnapshotEntry<T>]| {
+        &&& shared_owner(&guard) == entries
+        &&& snapshot@ == shared_value(&guard)@
+    } ==> guarded.requires((snapshot,)),
     ensures exists|guard: Ref<'_, Vec<SnapshotEntry<T>>>, snapshot: &[SnapshotEntry<T>]| {
         &&& shared_owner(&guard) == entries
         &&& snapshot@ == shared_value(&guard)@
@@ -429,11 +433,8 @@ pub(super) fn with_snapshot<T, R>(
 {
     let held = entries.borrow();
     let snapshot = held.as_slice();
-    let result = guarded(snapshot);
-    proof {
-        assert(snapshot@ == shared_value(&held)@);
-    }
-    result
+    proof { assert(snapshot@ == shared_value(&held)@); }
+    guarded(snapshot)
 }
 
 /// Installs a published entry and returns the displaced owner.
