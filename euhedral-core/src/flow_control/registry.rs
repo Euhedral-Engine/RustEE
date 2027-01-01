@@ -12,7 +12,7 @@ use euhedral_hardware_utils::affinity;
 use euhedral_hardware_utils::topology::Topology;
 use euhedral_hardware_utils::util::CpuSet;
 use std::cell::{Cell, RefCell};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
@@ -74,10 +74,14 @@ struct WorkerData {
     thread: Thread,
 }
 
+struct RegisteredHandle(Arc<dyn UpstreamHandle>);
+
 struct State {
     workers: WorkerRoster<WorkerData, Entry>,
     /// Handles added so far, so a worker registering later starts with all of them.
-    handles: Vec<Arc<dyn UpstreamHandle>>,
+    handles: Vec<Arc<RegisteredHandle>>,
+    compacting: bool,
+    registering: BTreeSet<u64>,
     /// Length of `handles` at which `add_handle` compacts completed entries.
     next_compact_len: usize,
 }
@@ -87,19 +91,31 @@ impl Default for State {
         Self {
             workers: WorkerRoster::new(),
             handles: Vec::new(),
+            compacting: false,
+            registering: BTreeSet::new(),
             next_compact_len: MIN_COMPACT_HANDLES,
         }
     }
 }
 
-impl State {
-    fn compact_handles(&mut self) {
-        self.handles.retain(|handle| !handle.is_complete());
-        self.next_compact_len = self
-            .handles
-            .len()
-            .saturating_mul(2)
-            .max(MIN_COMPACT_HANDLES);
+/// Clears the in-flight flag even if a handle callback unwinds.
+struct Compaction<'a>(&'a LifecycleMutex<State>);
+
+impl Drop for Compaction<'_> {
+    fn drop(&mut self) {
+        self.0.lock().compacting = false;
+    }
+}
+
+/// Prevents a same-queue registration from reentering its seed callbacks.
+struct Registration<'a> {
+    state: &'a LifecycleMutex<State>,
+    queue_id: u64,
+}
+
+impl Drop for Registration<'_> {
+    fn drop(&mut self) {
+        self.state.lock().registering.remove(&self.queue_id);
     }
 }
 
@@ -197,18 +213,57 @@ impl UpstreamRegistry {
         };
         // A worker reads the lattice's cells from a view of its own.
         self.register_reader();
-        let mut state = self.state.lock();
-        if worker_index(state.workers.as_slice(), worker.queue_id).is_some() {
-            return;
+        let queue_id = worker.queue_id;
+        {
+            let mut state = self.state.lock();
+            if worker_index(state.workers.as_slice(), queue_id).is_some()
+                || !state.registering.insert(queue_id)
+            {
+                return;
+            }
         }
-        state.compact_handles();
-        let state = &mut *state;
-        state
-            .workers
-            .register_seeded(worker, &state.handles, |handle| Entry::new(handle.clone()));
-        self.thread_count.fetch_add(1, Ordering::Relaxed);
-        self.rank_cpus(state);
-        self.publish_worker_threads(state);
+        let _registration = Registration {
+            state: &self.state,
+            queue_id,
+        };
+        self.compact_handles(true);
+        let prepared = RefCell::new(BTreeMap::<_, (Arc<RegisteredHandle>, Entry)>::new());
+        loop {
+            let mut guard = self.state.lock();
+            let state = &mut *guard;
+            if !state.registering.contains(&queue_id) {
+                return;
+            }
+            let missing: Vec<_> = state
+                .handles
+                .iter()
+                .filter(|handle| !prepared.borrow().contains_key(&Arc::as_ptr(handle)))
+                .cloned()
+                .collect();
+            if missing.is_empty() {
+                state
+                    .workers
+                    .register_seeded(worker, &state.handles, |handle| {
+                        prepared
+                            .borrow_mut()
+                            .remove(&Arc::as_ptr(handle))
+                            .unwrap()
+                            .1
+                    });
+                self.thread_count.fetch_add(1, Ordering::Relaxed);
+                self.rank_cpus(state);
+                self.publish_worker_threads(state);
+                drop(guard);
+                break;
+            }
+            drop(guard);
+            for handle in missing {
+                let entry = Entry::new(handle.0.clone());
+                prepared
+                    .borrow_mut()
+                    .insert(Arc::as_ptr(&handle), (handle, entry));
+            }
+        }
         log::trace!("registered a worker thread");
     }
 
@@ -314,26 +369,81 @@ impl UpstreamRegistry {
     /// Adds `handle`: every worker's queue receives it, and it counts as live until
     /// [`remove_handle`](Self::remove_handle) reports it complete.
     pub fn add_handle(&self, handle: Arc<dyn UpstreamHandle>) {
-        self.publish_handle(handle, || self.count_handle());
+        self.publish_handle(handle, true);
     }
 
     pub(super) fn count_handle(&self) {
         self.upstream_count.increment_and_get();
     }
 
-    pub(super) fn publish_handle(
-        &self,
-        handle: Arc<dyn UpstreamHandle>,
-        before_publish: impl FnOnce(),
-    ) {
-        let mut state = self.state.lock();
-        if state.handles.len() >= state.next_compact_len {
-            state.compact_handles();
+    pub(super) fn publish_counted_handle(&self, handle: Arc<dyn UpstreamHandle>) {
+        self.publish_handle(handle, false);
+    }
+
+    fn publish_handle(&self, handle: Arc<dyn UpstreamHandle>, count_on_publish: bool) {
+        self.compact_handles(false);
+        let prepared = RefCell::new(BTreeMap::new());
+        loop {
+            let mut state = self.state.lock();
+            let missing: Vec<_> = state
+                .workers
+                .as_slice()
+                .iter()
+                .map(|worker| worker.queue_id)
+                .filter(|queue_id| !prepared.borrow().contains_key(queue_id))
+                .collect();
+            if missing.is_empty() {
+                if count_on_publish {
+                    self.count_handle();
+                }
+                state
+                    .workers
+                    .publish_all(|queue_id| prepared.borrow_mut().remove(&queue_id).unwrap());
+                state.handles.push(Arc::new(RegisteredHandle(handle)));
+                drop(state);
+                break;
+            }
+            drop(state);
+            for queue_id in missing {
+                let entry = Entry::new(handle.clone());
+                prepared.borrow_mut().insert(queue_id, entry);
+            }
         }
-        before_publish();
-        state.workers.publish_all(|| Entry::new(handle.clone()));
-        state.handles.push(handle);
         log::trace!("added an upstream handle");
+    }
+
+    fn compact_handles(&self, force: bool) {
+        let snapshot = {
+            let mut state = self.state.lock();
+            if state.compacting || (!force && state.handles.len() < state.next_compact_len) {
+                return;
+            }
+            let snapshot = state.handles.clone();
+            state.compacting = true;
+            snapshot
+        };
+        let compaction = Compaction(&self.state);
+        let mut complete = snapshot
+            .iter()
+            .map(|handle| handle.0.is_complete())
+            .collect::<Vec<_>>()
+            .into_iter();
+        let removed = {
+            let mut state = self.state.lock();
+            let removed = state
+                .handles
+                .extract_if(..snapshot.len(), |_| complete.next().unwrap())
+                .collect::<Vec<_>>();
+            state.next_compact_len = state
+                .handles
+                .len()
+                .saturating_mul(2)
+                .max(MIN_COMPACT_HANDLES);
+            removed
+        };
+        drop(removed);
+        drop(snapshot);
+        drop(compaction);
     }
 
     /// Stops counting a handle that completed; a handle reports its completion here exactly once.
@@ -392,6 +502,7 @@ impl UpstreamRegistry {
     fn unregister(&self, queue_id: u64) {
         let has_remaining = {
             let mut state = self.state.lock();
+            state.registering.remove(&queue_id);
             if state.workers.withdraw(queue_id).is_none() {
                 return;
             }

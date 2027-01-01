@@ -745,3 +745,154 @@ fn unregistering_last_worker_drains_handles_and_serves_concurrent_wake_on_reuse(
         worker.join().unwrap();
     });
 }
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReentrySite {
+    Completion,
+    FastDispatch,
+    Register,
+    Drop,
+}
+
+struct ReentrantHandle {
+    handle: Handle,
+    registry: Weak<UpstreamRegistry>,
+    nested: Arc<Handle>,
+    site: ReentrySite,
+    reentered: AtomicBool,
+    fast_calls: AtomicUsize,
+}
+
+impl ReentrantHandle {
+    fn new(registry: &Arc<UpstreamRegistry>, site: ReentrySite) -> Arc<Self> {
+        Arc::new(Self {
+            handle: Handle {
+                sequence: 1,
+                ..Handle::default()
+            },
+            registry: Arc::downgrade(registry),
+            nested: Handle::new(2),
+            site,
+            reentered: AtomicBool::new(false),
+            fast_calls: AtomicUsize::new(0),
+        })
+    }
+
+    fn add_nested(&self, site: ReentrySite) {
+        if self.site == site && !self.reentered.swap(true, Ordering::Relaxed) {
+            let registry = self.registry.upgrade().unwrap();
+            assert!(
+                registry.state.try_lock().is_some(),
+                "the callback cannot add its nested handle while the registry is locked"
+            );
+            registry.add_handle(self.nested.clone());
+        }
+    }
+}
+
+impl UpstreamHandle for ReentrantHandle {
+    fn sequence(&self) -> u64 {
+        self.handle.sequence()
+    }
+
+    fn pull(
+        &self,
+        claim: &mut Claim,
+        consumer: &mut dyn FnMut(FrameBox),
+        stop: &mut dyn FnMut(&FrameBox) -> bool,
+        demand: u64,
+    ) -> Option<u64> {
+        self.handle.pull(claim, consumer, stop, demand)
+    }
+
+    fn request(&self, claim: &mut Claim, demand: u64) {
+        self.handle.request(claim, demand);
+    }
+
+    fn is_complete(&self) -> bool {
+        self.add_nested(ReentrySite::Completion);
+        self.handle.is_complete()
+    }
+
+    fn fast_handle_erased(&self) -> Option<Box<dyn std::any::Any>> {
+        self.fast_calls.fetch_add(1, Ordering::Relaxed);
+        self.add_nested(ReentrySite::FastDispatch);
+        if self.site == ReentrySite::Register && !self.reentered.swap(true, Ordering::Relaxed) {
+            let registry = self.registry.upgrade().unwrap();
+            assert!(
+                registry.state.try_lock().is_some(),
+                "register callback ran under the registry lock"
+            );
+            registry.register();
+        }
+        None
+    }
+}
+
+impl Drop for ReentrantHandle {
+    fn drop(&mut self) {
+        self.add_nested(ReentrySite::Drop);
+    }
+}
+
+#[test]
+fn registering_workers_receive_handles_added_by_completion_callbacks() {
+    let registry = registry();
+    let handle = ReentrantHandle::new(&registry, ReentrySite::Completion);
+    registry.add_handle(handle.clone());
+    registry.register();
+
+    request(&registry, 1);
+    request(&registry, 1);
+
+    assert_eq!(registry.upstream_handle_count(), 2);
+    assert_eq!(handle.handle.requested.load(Ordering::Relaxed), 1);
+    assert_eq!(handle.nested.requested.load(Ordering::Relaxed), 1);
+}
+
+#[test]
+fn workers_receive_handles_added_by_fast_dispatch_callbacks() {
+    let registry = registry();
+    registry.register();
+    let handle = ReentrantHandle::new(&registry, ReentrySite::FastDispatch);
+    registry.add_handle(handle.clone());
+
+    request(&registry, 1);
+    request(&registry, 1);
+
+    assert_eq!(registry.upstream_handle_count(), 2);
+    assert_eq!(handle.handle.requested.load(Ordering::Relaxed), 1);
+    assert_eq!(handle.nested.requested.load(Ordering::Relaxed), 1);
+}
+
+#[test]
+fn registering_workers_receive_handles_added_by_removed_handle_drop() {
+    let registry = registry();
+    let handle = ReentrantHandle::new(&registry, ReentrySite::Drop);
+    let nested = handle.nested.clone();
+    registry.add_handle(handle.clone());
+    handle.handle.complete.store(true, Ordering::Relaxed);
+    registry.remove_handle();
+    drop(handle);
+
+    registry.register();
+    request(&registry, 1);
+
+    assert_eq!(registry.upstream_handle_count(), 1);
+    assert_eq!(nested.requested.load(Ordering::Relaxed), 1);
+}
+
+#[test]
+fn a_worker_is_seeded_once_when_its_dispatch_callback_registers_again() {
+    let registry = registry();
+    let handle = ReentrantHandle::new(&registry, ReentrySite::Register);
+    registry.add_handle(handle.clone());
+
+    registry.register();
+    request(&registry, 1);
+
+    assert!(handle.reentered.load(Ordering::Relaxed));
+    assert_eq!(registry.thread_count(), 1);
+    assert_eq!(handle.fast_calls.load(Ordering::Relaxed), 1);
+    assert_eq!(handle.handle.requested.load(Ordering::Relaxed), 1);
+}

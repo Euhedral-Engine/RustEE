@@ -31,6 +31,14 @@
   supplies one receipt per entry, and moves the remaining share into the
   roster. Native TLS and lock entry still need to deliver the constructor's
   witness to registration and establish the roster invariant across callers.
+- Native registry callbacks prepare entries and sample completion outside the
+  lifecycle lock. Queue IDs identify prepared fan-out entries. Retained
+  registration objects identify seeds even when the same handle was added
+  more than once. The roster publishes only to its current members, in roster
+  order. Registration remains pending until its current seed list is ready.
+  Compaction excludes overlapping scans, removes only the completed entries
+  in its captured prefix, and releases their ownership outside the lock. The
+  stored witness proof starts at the prepared publication boundary.
 - A wake call publishes one SC increment to its registry epoch. A drain
   iteration claims the slot, installs the exact snapshot removed from its
   mailbox, and evaluates the wake decision against the first epoch observation.
