@@ -177,6 +177,26 @@ const PROOF_MOUNTS: &[ProofMount] = &[
         module: "#[cfg(verus_keep_ghost)]\n#[path = \"../../../tests/unit/ingest/queue/admission.rs\"]\nmod admission;",
     },
     ProofMount {
+        host: "euhedral-core/src/utils/flow_context/mod.rs",
+        client: "euhedral-core/src/utils/flow_context/verus/permissions.rs",
+        module: "#[cfg(verus_keep_ghost)]\n#[path = \"verus/permissions.rs\"]\nmod permissions;",
+    },
+    ProofMount {
+        host: "euhedral-core/src/utils/flow_recorder/mod.rs",
+        client: "euhedral-core/src/utils/flow_recorder/verus/state.rs",
+        module: "#[cfg(verus_keep_ghost)]\n#[path = \"verus/state.rs\"]\nmod state;",
+    },
+    ProofMount {
+        host: "euhedral-core/src/utils/task_pool/gate.rs",
+        client: "euhedral-core/src/utils/task_pool/verus/ledger.rs",
+        module: "#[cfg(verus_keep_ghost)]\n#[path = \"verus/ledger.rs\"]\npub mod ledger;",
+    },
+    ProofMount {
+        host: "euhedral-core/src/utils/task_pool/protocol.rs",
+        client: "euhedral-core/src/utils/task_pool/verus/dispatch.rs",
+        module: "#[cfg(verus_keep_ghost)]\n#[path = \"verus/dispatch.rs\"]\npub mod dispatch;",
+    },
+    ProofMount {
         host: "euhedral-data-structures/src/queues/core.rs",
         client: "euhedral-data-structures/tests/unit/queues/core/pending.rs",
         module: "#[cfg(verus_keep_ghost)]\n#[path = \"../../tests/unit/queues/core/pending.rs\"]\nmod pending;",

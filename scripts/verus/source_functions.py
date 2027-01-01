@@ -36,7 +36,7 @@ class Definition:
         return self.module + "::" + self.parent if self.parent else self.module
 
 
-DERIVED = {"Clone": "clone", "Debug": "fmt", "PartialEq": "eq", "Eq": "assert_fields_are_eq"}
+DERIVED = {"Clone": "clone", "Debug": "fmt", "Default": "default", "PartialEq": "eq", "Eq": "assert_fields_are_eq"}
 
 
 ITEM_STARTS = frozenset(
@@ -99,8 +99,13 @@ def inactive_end(tokens, ends, at, stop):
     return stop
 
 
+def executable_constant(tokens, at):
+    return (at > 0 and tokens[at] == "const" and tokens[at - 1] == "exec"
+            and tokens[at + 2 : at + 3] == [":"])
+
+
 def function_sites(tokens, ends):
-    """Locate named fn tokens and references to local function templates before walking any groups."""
+    """Locate functions, executable constants and references to local function templates."""
     templates = {
         tokens[i + 2].removeprefix("r#")
         for i, token in enumerate(tokens)
@@ -109,8 +114,11 @@ def function_sites(tokens, ends):
     return [
         i
         for i, token in enumerate(tokens)
-        if (token == "fn" or (token.removeprefix("r#") in templates and (not i or tokens[i - 1] != "fn")))
-        and tokens[i + 1 : i + 2] != ["("]
+        if (
+            token == "fn"
+            or executable_constant(tokens, i)
+            or (token.removeprefix("r#") in templates and (not i or tokens[i - 1] != "fn"))
+        ) and tokens[i + 1 : i + 2] != ["("]
     ]
 
 
@@ -179,7 +187,7 @@ def template(tokens, ends, at):
 
 
 def source_functions(text, module, machines):
-    """Match spans at the fn token, also keeping the attribute for split verus_spec twins."""
+    """Match spans at fn or exec const, keeping the attribute for split verus_spec twins."""
     text = text.removeprefix("\ufeff")
     offsets = []
     tokens = list(source_tokens(text, offsets))
@@ -275,7 +283,7 @@ def source_functions(text, module, machines):
                     container = {"mod": "", "trait": child, "impl": "impl"}[token]
                     yield from scope(end + 1, ends[end], inner, container, arguments, templates)
                 at = ends.get(end, end) + 1
-            elif token == "fn" and tokens[at + 1] != "(":
+            elif (token == "fn" and tokens[at + 1] != "(") or executable_constant(tokens, at):
                 definition, end = function(at, stop, owner, parent, arguments, attributes, attribute)
                 pending.discard(at)
                 yield definition

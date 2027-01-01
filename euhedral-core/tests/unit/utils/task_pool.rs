@@ -28,7 +28,7 @@ fn claim_when_all_parked<'a>(
         if shared
             .workers
             .iter()
-            .all(|slot| slot.parked.load(Ordering::Acquire))
+            .all(|slot| slot.parked.load(Ordering::SeqCst))
             && let Some(guard) = shared.jobs_consumer.try_claim()
         {
             return guard;
@@ -100,6 +100,46 @@ fn a_panicking_task_does_not_stop_the_pool() {
     let (sender, receiver) = mpsc::channel();
     assert!(pool.execute(move || sender.send(()).unwrap()).is_ok());
     receiver.recv_timeout(HANG_GUARD).unwrap();
+}
+
+#[test]
+fn the_same_worker_runs_the_next_job_after_panic_payload_cleanup_panics() {
+    struct Payload(mpsc::Sender<thread::ThreadId>);
+    impl Drop for Payload {
+        fn drop(&mut self) {
+            self.0.send(thread::current().id()).unwrap();
+            panic!("payload cleanup failed");
+        }
+    }
+
+    let pool = TaskPool::new("pool-test", 1);
+    let (gate, queued) = mpsc::channel();
+    let (dropped, cleanup) = mpsc::channel();
+    let (ran, successor) = mpsc::channel();
+    assert!(
+        pool.execute(move || {
+            queued
+                .recv_timeout(HANG_GUARD)
+                .expect("successor was never queued");
+            panic::panic_any(Payload(dropped));
+        })
+        .is_ok()
+    );
+    assert!(
+        pool.execute(move || ran.send(thread::current().id()).unwrap())
+            .is_ok()
+    );
+    gate.send(()).unwrap();
+    drop(pool);
+    let worker = cleanup
+        .recv_timeout(HANG_GUARD)
+        .expect("panic payload was never dropped");
+    assert_eq!(
+        successor
+            .recv_timeout(HANG_GUARD)
+            .expect("the queued successor never ran"),
+        worker
+    );
 }
 
 #[test]
@@ -215,7 +255,7 @@ fn idle_pool_wakes_and_runs_new_job() {
         pool.shared
             .workers
             .iter()
-            .all(|slot| slot.parked.load(Ordering::Acquire))
+            .all(|slot| slot.parked.load(Ordering::SeqCst))
     });
 
     let (done_tx, done_rx) = mpsc::channel();
@@ -312,7 +352,7 @@ fn contended_consumer_claim_never_strands_submitted_tasks() {
             pool.shared
                 .workers
                 .iter()
-                .all(|slot| slot.parked.load(Ordering::Acquire))
+                .all(|slot| slot.parked.load(Ordering::SeqCst))
         },
     );
     assert!(
@@ -323,7 +363,7 @@ fn contended_consumer_claim_never_strands_submitted_tasks() {
     held.release_seq_cst();
     if pool.shared.needs_poll.load(Ordering::SeqCst)
         && let Some(guard) = pool.shared.jobs_consumer.try_claim()
-        && let PollOutcome::Task(t1) = poll_claimed(&pool.shared, guard)
+        && let PollOutcome::Task(t1) = pool.shared.poll_claimed(guard, notify)
     {
         t1();
     }
@@ -352,13 +392,13 @@ fn contended_consumer_claim_never_strands_submitted_tasks() {
             pool.shared
                 .workers
                 .iter()
-                .all(|slot| slot.parked.load(Ordering::Acquire))
+                .all(|slot| slot.parked.load(Ordering::SeqCst))
         },
     );
     assert!(first_rx.try_recv().is_err());
     assert!(second_rx.try_recv().is_err());
 
-    let PollOutcome::Task(first) = poll_claimed(&pool.shared, held) else {
+    let PollOutcome::Task(first) = pool.shared.poll_claimed(held, notify) else {
         panic!("first task must be polled");
     };
     assert_eq!(

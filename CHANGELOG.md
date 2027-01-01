@@ -145,6 +145,16 @@ Compact index of RustEE changes, newest first. Scan [Breaking Changes](#breaking
 | 2026-10-26 | graph | Add Windows IoRing/IOCP engine, open_path, AsyncIoOptions, and rename default feature to async-io | Update Cargo feature references from `io-uring` to `async-io` -- [Details](docs/changelog/2026-10.md#asyncio-on-windows-2026-10-26) |
 | 2026-10-23 | core | Rename ControlPlaneCache::drain and drain_while to greedy and greedy_while | Rename `cache.drain(..)` / `cache.drain_while(..)` to `cache.greedy(..)` / `cache.greedy_while(..)` -- [Details](docs/changelog/2026-10.md#greedy-not-drain-for-holding-a-partition-while-its-frames-run-2026-10-23) |
 
+## 2027-01
+
+| Date | Crates | Label | Upgrade Impact | Summary | Details |
+|---|---|---|---|---|---|
+| 2027-01-01 | core | `tests` | None | Verify core utilities | [Details](docs/changelog/2027-01.md#verify-core-utilities-euhedral-core-2027-01-01) |
+| 2027-01-01 | core | `fix` | Behavior | Clear stale flow measurements on restart | [Details](docs/changelog/2027-01.md#clear-stale-flow-measurements-on-restart-euhedral-core-2027-01-01) |
+| 2027-01-01 | core | `fix` | Behavior | Keep task pool workers alive after a panic during cleanup | [Details](docs/changelog/2027-01.md#keep-task-pool-workers-alive-after-a-panic-during-cleanup-euhedral-core-2027-01-01) |
+| 2027-01-01 | data-structures | `api` | Additive | Verify shared claim handoffs | [Details](docs/changelog/2027-01.md#verify-shared-claim-handoffs-euhedral-data-structures-2027-01-01) |
+| 2027-01-01 | core | `tests` | None | Retire redundant ingest tests | [Details](docs/changelog/2027-01.md#retire-redundant-ingest-tests-euhedral-core-2027-01-01) |
+
 ## 2026-12
 
 | Date | Crates | Label | Upgrade Impact | Summary | Details |

@@ -540,7 +540,7 @@ impl FiredFlag {
         let ghost claim_view = slot.claim_view();
         let ghost owner = ReleaseOwner::registration(site.site.element());
         let (unlock, fence, _fencing, Tracked(mut view), message, Tracked(recorded), _) =
-            slot.release_seq_cst_with_view(local, Tracked(initial_view), Ghost(owner), Tracked(Some(site)), visit, Tracked(&mut *cursor));
+            slot.release_seq_cst_with_view(local, Tracked(initial_view), Ghost((owner, false)), Tracked(Some(site)), visit, Tracked(&mut *cursor));
         let ghost released_at = view@;
         proof {
             if self.timestamp(claim_view).is_some() {

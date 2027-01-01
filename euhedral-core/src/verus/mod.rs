@@ -10,18 +10,26 @@ use runnable_task::run as invoke;
 mod access;
 #[path = "../ingest/pipeline_runner/admission.rs"]
 mod admission;
+#[path = "../utils/average_flow.rs"]
+mod average_flow;
 #[path = "../ingest/array/batch.rs"]
 mod batch;
 #[path = "../frames/benchmark/routing.rs"]
 mod benchmark_routing;
 #[path = "../frames/base/box_owner.rs"]
 mod box_owner;
+#[path = "../utils/calibration/run.rs"]
+mod calibration;
+#[path = "../utils/verus/calibration.rs"]
+mod calibration_std;
 #[path = "../frames/callback/result.rs"]
 mod callback_result;
 #[path = "../ingest/pipeline_runner/cancellation.rs"]
 mod cancellation;
 #[path = "../ingest/cell.rs"]
 mod cell;
+#[path = "../utils/verus/clock.rs"]
+mod clock;
 #[path = "../ingest/queue/verus/mod.rs"]
 mod contracts;
 #[path = "../ingest/queue/demand.rs"]
@@ -32,6 +40,10 @@ mod dispatch;
 pub(crate) mod downstream_publication;
 #[path = "../generics/drain_count/state.rs"]
 pub(crate) mod drain_state;
+#[path = "../utils/flow_context/mod.rs"]
+mod flow_context;
+#[path = "../utils/flow_recorder/mod.rs"]
+mod flow_recorder;
 #[path = "../frames/base/batch.rs"]
 mod frame_batch;
 #[path = "../frames/verus/defaults.rs"]
@@ -68,10 +80,18 @@ mod ingest_dead_letter;
 mod ingest_queue;
 #[path = "../ingest/verus/single_use.rs"]
 mod ingest_single_use;
+#[path = "../utils/interval.rs"]
+mod interval;
 #[path = "../generics/key_slot/home.rs"]
 pub(crate) mod key_home;
 #[path = "../generics/key_slot/pacing.rs"]
 pub(crate) mod key_pacing;
+#[path = "../utils/local_cell.rs"]
+mod local_cell;
+#[path = "../utils/math.rs"]
+mod math;
+#[path = "../utils/verus/measurement.rs"]
+mod measurement;
 #[path = "../frames/once/continuation.rs"]
 mod once_continuation;
 #[path = "../ingest/pipeline_runner/outcome.rs"]
@@ -86,19 +106,46 @@ mod pipeline_report;
 pub(crate) mod pipeline_routing;
 #[path = "../frames/pipeline/transition.rs"]
 mod pipeline_transition;
+#[path = "../utils/random/splitmix.rs"]
+mod random;
+#[path = "../utils/verus/random.rs"]
+mod random_stream;
 #[path = "../frames/runnable/task.rs"]
 mod runnable_task;
+#[path = "../utils/verus/spin_wait.rs"]
+mod scheduling;
 #[path = "../ingest/queue/signal.rs"]
 mod signal;
 #[path = "../ingest/single_use/slot.rs"]
 mod slot;
 #[path = "../generics/source_cell/claim.rs"]
 pub(crate) mod source_claim;
+#[path = "../utils/spin_wait.rs"]
+mod spin_wait;
 #[path = "../frames/step/terminal.rs"]
 mod step_terminal;
 #[path = "../frames/step/transfer.rs"]
 mod step_transfer;
+#[path = "../utils/stop_watch.rs"]
+mod stop_watch;
 #[path = "../ingest/pipeline_runner/submission.rs"]
 mod submission;
+#[path = "../utils/task_pool/protocol.rs"]
+mod task_pool;
 #[path = "../ingest/queue/transfer.rs"]
 mod transfer;
+
+#[cfg(verus_keep_ghost)]
+const _: fn() = || {
+    use euhedral_weak_memory::thread_view::Objective;
+
+    trait AmbiguousIfObjective<Marker> {
+        fn check() {}
+    }
+
+    impl<T> AmbiguousIfObjective<()> for T {}
+    impl<T: Objective> AmbiguousIfObjective<u8> for T {}
+
+    let _ = <crate::verus::task_pool::dispatch::Poll<u64> as AmbiguousIfObjective<_>>::check;
+    let _ = <crate::verus::task_pool::dispatch::Step<u64> as AmbiguousIfObjective<_>>::check;
+};

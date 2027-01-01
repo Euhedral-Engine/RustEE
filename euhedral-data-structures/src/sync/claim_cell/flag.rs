@@ -55,6 +55,8 @@ type PayloadState<T> = Option<(nat, Option<(Ghost<T>, ThreadView)>)>;
 pub type ClaimCursor<T> = GhostVar<PayloadState<T>>;
 #[allow(dead_code, reason = "the payload authority is erased in native builds")]
 pub(super) type PayloadAuthority<T> = GhostVarAuth<PayloadState<T>>;
+pub type ViewPredicate<T> = spec_fn(T, ThreadView) -> bool;
+pub(super) type PayloadPolicy<T> = (spec_fn(T) -> bool, ViewPredicate<T>);
 pub(super) type AccessPolicy<T> = (spec_fn(T) -> Option<nat>, bool);
 type Access<T> = (ViewSeen, ClaimCursor<T>);
 
@@ -304,9 +306,9 @@ impl<T> ClaimFlag<T> {
         );
         self.timestamp_monotone(local@, base@);
         let tracked inv = FlagInvariant::<T>::new(
-            (self.loc(), self.proof_instance(), payload_id@, |_: T| true, None,
+            (self.loc(), self.proof_instance(), payload_id@, (|_: T| true, |_: T, _: ThreadView| true), None,
                 |p: T, owner: Option<ReleaseOwner>| owner.is_none() ==> p == value,
-                None, |_: T| None, authority.id(), (base@, current.value().0)),
+                None, |_: T| None, authority.id(), (base@, current.value().0, base@)),
             (point, (current, ((Some(stored), None), (None, (authority, None))))), namespace@,
         );
         *self.inv.borrow_mut() = Some(inv);
@@ -368,7 +370,19 @@ impl<T> ClaimFlag<T> {
     }
 
     pub closed spec fn valid(&self, value: T) -> bool {
-        (self.inv@.unwrap().constant().3)(value)
+        (self.inv@.unwrap().constant().3.0)(value)
+    }
+
+    pub closed spec fn publication_view(&self, token: ClaimToken) -> ThreadView {
+        if self.local_edit() + 1 == token.value().0 {
+            self.inv@.unwrap().constant().9.2
+        } else {
+            token.value().2.unwrap().publication_view
+        }
+    }
+
+    pub closed spec fn valid_at(&self, value: T, view: ThreadView) -> bool {
+        (self.inv@.unwrap().constant().3.1)(value, view)
     }
 
     pub closed spec fn payload(&self) -> CellId {
@@ -529,12 +543,14 @@ impl<T> ClaimFlag<T> {
             message.element().stamp < held.value().0,
         ensures
             held.value().1.contains(message.element().view),
+            held.value().0 == message.element().stamp + 1 ==> held.value().2 == Some(message.element()),
         opens_invariants [self.namespace()]
     {
         broadcast use group_view_history;
         open_atomic_invariant_in_proof!(credit => self.inv.borrow().tracked_borrow().inner() => state => {
             let tracked (points_to, (current, payload)) = state;
             self.instance.borrow().guard_is_current(held.value(), &current, held);
+            self.instance.borrow().immediate_predecessor(held.value(), message.element(), message, held);
             self.instance.borrow().release_is_in_history(message.element(), &current, message);
             let history = points_to.hist();
             assert(history.get(message.element().stamp) == Some((false, message.element().view)));
@@ -561,34 +577,37 @@ impl<T> ClaimFlag<T> {
 
     #[inline]
     pub(super) const fn new_unshared(
-        Tracked(payload): Tracked<PayloadPointsTo<T>>,
+        Tracked(birth): Tracked<(PayloadPointsTo<T>, ViewSeen)>,
         Ghost(namespace): Ghost<int>,
-        Ghost(predicate): Ghost<spec_fn(T) -> bool>,
+        Ghost(predicate): Ghost<PayloadPolicy<T>>,
         Ghost(registry): Ghost<Option<InstanceId>>,
         Ghost(release): Ghost<spec_fn(T, Option<ReleaseOwner>) -> bool>,
         Tracked(occupancy): Tracked<Option<SlotToken>>,
         Ghost(access): Ghost<AccessPolicy<T>>,
     ) -> ((flag, unshared): (Self, Tracked<UnsharedMode>))
-        requires predicate(*payload.value()), release(*payload.value(), None),
+        requires (predicate.0)(*birth.0.value()), (predicate.1)(*birth.0.value(), birth.1@),
+            release(*birth.0.value(), None),
             occupancy.is_some() ==> occupancy.unwrap().holds_slot(occupancy.unwrap().instance_id())
-                && occupancy.unwrap().value() == (access.0)(*payload.value()),
+                && occupancy.unwrap().value() == (access.0)(*birth.0.value()),
         ensures
             flag.base_wf(),
             !flag.is_shared(),
             unshared@.instance_id() == flag.proof_instance(),
             flag.namespace() == namespace,
-            flag.payload() == payload.id(),
-            access.1 ==> flag.initial(*payload.value()),
+            flag.payload() == birth.0.id(),
+            access.1 ==> flag.initial(*birth.0.value()),
             !access.1 ==> flag.shared_access(),
             flag.registry() == registry,
             flag.occupant_owner() == if occupancy.is_some() { Some(occupancy.unwrap().instance_id()) } else { None },
             forall|value: T| #[trigger] flag.payload_identity(value) == (access.0)(value),
             forall|value: T, owner: Option<ReleaseOwner>| #[trigger] flag.valid_release(value, owner) == release(value, owner),
-            forall|value: T| #[trigger] flag.valid(value) == predicate(value),
+            forall|value: T| #[trigger] flag.valid(value) == (predicate.0)(value),
+            forall|value: T, v: ThreadView| #[trigger] flag.valid_at(value, v) == (predicate.1)(value, v),
     {
+        let tracked (payload, initial_view) = birth;
         let ghost payload_id = payload.id();
         let ghost initial_value = *payload.value();
-        let tracked (frozen, initialized_at) = ViewAt::new(payload);
+        let tracked (frozen, initialized_at) = ViewAt::new_incl(payload, initial_view);
         let (atomic, Tracked(points_to), Tracked(view), Ghost(initial)) =
             PAtomicWeakBool::new_incl(false, Tracked(initialized_at));
         proof {
@@ -615,7 +634,7 @@ impl<T> ClaimFlag<T> {
         }
         let tracked inv = FlagInvariant::<T>::new(
             (atomic.loc(), instance.id(), payload_id, predicate, registry, release,
-                if occupancy.is_some() { Some(occupancy.unwrap().instance_id()) } else { None }, access.0, authority.id(), (base@, initial)),
+                if occupancy.is_some() { Some(occupancy.unwrap().instance_id()) } else { None }, access.0, authority.id(), (base@, initial, initial_view@)),
             (points_to, (current, ((Some(frozen), None), (occupancy, (authority, None))))), namespace,
         );
         (
@@ -643,6 +662,7 @@ impl<T> ClaimFlag<T> {
             forall|value: T| #[trigger] flag.payload_identity(value) == self.payload_identity(value),
             forall|value: T, owner: Option<ReleaseOwner>| #[trigger] flag.valid_release(value, owner) == self.valid_release(value, owner),
             forall|value: T| #[trigger] flag.valid(value) == self.valid(value),
+            forall|value: T, v: ThreadView| #[trigger] flag.valid_at(value, v) == self.valid_at(value, v),
             forall|token: ClaimToken| #[trigger] flag.owns(token) == self.owns(token),
             forall|v: ThreadView| #[trigger] flag.timestamp(v) == self.timestamp(v),
         opens_invariants none
@@ -686,31 +706,33 @@ impl<T> ClaimFlag<T> {
 
     #[inline]
     pub(super) const fn new(
-        Tracked(payload): Tracked<PayloadPointsTo<T>>,
+        Tracked(birth): Tracked<(PayloadPointsTo<T>, ViewSeen)>,
         Ghost(namespace): Ghost<int>,
-        Ghost(predicate): Ghost<spec_fn(T) -> bool>,
+        Ghost(predicate): Ghost<PayloadPolicy<T>>,
         Ghost(registry): Ghost<Option<InstanceId>>,
         Ghost(release): Ghost<spec_fn(T, Option<ReleaseOwner>) -> bool>,
         Tracked(occupancy): Tracked<Option<SlotToken>>,
         Ghost(access): Ghost<AccessPolicy<T>>,
     ) -> (flag: Self)
-        requires predicate(*payload.value()), release(*payload.value(), None),
+        requires (predicate.0)(*birth.0.value()), (predicate.1)(*birth.0.value(), birth.1@),
+            release(*birth.0.value(), None),
             occupancy.is_some() ==> occupancy.unwrap().holds_slot(occupancy.unwrap().instance_id())
-                && occupancy.unwrap().value() == (access.0)(*payload.value()),
+                && occupancy.unwrap().value() == (access.0)(*birth.0.value()),
         ensures
             flag.wf(),
             flag.namespace() == namespace,
-            flag.payload() == payload.id(),
-            access.1 ==> flag.initial(*payload.value()),
+            flag.payload() == birth.0.id(),
+            access.1 ==> flag.initial(*birth.0.value()),
             !access.1 ==> flag.shared_access(),
             flag.registry() == registry,
             flag.occupant_owner() == if occupancy.is_some() { Some(occupancy.unwrap().instance_id()) } else { None },
             forall|value: T| #[trigger] flag.payload_identity(value) == (access.0)(value),
             forall|value: T, owner: Option<ReleaseOwner>| #[trigger] flag.valid_release(value, owner) == release(value, owner),
-            forall|value: T| #[trigger] flag.valid(value) == predicate(value),
+            forall|value: T| #[trigger] flag.valid(value) == (predicate.0)(value),
+            forall|value: T, v: ThreadView| #[trigger] flag.valid_at(value, v) == (predicate.1)(value, v),
     {
         let (flag, unshared) = Self::new_unshared(
-            Tracked(payload), Ghost(namespace), Ghost(predicate), Ghost(registry), Ghost(release),
+            Tracked(birth), Ghost(namespace), Ghost(predicate), Ghost(registry), Ghost(release),
             Tracked(occupancy), Ghost(access),
         );
         flag.share(unshared)
@@ -885,6 +907,20 @@ impl<T> ClaimFlag<T> {
                 &&& self.owns(token@.unwrap().0)
                 &&& token@.unwrap().1.id() == self.payload()
                 &&& self.valid(*token@.unwrap().1.value())
+                &&& {
+                    let claim = token@.unwrap().0.value();
+                    &&& self.local_edit() < claim.0
+                    &&& self.local_edit() + 1 < claim.0 ==> {
+                        &&& claim.2.is_some()
+                        &&& claim.2.unwrap().stamp + 1 == claim.0
+                        &&& final(view)@.contains(claim.2.unwrap().view)
+                    }
+                    &&& self.local_edit() + 1 == claim.0 || claim.2.unwrap().published ==> {
+                        let v = self.publication_view(token@.unwrap().0);
+                        &&& final(view)@.contains(v)
+                        &&& self.valid_at(*token@.unwrap().1.value(), v)
+                    }
+                }
                 &&& occupancy@.is_some() == self.occupant_owner().is_some()
                 &&& occupancy@.is_some() ==> {
                     &&& occupancy@.unwrap().holds_slot(self.occupant_owner().unwrap())
@@ -956,12 +992,19 @@ impl<T> ClaimFlag<T> {
                         let current_state = (current.value().0, current.value().1);
                         successful_claim(before, current_state, update.load_timestamp, update.store_message_view);
                         append_message(before, current_state, update.load_timestamp + 1, true, update.store_message_view);
+                        let ghost source = current.value();
                         let tracked held = self.instance.borrow().claim(
                             update.load_timestamp, update.store_message_view, &mut current,
                             self.shared.borrow().tracked_borrow(),
                         );
                         let tracked frozen = payload.tracked_take();
                         let tracked acquired = frozen.into_inner(*view);
+                        if source.0 == self.local_edit() || source.4.unwrap().published {
+                            let v = self.publication_view(held);
+                            assert(frozen.thread_view().contains(v));
+                            assert(self.valid_at(*acquired.value(), v));
+                            ThreadView::contains_trans(view@, frozen.thread_view(), v);
+                        }
                         token = Some((held, acquired));
                         published = None;
                         last_site = None;
@@ -1006,7 +1049,7 @@ impl<T> ClaimFlag<T> {
         order: &mut LocalOrder,
         Tracked(view): Tracked<&mut ViewSeen>,
         Tracked(custody): Tracked<(ClaimToken, PayloadPointsTo<T>)>,
-        Tracked(target): Tracked<(Ghost<ReleaseOwner>, Option<ReleaseSite>)>,
+        Tracked(target): Tracked<(Ghost<ReleaseOwner>, Option<ReleaseSite>, Ghost<bool>)>,
         Tracked(occupancy): Tracked<&mut Visit>,
         Tracked(cursor): Tracked<&mut Option<ClaimCursor<T>>>,
     ) -> ((unlock, thread, message, recorded, released): FlagRelease<T>)
@@ -1015,6 +1058,7 @@ impl<T> ClaimFlag<T> {
             self.owns(custody.0), self.returning(*old(cursor), custody.0.value().0),
             custody.1.id() == self.payload(),
             self.valid(*custody.1.value()),
+            target.2@ ==> self.valid_at(*custody.1.value(), old(view)@),
             self.valid_release(*custody.1.value(), Some(target.0@)),
             self.valid_site(target.0@, target.1),
             old(occupancy)@.is_some() == self.occupant_owner().is_some(),
@@ -1045,7 +1089,9 @@ impl<T> ClaimFlag<T> {
                 &&& Some(recorded@.unwrap().instance_id()) == self.registry()
                 &&& recorded@.unwrap().element() == (target.0@.operation, Some(message@.element()))
             },
-            message@.element().acquired == custody.0.value(),
+            message@.element().acquired == (custody.0.value().0, custody.0.value().1),
+            message@.element().published == target.2@,
+            message@.element().publication_view == old(view)@,
             message@.element().view == final(view)@,
             match unlock@.kind() {
                 EventKind::Write { location, timestamp, seq_cst } =>
@@ -1065,7 +1111,7 @@ impl<T> ClaimFlag<T> {
         no_unwind
     {
         broadcast use group_view_history;
-        let tracked (Ghost(owner), site) = target;
+        let tracked (Ghost(owner), site, Ghost(publish)) = target;
         let tracked (held, payload) = custody;
         let tracked (publication, released) = ValueAuthority::<T>::new(Ghost(*payload.value()));
         let tracked (frozen, publish_at) = ViewAt::new_incl(payload, *view);
@@ -1092,9 +1138,11 @@ impl<T> ClaimFlag<T> {
                 released_claim(before, claim.0, store.timestamp, store.message_view);
                 append_message(before, (claim.0, true), store.timestamp, false, store.message_view);
                 let data = ReleaseData {
-                    stamp: store.timestamp, view: store.message_view, owner, acquired: claim, payload: publication.id(),
+                    stamp: store.timestamp, view: store.message_view, owner,
+                    acquired: (claim.0, claim.1), payload: publication.id(), published: publish,
+                    publication_view: old(view)@,
                 };
-                message = self.instance.borrow().release(data, &mut current, held);
+                message = self.instance.borrow().release(data, claim.2, &mut current, held);
                 self.instance@.atomic().get_timestamp_loc(points_to, view@);
                 recorded = if site.is_some() {
                     Some(site.tracked_unwrap().conclude(Some(data)))

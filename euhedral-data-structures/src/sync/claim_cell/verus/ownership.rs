@@ -58,6 +58,8 @@ pub ghost struct ReleaseData {
     pub owner: ReleaseOwner,
     pub acquired: (nat, ThreadView),
     pub payload: vstd::resource::Loc,
+    pub published: bool,
+    pub publication_view: ThreadView,
 }
 
 pub ghost struct ClaimSample {
@@ -113,7 +115,7 @@ tokenized_state_machine!(ClaimOwnership {
         pub released_messages: Set<ReleaseData>,
 
         #[sharding(option)]
-        pub guard: Option<(nat, ThreadView)>,
+        pub guard: Option<(nat, ThreadView, Option<ReleaseData>)>,
 
         #[sharding(persistent_set)]
         pub samples: Set<ClaimSample>,
@@ -158,7 +160,7 @@ tokenized_state_machine!(ClaimOwnership {
             require !pre.current.3.contains_timestamp(source + 1);
             require forall|t: nat| #[trigger] pre.current.3.contains_timestamp(t) ==> t <= source;
             update current = (source + 1, true, message, pre.current.3.insert(source + 1, true, message), None);
-            add guard += Some((source + 1, message));
+            add guard += Some((source + 1, message, pre.current.4));
         }
     }
 
@@ -170,7 +172,7 @@ tokenized_state_machine!(ClaimOwnership {
             require !pre.current.3.contains_timestamp(source + 1);
             require forall|t: nat| #[trigger] pre.current.3.contains_timestamp(t) ==> t <= source;
             update current = (source + 1, true, message, pre.current.3.insert(source + 1, true, message), None);
-            add guard += Some((source + 1, message));
+            add guard += Some((source + 1, message, pre.current.4));
         }
     }
 
@@ -185,12 +187,12 @@ tokenized_state_machine!(ClaimOwnership {
     }
 
     transition! {
-        release(data: ReleaseData) {
+        release(data: ReleaseData, previous: Option<ReleaseData>) {
             require pre.current.0 == data.acquired.0 && pre.current.1 && pre.current.2 == data.acquired.1;
             require data.acquired.0 < data.stamp;
             require pre.current.3.get(data.acquired.0) == Some((true, data.acquired.1));
             require forall|t: nat| #[trigger] pre.current.3.contains_timestamp(t) ==> t <= data.acquired.0;
-            remove guard -= Some(data.acquired);
+            remove guard -= Some((data.acquired.0, data.acquired.1, previous));
             require !pre.current.3.contains_timestamp(data.stamp);
             update current = (
                 data.stamp, false, data.view, pre.current.3.insert(data.stamp, false, data.view), Some(data),
@@ -209,9 +211,17 @@ tokenized_state_machine!(ClaimOwnership {
     }
 
     property! {
-        guard_is_current(claim: (nat, ThreadView)) {
+        guard_is_current(claim: (nat, ThreadView, Option<ReleaseData>)) {
             have guard >= Some(claim);
             assert pre.current.0 == claim.0 && pre.current.1 && pre.current.2 == claim.1;
+        }
+    }
+
+    property! {
+        immediate_predecessor(claim: (nat, ThreadView, Option<ReleaseData>), released: ReleaseData) {
+            have guard >= Some(claim);
+            have released_messages >= set { released };
+            assert released.stamp + 1 == claim.0 ==> claim.2 == Some(released);
         }
     }
 
@@ -306,7 +316,14 @@ tokenized_state_machine!(ClaimOwnership {
 
     #[invariant]
     pub fn guard_matches_current(&self) -> bool {
-        self.guard == if self.current.1 { Some((self.current.0, self.current.2)) } else { None }
+        &&& self.guard.is_some() == self.current.1
+        &&& self.guard.is_some() ==> {
+            let claim = self.guard.unwrap();
+            &&& claim.0 == self.current.0 && claim.1 == self.current.2
+            &&& forall|released: ReleaseData| #[trigger] self.released_messages.contains(released)
+                && released.stamp + 1 == claim.0 ==> claim.2 == Some(released)
+        }
+        &&& !self.current.1 && self.current.4.is_none() ==> self.released_messages.is_empty()
     }
 
     #[inductive(start)]
@@ -321,7 +338,8 @@ tokenized_state_machine!(ClaimOwnership {
     fn claim_inductive(pre: Self, post: Self, source: nat, message: ThreadView) {
         broadcast use group_view_history;
         assert forall|old: ReleaseData| #[trigger] post.released_messages.contains(old)
-            implies release_still_in_history(post.current.3, old) by {
+            implies release_still_in_history(post.current.3, old)
+                && (old.stamp == source ==> pre.current.4 == Some(old)) by {
             assert(pre.current.3.get(old.stamp).is_some());
             assert(pre.current.3.contains_timestamp(old.stamp));
             retain_release(pre.current.3, old, source + 1, true, message);
@@ -337,7 +355,8 @@ tokenized_state_machine!(ClaimOwnership {
     fn claim_initial_inductive(pre: Self, post: Self, source: nat, message: ThreadView) {
         broadcast use group_view_history;
         assert forall|old: ReleaseData| #[trigger] post.released_messages.contains(old)
-            implies release_still_in_history(post.current.3, old) by {
+            implies release_still_in_history(post.current.3, old)
+                && (old.stamp == source ==> pre.current.4 == Some(old)) by {
             assert(pre.current.3.get(old.stamp).is_some());
             assert(pre.current.3.contains_timestamp(old.stamp));
             retain_release(pre.current.3, old, source + 1, true, message);
@@ -350,7 +369,7 @@ tokenized_state_machine!(ClaimOwnership {
     }
 
     #[inductive(release)]
-    fn release_inductive(pre: Self, post: Self, data: ReleaseData) {
+    fn release_inductive(pre: Self, post: Self, data: ReleaseData, previous: Option<ReleaseData>) {
         broadcast use group_view_history;
         assert forall|source: nat| #[trigger] post.failed_reads.contains(source)
             implies post.current.3.get_value(source) == Some(true) by {
@@ -398,16 +417,16 @@ objective_tokens!(ClaimOwnership { current, guard, failed_reads, released_messag
 pub struct FlagPredicate;
 
 impl<T> InvariantPredicate<
-    (CellId, InstanceId, CellId, spec_fn(T) -> bool, Option<InstanceId>, spec_fn(T, Option<ReleaseOwner>) -> bool, Option<InstanceId>, spec_fn(T) -> Option<nat>, vstd::resource::Loc, (ThreadView, nat)),
+    (CellId, InstanceId, CellId, super::flag::PayloadPolicy<T>, Option<InstanceId>, spec_fn(T, Option<ReleaseOwner>) -> bool, Option<InstanceId>, spec_fn(T) -> Option<nat>, vstd::resource::Loc, (ThreadView, nat, ThreadView)),
     (AtomicPointsTo<bool>, (ClaimOwnership::current, ((Option<ViewAt<PayloadPointsTo<T>>>, Option<RecordedSite>), (Option<SlotToken>, (super::flag::PayloadAuthority<T>, Option<super::flag::ValueAuthority<T>>))))),
 > for FlagPredicate {
     open spec fn inv(
-        key: (CellId, InstanceId, CellId, spec_fn(T) -> bool, Option<InstanceId>, spec_fn(T, Option<ReleaseOwner>) -> bool, Option<InstanceId>, spec_fn(T) -> Option<nat>, vstd::resource::Loc, (ThreadView, nat)),
+        key: (CellId, InstanceId, CellId, super::flag::PayloadPolicy<T>, Option<InstanceId>, spec_fn(T, Option<ReleaseOwner>) -> bool, Option<InstanceId>, spec_fn(T) -> Option<nat>, vstd::resource::Loc, (ThreadView, nat, ThreadView)),
         state: (AtomicPointsTo<bool>, (ClaimOwnership::current, ((Option<ViewAt<PayloadPointsTo<T>>>, Option<RecordedSite>), (Option<SlotToken>, (super::flag::PayloadAuthority<T>, Option<super::flag::ValueAuthority<T>>))))),
     ) -> bool {
         let (point, (current, ((stored, site), (occupancy, (authority, latest))))) = state;
         let entry = current.value();
-        let (exclusive_view, last_edit) = key.9;
+        let (exclusive_view, last_edit, initial_view) = key.9;
         &&& key.0 == point.loc()
         &&& authority.id() == key.8
         &&& last_edit <= entry.0
@@ -415,6 +434,8 @@ impl<T> InvariantPredicate<
         &&& latest.is_some() ==> {
             let published = latest.unwrap();
             &&& entry.4.is_some()
+            &&& entry.4.unwrap().stamp == entry.0
+            &&& entry.4.unwrap().view == entry.2
             &&& entry.4.unwrap().payload == published.id()
             &&& published@@ == *stored.unwrap().value().value()
         }
@@ -447,8 +468,14 @@ impl<T> InvariantPredicate<
         }
         &&& stored.is_some() == !entry.1
         &&& stored.is_some() ==> {
+            let value = *stored.unwrap().value().value();
             &&& stored.unwrap().value().id() == key.2
-            &&& (key.3)(*stored.unwrap().value().value())
+            &&& (key.3.0)(value)
+            &&& entry.0 == last_edit || entry.4.unwrap().published ==> {
+                let v = if entry.0 == last_edit { initial_view } else { entry.4.unwrap().publication_view };
+                &&& (key.3.1)(value, v)
+                &&& stored.unwrap().thread_view().contains(v)
+            }
             &&& (key.5)(
                 *stored.unwrap().value().value(),
                 if entry.4.is_some() { Some(entry.4.unwrap().owner) } else { None },
