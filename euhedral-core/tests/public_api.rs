@@ -66,7 +66,7 @@ use euhedral_core::metrics::registry::{Meter, MeterSource, MeterValue, MetricsRe
 use euhedral_core::metrics::{
     CacheMetrics, ExecutionMetrics, FRAMES_SUFFIX, MetricsConfig, ServiceTimeSink, time_execute,
 };
-use euhedral_core::utils::average_flow::AverageFlow;
+use euhedral_core::utils::average_flow::{ACQUIRE_CONTENTION_SCALE, AverageFlow, SampleOutOfRange};
 use euhedral_core::utils::flow_context::FlowContext;
 use euhedral_core::utils::flow_recorder::FlowRecorder;
 use euhedral_core::utils::random;
@@ -342,6 +342,14 @@ fn flow_control_router_edge_handles_and_claim_public_api() {
     assert!(!node.is_closed());
     node.close();
     assert!(node.is_closed());
+}
+
+#[test]
+fn a_rejected_sample_error_displays_the_sample_and_scale() {
+    let sample = ACQUIRE_CONTENTION_SCALE + 1;
+    let message = SampleOutOfRange(sample).to_string();
+    assert!(message.contains(&sample.to_string()));
+    assert!(message.contains(&ACQUIRE_CONTENTION_SCALE.to_string()));
 }
 
 #[test]
