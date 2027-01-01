@@ -46,8 +46,8 @@ fn no_placement(_frame: &mut FrameBox, _cpus: &CpuSet) -> bool {
 /// afterwards: no atomic, no lock.
 pub struct SetBeforeStart<T>(UnsafeCell<T>);
 
-// SAFETY: the value is written only through `set`, whose contract is that no other thread reads it during the call and
-// that every later reader has synchronised with the call; reads are shared references to a `Sync` value.
+// SAFETY: the value is written only through `set`, whose contract requires exclusive access during replacement and
+// synchronization with every later reader; reads are shared references to a `Sync` value.
 unsafe impl<T: Send + Sync> Sync for SetBeforeStart<T> {}
 
 impl<T> SetBeforeStart<T> {
@@ -59,7 +59,7 @@ impl<T> SetBeforeStart<T> {
     /// The value.
     #[inline]
     pub fn get(&self) -> &T {
-        // SAFETY: `set` is the only writer, and its caller guarantees nothing reads while it runs.
+        // SAFETY: `the caller of `set` excludes reads and outstanding shared references during replacement.
         unsafe { &*self.0.get() }
     }
 
@@ -67,10 +67,10 @@ impl<T> SetBeforeStart<T> {
     ///
     /// # Safety
     ///
-    /// No thread may be reading the cell during the call, and every thread that reads it afterwards must have
-    /// synchronised with the call.
+    /// The caller must have exclusive access to the cell value during replacement, with no outstanding shared
+    /// references. Every later reader must synchronize with the replacement.
     pub unsafe fn set(&self, value: T) {
-        // SAFETY: the caller's contract: no reader exists, so this is the only access.
+        // SAFETY: the caller has exclusive access to the value during replacement.
         unsafe { *self.0.get() = value };
     }
 }
@@ -95,9 +95,9 @@ impl Placement {
     ///
     /// # Safety
     ///
-    /// No thread may be reading the placement (routing a frame, or pulling through the vertex) during this call, and
-    /// every thread that reads it afterwards must have synchronised with the call: the vertex has no source yet, and a
-    /// source is ingested only by an operation that happens after this call.
+    /// The caller must have exclusive access to the policy during replacement, with no outstanding shared
+    /// references. Every later read must synchronize with the replacement. A vertex owner can ensure this by
+    /// setting the policy before ingesting any source.
     pub unsafe fn set_policy(
         &self,
         policy: impl Fn(&mut FrameBox, &CpuSet) -> bool + Send + Sync + 'static,

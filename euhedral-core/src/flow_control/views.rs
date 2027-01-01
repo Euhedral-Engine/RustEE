@@ -921,9 +921,9 @@ const HELD_INLINE: usize = 8;
 
 struct Held {
     /// Initialized in `0..used`; uninitialized in `used..HELD_INLINE`.
-    inline: [MaybeUninit<(usize, Value)>; HELD_INLINE],
+    inline: [MaybeUninit<(u64, Value)>; HELD_INLINE],
     used: usize,
-    spill: Vec<(usize, Value)>,
+    spill: Vec<(u64, Value)>,
 }
 
 impl Held {
@@ -937,11 +937,11 @@ impl Held {
     }
 
     #[inline]
-    fn find(&self, id: usize) -> Option<*const (dyn Any + Send + Sync)> {
+    fn find(&self, epoch: u64) -> Option<*const (dyn Any + Send + Sync)> {
         for slot in &self.inline[..self.used] {
             // SAFETY: `0..self.used` are initialized by `push` and dropped only in `Drop`.
             let (held, value) = unsafe { slot.assume_init_ref() };
-            if *held == id {
+            if *held == epoch {
                 return Some(Arc::as_ptr(value));
             }
         }
@@ -949,19 +949,19 @@ impl Held {
             return self
                 .spill
                 .iter()
-                .find(|(held, _)| *held == id)
+                .find(|(held, _)| *held == epoch)
                 .map(|(_, value)| Arc::as_ptr(value));
         }
         None
     }
 
     #[inline]
-    fn push(&mut self, id: usize, value: Value) {
+    fn push(&mut self, epoch: u64, value: Value) {
         if self.used < HELD_INLINE {
-            self.inline[self.used].write((id, value));
+            self.inline[self.used].write((epoch, value));
             self.used += 1;
         } else {
-            self.spill.push((id, value));
+            self.spill.push((epoch, value));
         }
     }
 }
@@ -988,7 +988,7 @@ pub struct View<'a> {
 }
 
 /// Values a read took under the lock; boxed so that the view holds one word for them.
-type ColdValues = Box<Vec<(usize, Value)>>;
+type ColdValues = Box<Vec<(u64, Value)>>;
 
 /// What a light read found for a cell.
 enum Found {
@@ -1033,13 +1033,13 @@ impl View<'_> {
         held: &RefCell<Held>,
         cell: &Cell<T>,
     ) -> Option<&T> {
-        let existing = held.borrow().find(cell.id);
+        let existing = held.borrow().find(cell.epoch);
         let pointer = match existing {
             Some(pointer) => pointer,
             None => match Self::upgrade(state, cell) {
                 Found::Value(value) => {
                     let pointer = Arc::as_ptr(&value);
-                    held.borrow_mut().push(cell.id, value);
+                    held.borrow_mut().push(cell.epoch, value);
                     pointer
                 }
                 Found::Cold => return self.cold_get(cell),
@@ -1062,13 +1062,13 @@ impl View<'_> {
         let mut cold = self.cold.take().unwrap_or_default();
         let existing = cold
             .iter()
-            .find(|(id, _)| *id == cell.id)
+            .find(|(epoch, _)| *epoch == cell.epoch)
             .map(|(_, value)| Arc::as_ptr(value));
         let pointer = match existing {
             Some(pointer) => Some(pointer),
             None => cell.views.value(cell.id, cell.epoch).map(|value| {
                 let pointer = Arc::as_ptr(&value);
-                cold.push((cell.id, value));
+                cold.push((cell.epoch, value));
                 pointer
             }),
         };
@@ -1086,7 +1086,8 @@ impl View<'_> {
         loop {
             let dead = match state.values.borrow().get(cell.id) {
                 Some(entry) if entry.epoch == cell.epoch => match &entry.slot {
-                    Slot::Empty | Slot::Full(_) => return Found::Nothing,
+                    Slot::Empty => return Found::Nothing,
+                    Slot::Full(value) => return Found::Value(value.clone()),
                     Slot::Light(weak) => match weak.upgrade() {
                         Some(value) => return Found::Value(value),
                         None => weak.clone(),
@@ -1105,6 +1106,11 @@ impl View<'_> {
                     slot: Slot::Light(now),
                     ..
                 }) if epoch == cell.epoch && !Weak::ptr_eq(&now, &dead) => {}
+                Some(Entry {
+                    epoch,
+                    slot: Slot::Full(value),
+                    ..
+                }) if epoch == cell.epoch => return Found::Value(value),
                 _ if state.evicted.load(Ordering::Acquire) => {
                     // The writer dropped this reader and skipped the offer that replaced the value.
                     return Found::Cold;
