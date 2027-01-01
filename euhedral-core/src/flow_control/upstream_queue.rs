@@ -1,12 +1,10 @@
 pub use super::claim::{Claim, ClaimKey};
 use super::identity::IdentityAllocator;
 use super::upstream_handoff::{
-    AcquiredEntry, Dequeued, QueueEntry, UpstreamHandoff, dispatch_selected, flush_dequeued,
-    return_acquired, select_for_service,
+    AcquiredEntry, Dequeued, Observation, QueueEntry, ServiceCustody, ServiceHooks,
+    UpstreamHandoff, flush_dequeued,
 };
-use super::upstream_schedule::{
-    ServiceCycle, pull_bucket, pull_outcome, reclassified_count, run_service,
-};
+use super::upstream_schedule::{ServiceCycle, pull_bucket, pull_outcome, run_service};
 use super::vertex::UpstreamInterceptor;
 use crate::frames::FrameBox;
 use crate::utils::{ACQUIRE_CONTENTION_SCALE, AverageFlow, FlowContext};
@@ -265,10 +263,7 @@ pub enum PullBucketDivisionMode {
 /// by another worker, as a fixed-point EWMA scaled by [`ACQUIRE_CONTENTION_SCALE`].
 pub struct UpstreamQueue {
     cpu: Option<usize>,
-    handles: UpstreamHandoff<FastHandle>,
-    shuffle: Vec<ServicedEntry>,
-    shuffle_window: usize,
-    seed: u64,
+    custody: ServiceCustody<FastHandle>,
     /// A handle whose last pull stopped at a frame that has to be routed, or found nothing. It is
     /// kept out of the queue and serviced first by the next request. A stopped frame then does not
     /// wait behind every other handle. And a pull and the request after it, each of which services
@@ -282,16 +277,8 @@ pub struct UpstreamQueue {
     /// pull, to the back of the queue), so the request goes to the queue's front as in Java. What
     /// still differs is only when the entry rejoins the queue (Java's never left), which changes the
     /// order handles return in, not which handles are serviced.
-    pending_request: Option<ServicedEntry>,
-    /// Whether `pending_request` stopped a pull at a frame, rather than finding nothing. A handle
-    /// that found nothing gives way to one that stopped, and goes back to the queue when a pull
-    /// comes before the request, so that pulls reach it again. Meaningful only while
-    /// `pending_request` is set.
-    pending_stopped: bool,
-
     upstream_count: Arc<PaddedAtomicLong>,
     cached_up_count: u64,
-    nonproductive_count: u64,
     pull_bucket_target: NonZeroU64,
     pull_bucket_division_mode: PullBucketDivisionMode,
 
@@ -327,15 +314,17 @@ impl UpstreamQueue {
         let shuffle_window = shuffle_window.max(1);
         Self {
             cpu,
-            handles,
-            shuffle: Vec::with_capacity(shuffle_window),
-            shuffle_window,
-            seed: crate::utils::random::next_u64(),
-            pending_request: None,
-            pending_stopped: false,
+            custody: ServiceCustody {
+                handles,
+                shuffle: Vec::with_capacity(shuffle_window),
+                shuffle_window,
+                seed: crate::utils::random::next_u64(),
+                pending: None,
+                pending_stopped: false,
+                nonproductive_count: 0,
+            },
             upstream_count,
             cached_up_count: 0,
-            nonproductive_count: 0,
             pull_bucket_target: Self::DEFAULT_PULL_BUCKET_TARGET,
             pull_bucket_division_mode: PullBucketDivisionMode::Floor,
             acquire_contention: AverageFlow::new(),
@@ -496,11 +485,11 @@ impl UpstreamQueue {
     pub fn reset_for_next_trial(&mut self) {
         self.reset_acquire_contention();
         let mut live = Vec::new();
-        live.append(&mut self.shuffle);
-        live.extend(self.pending_request.take());
-        self.pending_stopped = false;
-        for _ in 0..self.handles.size_long() {
-            live.extend(self.handles.poll());
+        live.append(&mut self.custody.shuffle);
+        live.extend(self.custody.pending.take());
+        self.custody.pending_stopped = false;
+        for _ in 0..self.custody.handles.size_long() {
+            live.extend(self.custody.handles.poll());
         }
         live.retain(|entry| !entry.handle().is_complete());
         live.sort_by_key(|entry| entry.handle().sequence());
@@ -509,7 +498,7 @@ impl UpstreamQueue {
             self.offer(entry);
         }
         self.true_upstream_count();
-        self.nonproductive_count = 0;
+        self.custody.nonproductive_count = 0;
     }
 
     /// Turns acquisition diagnostics on or off, clearing the contention history either way.
@@ -531,7 +520,7 @@ impl UpstreamQueue {
         self.remove_completed_handles();
         self.cached_up_count.min(
             self.retained_handle_count()
-                .saturating_sub(self.nonproductive_count),
+                .saturating_sub(self.custody.nonproductive_count),
         )
     }
 
@@ -598,8 +587,8 @@ impl UpstreamQueue {
         }
 
         if pull.is_some()
-            && !self.pending_stopped
-            && let Some(entry) = self.pending_request.take()
+            && !self.custody.pending_stopped
+            && let Some(entry) = self.custody.pending.take()
         {
             if entry.handle().is_complete() {
                 self.observe_removal(&entry);
@@ -637,34 +626,16 @@ impl UpstreamQueue {
         C: FnMut(FrameBox),
         S: FnMut(&FrameBox) -> bool,
     {
-        let selection = select_for_service(
-            &mut self.handles,
-            &mut self.pending_request,
-            &mut self.shuffle,
-            &mut self.seed,
-            self.shuffle_window,
-            pull.is_some(),
-            hasher_api::mix,
-            FastHandle::is_complete,
-            FastHandle::try_acquire,
-        );
-        let (_, outcome) = dispatch_selected(
-            self,
-            selection,
-            |queue, entry| {
-                queue.observe_removal(&entry);
-                queue
-            },
-            |queue, acquired, request| {
-                let pulled = Acquired::new(queue, acquired).service(pull.as_mut(), request);
-                (queue, pulled)
-            },
+        let pulling = pull.is_some();
+        self.custody.service_cycle(
+            &mut NativeService { pull },
             attempts,
             failed,
             bucket,
             limit,
-        );
-        outcome
+            pulling,
+            hasher_api::mix,
+        )
     }
 
     #[inline]
@@ -688,34 +659,25 @@ impl UpstreamQueue {
         self.total_acquisition_attempts += attempts;
     }
 
-    /// Sets the productivity this worker observed for `entry`, keeping the unproductive count in
-    /// step.
-    #[inline]
-    fn reclassify(&mut self, entry: &mut ServicedEntry, productive: bool) {
-        self.nonproductive_count =
-            reclassified_count(self.nonproductive_count, entry.productive(), productive);
-        entry.set_productive(productive);
-    }
-
     #[inline]
     fn flush_shuffle(&mut self) {
         flush_dequeued(
-            &mut self.handles,
-            &mut self.shuffle,
-            &mut self.seed,
+            &mut self.custody.handles,
+            &mut self.custody.shuffle,
+            &mut self.custody.seed,
             hasher_api::mix,
         );
     }
 
     #[inline]
     fn offer(&mut self, entry: ServicedEntry) {
-        self.handles.offer(entry);
+        self.custody.handles.offer(entry);
     }
 
     fn retained_handle_count(&mut self) -> u64 {
-        self.handles.size_long()
-            + self.shuffle.len() as u64
-            + u64::from(self.pending_request.is_some())
+        self.custody.handles.size_long()
+            + self.custody.shuffle.len() as u64
+            + u64::from(self.custody.pending.is_some())
     }
 
     /// Drops completed handles when at least half of the queued entries are dead (or none are
@@ -723,10 +685,11 @@ impl UpstreamQueue {
     /// handles are otherwise dropped lazily as [`service`](Self::service) encounters them.
     fn remove_completed_handles(&mut self) {
         if let Some(entry) = self
-            .pending_request
+            .custody
+            .pending
             .take_if(|entry| entry.handle().is_complete())
         {
-            self.pending_stopped = false;
+            self.custody.pending_stopped = false;
             self.observe_removal(&entry);
         }
         let surplus = self
@@ -736,11 +699,11 @@ impl UpstreamQueue {
             return;
         }
         self.flush_shuffle();
-        let held = u64::from(self.pending_request.is_some());
-        let mut queued = self.handles.size_long();
+        let held = u64::from(self.custody.pending.is_some());
+        let mut queued = self.custody.handles.size_long();
         let mut surplus = (queued + held).saturating_sub(self.cached_up_count);
         while queued > 0 && surplus > 0 {
-            let Some(entry) = self.handles.poll() else {
+            let Some(entry) = self.custody.handles.poll() else {
                 return;
             };
             queued -= 1;
@@ -755,7 +718,7 @@ impl UpstreamQueue {
 
     fn observe_removal(&mut self, entry: &ServicedEntry) {
         if !entry.productive() {
-            self.nonproductive_count = self.nonproductive_count.saturating_sub(1);
+            self.custody.nonproductive_count = self.custody.nonproductive_count.saturating_sub(1);
         }
     }
 
@@ -815,60 +778,61 @@ struct Pull<'a, C, S> {
     stop: &'a mut S,
 }
 
-/// A handle whose claim this worker holds. Dropping it releases the claim and returns the handle to
-/// the queue, even if servicing the handle panicked.
-struct Acquired<'a> {
-    queue: &'a mut UpstreamQueue,
-    acquired: Option<AcquiredEntry<FastHandle>>,
-    hold_for_request: bool,
-    stopped: bool,
+/// Adapts native handle callbacks and thread-local flow observations to the scheduler.
+struct NativeService<'a, 'b, C, S> {
+    pull: &'a mut Option<Pull<'b, C, S>>,
 }
 
-impl<'a> Acquired<'a> {
+/// Returns the acquired handle if a native callback unwinds.
+struct UnwindReturn<'a> {
+    custody: &'a mut ServiceCustody<FastHandle>,
+    acquired: &'a mut Option<AcquiredEntry<FastHandle>>,
+    hold: bool,
+    stopped: bool,
+    armed: bool,
+}
+
+impl<C, S> ServiceHooks<FastHandle> for NativeService<'_, '_, C, S>
+where
+    C: FnMut(FrameBox),
+    S: FnMut(&FrameBox) -> bool,
+{
     #[inline]
-    fn new(queue: &'a mut UpstreamQueue, acquired: AcquiredEntry<FastHandle>) -> Self {
-        Self {
-            queue,
-            acquired: Some(acquired),
-            hold_for_request: false,
-            stopped: false,
-        }
+    fn complete(&self, handle: &FastHandle) -> bool {
+        handle.is_complete()
     }
 
-    /// Pulls or requests up to `demand` frames from the handle and records what that showed about
-    /// its source: this worker's view of the handle, for this one service.
-    ///
-    /// - A pull that finds frames shows a productive source. One that finds none shows an empty
-    ///   source, unless a frame was routed through the handle during the call.
-    /// - A request that routes a frame through the handle, or satisfies the thread's request, shows
-    ///   a productive source. One that issues no frame shows an empty source, as a pull that finds
-    ///   none does: whether frames were issued is the only evidence of productivity (Java's
-    ///   `UpstreamQueue` checks whether the satisfied-request counter moved across the request).
-    /// - A pull that stopped at a frame, or that could not be made (the handle was closed or
-    ///   draining, had no demand, or its source panicked), changes nothing.
-    ///
-    /// A pull that stopped at a frame, that found no frames, or that could not be made (`None`)
-    /// also has the queue hold the handle back for the request that follows
-    /// (`UpstreamQueue::pending_request`).
     #[inline]
-    fn service<C, S>(mut self, pull: Option<&mut Pull<'_, C, S>>, demand: u64) -> u64
-    where
-        C: FnMut(FrameBox),
-        S: FnMut(&FrameBox) -> bool,
-    {
-        let Self {
-            queue,
+    fn acquire(&self, handle: &FastHandle) -> Option<Claim> {
+        handle.try_acquire()
+    }
+
+    #[inline]
+    fn release(&self, entry: &ServicedEntry, claim: Claim) {
+        entry.handle().release(claim);
+    }
+
+    #[inline]
+    fn observe(
+        &mut self,
+        custody: &mut ServiceCustody<FastHandle>,
+        acquired: &mut Option<AcquiredEntry<FastHandle>>,
+        demand: u64,
+    ) -> Observation {
+        let mut guard = UnwindReturn {
+            custody,
             acquired,
-            hold_for_request,
-            stopped: pull_stopped,
-        } = &mut self;
-        let (entry, claim) = acquired
+            hold: false,
+            stopped: false,
+            armed: true,
+        };
+        let (entry, claim) = guard
+            .acquired
             .as_mut()
-            .expect("the acquisition is held until dropped")
+            .expect("service requires an acquisition")
             .for_service();
-        let was_productive = entry.productive();
         let observing = Observing::begin(claim.owner());
-        let (pulled, productive) = match pull {
+        let (pulled, productive) = match self.pull {
             Some(Pull { consumer, stop }) => {
                 let mut stopped = false;
                 let mut watch = |frame: &FrameBox| {
@@ -877,21 +841,20 @@ impl<'a> Acquired<'a> {
                     matched
                 };
                 let result = entry.handle().pull(claim, *consumer, &mut watch, demand);
-                *pull_stopped = stopped;
+                guard.stopped = stopped;
                 let (pulled, hold, productive) = pull_outcome(
                     result,
                     stopped,
-                    was_productive,
+                    entry.productive(),
                     result == Some(0) && !stopped && observing.pushed(),
                 );
-                *hold_for_request = hold;
+                guard.hold = hold;
                 (pulled, productive)
             }
             None => {
                 let before = satisfied_request();
                 entry.handle().request(claim, demand);
-                let productive = observing.pushed() || satisfied_request() != before;
-                (0, productive)
+                (0, observing.pushed() || satisfied_request() != before)
             }
         };
         drop(observing);
@@ -900,30 +863,30 @@ impl<'a> Acquired<'a> {
                 context.add_satisfied_pull(pulled);
             }
         });
-        queue.reclassify(entry, productive);
-        pulled
+        guard.armed = false;
+        Observation {
+            pulled,
+            productive,
+            hold: guard.hold,
+            stopped: guard.stopped,
+        }
     }
 }
 
-impl Drop for Acquired<'_> {
+impl Drop for UnwindReturn<'_> {
     #[inline]
     fn drop(&mut self) {
-        let Some(acquired) = self.acquired.take() else {
-            return;
-        };
-        return_acquired(
-            &mut self.queue.handles,
-            &mut self.queue.pending_request,
-            &mut self.queue.pending_stopped,
-            &mut self.queue.shuffle,
-            &mut self.queue.seed,
-            self.queue.shuffle_window,
-            hasher_api::mix,
-            acquired,
-            self.hold_for_request,
-            self.stopped,
-            |entry, claim| entry.handle().release(claim),
-        );
+        if self.armed
+            && let Some(acquired) = self.acquired.take()
+        {
+            self.custody.return_entry(
+                acquired,
+                self.hold,
+                self.stopped,
+                hasher_api::mix,
+                |entry, claim| entry.handle().release(claim),
+            );
+        }
     }
 }
 
