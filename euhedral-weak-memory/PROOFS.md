@@ -111,8 +111,11 @@ value, is a load under the failure ordering. It follows the AT-READ-SN or
 AT-READ-SN-ACQ rule (Dang, Figure 10.3).
 
 The [pointer bridge](src/atomic_weak/pointer.rs) applies the same history rules
-to native pointer loads, relaxed and release stores, weak compare-and-exchange,
-and swaps.
+to native pointer loads, relaxed and release stores, weak and strong compare-and-exchange,
+and swaps. Strong compare-and-exchange uses AcqRel on success and Relaxed
+on failure. Failure proves different addresses and leaves the history
+unchanged. An Acquire swap imports the message of the pointer it removed.
+Its write has no release guarantee.
 The history records the full pointer read and the full pointer written. Rust's
 compare-and-exchange compares addresses. A success establishes address equality
 with the expected pointer, while the returned pointer has the provenance of

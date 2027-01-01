@@ -237,6 +237,43 @@ impl<T> PAtomicWeakPtr<T> {
         (self.atomic.compare_exchange_weak(expected, value, success, Ordering::Acquire), Ghost::assume_new())
     }
 
+    /// Returns the pointer actually read. A successful comparison establishes equality of addresses.
+    #[inline(always)]
+    #[verifier::external_body]
+    #[verifier::atomic]
+    pub fn compare_exchange(
+        &self,
+        expected: *mut T,
+        value: *mut T,
+        Tracked(view): Tracked<&mut ViewSeen>,
+        Tracked(point): Tracked<&mut AtomicPointsTo<*mut T>>,
+    ) -> ((result, update): (Result<*mut T, *mut T>, Ghost<UpdateData>))
+        requires
+            self.loc() == old(point).loc(),
+        ensures
+            update@.success_order == Ordering::AcqRel,
+            update@.failure_order == Some(Ordering::Relaxed),
+            update@.weak == Some(false),
+            match result {
+                Ok(previous) => {
+                    &&& previous.addr() == expected.addr()
+                    &&& update_success(
+                        *old(point), *final(point), old(view)@, final(view)@, previous, value, Ordering::AcqRel, update@,
+                    )
+                }
+                Err(previous) => {
+                    &&& previous.addr() != expected.addr()
+                    &&& update_fail(
+                        *old(point), *final(point), old(view)@, final(view)@, previous, Ordering::Relaxed, update@,
+                    )
+                },
+            },
+        opens_invariants none
+        no_unwind
+    {
+        (self.atomic.compare_exchange(expected, value, Ordering::AcqRel, Ordering::Relaxed), Ghost::assume_new())
+    }
+
     #[inline(always)]
     #[verifier::external_body]
     #[verifier::atomic]
@@ -249,7 +286,7 @@ impl<T> PAtomicWeakPtr<T> {
     ) -> ((previous, update): (*mut T, Ghost<UpdateData>))
         requires
             self.loc() == old(point).loc(),
-            order == Ordering::AcqRel || order == Ordering::SeqCst,
+            order == Ordering::Acquire || order == Ordering::AcqRel || order == Ordering::SeqCst,
         ensures
             update@.success_order == order,
             update@.failure_order.is_none(),
