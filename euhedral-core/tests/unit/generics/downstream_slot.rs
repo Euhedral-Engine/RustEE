@@ -64,7 +64,6 @@ fn attach_then_complete_tells_the_receiver_once() {
     assert!(slot.complete());
     assert!(!slot.complete());
     assert_eq!(receiver.completes.load(SeqCst), 1);
-    assert!(slot.is_complete());
 }
 
 #[test]

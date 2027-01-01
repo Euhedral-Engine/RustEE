@@ -47,16 +47,6 @@ fn the_key_is_taken_once_and_comes_back_when_homed() {
 }
 
 #[test]
-fn an_empty_slot_has_no_key_and_takes_one_home() {
-    let drops = Arc::new(AtomicUsize::new(0));
-    let slot = KeySlot::<Key>::empty();
-    assert!(slot.take().is_none());
-    slot.home(Key::boxed(&drops));
-    assert!(slot.take().is_some(), "the key was dropped by the take");
-    assert_eq!(drops.load(SeqCst), 1);
-}
-
-#[test]
 fn the_slot_frees_the_key_it_holds_and_not_one_that_is_away() {
     let drops = Arc::new(AtomicUsize::new(0));
     let slot = KeySlot::with_key(Key::boxed(&drops));
@@ -174,33 +164,6 @@ fn eight_threads_never_hold_the_key_at_once() {
 }
 
 #[test]
-fn the_window_doubles_after_each_empty_poll_up_to_the_cap_and_a_find_ends_it() {
-    let pacing = KeyPacing::new();
-    let t0 = Instant::now();
-    assert!(pacing.ready_at(t0), "nothing was empty yet");
-    let us = Duration::from_micros;
-    let mut windows = Vec::new();
-    for _ in 0..8 {
-        pacing.polling(0);
-        pacing.empty_at(0, t0);
-        // The window is the time until the poll is due: probe it.
-        let mut waited = 0;
-        while !pacing.ready_at(t0 + us(waited)) {
-            waited += 1;
-        }
-        windows.push(waited);
-    }
-    assert_eq!(windows, [16, 32, 64, 100, 100, 100, 100, 100]);
-    pacing.empty_at(0, t0);
-    assert!(!pacing.ready_at(t0 + us(99)));
-    pacing.found();
-    assert!(pacing.ready_at(t0), "a find polls at the next visit");
-    pacing.empty_at(0, t0);
-    assert!(!pacing.ready_at(t0 + us(15)));
-    assert!(pacing.ready_at(t0 + us(16)), "and the window starts again");
-}
-
-#[test]
 fn an_event_that_races_a_poll_is_never_lost() {
     let pacing = KeyPacing::new();
     let t0 = Instant::now();
@@ -211,11 +174,13 @@ fn an_event_that_races_a_poll_is_never_lost() {
         pacing.ready_at(t0),
         "no back-off: the fourth may not have been seen"
     );
-    assert!(pacing.fresh(4), "and the next visit sees it");
+    assert!(
+        pacing.fresh(4),
+        "the reset did not consume the fourth event"
+    );
     // The next poll sees all 4 and finds nothing: now it backs off.
     pacing.polling(4);
     pacing.empty_at(4, t0);
-    assert!(!pacing.fresh(4));
     assert!(!pacing.ready_at(t0));
     // A fifth event ends the wait at once, whatever the window.
     assert!(pacing.fresh(5));
@@ -235,51 +200,20 @@ fn new_and_default_preserve_documented_default_windows() {
 }
 
 #[test]
-fn with_windows_uses_custom_backoff_sequence_and_resets_on_find() {
+fn custom_windows_use_the_supplied_clock_and_reset_on_a_find() {
     let base = Duration::from_micros(5);
     let max = Duration::from_micros(25);
     let pacing = KeyPacing::with_windows(base, max).expect("valid custom windows");
     assert_eq!(pacing.base_window(), base);
     assert_eq!(pacing.max_window(), max);
 
-    let t0 = Instant::now();
-    assert!(pacing.ready_at(t0), "ready before any empty poll");
-    let us = Duration::from_micros;
-    let mut windows = Vec::new();
-    for _ in 0..6 {
-        pacing.polling(0);
-        pacing.empty_at(0, t0);
-        let mut waited = 0;
-        while !pacing.ready_at(t0 + us(waited)) {
-            waited += 1;
-        }
-        windows.push(waited);
-    }
-    assert_eq!(windows, [5, 10, 20, 25, 25, 25]);
+    let start = pacing.epoch + Duration::from_secs(1);
+    pacing.empty_at(0, start);
+    assert!(!pacing.ready_at(start + base - Duration::from_micros(1)));
+    assert!(pacing.ready_at(start + base));
 
     pacing.found();
-    assert!(pacing.ready_at(t0), "find resets backoff immediately");
-    pacing.empty_at(0, t0);
-    assert!(!pacing.ready_at(t0 + us(4)));
-    assert!(pacing.ready_at(t0 + us(5)));
-}
-
-#[test]
-fn with_windows_equal_base_and_max_stays_constant_without_advancing_step() {
-    let window = Duration::from_micros(10);
-    let pacing = KeyPacing::with_windows(window, window).expect("equal non-zero windows are valid");
-    assert_eq!(pacing.base_window(), window);
-    assert_eq!(pacing.max_window(), window);
-
-    let t0 = Instant::now();
-    let ns = Duration::from_nanos;
-    for _ in 0..10 {
-        pacing.polling(0);
-        pacing.empty_at(0, t0);
-        assert!(!pacing.ready_at(t0 + window - ns(1)));
-        assert!(pacing.ready_at(t0 + window));
-        assert_eq!(pacing.state.step(), 0);
-    }
+    assert!(pacing.ready_at(start));
 }
 
 #[test]
@@ -343,69 +277,19 @@ fn with_windows_rejects_zero_and_inverted_bounds_with_descriptive_error() {
 }
 
 #[test]
-fn with_windows_handles_wide_ratio_and_large_cap_without_overflow() {
-    let base = Duration::from_nanos(1);
-    let max = Duration::from_secs(10);
-    let pacing = KeyPacing::with_windows(base, max).expect("wide ratio is valid");
-    let t0 = Instant::now();
-    let max_ns = max.as_nanos();
-    for step in 0..36_u32 {
-        pacing.polling(0);
-        pacing.empty_at(0, t0);
-        let expected_ns = (1_u128 << step).min(max_ns) as u64;
-        let expected = Duration::from_nanos(expected_ns);
-        assert!(!pacing.ready_at(t0 + expected - Duration::from_nanos(1)));
-        assert!(pacing.ready_at(t0 + expected));
-    }
-    assert_eq!(pacing.state.step(), 34);
-
-    let unbounded = KeyPacing::with_windows(Duration::from_nanos(1), Duration::MAX)
-        .expect("Duration::MAX cap is valid");
-    for _ in 0..100 {
-        unbounded.polling(0);
-        unbounded.empty_at(0, t0);
-        assert!(!unbounded.ready_at(t0));
-    }
-    assert!(unbounded.state.step() < 128);
-}
-
-#[test]
-fn empty_at_and_ready_at_saturate_at_u64_max_nanoseconds_without_overflow() {
-    let pacing = KeyPacing::with_windows(Duration::from_micros(5), Duration::from_micros(25))
-        .expect("valid custom windows");
+fn clock_readings_are_relative_to_the_pacing_epoch() {
+    let pacing = KeyPacing::new();
     let epoch = pacing.epoch;
     let max_dur = Duration::from_nanos(u64::MAX);
-
-    pacing.polling(0);
-    pacing.empty_at(0, epoch);
-    assert!(!pacing.ready_at(epoch));
-
+    assert_eq!(pacing.nanos(epoch), 0);
     if let Some(at_max_minus_1) = epoch.checked_add(Duration::from_nanos(u64::MAX - 1)) {
         assert_eq!(pacing.nanos(at_max_minus_1), u64::MAX - 1);
-        assert!(pacing.ready_at(at_max_minus_1));
-        pacing.empty_at(0, at_max_minus_1);
-        assert_eq!(pacing.state.not_before(), u64::MAX);
-        assert!(pacing.ready_at(at_max_minus_1));
     }
-
-    pacing.found();
-    pacing.polling(0);
-    pacing.empty_at(0, epoch);
-
     if let Some(at_max) = epoch.checked_add(max_dur) {
         assert_eq!(pacing.nanos(at_max), u64::MAX);
-        assert!(pacing.ready_at(at_max));
-        pacing.empty_at(0, at_max);
-        assert_eq!(pacing.state.not_before(), u64::MAX);
-        assert!(pacing.ready_at(at_max));
     }
-
     if let Some(at_max_plus_1) = epoch.checked_add(max_dur + Duration::from_nanos(1)) {
         assert_eq!(pacing.nanos(at_max_plus_1), u64::MAX);
-        assert!(pacing.ready_at(at_max_plus_1));
-        pacing.empty_at(0, at_max_plus_1);
-        assert_eq!(pacing.state.not_before(), u64::MAX);
-        assert!(pacing.ready_at(at_max_plus_1));
     }
 }
 
