@@ -4421,18 +4421,17 @@ fn concurrent_multi_thread_submit_cancel_short_piece_and_limits_race_reap() {
         READ_THREADS + SOCK_THREADS,
         READ_THREADS + SOCK_THREADS + 1,
     );
-    // Drain any trailing `IGNORED` CQEs (from `AsyncCancel` or `LinkTimeout` entries whose
-    // target operation completed first) and verify no extra operation frames are ever emitted.
+    // Trailing cancel and linked timeout CQEs must not emit more frames.
     struct PanicOnEmitSink;
     impl PollEmit for PanicOnEmitSink {
         fn emit(&mut self, _frame: FrameBox) {
-            panic!("unexpected extra frame while draining trailing IGNORED completions");
+            panic!("unexpected extra frame while draining auxiliary completions");
         }
         fn promote_short(&mut self, _short: crate::transport::ShortTransfer) {
-            panic!("unexpected short promotion while draining trailing IGNORED completions");
+            panic!("unexpected short promotion while draining auxiliary completions");
         }
         fn note_lost(&mut self) {
-            panic!("unexpected lost frame while draining trailing IGNORED completions");
+            panic!("unexpected lost frame while draining auxiliary completions");
         }
     }
     let mut panic_sink = PanicOnEmitSink;
@@ -4968,13 +4967,9 @@ fn uring_list_drop_mid_flight_cleans_up_without_panicking() {
     drop(io);
 }
 
-/// When `limit = 1` polling reaps a timed operation's user CQE before its paired `IGNORED`
-/// `IORING_OP_LINK_TIMEOUT` CQE, `unreaped` drops to `0` while `ring.in_kernel == 1`. On a tight
-/// ring (`ring_entries = 2, cq_multiplier = 2, cancel_reserve_divisor = 2`, so `op_limit = 2`),
-/// a second timed operation promotes to `DirectRetry` and must still wake when `has_aux_pending`
-/// drives polling to reap the stranded `IGNORED` CQE.
+/// A trailing linked timeout still occupies a ring entry after the receive completes.
 #[test]
-fn aux_ignored_cqe_drains_when_unreaped_is_zero_and_unblocks_next_timed_op() {
+fn reaping_a_linked_timeout_with_no_unreaped_operations_unblocks_the_next_timed_receive() {
     use euhedral_core::frames::Failure;
     use euhedral_core::generics::LatticeTerminal;
 
@@ -5025,7 +5020,7 @@ fn aux_ignored_cqe_drains_when_unreaped_is_zero_and_unblocks_next_timed_op() {
     )
     .unwrap();
 
-    // Poll with demand = 1: reaps op 1's user CQE and stops before reaping its paired IGNORED CQE.
+    // Demand one leaves the generation-tagged `LINK_TIMEOUT` CQE for the next poll.
     let deadline = Instant::now() + Duration::from_secs(10);
     while lock_test(&rx.frames).is_empty() {
         assert!(Instant::now() < deadline, "timed op 1 did not complete");
@@ -5037,7 +5032,7 @@ fn aux_ignored_cqe_drains_when_unreaped_is_zero_and_unblocks_next_timed_op() {
     assert_eq!(
         uring.aux_in_kernel.load(Ordering::Acquire),
         1,
-        "paired LinkTimeout IGNORED CQE must still be unreaped after limit = 1 poll"
+        "linked timeout CQE must still be pending after polling for one frame"
     );
     assert!(uring.has_aux_pending());
 
@@ -5054,22 +5049,21 @@ fn aux_ignored_cqe_drains_when_unreaped_is_zero_and_unblocks_next_timed_op() {
     .unwrap();
     assert_eq!(io.unreaped_count(), 0);
 
-    // Driving `request(1)` must poll via `has_aux_pending()`, reap the IGNORED CQE, advance the
-    // ring timeline to wake `DirectRetry`, and complete op 2.
+    // Polling the linked timeout advances the ring timeline and wakes `DirectRetry`.
     while lock_test(&rx.frames).len() < 2 {
         assert!(
             Instant::now() < deadline,
-            "timed op 2 deadlocked behind unreaped IGNORED CQE"
+            "the second receive did not complete after the first linked timeout"
         );
         io.request(1);
     }
     assert_eq!(*lock_test(&rx.frames), vec![1, 2]);
 
-    // Draining op 2's trailing IGNORED CQE via `io.reap()` while `unreaped == 0` must reach 0.
+    // The second receive also leaves a linked timeout for `io.reap()`.
     while ring.in_kernel.load(Ordering::Acquire) > 0 {
         assert!(
             Instant::now() < deadline,
-            "trailing IGNORED CQE never drained via io.reap()"
+            "io.reap() did not drain the second linked timeout CQE"
         );
         io.reap();
     }
