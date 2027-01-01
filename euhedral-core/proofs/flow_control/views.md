@@ -15,32 +15,44 @@ epoch arrays. A slot is vacant exactly when its index appears in the free
 list, where each vacant index appears once. Allocation removes the last
 free index or appends a new slot at the old array length. Retirement
 clears the slot, returns the old owner, and appends the index to the free
-list. Both preserve every other slot. A
-lookup rejects an out-of-range index or a mismatched epoch.
+list. Both preserve every other slot. A lookup rejects an out-of-range
+index or a mismatched epoch.
 
 A full reader borrows the entry array until its callback returns. Borrowing
 the array prevents mailbox drain from replacing entries. Both full read
-paths invoke their callback under the guard for the selected snapshot. A populated full
-entry couples its data pointer to the strong reference in the same entry.
+paths invoke their callback under the guard for the selected snapshot. A
+populated full entry couples its data pointer to the strong reference in the same entry.
 Mailbox drain installs an entry at the selected index and takes ownership
-of the displaced entry. The verified snapshot lookup returns an entry
-only when its epoch matches.
-That match identifies the cell that installed the value.
+of the displaced entry. A full read returns the value for its matched
+epoch or requests the cold path if no matching entry exists.
 
 Light and cold reads keep strong references in a cache owned by the
 callback. The cache keys references by epoch, so a new allocation can be
 read while a borrow from the previous allocation remains valid. The cache
 proof establishes that lookup finds the first matching epoch and that an
 append preserves all previously retained owners. On drop, the inline
-prefix is drained in order, and each initialized owner is moved out once. A nested
-read can promote the reader in place. An outer light read resolves a
+prefix is drained in order, and each initialized owner is moved out once.
+A nested read can promote the reader in place. An outer light read resolves a
 populated full entry by cloning its strong reference into the outer cache.
 The slot proof checks that publication preserves allocation identity and a
 light read either pins the same allocation or returns the expired weak holder.
 
-Standard reference counting, dynamic type erasure, thread-local reader
-access, and payload destructors remain native boundaries. Placement cell
-construction creates an erased access permission. A shared use reads its
-value. Exclusive replacement updates that permission and the cell together.
-The caller supplies synchronized access and excludes outstanding borrows
-during replacement.
+## Native premises
+
+- The authority that installs values associates each epoch with the concrete
+  type of its invariant cell. Publisher and mailbox delivery preserve that
+  association across snapshot creation, drain, promotion, and reuse. The
+  full-read proof requires this typed entry invariant at the reader boundary.
+- The thread-local registry selects the correct incarnation, keeps snapshot
+  ownership on its reader thread, and observes dirty and evicted flags.
+  Registration, reentrant callbacks, mailbox ordering, and reader teardown
+  remain native.
+- A callback owns its retained cache until its borrows expire. Light and cold
+  lookup and insertion preserve the strong owner behind each returned
+  pointer. In the native callback, that owner stays in the cache through
+  typed projection and use of the reference.
+- Standard Arc and Weak reference counting, RefCell guard exclusion,
+  Any projection, and payload destructors supply their native semantics.
+  Placement replacement requires synchronized exclusive access. Both
+  callback paths borrow the current policy under that premise. CPU
+  publication, fallback selection, and user policy effects remain native.
