@@ -1,6 +1,8 @@
 pub use super::claim::{Claim, ClaimKey};
+use super::identity::IdentityAllocator;
 use super::upstream_handoff::{
-    Dequeued, QueueEntry, UpstreamHandoff, finish_dequeued, shuffle_dequeued,
+    AcquiredEntry, Dequeued, QueueEntry, Selection, UpstreamHandoff, buffer_dequeued,
+    finish_dequeued, flush_dequeued, select_for_service,
 };
 use super::upstream_schedule::{
     ServiceCycle, pull_bucket, pull_outcome, reclassified_count, run_service, service_bucket,
@@ -88,6 +90,23 @@ impl Drop for Observing {
 #[inline]
 fn satisfied_request() -> u64 {
     FlowContext::with(|context| context.map_or(0, |context| context.satisfied_request()))
+}
+
+/// Monotonic id generator for [`ClaimKey`]s. Zero is reserved for the default
+/// [`UpstreamHandle::try_acquire`](super::upstream_queue::UpstreamHandle::try_acquire).
+static CLAIM_IDS: IdentityAllocator = IdentityAllocator::new();
+
+impl ClaimKey {
+    /// Allocates a fresh, globally unique claim key.
+    pub fn new() -> Self {
+        Self::issue(&CLAIM_IDS).expect("flow control identities exhausted")
+    }
+}
+
+impl Default for ClaimKey {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 /// An upstream source as an [`UpstreamQueue`] sees it.
@@ -618,32 +637,34 @@ impl UpstreamQueue {
         C: FnMut(FrameBox),
         S: FnMut(&FrameBox) -> bool,
     {
-        let preferred = if pull.is_none() {
-            self.pending_request.take()
-        } else {
-            None
-        };
-        let Some(entry) = preferred.or_else(|| self.handles.poll()) else {
-            if self.shuffle.is_empty() {
+        let acquired = match select_for_service(
+            &mut self.handles,
+            &mut self.pending_request,
+            &mut self.shuffle,
+            &mut self.seed,
+            self.shuffle_window,
+            pull.is_some(),
+            hasher_api::mix,
+            FastHandle::is_complete,
+            FastHandle::try_acquire,
+        ) {
+            Selection::Empty => return ServiceCycle::Miss,
+            Selection::Flushed => return ServiceCycle::Retry,
+            Selection::Retired(entry) => {
+                self.observe_removal(&entry);
+                return ServiceCycle::Retry;
+            }
+            Selection::Contended => {
+                *attempts += 1;
+                *failed += 1;
                 return ServiceCycle::Miss;
             }
-            self.flush_shuffle();
-            return ServiceCycle::Retry;
+            Selection::Acquired(acquired) => acquired,
         };
-        if entry.handle().is_complete() {
-            self.observe_removal(&entry);
-            return ServiceCycle::Retry;
-        }
-
         *attempts += 1;
-        let Some(claim) = entry.handle().try_acquire() else {
-            *failed += 1;
-            self.buffer_for_requeue(entry);
-            return ServiceCycle::Miss;
-        };
 
         let (remaining, pulled) = service_bucket(limit, 0, bucket, |request| {
-            Acquired::new(self, entry, claim).service(pull.as_mut(), request)
+            Acquired::new(self, acquired).service(pull.as_mut(), request)
         });
         ServiceCycle::Served { remaining, pulled }
     }
@@ -681,22 +702,24 @@ impl UpstreamQueue {
     /// Returns a serviced or contended handle to the queue through the shuffle window.
     #[inline]
     fn buffer_for_requeue(&mut self, entry: ServicedEntry) {
-        if self.shuffle.len() == self.shuffle_window {
-            self.flush_shuffle();
-        }
-        self.shuffle.push(entry);
+        buffer_dequeued(
+            &mut self.handles,
+            &mut self.shuffle,
+            &mut self.seed,
+            self.shuffle_window,
+            hasher_api::mix,
+            entry,
+        );
     }
 
     #[inline]
     fn flush_shuffle(&mut self) {
-        while self.shuffle.len() > 1 {
-            self.seed = hasher_api::mix(self.seed.wrapping_add(1));
-            let entry = shuffle_dequeued(&mut self.shuffle, self.seed);
-            self.offer(entry);
-        }
-        if let Some(entry) = self.shuffle.pop() {
-            self.offer(entry);
-        }
+        flush_dequeued(
+            &mut self.handles,
+            &mut self.shuffle,
+            &mut self.seed,
+            hasher_api::mix,
+        );
     }
 
     #[inline]
@@ -704,7 +727,7 @@ impl UpstreamQueue {
         self.handles.offer(entry);
     }
 
-    fn retained_handle_count(&self) -> u64 {
+    fn retained_handle_count(&mut self) -> u64 {
         self.handles.size_long()
             + self.shuffle.len() as u64
             + u64::from(self.pending_request.is_some())
@@ -811,19 +834,17 @@ struct Pull<'a, C, S> {
 /// the queue, even if servicing the handle panicked.
 struct Acquired<'a> {
     queue: &'a mut UpstreamQueue,
-    entry: Option<ServicedEntry>,
-    claim: Option<Claim>,
+    acquired: Option<AcquiredEntry<FastHandle>>,
     hold_for_request: bool,
     stopped: bool,
 }
 
 impl<'a> Acquired<'a> {
     #[inline]
-    fn new(queue: &'a mut UpstreamQueue, entry: ServicedEntry, claim: Claim) -> Self {
+    fn new(queue: &'a mut UpstreamQueue, acquired: AcquiredEntry<FastHandle>) -> Self {
         Self {
             queue,
-            entry: Some(entry),
-            claim: Some(claim),
+            acquired: Some(acquired),
             hold_for_request: false,
             stopped: false,
         }
@@ -852,13 +873,14 @@ impl<'a> Acquired<'a> {
     {
         let Self {
             queue,
-            entry,
-            claim,
+            acquired,
             hold_for_request,
             stopped: pull_stopped,
         } = &mut self;
-        let entry = entry.as_mut().expect("the entry is held until dropped");
-        let claim = claim.as_mut().expect("the claim is held until dropped");
+        let (entry, claim) = acquired
+            .as_mut()
+            .expect("the acquisition is held until dropped")
+            .for_service();
         let was_productive = entry.productive();
         let observing = Observing::begin(claim.owner());
         let (pulled, productive) = match pull {
@@ -901,11 +923,12 @@ impl<'a> Acquired<'a> {
 impl Drop for Acquired<'_> {
     #[inline]
     fn drop(&mut self) {
-        let Some(entry) = self.entry.take() else {
+        let Some(acquired) = self.acquired.take() else {
             return;
         };
+        let (entry, claim) = acquired.into_parts();
         if let Some(entry) = finish_dequeued(
-            self.claim.take(),
+            Some(claim),
             |entry, claim| entry.handle().release(claim),
             &mut self.queue.pending_request,
             &mut self.queue.pending_stopped,
