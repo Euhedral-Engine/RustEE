@@ -89,7 +89,7 @@ pub(crate) mod key_pacing;
 #[path = "../utils/local_cell.rs"]
 mod local_cell;
 #[path = "../utils/math.rs"]
-mod math;
+pub(crate) mod math;
 #[path = "../utils/verus/measurement.rs"]
 mod measurement;
 #[path = "../frames/once/continuation.rs"]
@@ -134,8 +134,6 @@ mod submission;
 mod task_pool;
 #[path = "../ingest/queue/transfer.rs"]
 mod transfer;
-#[path = "../flow_control/upstream_schedule.rs"]
-mod upstream_schedule;
 
 #[cfg(verus_keep_ghost)]
 const _: fn() = || {

@@ -760,7 +760,7 @@ fn a_trial_reset_restores_registration_order_and_productivity() {
     assert_eq!(fixture.held(), 3, "the completed handle is gone");
     let mut order = Vec::new();
     while let Some(entry) = fixture.queue.handles.poll() {
-        order.push(entry.handle.sequence());
+        order.push(entry.handle().sequence());
         fixture.queue.offer(entry);
         if order.len() == 3 {
             break;

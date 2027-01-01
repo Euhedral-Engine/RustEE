@@ -31,6 +31,7 @@ pub(crate) mod testing;
 mod upstream_handoff;
 #[cfg(not(verus_keep_ghost))]
 pub mod upstream_queue;
+mod upstream_schedule;
 #[cfg(not(verus_keep_ghost))]
 pub mod vertex;
 mod view_storage;

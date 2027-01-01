@@ -42,8 +42,13 @@ views with the queue endpoints. A successful poll authenticates the received
 entry in that session, and a return publication authenticates the offered
 entry in the same session, spending two units of the publication budget.
 
-The queue proves the session used by each endpoint. The worker's native
-service dispatch still carries entry provenance through its pending and
-shuffle storage. The loop proof takes the dispatch return bound as a callback
-contract, and the built-in interceptor's exclusion protocol is a separate
-obligation.
+The dequeued entry retains its receipt while held for a later request or
+shuffled. Updating productivity preserves both the handle and the receipt.
+Release preserves provenance for both the pending and returned entries.
+Shuffle selection preserves provenance for the removed entry and the remaining
+window. Return publication requires that provenance for the same session and
+publishes the resulting entry with its updated productivity.
+
+The loop proof takes the native service dispatch return bound as a callback
+contract. The built-in interceptor's exclusion protocol and the finite
+publication budget are separate obligations.

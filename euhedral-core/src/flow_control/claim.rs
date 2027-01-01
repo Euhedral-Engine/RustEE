@@ -5,7 +5,7 @@ use vstd::prelude::*;
 
 verus! {
 
-/// Unforgeable capability that mints and verifies [`Claim`]s for one [`UpstreamHandle`].
+/// Unforgeable capability that mints and verifies [`Claim`]s for one [`UpstreamHandle`](super::upstream_queue::UpstreamHandle).
 ///
 /// Not `Copy` or `Clone`: each handle constructs its own `ClaimKey`, calls [`mint`](Self::mint)
 /// when [`UpstreamHandle::try_acquire`](super::upstream_queue::UpstreamHandle::try_acquire) succeeds, and verifies callers with [`owns`](Self::owns)
@@ -66,10 +66,9 @@ impl ClaimKey {
 ///
 /// [`UpstreamHandle::try_acquire`](super::upstream_queue::UpstreamHandle::try_acquire) returns one when it takes the claim. [`pull`](super::upstream_queue::UpstreamHandle::pull)
 /// and [`request`](super::upstream_queue::UpstreamHandle::request) borrow it, and [`release`](super::upstream_queue::UpstreamHandle::release)
-/// consumes it, so a handle's source is entered only by the worker that holds the claim, and the
-/// claim is given back only by that worker. A claim can only be minted through a [`ClaimKey`], so
-/// callers cannot forge a claim for another handle, and each handle verifies ownership via
-/// [`ClaimKey::owns`].
+/// consumes it. Implementations use their own acquisition protocol to provide exclusive
+/// access and verify the claim's origin with [`ClaimKey::owns`]. The default handle uses an
+/// anonymous claim.
 ///
 /// A claim that is dropped without `release` leaves its handle claimed for good.
 #[derive(Debug)]

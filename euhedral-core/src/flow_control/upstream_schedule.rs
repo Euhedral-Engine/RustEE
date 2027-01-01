@@ -1,9 +1,9 @@
 // verus: proven
 
-#[cfg(verus_keep_ghost)]
-use super::math::unsigned_multiply_high;
 #[cfg(not(verus_keep_ghost))]
 use crate::utils::math::unsigned_multiply_high;
+#[cfg(verus_keep_ghost)]
+use crate::verus::math::unsigned_multiply_high;
 use vstd::prelude::*;
 
 verus! {
