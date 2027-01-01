@@ -12,6 +12,7 @@ euhedral-core/src/utils/local_cell.rs ExCell objective
 euhedral-core/src/utils/task_pool/gate.rs Balance objective
 euhedral-core/src/utils/task_pool/gate.rs Write objective
 euhedral-core/src/utils/task_pool/signals.rs Rotation objective
+euhedral-core/src/utils/task_pool/signals.rs SignalLog objective
 euhedral-core/src/utils/task_pool/verus/dispatch.rs Poll contains-negative
 euhedral-core/src/utils/task_pool/verus/dispatch.rs Step contains-negative
 euhedral-core/src/utils/verus/measurement.rs Measurements objective

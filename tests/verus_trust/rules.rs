@@ -441,6 +441,11 @@ pub(super) fn proven_problems(
                     "vstd::resource::algebra::Resource"
                         | "vstd::resource::algebra::ResourceAlgebra"
                         | "vstd::wrapping::u64_specs"
+                ) | (
+                    TASK_SIGNALS,
+                    "vstd::resource::algebra::Resource"
+                        | "vstd::resource::algebra::ResourceAlgebra"
+                        | "vstd::resource::exclusive::ExclusiveRA"
                 ) | (TASK_PROTOCOL, "vstd::arithmetic::power2::lemma2_to64")
             );
             let signal_history = matches!(
@@ -4396,11 +4401,12 @@ fn closes_at_end(part: &[&str]) -> bool {
 
 const TASK_GATE: &str = "euhedral-core/src/utils/task_pool/gate.rs";
 const TASK_PROTOCOL: &str = "euhedral-core/src/utils/task_pool/protocol.rs";
+const TASK_SIGNALS: &str = "euhedral-core/src/utils/task_pool/signals.rs";
 const TASK_WORKER: &str = "euhedral-core/src/utils/task_pool/worker.rs";
 
 fn allows_task_pool_prophecy(path: &str, tokens: &[Token], start: usize) -> bool {
     let names: &[&str] = match path {
-        "euhedral-core/src/utils/task_pool/signals.rs" => &["awakened", "callable"],
+        TASK_SIGNALS => &["awakened", "callable"],
         TASK_PROTOCOL => &["polled"],
         TASK_WORKER => &["attempted", "stepped"],
         _ => return false,
