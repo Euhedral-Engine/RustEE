@@ -1040,6 +1040,35 @@ impl H2Conn {
         }
     }
 
+    /// Retain complete responses even after their application streams have retired.
+    pub(crate) fn close_after_responses(&mut self, caller: Option<u32>) {
+        for sid in self.active_stream_ids() {
+            if Some(sid) == caller {
+                continue;
+            }
+            if self
+                .stream_map
+                .get(sid)
+                .and_then(|slot| self.streams.get(slot))
+                .is_some_and(|stream| stream.local_end_stream_queued)
+            {
+                continue;
+            }
+            let _ = self.reset_stream(sid, H2ErrorCode::Cancel);
+        }
+        self.finalize_graceful_shutdown();
+    }
+
+    /// A flow-control window can block queued bytes even when poll_write has no work.
+    pub(crate) fn responses_flushed(&self) -> bool {
+        !self.has_pending_write()
+            && (self.fatal_error.is_some()
+                || self
+                    .streams
+                    .iter()
+                    .all(|(_, stream)| stream.outbound_data.is_empty()))
+    }
+
     /// Returns the IDs of all currently active streams on this connection.
     pub fn active_stream_ids(&self) -> Vec<u32> {
         self.streams.iter().map(|(_, s)| s.stream_id).collect()
