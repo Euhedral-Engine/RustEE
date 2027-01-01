@@ -149,6 +149,8 @@ Compact index of RustEE changes, newest first. Scan [Breaking Changes](#breaking
 
 | Date | Crates | Label | Upgrade Impact | Summary | Details |
 |---|---|---|---|---|---|
+| 2027-01-01 | core | `tests` | None | Verify core utilities | [Details](docs/changelog/2027-01.md#verify-core-utilities-euhedral-core-2027-01-01) |
+| 2027-01-01 | core | `fix` | None | Clear stale flow measurements on restart | [Details](docs/changelog/2027-01.md#clear-stale-flow-measurements-on-restart-euhedral-core-2027-01-01) |
 | 2027-01-01 | core | `tests` | None | Retire redundant ingest tests | [Details](docs/changelog/2027-01.md#retire-redundant-ingest-tests-euhedral-core-2027-01-01) |
 
 ## 2026-12

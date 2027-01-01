@@ -5,6 +5,8 @@ pub mod average_flow;
 pub mod calibration;
 pub mod flow_context;
 pub mod flow_recorder;
+mod interval;
+mod local_cell;
 pub mod math;
 pub mod random;
 pub mod spin_wait;
