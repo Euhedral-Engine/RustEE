@@ -209,18 +209,13 @@ pub(super) fn problems(sources: &[Source]) -> Vec<String> {
             self.hook.fire();
         });",
         ),
-        ("is_complete", "self.complete.load(Ordering::Acquire)"),
+        ("is_complete", "self.publication.is_complete()"),
         (
             "complete",
-            "if self
-            .complete
-            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-            .is_err()
-        {
+            "let Some(notify) = self.publication.finish() else {
             return false;
-        }
-        if self.live.swap(false, Ordering::SeqCst) {
-
+        };
+        if notify {
             if let Some(receiver) = unsafe { (*self.receiver.get()).as_ref() } {
                 contain_completion_panic(|| receiver.on_complete());
             }
@@ -346,12 +341,10 @@ fn queue_completion_keeps_registration_and_receiver_notification_separate() {
     for (before, after) in [
         ("self.hook.register(callback)", "Ok(())"),
         ("self.hook.fire();", ""),
-        ("self.complete.load(Ordering::Acquire)", "false"),
-        (
-            "compare_exchange(false, true,",
-            "compare_exchange(true, false,",
-        ),
-        ("self.live.swap(false, Ordering::SeqCst)", "true"),
+        ("self.publication.is_complete()", "false"),
+        ("self.publication.finish()", "Some(true)"),
+        ("if notify {", "if true {"),
+        ("contain_completion_panic(|| receiver.on_complete());", ""),
     ] {
         sources[index].text = original.replace(before, after);
         assert!(!problems(&sources).is_empty(), "{before}");

@@ -15,6 +15,8 @@ mod crates;
 mod drain_callbacks;
 #[path = "verus_trust/frames.rs"]
 mod frames;
+#[path = "verus_trust/generics.rs"]
+mod generics;
 #[path = "verus_trust/head_release.rs"]
 mod head_release;
 #[path = "verus_trust/ingest.rs"]
@@ -27,6 +29,8 @@ mod labels;
 mod lists;
 #[path = "verus_trust/pipeline.rs"]
 mod pipeline;
+#[path = "verus_trust/pointer.rs"]
+mod pointer;
 #[path = "verus_trust/prefix_fill.rs"]
 mod prefix_fill;
 #[path = "verus_trust/role_checkout.rs"]
@@ -147,6 +151,16 @@ struct ProofMount {
 }
 
 const PROOF_MOUNTS: &[ProofMount] = &[
+    ProofMount {
+        host: "euhedral-core/src/generics/downstream_slot/publication.rs",
+        client: "euhedral-core/src/generics/downstream_slot/verus/order.rs",
+        module: "#[cfg(verus_keep_ghost)]\n#[path = \"verus/order.rs\"]\npub mod order;",
+    },
+    ProofMount {
+        host: "euhedral-core/src/generics/drain_count/state.rs",
+        client: "euhedral-core/src/generics/drain_count/verus/history.rs",
+        module: "#[cfg(verus_keep_ghost)]\n#[path = \"verus/history.rs\"]\nmod history;",
+    },
     ProofMount {
         host: "euhedral-core/src/ingest/single_use/slot.rs",
         client: "euhedral-core/tests/unit/ingest/single_use/dispatch.rs",
@@ -424,6 +438,7 @@ fn check(root_manifest: &str, manifests: &[(String, String)], sources: &[Source]
     }
     if members.contains("euhedral-core") {
         problems.extend(frames::problems(sources));
+        problems.extend(generics::problems(sources));
         problems.extend(ingest::problems(sources));
         problems.extend(ingest_queue::problems(sources));
         problems.extend(pipeline::problems(sources));
@@ -616,7 +631,7 @@ const TRUSTED: &str = concat!("// verus", ": trusted\n");
 const MANIFEST: &str = "[package]\nname = \"c\"\n[dependencies]\nvstd = \"=1.0.0\"\n";
 
 #[test]
-fn the_queue_proof_clients_keep_their_private_proven_mounts() {
+fn proof_clients_keep_their_reviewed_mounts() {
     for expected in PROOF_MOUNTS {
         check_proof_mount(expected);
     }
@@ -647,9 +662,12 @@ fn check_proof_mount(expected: &ProofMount) {
         !names(&clean, "proof client") && !names(&clean, "other source"),
         "{clean:?}"
     );
+    let visibility = declaration
+        .strip_prefix("pub ")
+        .map_or_else(|| format!("pub {declaration}"), str::to_owned);
     for changed in [
         module.replace(declaration, "mod renamed;"),
-        module.replace(declaration, &format!("pub {declaration}")),
+        module.replace(declaration, &visibility),
         module.replace(filename, "other.rs"),
         module.replace(filename, &format!("subdir/{filename}")),
         module.replace("verus_keep_ghost", "test"),

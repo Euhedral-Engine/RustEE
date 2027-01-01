@@ -20,6 +20,10 @@ const OWNER_ITEMS: &[(&str, &str)] = &[
         "d1b2beb428a2e59a87352d7baf7b8ac4a4614c6137b670984fa066ed720f464f",
     ),
     (
+        "impl FrameError {",
+        "5617a625cdf1c7f30ad2a04dc9d408ce40fc7e65735ac21a0dfb9ed6eaafe6bd",
+    ),
+    (
         "impl RawExecResult {",
         "3d9fa2406854c4f72b660a1a080aa7f2e47a9c52fe63cfee79be0f0a49dba6a0",
     ),
@@ -119,7 +123,7 @@ const ADAPTERS: &[(&str, &str)] = &[
     ),
     (
         "runnable.rs",
-        "cc948ff602237449fd02f852bb3d8eaaf2e19fec407d49556f23001b640c0d72",
+        "6dc2ac022fa587b68370effea200133264d0b67d8e75524bb42bc6fbda4198a5",
     ),
     (
         "pipeline.rs",
@@ -127,7 +131,7 @@ const ADAPTERS: &[(&str, &str)] = &[
     ),
     (
         "step.rs",
-        "14febecb207121207834ab0cc99e0a9c5c46ba14738e3e99f68aa2ae0ee97cc4",
+        "167630ac181a739c645cf85eff36a1defc189af05c10a6d682b9bda7115d5cf6",
     ),
 ];
 const ADVANCE: &str = "d745e659afae51664f05ef175991078d160034493503807077b73be1826c4f2a";
@@ -340,6 +344,7 @@ pub(super) fn problems(sources: &[Source]) -> Vec<String> {
                 "pub(crate) use error::RawExecResult;",
                 "pub(crate) use header::PlacementMark;",
                 "use header::randomized_hash;",
+                "pub(crate) use ownership::{discard, dispatch_owner, on_error};",
             ]
             .iter()
             .all(|binding| unconditional_item_start(&body, &tokens(binding)).is_some())
@@ -360,9 +365,10 @@ pub(super) fn problems(sources: &[Source]) -> Vec<String> {
     }
     for (head, digest) in OWNER_ITEMS {
         let path = match *head {
-            "impl Failure {" | "impl RawExecResult {" | "impl Drop for RawExecResult {" => {
-                error_path
-            }
+            "impl Failure {"
+            | "impl FrameError {"
+            | "impl RawExecResult {"
+            | "impl Drop for RawExecResult {" => error_path,
             _ => frame_path,
         };
         if !source(path).is_some_and(|source| exact_item(&source.text, head, digest)) {
@@ -370,6 +376,19 @@ pub(super) fn problems(sources: &[Source]) -> Vec<String> {
                 "{path}:1: native owner dispatch differs from reviewed item `{head}`"
             ));
         }
+    }
+    let task_path = "euhedral-core/src/frames/runnable/task.rs";
+    if !source(task_path).is_some_and(|source| {
+        super::rules::required_effects(
+            &tokens(&source.text),
+            &[("run", "task();")],
+            "runnable task",
+        )
+        .is_empty()
+    }) {
+        problems.push(format!(
+            "{task_path}:1: the shared task must invoke the supplied action once"
+        ));
     }
     let owner_path = "euhedral-core/src/frames/base/ownership.rs";
     if !source(owner_path).is_some_and(|source| {
@@ -515,7 +534,19 @@ fn native_frame_bindings_reject_missing_or_redirected_calls() {
     let (_, _, mut sources) = super::read_workspace();
     assert!(problems(&sources).is_empty(), "{:?}", problems(&sources));
     for (file, before, after) in [
+        ("base/error.rs", "matches!(self, Self::Cancelled)", "true"),
         ("mod.rs", "base/box_owner.rs", "base/alternate.rs"),
+        (
+            "mod.rs",
+            "pub(crate) use ownership::{discard, dispatch_owner, on_error};",
+            "pub(crate) use other::{discard, dispatch_owner, on_error};",
+        ),
+        (
+            "runnable.rs",
+            "pub(crate) use task::run as invoke;",
+            "pub(crate) use other::run as invoke;",
+        ),
+        ("runnable/task.rs", "    task();", "    drop(task);"),
         ("mod.rs", "pub mod benchmark;", "pub mod alternate;"),
         (
             "mod.rs",
@@ -645,6 +676,7 @@ fn native_frame_bindings_reject_missing_or_redirected_calls() {
             "std::mem::forget(frame);",
         ),
         ("base/ownership.rs", "    dispatch(owner)", "    panic!()"),
+        ("base/ownership.rs", "handle(error);", "drop(error);"),
         (
             "base/ownership.rs",
             "    let _ = value;",
@@ -711,6 +743,11 @@ fn native_frame_bindings_reject_missing_or_redirected_calls() {
         ("mod.rs", "pub mod collection;", ""),
         ("pipeline.rs", "report(", "discard("),
         ("step.rs", "retire(", "drop("),
+        (
+            "step.rs",
+            "ownership::on_error as settle_offer",
+            "other::on_error as settle_offer",
+        ),
         (
             "base/batch.rs",
             "let next = self.iter.next();",

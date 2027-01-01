@@ -278,7 +278,7 @@ fn with_windows_equal_base_and_max_stays_constant_without_advancing_step() {
         pacing.empty_at(0, t0);
         assert!(!pacing.ready_at(t0 + window - ns(1)));
         assert!(pacing.ready_at(t0 + window));
-        assert_eq!(pacing.step.load(Ordering::Relaxed), 0);
+        assert_eq!(pacing.state.step(), 0);
     }
 }
 
@@ -357,7 +357,7 @@ fn with_windows_handles_wide_ratio_and_large_cap_without_overflow() {
         assert!(!pacing.ready_at(t0 + expected - Duration::from_nanos(1)));
         assert!(pacing.ready_at(t0 + expected));
     }
-    assert_eq!(pacing.step.load(Ordering::Relaxed), 34);
+    assert_eq!(pacing.state.step(), 34);
 
     let unbounded = KeyPacing::with_windows(Duration::from_nanos(1), Duration::MAX)
         .expect("Duration::MAX cap is valid");
@@ -366,7 +366,7 @@ fn with_windows_handles_wide_ratio_and_large_cap_without_overflow() {
         unbounded.empty_at(0, t0);
         assert!(!unbounded.ready_at(t0));
     }
-    assert!(unbounded.step.load(Ordering::Relaxed) < 128);
+    assert!(unbounded.state.step() < 128);
 }
 
 #[test]
@@ -384,7 +384,7 @@ fn empty_at_and_ready_at_saturate_at_u64_max_nanoseconds_without_overflow() {
         assert_eq!(pacing.nanos(at_max_minus_1), u64::MAX - 1);
         assert!(pacing.ready_at(at_max_minus_1));
         pacing.empty_at(0, at_max_minus_1);
-        assert_eq!(pacing.not_before.load(Ordering::Relaxed), u64::MAX);
+        assert_eq!(pacing.state.not_before(), u64::MAX);
         assert!(pacing.ready_at(at_max_minus_1));
     }
 
@@ -396,7 +396,7 @@ fn empty_at_and_ready_at_saturate_at_u64_max_nanoseconds_without_overflow() {
         assert_eq!(pacing.nanos(at_max), u64::MAX);
         assert!(pacing.ready_at(at_max));
         pacing.empty_at(0, at_max);
-        assert_eq!(pacing.not_before.load(Ordering::Relaxed), u64::MAX);
+        assert_eq!(pacing.state.not_before(), u64::MAX);
         assert!(pacing.ready_at(at_max));
     }
 
@@ -404,7 +404,7 @@ fn empty_at_and_ready_at_saturate_at_u64_max_nanoseconds_without_overflow() {
         assert_eq!(pacing.nanos(at_max_plus_1), u64::MAX);
         assert!(pacing.ready_at(at_max_plus_1));
         pacing.empty_at(0, at_max_plus_1);
-        assert_eq!(pacing.not_before.load(Ordering::Relaxed), u64::MAX);
+        assert_eq!(pacing.state.not_before(), u64::MAX);
         assert!(pacing.ready_at(at_max_plus_1));
     }
 }
@@ -418,4 +418,25 @@ fn a_second_key_is_dropped_not_leaked_in_a_release_build() {
     assert_eq!(drops.load(SeqCst), 1, "the first was dropped");
     drop(slot);
     assert_eq!(drops.load(SeqCst), 2);
+}
+
+#[test]
+#[cfg(debug_assertions)]
+fn a_displaced_key_is_dropped_and_the_incoming_key_stays_home() {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    let first = Arc::new(AtomicUsize::new(0));
+    let incoming = Arc::new(AtomicUsize::new(0));
+    let slot = KeySlot::with_key(Key::boxed(&first));
+
+    let result = catch_unwind(AssertUnwindSafe(|| slot.home(Key::boxed(&incoming))));
+    assert!(result.is_err());
+    assert_eq!(first.load(SeqCst), 1);
+    assert_eq!(incoming.load(SeqCst), 0);
+    let key = slot.take().expect("the incoming key stays home");
+    assert!(Arc::ptr_eq(&key.drops, &incoming));
+    drop(key);
+    drop(slot);
+    assert_eq!(first.load(SeqCst), 1);
+    assert_eq!(incoming.load(SeqCst), 1);
 }

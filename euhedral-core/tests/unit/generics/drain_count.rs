@@ -128,7 +128,7 @@ fn closing_while_live_refuses_top_level_admit_allows_nested_follow_ups_and_drain
 #[test]
 fn capacity_limit_refuses_without_overflowing_closed_bit_or_wrapping() {
     let open_full = DrainCount {
-        state: AtomicUsize::new(CLOSED - 1),
+        state: State::new(CLOSED - 1),
     };
     assert_eq!(open_full.live(), CLOSED - 1);
     assert!(!open_full.is_closed());
@@ -148,7 +148,7 @@ fn capacity_limit_refuses_without_overflowing_closed_bit_or_wrapping() {
     assert!(!open_full.is_closed());
 
     let closed_full = DrainCount {
-        state: AtomicUsize::new(CLOSED | (CLOSED - 1)),
+        state: State::new(CLOSED | (CLOSED - 1)),
     };
     assert_eq!(closed_full.live(), CLOSED - 1);
     assert!(closed_full.is_closed());

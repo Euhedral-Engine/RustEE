@@ -28,17 +28,41 @@ The [switch](frames/header.md#ordering-proof-handles) and
 [seed](frames/pipeline.md#seed-ordering-proof-handles) proofs use the
 ordering handles exported by `euhedral_core::frame_ordering`.
 
+## Generics
+
+- [Interfaces](generics/interfaces.md) separate recommended pull behavior
+  from checked defaults and ownership transfers. Third-party implementations
+  of required methods and overrides are outside the proofs.
+- [Default executor operations](generics/executors.md) cover dispatch,
+  finalizer selection, batch order and recovery under callback contracts.
+- [Source access](generics/source-cell.md) tracks the exclusive permit from claim to release.
+- [Receiver publication](generics/downstream-slot.md) connects a live observation or
+  notifying completion to the installer's original view. For overlapping attachment
+  and completion, the proof identifies one notification owner given a valid order
+  of SeqCst events and agreement on the history entries they read.
+- [Admission and drain](generics/drain-count.md) cover refusal, closing and the unique transition to closed and empty.
+- [Key ownership and pacing](generics/key-slot.md) cover key transfers, polling windows and deadlines.
+
+Verus clients import `ViewSeen` and the `source`, `downstream`, `drain`,
+`key` and `pacing` modules from `euhedral_core::generic_ordering`.
+Use `proof_with!` to supply the thread view and bind receipts on a call.
+For example, `drain::State::close` returns true exactly when the caller
+receives the drain permission.
+
 ## Verification scope
 
-The [core proof module](../src/verus/mod.rs) loads production ingest and frame
-operations by path with ghost state enabled. Native builds load those
+The [core proof module](../src/verus/mod.rs) loads production ingest, frame
+and generics operations by path with ghost state enabled. Native builds load those
 operations through adapters. The [file manifest](../verus-files.toml) lists
 checked files and pins the erased permission alias, crate root and proof
 module declarations.
 
 The native source checks compare module declarations, dispatch bodies,
 arguments and result handling against the reviewed sources for
-[ingest](../../tests/verus_trust/ingest.rs) and [frames](../../tests/verus_trust/frames.rs). The [trust checks](../../docs/verus/trust-checks.md)
+[ingest](../../tests/verus_trust/ingest.rs),
+[frames](../../tests/verus_trust/frames.rs) and
+[generics](../../tests/verus_trust/generics.rs).
+The [trust checks](../../docs/verus/trust-checks.md)
 audit the boundary between the verified and native builds. Native callbacks
 require review.
 

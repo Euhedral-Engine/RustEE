@@ -4,19 +4,6 @@ use vstd::prelude::*;
 
 verus! {
 
-#[inline]
-pub(super) fn settle_offer<F>(
-    offered: Result<(), F>,
-    on_refusal: impl FnOnce(F),
-)
-    requires offered matches Err(rejected) ==> on_refusal.requires((rejected,)),
-    ensures offered matches Err(rejected) ==> on_refusal.ensures((rejected,), ()),
-{
-    if let Err(rejected) = offered {
-        on_refusal(rejected);
-    }
-}
-
 pub(super) enum Action<M, P, T> {
     Advance(M),
     Park(P),

@@ -1,8 +1,10 @@
 // verus: trusted
-//! Checks the operation bodies shared by core ingest adapters and frame forms.
+//! Checks the operation bodies shared by core adapters.
 
 // The native runtime uses hardware utilities for placement outside the ingest proofs.
 use euhedral_hardware_utils as _;
+use frame_ownership::{discard, dispatch_owner, on_error};
+use runnable_task::run as invoke;
 
 #[path = "../ingest/access.rs"]
 mod access;
@@ -26,6 +28,10 @@ mod contracts;
 mod demand;
 #[path = "../ingest/dead_letter/dispatch.rs"]
 mod dispatch;
+#[path = "../generics/downstream_slot/publication.rs"]
+pub(crate) mod downstream_publication;
+#[path = "../generics/drain_count/state.rs"]
+pub(crate) mod drain_state;
 #[path = "../frames/base/batch.rs"]
 mod frame_batch;
 #[path = "../frames/verus/defaults.rs"]
@@ -38,12 +44,26 @@ pub(crate) mod frame_ordering_receipts;
 mod frame_ownership;
 #[path = "../frames/verus/ownership.rs"]
 mod frame_ownership_client;
+#[path = "../generics/base/batch.rs"]
+mod generic_batch;
+#[path = "../generics/base/defaults.rs"]
+mod generic_defaults;
+#[path = "../generics/base/execution.rs"]
+mod generic_execution;
+#[path = "../generics/verus/executor.rs"]
+mod generic_executor_client;
+#[path = "../generics/verus/interfaces.rs"]
+mod generic_interfaces_client;
 #[path = "../frames/base/header_flags.rs"]
 mod header_flags;
 #[path = "../frames/verus/header.rs"]
 mod header_proof;
 #[path = "../frames/base/header_values.rs"]
 pub(crate) mod header_values;
+#[path = "../generics/key_slot/home.rs"]
+pub(crate) mod key_home;
+#[path = "../generics/key_slot/pacing.rs"]
+pub(crate) mod key_pacing;
 #[path = "../frames/once/continuation.rs"]
 mod once_continuation;
 #[path = "../ingest/pipeline_runner/outcome.rs"]
@@ -62,6 +82,8 @@ mod runnable_task;
 mod signal;
 #[path = "../ingest/single_use/slot.rs"]
 mod slot;
+#[path = "../generics/source_cell/claim.rs"]
+pub(crate) mod source_claim;
 #[path = "../frames/step/terminal.rs"]
 mod step_terminal;
 #[path = "../frames/step/transfer.rs"]

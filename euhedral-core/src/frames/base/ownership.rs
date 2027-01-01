@@ -50,7 +50,7 @@ pub(super) fn cast_pointer<T, U>(pointer: *mut T) -> (cast: *mut U)
 }
 
 #[inline(always)]
-pub(super) fn dispatch_owner<T, R>(
+pub(crate) fn dispatch_owner<T, R>(
     owner: T,
     dispatch: impl FnOnce(T) -> R,
 ) -> (out: R)
@@ -58,6 +58,16 @@ pub(super) fn dispatch_owner<T, R>(
     ensures dispatch.ensures((owner,), out),
 {
     dispatch(owner)
+}
+
+#[inline]
+pub(crate) fn on_error<E>(result: Result<(), E>, handle: impl FnOnce(E))
+    requires result matches Err(error) ==> handle.requires((error,)),
+    ensures result matches Err(error) ==> handle.ensures((error,), ()),
+{
+    if let Err(error) = result {
+        handle(error);
+    }
 }
 
 #[inline]
@@ -81,7 +91,7 @@ pub(super) fn success<E>() -> (out: Result<(), E>)
 }
 
 #[inline]
-pub(super) fn discard<T>(value: T) {
+pub(crate) fn discard<T>(value: T) {
     let _ = value;
 }
 

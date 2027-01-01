@@ -1,8 +1,8 @@
-use std::fmt;
-use std::sync::atomic::{AtomicUsize, Ordering};
+mod state;
 
-/// High bit set once the counter stops accepting top-level admissions.
-const CLOSED: usize = 1 << (usize::BITS - 1);
+use state::{CLOSED, State};
+use std::fmt;
+use std::sync::atomic::Ordering;
 
 /// Result of retiring one unit from a [`DrainCount`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -28,14 +28,14 @@ pub enum RetireOutcome {
 /// Across all concurrent [`close`](Self::close) and [`retire`](Self::retire) calls, at most one
 /// call observes the drain transition (`close() == true` or `retire() == RetireOutcome::Drained`).
 pub struct DrainCount {
-    state: AtomicUsize,
+    state: State,
 }
 
 impl DrainCount {
     /// Creates an open counter with zero live units.
     pub const fn new() -> Self {
         Self {
-            state: AtomicUsize::new(0),
+            state: State::new(0),
         }
     }
 
@@ -43,38 +43,14 @@ impl DrainCount {
     /// capacity. Thread safe.
     #[inline]
     pub fn admit(&self) -> bool {
-        let mut current = self.state.load(Ordering::Acquire);
-        while current < CLOSED - 1 {
-            match self.state.compare_exchange_weak(
-                current,
-                current + 1,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => return true,
-                Err(now) => current = now,
-            }
-        }
-        false
+        self.state.change::<false, false>().is_some()
     }
 
     /// Admits one follow-up unit while open or while closed with at least one live unit. Returns
     /// `false` without changing state once drained or at capacity. Thread safe.
     #[inline]
     pub fn admit_follow_up(&self) -> bool {
-        let mut current = self.state.load(Ordering::Acquire);
-        while current != CLOSED && (current & !CLOSED) < CLOSED - 1 {
-            match self.state.compare_exchange_weak(
-                current,
-                current + 1,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => return true,
-                Err(now) => current = now,
-            }
-        }
-        false
+        self.state.change::<false, true>().is_some()
     }
 
     /// Retires one live unit.
@@ -85,50 +61,36 @@ impl DrainCount {
     #[must_use]
     #[inline]
     pub fn retire(&self) -> RetireOutcome {
-        let mut current = self.state.load(Ordering::Acquire);
-        while current & !CLOSED != 0 {
-            match self.state.compare_exchange_weak(
-                current,
-                current - 1,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => {
-                    return if current == CLOSED | 1 {
-                        RetireOutcome::Drained
-                    } else {
-                        RetireOutcome::Live
-                    };
-                }
-                Err(now) => current = now,
-            }
+        match self.state.change::<true, false>() {
+            None => RetireOutcome::Empty,
+            Some(previous) if previous == CLOSED | 1 => RetireOutcome::Drained,
+            Some(_) => RetireOutcome::Live,
         }
-        RetireOutcome::Empty
     }
 
     /// Closes top-level admission. Returns `true` if and only if this call closed an open counter
     /// with zero live units. Idempotent and thread safe.
     #[inline]
     pub fn close(&self) -> bool {
-        self.state.fetch_or(CLOSED, Ordering::AcqRel) == 0
+        self.state.close()
     }
 
     /// The number of live units not yet retired. Thread safe.
     #[inline]
     pub fn live(&self) -> usize {
-        self.state.load(Ordering::Acquire) & !CLOSED
+        self.state.read(Ordering::Acquire) & !CLOSED
     }
 
     /// Whether [`close`](Self::close) has been called. Thread safe.
     #[inline]
     pub fn is_closed(&self) -> bool {
-        self.state.load(Ordering::Acquire) & CLOSED != 0
+        self.state.read(Ordering::Acquire) & CLOSED != 0
     }
 
     /// Whether the counter is closed and has zero live units. Thread safe.
     #[inline]
     pub fn is_drained(&self) -> bool {
-        self.state.load(Ordering::Acquire) == CLOSED
+        self.state.read(Ordering::Acquire) == CLOSED
     }
 }
 
@@ -140,7 +102,7 @@ impl Default for DrainCount {
 
 impl fmt::Debug for DrainCount {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let state = self.state.load(Ordering::Relaxed);
+        let state = self.state.read(Ordering::Relaxed);
         f.debug_struct("DrainCount")
             .field("live", &(state & !CLOSED))
             .field("closed", &(state & CLOSED != 0))
