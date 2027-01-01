@@ -1,13 +1,12 @@
 // verus: proven
 //! Callback-local owners retain values by epoch.
 
-#[cfg(verus_keep_ghost)]
 use self::native::CellContents;
-use self::native::{borrow_contents, borrow_shared_contents, release_shared, return_contents};
 use self::native::{
     ErasedPtr, Value, WeakValue, clone_strong, data_ptr, downgrade, erased_ptr, project_data,
     upgrade,
 };
+use self::native::{borrow_contents, borrow_shared_contents, release_shared, return_contents};
 #[cfg(verus_keep_ghost)]
 use self::native::{
     data_address, exclusive_owner, exclusive_value, pointer_allocation, shared_owner, shared_value,
@@ -199,6 +198,43 @@ impl Slots<Value> {
 
     pub(super) closed spec fn allocation(&self, id: usize) -> nat {
         strong_allocation(&self.value_list()[id as int].unwrap())
+    }
+
+    /// Installs the typed owner and returns a strong owner for mailbox publication.
+    pub(super) fn set_typed<T: Send + Sync + 'static>(
+        &mut self,
+        id: usize,
+        value: Option<Arc<T>>,
+    ) -> (owners: (Option<Value>, Option<Value>))
+        requires
+            old(self).valid(),
+            id < old(self).epoch_list().len(),
+            old(self).epoch_list()[id as int] > 0,
+        ensures
+            final(self).valid(),
+            final(self).epoch_list() == old(self).epoch_list(),
+            final(self).free_list() == old(self).free_list(),
+            owners.0 == old(self).value_list()[id as int],
+            owners.1.is_some() == value.is_some(),
+            final(self).value_list()[id as int].is_some() == value.is_some(),
+            value.is_some() ==> {
+                let allocation = strong_allocation(&owners.1.unwrap());
+                &&& final(self).allocation(id) == allocation
+                &&& stored_type::<T>(allocation)
+                &&& stored_value::<T>(allocation) == *value.unwrap()
+            },
+            forall|other: int| 0 <= other < old(self).value_list().len() && other != id
+                ==> (#[trigger] final(self).value_list()[other]) == old(self).value_list()[other],
+    {
+        let (stored, published) = match value {
+            Some(value) => {
+                let stored = Value::erase(value);
+                let published = clone_strong(&stored);
+                (Some(stored), Some(published))
+            }
+            None => (None, None),
+        };
+        (self.replace(id, stored), published)
     }
 
     pub(super) fn project<T: Send + Sync + 'static>(&self, id: usize, epoch: u64)
@@ -438,6 +474,15 @@ pub(super) fn with_snapshot<T, R>(
     let snapshot = held.as_slice();
     proof { assert(snapshot@ == shared_value(&held)@); }
     guarded(snapshot)
+}
+
+impl SnapshotEntry<EntryValue> {
+    #[inline]
+    pub(super) fn from_slot(epoch: u64, slot: SnapshotSlot) -> (entry: Self)
+        ensures entry.epoch == epoch, entry.value.owned_slot() == slot, entry.value.valid(),
+    {
+        Self { epoch, value: EntryValue::new(slot) }
+    }
 }
 
 /// Installs a published entry and returns the displaced owner.
@@ -774,4 +819,80 @@ impl RetainedCache {
         proof_with! { |= _after }
         pointer
     }
+
+    #[inline]
+    #[verus_spec(value =>
+        with Tracked(contents): Tracked<&CellContents<Held<Value>>>
+        requires self.owns(contents),
+        ensures value.is_some() <==> exists|i: int| 0 <= i < contents.value().entries().len()
+            && (#[trigger] contents.value().entries()[i]).0 == epoch,
+    )]
+    #[allow(
+        clippy::needless_lifetimes,
+        reason = "the return borrows the cache, not the proof permission"
+    )]
+    pub(super) fn get<'cache, T: Send + Sync + 'static>(
+        &'cache self,
+        epoch: u64,
+    ) -> Option<Option<&'cache T>> {
+        proof_with! { Tracked(contents) }
+        let found = self.pin(epoch);
+        let pointer = found?;
+        // SAFETY: the successful lookup identifies an owner that the borrowed cache retains.
+        let value = unsafe {
+            proof_with! { Tracked(contents) }
+            native::project_cached(pointer, self)
+        };
+        Some(value)
+    }
+
+    #[inline]
+    #[verus_spec(projected =>
+        with Tracked(contents): Tracked<CellContents<Held<Value>>>
+            -> after: Tracked<CellContents<Held<Value>>>
+        requires self.owns(&contents),
+        ensures
+            self.owns(&after@),
+            after@.value().entries() == contents.value().entries().push((epoch, value)),
+            projected.is_some() <==> stored_type::<T>(strong_allocation(&value)),
+            projected.is_some() ==> *projected.unwrap() == stored_value::<T>(strong_allocation(&value)),
+    )]
+    pub(super) fn keep<T: Send + Sync + 'static>(&self, epoch: u64, value: Value) -> Option<&T> {
+        proof_decl! { let tracked after; let ghost retained_owner = value; }
+        let pointer = {
+            proof_with! { Tracked(contents) => Tracked(after) }
+            self.retain(epoch, value)
+        };
+        proof! {
+            let entries = after.value().entries();
+            let last = entries.len() as int - 1;
+            assert(entries[last] == (epoch, retained_owner));
+            assert(strong_allocation(&entries[last].1) == pointer_allocation(&pointer));
+        }
+        // SAFETY: retain transfers the matching strong owner into this borrowed cache.
+        let projected = unsafe {
+            proof_with! { Tracked(&after) }
+            native::project_cached(pointer, self)
+        };
+        proof_with! { |= Tracked(after) }
+        projected
+    }
+}
+
+#[verus_verify]
+#[inline]
+#[verus_spec(
+    requires forall|cache: &RetainedCache, contents: Tracked<CellContents<Held<Value>>>|
+        cache.owns(&contents@) && contents@.value().entries().len() == 0
+            ==> run.requires((cache, contents)),
+)]
+pub(super) fn with_retained_cache<R>(
+    run: impl FnOnce(&RetainedCache, Tracked<CellContents<Held<Value>>>) -> R,
+) -> R {
+    proof_decl! { let tracked contents; }
+    let cache = {
+        proof_with! { => Tracked(contents) }
+        RetainedCache::new()
+    };
+    verus_exec_expr! { run(&cache, Tracked(contents)) }
 }
