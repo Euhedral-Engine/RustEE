@@ -153,7 +153,9 @@ impl<H: HttpService> QuicEndpointSource<H> {
     ) {
         match event {
             H3Event::RequestHeaders { stream_id, head } => {
-                if !Self::admit_connection(state, handle) {
+                if !Self::admit_connection(state, handle)
+                    || state.live_conns.get(&handle.0).is_some_and(|c| c.closed)
+                {
                     return;
                 }
                 state.counters.inc_requests();
@@ -170,6 +172,9 @@ impl<H: HttpService> QuicEndpointSource<H> {
                             state, handle, stream_id, &resp_head, body, true,
                         );
                         self.stop_h3_recv(state, handle, stream_id);
+                        if resp_head.close_connection {
+                            self.drain_h3_responses(state, handle);
+                        }
                     }
                     RouteDecision::Handle {
                         method,
@@ -514,6 +519,7 @@ impl<H: HttpService> QuicEndpointSource<H> {
             request_ended: false,
             response_head_sent: false,
             response_done: false,
+            close_after_response: false,
             kill_switch,
             cancel_handle,
             drain_handle,

@@ -36,12 +36,23 @@ impl<H: HttpService> QuicEndpointSource<H> {
             if token.stream_gen_id().wrapping_sub(conn.first_gen) > u32::MAX / 2 {
                 return;
             }
-            let abort = matches!(cmd, OutboundCmd::AbortConnection { .. });
-            if conn.closed && !abort {
+            if matches!(cmd, OutboundCmd::AbortConnection { .. }) {
+                conn.closed = true;
+                self.abort_h3_connection(state, handle);
                 return;
             }
-            conn.closed = true;
-            self.on_close_conn(state, handle);
+            if conn.closed {
+                return;
+            }
+            if let Some(&key) = state.token_to_stream.get(&token)
+                && state
+                    .streams
+                    .get(&key)
+                    .is_some_and(|s| s.response_head_sent && !s.response_done)
+            {
+                self.finish_h3_body(state, handle, key.1);
+            }
+            self.drain_h3_responses(state, handle);
             return;
         }
         let Some(&key) = state.token_to_stream.get(&token) else {
@@ -65,6 +76,7 @@ impl<H: HttpService> QuicEndpointSource<H> {
                 if let Some(s) = state.streams.get_mut(&key) {
                     s.response_head_sent = true;
                     s.response_done = end_stream;
+                    s.close_after_response = end_stream && head.close_connection;
                 }
                 self.send_h3_response_and_body(state, handle, stream_id, &head, body, end_stream);
                 finished = end_stream;
@@ -72,6 +84,7 @@ impl<H: HttpService> QuicEndpointSource<H> {
             OutboundCmd::OpenStream { head, .. } => {
                 if let Some(s) = state.streams.get_mut(&key) {
                     s.response_head_sent = true;
+                    s.close_after_response = head.close_connection;
                 }
                 self.send_h3_response_and_body(
                     state,
@@ -141,20 +154,7 @@ impl<H: HttpService> QuicEndpointSource<H> {
                 finished = true;
             }
             OutboundCmd::Complete { .. } => {
-                let now = state.now();
-                let mut events = Vec::new();
-                let mut transmits = Vec::new();
-                let _ = state.core.send_data(
-                    handle,
-                    now,
-                    stream_id,
-                    PieceChain::empty(),
-                    true,
-                    &mut events,
-                    &mut transmits,
-                );
-                self.flush_transmits(state, &mut transmits);
-                self.process_endpoint_events(state, &mut events);
+                self.finish_h3_body(state, handle, stream_id);
                 finished = true;
             }
             OutboundCmd::Reset { error, .. } => {
@@ -196,6 +196,15 @@ impl<H: HttpService> QuicEndpointSource<H> {
             }
         }
 
+        if finished
+            && state
+                .streams
+                .get(&key)
+                .is_some_and(|s| s.close_after_response)
+        {
+            self.drain_h3_responses(state, handle);
+            return;
+        }
         if finished {
             if let Some(s) = state.streams.get_mut(&key) {
                 s.response_done = true;
@@ -216,6 +225,28 @@ impl<H: HttpService> QuicEndpointSource<H> {
                 }
             }
         }
+    }
+
+    fn finish_h3_body(
+        self: &Arc<Self>,
+        state: &mut QuicState<H>,
+        handle: ConnectionHandle,
+        stream_id: u64,
+    ) {
+        let now = state.now();
+        let mut events = Vec::new();
+        let mut transmits = Vec::new();
+        let _ = state.core.send_data(
+            handle,
+            now,
+            stream_id,
+            PieceChain::empty(),
+            true,
+            &mut events,
+            &mut transmits,
+        );
+        self.flush_transmits(state, &mut transmits);
+        self.process_endpoint_events(state, &mut events);
     }
 
     pub(super) fn send_h3_response_and_body(
