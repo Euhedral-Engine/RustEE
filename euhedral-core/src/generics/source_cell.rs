@@ -1,42 +1,19 @@
-//! State that belongs to one lattice source.
-//!
-//! The lattice serializes a source's `pull` and `request`: one worker is inside either at a time,
-//! and the interceptor's claim orders one worker's exit before the next worker's entry. State that
-//! only those calls touch (and the actions [`LatticeReceiver::serialize`] runs in their place)
-//! therefore needs no atomics and no lock. A source's lifecycle calls, which may arrive from any
-//! thread, set atomics instead, and the source applies them to its cell in its next `request` or
-//! `pull`.
-//!
-//! Use a [`SourceCell`] wherever the claim guards state the holder mutates, and a
-//! [`ClaimCell`](euhedral_data_structures::sync::ClaimCell) only where the claim guards no state of its own (Java's
-//! `draining` flag over a queue's consumer role).
-//!
-//! A [`SourceCell`] holds such state and checks the guarantee itself, in every build: entering takes
-//! a claim with one compare-and-set (uncontended under the lattice), so a nested entry, or a direct
-//! call that races the lattice, can never produce two live `&mut` to the state. The source decides
-//! what a refused entry means: [`try_enter`](SourceCell::try_enter) hands the refusal back, as the
-//! ingest sinks' `draining` flag does; [`enter`](SourceCell::enter) panics.
-//!
-//! [`LatticeReceiver::serialize`]: super::LatticeReceiver::serialize
+//! A source can keep plain state behind one claim. Nested or concurrent entry fails.
 
+mod claim;
+
+use claim::Gate;
 use std::cell::UnsafeCell;
 use std::marker::PhantomData;
 use std::mem;
 use std::ops::{Deref, DerefMut};
-use std::sync::atomic::{AtomicUsize, Ordering, fence};
 
-/// State that only a source's `pull` and `request` (and actions `serialize` runs) touch.
-///
-/// Entry takes a claim, a compare-and-set of the entering thread's token into `inside` (`SeqCst` on
-/// success and failure, so a failed claim participates in the `SeqCst` total order for Dekker
-/// wakeups), and the guard's drop gives it back (`Release` store of 0;
-/// [`SourceGuard::release_seq_cst`] uses a `Release` store and `SeqCst` fence for Dekker wakeups).
-/// The state is reached only through a guard, so at most one `&mut T` exists at a time in every
-/// build.
+/// A claim grants exclusive access until the guard releases it. Thread safe for sendable values.
+/// Successful and failed claims use sequential consistency for wakeups.
 pub struct SourceCell<T> {
     value: UnsafeCell<T>,
     /// The token of the thread inside, or 0.
-    inside: AtomicUsize,
+    inside: Gate,
 }
 
 // SAFETY: the value is reached only through a guard, and the claim admits one guard at a time, so
@@ -47,7 +24,7 @@ impl<T> SourceCell<T> {
     pub const fn new(value: T) -> Self {
         Self {
             value: UnsafeCell::new(value),
-            inside: AtomicUsize::new(0),
+            inside: Gate::new(),
         }
     }
 
@@ -78,15 +55,12 @@ impl<T> SourceCell<T> {
     #[inline]
     fn claim(&self) -> Result<SourceGuard<'_, T>, bool> {
         let token = thread_token();
-        match self
-            .inside
-            .compare_exchange(0, token, Ordering::SeqCst, Ordering::SeqCst)
-        {
-            Ok(_) => Ok(SourceGuard {
+        match self.inside.claim(token) {
+            Ok(()) => Ok(SourceGuard {
                 cell: self,
                 marker: PhantomData,
             }),
-            Err(holder) => Err(holder == token),
+            Err(nested) => Err(nested),
         }
     }
 
@@ -146,16 +120,13 @@ unsafe impl<T: Send> Send for SourceGuard<'_, T> {}
 unsafe impl<T: Sync> Sync for SourceGuard<'_, T> {}
 
 impl<T> SourceGuard<'_, T> {
-    /// Gives the claim back with a release store followed by a sequentially consistent fence: reads
-    /// of other state that follow (`Acquire` loads of a queue's counters, a completion flag) are
-    /// ordered after the release with a single StoreLoad barrier. A holder that goes on to look for
-    /// work a refused caller left for it (a pending request) releases this way.
+    /// Releases the claim with a release store and a sequentially consistent fence.
+    /// Use this before checking for work left by a refused caller.
     #[inline]
     pub fn release_seq_cst(self) {
         let cell = self.cell;
         mem::forget(self);
-        cell.inside.store(0, Ordering::Release);
-        fence(Ordering::SeqCst);
+        cell.inside.release_seq_cst();
     }
 }
 
@@ -180,7 +151,7 @@ impl<T> DerefMut for SourceGuard<'_, T> {
 impl<T> Drop for SourceGuard<'_, T> {
     #[inline]
     fn drop(&mut self) {
-        self.cell.inside.store(0, Ordering::Release);
+        self.cell.inside.release();
     }
 }
 

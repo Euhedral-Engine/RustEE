@@ -1,15 +1,17 @@
 //! The one receiver a source pushes to.
 
+mod publication;
+
 use super::{AbstractExecutor, LatticeReceiver, LatticeSource, contain_completion_panic};
 use crate::flow_control::UpstreamInterceptor;
 use crate::frames::{Failure, FrameBox};
 use crate::impls::DefaultExecutor;
 use euhedral_data_structures::sync::{Callback, CompletionHook};
+use publication::Publication;
 use std::cell::UnsafeCell;
 use std::error::Error;
 use std::fmt;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Concrete dispatch handle for a [`LatticeReceiver`], resolved once at attach time.
 #[derive(Clone)]
@@ -156,35 +158,12 @@ impl fmt::Display for SourceComplete {
 
 impl Error for SourceComplete {}
 
-/// A source's receiver, installed once, completed once, and read without a lock.
-///
-/// - `attached` admits one receiver.
-/// - `complete` is the source finishing.
-/// - `live` is "a receiver is installed and not yet told the source completed". Whichever side
-///   clears it, [`attach`](Self::attach) or [`complete`](Self::complete), owns the receiver's
-///   `on_complete`, so the receiver hears it exactly once however the two race.
-///
-/// The receiver's `Arc` stays in the slot until the slot drops. A worker may be reading it through
-/// [`receiver`](Self::receiver) when the source completes, and clearing it under that reader would
-/// need reclamation; `live` is what ends its use.
-///
-/// The `Arc` sits inline in the slot, with no atomic of its own: `attached` admits one writer, which writes it before
-/// it stores `live` (sequentially consistent, so a release), and every reader gets to it through a `live` it saw set
-/// (an acquire load, or the swap in `complete`). A read costs the `live` load and no pointer hop.
-///
-/// Every method touches atomics only. A source's lifecycle calls (`complete`, and any clear or kill
-/// it offers) may arrive from any thread while a worker is inside its `request` or `pull`, so they
-/// set atomic state, and the work that needs the source's plain state ([`SourceCell`](super::SourceCell))
-/// happens in the source's next `request` or `pull`, where it is the only user.
+/// Installs one receiver and notifies it once on completion. Thread safe.
+/// Borrowed handles remain valid while the slot lives, even after completion.
 pub struct DownstreamSlot {
-    attached: AtomicBool,
-    complete: AtomicBool,
-    live: AtomicBool,
-    /// Written once, by the attach that won `attached`, before it sets `live`; read only after a `live` that was set.
+    publication: Publication,
     receiver: UnsafeCell<Option<Arc<dyn LatticeReceiver>>>,
-    /// Concrete dispatch target for `receiver`, written once alongside `receiver` before `live` is set.
     fast: UnsafeCell<FastTarget>,
-    /// Fires when the slot completes.
     hook: CompletionHook,
 }
 
@@ -196,9 +175,7 @@ impl DownstreamSlot {
     #[cfg(not(loom))]
     pub const fn new() -> Self {
         Self {
-            attached: AtomicBool::new(false),
-            complete: AtomicBool::new(false),
-            live: AtomicBool::new(false),
+            publication: Publication::new(),
             receiver: UnsafeCell::new(None),
             fast: UnsafeCell::new(FastTarget::Custom),
             hook: CompletionHook::new(),
@@ -209,30 +186,17 @@ impl DownstreamSlot {
     #[cfg(loom)]
     pub fn new() -> Self {
         Self {
-            attached: AtomicBool::new(false),
-            complete: AtomicBool::new(false),
-            live: AtomicBool::new(false),
+            publication: Publication::new(),
             receiver: UnsafeCell::new(None),
             fast: UnsafeCell::new(FastTarget::Custom),
             hook: CompletionHook::new(),
         }
     }
 
-    /// Takes `receiver` as the downstream of `source`.
-    ///
-    /// - A second receiver is told [`on_error`](LatticeReceiver::on_error) and the first is left
-    ///   alone.
-    /// - Once the slot is complete, a receiver is told [`on_complete`](LatticeReceiver::on_complete)
-    ///   and nothing is installed.
-    /// - Otherwise the receiver is installed and `live` is set. If the slot completed meanwhile,
-    ///   the attach that clears `live` delivers `on_complete`. The receiver is then handed
-    ///   `source` through [`add_upstream`](super::LatticeTerminal::add_upstream).
+    /// Installs a receiver and registers the source upstream. A second receiver gets
+    /// [`AlreadyAttached`]. An already complete source immediately reports completion.
     pub fn attach(&self, source: Arc<dyn LatticeSource>, receiver: Arc<dyn LatticeReceiver>) {
-        if self
-            .attached
-            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-            .is_err()
-        {
+        if !self.publication.reserve() {
             receiver.on_error(Failure::from(AlreadyAttached));
             return;
         }
@@ -246,15 +210,8 @@ impl DownstreamSlot {
             *self.receiver.get() = Some(receiver.clone());
             *self.fast.get() = fast;
         }
-        self.live.store(true, Ordering::SeqCst);
-        // `complete` may have run between the check above and the store. Whichever side clears
-        // `live` owns the notification.
-        if self.complete.load(Ordering::SeqCst)
-            && self
-                .live
-                .compare_exchange(true, false, Ordering::SeqCst, Ordering::SeqCst)
-                .is_ok()
-        {
+        // Whichever side clears the live flag owns notification.
+        if self.publication.publish() {
             receiver.on_complete();
         }
         receiver.add_upstream(source);
@@ -263,7 +220,7 @@ impl DownstreamSlot {
     /// The receiver while the slot is live: installed and not completed.
     #[inline]
     pub fn receiver(&self) -> Option<&Arc<dyn LatticeReceiver>> {
-        if self.live.load(Ordering::Acquire) {
+        if self.publication.observe() {
             // SAFETY: `live` was set after the receiver was written, and nothing writes it again.
             unsafe { (*self.receiver.get()).as_ref() }
         } else {
@@ -277,7 +234,7 @@ impl DownstreamSlot {
     /// Thread safe: lock-free and safe to call concurrently from any thread.
     #[inline]
     pub fn fast_receiver(&self) -> Option<FastReceiverRef<'_>> {
-        if self.live.load(Ordering::Acquire) {
+        if self.publication.observe() {
             // SAFETY: `live` was set after both `receiver` and `fast` were written, and nothing
             // writes them again.
             unsafe {
@@ -304,14 +261,10 @@ impl DownstreamSlot {
     /// It does not run the callback of [`on_complete`](Self::on_complete): the source calls
     /// [`fire_completion`](Self::fire_completion) once it has released what it holds.
     pub fn complete(&self) -> bool {
-        if self
-            .complete
-            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-            .is_err()
-        {
+        let Some(notify) = self.publication.finish() else {
             return false;
-        }
-        if self.live.swap(false, Ordering::SeqCst) {
+        };
+        if notify {
             // SAFETY: the swap saw `live` set, which was after the receiver was written; nothing writes it again.
             if let Some(receiver) = unsafe { (*self.receiver.get()).as_ref() } {
                 contain_completion_panic(|| receiver.on_complete());
@@ -349,7 +302,7 @@ impl DownstreamSlot {
 
     #[inline]
     pub fn is_complete(&self) -> bool {
-        self.complete.load(Ordering::Acquire)
+        self.publication.is_complete()
     }
 }
 
@@ -361,10 +314,11 @@ impl Default for DownstreamSlot {
 
 impl fmt::Debug for DownstreamSlot {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let (attached, complete, live) = self.publication.snapshot();
         f.debug_struct("DownstreamSlot")
-            .field("attached", &self.attached.load(Ordering::Relaxed))
-            .field("complete", &self.complete.load(Ordering::Relaxed))
-            .field("live", &self.live.load(Ordering::Relaxed))
+            .field("attached", &attached)
+            .field("complete", &complete)
+            .field("live", &live)
             .finish()
     }
 }
