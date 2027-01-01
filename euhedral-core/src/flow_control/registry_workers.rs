@@ -101,6 +101,10 @@ pub(super) fn withdraw_worker<T, E>(workers: &mut Vec<Worker<T, E>>, queue_id: u
         session.published_offer(&receipt@, item),
     opens_invariants any
 )]
+#[allow(
+    clippy::unused_unit,
+    reason = "the verified signature returns a tracked receipt"
+)]
 pub(super) fn publish_registered<T, E>(workers: &[Worker<T, E>], index: usize, item: E) {
     proof_with! { Tracked(session), Tracked(observer), Tracked(budget), Tracked(view) => Tracked(receipt) }
     let () = publish(&workers[index].producer, item);
