@@ -28,6 +28,7 @@ mod registry_workers;
 #[cfg(test)]
 #[path = "../../tests/unit/flow_control/testing.rs"]
 pub(crate) mod testing;
+mod upstream_handoff;
 #[cfg(not(verus_keep_ghost))]
 pub mod upstream_queue;
 #[cfg(not(verus_keep_ghost))]

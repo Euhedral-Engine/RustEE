@@ -210,7 +210,12 @@ impl Fixture {
     fn new() -> Self {
         let (handles, producer, consumer) = MpscQueue::new_with_handles(64);
         let count = Arc::new(PaddedAtomicLong::new(0));
-        let queue = UpstreamQueue::new(Some(0), consumer, producer, count.clone(), 8);
+        let queue = UpstreamQueue::new(
+            Some(0),
+            UpstreamHandoff::from_handles(consumer, producer),
+            count.clone(),
+            8,
+        );
         Self {
             queue,
             handles,
@@ -1284,8 +1289,7 @@ fn worker_queues_get_independent_shuffle_seeds() {
             let (_, producer, consumer) = MpscQueue::new_with_handles(64);
             UpstreamQueue::new(
                 Some(cpu),
-                consumer,
-                producer,
+                UpstreamHandoff::from_handles(consumer, producer),
                 Arc::new(PaddedAtomicLong::new(0)),
                 8,
             )
@@ -1336,7 +1340,12 @@ fn the_shuffle_advances_when_several_contended_handles_return() {
 fn a_full_shuffle_window_flushes_before_taking_more() {
     let (handles, producer, consumer) = MpscQueue::new_with_handles(64);
     let count = Arc::new(PaddedAtomicLong::new(0));
-    let mut queue = UpstreamQueue::new(None, consumer, producer, count.clone(), 2);
+    let mut queue = UpstreamQueue::new(
+        None,
+        UpstreamHandoff::from_handles(consumer, producer),
+        count.clone(),
+        2,
+    );
     let added: Vec<Arc<TestHandle>> = (0..5)
         .map(|_| {
             let handle = Arc::new(TestHandle::default());

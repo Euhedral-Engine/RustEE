@@ -1,9 +1,9 @@
 pub use super::claim::{Claim, ClaimKey};
+use super::upstream_handoff::UpstreamHandoff;
 use super::vertex::UpstreamInterceptor;
 use crate::frames::FrameBox;
 use crate::utils::{ACQUIRE_CONTENTION_SCALE, AverageFlow, FlowContext};
 use euhedral_data_structures::atomics::PaddedAtomicLong;
-use euhedral_data_structures::queues::{Consumer, Multi, Producer, Single};
 use euhedral_data_structures::sync::HotScope;
 use euhedral_hashing::hasher_api;
 use std::any::Any;
@@ -248,8 +248,7 @@ pub enum PullBucketDivisionMode {
 /// by another worker, as a fixed-point EWMA scaled by [`ACQUIRE_CONTENTION_SCALE`].
 pub struct UpstreamQueue {
     cpu: Option<usize>,
-    handles: Consumer<Entry, Single>,
-    requeue: Producer<Entry, Multi>,
+    handles: UpstreamHandoff<Entry>,
     shuffle: Vec<Entry>,
     shuffle_window: usize,
     seed: u64,
@@ -302,10 +301,9 @@ impl UpstreamQueue {
 
     /// A queue consuming `handles`, whose live handle count is `upstream_count`. Handles are
     /// shuffled back through `requeue` in batches of up to `shuffle_window`.
-    pub(crate) fn new(
+    pub(super) fn new(
         cpu: Option<usize>,
-        handles: Consumer<Entry, Single>,
-        requeue: Producer<Entry, Multi>,
+        handles: UpstreamHandoff<Entry>,
         upstream_count: Arc<PaddedAtomicLong>,
         shuffle_window: usize,
     ) -> Self {
@@ -313,7 +311,6 @@ impl UpstreamQueue {
         Self {
             cpu,
             handles,
-            requeue,
             shuffle: Vec::with_capacity(shuffle_window),
             shuffle_window,
             seed: crate::utils::random::next_u64(),
@@ -606,8 +603,7 @@ impl UpstreamQueue {
             } else {
                 None
             };
-            let Some(entry) = preferred.or_else(|| upstream_handoff::poll(&mut self.handles))
-            else {
+            let Some(entry) = preferred.or_else(|| self.handles.poll()) else {
                 if self.shuffle.is_empty() {
                     cycles += 1;
                 } else {
@@ -690,10 +686,8 @@ impl UpstreamQueue {
     }
 
     #[inline]
-    fn offer(&self, entry: Entry) {
-        if self.requeue.offer(entry).is_err() {
-            unreachable!("upstream handle queues are unbounded");
-        }
+    fn offer(&mut self, entry: Entry) {
+        self.handles.offer(entry);
     }
 
     fn retained_handle_count(&self) -> u64 {
@@ -947,6 +941,3 @@ fn scale_acquire_contention(failed: u64, attempts: u64) -> u64 {
 mod tests;
 #[path = "upstream_schedule.rs"]
 mod upstream_schedule;
-
-#[path = "upstream_handoff.rs"]
-mod upstream_handoff;
