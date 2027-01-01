@@ -1,3 +1,4 @@
+use super::edge_flag::EdgeFlag;
 use super::registry::UpstreamRegistry;
 use super::upstream_queue::UpstreamHandle;
 use super::vertex::LatticeVertex;
@@ -152,10 +153,10 @@ pub struct LatticeEdge {
     downstream_state: AtomicU8,
     /// Inline downstream installed once by `install_downstream` and dropped when the edge drops.
     downstream: UnsafeCell<MaybeUninit<Downstream>>,
-    closed: AtomicBool,
+    closed: EdgeFlag,
     /// Whether the receiver below was told the edge completed: the closing thread and an attach that finds the
     /// edge closed both try, and the first to take the flag tells.
-    told: AtomicBool,
+    told: EdgeFlag,
 }
 
 // SAFETY: `downstream` is written once by the single thread that transitions `downstream_state`
@@ -188,8 +189,8 @@ impl LatticeEdge {
             parent: registry.cell(),
             downstream_state: AtomicU8::new(DOWNSTREAM_EMPTY),
             downstream: UnsafeCell::new(MaybeUninit::uninit()),
-            closed: AtomicBool::new(false),
-            told: AtomicBool::new(false),
+            closed: EdgeFlag::new(),
+            told: EdgeFlag::new(),
         }
     }
 
@@ -472,7 +473,7 @@ impl LatticeEdge {
     /// Tells the receiver below, if any, that the edge completed, unless something did already.
     fn tell_complete(&self) {
         if let Some(Downstream::Receiver(receiver)) = self.downstream()
-            && !self.told.swap(true, Ordering::SeqCst)
+            && self.told.set().0
         {
             receiver.on_complete();
         }
@@ -481,7 +482,7 @@ impl LatticeEdge {
     /// Closes the edge for good: pushes stop reaching its downstream, and a receiver is told it is complete.
     /// Returns whether this call closed it.
     pub fn close_edge(&self) -> bool {
-        if self.closed.swap(true, Ordering::SeqCst) {
+        if !self.closed.set().0 {
             return false;
         }
         // Pairs with the attach that sets the downstream and then reads the flag: either that attach sees the edge
