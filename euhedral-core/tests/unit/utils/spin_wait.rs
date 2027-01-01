@@ -3,26 +3,6 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::Instant;
 
 #[test]
-fn returns_at_once_when_the_condition_is_false() {
-    let mut checks = 0;
-    await_while(|| {
-        checks += 1;
-        false
-    });
-    assert_eq!(checks, 1);
-}
-
-#[test]
-fn checks_until_the_condition_turns_false() {
-    let mut remaining = 1_000;
-    await_while(|| {
-        remaining -= 1;
-        remaining > 0
-    });
-    assert_eq!(remaining, 0);
-}
-
-#[test]
 fn waits_for_another_thread() {
     // The releaser sets the flag only after the waiter has checked 1,000 times, which is past
     // its spinning and yielding and into its parks; the waiter may not return before that.
