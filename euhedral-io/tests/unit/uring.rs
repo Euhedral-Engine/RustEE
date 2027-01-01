@@ -39,7 +39,7 @@ impl Ring {
     }
 
     fn push_raw_entry_for_test(&self, entry: squeue::Entry, enter: &Enter) {
-        let guard = self.sq.try_claim().expect("test ring sq is free");
+        let mut guard = self.sq.try_claim().expect("test ring sq is free");
         {
             // SAFETY: `guard` holds exclusive access to `self.sq`; test passes a `Nop` entry.
             let mut sq = unsafe { self.uring.submission_shared() };
@@ -49,7 +49,7 @@ impl Ring {
             sq.sync();
             self.in_kernel.fetch_add(1, Ordering::AcqRel);
         }
-        self.submit_sq(enter);
+        self.submit_sq(&mut guard, enter);
         guard.release_seq_cst();
     }
 }
@@ -3977,6 +3977,146 @@ mod submitter_exit {
             );
             io.reap();
         }
+    }
+
+    fn interrupted_split_receive(
+        timeout_first: bool,
+    ) -> (Arc<AsyncIo>, OpId, UnixStream, UnixStream) {
+        let calls = AtomicUsize::new(0);
+        let release = Arc::new(AtomicBool::new(false));
+        let released = release.clone();
+        let io = AsyncIo::open_with(
+            Box::new(
+                move |submitter| match calls.fetch_add(1, Ordering::Relaxed) {
+                    0 => Err(io::Error::from_raw_os_error(libc::EBUSY)),
+                    // SAFETY: submit one pinned receive with no wait or signal mask.
+                    1 => unsafe { submitter.enter::<libc::sigset_t>(1, 0, 0, None) },
+                    2 => submitter.submit(),
+                    _ if !released.load(Ordering::Acquire) => {
+                        Err(io::Error::from_raw_os_error(libc::EBUSY))
+                    }
+                    _ => submitter.submit(),
+                },
+            ),
+            MAX_PIECE,
+        )
+        .unwrap();
+        io.preserve_socket_operations_on_thread_exit();
+        let (mut ours, mut peer) = UnixStream::pair().unwrap();
+        let (id, original) = thread::scope(|s| {
+            s.spawn(|| {
+                let id = io
+                    .recv_with(
+                        ours.as_raw_fd(),
+                        buf(1),
+                        OpOptions {
+                            limit: Some(Duration::from_secs(3600)),
+                        },
+                        then(1),
+                    )
+                    .unwrap();
+                let ring = uring_of(&io).ring().unwrap();
+                let original = Arc::downgrade(&ring.sq.try_claim().unwrap()[0].limit);
+                io.reap();
+                if timeout_first {
+                    reap_to(&io, 1);
+                    assert_eq!(ring.cq.try_enter().unwrap().detached.len(), 1);
+                }
+                (id, original)
+            })
+            .join()
+            .unwrap()
+        });
+        let ring = uring_of(&io).rings[0].get().unwrap();
+        // Wake the old driver without letting a replacement consume the wake byte.
+        let guard = ring.sq.try_claim().unwrap();
+        peer.write_all(&[7]).unwrap();
+        reap_to(&io, if timeout_first { 2 } else { 1 });
+        assert_eq!(io.unreaped_count(), 1);
+        ours.set_nonblocking(true).unwrap();
+        ours.read_exact(&mut [0]).unwrap();
+        ours.set_nonblocking(false).unwrap();
+        drop(guard);
+        reap_to(&io, 2);
+        io.reap();
+        assert_eq!(
+            io.unreaped_count(),
+            1,
+            "the successor must own the interrupted receive"
+        );
+        assert!(ring.cq.try_enter().unwrap().detached.is_empty());
+        {
+            let links = ring.sq.try_claim().unwrap();
+            assert_eq!(links.len(), 1);
+            assert!(Arc::ptr_eq(&links[0].limit, &original.upgrade().unwrap()));
+            assert!(!links[0].limit.split.load(Ordering::Acquire));
+        }
+        release.store(true, Ordering::Release);
+        io.reap();
+        (io, id, ours, peer)
+    }
+
+    #[test]
+    fn a_same_batch_link_rejection_ends_the_interrupted_receive() {
+        use crate::transport::DirectKind;
+        let io = single_ring();
+        let transport = uring_of(&io);
+        let ring = transport.ring().unwrap();
+        let (ours, _silent) = socket_pair(4096);
+        let op = Op {
+            kind: OpKind::Recv {
+                fd: ours.as_raw_fd(),
+            },
+            buf: buf(1).into(),
+            target: OpTarget::Direct(DirectCompletion {
+                then: Then::Io(then(1)),
+                kind: DirectKind::Single,
+                deadline: None,
+                hash: None,
+                cancel: None,
+            }),
+            limit: Some(Limit::after(Duration::from_secs(3600))),
+        };
+        // Model a failed linked pair without sending an invalid SQE to the kernel.
+        let slot = ring.ops.alloc().unwrap();
+        let (token, generation, piece, ()) = ring.ops.open(slot, op, |_, _| ());
+        assert!(!ring.ops.finish_issue(slot, generation, piece));
+        let (_, _, cell) = ring.ops.take_busy(token).unwrap();
+        assert!(matches!(
+            ring.ops.reap_link(token, false),
+            LinkState::Interrupted
+        ));
+        let mut reaper = ring.cq.try_enter().unwrap();
+        assert!(matches!(
+            transport.rearm(&ring, token, &mut reaper),
+            Rearm::Ended(2)
+        ));
+        drop(ring.ops.complete(slot, cell));
+    }
+
+    #[test]
+    fn split_receives_survive_submitter_exit_in_both_completion_orders() {
+        for timeout_first in [false, true] {
+            let (io, _, _ours, mut peer) = interrupted_split_receive(timeout_first);
+            peer.write_all(&[42]).unwrap();
+            let mut frames = poll(&io, 1);
+            let (tag, frame) = frames.pop().unwrap();
+            assert_eq!(tag, 1);
+            let done = frame.done.unwrap();
+            assert_eq!(done.result.unwrap(), 1);
+            assert_eq!(done.buf.bytes, [42]);
+            reap_to(&io, 4);
+            assert_eq!(io.pending(), 0);
+        }
+    }
+
+    #[test]
+    fn a_rearmed_split_receive_keeps_its_original_cancel_id() {
+        let (io, id, _ours, _silent) = interrupted_split_receive(true);
+        io.cancel(id);
+        assert!(Cancelled::is(&only_result(&io)));
+        reap_to(&io, 5);
+        assert_eq!(io.pending(), 0);
     }
 
     #[test]
