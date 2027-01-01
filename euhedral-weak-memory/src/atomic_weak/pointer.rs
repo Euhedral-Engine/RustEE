@@ -275,6 +275,56 @@ impl<T> PAtomicWeakPtr<T> {
         (self.atomic.compare_exchange(expected, value, Ordering::AcqRel, Ordering::Relaxed), Ghost::assume_new())
     }
 
+    /// A strong SeqCst comparison records the actual pointer read and its SC event.
+    #[inline(always)]
+    #[verifier::external_body]
+    #[verifier::atomic]
+    pub fn compare_exchange_sc_event(
+        &self,
+        expected: *mut T,
+        value: *mut T,
+        _local: &mut LocalOrder,
+        Tracked(view): Tracked<&mut ViewSeen>,
+        Tracked(point): Tracked<&mut AtomicPointsTo<*mut T>>,
+    ) -> ((result, update, event, thread): (
+        Result<*mut T, *mut T>, Ghost<UpdateData>, Ghost<Event>, Tracked<IsThread>,
+    ))
+        requires self.loc() == old(point).loc(),
+        ensures
+            update@.success_order == Ordering::SeqCst,
+            update@.failure_order == Some(Ordering::SeqCst),
+            update@.weak == Some(false),
+            records(*old(_local), *final(_local), thread@, event@),
+            match result {
+                Ok(previous) => {
+                    &&& previous.addr() == expected.addr()
+                    &&& update_success(
+                        *old(point), *final(point), old(view)@, final(view)@,
+                        previous, value, Ordering::SeqCst, update@,
+                    )
+                    &&& event@.kind() == (EventKind::Write {
+                        location: self.loc(), timestamp: update@.load_timestamp + 1, seq_cst: true,
+                    })
+                },
+                Err(previous) => {
+                    &&& previous.addr() != expected.addr()
+                    &&& update_fail(
+                        *old(point), *final(point), old(view)@, final(view)@,
+                        previous, Ordering::SeqCst, update@,
+                    )
+                    &&& event@.kind() == (EventKind::FailedCas {
+                        location: self.loc(), source: update@.load_timestamp,
+                    })
+                },
+            },
+        opens_invariants none
+        no_unwind
+    {
+        let result = self.atomic.compare_exchange(expected, value, Ordering::SeqCst, Ordering::SeqCst);
+        let tracked thread = ghost_thread_id();
+        (result, Ghost::assume_new(), Ghost::assume_new(), Tracked(thread))
+    }
+
     #[inline(always)]
     #[verifier::external_body]
     #[verifier::atomic]

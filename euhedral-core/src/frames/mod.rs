@@ -78,7 +78,7 @@ pub use runnable::{RunnableFrame, Task};
 pub use step::{NextStep, StepFrame, Stepper};
 
 #[path = "base/box_owner.rs"]
-mod box_owner;
+pub(crate) mod box_owner;
 #[path = "base/error.rs"]
 mod error;
 #[path = "base/header.rs"]
