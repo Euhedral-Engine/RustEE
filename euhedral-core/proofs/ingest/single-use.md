@@ -30,3 +30,20 @@ Tests check both arrival orders, reentrancy and unwinding through disposal.
 
 The stop guard must return the original frame. The native synchronization
 trait relies on exclusive cell access under the verified protocol.
+
+## Stop, retry and terminal delivery
+
+The [request proof](../../src/ingest/verus/single_use.rs) follows the
+exclusive cursor from construction through a positive stopped pull and
+a positive request. With a live execution terminal, the pull leaves
+ownership in the source and the request delivers the original frame
+to the terminal's executor. The live read acquires the installer's
+published view. This requires the native lookup to return the handle
+stored by the successful installer.
+
+The request completes the slot and invokes both the receiver completion
+operation and the release callback. If completion wins the downstream
+slot, the [publication order](../generics/downstream-slot.md) identifies
+exactly one notification owner given compatible sequentially consistent
+events. A notification permission does not establish what the receiver
+does with the notification.

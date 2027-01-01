@@ -2,6 +2,8 @@
 
 [Verus](https://github.com/verus-lang/verus) checks the release operations
 for [ingest](proofs/README.md#ingest) and selected ingest callers.
+[Delivery and dispatch](proofs/ingest/delivery.md) link the source,
+receiver and default frame finalizers under their callback contracts.
 
 The [frame proofs](proofs/README.md#frames) cover exclusive ownership,
 the [default Frame methods](proofs/frames/ownership.md#default-frame-methods),

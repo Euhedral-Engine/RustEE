@@ -150,3 +150,18 @@ The final destructor uses an ordinary scan once exclusive ownership makes
 further count observations impossible. Initial batch acceptance and a
 global equality between the count and all outstanding items remain open.
 The [core proof boundaries](../../PROOFS.md) apply throughout.
+
+## Receiver handoff
+
+For a [scan with a dispatching consumer](../../src/ingest/verus/queue.rs),
+every delivered item has a negative completion check and a negative stop
+test. Every retained front has a positive completion check or a positive
+stop test. Stopping one partition leaves the remaining budget available
+to later partitions.
+
+The scan debits one held entry per delivered item. Each default dispatch
+starts with that item in an empty execution slot and leaves the slot
+empty. The liveness decision selects the original item on the dead path
+and the post-body result on the live path. For a direct request to the
+default executor, completion is the only stop condition. Other request
+receivers can push the item elsewhere.

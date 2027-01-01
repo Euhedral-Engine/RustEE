@@ -2,6 +2,7 @@
 
 ## Ingest
 
+- [Delivery and dispatch](ingest/delivery.md) connect receiver handoff, executor decisions and default finalization.
 - [Queue](ingest/queue.md) tracks frame ownership across admission, transfer and disposal.
 - [Single-use source](ingest/single-use.md) delivers the original frame at most once.
 - [Fixed batch](ingest/fixed-batch.md) offers frames in input order and stops on refusal.
