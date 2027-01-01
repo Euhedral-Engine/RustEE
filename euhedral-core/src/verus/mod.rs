@@ -1,8 +1,10 @@
 // verus: trusted
-//! Checks the operation bodies shared by core ingest adapters and frame forms.
+//! Checks the operation bodies shared by core adapters.
 
 // The native runtime uses hardware utilities for placement outside the ingest proofs.
 use euhedral_hardware_utils as _;
+use frame_ownership::{discard, dispatch_owner};
+use runnable_task::run as invoke;
 
 #[path = "../ingest/access.rs"]
 mod access;
@@ -38,6 +40,16 @@ pub(crate) mod frame_ordering_receipts;
 mod frame_ownership;
 #[path = "../frames/verus/ownership.rs"]
 mod frame_ownership_client;
+#[path = "../generics/base/batch.rs"]
+mod generic_batch;
+#[path = "../generics/base/defaults.rs"]
+mod generic_defaults;
+#[path = "../generics/base/execution.rs"]
+mod generic_execution;
+#[path = "../generics/verus/executor.rs"]
+mod generic_executor_client;
+#[path = "../generics/verus/interfaces.rs"]
+mod generic_interfaces_client;
 #[path = "../frames/base/header_flags.rs"]
 mod header_flags;
 #[path = "../frames/verus/header.rs"]

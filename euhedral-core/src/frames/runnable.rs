@@ -5,6 +5,7 @@ use std::sync::atomic::AtomicBool;
 
 #[path = "runnable/task.rs"]
 mod task;
+pub(crate) use task::run as invoke;
 
 /// The task a [`RunnableFrame`] runs, shareable between the frames of one pool.
 pub type Task = Arc<dyn Fn() + Send + Sync>;

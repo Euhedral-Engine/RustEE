@@ -7,6 +7,9 @@ The [frame proofs](proofs/README.md#frames) cover exclusive ownership,
 the [default Frame methods](proofs/frames/ownership.md#default-frame-methods),
 header updates and the local behavior of each frame form.
 
+The [generics proofs](proofs/README.md#generics) cover interface defaults,
+ownership transfer, execution and finalizer selection.
+
 ## Boundaries
 
 The [file manifest](verus-files.toml) lists the proved operations and pins

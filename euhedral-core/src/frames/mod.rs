@@ -95,6 +95,7 @@ pub use error::{Failure, FrameError};
 pub use header::FrameHeader;
 pub(crate) use header::PlacementMark;
 use header::randomized_hash;
+pub(crate) use ownership::{discard, dispatch_owner};
 
 use euhedral_data_structures::queues::{CompactPointer, PointerSlot};
 use std::any::{Any, TypeId};

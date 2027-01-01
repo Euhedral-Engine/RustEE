@@ -1,4 +1,4 @@
-use super::LatticeSource;
+use super::{LatticeSource, generic_defaults as defaults};
 use crate::config::{CloneConfig, CloneLivenessRegistry};
 use crate::flow_control::LatticeEdge;
 use crate::metrics::MetricsRegistry;
@@ -7,17 +7,12 @@ use euhedral_hardware_utils::monitor::CoreSnapshot;
 use std::sync::Arc;
 use std::time::Instant;
 
-/// Anything the control plane clones onto each core it places work on.
+/// An object that can create a new instance for each placement.
 ///
-/// A [`ControlPlaneShard`](crate::control_plane::ControlPlaneShard) calls, in order:
-/// [`clone_object`](Self::clone_object), [`input_edge`](Self::input_edge) to attach the clone below
-/// its core's edge, [`set_drain_mode`](Self::set_drain_mode), [`start`](Self::start), then
-/// [`update`](Self::update) with each new utilization of the core. [`input`](Self::input) and
-/// [`output`](Self::output) wire clones to other sources. Every other method has a default suited
-/// to an object without that concern.
+/// A clone typically receives its inputs before startup, then utilization updates
+/// until it closes. Implementations should make concurrent lifecycle calls safe.
 pub trait CloneableObject: Send + Sync + 'static {
-    /// A new instance placed by `config`. How the clone is built is up to the implementation; the
-    /// shard does not call [`first_touch`](Self::first_touch).
+    /// Builds an independent instance with the requested placement.
     fn clone_object(&self, config: &CloneConfig) -> Arc<dyn CloneableObject>;
 
     /// Like [`clone_object`](Self::clone_object), for a clone that runs on `executor`. The default
@@ -25,90 +20,86 @@ pub trait CloneableObject: Send + Sync + 'static {
     fn clone_object_on(
         &self,
         config: &CloneConfig,
-        executor: &PinnedThreadExecutor,
+        _executor: &PinnedThreadExecutor,
     ) -> Arc<dyn CloneableObject> {
-        let _ = executor;
-        self.clone_object(config)
+        defaults::forward(config, |placement| self.clone_object(placement))
     }
 
-    fn start(&self) {}
+    fn start(&self) {
+        defaults::ignore(())
+    }
 
-    /// Called once before [`start`](Self::start), on the clone's own CPU, by whatever builds the
-    /// clone. Objects that allocate should fill their queues and touch their state here, then
-    /// reset it: on Linux, the first touch of a page places it on the NUMA node of the CPU that
-    /// uses it.
-    fn first_touch(&self) {}
+    /// Before startup, touch and reset allocated state on the clone's CPU for local placement.
+    fn first_touch(&self) {
+        defaults::ignore(())
+    }
 
     fn is_started(&self) -> bool {
-        true
+        defaults::ready()
     }
 
     fn ready(&self) -> bool {
-        true
+        defaults::ready()
     }
 
     /// The latest utilization of the clone's core.
     fn update(&self, snapshot: &CoreSnapshot) {
-        let _ = snapshot;
+        defaults::ignore(snapshot);
     }
 
     /// Attaches `stream` as a source of frames for this clone.
     fn input(self: Arc<Self>, stream: Arc<dyn LatticeSource>) {
-        let _ = stream;
+        defaults::ignore(stream);
     }
 
-    /// Attaches this clone below `edge`, the edge its core's frames arrive through: typically with
-    /// [`LatticeEdge::add_downstream`] or [`LatticeEdge::add_downstream_node`]. The default ignores
-    /// it.
+    /// Connects the clone to its input edge. The default ignores the edge.
     fn input_edge(self: Arc<Self>, edge: Arc<LatticeEdge>) {
-        let _ = edge;
+        defaults::ignore(edge);
     }
 
     /// The source this clone emits frames through, if any.
     fn output(&self) -> Option<Arc<dyn LatticeSource>> {
-        None
+        defaults::absent()
     }
 
     fn is_drained(&self) -> bool {
-        true
+        defaults::ready()
     }
 
     fn set_drain_mode(&self, drain: bool) {
-        let _ = drain;
+        defaults::ignore(drain);
     }
 
-    /// Clears trial-specific buffered work and controller state before another policy is
-    /// activated, and reports how many buffered frames it dropped. An object that owns
-    /// single-consumer queues must reset them on their owning thread and acknowledge before
-    /// `deadline`.
-    ///
-    /// The lattice also calls it once on a clone it has closed, to drop the frames the clone still
-    /// holds: the call must drop all of them. It may come after the shutdown deadline with a worker
-    /// still running, so on a closed clone it must not wait for that worker.
+    /// Clears trial-specific buffered work and controller state and returns the
+    /// number of buffered frames dropped. Reset single-consumer state on its owning
+    /// thread and acknowledge by the deadline. After close, drop all remaining
+    /// frames without waiting for that thread.
     fn reset(&self, deadline: Instant) -> u64 {
-        let _ = deadline;
-        0
+        defaults::reset(deadline)
     }
 
-    fn dump_locks(&self) {}
+    fn dump_locks(&self) {
+        defaults::ignore(())
+    }
 
     /// The physical core this clone is bound to.
     fn core(&self) -> Option<usize> {
-        None
+        defaults::absent()
     }
 
     /// Where this clone's workers publish their liveness.
     fn liveness_registry(&self) -> Option<Arc<CloneLivenessRegistry>> {
-        None
+        defaults::absent()
     }
 
-    /// Where this object's clones register their meters, if anywhere. A lattice snapshots it in
-    /// [`ControlPlaneLattice::metrics`](crate::control_plane::ControlPlaneLattice::metrics).
+    /// Where clones publish metrics, if enabled.
     fn metrics_registry(&self) -> Option<Arc<MetricsRegistry>> {
-        None
+        defaults::absent()
     }
 
-    fn close(&self) {}
+    fn close(&self) {
+        defaults::ignore(())
+    }
 }
 
 #[cfg(test)]
