@@ -254,7 +254,6 @@ pub(super) fn proven_problems(
                     allows_pool_retry_attribute(path, tokens, start)
                         || mp_reserve_retry_attribute(path, tokens, start)
                         || allows_consumer_clear_attribute(path, tokens, start)
-                        || allows_worker_loop(path, tokens, start)
                 });
             let partial_loop = attribute == "exec_allows_no_decreases_clause"
                 && at.checked_sub(2).is_some_and(|start| {
@@ -341,9 +340,8 @@ pub(super) fn proven_problems(
                         || chunk_teardown_loop_start(path, tokens, start).is_some()
                         || allows_pool_retry_attribute(path, tokens, start)
                         || allows_consumer_clear_attribute(path, tokens, start)
-                        || allows_worker_loop(path, tokens, start)
                         || allows_pool_loop_invariant(path, tokens, start)
-                        || allows_task_pool_invariant(path, tokens, start)
+                        || allows_task_pool_start_invariant(path, tokens, start)
                         || mp_reserve_retry_attribute(path, tokens, start)
                         || mp_reserve_loop_invariant(path, tokens, start)
                         || queue_allocation_loop_start(path, tokens, start).is_some()
@@ -365,9 +363,8 @@ pub(super) fn proven_problems(
                         || chunk_teardown_loop_start(path, tokens, start).is_some()
                         || allows_pool_retry_attribute(path, tokens, start)
                         || allows_consumer_clear_attribute(path, tokens, start)
-                        || allows_worker_loop(path, tokens, start)
                         || allows_pool_loop_invariant(path, tokens, start)
-                        || allows_task_pool_invariant(path, tokens, start)
+                        || allows_task_pool_start_invariant(path, tokens, start)
                         || mp_reserve_retry_attribute(path, tokens, start)
                         || mp_reserve_loop_invariant(path, tokens, start)
                         || queue_allocation_loop_start(path, tokens, start).is_some()
@@ -4431,25 +4428,10 @@ fn allows_utility_wait(path: &str, tokens: &[Token], start: usize) -> bool {
             .is_some_and(|(at, _, _)| at + 1 == start + head.len())
 }
 
-fn allows_worker_loop(path: &str, tokens: &[Token], start: usize) -> bool {
-    if path != TASK_WORKER {
+fn allows_task_pool_start_invariant(path: &str, tokens: &[Token], start: usize) -> bool {
+    if path != TASK_PROTOCOL {
         return false;
     }
-    let head = super::tokens::tokens(
-        "#[cfg_attr(verus_keep_ghost, verifier::exec_allows_no_decreases_clause)]",
-    );
-    token_prefix_eq(&tokens[start..], &head)
-        && method_bounds(tokens, "work", None).is_some_and(|(name, _, _)| {
-            name == skip_attributes_and_visibility(tokens, start + head.len())
-        })
-}
-
-fn allows_task_pool_invariant(path: &str, tokens: &[Token], start: usize) -> bool {
-    let (method, statement) = match path {
-        TASK_PROTOCOL => ("start", "while"),
-        TASK_WORKER => ("work", "loop"),
-        _ => return false,
-    };
     let head = super::tokens::tokens("#[cfg_attr(verus_keep_ghost, verus_spec(invariant");
     if !token_prefix_eq(&tokens[start..], &head) {
         return false;
@@ -4459,8 +4441,8 @@ fn allows_task_pool_invariant(path: &str, tokens: &[Token], start: usize) -> boo
         .iter()
         .take(4)
         .map(|t| t.text.as_str())
-        .eq([")", ")", "]", statement])
-        && method_bounds(tokens, method, None)
+        .eq([")", ")", "]", "while"])
+        && method_bounds(tokens, "start", None)
             .is_some_and(|(_, open, close)| open < start && end < close)
 }
 
