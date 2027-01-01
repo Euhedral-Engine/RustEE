@@ -3,14 +3,15 @@
 
 use core::sync::atomic::Ordering;
 use euhedral_weak_memory::atomic_weak::*;
+use euhedral_weak_memory::atomic_weak::full_fence::*;
 use euhedral_weak_memory::invariant::ObjectiveInvariant;
-#[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::thread_view::ViewSeen;
 use vstd::cell::CellId;
 use vstd::invariant::InvariantPredicate;
 use vstd::open_atomic_invariant;
 use vstd::prelude::*;
 use vstd::resource::Loc;
+use vstd::thread::IsThread;
 use vstd::resource::ghost_var::GhostVar;
 #[cfg(verus_keep_ghost)]
 use vstd::resource::ghost_var::GhostVarAuth;
@@ -20,6 +21,7 @@ verus! {
 broadcast use group_view_history;
 
 pub(crate) type Right = GhostVar<()>;
+type Set = (bool, Tracked<Option<Right>>, Ghost<Event>, Tracked<IsThread>);
 type Key = (CellId, nat, Loc);
 type State = (AtomicPointsTo<bool>, Option<Right>);
 struct FlagState;
@@ -46,6 +48,14 @@ impl EdgeFlag {
     #[verifier::type_invariant]
     closed spec fn linked(&self) -> bool {
         self.atomic.loc() == self.invariant@.constant().0
+    }
+
+    pub(crate) closed spec fn location(&self) -> CellId {
+        self.invariant@.constant().0
+    }
+
+    pub(crate) closed spec fn initial(&self) -> nat {
+        self.invariant@.constant().1
     }
 
     pub(crate) closed spec fn transition(&self) -> Loc {
@@ -88,22 +98,31 @@ impl EdgeFlag {
     }
 
     #[inline]
-    pub(crate) fn set(&self) -> (out: (bool, Tracked<Option<Right>>))
+    fn set_recorded(
+        &self, local: &mut LocalOrder, Tracked(view): Tracked<&mut ViewSeen>,
+    ) -> (out: Set)
         ensures
             out.0 == out.1@.is_some(),
             out.1@ matches Some(right) ==> right.id() == self.transition(),
+            records(*old(local), *final(local), out.3@, out.2@),
+            out.2@.kind() matches EventKind::Write { location, timestamp, seq_cst }
+                && location == self.invariant@.constant().0 && seq_cst
+                && (out.0 == (timestamp == self.invariant@.constant().1 + 1)),
     {
         proof { use_type_invariant(self); }
         let ghost key = self.invariant@.constant();
-        let tracked mut view = ViewSeen::new();
         let taken;
+        let ghost swap;
+        let tracked site;
         let tracked mut right = None;
         open_atomic_invariant!(self.invariant.borrow().inner() => state => {
             let ghost before = state.0.hist();
-            let (previous, Ghost(update)) =
-                self.atomic.swap(true, Ordering::SeqCst, Tracked(&mut view), Tracked(&mut state.0));
+            let (previous, Ghost(update), Ghost(event), Tracked(thread)) =
+                self.atomic.swap_sc_event(true, local, Tracked(view), Tracked(&mut state.0));
             taken = !previous;
             proof {
+                swap = event;
+                site = thread;
                 let after = state.0.hist();
                 let read = update.load_timestamp;
                 assert(before.get_value(read) == Some(previous));
@@ -125,7 +144,47 @@ impl EdgeFlag {
                 assert(FlagState::inv(key, state));
             }
         });
-        (taken, Tracked(right))
+        (taken, Tracked(right), Ghost(swap), Tracked(site))
+    }
+
+    #[inline]
+    pub(crate) fn set(&self) -> (out: (bool, Tracked<Option<Right>>))
+        ensures
+            out.0 == out.1@.is_some(),
+            out.1@ matches Some(right) ==> right.id() == self.transition(),
+    {
+        let mut local = LocalOrder::begin();
+        let tracked mut view = ViewSeen::new();
+        let (won, right, _, _) = self.set_recorded(&mut local, Tracked(&mut view));
+        (won, right)
+    }
+
+    #[inline]
+    pub(crate) fn begin_close(&self)
+        -> (out: (bool, Tracked<Option<Right>>, Ghost<Option<(Event, Event)>>))
+        ensures
+            out.0 == out.1@.is_some(),
+            out.0 == out.2@.is_some(),
+            out.1@ matches Some(right) ==> right.id() == self.transition(),
+            out.2@ matches Some((swap, fence)) ==> swap.occurred() && fence.occurred()
+                && swap.execution() == execution() && fence.execution() == execution()
+                && swap.kind() == (EventKind::Write {
+                    location: self.location(),
+                    timestamp: self.initial() + 1,
+                    seq_cst: true,
+                })
+                && fence.kind() == EventKind::Fence && sequenced_before(swap, fence),
+    {
+        let mut local = LocalOrder::begin();
+        let tracked mut view = ViewSeen::new();
+        let (won, right, Ghost(swap), Tracked(set_thread)) =
+            self.set_recorded(&mut local, Tracked(&mut view));
+        if !won {
+            return (false, right, Ghost(None));
+        }
+        let (Ghost(fence), Tracked(fence_thread)) = fence_sc(&mut local, Tracked(&mut view));
+        proof { set_thread.agrees(fence_thread); }
+        (true, right, Ghost(Some((swap, fence))))
     }
 }
 

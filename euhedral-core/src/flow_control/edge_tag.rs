@@ -105,7 +105,7 @@ impl EdgeTag {
                 EMPTY, INSTALLING, Ordering::Acquire, Ordering::Acquire,
                 Tracked(&mut view), Tracked(&mut state.0),
             );
-            won = match result { Ok(_) => true, Err(_) => false };
+            won = matches!(result, Ok(_));
             proof {
                 if won {
                     assert(before.get_value(update.load_timestamp) == Some(EMPTY));

@@ -11,7 +11,7 @@ use crate::utils::spin_wait;
 use std::any::Any;
 use std::cell::UnsafeCell;
 use std::mem::MaybeUninit;
-use std::sync::atomic::{AtomicBool, Ordering, fence};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
 
 /// Work to run once a retiring edge can no longer receive frames.
@@ -479,12 +479,11 @@ impl LatticeEdge {
     /// Closes the edge for good: pushes stop reaching its downstream, and a receiver is told it is complete.
     /// Returns whether this call closed it.
     pub fn close_edge(&self) -> bool {
-        if !self.closed.set().0 {
+        // A successful close fences before checking the slot. Either an attach observes closure
+        // or the close observes its publication.
+        if !self.closed.begin_close().0 {
             return false;
         }
-        // Pairs with the attach that sets the downstream and then reads the flag: either that attach sees the edge
-        // closed, or this read of the downstream sees the attach.
-        fence(Ordering::SeqCst);
         self.tell_complete();
         true
     }
