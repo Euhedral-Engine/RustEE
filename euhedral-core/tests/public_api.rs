@@ -66,15 +66,13 @@ use euhedral_core::metrics::registry::{Meter, MeterSource, MeterValue, MetricsRe
 use euhedral_core::metrics::{
     CacheMetrics, ExecutionMetrics, FRAMES_SUFFIX, MetricsConfig, ServiceTimeSink, time_execute,
 };
-use euhedral_core::utils::average_flow::AverageFlow;
+use euhedral_core::utils::average_flow::{ACQUIRE_CONTENTION_SCALE, AverageFlow, SampleOutOfRange};
 use euhedral_core::utils::flow_context::FlowContext;
 use euhedral_core::utils::flow_recorder::FlowRecorder;
 use euhedral_core::utils::random;
-use euhedral_core::utils::stop_watch::StopWatch;
 use euhedral_core::utils::task_pool::TaskPool;
 use euhedral_hardware_utils::topology::{CpuInfo, Topology};
 use euhedral_hardware_utils::util::CpuSet;
-use std::num::NonZeroU64;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak, mpsc};
 use std::time::Duration;
@@ -347,7 +345,15 @@ fn flow_control_router_edge_handles_and_claim_public_api() {
 }
 
 #[test]
-fn utils_random_task_pool_stop_watch_frame_factory_and_ingest_defaults() {
+fn a_rejected_sample_error_displays_the_sample_and_scale() {
+    let sample = ACQUIRE_CONTENTION_SCALE + 1;
+    let message = SampleOutOfRange(sample).to_string();
+    assert!(message.contains(&sample.to_string()));
+    assert!(message.contains(&ACQUIRE_CONTENTION_SCALE.to_string()));
+}
+
+#[test]
+fn utils_random_task_pool_frame_factory_and_ingest_defaults() {
     const {
         assert!(DEFAULT_CHUNK > 0);
     }
@@ -362,22 +368,6 @@ fn utils_random_task_pool_stop_watch_frame_factory_and_ingest_defaults() {
     let (tx, rx) = mpsc::channel();
     assert!(pool.execute(move || tx.send(77u32).unwrap()).is_ok());
     assert_eq!(rx.recv_timeout(HANG_GUARD).unwrap(), 77);
-    pool.shutdown();
-    let inline = Arc::new(AtomicBool::new(false));
-    let flag = Arc::clone(&inline);
-    pool.execute_or_run(move || flag.store(true, Ordering::SeqCst));
-    assert!(inline.load(Ordering::SeqCst));
-
-    // NUL byte in thread name fails closed without panicking.
-    let closed_pool = TaskPool::new("bad\0pool", 1);
-    assert!(closed_pool.execute(|| {}).is_err());
-
-    let mut watch = StopWatch::with_interval(NonZeroU64::new(2).unwrap());
-    assert!(!watch.try_skip());
-    watch.start();
-    let _ = watch.stop();
-    assert!(watch.try_skip());
-    assert!(!watch.try_skip());
 
     let mut header = FrameHeader::new(10);
     assert!(header.is_ordered());

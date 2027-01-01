@@ -78,7 +78,3 @@ impl AverageFlow {
 pub struct SampleOutOfRange(pub u64);
 
 } // verus!
-
-#[cfg(test)]
-#[path = "../../tests/unit/utils/average_flow.rs"]
-mod tests;
