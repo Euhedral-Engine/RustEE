@@ -131,7 +131,7 @@ const ADAPTERS: &[(&str, &str)] = &[
     ),
     (
         "step.rs",
-        "14febecb207121207834ab0cc99e0a9c5c46ba14738e3e99f68aa2ae0ee97cc4",
+        "167630ac181a739c645cf85eff36a1defc189af05c10a6d682b9bda7115d5cf6",
     ),
 ];
 const ADVANCE: &str = "d745e659afae51664f05ef175991078d160034493503807077b73be1826c4f2a";
@@ -344,7 +344,7 @@ pub(super) fn problems(sources: &[Source]) -> Vec<String> {
                 "pub(crate) use error::RawExecResult;",
                 "pub(crate) use header::PlacementMark;",
                 "use header::randomized_hash;",
-                "pub(crate) use ownership::{discard, dispatch_owner};",
+                "pub(crate) use ownership::{discard, dispatch_owner, on_error};",
             ]
             .iter()
             .all(|binding| unconditional_item_start(&body, &tokens(binding)).is_some())
@@ -538,8 +538,8 @@ fn native_frame_bindings_reject_missing_or_redirected_calls() {
         ("mod.rs", "base/box_owner.rs", "base/alternate.rs"),
         (
             "mod.rs",
-            "pub(crate) use ownership::{discard, dispatch_owner};",
-            "pub(crate) use other::{discard, dispatch_owner};",
+            "pub(crate) use ownership::{discard, dispatch_owner, on_error};",
+            "pub(crate) use other::{discard, dispatch_owner, on_error};",
         ),
         (
             "runnable.rs",
@@ -676,6 +676,7 @@ fn native_frame_bindings_reject_missing_or_redirected_calls() {
             "std::mem::forget(frame);",
         ),
         ("base/ownership.rs", "    dispatch(owner)", "    panic!()"),
+        ("base/ownership.rs", "handle(error);", "drop(error);"),
         (
             "base/ownership.rs",
             "    let _ = value;",
@@ -742,6 +743,11 @@ fn native_frame_bindings_reject_missing_or_redirected_calls() {
         ("mod.rs", "pub mod collection;", ""),
         ("pipeline.rs", "report(", "discard("),
         ("step.rs", "retire(", "drop("),
+        (
+            "step.rs",
+            "ownership::on_error as settle_offer",
+            "other::on_error as settle_offer",
+        ),
         (
             "base/batch.rs",
             "let next = self.iter.next();",

@@ -15,7 +15,7 @@ const EXECUTION: &str = "euhedral-core/src/generics/base/execution.rs";
 const BINDINGS: &[(&str, &str)] = &[
     (
         "mod.rs",
-        "70a5380b7099727d5a5dde63591a9363bd6c01d3c7480d208fbcccec3f04764f",
+        "c6e2d3233de8b60a3a0f3207bb6ba66d0cc4035c691a569ece4eb2287215dedf",
     ),
     (
         "lattice.rs",
@@ -51,7 +51,7 @@ const BINDINGS: &[(&str, &str)] = &[
     ),
     (
         "executor.rs",
-        "0025328147eb2cf15c5fd96f542d2a1c636666ecf42a239988bcd392474e696f",
+        "a2fe798fe760b82d0fe3e975415774acd3b5e7f8587d37d523bb697940e8d9f3",
     ),
     (
         "base/defaults.rs",
@@ -59,7 +59,7 @@ const BINDINGS: &[(&str, &str)] = &[
     ),
     (
         "base/execution.rs",
-        "16470eb7ca517a5e3c1520cda42f0f471e5c945b4897a18f6aad43fa00bbd38f",
+        "7b9aefebf40f77a71dab39b54ee5982ff5419b32dbb8eaa0cd3b11d712b392a9",
     ),
     (
         "base/batch.rs",
@@ -71,7 +71,7 @@ const BINDINGS: &[(&str, &str)] = &[
     ),
     (
         "drain_count/state.rs",
-        "e5b1bd47d683898b57859e680d702f795d7abdbb6bc154a374229868a44be766",
+        "879910a6840bb66895909337379c57d8df4bb450310bb397cc7aae1ce267d154",
     ),
     (
         "source_cell.rs",
@@ -79,7 +79,7 @@ const BINDINGS: &[(&str, &str)] = &[
     ),
     (
         "source_cell/claim.rs",
-        "6aff90d2b6f66d0ac14305267fec92472b4199b5a244bbeaff303212021dc00b",
+        "3bfabe3344cc9ccbeb565444c20b6a0bec2f461dfbbe67698efbf168cf313b83",
     ),
     (
         "key_slot.rs",
@@ -87,19 +87,19 @@ const BINDINGS: &[(&str, &str)] = &[
     ),
     (
         "key_slot/home.rs",
-        "8480bd24a3a0e30169c839adbbe840eea734fe8f5e856fa8daa398cea229ae82",
+        "08c30f53da643fd5d73ffbab033e0d72dc82b6f7849ac40bd6301107c0a5a055",
     ),
     (
         "key_slot/pacing.rs",
-        "3fba9373e7d39c63bf48e45e6e089054cd8ad654dcce44f81fcab38926a00cc0",
+        "468ddd5f80ebe8e51926be96faa3c9be682d0b7a8790c5d0f0e2644f90e30f9e",
     ),
     (
         "downstream_slot.rs",
-        "5dd006254a13682717dede497ad54ab36079153294f68a498eaffe42ab3e01e9",
+        "e2460ec9854cc18c25eba9e6edfb1f05f20639163e3fb03dc8baa273ba724386",
     ),
     (
         "downstream_slot/publication.rs",
-        "80a8e70819f0591b70a6e627a189c5c626cc1753b83ff963cc3a6382909cf48e",
+        "ef97ec6818877e40e40640ecd7970a54ce0b3a729c7dc1a7c58e88a713ff5f0b",
     ),
 ];
 
@@ -137,7 +137,7 @@ pub(super) fn problems(sources: &[Source]) -> Vec<String> {
                     pub use crate::verus::downstream_publication::{Finish, Notice, Post, Publication, Writer, actual, order, sc_write,};
                 }
                 pub mod drain {
-                    pub use crate::verus::drain_state::{CLOSED, Change, Decision, ResultOfChange, State, permitted,};
+                    pub use crate::verus::drain_state::{CLOSED, Change, Decision, ResultOfChange, State, acquires, permitted,};
                 }
                 pub mod key { pub use crate::verus::key_home::{Exchange, Home, Update, owns}; }
                 pub mod pacing {
@@ -154,7 +154,7 @@ pub(super) fn problems(sources: &[Source]) -> Vec<String> {
     if !source(proof_root).is_some_and(|root| {
         let body = tokens(&root.text);
         [
-            "use frame_ownership::{discard, dispatch_owner};",
+            "use frame_ownership::{discard, dispatch_owner, on_error};",
             "use runnable_task::run as invoke;",
         ]
         .iter()
@@ -310,7 +310,7 @@ fn generic_dispatch_uses_the_checked_interfaces_and_callbacks() {
         ("generics/key_slot/pacing.rs", "deadline(now, wait)", "now"),
         (
             "generics/downstream_slot.rs",
-            "if !self.publication.admit()",
+            "if !self.publication.reserve()",
             "if false",
         ),
         (
@@ -379,6 +379,26 @@ fn generic_dispatch_uses_the_checked_interfaces_and_callbacks() {
             "catch_unwind(AssertUnwindSafe(finalizer))",
             "Ok(())",
         ),
+        (
+            "generics/base/execution.rs",
+            "use super::on_error as report_unwind;",
+            "use super::other as report_unwind;",
+        ),
+        (
+            "generics/executor.rs",
+            "finalize(|| finish_error_unchecked(frame, error))",
+            "finish_error_unchecked(frame, error)",
+        ),
+        (
+            "generics/executor.rs",
+            r#"catch_unwind(AssertUnwindSafe(|| log::error!("{message}")))"#,
+            r#"log::error!("{message}")"#,
+        ),
+        (
+            "generics/executor.rs",
+            "discard_payload(payload);",
+            "drop(payload);",
+        ),
         ("generics/executor.rs", "drop(payload)", "forget(payload)"),
         (
             "generics/executor.rs",
@@ -409,8 +429,8 @@ fn generic_dispatch_uses_the_checked_interfaces_and_callbacks() {
         ),
         (
             "verus/mod.rs",
-            "use frame_ownership::{discard, dispatch_owner};",
-            "use alternate::{discard, dispatch_owner};",
+            "use frame_ownership::{discard, dispatch_owner, on_error};",
+            "use alternate::{discard, dispatch_owner, on_error};",
         ),
     ] {
         let path = format!("euhedral-core/src/{file}");

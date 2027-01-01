@@ -116,6 +116,9 @@ CORE_ENUM_RESOLUTIONS = {
     "euhedral_core::verus::frame_batch::execute": (
         "44ee6802e8f6d1eb8032ce04a9dca2de62a3eded282a90decf43bc9216e8f78f",
     ),
+    "euhedral_core::verus::frame_ownership::on_error": (
+        "17d47253df636e41a4314606f21d513106386786997c5423f4750ab15d65fbae",
+    ),
     "euhedral_core::verus::generic_batch::drain": (
         "0c8566991f3305b6a7915f983b5b2aeb1cdab9772de01ac0890e1ba87215bb92",
     ),
@@ -129,9 +132,6 @@ CORE_ENUM_RESOLUTIONS = {
     "euhedral_core::verus::generic_execution::recover": (
         "530a34011db8dcdad58988c80faf1bf50a31dab695cc88a7bbc283a15df4b582",
         "464522d5bc8f37bd9b804e63c885bb978efc3aef1a690b2f84f29f03c3d4151a",
-    ),
-    "euhedral_core::verus::generic_execution::report_unwind": (
-        "453bca87258d3c73e232ffadba7de19687c70ebcf92a876564556444bd5154c2",
     ),
     "euhedral_core::verus::once_continuation::complete": (
         "97693edfc9a520482a572018403e636841ddaa59b0547d03aff25084d421c0dd",
@@ -165,9 +165,6 @@ CORE_ENUM_RESOLUTIONS = {
         "1a77f8f723b1d8735160ec0a1f9743b379417f39d703515047c1b2aa14d772c2",
         "89c965682bd10252ea1b63332f8e1715c75c55272a0512d0f8dae0073ed8efc7",
         "b5167d403fd51130dbf996e0a218e66ebfe168cfbee009441ce1920c6ac0e223",
-    ),
-    "euhedral_core::verus::step_transfer::settle_offer": (
-        "68011692bed86024515c2233d51b6ae6e2757f12beca0357ee0e7abc5afbf429",
     ),
 }
 
