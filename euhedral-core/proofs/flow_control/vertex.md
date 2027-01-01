@@ -68,7 +68,9 @@ unpublished generation releases its reservations through ordinary retirement.
 Registration reserves the right to count an interceptor before offering it to
 worker queues. Completion before reservation skips both count updates. If
 completion wins during registration, registration balances its increment.
-A linear obligation follows the count through these transitions. The first
+A successful reservation provides the one permit to increment. The increment
+returns a distinct linear obligation for the count. A refused reservation
+provides neither permit nor count. The first
 completion of a settled registration takes the obligation and uses it to
 decrement. Publication unwind runs that same completion transition and
 schedules source release when it wins. Observers can sample the counter during

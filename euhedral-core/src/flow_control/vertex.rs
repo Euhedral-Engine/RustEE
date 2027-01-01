@@ -1390,7 +1390,7 @@ impl UpstreamInterceptor {
     fn register_handle(&self, handle: Arc<dyn UpstreamHandle>) {
         let _ = self.registration.publish(
             handle,
-            || self.registry.count_handle(),
+            |_| self.registry.count_handle(),
             |_| self.registry.remove_handle(),
             |handle| {
                 let mut abort = RegistrationAbort {
