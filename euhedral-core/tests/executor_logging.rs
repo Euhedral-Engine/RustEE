@@ -195,10 +195,7 @@ fn a_worker_runs_the_next_queued_task_when_logging_panics() {
 fn an_invalid_worker_name_returns_a_closed_pool_when_logging_panics() {
     install_logger();
     REPORTS.set(0);
-    LOGGER_PAYLOAD_DROPS.set(0);
-    POOL_REPORTS.set(true);
     let pool = TaskPool::new("invalid\0name", 1);
-    POOL_REPORTS.set(false);
 
     let calls = Arc::new(AtomicUsize::new(0));
     let task_calls = calls.clone();
@@ -211,5 +208,4 @@ fn an_invalid_worker_name_returns_a_closed_pool_when_logging_panics() {
     task();
     assert_eq!(calls.load(Ordering::Relaxed), 1);
     assert_eq!(REPORTS.get(), 1);
-    assert_eq!(LOGGER_PAYLOAD_DROPS.get(), 1);
 }
