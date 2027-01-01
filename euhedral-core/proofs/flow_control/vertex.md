@@ -31,8 +31,7 @@ that boundary.
 Materialization takes distinct, in-range downstream IDs and gives each ID
 one inverse index. Each dense slot corresponds to the handle pair resolved
 for its ID. Inactive IDs have no handle. The mapping preflight and table
-contracts end before publication. Registry publication and generation
-retirement depend on the lifecycle protocol.
+contracts compose with generation reservation before publication.
 
 ## Placed pulls
 
@@ -40,5 +39,33 @@ A frame handed over by an upstream is forwarded once to the local consumer
 or the vertex router according to the native placement and locality
 decision. On the router branch, the recorded result is the result returned
 by that route. The handoff proof places no bound on what a custom source
-may pull or push, and claim ownership and live-handle accounting depend on
-the interceptor and registry protocols.
+may pull or push, and claim ownership depends on the interceptor and upstream queue protocols.
+
+## Routing retirement
+
+A live routing generation holds a parent identity. A downstream edge admits
+one such parent at a time. New generations of the same vertex can keep using
+it while any of that vertex's generations routes to it. A refused reservation
+releases each edge acquired during that attempt. A previously held reservation
+survives the refusal.
+
+The last release under a live vertex permanently retires an edge before
+starting its downstream close. The close runs outside the lifecycle lock.
+Close retirements wait for all registered generation references and pending
+downstream closes, including when a downstream reenters the close operation.
+Dropping a vertex without closing it leaves its downstreams alone. Surviving
+generations retain their routing identity until they release the edges.
+
+Remapping reserves its generation before setting parent links. Its final
+publication checks the close flag under the registry's publication lock.
+Closing sends an empty generation through the same lock. A generation refused
+at publication releases its reservations through the ordinary retirement path.
+
+## Upstream registration
+
+Registration reserves the right to count an interceptor before offering it to
+worker queues. Completion before reservation skips both count updates. If
+completion wins during registration, registration balances its increment.
+Once registration settles, the first completion owns the decrement. An unwind
+from publication runs the same completion transition. Observers can sample the
+counter during a registering handle's settlement.

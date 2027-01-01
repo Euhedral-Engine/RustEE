@@ -999,3 +999,57 @@ fn a_worker_is_seeded_once_when_its_dispatch_callback_registers_again() {
     assert_eq!(handle.fast_calls.load(Ordering::Relaxed), 1);
     assert_eq!(handle.handle.requested.load(Ordering::Relaxed), 1);
 }
+
+#[test]
+fn interrupted_handle_publication_releases_the_attached_source() {
+    use crate::flow_control::{LatticeHotSource, LatticeVertex};
+    use crate::generics::LatticeSource;
+    use std::panic::{self, AssertUnwindSafe};
+
+    struct BrokenHandle;
+
+    impl UpstreamHandle for BrokenHandle {
+        fn sequence(&self) -> u64 {
+            0
+        }
+
+        fn pull(
+            &self,
+            _claim: &mut Claim,
+            _consumer: &mut dyn FnMut(FrameBox),
+            _stop: &mut dyn FnMut(&FrameBox) -> bool,
+            _demand: u64,
+        ) -> Option<u64> {
+            None
+        }
+
+        fn request(&self, _claim: &mut Claim, _demand: u64) {}
+
+        fn is_complete(&self) -> bool {
+            panic!("the handle failed during publication");
+        }
+    }
+
+    let registry = registry();
+    registry.add_handle(Arc::new(BrokenHandle));
+    for sequence in 1..MIN_COMPACT_HANDLES as u64 {
+        registry.add_handle(Handle::new(sequence));
+    }
+    let live_handles = registry.upstream_handle_count();
+    let vertex = LatticeVertex::new(&registry, "interrupted-registration", 1);
+    let source = Arc::new(LatticeHotSource::new());
+    let source_ref = Arc::downgrade(&source);
+
+    let failure = panic::catch_unwind(AssertUnwindSafe(|| vertex.ingest(source.clone())))
+        .err()
+        .expect("registry publication never panicked");
+
+    assert_eq!(
+        failure.downcast_ref::<&str>(),
+        Some(&"the handle failed during publication")
+    );
+    assert!(source.is_complete());
+    assert_eq!(registry.upstream_handle_count(), live_handles);
+    drop(source);
+    assert!(source_ref.upgrade().is_none());
+}
