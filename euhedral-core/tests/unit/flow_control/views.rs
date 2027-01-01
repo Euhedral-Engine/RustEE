@@ -174,20 +174,24 @@ fn a_light_readers_nested_read_does_not_see_a_dropped_cells_value_in_a_reused_id
 #[test]
 fn a_full_reader_keeps_its_cold_borrow_after_reusing_the_slot() {
     let registry = registry();
+    let drops = Arc::new(AtomicUsize::new(0));
     registry.register_reader();
     registry.with_view(|view| {
-        let old = registry.cell::<u64>();
-        registry.set_cell(&old, Some(Arc::new(7)));
+        let old = registry.cell::<Counted>();
+        registry.set_cell(&old, Some(Arc::new(Counted(7, drops.clone()))));
         let prior = view.get(&old).unwrap();
         let id = old.id;
+        registry.remove_reader();
         drop(old);
+        assert_eq!(drops.load(Ordering::SeqCst), 0);
 
         let replacement = registry.cell::<u64>();
         assert_eq!(replacement.id, id);
         registry.set_cell(&replacement, Some(Arc::new(9)));
         assert_eq!(view.get(&replacement).copied(), Some(9));
-        assert_eq!(*prior, 7);
+        assert_eq!(prior.0, 7);
     });
+    assert_eq!(drops.load(Ordering::SeqCst), 1);
 }
 
 #[test]
