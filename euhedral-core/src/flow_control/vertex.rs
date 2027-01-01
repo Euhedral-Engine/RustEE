@@ -416,8 +416,9 @@ impl LatticeVertex {
     ///
     /// # Safety
     ///
-    /// As [`Placement::set_policy`]: nothing routes through or pulls from this vertex during the call, and every source
-    /// is ingested by an operation that happens after it.
+    /// The caller must have exclusive access to the policy and the placement flag during replacement, with no
+    /// outstanding shared references. Every later read must synchronize with the replacement. Set the policy
+    /// before ingesting any source.
     pub unsafe fn set_placement_policy(
         &self,
         policy: impl Fn(&mut FrameBox, &CpuSet) -> bool + Send + Sync + 'static,
@@ -425,8 +426,7 @@ impl LatticeVertex {
         let Some(placement) = &self.core.placement else {
             return false;
         };
-        // SAFETY: the caller's contract, passed on: nothing reads the policy or the flag during this call, and everything
-        // that reads them afterwards follows it.
+        // SAFETY: the caller has exclusive access to the policy and flag during replacement.
         unsafe {
             placement.set_policy(policy);
             self.core.custom.set(true);
