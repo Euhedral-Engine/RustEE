@@ -2,13 +2,34 @@
 
 use super::rules::{
     method_sha, required_effects, unconditional_item_start, unconditional_private_module,
-    unique_item_body,
+    unique_item_body, unique_item_start,
 };
-use super::tokens::tokens;
+use super::tokens::{Token, tokens};
 use super::workspace::Source;
 
 const SLOT: &str = "euhedral-core/src/generics/downstream_slot.rs";
 const QUEUE: &str = "euhedral-core/src/ingest/queue.rs";
+
+const OFFER: &str = "euhedral-core/src/ingest/verus/queue.rs";
+
+pub(super) fn allows_offer_prophecy(path: &str, body: &[Token], start: usize) -> bool {
+    if path != OFFER {
+        return false;
+    }
+    let prefix = tokens(
+        "verus! {
+        type Receipt<T> = (Ghost<usize>, Tracked<Option<Published<T>>>, Tracked<Settlement>);",
+    );
+    let declaration = tokens(
+        "#[verifier::prophetic]
+        pub(super) open spec fn offered<T: CompactPointer>(
+            before_offer: impl FnOnce(), count: &ClosableCount, writer: &Writer<T>,
+            destination: Destination, frame: T, result: Result<(), T>,
+        ) -> bool {",
+    );
+    unconditional_item_start(body, &prefix).is_some_and(|at| start == at + prefix.len())
+        && unique_item_start(body, &declaration) == Some(start)
+}
 
 type Dispatch = (&'static str, &'static [(&'static str, &'static str)]);
 
@@ -247,6 +268,8 @@ pub(super) fn problems(sources: &[Source]) -> Vec<String> {
         }
     }
     for declaration in [
+        "use crate::frames::FrameBox;",
+        "use crate::generics::{AbstractExecutor, DownstreamSlot, FastReceiverKind, FrameSink, LatticeReceiver, LatticeSource,};",
         "use signal::DrainSignal;",
         "use transfer::{Destination, deliver, finish_if_empty, publish_counted};",
         "type FrameProducer = transfer::Writer<FrameBox>;",
@@ -258,7 +281,7 @@ pub(super) fn problems(sources: &[Source]) -> Vec<String> {
     }
     let fields = unique_item_body(&body, "pub(crate) struct QueueSource {").unwrap_or_default();
     let chain = tokens("published_after_close: DrainSignal<true>,");
-    if super::rules::unique_item_start(fields, &chain).is_none() {
+    if unique_item_start(fields, &chain).is_none() {
         issues.push(format!("{QUEUE}: missing chained publication signal"));
     }
     for (head, methods) in DISPATCH {
@@ -292,6 +315,8 @@ fn queue_adapters_keep_the_checked_arguments_and_cleanup() {
             "published_after_close: DrainSignal,",
         ),
         ("mod transfer;", "#[cfg(test)] mod transfer;"),
+        ("use crate::generics::{", "use crate::alternate::{"),
+        ("|frame| executor.run(frame)", "|frame| drop(frame)"),
         ("transfer::Writer<FrameBox>", "OtherWriter"),
         ("Destination::Seed(seed)", "Destination::Random"),
         ("partition >= self.partitions()", "false"),
@@ -373,5 +398,34 @@ fn signal_history_resources_are_confined_to_signal_proofs() {
                 "{path}: {name}"
             );
         }
+    }
+}
+
+#[test]
+fn only_the_counted_offer_witness_can_observe_future_budgets() {
+    let text = super::workspace::read_source(&super::workspace::workspace().join(OFFER));
+    let rejected = |path: &str, text: &str| {
+        super::rules::proven_problems(path, &tokens(text), true, true, None)
+            .iter()
+            .any(|(_, issue)| issue.contains("prophetic"))
+    };
+    assert!(!rejected(OFFER, &text));
+    assert!(rejected(QUEUE, &text));
+    for (before, after) in [
+        ("spec fn offered", "spec fn alternate"),
+        ("before_offer: impl FnOnce()", "before_offer: impl Fn()"),
+        (
+            "#[verifier::prophetic]",
+            "#[cfg(test)] #[verifier::prophetic]",
+        ),
+        (
+            "pub(super) proof fn settlement",
+            "#[verifier::prophetic] pub(super) proof fn settlement",
+        ),
+    ] {
+        assert!(
+            rejected(OFFER, &text.replacen(before, after, 1)),
+            "{before}"
+        );
     }
 }

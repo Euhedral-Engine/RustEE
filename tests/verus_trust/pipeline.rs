@@ -4,6 +4,7 @@ use super::rules::{
     required_effects, unconditional_item_start, unconditional_module_item,
     unconditional_private_module, unique_item_body, unsafe_impl_count,
 };
+use super::sha256::sha256;
 use super::tokens::tokens;
 use super::workspace::Source;
 
@@ -30,7 +31,7 @@ const METHODS: &[(&str, &str)] = &[
     ),
     (
         "kill",
-        "let (closed, cancelled, last) = self.admission.cancel( || self.kill_switch.store(true, Ordering::SeqCst), || panic::catch_unwind(AssertUnwindSafe(|| self.source.close_unfired())), &self.cancellation_ready, || { panic::catch_unwind(AssertUnwindSafe(|| { self.source.discard_queued(::core::mem::drop) })) }, ); let finished = panic::catch_unwind(AssertUnwindSafe(|| { if last { self.end(); } })); if let Err(panic) = closed.and(cancelled).and(finished) { panic::resume_unwind(panic); }",
+        "let (closed, cancelled, last) = self.admission.cancel( &self.kill_switch, AtomicBool::store, || panic::catch_unwind(AssertUnwindSafe(|| self.source.close_unfired())), &self.cancellation_ready, || { panic::catch_unwind(AssertUnwindSafe(|| { self.source.discard_queued(::core::mem::drop) })) }, ); let finished = panic::catch_unwind(AssertUnwindSafe(|| { if last { self.end(); } })); if let Err(panic) = closed.and(cancelled).and(finished) { panic::resume_unwind(panic); }",
     ),
     (
         "cancel_queued",
@@ -111,6 +112,17 @@ pub(super) fn problems(sources: &[Source]) -> Vec<String> {
     {
         issues.push("missing pipeline exports".to_owned());
     }
+    // The checked cancellation path must invoke the supplied store on this switch before closing.
+    let admission = "euhedral-core/src/ingest/pipeline_runner/admission.rs";
+    if !sources.iter().any(|s| {
+        s.path == admission
+            && sha256(s.text.as_bytes())
+                == "7639c81f3f378a96f9908c397e0e333d1431191b87e124e47192602ddb80b5e1"
+    }) {
+        issues.push(format!(
+            "{admission}: cancellation differs from its reviewed dispatch"
+        ));
+    }
     let body = contents(RUNNER);
     for module in ["admission", "submission", "outcome", "cancellation"] {
         let path = format!("euhedral-core/src/ingest/pipeline_runner/{module}.rs");
@@ -150,7 +162,7 @@ pub(super) fn problems(sources: &[Source]) -> Vec<String> {
         "use super::queue::{DEFAULT_CHUNK, Ending, Owner, QueueSource};",
         "use admission::Admission;",
         "use cancellation::Cancellation;",
-        "use std::sync::atomic::{AtomicBool, Ordering};",
+        "use std::sync::atomic::AtomicBool;",
         "use std::sync::Arc;",
         "use crate::frames::{Chain, FrameBox, Outcome, PipelineBuilder, PipelineFrame};",
     ] {
@@ -230,6 +242,23 @@ fn pipeline_dispatch_preserves_ownership_and_close_order() {
         ),
         ("pipeline_runner", "Some(Arc::clone(slot))", "None"),
         ("pipeline_runner", "if last", "if !last"),
+        ("pipeline_runner", "&self.kill_switch,", "&other,"),
+        ("pipeline_runner", "AtomicBool::store,", "other::store,"),
+        (
+            "pipeline_runner/admission",
+            "kill(switch, true, Ordering::SeqCst);",
+            "kill(switch, true, Ordering::Release);",
+        ),
+        (
+            "pipeline_runner/admission",
+            "kill(switch, true, Ordering::SeqCst);",
+            "kill(other, false, Ordering::SeqCst);",
+        ),
+        (
+            "pipeline_runner/admission",
+            "use euhedral_weak_memory::atomic_weak::std_bool::AtomicBool;",
+            "use other::AtomicBool;",
+        ),
         (
             "pipeline_runner",
             "let finished = shared.clone();",

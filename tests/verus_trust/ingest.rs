@@ -4,6 +4,7 @@ use super::rules::{
     method_sha, required_effects, unconditional_item_start, unconditional_module_item,
     unconditional_private_module, unique_item_start, unsafe_impl_count,
 };
+use super::sha256::sha256;
 use super::tokens::tokens;
 use super::workspace::Source;
 
@@ -74,11 +75,11 @@ const HOSTS: &[Adapter] = &[
 const SINGLE_USE_DISPATCH: &[(&str, &str)] = &[
     (
         "pull",
-        "61075e8f5369b6f0f6f00957ac1e2faa79c63cf70ef986d952f15150c32b85a8",
+        "5363e057f3416c69e935b5b4202170637a51d7b9833fe4abf655cdc275ae7fad",
     ),
     (
         "request",
-        "3bf824ff2575797491956b376f656c1829b8941f9103f2b89554062db696a5d8",
+        "f93d4f33810078c53c160da563b15f059aa6716962d5594a96e074cba35f7994",
     ),
     (
         "dispose",
@@ -106,8 +107,90 @@ const SINGLE_USE_DISPATCH: &[(&str, &str)] = &[
     ),
 ];
 
+// Bind the full adapters, including attributes and imports, to the clients' exact witnesses.
+const BINDINGS: &[(&str, &str)] = &[
+    (
+        "src/ingest/mod.rs",
+        "6a0c20b2279123b8e2f41e4c5931f4241488fd14e8115965d77797e3287ebef6",
+    ),
+    (
+        "src/ingest/array.rs",
+        "a1f3fee626c02b46d83d4150a0ed7b3d0046689a4fbab61d5dfc060f721a5d5c",
+    ),
+    (
+        "src/ingest/dead_letter.rs",
+        "77c11ad9a3f197e9d375c27679a98d32b91e459dc27bf3d157329122b3ee4d28",
+    ),
+    (
+        "src/ingest/pipeline_runner.rs",
+        "afcc024c0cdfb4fab9ce6001f5c5a46cea2e298525af26b3e23b6d083b38389a",
+    ),
+    (
+        "src/ingest/queue.rs",
+        "5079bfe5b918322f9d756631cad82de86a7be299d7690a126e6b6d98b4e6b307",
+    ),
+    (
+        "src/ingest/single_use.rs",
+        "aba7fbc42871aa422d2d448d7109d64ec9da22878af7e85b9778ea980536cdc5",
+    ),
+    (
+        "src/ingest/verus/array.rs",
+        "e6dd9c0b3f488a4afb112eff508813ad62b126964ba234bff5b45fb2cfe5af95",
+    ),
+    (
+        "src/ingest/verus/dead_letter.rs",
+        "2c828c533ebf829bcfd819c9ec4d1eebefde7ec2516968a487f962f542c884b4",
+    ),
+    (
+        "src/ingest/verus/delivery.rs",
+        "83685884406458206f09a32da8cef3c61f9d85e6aaaf7047863a8af33480892f",
+    ),
+    (
+        "src/ingest/verus/queue.rs",
+        "1d0091d21197cc2730f0953b03521abadb1759a9bd2f55bc62e88feaeff53c32",
+    ),
+    (
+        "src/ingest/verus/single_use.rs",
+        "b37f364ad6e9498b1bd464e6a02260c96ac77e3af4e00dfc0927cb935d9eff91",
+    ),
+    (
+        "src/ingest/pipeline_runner/verus/chain.rs",
+        "ae6d82763b94979294d1fc79e2d248e424a794f3ea0979021d49851aa4132b9f",
+    ),
+    (
+        "tests/unit/ingest/pipeline_runner/submission.rs",
+        "dda7d62685155e225c20c7c7a0b470014bf81f7bb9b296629b17f9436751867a",
+    ),
+];
+
+fn check_bindings(sources: &[Source], issues: &mut Vec<String>) {
+    for (file, digest) in BINDINGS {
+        let path = format!("euhedral-core/{file}");
+        if !sources
+            .iter()
+            .any(|source| source.path == path && sha256(source.text.as_bytes()) == *digest)
+        {
+            issues.push(format!(
+                "{path}:1: ingest dispatch or proof differs from its reviewed bindings"
+            ));
+        }
+    }
+    for source in sources {
+        let Some(file) = source.path.strip_prefix("euhedral-core/") else {
+            continue;
+        };
+        if (file.starts_with("src/ingest/verus/")
+            || file.starts_with("src/ingest/pipeline_runner/verus/"))
+            && !BINDINGS.iter().any(|(name, _)| file == *name)
+        {
+            issues.push(format!("{}:1: unbound ingest proof client", source.path));
+        }
+    }
+}
+
 pub(super) fn problems(sources: &[Source]) -> Vec<String> {
     let mut issues = Vec::new();
+    check_bindings(sources, &mut issues);
     for source in sources.iter().filter(|source| {
         source.path == "euhedral-core/src/ingest/single_use.rs"
             || source
@@ -247,4 +330,122 @@ pub(super) fn problems(sources: &[Source]) -> Vec<String> {
         }
     }
     issues
+}
+
+#[test]
+fn ingest_clients_keep_their_dispatch_arguments_and_receipts() {
+    let (_, _, mut sources) = super::read_workspace();
+    let initial = problems(&sources);
+    assert!(initial.is_empty(), "{initial:?}");
+    for (file, before, after) in [
+        (
+            "src/ingest/mod.rs",
+            "pub use queue::{",
+            "pub use alternate::{",
+        ),
+        (
+            "src/ingest/queue.rs",
+            "impl QueueSource {",
+            "#[cfg(test)] impl QueueSource {",
+        ),
+        (
+            "src/ingest/single_use.rs",
+            "receiver.push(frame)",
+            "drop(frame)",
+        ),
+        (
+            "src/ingest/array.rs",
+            "batch::publish(",
+            "alternate::publish(",
+        ),
+        (
+            "src/ingest/dead_letter.rs",
+            "self.sink.offer(wrapper)",
+            "Ok(())",
+        ),
+        (
+            "src/ingest/pipeline_runner.rs",
+            "fn kill(&self)",
+            "#[cfg(test)] fn kill(&self)",
+        ),
+        (
+            "src/ingest/verus/array.rs",
+            "Destination::Partition(0)",
+            "Destination::Random",
+        ),
+        (
+            "src/ingest/verus/dead_letter.rs",
+            "assert(after.is_none());",
+            "",
+        ),
+        (
+            "src/ingest/verus/delivery.rs",
+            "call_ensures(dispatch_owner,",
+            "call_ensures(discard,",
+        ),
+        (
+            "src/ingest/verus/queue.rs",
+            "r.item() == Some(frame)",
+            "true",
+        ),
+        (
+            "src/ingest/verus/queue.rs",
+            "Tracked(*credits)",
+            "Tracked(other)",
+        ),
+        (
+            "src/ingest/verus/single_use.rs",
+            "fire.ensures((), ())",
+            "true",
+        ),
+        (
+            "src/ingest/single_use/slot.rs",
+            "callbacks.2.ensures((), ())",
+            "true",
+        ),
+        (
+            "src/ingest/pipeline_runner/verus/chain.rs",
+            "Ordering::SeqCst",
+            "Ordering::Release",
+        ),
+        (
+            "src/ingest/pipeline_runner/verus/chain.rs",
+            "Ordering::Acquire",
+            "Ordering::Relaxed",
+        ),
+        (
+            "src/ingest/pipeline_runner/verus/chain.rs",
+            "Slot::_VERUS_VERIFIED_take",
+            "other::take",
+        ),
+        (
+            "tests/unit/ingest/pipeline_runner/submission.rs",
+            "reporter.same_result(",
+            "alternate(",
+        ),
+    ] {
+        let path = format!("euhedral-core/{file}");
+        let index = sources.iter().position(|s| s.path == path).unwrap();
+        let original = sources[index].text.clone();
+        assert!(original.contains(before), "{path}: {before}");
+        sources[index].text = original.replacen(before, after, 1);
+        assert!(
+            problems(&sources)
+                .iter()
+                .any(|issue| issue.starts_with(&path)),
+            "{path}: {before}"
+        );
+        sources[index].text = original;
+    }
+    let path = "euhedral-core/src/ingest/verus/extra.rs";
+    sources.push(Source {
+        path: path.to_owned(),
+        member: "euhedral-core".to_owned(),
+        text: "// verus: proven\nproof fn other() {}".to_owned(),
+    });
+    assert!(
+        problems(&sources)
+            .iter()
+            .any(|issue| issue.starts_with(path))
+    );
 }

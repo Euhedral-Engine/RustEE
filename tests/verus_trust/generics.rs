@@ -415,6 +415,12 @@ fn generic_dispatch_uses_the_checked_interfaces_and_callbacks() {
             "self.word.compare_exchange_sc_event(",
             "other.compare_exchange_sc_event(",
         ),
+        ("impls/default_executor.rs", "frame.execute()", "Ok(())"),
+        (
+            "generics/executor.rs",
+            "finalize(|| frame.do_finally())",
+            "drop(frame)",
+        ),
         ("generics/executor.rs", "FrameBox::is_alive", "|_| true"),
         (
             "generics/executor.rs",
