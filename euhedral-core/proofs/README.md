@@ -2,12 +2,11 @@
 
 ## Ingest
 
-- [Delivery and dispatch](ingest/delivery.md) connect receiver handoff, executor decisions and default finalization.
-- [Queue](ingest/queue.md) tracks frame ownership across admission, transfer and disposal.
-- [Single-use source](ingest/single-use.md) delivers the original frame at most once.
-- [Fixed batch](ingest/fixed-batch.md) offers frames in input order and stops on refusal.
-- [Dead-letter delivery](ingest/dead-letters.md) returns the original frame on refusal.
-- [Pipeline runner](ingest/pipeline_runner.md) accounts for admitted chains through completion and cancellation.
+- [Queue](ingest/queue.md) tracks a publication to its matching consumer handoff.
+- [Single-use source](ingest/single-use.md) retains the stopped frame for a later request.
+- [Fixed batch](ingest/fixed-batch.md) preserves publication order even for equal inputs.
+- [Dead-letter delivery](ingest/dead-letters.md) returns a refused payload and checks liveness before handling it.
+- [Pipeline runner](ingest/pipeline_runner.md) follows admitted chains through handoff, cancellation and reporting.
 
 ## Frames
 

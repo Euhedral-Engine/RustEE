@@ -64,8 +64,6 @@ pub(crate) mod header_values;
 mod ingest_array;
 #[path = "../ingest/verus/dead_letter.rs"]
 mod ingest_dead_letter;
-#[path = "../ingest/verus/delivery.rs"]
-mod ingest_delivery;
 #[path = "../ingest/verus/queue.rs"]
 mod ingest_queue;
 #[path = "../ingest/verus/single_use.rs"]
@@ -78,6 +76,8 @@ pub(crate) mod key_pacing;
 mod once_continuation;
 #[path = "../ingest/pipeline_runner/outcome.rs"]
 mod outcome;
+#[path = "../ingest/pipeline_runner/verus/chain.rs"]
+mod pipeline_chain;
 #[path = "../frames/pipeline/payload.rs"]
 mod pipeline_payload;
 #[path = "../frames/pipeline/report.rs"]

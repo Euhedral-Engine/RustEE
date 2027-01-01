@@ -8,10 +8,10 @@ a fresh, open, single-partition queue accepting each offer.
 
 ## Counted offers
 
-The [batch proof](../../src/ingest/verus/array.rs) requires a counted
-publication receipt for each offer to partition zero. Each accepted
-position then has a queue receipt for the corresponding input. A
-refusal returns the next original frame, which a caller can pass to
-the frame refusal handler. The native constructor expects success.
-Separate receipts do not establish that all initial reservations
-are available or that a consumer has already observed those offers.
+The [batch proof](../../src/ingest/verus/array.rs) takes the counted
+publication arguments and receipts at each input index on partition
+zero. Successive calls share the writer and carry forward the history,
+session, budget and view. Each accepted position has a receipt for the
+corresponding input. Adjacent positions strictly increase even when
+the inputs compare equal. A refusal returns the next original frame
+without a publication. The native constructor expects success.

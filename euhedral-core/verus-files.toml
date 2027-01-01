@@ -40,6 +40,7 @@ proven = [
     "src/ingest/pipeline_runner/cancellation.rs",
     "src/ingest/pipeline_runner/outcome.rs",
     "src/ingest/pipeline_runner/submission.rs",
+    "src/ingest/pipeline_runner/verus/chain.rs",
     "src/ingest/queue/demand.rs",
     "src/ingest/queue/signal.rs",
     "src/ingest/queue/transfer.rs",
@@ -50,7 +51,6 @@ proven = [
     "src/ingest/single_use/slot.rs",
     "src/ingest/verus/array.rs",
     "src/ingest/verus/dead_letter.rs",
-    "src/ingest/verus/delivery.rs",
     "src/ingest/verus/queue.rs",
     "src/ingest/verus/single_use.rs",
     "tests/unit/ingest/pipeline_runner/submission.rs",
@@ -62,4 +62,4 @@ proven = [
 "src/frames/base/box_owner.rs" = "b0bf0f0bac42198b396feb64d0e69314da4988e156bf64ed8144f108959bdfa1"
 "src/ingest/access.rs" = "edb3bf40b7857a71248ba533827f8bc6e3c59f2516e57612458e1cdeeae98dc1"
 "src/lib.rs" = "1b54e272f29d149255eed966c44544200656e6d047826464ed3d5ea4fcbe688d"
-"src/verus/mod.rs" = "0b0bebd97cf66ff5a93d5927800e998fae4efac82485fe4cc2915fbbbf03a2fb"
+"src/verus/mod.rs" = "2521a126ca86bab2d0480c0a47593c845bcaed244878a48dc859b07d2b8ec417"

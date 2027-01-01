@@ -153,15 +153,16 @@ The [core proof boundaries](../../PROOFS.md) apply throughout.
 
 ## Receiver handoff
 
-For a [scan with a dispatching consumer](../../src/ingest/verus/queue.rs),
-every delivered item has a negative completion check and a negative stop
-test. Every retained front has a positive completion check or a positive
-stop test. Stopping one partition leaves the remaining budget available
-to later partitions.
+The [handoff proof](../../src/ingest/verus/queue.rs) joins a successful
+counted offer to a scan of the same partition, count and producer
+session. When the scan reaches the published position, its dequeue
+receipt authenticates the original item and the publication view.
+The consumer gets that item and the scan debits one held entry per
+delivery. Acceptance alone does not guarantee a later scan.
 
-The scan debits one held entry per delivered item. Each default dispatch
-starts with that item in an empty execution slot and leaves the slot
-empty. The liveness decision selects the original item on the dead path
-and the post-body result on the live path. For a direct request to the
-default executor, completion is the only stop condition. Other request
-receivers can push the item elsewhere.
+Pull combines the completion check with the caller's stop test. Both
+are negative for each delivered item. A retained front has a positive
+completion check or a positive stop test. The next partition can still
+use the remaining budget. Request checks completion only. The callback
+contracts apply on normal return and leave the consumer's behavior
+after handoff open.

@@ -1,8 +1,7 @@
 // verus: proven
-//! A retained frame can be requested through a published execution terminal.
+//! A retained frame can be requested through a published receiver.
 
 use super::downstream_publication::{Finish, Notice, Post, Publication, Writer, order};
-use super::generic_defaults::forward;
 use super::slot::{Cursor, Outcome, Slot, fired};
 use euhedral_weak_memory::atomic_weak::{AtomicPointsTo, LoadData};
 use euhedral_weak_memory::thread_view::{ThreadView, ViewSeen};
@@ -13,7 +12,7 @@ verus! {
 proof fn stopped_pull_then_request<T, R>(
     frame: T, demand: u64, slot: &Slot<T>, cursor: &&mut Tracked<Cursor>, retry: &&mut Tracked<Cursor>,
     test: impl FnOnce(T) -> (T, bool), consume: impl FnOnce(T),
-    lookup: impl FnOnce() -> Option<R>, push: impl FnOnce(R, T), run: impl Fn(T),
+    lookup: impl FnOnce() -> Option<R>, push: impl FnOnce(R, T),
     complete: impl Fn(), dispose: impl Fn(T, bool), fire: impl Fn(),
     pulled: Outcome<u64>, pushed: Outcome<bool>,
     receiver: R, publication: &Publication, writer: Writer, rank: order::Rank,
@@ -35,8 +34,7 @@ proof fn stopped_pull_then_request<T, R>(
         lookup.requires(()), observed.0,
         lookup.ensures((), None) ==> !observed.0,
         forall|r: R| #[trigger] lookup.ensures((), Some(r)) ==> r == receiver,
-        push.requires((receiver, frame)), run.requires((frame,)),
-        push.ensures((receiver, frame), ()) ==> call_ensures(forward, (frame, run), ()),
+        push.requires((receiver, frame)),
         call_ensures(Slot::request, (slot, *retry, demand, lookup, push, (complete, dispose, fire)), pushed),
         writer.id() == publication.writer(), writer@.is_none(),
         call_ensures(Publication::_VERUS_VERIFIED_publish, (publication, Tracked(writer), Tracked(*installing)), posted),
@@ -46,7 +44,7 @@ proof fn stopped_pull_then_request<T, R>(
     ensures
         mut_ref_future(*reading)@.contains(posted.1.0@.4),
         pulled.0 == 0 && pulled.1@.is_none(),
-        pushed.0 && pushed.1@.is_some() && run.ensures((frame,), ()),
+        pushed.0 && pushed.1@.is_some() && push.ensures((receiver, frame), ()),
         complete.ensures((), ()) && fired(mut_ref_future(*retry)@) && fire.ensures((), ()),
         finished.0.is_some() && order::consistent(publication, rank, posted.1.0@, finished.1.0@)
             ==> posted.1.1@.is_some() != finished.1.1@.is_some(),
@@ -59,7 +57,6 @@ proof fn stopped_pull_then_request<T, R>(
     assert(pulled.0 == 0);
     assert(call_requires(Slot::request, (slot, *retry, demand, lookup, push, (complete, dispose, fire))));
     assert(pushed.0 && push.ensures((receiver, frame), ()));
-    assert(call_requires(forward, (frame, run)));
     assert(complete.ensures((), ()));
     if finished.0.is_some() && order::consistent(publication, rank, posted.1.0@, finished.1.0@) {
         order::notification_owner(publication, rank, writer, installing, finishing, posted, finished);
