@@ -112,6 +112,20 @@ impl<T> SetBeforeStart<T> {
         }
     }
 
+    #[inline]
+    #[verus_spec(result =>
+        with Tracked(access): Tracked<&Access<T>>
+        requires
+            self.readable(access),
+            forall|value: &T| *value == access.value() ==> run.requires((value,)),
+        ensures exists|value: &T| *value == access.value() && run.ensures((value,), result),
+    )]
+    fn with_value<R>(&self, run: impl FnOnce(&T) -> R) -> R {
+        proof_with! { Tracked(access) }
+        let value = self.get();
+        run(value)
+    }
+
     /// Replaces the value.
     ///
     /// # Safety
@@ -170,16 +184,12 @@ impl Placement {
         registry.set_cell(&self.cpus, Some(Arc::new(cpus)));
     }
 
-    #[inline]
-    fn policy(&self) -> &PlacementPolicy {
-        &**self.policy.get()
-    }
-
     /// Runs the policy on `frame`, reading the CPUs from `view`, the read the caller is already in (a vertex routes a
     /// frame inside a read of its routing generation). Returns whether the policy placed the frame.
     #[inline]
     pub fn apply_in(&self, view: &View<'_>, frame: &mut FrameBox) -> bool {
-        self.policy()(frame, view.get(&self.cpus).unwrap_or(&NO_CPUS))
+        self.policy
+            .with_value(|policy| policy(frame, view.get(&self.cpus).unwrap_or(&NO_CPUS)))
     }
 
     /// Runs `f` inside one read of the view, with the policy and the CPUs as that read sees them, for a stretch of work
@@ -192,9 +202,11 @@ impl Placement {
         f: impl FnOnce(&PlacementView<'_>) -> R,
     ) -> R {
         registry.with_view(|view| {
-            f(&PlacementView {
-                policy: self.policy(),
-                cpus: view.get(&self.cpus).unwrap_or(&NO_CPUS),
+            self.policy.with_value(|policy| {
+                f(&PlacementView {
+                    policy: &**policy,
+                    cpus: view.get(&self.cpus).unwrap_or(&NO_CPUS),
+                })
             })
         })
     }
