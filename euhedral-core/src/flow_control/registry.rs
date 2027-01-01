@@ -2,12 +2,12 @@ use super::handoff::publish;
 use super::identity::IdentityAllocator;
 use super::registry_owner::RegistryOwner;
 use super::registry_workers::{
-    Worker, append_worker, publish_registered, withdraw_worker, worker_index,
+    Worker, append_worker, publish_all_registered, withdraw_worker, worker_index,
 };
 use super::upstream_handoff::UpstreamHandoff;
 use super::upstream_queue::{Entry, UpstreamHandle, UpstreamQueue};
 use super::views::Views;
-use super::wake::{install_snapshot, serve_epoch};
+use super::wake::{WakeState, drain_step};
 use euhedral_data_structures::atomics::{CachePadded, PaddedAtomicLong};
 use euhedral_data_structures::queues::{Multi, Producer};
 use euhedral_data_structures::sync::{ClaimCell, LifecycleMutex, Mailbox};
@@ -106,18 +106,22 @@ impl State {
     }
 }
 
-/// Snapshot of registered worker threads and the latest wake epoch already served for them.
-#[derive(Default)]
-struct WakeState {
-    threads: Box<[Thread]>,
-    served_epoch: u64,
+/// Lock-free wake hand-off state isolated on its own cache line from read-mostly registry fields.
+struct WakeHandles {
+    threads: ClaimCell<WakeState<Box<[Thread]>>>,
+    pending: Mailbox<Box<[Thread]>>,
 }
 
-/// Lock-free wake hand-off state isolated on its own cache line from read-mostly registry fields.
-#[derive(Default)]
-struct WakeHandles {
-    threads: ClaimCell<WakeState>,
-    pending: Mailbox<Box<[Thread]>>,
+impl Default for WakeHandles {
+    fn default() -> Self {
+        Self {
+            threads: ClaimCell::new(WakeState {
+                threads: Box::default(),
+                served_epoch: 0,
+            }),
+            pending: Mailbox::default(),
+        }
+    }
 }
 
 /// The upstream handles feeding one lattice, and the workers servicing them.
@@ -305,27 +309,18 @@ impl UpstreamRegistry {
     /// `SeqCst` Dekker pairing with [`ClaimCell`] and [`Mailbox`].
     fn drain_wakes(&self) {
         let current = thread::current().id();
-        loop {
-            let Some(mut state) = self.wake_handles.threads.try_claim() else {
-                return;
-            };
-            let updated = install_snapshot(&self.wake_handles.pending, &mut state.threads);
-            let epoch = self.wake_epoch.load(Ordering::SeqCst);
-            if serve_epoch(&mut state.served_epoch, epoch, updated) {
-                for worker in state.threads.iter() {
+        while !drain_step(
+            &self.wake_handles.threads,
+            &self.wake_handles.pending,
+            || self.wake_epoch.load(Ordering::SeqCst),
+            |threads| {
+                for worker in threads.iter() {
                     if worker.id() != current {
                         worker.unpark();
                     }
                 }
-            }
-            let served = state.served_epoch;
-            state.release_seq_cst();
-            if self.wake_epoch.load(Ordering::SeqCst) == served
-                && self.wake_handles.pending.is_empty_seq_cst()
-            {
-                return;
-            }
-        }
+            },
+        ) {}
     }
 
     /// Adds `handle`: every worker's queue receives it, and it counts as live until
@@ -335,9 +330,7 @@ impl UpstreamRegistry {
         if state.handles.len() >= state.next_compact_len {
             state.compact_handles();
         }
-        for index in 0..state.workers.len() {
-            publish_registered(&state.workers, index, Entry::new(handle.clone()));
-        }
+        publish_all_registered(&state.workers, || Entry::new(handle.clone()));
         state.handles.push(handle);
         self.upstream_count.increment_and_get();
         log::trace!("added an upstream handle");

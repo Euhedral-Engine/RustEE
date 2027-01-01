@@ -1,6 +1,9 @@
 // verus: proven
 
 use super::claim::Claim;
+use super::handoff::new_registered_queue;
+#[cfg(verus_keep_ghost)]
+use super::handoff::{_VERUS_VERIFIED_new_registered_queue, WorkerOffer, can_publish};
 use super::upstream_schedule::{ServiceCycle, release_serviced, take_bucket, take_shuffled};
 use euhedral_data_structures::queues::{Consumer, Multi, Producer, Single};
 #[cfg(verus_keep_ghost)]
@@ -192,17 +195,32 @@ impl<T> UpstreamHandoff<T> {
 #[verus_verify]
 impl<T> UpstreamHandoff<T> {
     #[verus_spec(out =>
+        with Ghost(requested): Ghost<nat> -> shares: (Tracked<WorkerOffer<QueueEntry<T>>>, Ghost<nat>)
         requires MpscQueue::<QueueEntry<T>>::supported_pool_limit(pooled_chunks),
-        ensures out.1.linked(), out.1.session().matches_producer(&out.0),
+        ensures
+            out.1.linked(),
+            out.1.session().matches_producer(&out.0),
+            can_publish(&out.0, shares.0@),
+            shares.0@.0.same_session(&out.1.session()),
+            shares.0@.1.remaining() + out.1.budget() == shares.1@,
+            shares.0@.1.remaining() == if requested < shares.1@ { requested } else { shares.1@ },
+        opens_invariants any
     )]
     pub(super) fn new(
         chunk_size: usize,
         pooled_chunks: usize,
     ) -> (Producer<QueueEntry<T>, Multi>, Self) {
-        proof_with! { => Tracked(setup) }
-        let (producer, consumer) = super::handoff::new_queue(chunk_size, pooled_chunks);
+        proof_decl! { let tracked setup; let tracked publisher; let ghost total; }
+        let (producer, consumer) = {
+            proof_with! { Ghost(requested) => (Tracked(setup), Tracked(publisher), Ghost(total)) }
+            new_registered_queue(chunk_size, pooled_chunks)
+        };
         let registration = producer.clone();
-        proof_decl! { setup.0.bind_cloned_producer(&producer, &registration); }
+        proof_decl! {
+            setup.0.bind_cloned_producer(&producer, &registration);
+            publisher.0.bind_cloned_producer(&producer, &registration);
+        }
+        proof_with! { |= (Tracked(publisher), Ghost(total)) }
         (
             registration,
             Self {
