@@ -48,7 +48,7 @@ pub struct Cell<T> {
     /// Globally unique identity for this allocation of the slot.
     epoch: u64,
     views: Arc<Views>,
-    _marker: PhantomData<fn() -> T>,
+    _marker: PhantomData<fn(T) -> T>,
 }
 
 impl<T> Drop for Cell<T> {
