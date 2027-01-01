@@ -184,11 +184,11 @@ const BINDINGS: &[(&str, &str)] = &[
     ),
     (
         "src/ingest/verus/dead_letter.rs",
-        "e5f870c6c2aa559e1e0724fca1dda0a9731b956d6488495adfa3eedfaa5c5223",
+        "836a8d252dae8a2d990ec85410db731e27db8a28a6674451df32fda59d591e4a",
     ),
     (
         "src/ingest/verus/queue.rs",
-        "88ff7c5fd6e5415b08da38fd610a69ee7d5ce64c6d92a5ad638792e66c298a22",
+        "b7b087894ad3f2dc70379134b18a1e39753b515e6e8b33208d079bf97dbc339a",
     ),
     (
         "src/ingest/verus/single_use.rs",
@@ -196,7 +196,7 @@ const BINDINGS: &[(&str, &str)] = &[
     ),
     (
         "src/ingest/pipeline_runner/verus/chain.rs",
-        "f3977447780d9a851daa2a71299fbfbe70704ebe00b346b756822ce1cd5f1b17",
+        "861d95b63ca2ec78ffd595cd0669c6ed71a26357496a9a35cd0acea6d3b3b7d4",
     ),
     (
         "tests/unit/ingest/pipeline_runner/submission.rs",
@@ -427,11 +427,32 @@ fn ingest_clients_keep_their_dispatch_arguments_and_receipts() {
             "call_ensures(sample_liveness,",
             "call_ensures(other,",
         ),
+        (letter, "wrapper == w && result == reply", "true"),
+        (letter, "sent == reply.is_ok()", "true"),
         (letter, "a.5.1@.unwrap().item() == Some(w)", "true"),
+        (
+            letter,
+            "reply == Err(w) && a.5.1@.is_none() && recover.ensures((w,), frame)",
+            "true",
+        ),
         (letter, "mut_ref_future(*letter).is_none()", "true"),
         (queue, "r.item() == Some(frame)", "true"),
         (queue, "call_ensures(consume, (f,), ())", "true"),
         (queue, "batch.stopped matches Some(f)", "false"),
+        (queue, "call_ensures(stop, (&f,), true)", "false"),
+        (queue, "removed.id() == count.id()", "true"),
+        (queue, "p == attempt.5.0@ as int", "true"),
+        (queue, "Some(*publication) == attempt.5.1@", "true"),
+        (
+            queue,
+            "attempt.5.2@.1.instance_id() == removed.id()",
+            "true",
+        ),
+        (
+            queue,
+            "batches[p].mp[j].published_view() == mut_ref_future(attempt.3)@",
+            "true",
+        ),
         (queue, "Tracked(*credits)", "Tracked(other)"),
         (
             queue,
@@ -477,11 +498,27 @@ fn ingest_clients_keep_their_dispatch_arguments_and_receipts() {
         ),
         (chain, "step.requires((frame,))", "true"),
         (chain, "route.ensures((next,), (ordered, target))", "true"),
+        (chain, "route.requires(((n - 1) as usize,))", "true"),
+        (
+            chain,
+            "mut_ref_current(*reading)@.contains(out.2@[p].mp[j].published_view())",
+            "mut_ref_current(*reading)@.contains(out.2@[p].after)",
+        ),
+        (
+            chain,
+            "mut_ref_current(*reading)@.contains(r.completed_at())",
+            "true",
+        ),
+        (
+            chain,
+            "mut_ref_future(*reading)@.contains(r.completed_at())",
+            "true",
+        ),
         (chain, "removed.id() == count.id()", "true"),
         (
             chain,
+            "counted_frame_reaches_the_consumer(before, count, producer, destination, root, outcome, attempt,",
             "published_frame_reaches_the_consumer(root,",
-            "alternate(root,",
         ),
         (
             chain,
