@@ -1680,6 +1680,7 @@ impl H1ResponseParser {
             }
             self.state = ResponseState::Head;
             return Ok(H1ResponseEvent::InterimHead(ResponseHead {
+                close_connection: false,
                 status,
                 version,
                 headers,
@@ -1733,6 +1734,7 @@ impl H1ResponseParser {
         let end_stream = framing == ResponseBodyFraming::None;
         Ok(H1ResponseEvent::Head {
             head: ResponseHead {
+                close_connection: false,
                 status,
                 version,
                 headers,
@@ -2216,6 +2218,9 @@ impl H1ServerConn {
         body: PieceChain,
         out: &mut PieceChain,
     ) -> Result<(), WriteError> {
+        if head.close_connection && head.status >= 200 {
+            self.mark_closing();
+        }
         let mode = self.connection_mode(false);
         encode_response_fixed(
             head,
@@ -2278,6 +2283,9 @@ impl H1ServerConn {
         if self.current_version == Version::Http10 {
             return Err(H1ConnError::ChunkedNotAllowedOnHttp10);
         }
+        if head.close_connection {
+            self.mark_closing();
+        }
         let mode = self.connection_mode(false);
         encode_response_chunked_head(head, mode, &mut self.head_scratch, out)?;
         Ok(())
@@ -2317,6 +2325,7 @@ impl H1ServerConn {
             self.mark_closing();
         }
         let head = ResponseHead {
+            close_connection: false,
             status: reply.status,
             version: Version::Http11,
             headers: reply.headers.clone(),

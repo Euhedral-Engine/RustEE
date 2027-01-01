@@ -1870,6 +1870,12 @@ struct OrderedTargetDetachService {
 
 impl HttpService for OrderedTargetDetachService {
     fn classify(&self, head: &RequestHead) -> RouteDecision {
+        if head.target.as_slice() == b"/early-close" {
+            return RouteDecision::EarlyResponse {
+                head: ResponseHead::new(200).with_connection_close(),
+                body: PieceChain::single(Piece::from_static(b"early")),
+            };
+        }
         let method = if head.target.as_slice() == b"/stream" {
             CommunicationMethod::ServerStream
         } else {
@@ -3436,4 +3442,134 @@ fn h1_keeps_pipelined_bytes_until_shutdown_closes_intake() {
         .on_drain_or_stop(&mut state, StopPolicy::default());
     assert!(state.conn.as_ref().unwrap().rx_leftover.is_empty());
     assert_eq!(state.counters.requests(), 1);
+}
+
+fn open_h1_pipeline(
+    io: &Arc<AsyncIo>,
+    max_h1_pipelined_requests: usize,
+) -> (
+    Rig<OrderedTargetDetachService>,
+    Consumer<(String, DetachedResponder), Single>,
+    TcpStream,
+) {
+    let detached = Arc::new(MpscQueue::bounded(8));
+    let replies = detached.try_consumer().unwrap();
+    let rig = Rig::with_config(
+        OrderedTargetDetachService { detached },
+        Arc::downgrade(io),
+        HttpServerConfig {
+            max_h1_pipelined_requests,
+            ..Default::default()
+        },
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let (socket, _) = listener.accept().unwrap();
+    assert!(
+        rig.source
+            .on_accept_socket(&mut rig.source.state.enter(), socket.into())
+    );
+    (rig, replies, client)
+}
+
+#[test]
+fn h1_close_flushes_earlier_and_closing_responses_in_order() {
+    use std::io::Read;
+
+    let io = AsyncIo::unattached(AsyncIoOptions::default()).unwrap();
+    let (mut rig, mut replies, mut client) = open_h1_pipeline(&io, 4);
+    post_bytes(
+        &rig.source,
+        b"GET /first HTTP/1.1\r\nHost: x\r\n\r\n\
+        GET /last HTTP/1.1\r\nHost: x\r\n\r\n\
+        GET /later HTTP/1.1\r\nHost: x\r\n\r\n\
+        POST /extra HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\n\r\na",
+    );
+    run_visit_and_ready_frames(&mut rig);
+    let (_, mut first) = replies.poll().expect("first request");
+    let (_, mut last) = replies.poll().expect("closing request");
+    let (_, mut later) = replies.poll().expect("already dispatched sibling");
+    later
+        .respond(
+            ResponseHead::new(200),
+            PieceChain::single(Piece::from_static(b"later")),
+        )
+        .unwrap();
+    last.respond(
+        ResponseHead::new(200),
+        PieceChain::single(Piece::from_static(b"last")),
+    )
+    .unwrap();
+    last.close_connection().unwrap();
+    run_visit_and_ready_frames(&mut rig);
+    {
+        let mut state = rig.source.state.enter();
+        rig.source.handle_h1_peer_eof(&mut state);
+        let conn = state.conn.as_ref().expect("waiting for the first response");
+        assert_eq!(conn.tx_wire_submitted, 0);
+        assert!(!conn.abort_now);
+    }
+    first
+        .respond(
+            ResponseHead::new(200),
+            PieceChain::single(Piece::from_static(b"first")),
+        )
+        .unwrap();
+    reap_io_until(&io, &mut rig, "close after the second response", |r| {
+        r.source.state.enter().conn.is_none()
+    });
+    let mut wire = String::new();
+    client.read_to_string(&mut wire).unwrap();
+    let (before, after) = wire.split_once("first").expect("first body");
+    assert!(!before.contains("connection: close"));
+    assert!(after.starts_with("HTTP/1.1 200"));
+    assert!(after.contains("connection: close\r\n"));
+    assert!(after.ends_with("\r\n\r\nlast"));
+    assert!(!wire.contains("later"));
+    assert!(replies.poll().is_none());
+}
+
+#[test]
+fn h1_response_close_overrides_keep_alive_and_stops_dispatch() {
+    use std::io::Read;
+
+    for target in ["/early-close", "/unary", "/queued-close"] {
+        let io = AsyncIo::unattached(AsyncIoOptions::default()).unwrap();
+        let capacity = if target == "/early-close" { 2 } else { 1 };
+        let (mut rig, mut replies, mut client) = open_h1_pipeline(&io, capacity);
+        let request = format!(
+            "GET {target} HTTP/1.0\r\nConnection: keep-alive\r\n\r\nGET /extra HTTP/1.1\r\nHost: x\r\n\r\n"
+        );
+        post_bytes(&rig.source, request.as_bytes());
+        run_visit_and_ready_frames(&mut rig);
+        if target != "/early-close" {
+            let (path, mut responder) = replies.poll().expect("unary request");
+            assert_eq!(path, target);
+            let head = ResponseHead::new(200);
+            let head = if target == "/unary" {
+                head.with_connection_close()
+            } else {
+                head
+            };
+            responder
+                .respond(head, PieceChain::single(Piece::from_static(b"done")))
+                .unwrap();
+            if target == "/queued-close" {
+                responder.close_connection().unwrap();
+            }
+        }
+        reap_io_until(&io, &mut rig, "response closes HTTP/1.0 keep-alive", |r| {
+            r.source.state.enter().conn.is_none()
+        });
+        let mut wire = String::new();
+        client.read_to_string(&mut wire).unwrap();
+        assert_eq!(wire.matches("connection: close\r\n").count(), 1, "{wire}");
+        assert!(!wire.contains("keep-alive"));
+        assert!(wire.ends_with(if target == "/early-close" {
+            "early"
+        } else {
+            "done"
+        }));
+        assert!(replies.poll().is_none());
+    }
 }

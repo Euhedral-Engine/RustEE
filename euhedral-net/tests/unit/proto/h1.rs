@@ -1143,3 +1143,36 @@ fn h1_server_and_client_conn_enforce_http10_chunked_interim_and_inflight_guards(
         H1ResponseEvent::BodyPiece { piece, end_stream: true } if piece.as_slice() == b"body"
     ));
 }
+
+#[test]
+fn final_response_close_ends_fixed_and_chunked_http11_exchanges() {
+    for chunked in [false, true] {
+        let mut server = H1ServerConn::new(H1Limits::default()).unwrap();
+        server
+            .feed(&Piece::from_static(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n"))
+            .unwrap();
+        let mut head = ResponseHead::new(200).with_connection_close();
+        let mut out = PieceChain::empty();
+        if chunked {
+            server
+                .encode_chunked_response_head(&head, &mut out)
+                .unwrap();
+        } else {
+            server
+                .encode_response(&head, PieceChain::empty(), &mut out)
+                .unwrap();
+        }
+        assert!(!server.should_keep_alive());
+        let bytes: Vec<_> = out
+            .iter()
+            .flat_map(|p| p.as_slice().iter().copied())
+            .collect();
+        assert!(
+            std::str::from_utf8(&bytes)
+                .unwrap()
+                .contains("connection: close\r\n")
+        );
+        head.clear_for_reuse();
+        assert_eq!(head, ResponseHead::new(200));
+    }
+}
