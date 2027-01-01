@@ -269,15 +269,20 @@ impl LatticeEdge {
     }
 
     /// Makes `parent` the node above this edge, or detaches the edge with `None`. The edge holds its
-    /// parent weakly.
+    /// parent weakly. The caller must keep parent links acyclic.
     ///
     /// # Panics
     ///
-    /// Panics if `parent` belongs to another registry.
+    /// Panics if `parent` belongs to another registry or uses this edge.
     pub fn set_parent(&self, parent: Option<&Arc<dyn LatticeNode>>) {
         if let Some(parent) = parent {
+            let parent_edge = parent.edge();
             assert!(
-                Arc::ptr_eq(&self.registry, &parent.edge().registry),
+                !std::ptr::eq(self, parent_edge),
+                "an edge cannot be its own parent"
+            );
+            assert!(
+                Arc::ptr_eq(&self.registry, &parent_edge.registry),
                 "linked edges must share one upstream registry"
             );
         }
@@ -378,14 +383,19 @@ impl LatticeEdge {
 
     /// Extends this edge's branch with `node`: it becomes the downstream of this edge, or of the
     /// lowest node below it, and that edge becomes its parent. If the branch already ends in a
-    /// receiver, `node` is told of the error instead.
+    /// receiver, `node` is told of the error instead. The caller must keep downstream links acyclic.
     ///
     /// # Panics
     ///
-    /// Panics if `node` belongs to another registry.
+    /// Panics if `node` belongs to another registry or uses the edge where it would attach.
     pub fn add_downstream_node(&self, node: Arc<dyn LatticeNode>) {
+        let node_edge = node.edge();
         assert!(
-            Arc::ptr_eq(&self.registry, &node.edge().registry),
+            !std::ptr::eq(self, node_edge),
+            "an edge cannot be its own downstream"
+        );
+        assert!(
+            Arc::ptr_eq(&self.registry, &node_edge.registry),
             "linked edges must share one upstream registry"
         );
         let node = match self.install_downstream(Downstream::from_node(node)) {

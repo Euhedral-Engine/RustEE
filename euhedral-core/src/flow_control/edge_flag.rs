@@ -4,13 +4,16 @@
 use core::sync::atomic::Ordering;
 use euhedral_weak_memory::atomic_weak::*;
 use euhedral_weak_memory::invariant::ObjectiveInvariant;
+#[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::thread_view::ViewSeen;
 use vstd::cell::CellId;
 use vstd::invariant::InvariantPredicate;
 use vstd::open_atomic_invariant;
 use vstd::prelude::*;
 use vstd::resource::Loc;
-use vstd::resource::ghost_var::{GhostVar, GhostVarAuth};
+use vstd::resource::ghost_var::GhostVar;
+#[cfg(verus_keep_ghost)]
+use vstd::resource::ghost_var::GhostVarAuth;
 
 verus! {
 
