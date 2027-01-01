@@ -139,6 +139,8 @@ fn an_interval_jump_beyond_the_window_restarts_the_recorder() {
     assert!(recorder.is_measured());
 
     recorder.record_units_at(at(base, 20), 1);
+    assert_eq!(recorder.last_interval(), Duration::ZERO);
+    assert_eq!(recorder.last_recorded_units(), 0);
     assert!(!recorder.is_measured());
     assert_eq!(recorder.last_recording(), None);
     assert_eq!(recorder.current_window_count(), 0);
@@ -235,6 +237,8 @@ fn reset_forgets_everything() {
         recorder.record_units_at(at(base, step), 3);
     }
     recorder.reset_at(at(base, 5));
+    assert_eq!(recorder.last_interval(), Duration::ZERO);
+    assert_eq!(recorder.last_recorded_units(), 0);
     assert!(!recorder.is_measured());
     assert_eq!(recorder.average_units(), 0.0);
     assert_eq!(recorder.unit_variance(), 0.0);

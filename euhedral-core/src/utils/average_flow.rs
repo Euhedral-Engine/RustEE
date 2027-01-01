@@ -1,5 +1,10 @@
+// verus: proven
+
 use std::error::Error;
 use std::fmt;
+use vstd::prelude::*;
+
+verus! {
 
 /// The fixed-point scale of an acquisition-contention sample: `SCALE` is full contention.
 pub const ACQUIRE_CONTENTION_SCALE: u64 = 1_000_000;
@@ -15,12 +20,35 @@ impl AverageFlow {
     /// Each sample moves the average by `1 / DIVISOR` of its distance from the sample.
     pub const DIVISOR: u64 = 16;
 
-    pub const fn new() -> Self {
+    pub closed spec fn average(&self) -> Option<u64> {
+        self.value
+    }
+
+    pub const fn new() -> (out: Self)
+        ensures out.average() == None,
+    {
         Self { value: None }
     }
 
     /// Folds in one sample; the first sample since a reset is taken as is.
-    pub fn record(&mut self, sample: u64) -> Result<(), SampleOutOfRange> {
+    pub fn record(&mut self, sample: u64) -> (out: Result<(), SampleOutOfRange>)
+        ensures
+            sample > ACQUIRE_CONTENTION_SCALE ==>
+                out == Err(SampleOutOfRange(sample)) && *final(self) == *old(self),
+            sample <= ACQUIRE_CONTENTION_SCALE ==> out == Ok(()) &&
+                (final(self).average() matches Some(next) && match old(self).average() {
+                    None => next == sample,
+                    Some(previous) => if sample >= previous {
+                        previous <= next <= sample &&
+                        next == previous + (sample - previous) / 16
+                    } else {
+                        sample <= next <= previous &&
+                        next == previous - (previous - sample) / 16
+                    },
+                }),
+            (old(self).average() matches Some(n) ==> n <= ACQUIRE_CONTENTION_SCALE) ==>
+                (final(self).average() matches Some(n) ==> n <= ACQUIRE_CONTENTION_SCALE),
+    {
         if sample > ACQUIRE_CONTENTION_SCALE {
             return Err(SampleOutOfRange(sample));
         }
@@ -33,11 +61,15 @@ impl AverageFlow {
     }
 
     /// The average, once at least one sample has been recorded since the last reset.
-    pub fn value(&self) -> Option<u64> {
+    pub fn value(&self) -> (out: Option<u64>)
+        ensures out == self.average(),
+    {
         self.value
     }
 
-    pub fn reset(&mut self) {
+    pub fn reset(&mut self)
+        ensures final(self).average() == None,
+    {
         self.value = None;
     }
 }
@@ -45,6 +77,8 @@ impl AverageFlow {
 /// A sample above [`ACQUIRE_CONTENTION_SCALE`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SampleOutOfRange(pub u64);
+
+} // verus!
 
 impl fmt::Display for SampleOutOfRange {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
