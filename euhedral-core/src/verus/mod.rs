@@ -121,7 +121,7 @@ mod slot;
 #[path = "../generics/source_cell/claim.rs"]
 pub(crate) mod source_claim;
 #[path = "../utils/spin_wait.rs"]
-mod spin_wait;
+pub(crate) mod spin_wait;
 #[path = "../frames/step/terminal.rs"]
 mod step_terminal;
 #[path = "../frames/step/transfer.rs"]

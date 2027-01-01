@@ -12,7 +12,6 @@
 
 #[cfg(not(verus_keep_ghost))]
 pub mod edge;
-#[cfg(not(verus_keep_ghost))]
 pub mod hot_receiver;
 #[cfg(not(verus_keep_ghost))]
 pub mod hot_source;
@@ -52,6 +51,9 @@ pub use vertex::{
 #[cfg(not(verus_keep_ghost))]
 pub use views::{Cell, View, ViewHandle};
 
+use vstd::prelude::*;
+
+verus! {
 
 /// How close to its [origin](crate::frames::FrameHeader::origin) a frame must stay.
 ///
@@ -75,7 +77,9 @@ pub enum RoutingPolicy {
 
 impl RoutingPolicy {
     /// The constraint's strength: `0` for [`Anywhere`](Self::Anywhere), rising as it tightens.
-    pub const fn level(self) -> u8 {
+    pub const fn level(self) -> (level: u8)
+        ensures level == self.spec_level(),
+    {
         match self {
             Self::Anywhere => 0,
             Self::SocketLocal => 1,
@@ -83,6 +87,18 @@ impl RoutingPolicy {
         }
     }
 }
+
+impl RoutingPolicy {
+    pub open spec fn spec_level(self) -> nat {
+        match self {
+            Self::Anywhere => 0,
+            Self::SocketLocal => 1,
+            Self::CacheLocal => 2,
+        }
+    }
+}
+
+} // verus!
 
 #[cfg(test)]
 #[path = "../../tests/unit/flow_control.rs"]
