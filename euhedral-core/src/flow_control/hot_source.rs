@@ -198,6 +198,8 @@ impl LatticeHotSource {
 
 impl Drop for LatticeHotSource {
     fn drop(&mut self) {
+        // The terminal history identifies the publication even when the last word is COMPLETE.
+        // The native retired word supplies that address after detachment.
         let installed = self.downstream.take_for_drop().0;
         let installed = if installed == COMPLETE {
             ptr::null_mut()

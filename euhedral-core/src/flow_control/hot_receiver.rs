@@ -35,14 +35,24 @@ fn split_response<T>(response: Response<T>) -> (split: Result<Response<T>, T>)
     }
 }
 
+#[verifier::prophetic]
+spec fn retry_path<T>(frame: T, hook: impl Fn(T) -> Response<T>, trace: Seq<T>) -> bool {
+    &&& trace.len() > 0
+    &&& trace[0] == frame
+    &&& forall|i: int| 0 <= i < trace.len() - 1 ==>
+        #[trigger] hook.ensures((trace[i],), Response::Retry(trace[i + 1]))
+}
+
 #[inline]
-fn offer<T>(frame: T, hook: impl Fn(T) -> Response<T>) -> (terminal: Response<T>)
+fn offer<T>(frame: T, hook: impl Fn(T) -> Response<T>)
+    -> ((terminal, trace): (Response<T>, Ghost<Seq<T>>))
     requires forall|pending: T| #[trigger] hook.requires((pending,)),
     ensures
         !(terminal is Retry),
-        exists|pending: T| #[trigger] hook.ensures((pending,), terminal),
+        retry_path(frame, hook, trace@),
+        hook.ensures((trace@.last(),), terminal),
 {
-    spin_wait::retry(frame, |pending: T| -> (split: Result<Response<T>, T>)
+    let attempt = |pending: T| -> (split: Result<Response<T>, T>)
         requires hook.requires((pending,)),
         ensures match split {
             Ok(terminal) => !(terminal is Retry) && hook.ensures((pending,), terminal),
@@ -50,7 +60,15 @@ fn offer<T>(frame: T, hook: impl Fn(T) -> Response<T>) -> (terminal: Response<T>
         },
     {
         split_response(hook(pending))
-    })
+    };
+    let (terminal, Ghost(trace)) = spin_wait::retry(frame, attempt);
+    proof {
+        assert forall|i: int| 0 <= i < trace.len() - 1 implies
+            #[trigger] hook.ensures((trace[i],), Response::Retry(trace[i + 1])) by {
+            assert(attempt.ensures((trace[i],), Err(trace[i + 1])));
+        }
+    }
+    (terminal, Ghost(trace))
 }
 
 #[inline]
@@ -62,15 +80,17 @@ fn push_with<T>(
     requires
         forall|pending: T| #[trigger] hook.requires((pending,)),
         forall|refused: T| #[trigger] terminate.requires((refused,)),
-    ensures exists|pending: T, response: Response<T>|
-        #[trigger] hook.ensures((pending,), response)
+    ensures exists|trace: Seq<T>, response: Response<T>|
+        retry_path(frame, hook, trace)
+        && #[trigger] hook.ensures((trace.last(),), response)
         && !(response is Retry)
         && (response matches Response::Terminate(refused) ==> terminate.ensures((refused,), ())),
 {
-    let terminal = offer(frame, hook);
+    let (terminal, Ghost(_trace)) = offer(frame, hook);
     if let Response::Terminate(refused) = terminal {
         terminate(refused);
     }
+    proof { assert(hook.ensures((_trace.last(),), terminal)); }
 }
 
 } // verus!

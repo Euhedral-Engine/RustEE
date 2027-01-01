@@ -32,7 +32,7 @@ type Invariant<T> = ObjectiveInvariant<(CellId, nat), History<T>, SlotInvariant>
 type Published<T> = Option<(*mut T, ThreadView)>;
 type Observation<T> = Ghost<(AtomicPointsTo<*mut T>, LoadData, ThreadView, nat, Published<T>)>;
 type Removal<T> = Ghost<(AtomicPointsTo<*mut T>, AtomicPointsTo<*mut T>, UpdateData, ThreadView, nat)>;
-type Reclamation<T> = (Tracked<Option<BoxOwner<T>>>, Ghost<Option<*mut T>>);
+type Reclamation<T> = (Tracked<Option<BoxOwner<T>>>, Ghost<(AtomicPointsTo<*mut T>, nat, nat)>);
 
 spec fn publication<T>(held: Held<T>) -> Published<T> {
     match held {
@@ -229,37 +229,27 @@ impl<T> Slot<T> {
         requires old(self).ready(),
         ensures
             !final(self).ready(),
-            reclaimed.0@.is_some() == reclaimed.1@.is_some(),
-            reclaimed.0@ matches Some(owner) ==> owner.is_init() && Some(owner.ptr()) == reclaimed.1@,
-            state_from(last) is Attached ==> reclaimed.1@ == Some(last),
-            state_from(last) is Empty ==> reclaimed.1@.is_none(),
+            reclaimed.1@.0.loc() == old(self).location(),
+            lifecycle(reclaimed.1@.0, reclaimed.1@.1, reclaimed.1@.2),
+            reclaimed.1@.0.hist().get_value(reclaimed.1@.2) == Some(last),
+            reclaimed.0@.is_some() ==
+                (reclaimed.1@.0.hist().get_value(reclaimed.1@.1 + 1)
+                    matches Some(link) && state_from(link) is Attached),
+            reclaimed.0@ matches Some(owner) ==> owner.is_init()
+                && reclaimed.1@.0.hist().get_value(reclaimed.1@.1 + 1) == Some(owner.ptr()),
     {
         proof { use_type_invariant(&*self); }
         let ghost first = self.inv@.unwrap().constant().1;
         let tracked state = self.inv.borrow_mut().tracked_take().into_inner();
         let (last, Tracked(seen)) = self.word.read_for_drop(Tracked(state.0), Ghost(state.1.0@));
         let tracked mut owner = None;
-        let ghost installed = match publication(state.1.1) {
-            Some((link, _)) => Some(link),
-            None => None,
-        };
         proof {
-            let history = state.0.hist();
-            let tip = state.1.0@;
-            assert(history.get(tip).is_some());
-            if state_from(last) is Attached {
-                assert(tip == first + 1);
-                assert(history.get_value(first + 1) == Some(last));
-            }
-            if state_from(last) is Empty {
-                assert(tip == first);
-                assert(history.get_value(first + 1).is_none());
-            }
+            assert(state.0.hist().get(state.1.0@).is_some());
             if state.1.1.is_some() {
                 owner = Some(state.1.1.tracked_unwrap().into_inner(seen));
             }
         }
-        (last, (Tracked(owner), Ghost(installed)))
+        (last, (Tracked(owner), Ghost((state.0, first, state.1.0@))))
     }
 }
 

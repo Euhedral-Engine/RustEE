@@ -90,25 +90,30 @@ pub fn await_while(condition: impl FnMut() -> bool)
         if !again {
             return;
         }
-        pause(checks);
+        pause(checks, Ghost(attempts));
         checks = checks.saturating_add(1);
         proof { attempts = attempts + 1; }
     }
 }
 
 #[inline]
-fn pause(checks: u32) {
+fn pause(checks: u32, Ghost(attempts): Ghost<nat>)
+    requires checks == if attempts < u32::MAX { attempts } else { u32::MAX as nat },
+{
     match backoff(checks) {
         Backoff::Spin => {
+            proof { assert(attempts < 128); }
             #[allow(clippy::disallowed_methods, reason = "JAVA-BACKOFF")]
             hint::spin_loop();
         },
         Backoff::Yield => {
+            proof { assert(128 <= attempts < 512); }
             #[allow(clippy::disallowed_methods, reason = "JAVA-BACKOFF")]
             thread::yield_now();
         },
         Backoff::Park => {
             let duration = PARK;
+            proof { assert(attempts >= 512 && nanos(duration) == 10_000); }
             #[allow(clippy::disallowed_methods, reason = "JAVA-BACKOFF")]
             thread::park_timeout(duration);
         },
@@ -117,20 +122,48 @@ fn pause(checks: u32) {
 
 #[inline]
 #[verifier::exec_allows_no_decreases_clause]
-pub(crate) fn retry<T, U>(value: T, attempt: impl Fn(T) -> Result<U, T>) -> (done: U)
+pub(crate) fn retry<T, U>(value: T, attempt: impl Fn(T) -> Result<U, T>)
+    -> ((done, trace): (U, Ghost<Seq<T>>))
     requires forall|pending: T| #[trigger] attempt.requires((pending,)),
-    ensures exists|pending: T| #[trigger] attempt.ensures((pending,), Ok(done)),
+    ensures
+        trace@.len() > 0,
+        trace@[0] == value,
+        forall|i: int| 0 <= i < trace@.len() - 1 ==>
+            #[trigger] attempt.ensures((trace@[i],), Err(trace@[i + 1])),
+        attempt.ensures((trace@.last(),), Ok(done)),
 {
     let mut checks = 0u32;
     let mut pending = value;
+    let ghost mut trace = seq![value];
     loop
-        invariant forall|candidate: T| #[trigger] attempt.requires((candidate,)),
+        invariant
+            forall|candidate: T| #[trigger] attempt.requires((candidate,)),
+            trace.len() > 0,
+            trace[0] == value,
+            trace.last() == pending,
+            checks == if trace.len() - 1 < u32::MAX { trace.len() - 1 } else { u32::MAX as int },
+            forall|i: int| 0 <= i < trace.len() - 1 ==>
+                #[trigger] attempt.ensures((trace[i],), Err(trace[i + 1])),
     {
         match attempt(pending) {
-            Ok(done) => return done,
-            Err(returned) => pending = returned,
+            Ok(done) => return (done, Ghost(trace)),
+            Err(returned) => {
+                proof {
+                    let next = trace.push(returned);
+                    assert forall|i: int| 0 <= i < next.len() - 1 implies
+                        #[trigger] attempt.ensures((next[i],), Err(next[i + 1])) by {
+                        if i < trace.len() - 1 {
+                            assert(next[i] == trace[i] && next[i + 1] == trace[i + 1]);
+                        } else {
+                            assert(next[i] == pending && next[i + 1] == returned);
+                        }
+                    }
+                    trace = next;
+                }
+                pending = returned;
+            },
         }
-        pause(checks);
+        pause(checks, Ghost((trace.len() - 2) as nat));
         checks = checks.saturating_add(1);
     }
 }
