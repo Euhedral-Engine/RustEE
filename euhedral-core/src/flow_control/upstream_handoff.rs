@@ -125,6 +125,24 @@ impl<H> AcquiredEntry<H> {
     }
 
     #[inline]
+    pub(super) fn productive(&self) -> (productive: bool)
+        ensures productive == self.entry().payload().productive,
+    {
+        self.entry.productive()
+    }
+
+    #[inline]
+    pub(super) fn set_productive(&mut self, productive: bool)
+        ensures
+            final(self).claim() == old(self).claim(),
+            final(self).entry().payload().productive == productive,
+            forall|session: &MpLiveSession<QueueEntry<H>, TaggedSlot<QueueEntry<H>>>|
+                #[trigger] old(self).entry().from_session(session) ==> final(self).entry().from_session(session),
+    {
+        self.entry.set_productive(productive);
+    }
+
+    #[inline]
     pub(super) fn for_service(&mut self) -> (parts: (&mut Dequeued<H>, &mut Claim))
         ensures
             *parts.0 == old(self).entry(),
@@ -401,10 +419,6 @@ pub(super) fn finish_dequeued<H>(
         stopped,
     )
 }
-
-#[cfg(test)]
-#[path = "../../tests/unit/flow_control/upstream_handoff.rs"]
-mod tests;
 
 #[inline]
 #[verus_verify]
@@ -771,61 +785,242 @@ pub(super) fn return_acquired<H>(
     }
 }
 
-#[inline]
-#[verus_spec(out =>
-    requires
-        selection matches Selection::Retired(entry) ==> retire.requires((state, entry)),
-        selection matches Selection::Acquired(acquired) ==> {
-            let request = if limit < bucket { limit } else { bucket };
-            service.requires((state, acquired, request))
-        },
-        forall|s: State, held: AcquiredEntry<H>, request: u64, next: (State, u64)|
-            #[trigger] service.ensures((s, held, request), next) ==> next.1 <= request,
-        selection is Contended ==> *old(failed) < u64::MAX,
-        selection is Contended || selection is Acquired ==> *old(attempts) < u64::MAX,
-    ensures
-        *final(attempts) as int == *old(attempts) as int
-            + if selection is Contended || selection is Acquired { 1int } else { 0int },
-        *final(failed) as int == *old(failed) as int + if selection is Contended { 1int } else { 0int },
-        match selection {
-            Selection::Empty | Selection::Contended => out.1 == ServiceCycle::Miss,
-            Selection::Flushed => out.1 == ServiceCycle::Retry,
-            Selection::Retired(entry) => out.1 == ServiceCycle::Retry
-                && retire.ensures((state, entry), out.0),
-            Selection::Acquired(acquired) => out.1 matches ServiceCycle::Served { remaining, pulled }
-                && remaining as int + pulled as int <= limit as int
-                && (limit > 0 && bucket > 0 ==> remaining < limit)
-                && service.ensures((state, acquired, (limit - remaining) as u64), (out.0, pulled)),
-        },
-)]
-#[allow(
-    clippy::too_many_arguments,
-    reason = "the existing diagnostic counters are borrowed separately from callback state"
-)]
-pub(super) fn dispatch_selected<H, State>(
-    state: State,
-    selection: Selection<H>,
-    retire: impl FnOnce(State, Dequeued<H>) -> State,
-    service: impl FnOnce(State, AcquiredEntry<H>, u64) -> (State, u64),
-    attempts: &mut u64,
-    failed: &mut u64,
-    bucket: u64,
-    limit: u64,
-) -> (State, ServiceCycle) {
-    match selection {
-        Selection::Empty => (state, ServiceCycle::Miss),
-        Selection::Flushed => (state, ServiceCycle::Retry),
-        Selection::Retired(entry) => (retire(state, entry), ServiceCycle::Retry),
-        Selection::Contended => {
-            *attempts += 1;
-            *failed += 1;
-            (state, ServiceCycle::Miss)
-        }
-        Selection::Acquired(acquired) => {
-            *attempts += 1;
-            let (request, remaining) = take_bucket(limit, bucket);
-            let (state, pulled) = service(state, acquired, request);
-            (state, ServiceCycle::Served { remaining, pulled })
+verus! {
+
+#[verifier::reject_recursive_types(H)]
+pub(super) struct ServiceCustody<H> {
+    pub(super) handles: UpstreamHandoff<H>,
+    pub(super) pending: Option<Dequeued<H>>,
+    pub(super) pending_stopped: bool,
+    pub(super) shuffle: Vec<Dequeued<H>>,
+    pub(super) shuffle_window: usize,
+    pub(super) seed: u64,
+    pub(super) nonproductive_count: u64,
+}
+
+pub(super) struct Observation {
+    pub(super) pulled: u64,
+    pub(super) productive: bool,
+    pub(super) hold: bool,
+    pub(super) stopped: bool,
+}
+
+#[verifier::reject_recursive_types(H)]
+#[allow(dead_code, reason = "erased service disposition witness")]
+pub(super) ghost struct ServiceReturn<H> {
+    pub(super) prior: ServiceCustody<H>,
+    pub(super) entry: Dequeued<H>,
+    pub(super) claim: Claim,
+    pub(super) observation: Observation,
+}
+
+
+impl<H> ServiceCustody<H> {
+    pub(super) open spec fn ready(&self) -> bool {
+        &&& self.handles.linked()
+        &&& self.shuffle_window > 0
+        &&& self.shuffle@.len() <= self.shuffle_window
+        &&& self.pending matches Some(entry) ==> entry.from_session(&self.handles.session())
+        &&& forall|i: int| 0 <= i < self.shuffle@.len()
+            ==> #[trigger] self.shuffle@[i].from_session(&self.handles.session())
+    }
+
+    pub(super) open spec fn returned(
+        &self, prior: &Self, entry: Dequeued<H>, hold: bool, stopped: bool,
+    ) -> bool {
+        let keep = !stopped && prior.pending_stopped && prior.pending.is_some();
+        let requeue = if !hold || keep { Some(entry) } else { prior.pending };
+        &&& self.pending == if !hold || keep { prior.pending } else { Some(entry) }
+        &&& self.pending_stopped == if !hold || keep { prior.pending_stopped } else { stopped }
+        &&& match requeue {
+            None => self.shuffle@ == prior.shuffle@ && self.handles.budget() == prior.handles.budget(),
+            Some(item) => if prior.shuffle@.len() == prior.shuffle_window {
+                &&& self.shuffle@ =~= seq![item]
+                &&& self.handles.budget() + 2 * prior.shuffle@.len() == prior.handles.budget()
+            } else {
+                &&& self.shuffle@ == prior.shuffle@.push(item)
+                &&& self.handles.budget() == prior.handles.budget()
+            },
         }
     }
+
 }
+
+pub(super) trait ServiceHooks<H> {
+    fn complete(&self, handle: &H) -> bool;
+
+    fn acquire(&self, handle: &H) -> Option<Claim>;
+
+    fn release(&self, entry: &Dequeued<H>, claim: Claim);
+
+    /// The callback must honor demand and preserve the acquired claim on normal return.
+    /// The native unwind guard may return the acquisition on unwind.
+    fn observe(
+        &mut self,
+        custody: &mut ServiceCustody<H>,
+        acquired: &mut Option<AcquiredEntry<H>>,
+        demand: u64,
+    ) -> (out: Observation)
+        requires old(acquired).is_some(),
+        ensures
+            *final(custody) == *old(custody),
+            *final(acquired) == *old(acquired),
+            out.pulled <= demand;
+}
+
+} // verus!
+
+#[verus_verify]
+impl<H> ServiceCustody<H> {
+    #[inline]
+    #[verus_spec(out =>
+        with -> returned: Ghost<Option<ServiceReturn<H>>>
+        requires
+            old(self).ready(),
+            old(self).handles.budget() >= 4 * old(self).shuffle_window,
+            *old(attempts) < u64::MAX,
+            *old(failed) < u64::MAX,
+            old(self).nonproductive_count < u64::MAX,
+            forall|hash: u64| #[trigger] mix.requires((hash,)),
+        ensures
+            final(self).ready(),
+            final(self).handles.session() == old(self).handles.session(),
+            final(self).shuffle_window == old(self).shuffle_window,
+            *old(attempts) <= *final(attempts) <= *old(attempts) as int + 1,
+            *old(failed) <= *final(failed) <= *old(failed) as int + 1,
+            returned@.is_some() <==> out is Served,
+            out matches ServiceCycle::Served { remaining, pulled } ==> {
+                let record = returned@.unwrap();
+                &&& remaining as int + pulled as int <= limit as int
+                &&& (limit > 0 && bucket > 0 ==> remaining < limit)
+                &&& record.observation.pulled == pulled
+                &&& record.entry.payload().productive == record.observation.productive
+                &&& record.entry.from_session(&final(self).handles.session())
+                &&& record.prior.shuffle@ == old(self).shuffle@
+                &&& record.prior.pending == if pulling { old(self).pending } else { None }
+                &&& record.prior.pending_stopped == old(self).pending_stopped
+                &&& final(self).returned(
+                    &record.prior, record.entry, record.observation.hold, record.observation.stopped,
+                )
+            },
+        opens_invariants any
+    )]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the worker owns the diagnostic totals across cycles"
+    )]
+    pub(super) fn service_cycle(
+        &mut self,
+        hooks: &mut impl ServiceHooks<H>,
+        attempts: &mut u64,
+        failed: &mut u64,
+        bucket: u64,
+        limit: u64,
+        pulling: bool,
+        mix: impl Fn(u64) -> u64 + Copy,
+    ) -> ServiceCycle {
+        proof_with! { => (Ghost(_selected), Ghost(_published), Ghost(_receipts)) }
+        let selection = select_for_service(
+            &mut self.handles,
+            &mut self.pending,
+            &mut self.shuffle,
+            &mut self.seed,
+            self.shuffle_window,
+            pulling,
+            mix,
+            |handle| hooks.complete(handle),
+            |handle| hooks.acquire(handle),
+        );
+        proof_decl! { let ghost mut returned = None; }
+        let outcome = match selection {
+            Selection::Empty => ServiceCycle::Miss,
+            Selection::Flushed => ServiceCycle::Retry,
+            Selection::Retired(entry) => {
+                if !entry.productive() {
+                    self.nonproductive_count = self.nonproductive_count.saturating_sub(1);
+                }
+                ServiceCycle::Retry
+            }
+            Selection::Contended => {
+                *attempts += 1;
+                *failed += 1;
+                ServiceCycle::Miss
+            }
+            Selection::Acquired(acquired) => {
+                *attempts += 1;
+                let (request, remaining) = take_bucket(limit, bucket);
+                let mut acquired = Some(acquired);
+                let observation = hooks.observe(self, &mut acquired, request);
+                let mut acquired =
+                    acquired.expect("service retains the acquisition on normal return");
+                self.nonproductive_count = super::upstream_schedule::reclassified_count(
+                    self.nonproductive_count,
+                    acquired.productive(),
+                    observation.productive,
+                );
+                acquired.set_productive(observation.productive);
+                proof_decl! {
+                    returned = Some(ServiceReturn {
+                        prior: *self,
+                        entry: acquired.entry(),
+                        claim: acquired.claim(),
+                        observation,
+                    });
+                }
+                self.return_entry(
+                    acquired,
+                    observation.hold,
+                    observation.stopped,
+                    mix,
+                    |entry, claim| hooks.release(entry, claim),
+                );
+                ServiceCycle::Served {
+                    remaining,
+                    pulled: observation.pulled,
+                }
+            }
+        };
+        proof_with! { |= Ghost(returned) }
+        outcome
+    }
+
+    #[inline]
+    #[verus_spec(
+        requires old(self).ready(), old(self).handles.budget() >= 2 * old(self).shuffle@.len(),
+            acquired.entry().from_session(&old(self).handles.session()),
+            forall|hash: u64| #[trigger] mix.requires((hash,)),
+            release.requires((&acquired.entry(), acquired.claim())),
+        ensures final(self).ready(),
+            final(self).handles.session() == old(self).handles.session(),
+            final(self).shuffle_window == old(self).shuffle_window,
+            final(self).returned(old(self), acquired.entry(), hold, stopped),
+            release.ensures((&acquired.entry(), acquired.claim()), ()) ,
+        opens_invariants any
+    )]
+    pub(super) fn return_entry(
+        &mut self,
+        acquired: AcquiredEntry<H>,
+        hold: bool,
+        stopped: bool,
+        mix: impl Fn(u64) -> u64,
+        release: impl FnOnce(&Dequeued<H>, Claim),
+    ) {
+        return_acquired(
+            &mut self.handles,
+            &mut self.pending,
+            &mut self.pending_stopped,
+            &mut self.shuffle,
+            &mut self.seed,
+            self.shuffle_window,
+            mix,
+            acquired,
+            hold,
+            stopped,
+            release,
+        );
+    }
+}
+
+#[cfg(test)]
+#[path = "../../tests/unit/flow_control/upstream_handoff.rs"]
+mod tests;

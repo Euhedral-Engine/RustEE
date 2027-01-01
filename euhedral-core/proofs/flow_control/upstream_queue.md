@@ -55,13 +55,15 @@ handle. An acquisition failure keeps the selected entry in the shuffle window.
 A full window or a poll that finds no entry flushes the current window. The
 flush trace pairs each original entry with its authenticated publication.
 
-Dispatch spends demand only on a successful acquisition. It records an
-attempt on success or contention, and records a failure only on contention.
-Return consumes the paired claim through the selected handle's release
-callback and either holds or buffers the exact entry. The native unwind guard
-runs the same return operation.
+The shared service cycle selects an entry, invokes the matching acquisition
+and service callbacks, updates diagnostic and productivity counts, and returns
+the entry before reporting a served bucket. Selection distinguishes an empty
+queue, a flush, completion, contention, and successful acquisition. The normal
+return contract gives the exact pending and shuffle disposition. The native
+unwind guard uses the same checked return operation.
 
-The service loop takes the dispatch return bound as a callback contract.
-Native handle callbacks must preserve claim identity and return at most their
-assigned demand. The interceptor's exclusion protocol and the finite
-publication budget are separate obligations.
+Native service callbacks must preserve the acquired claim, leave worker queue
+custody unchanged on normal return, and report at most their assigned demand.
+The outer loop uses the checked cycle result to conserve demand. Its proof is
+conditional on the cycle contract and representable counts. The interceptor's
+exclusion protocol and the finite publication budget are separate obligations.
