@@ -5,6 +5,7 @@ use crate::frames::{Failure, FrameBox, FrameError};
 use crate::impls::DefaultExecutor;
 use crate::metrics::time_execute;
 use std::any::{Any, TypeId};
+use std::fmt::Arguments;
 use std::mem::forget;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
@@ -29,8 +30,8 @@ pub trait AbstractExecutor: Sized + Send + Sync + 'static {
     }
 
     /// Executes a live frame. Dead, successful and canceled frames finish normally.
-    /// Failures and unwinding panics go to the error finalizer. An unwinding
-    /// finalizer panic is logged without retrying the finalizer.
+    /// Failures and unwinding panics go to the error finalizer even if logging
+    /// panics. An unwinding finalizer panic is reported without retrying the hook.
     ///
     /// Use [`time_execute`] around the body alone to record execution time.
     #[inline]
@@ -131,7 +132,9 @@ impl<E: AbstractExecutor> LatticeReceiver for ExecutionTerminal<E> {
     }
 
     fn on_error(&self, error: Failure) {
-        defaults::forward(error, |error| log::error!("Executor input failed: {error}"));
+        defaults::forward(error, |error| {
+            diagnostic(format_args!("Executor input failed: {error}"))
+        });
     }
 
     #[doc(hidden)]
@@ -154,23 +157,20 @@ fn finalize_dead(frame: FrameBox) {
 
 #[cold]
 #[inline(never)]
-#[allow(
-    clippy::disallowed_methods,
-    reason = "EXECUTOR-LIFECYCLE: AbstractExecutor finalizes errored frames"
-)]
 fn finish_error(frame: FrameBox, error: FrameError) {
-    log::error!("Uncaught error while executing frame: {error}");
-    finalize(|| frame.do_finally_with_error(error));
+    finalize(|| finish_error_unchecked(frame, error));
 }
 
 #[cold]
 #[inline(never)]
 #[allow(
     clippy::disallowed_methods,
-    reason = "EXECUTOR-LIFECYCLE: AbstractExecutor finalizes errored batch frames"
+    reason = "EXECUTOR-LIFECYCLE: AbstractExecutor finalizes errored frames"
 )]
 fn finish_error_unchecked(frame: FrameBox, error: FrameError) {
-    log::error!("Uncaught error while executing frame: {error}");
+    diagnostic(format_args!(
+        "Uncaught error while executing frame: {error}"
+    ));
     frame.do_finally_with_error(error);
 }
 
@@ -182,7 +182,7 @@ fn finish_error_unchecked(frame: FrameBox, error: FrameError) {
 )]
 fn finish_panic(frame: FrameBox, panic: Box<dyn Any + Send>) {
     let failure = panic_failure(panic);
-    log::error!("Frame panicked while executing: {failure}");
+    diagnostic(format_args!("Frame panicked while executing: {failure}"));
     finalize(|| frame.do_finally_with_error(FrameError::Failed(failure)));
 }
 
@@ -198,7 +198,7 @@ fn finalize(finalizer: impl FnOnce()) {
 #[inline(never)]
 fn log_finalizer_panic(panic: Box<dyn Any + Send>) {
     let failure = panic_failure(panic);
-    log::error!("Frame finalizer panicked: {failure}");
+    diagnostic(format_args!("Frame finalizer panicked: {failure}"));
 }
 
 /// Runs a completion action and logs any unwinding panic.
@@ -210,7 +210,22 @@ pub fn contain_completion_panic(step: impl FnOnce()) {
 #[inline(never)]
 fn log_completion_panic(panic: Box<dyn Any + Send>) {
     let failure = panic_failure(panic);
-    log::error!("Source completion panicked: {failure}");
+    diagnostic(format_args!("Source completion panicked: {failure}"));
+}
+
+// A diagnostic borrows its inputs so a panicking formatter cannot consume the error.
+#[cold]
+fn diagnostic(message: Arguments<'_>) {
+    execution::report_unwind(
+        catch_unwind(AssertUnwindSafe(|| log::error!("{message}"))),
+        discard_payload,
+    );
+}
+
+#[cold]
+fn discard_payload(payload: Box<dyn Any + Send>) {
+    // Dropping a secondary panic payload could unwind again.
+    execution::report_unwind(catch_unwind(AssertUnwindSafe(|| drop(payload))), forget);
 }
 
 #[cold]
@@ -221,8 +236,7 @@ fn panic_failure(panic: Box<dyn Any + Send>) -> Failure {
         Err(panic) => match panic.downcast::<&'static str>() {
             Ok(message) => (*message).to_owned(),
             Err(payload) => {
-                // Dropping a secondary panic payload could unwind again.
-                execution::report_unwind(catch_unwind(AssertUnwindSafe(|| drop(payload))), forget);
+                discard_payload(payload);
                 "frame panicked".to_owned()
             }
         },

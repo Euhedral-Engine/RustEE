@@ -1,9 +1,9 @@
 // verus: proven
 
+use super::frame_ownership::on_error as settle_offer;
 use super::generic_defaults::{
     absent, direct, forward, ignore, invoke, ready, refuse, request_all, reset,
 };
-use super::step_transfer::settle_offer;
 use vstd::prelude::*;
 
 verus! {

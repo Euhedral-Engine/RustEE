@@ -35,7 +35,7 @@ check the values passed to callbacks and returned to callers.
   configuration to the clone hook and returns its result.
 - The blanket pusher passes the original value to the supplied function.
   A sink supplies its own `offer` body. Given a sink that returns the
-  original frame untouched on refusal, the [step settlement operation](../../src/frames/step/transfer.rs)
+  original frame untouched on refusal, the [settlement operation](../../src/frames/base/ownership.rs)
   passes that frame to its refusal handler.
 
 ## Native boundary

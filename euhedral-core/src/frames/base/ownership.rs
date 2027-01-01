@@ -61,6 +61,16 @@ pub(crate) fn dispatch_owner<T, R>(
 }
 
 #[inline]
+pub(crate) fn on_error<E>(result: Result<(), E>, handle: impl FnOnce(E))
+    requires result matches Err(error) ==> handle.requires((error,)),
+    ensures result matches Err(error) ==> handle.ensures((error,), ()),
+{
+    if let Err(error) = result {
+        handle(error);
+    }
+}
+
+#[inline]
 pub(super) fn dispatch_with_discarded_error<T, E, R>(
     frame: T,
     error: E,

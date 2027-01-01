@@ -171,6 +171,42 @@ rust_doc_test(
 )
 
 rust_test(
+    name = "executor_logging_test",
+    compile_data = glob(
+        [
+            "README.md",
+            "tests/**",
+        ],
+        exclude = ["tests/**/*.rs"],
+        allow_empty = True,
+    ),
+    crate_name = "executor_logging",
+    crate_root = "tests/executor_logging.rs",
+    deps = [
+        "//euhedral-data-structures:euhedral_data_structures",
+        "//euhedral-hardware-utils:euhedral_hardware_utils",
+        "//euhedral-hashing:euhedral_hashing",
+        "//euhedral-weak-memory:euhedral_weak_memory",
+        ":euhedral_core",
+        "@crates//:log",
+        "@crates//:vstd",
+    ],
+    edition = "2024",
+    lint_config = ":lints",
+    rustc_env = {
+        "CARGO_TARGET_TMPDIR": "unused-under-bazel",
+    },
+    srcs = glob(
+        [
+            "tests/executor_logging.rs",
+            "tests/*/**/*.rs",
+        ],
+        allow_empty = True,
+    ),
+    version = "0.1.0",
+)
+
+rust_test(
     name = "fast_receiver_test",
     compile_data = glob(
         [

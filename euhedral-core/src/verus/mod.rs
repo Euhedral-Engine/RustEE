@@ -3,7 +3,7 @@
 
 // The native runtime uses hardware utilities for placement outside the ingest proofs.
 use euhedral_hardware_utils as _;
-use frame_ownership::{discard, dispatch_owner};
+use frame_ownership::{discard, dispatch_owner, on_error};
 use runnable_task::run as invoke;
 
 #[path = "../ingest/access.rs"]
