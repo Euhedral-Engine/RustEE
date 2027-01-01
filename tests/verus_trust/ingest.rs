@@ -2,11 +2,56 @@
 
 use super::rules::{
     method_sha, required_effects, unconditional_item_start, unconditional_module_item,
-    unconditional_private_module, unique_item_start, unsafe_impl_count,
+    unconditional_private_module, unique_item_body, unique_item_start, unsafe_impl_count,
 };
 use super::sha256::sha256;
-use super::tokens::tokens;
+use super::tokens::{Token, tokens};
 use super::workspace::Source;
+
+const OFFER: &str = "euhedral-core/src/ingest/verus/queue.rs";
+const CHAIN: &str = "euhedral-core/src/ingest/pipeline_runner/verus/chain.rs";
+
+pub(super) fn allows_handoff_prophecy(path: &str, body: &[Token], start: usize) -> bool {
+    let head = tokens("verus! {");
+    let Some(root) = unconditional_item_start(body, &head) else {
+        return false;
+    };
+    let Some(items) = unique_item_body(body, "verus! {") else {
+        return false;
+    };
+    let at = |signature: &str| {
+        unconditional_item_start(items, &tokens(signature))
+            .is_some_and(|index| start == root + head.len() + index)
+    };
+    match path {
+        OFFER => at("#[verifier::prophetic]
+        pub(super) open spec fn offered<T: CompactPointer>(
+            before_offer: impl FnOnce(), count: &ClosableCount, writer: &Writer<T>,
+            destination: Destination, frame: T, result: Result<(), T>, attempt: Attempt<T>,
+        ) -> bool {"),
+        CHAIN => at("#[verifier::prophetic]
+        spec fn frame_step<F, O, R, C>(
+            frame: F, stage: usize, stages: usize, cancelled: bool, filtered: bool,
+            stopped: O, dropped: O, success: O,
+            step: impl FnOnce(F), decide: impl FnOnce(F) -> (F, Movement<O, R, C>),
+            abandon: impl FnOnce(F), advance: impl FnOnce(F, Route<R, C>), park: impl FnOnce(F, ()),
+            terminal: impl FnOnce(F, O), decision: Transition,
+            switch: &PAtomicWeakBool, history: &AtomicPointsTo<bool>, reading: &&mut ViewSeen,
+            sampled: (bool, Ghost<Option<SwitchRead>>),
+            next: usize, route: impl Fn(usize) -> (bool, Option<R>), ordered: bool, target: Option<R>,
+            prior: impl FnOnce() -> Option<R>, default: impl FnOnce() -> R, policy: Option<R>,
+            cpu: impl FnOnce() -> Option<C>, origin: Option<C>, id: u64, base: u64, seed: u64,
+            mix: impl FnOnce(u64) -> u64, mixed: u64, hash: u64,
+        ) -> bool {") || at("#[verifier::prophetic]
+        spec fn routed<F, R, C>(
+            frame: F, advance: impl FnOnce(F, Route<R, C>), stage: usize, next: usize,
+            route: impl Fn(usize) -> (bool, Option<R>), ordered: bool, target: Option<R>,
+            default: impl FnOnce() -> R, policy: Option<R>, cpu: impl FnOnce() -> Option<C>, origin: Option<C>,
+            id: u64, base: u64, seed: u64, mix: impl FnOnce(u64) -> u64, mixed: u64, hash: u64,
+        ) -> bool {"),
+        _ => false,
+    }
+}
 
 type Adapter = (
     &'static str,
@@ -135,23 +180,23 @@ const BINDINGS: &[(&str, &str)] = &[
     ),
     (
         "src/ingest/verus/array.rs",
-        "55004a6e39f21c995589774eacbfd6f8f02745d8a99051e63bc4dba371ff8828",
+        "d0599414094cbdd4bc529ff28e0050acf706b43178970609fc7ee56882081b18",
     ),
     (
         "src/ingest/verus/dead_letter.rs",
-        "3377f99467272bab485dc683cf5850f1a7d9505235e400b94605c96385ab9030",
+        "e5f870c6c2aa559e1e0724fca1dda0a9731b956d6488495adfa3eedfaa5c5223",
     ),
     (
         "src/ingest/verus/queue.rs",
-        "cdc8a448f42df51b90ae4a0220bbb3b3c14a41ff7763c495c6667a0eda59788b",
+        "88ff7c5fd6e5415b08da38fd610a69ee7d5ce64c6d92a5ad638792e66c298a22",
     ),
     (
         "src/ingest/verus/single_use.rs",
-        "495947831dfd70ea4c4d2d16e827c67b964c5699dde970882751c447679a2eab",
+        "3b2d0582bba38df9395234aa3d90820035fa320a8de600932c146a23f2ac7d29",
     ),
     (
         "src/ingest/pipeline_runner/verus/chain.rs",
-        "a658d9ba5dd51479229ab04d64dcab1529ddfc60fbd5a1f219ea47b34d3de46d",
+        "f3977447780d9a851daa2a71299fbfbe70704ebe00b346b756822ce1cd5f1b17",
     ),
     (
         "tests/unit/ingest/pipeline_runner/submission.rs",
@@ -375,12 +420,14 @@ fn ingest_clients_keep_their_dispatch_arguments_and_receipts() {
             "publications[i - 1].slot_position() < publications[i].slot_position()",
             "true",
         ),
+        (array, "a.5.1@ == Some(publications[k])", "true"),
         (array, "mut_ref_future(prior.2)", "mut_ref_current(prior.2)"),
         (
             letter,
             "call_ensures(sample_liveness,",
             "call_ensures(other,",
         ),
+        (letter, "a.5.1@.unwrap().item() == Some(w)", "true"),
         (letter, "mut_ref_future(*letter).is_none()", "true"),
         (queue, "r.item() == Some(frame)", "true"),
         (queue, "call_ensures(consume, (f,), ())", "true"),
@@ -391,7 +438,23 @@ fn ingest_clients_keep_their_dispatch_arguments_and_receipts() {
             "session.dequeued_matches_offer(",
             "session.alternate(",
         ),
-        (queue, "removed.id() == count.id()", "true"),
+        (queue, "handle.id() == removed.handle_id()", "true"),
+        (queue, "Tracked(prefixes)", "Tracked(None)"),
+        (
+            queue,
+            "taken.position() == publication.slot_position()",
+            "true",
+        ),
+        (
+            queue,
+            "batches[p].after.contains(publication.completed_at())",
+            "true",
+        ),
+        (
+            queue,
+            "call_requires(_VERUS_VERIFIED_publish_counted, args)",
+            "true",
+        ),
         (single, "order::acquired(", "order::alternate("),
         (single, "push.ensures((receiver, frame), ())", "true"),
         (single, "fire.ensures((), ())", "true"),
@@ -409,8 +472,42 @@ fn ingest_clients_keep_their_dispatch_arguments_and_receipts() {
         ),
         (
             chain,
-            "call_ensures(Reader::_VERUS_VERIFIED_poll_partition,",
-            "call_ensures(other::poll,",
+            "call_ensures(_VERUS_VERIFIED_deliver,",
+            "call_ensures(other::deliver,",
+        ),
+        (chain, "step.requires((frame,))", "true"),
+        (chain, "route.ensures((next,), (ordered, target))", "true"),
+        (chain, "removed.id() == count.id()", "true"),
+        (
+            chain,
+            "published_frame_reaches_the_consumer(root,",
+            "alternate(root,",
+        ),
+        (
+            chain,
+            "prefixes[p].item(publication.1@.unwrap().slot_position()) == Some(f)",
+            "true",
+        ),
+        (
+            chain,
+            "call_ensures(consume, (f,), ()) ==> frame_step(f,",
+            "true ==> frame_step(f,",
+        ),
+        (chain, "gate.active(entry@) && slot.fresh(grant@)", "true"),
+        (
+            chain,
+            "advance.ensures((frame, (hash,",
+            "advance.ensures((frame, (id,",
+        ),
+        (
+            chain,
+            "producer, Destination::Random, before",
+            "producer, destination, before",
+        ),
+        (
+            chain,
+            "cancelled, None, Some(gate)",
+            "cancelled, None, None",
         ),
         (chain, "Slot::_VERUS_VERIFIED_take", "other::take"),
         (chain, "finished.1.2@ == entry@", "true"),
@@ -445,4 +542,74 @@ fn ingest_clients_keep_their_dispatch_arguments_and_receipts() {
             .iter()
             .any(|issue| issue.starts_with(path))
     );
+}
+
+fn rejects_prophecy(path: &str, text: &str, ghost_only: bool) -> bool {
+    super::rules::proven_problems(path, &tokens(text), ghost_only, true, None)
+        .iter()
+        .any(|(_, issue)| issue.contains("prophetic"))
+}
+
+#[test]
+fn only_the_counted_offer_witness_can_observe_future_budgets() {
+    let text = super::workspace::read_source(&super::workspace::workspace().join(OFFER));
+    assert!(!rejects_prophecy(OFFER, &text, true));
+    assert!(rejects_prophecy(
+        "euhedral-core/src/ingest/queue.rs",
+        &text,
+        true
+    ));
+    assert!(rejects_prophecy(CHAIN, &text, true));
+    assert!(rejects_prophecy(OFFER, &text, false));
+    for (before, after) in [
+        ("spec fn offered", "spec fn alternate"),
+        ("attempt: Attempt<T>", "attempt: Ghost<T>"),
+        ("verus! {", "#[cfg(test)] verus! {"),
+        ("before_offer: impl FnOnce()", "before_offer: impl Fn()"),
+        (
+            "#[verifier::prophetic]",
+            "#[cfg(test)] #[verifier::prophetic]",
+        ),
+        (
+            "pub(super) proof fn settlement",
+            "#[verifier::prophetic] pub(super) proof fn settlement",
+        ),
+    ] {
+        assert!(
+            rejects_prophecy(OFFER, &text.replacen(before, after, 1), true),
+            "{before}"
+        );
+    }
+}
+
+#[test]
+fn only_the_verified_step_and_route_specs_can_observe_pipeline_callbacks() {
+    let text = super::workspace::read_source(&super::workspace::workspace().join(CHAIN));
+    assert!(!rejects_prophecy(CHAIN, &text, true));
+    assert!(rejects_prophecy(CHAIN, &text, false));
+    assert!(rejects_prophecy(OFFER, &text, true));
+    for (before, after) in [
+        ("spec fn frame_step", "spec fn alternate"),
+        ("spec fn routed", "spec fn alternate"),
+        ("frame: F, stage: usize", "frame: F, stage: u64"),
+        (
+            "frame: F, advance: impl FnOnce",
+            "frame: F, advance: impl Fn",
+        ),
+        ("verus! {", "#[cfg(test)] verus! {"),
+        (
+            "#[verifier::prophetic]",
+            "#[cfg(test)] #[verifier::prophetic]",
+        ),
+        (
+            "spec fn advancing",
+            "#[verifier::prophetic] spec fn advancing",
+        ),
+    ] {
+        assert!(text.contains(before), "{before}");
+        assert!(
+            rejects_prophecy(CHAIN, &text.replacen(before, after, 1), true),
+            "{before}"
+        );
+    }
 }
