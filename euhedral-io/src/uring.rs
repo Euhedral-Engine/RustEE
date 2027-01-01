@@ -1407,7 +1407,7 @@ impl UringTransport {
 
     /// The CQ reader owns the interrupted slot and retains its CQ credits. A full or
     /// contended SQ leaves it Busy for the next visit, still cancellable by the same id.
-    fn rearm(&self, ring: &Ring, token: u64, reaper: &mut Reaper) -> Rearm {
+    fn rearm(&self, ring: &Ring, token: u64) -> Rearm {
         let cell = ring.ops.interrupted(token);
         // SAFETY: the CQ reader owns this Busy slot and both linked entries have ended.
         let (expired, linked) = unsafe {
@@ -1427,8 +1427,7 @@ impl UringTransport {
         let Some(mut guard) = ring.sq.try_claim() else {
             return Rearm::Busy;
         };
-        let failed = cell.link_failed();
-        if failed {
+        if cell.link_failed() {
             // SAFETY: the CQ reader still owns the Busy slot. The SQ claim observes the split.
             let split = unsafe {
                 cell.with_op_mut(|op| {
@@ -1452,9 +1451,6 @@ impl UringTransport {
         let Ok(piece) = cell.begin_resubmit(generation) else {
             return Rearm::Ended(1 + usize::from(linked));
         };
-        if failed {
-            reaper.detached.remove(&token);
-        }
         // SAFETY: same slot, buffer and absolute deadline. We reserved both SQ and CQ room.
         unsafe { built.push(&mut sq, &mut guard) };
         if linked {
@@ -1840,7 +1836,7 @@ impl Transport for UringTransport {
             let mut cqe_count = 0u64;
             while (reaped as u64) < limit {
                 if let Some(token) = reaper.interrupted.take() {
-                    match self.rearm(ring, token, &mut reaper) {
+                    match self.rearm(ring, token) {
                         Rearm::Busy => {
                             reaper.interrupted = Some(token);
                             break;
@@ -1908,6 +1904,8 @@ impl Transport for UringTransport {
                         // The other CQE may arrive first. Never rebuild a linked pair until
                         // both entries have retired and both CQ credits are ours again.
                         if !linked || link_reaped {
+                            // A parked socket has nothing in flight to cancel. Rearm checks its deadline.
+                            reaper.detached.remove(&user_data);
                             reaper.interrupted = Some(user_data);
                         }
                         continue;

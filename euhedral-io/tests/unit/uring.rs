@@ -4032,6 +4032,14 @@ mod submitter_exit {
         let guard = ring.sq.try_claim().unwrap();
         peer.write_all(&[7]).unwrap();
         reap_to(&io, if timeout_first { 2 } else { 1 });
+        if timeout_first {
+            let reaper = ring.cq.try_enter().unwrap();
+            assert!(reaper.interrupted.is_some());
+            assert!(
+                reaper.detached.is_empty(),
+                "a parked receive has no kernel operation to cancel"
+            );
+        }
         assert_eq!(io.unreaped_count(), 1);
         ours.set_nonblocking(true).unwrap();
         ours.read_exact(&mut [0]).unwrap();
@@ -4086,11 +4094,8 @@ mod submitter_exit {
             ring.ops.reap_link(token, false),
             LinkState::Interrupted
         ));
-        let mut reaper = ring.cq.try_enter().unwrap();
-        assert!(matches!(
-            transport.rearm(&ring, token, &mut reaper),
-            Rearm::Ended(2)
-        ));
+        let _reaper = ring.cq.try_enter().unwrap();
+        assert!(matches!(transport.rearm(&ring, token), Rearm::Ended(2)));
         drop(ring.ops.complete(slot, cell));
     }
 
