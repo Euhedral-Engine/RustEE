@@ -17,10 +17,10 @@ use super::placement::{Placement, SetBeforeStart};
 use super::registry::UpstreamRegistry;
 use super::upstream_queue::{Claim, ClaimKey, UpstreamHandle, note_routed_push};
 use super::vertex_operations::{
-    RetirementGate, RouteIndex, accepted_mapping, apply_valid_mapping, attach_if_open,
-    await_attachment, close_then, dispatch_route, forward_placed_frame, materialize_routes,
-    prefers_core_origin, prefers_socket_origin, reserve_routing, route_hash_index, route_nonempty,
-    select_route,
+    ActiveRoutes, RetirementGate, RouteIndex, accepted_mapping, apply_valid_mapping,
+    attach_if_open, await_attachment, close_then, dispatch_route, forward_placed_frame,
+    materialize_routes, prefers_core_origin, prefers_socket_origin, reserve_routing,
+    route_hash_index, route_nonempty, select_route,
 };
 use super::vertex_registration::Registration;
 use super::views::Cell;
@@ -114,30 +114,43 @@ fn key(edge: &LatticeEdge) -> usize {
 }
 
 /// What a generation holds: the routing table and the downstreams it routes to.
-#[derive(Default)]
 struct Table {
-    mappings: Vec<usize>,
-    active_indexes: Vec<Option<usize>>,
+    active: ActiveRoutes<FastNode>,
     handles: Vec<Option<Arc<dyn LatticeNode>>>,
-    /// Dense array of active downstream dispatch handles indexed directly by routing index
-    /// (`0..mappings.len()`), matching `mappings` order without double-indexing or `Option`.
-    active_fast: Box<[FastNode]>,
+}
+
+impl Default for Table {
+    fn default() -> Self {
+        Self::empty(0)
+    }
 }
 
 impl Table {
     fn empty(downstream_count: usize) -> Self {
         Self {
-            mappings: Vec::new(),
-            active_indexes: vec![None; downstream_count],
+            active: ActiveRoutes::empty(downstream_count),
             handles: vec![None; downstream_count],
-            active_fast: Box::new([]),
         }
+    }
+
+    fn materialize(
+        mappings: Vec<usize>,
+        downstream_count: usize,
+        inputs: &[Option<Arc<dyn LatticeNode>>],
+    ) -> Self {
+        let mut handles = vec![None; downstream_count];
+        let active = materialize_routes(mappings, &mut handles, |id| {
+            let handle = inputs[id].clone().expect("validated above");
+            let fast = FastNode::from_node(handle.clone());
+            (handle, fast)
+        });
+        Self { active, handles }
     }
 
     /// Each active downstream once, however many ids map to it.
     fn unique_handles(&self) -> impl Iterator<Item = &Arc<dyn LatticeNode>> {
-        let mut seen = HashSet::with_capacity(self.mappings.len());
-        self.mappings.iter().filter_map(move |&id| {
+        let mut seen = HashSet::with_capacity(self.active.mappings().len());
+        self.active.mappings().iter().filter_map(move |&id| {
             let handle = self.handles[id].as_ref()?;
             seen.insert(key(handle.edge())).then_some(handle)
         })
@@ -162,25 +175,21 @@ impl RoutingState {
 
     /// The number of active downstreams.
     pub fn len(&self) -> usize {
-        self.table.mappings.len()
+        self.table.active.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.table.mappings.is_empty()
+        self.table.active.is_empty()
     }
 
     /// The ids of the active downstreams, in ascending order: a routing index selects one.
     pub fn mappings(&self) -> &[usize] {
-        &self.table.mappings
+        self.table.active.mappings()
     }
 
     /// The routing index of downstream `downstream_id`, or `None` if it is inactive.
     pub fn active_index(&self, downstream_id: usize) -> Option<usize> {
-        self.table
-            .active_indexes
-            .get(downstream_id)
-            .copied()
-            .flatten()
+        self.table.active.active_index(downstream_id)
     }
 
     /// Downstream `downstream_id`, if it is active.
@@ -238,13 +247,13 @@ impl RoutingCore {
     /// Picks the active downstream for `frame` in `view`, assuming the caller already checked
     /// that this vertex is open.
     #[inline(always)]
-    fn select_in_state<'v>(
+    fn select_in_state(
         &self,
-        view: &'v View<'_>,
-        state: &'v RoutingState,
+        view: &View<'_>,
+        state: &RoutingState,
         frame: &mut FrameBox,
         place: bool,
-    ) -> RouteIndex<'v> {
+    ) -> RouteIndex {
         // The very first thing a routed frame meets: the placement policy, if one was set. Whether
         // the policy placed the frame changes nothing here: the routing honours whatever origin
         // the frame has.
@@ -255,16 +264,13 @@ impl RoutingCore {
             placement.apply_in(view, frame);
         }
         let header = frame.header();
-        let indexes = &state.table().active_indexes;
         match &self.router {
             Router::ByHash => RouteIndex::Hash(header.routing_hash()),
             Router::Socket => RouteIndex::Socket(
-                indexes,
                 prefers_socket_origin(header.routing_policy()).then(|| header.packed_origin()),
                 header.routing_hash(),
             ),
             Router::ShardCore => RouteIndex::Core(
-                indexes,
                 prefers_core_origin(header.routing_policy()).then(|| header.packed_origin()),
                 header.routing_hash(),
             ),
@@ -293,11 +299,11 @@ impl RoutingCore {
             return None;
         }
         let state = view.get(&self.routing)?;
-        let slots = &state.table().active_fast;
-        if slots.is_empty() {
+        let table = &state.table().active;
+        if table.is_empty() {
             return None;
         }
-        select_route(slots, self.select_in_state(view, state, frame, place))
+        select_route(table, self.select_in_state(view, state, frame, place))
     }
 
     /// Routes `frame`, running the placement policy first if `place` and the vertex has a policy
@@ -318,10 +324,10 @@ impl RoutingCore {
             let Some(state) = view.get(&self.routing) else {
                 return Err(frame);
             };
-            let slots: &[FastNode] = &state.table().active_fast;
-            route_nonempty(slots.len(), frame, |mut frame| {
+            let table = &state.table().active;
+            route_nonempty(table.len(), frame, |mut frame| {
                 let route = self.select_in_state(view, state, &mut frame, place);
-                dispatch_route(Some((slots, route)), frame, |node, frame| match node {
+                dispatch_route(table, route, frame, |node, frame| match node {
                     FastNode::Vertex(shard) => shard.push_in_view(view, frame),
                     FastNode::Edge(edge) => edge.push_in_view(view, frame),
                     FastNode::Cache(cache) => cache.push_direct(frame),
@@ -573,19 +579,7 @@ impl LatticeVertex {
         handles: &[Option<Arc<dyn LatticeNode>>],
     ) -> bool {
         let this: Arc<dyn LatticeNode> = self.this.upgrade().expect("a live vertex is shared");
-        let mut table = Table::empty(self.downstream_count);
-        let active_fast = materialize_routes(
-            &mappings,
-            &mut table.active_indexes,
-            &mut table.handles,
-            |id| {
-                let handle = handles[id].clone().expect("validated above");
-                let fast = FastNode::from_node(handle.clone());
-                (handle, fast)
-            },
-        );
-        table.active_fast = active_fast.into_boxed_slice();
-        table.mappings = mappings;
+        let table = Table::materialize(mappings, self.downstream_count, handles);
 
         {
             let owner = Arc::downgrade(&self.routing_owner);
@@ -626,7 +620,7 @@ impl LatticeVertex {
     }
 
     fn generation(&self, table: Table) -> Arc<RoutingState> {
-        let routing_owner = (!table.mappings.is_empty()).then(|| self.routing_owner.clone());
+        let routing_owner = (!table.active.is_empty()).then(|| self.routing_owner.clone());
         Arc::new(RoutingState {
             table,
             _routing_owner: routing_owner,

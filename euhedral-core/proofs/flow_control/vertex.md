@@ -10,9 +10,10 @@ prefers the origin socket for socket-local and cache-local frames. The core
 router prefers the origin core for cache-local frames and rotates the fallback
 hash by 31 bits. The header policy decoder uses the packed policy bits. Origin
 fields are read only when the policy prefers the origin. The verified selector
-decodes the packed origin and uses the same inverse index array that mapping
-construction fills. If the origin is inactive or absent, the selector uses
-the hash; its index is in bounds for every nonempty table.
+decodes the packed origin and uses the verified inverse index in that same
+immutable generation. An active origin selects the slot of its downstream ID.
+An inactive or absent origin falls back to the hash. Each built-in router
+selects an in-bounds slot in every nonempty generation.
 
 The direct frame header borrow and its field reads, registry view acquisition,
 and placement policy effects remain native. The native code checks the custom
@@ -30,8 +31,12 @@ that boundary.
 
 Materialization takes distinct, in-range downstream IDs and gives each ID
 one inverse index. Each dense slot corresponds to the handle pair resolved
-for its ID. Inactive IDs have no handle. The mapping preflight and table
-contracts compose with generation reservation before publication.
+for its ID. Inactive IDs have no handle. Private fields keep the canonical ID
+order, inverse indexes, and dense dispatch entries together through delivery.
+Dense storage reserves capacity for the active count, including sparse mappings.
+The generation retains the vector's capacity word and any allocator rounding.
+The mapping preflight and table contracts compose with generation reservation
+before publication.
 
 ## Placed pulls
 
