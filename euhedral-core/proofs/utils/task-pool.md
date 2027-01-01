@@ -77,6 +77,13 @@ exit. A failed claim continues without polling.
 The native adapter allocates worker slots, validates the thread name,
 boxes one-shot closures, starts named threads, records thread handles,
 parks and unparks, catches panics, logs and calls shutdown on drop.
+For a task that unwinds, the native runner discards the captured payload
+and attempts to log the panic. It also discards an unwind from the logger
+and forgets any secondary payload from a panicking payload destructor.
+The [logging regression](../../tests/executor_logging.rs) checks that the
+same worker continues to the next queued task. The worker-step proof
+assumes the runner returns normally.
+
 The proof counts successful starts and closes a pool with none. It assumes
 the slot array fits its allocation and that the native callbacks honor
 their contracts. It provides no fairness or termination guarantee for

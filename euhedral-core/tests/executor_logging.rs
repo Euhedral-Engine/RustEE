@@ -4,16 +4,21 @@
 use euhedral_core::frames::{Frame, FrameBox, FrameError, FrameHeader, RunnableFrame, TypedFrame};
 use euhedral_core::generics::AbstractExecutor;
 use euhedral_core::impls::DefaultExecutor;
+use euhedral_core::utils::TaskPool;
 use log::{LevelFilter, Log, Metadata, Record, set_logger, set_max_level};
 use std::cell::Cell;
 use std::error::Error;
 use std::fmt;
+use std::panic::panic_any;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Once};
+use std::sync::{Arc, Once, mpsc};
+use std::time::Duration;
 
 struct FormattingLogger;
 
 thread_local! {
+    static POOL_REPORTS: Cell<bool> = const { Cell::new(false) };
+    static LOGGER_PAYLOAD_DROPS: Cell<usize> = const { Cell::new(0) };
     static REPORTS: Cell<usize> = const { Cell::new(0) };
 }
 
@@ -24,6 +29,9 @@ impl Log for FormattingLogger {
 
     fn log(&self, record: &Record<'_>) {
         REPORTS.set(REPORTS.get() + 1);
+        if POOL_REPORTS.get() {
+            panic_any(PanickingLoggerPayload);
+        }
         let _ = record.args().to_string();
         panic!("logger failed after formatting");
     }
@@ -41,11 +49,7 @@ struct Original {
 
 impl Original {
     fn frame(panic_in_display: bool) -> (FrameBox, Arc<Self>) {
-        static INSTALL: Once = Once::new();
-        INSTALL.call_once(|| {
-            set_logger(&FormattingLogger).unwrap();
-            set_max_level(LevelFilter::Error);
-        });
+        install_logger();
         REPORTS.set(0);
         let error = Arc::new(Self {
             panic_in_display,
@@ -125,4 +129,64 @@ fn a_batch_finalizes_the_failed_frame_and_runs_the_suffix_when_logging_panics() 
         assert_eq!(ran.load(Ordering::Relaxed), 1);
         assert!(frames.is_empty());
     }
+}
+
+fn install_logger() {
+    static INSTALL: Once = Once::new();
+    INSTALL.call_once(|| {
+        set_logger(&FormattingLogger).unwrap();
+        set_max_level(LevelFilter::Error);
+    });
+}
+
+struct PanickingLoggerPayload;
+
+impl Drop for PanickingLoggerPayload {
+    fn drop(&mut self) {
+        LOGGER_PAYLOAD_DROPS.set(LOGGER_PAYLOAD_DROPS.get() + 1);
+        panic_any(SecondaryLoggerPayload);
+    }
+}
+
+struct SecondaryLoggerPayload;
+
+impl Drop for SecondaryLoggerPayload {
+    fn drop(&mut self) {
+        panic!("secondary logger payload was dropped");
+    }
+}
+
+#[test]
+fn a_worker_runs_the_next_queued_task_when_logging_panics() {
+    install_logger();
+    let pool = TaskPool::new("task-pool-logging", 1);
+    let (release, wait) = mpsc::channel();
+    assert!(
+        pool.execute(move || {
+            wait.recv()
+                .expect("test did not release the panicking task");
+            POOL_REPORTS.set(true);
+            panic!("pooled task failed");
+        })
+        .is_ok()
+    );
+
+    let (completed, result) = mpsc::channel();
+    assert!(
+        pool.execute(move || {
+            completed
+                .send((REPORTS.get(), LOGGER_PAYLOAD_DROPS.get()))
+                .unwrap();
+        })
+        .is_ok()
+    );
+
+    pool.shutdown();
+    release.send(()).unwrap();
+    assert_eq!(
+        result
+            .recv_timeout(Duration::from_secs(10))
+            .expect("worker did not run the next queued task"),
+        (1, 1)
+    );
 }
