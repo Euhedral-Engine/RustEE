@@ -42,6 +42,13 @@ QUEUE_PROBE_SOURCES = {
 
 FRAME_BOX_OWNER = ("euhedral-core/src/frames/base/box_owner.rs", "BoxOwner")
 
+POOL_DISPATCH = "euhedral-core/src/utils/task_pool/verus/dispatch.rs"
+POOL_PROBE = "euhedral-core/src/verus/mod.rs"
+POOL_TYPES = {
+    "euhedral_core::verus::task_pool::dispatch::Poll": "<u64>",
+    "euhedral_core::verus::task_pool::dispatch::Step": "<u64>",
+}
+
 CORE_STORAGE_PROBE = "euhedral-data-structures/src/queues/mod.rs"
 CORE_STORAGE_TYPES = {
     "euhedral_data_structures::queues::verus::ownership::QueueRead": "",
@@ -203,10 +210,11 @@ def local_inherited_exclusions(found):
         if key in found and (ROOT / file).is_file():
             paths.setdefault(file, set()).add(qualified_name(key))
 
-    if (ROOT / CORE_STORAGE_PROBE).is_file() and set(CORE_STORAGE_TYPES) <= {
-        qualified_name(key) for key in found
-    }:
-        paths[CORE_STORAGE_PROBE] = set(CORE_STORAGE_TYPES)
+    grouped = {CORE_STORAGE_PROBE: CORE_STORAGE_TYPES, POOL_PROBE: POOL_TYPES}
+    inventory = {qualified_name(key) for key in found}
+    for probe, types in grouped.items():
+        if (ROOT / probe).is_file() and set(types) <= inventory:
+            paths[probe] = set(types)
 
     checked = set()
     for file, defined in paths.items():
@@ -214,8 +222,9 @@ def local_inherited_exclusions(found):
         before, guard, block = source.rpartition("\n#[cfg(verus_keep_ghost)]\n")
         if not guard or re.search(r"(?m)^\s*#!\s*\[\s*cfg(?:_attr)?\s*\(", before):
             continue
-        # A closing brace on its own line puts this guard after an item, not a second attribute.
-        if not before.rstrip().endswith(("\n}", "\n};")):
+        # A top-level item must end before this guard. The core entry ends in module declarations.
+        module_end = file == POOL_PROBE and re.search(r"\nmod \w+;$", before.rstrip())
+        if not module_end and not before.rstrip().endswith(("\n}", "\n};")):
             continue
         # The final item cannot be nested in a disabled module, comment, or string literal.
         check = LOCAL_CHECK.fullmatch(block)
@@ -230,12 +239,12 @@ def local_inherited_exclusions(found):
             if file in QUEUE_PROBE_SOURCES.values() or file == FRAME_BOX_OWNER[0]:
                 if any(re.sub(r"\s+", "", witness) != "<u64>" for _, witness in probes):
                     continue
-            elif file == CORE_STORAGE_PROBE:
+            elif file in grouped:
                 actual = {
                     crate + "::" + name.removeprefix("crate::"): re.sub(r",(?=>)", "", re.sub(r"\s+", "", witness))
                     for name, witness in probes
                 }
-                if actual != CORE_STORAGE_TYPES or len(probes) != len(actual):
+                if actual != grouped[file] or len(probes) != len(actual):
                     continue
             elif len(probes) != 1:
                 continue
@@ -250,6 +259,8 @@ def qualified_name(key):
     if key == FRAME_BOX_OWNER:
         return "euhedral_core::verus::box_owner::BoxOwner"
     file, name = key
+    if file == POOL_DISPATCH:
+        return f"euhedral_core::verus::task_pool::dispatch::{name}"
     scope, *modules, leaf = pathlib.PurePosixPath(file).with_suffix("").parts
     if modules and modules[0] == "src":
         modules.pop(0)
