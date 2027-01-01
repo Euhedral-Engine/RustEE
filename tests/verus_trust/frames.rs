@@ -20,6 +20,10 @@ const OWNER_ITEMS: &[(&str, &str)] = &[
         "d1b2beb428a2e59a87352d7baf7b8ac4a4614c6137b670984fa066ed720f464f",
     ),
     (
+        "impl FrameError {",
+        "5617a625cdf1c7f30ad2a04dc9d408ce40fc7e65735ac21a0dfb9ed6eaafe6bd",
+    ),
+    (
         "impl RawExecResult {",
         "3d9fa2406854c4f72b660a1a080aa7f2e47a9c52fe63cfee79be0f0a49dba6a0",
     ),
@@ -360,9 +364,10 @@ pub(super) fn problems(sources: &[Source]) -> Vec<String> {
     }
     for (head, digest) in OWNER_ITEMS {
         let path = match *head {
-            "impl Failure {" | "impl RawExecResult {" | "impl Drop for RawExecResult {" => {
-                error_path
-            }
+            "impl Failure {"
+            | "impl FrameError {"
+            | "impl RawExecResult {"
+            | "impl Drop for RawExecResult {" => error_path,
             _ => frame_path,
         };
         if !source(path).is_some_and(|source| exact_item(&source.text, head, digest)) {
@@ -515,6 +520,7 @@ fn native_frame_bindings_reject_missing_or_redirected_calls() {
     let (_, _, mut sources) = super::read_workspace();
     assert!(problems(&sources).is_empty(), "{:?}", problems(&sources));
     for (file, before, after) in [
+        ("base/error.rs", "matches!(self, Self::Cancelled)", "true"),
         ("mod.rs", "base/box_owner.rs", "base/alternate.rs"),
         ("mod.rs", "pub mod benchmark;", "pub mod alternate;"),
         (

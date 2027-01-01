@@ -69,6 +69,20 @@ FRAME_MODULES = {
     "src/frames/step/terminal.rs": "step_terminal",
     "src/frames/step/transfer.rs": "step_transfer",
 }
+GENERIC_MODULES = {
+    "src/generics/base/batch.rs": "generic_batch",
+    "src/generics/base/defaults.rs": "generic_defaults",
+    "src/generics/base/execution.rs": "generic_execution",
+    "src/generics/downstream_slot/publication.rs": "downstream_publication",
+    "src/generics/drain_count/state.rs": "drain_state",
+    "src/generics/drain_count/verus/history.rs": "drain_state::history",
+    "src/generics/key_slot/home.rs": "key_home",
+    "src/generics/key_slot/pacing.rs": "key_pacing",
+    "src/generics/source_cell/claim.rs": "source_claim",
+    "src/generics/verus/executor.rs": "generic_executor_client",
+    "src/generics/verus/interfaces.rs": "generic_interfaces_client",
+}
+CORE_MODULES = FRAME_MODULES | FRAME_CLIENTS | GENERIC_MODULES
 PATTERNS = (
     "external_body",
     "fn_specification",
@@ -93,13 +107,30 @@ INFERRED_SPEC_READ = ["UnfinalizedReadKind", ":preliminary_kind", ["ReadKind", "
 # and local numbers canonicalized by function binding order. Scrutinees,
 # projections, inferred read IDs, types, local kinds and references must match.
 # The audit requires the exact multiset per function.
-FRAME_ENUM_RESOLUTIONS = {
+CORE_ENUM_RESOLUTIONS = {
     "euhedral_core::verus::frame_batch::cursor::impl&%0::advance": (
         "d734de68ce8c939b686a6a792f6f4b20fcdf6ab7114b619a3637dee70ab87ab2",
         "248fa3f9fe2ce8022c611ac431e806cb8d985f70f6da03840fa11cae409ff07c",
     ),
     "euhedral_core::verus::frame_batch::execute": (
         "44ee6802e8f6d1eb8032ce04a9dca2de62a3eded282a90decf43bc9216e8f78f",
+    ),
+    "euhedral_core::verus::generic_batch::drain": (
+        "0c8566991f3305b6a7915f983b5b2aeb1cdab9772de01ac0890e1ba87215bb92",
+    ),
+    "euhedral_core::verus::generic_execution::finish": (
+        "fe0bec0b811535129daacd3fa7415d3fc9c919dc51b6837eb528fe7ea2d86487",
+    ),
+    "euhedral_core::verus::generic_execution::finish_caught": (
+        "58eb3ed1ebf186a5617115909a8f11a8442b2d21762473c51721514c0b33d75f",
+        "790ad5d456c7264d4b8b8eb0d3b552234abbe860eec79d11aded92a82d680ce1",
+    ),
+    "euhedral_core::verus::generic_execution::recover": (
+        "530a34011db8dcdad58988c80faf1bf50a31dab695cc88a7bbc283a15df4b582",
+        "464522d5bc8f37bd9b804e63c885bb978efc3aef1a690b2f84f29f03c3d4151a",
+    ),
+    "euhedral_core::verus::generic_execution::report_unwind": (
+        "453bca87258d3c73e232ffadba7de19687c70ebcf92a876564556444bd5154c2",
     ),
     "euhedral_core::verus::once_continuation::complete": (
         "97693edfc9a520482a572018403e636841ddaa59b0547d03aff25084d421c0dd",
@@ -486,7 +517,7 @@ def uses_in_body(function, views):
     if isinstance(module, str) and path is not None:
         owner = module_name(module)
         if module_name(path).startswith(owner + "::"):
-            expected_frame_moves = Counter(FRAME_ENUM_RESOLUTIONS.get(module_name(path), ()))
+            expected_frame_moves = Counter(CORE_ENUM_RESOLUTIONS.get(module_name(path), ()))
             scoped_moves = SCOPED_ENUM_MOVES.get(owner, {}).get(within(path, module), ())
 
     bindings = frame_local_bindings(function) if expected_frame_moves else {}
@@ -686,17 +717,15 @@ def read_proven(root, *, only=None):
         member_dir = (root / member).resolve()
         production = {}
         if member == CORE:
-            missing = (FRAME_MODULES.keys() | FRAME_CLIENTS.keys()) - set(proven)
+            missing = CORE_MODULES.keys() - set(proven)
             if missing:
-                raise ValueError(f"{CORE}: missing frame proof sources: {sorted(missing)}")
+                raise ValueError(f"{CORE}: missing core proof sources: {sorted(missing)}")
         for relative in proven:
             if member == CORE:
-                if relative in FRAME_MODULES:
-                    production[relative] = FRAME_MODULES[relative]
-                elif relative in FRAME_CLIENTS:
-                    production[relative] = FRAME_CLIENTS[relative]
+                if relative in CORE_MODULES:
+                    production[relative] = CORE_MODULES[relative]
                 elif not relative.startswith(("src/ingest/", INGEST_CLIENTS)):
-                    raise ValueError(f"{member}/{relative}: expected an ingest or frame source or proof client")
+                    raise ValueError(f"{member}/{relative}: expected an ingest, frame or generics proof input")
                 elif relative.startswith("src/ingest/") and "/verus/" not in relative:
                     production[relative] = pathlib.PurePosixPath(relative).stem
             elif not relative.startswith(PROOF_CLIENTS):

@@ -489,25 +489,30 @@ class ProductionCore(unittest.TestCase):
         self.lib.write_text('#[path = "../ingest/slot.rs"] mod slot;')
         (self.root / "Cargo.toml").write_text('[workspace]\nmembers = ["euhedral-core"]')
 
-        self.frame_paths = [*vir_trust.FRAME_MODULES, *vir_trust.FRAME_CLIENTS]
-        for relative in self.frame_paths:
+        self.mounts = {}
+        self.declarations = {}
+        paths = {name: path for path, name in vir_trust.CORE_MODULES.items()}
+        for relative, module in vir_trust.CORE_MODULES.items():
             source = self.core / relative
             source.parent.mkdir(parents=True, exist_ok=True)
             source.write_text("fn f() {}")
-        self.mounts = {
-            relative: ("../" + relative.removeprefix("src/"), module)
-            for relative, module in (vir_trust.FRAME_MODULES | vir_trust.FRAME_CLIENTS).items()
-        }
-        self.frame_declarations = "".join(
-            f'#[path = "{path}"] mod {module};' for path, module in self.mounts.values()
-        )
-        self.lib.write_text(self.lib.read_text() + self.frame_declarations)
+            parent, _, name = module.rpartition("::")
+            host = self.core / paths[parent] if parent else self.lib
+            mount = source.relative_to(host.parent).as_posix() if parent else "../" + relative.removeprefix("src/")
+            declaration = f'#[path = "{mount}"] mod {name};'
+            self.declarations[relative] = host, declaration
+            self.mounts[relative] = "../" + relative.removeprefix("src/"), module.replace("::", "::t%")
+        self.root_declarations = ""
+        for host, declaration in self.declarations.values():
+            if host == self.lib:
+                self.root_declarations += declaration
+            host.write_text(host.read_text() + declaration)
         self.list_sources("src/ingest/slot.rs")
 
     def list_sources(self, *ingest):
-        (self.core / "verus-files.toml").write_text("proven = " + repr([*ingest, *self.frame_paths]))
+        (self.core / "verus-files.toml").write_text("proven = " + repr([*ingest, *self.mounts]))
 
-    def frame_records(self):
+    def core_records(self):
         crate = "euhedral_core"
         for path, alias in self.mounts.values():
             module = f"{crate}::t%verus::t%{alias}"
@@ -515,36 +520,41 @@ class ProductionCore(unittest.TestCase):
                 "c/src/m.rs", "euhedral-core/src/verus/" + path
             )
 
-    def test_each_frame_root_and_body_is_required(self):
+    def test_each_frame_and_generics_root_and_body_is_required(self):
         files, sourced = vir_trust.read_proven(self.root)
         crate = "euhedral_core"
         module = crate + "::t%verus::t%slot"
         ingest = function(module + "::f", module, span="1:1: 1:10 (#0)").replace("c/src/m.rs", self.mounted)
-        frames = list(self.frame_records())
-        self.assertEqual(vir_trust.check({crate: ingest + "".join(frames)}, files, {crate}, sourced), [])
-        for index, path in enumerate(self.frame_paths):
+        records = list(self.core_records())
+        self.assertEqual(vir_trust.check({crate: ingest + "".join(records)}, files, {crate}, sourced), [])
+        for index, path in enumerate(self.mounts):
             with self.subTest(path=path):
-                incomplete = ingest + "".join(frames[:index] + frames[index + 1:])
+                incomplete = ingest + "".join(records[:index] + records[index + 1:])
                 self.assertTrue(any(path in problem for problem in vir_trust.check(
                     {crate: incomplete}, files, {crate}, sourced,
                 )))
-                mount, alias = self.mounts[path]
-                original = self.lib.read_text()
-                declaration = f'#[path = "{mount}"] mod {alias};'
-                for replacement in ("", declaration.replace(f"mod {alias}", "mod redirected")):
-                    self.lib.write_text(original.replace(declaration, replacement))
+                host, declaration = self.declarations[path]
+                original = host.read_text()
+                for replacement in ("", declaration.replace("mod ", "mod redirected_")):
+                    host.write_text(original.replace(declaration, replacement))
                     with self.assertRaises(ValueError):
                         vir_trust.read_proven(self.root)
-                self.lib.write_text(original)
+                host.write_text(original)
                 manifest = self.core / "verus-files.toml"
                 listed = manifest.read_text()
-                remaining = [other for other in self.frame_paths if other != path]
+                remaining = [other for other in self.mounts if other != path]
                 manifest.write_text("proven = " + repr(["src/ingest/slot.rs", *remaining]))
-                with self.assertRaisesRegex(ValueError, "missing frame proof sources"):
+                with self.assertRaisesRegex(ValueError, "missing core proof sources"):
                     vir_trust.read_proven(self.root)
                 manifest.write_text(listed)
         self.list_sources()
         with self.assertRaisesRegex(ValueError, "no proven production ingest sources"):
+            vir_trust.read_proven(self.root)
+
+    def test_frame_and_ingest_coverage_cannot_replace_generics(self):
+        listed = ["src/ingest/slot.rs", *vir_trust.FRAME_MODULES, *vir_trust.FRAME_CLIENTS]
+        (self.core / "verus-files.toml").write_text("proven = " + repr(listed))
+        with self.assertRaisesRegex(ValueError, "src/generics/base/execution.rs"):
             vir_trust.read_proven(self.root)
 
     def test_only_the_batch_cursor_can_supply_a_nested_production_body(self):
@@ -560,7 +570,7 @@ class ProductionCore(unittest.TestCase):
         owner = root + f"::t%{alias}::t%cursor"
         cursor = function(owner + "::f", owner, span="1:14: 1:23 (#0)",
                           body=block("1:21: 1:23 (#0)")).replace("c/src/m.rs", "euhedral-core/src/verus/" + mount)
-        other = "".join(record for path, record in zip(self.frame_paths, self.frame_records()) if path != batch)
+        other = "".join(record for path, record in zip(self.mounts, self.core_records()) if path != batch)
         self.assertEqual(vir_trust.check({crate: ingest + other + cursor}, files, {crate}, sourced), [])
         wrong = cursor.replace("::t%cursor", "::t%alternate")
         self.assertTrue(vir_trust.check({crate: ingest + other + wrong}, files, {crate}, sourced))
@@ -583,20 +593,20 @@ class ProductionCore(unittest.TestCase):
         crate = "euhedral_core"
         module = crate + "::t%verus::t%slot"
         log = function(module + "::f", module, span="1:1: 1:10 (#0)").replace("c/src/m.rs", self.mounted)
-        self.assertEqual(vir_trust.check({crate: log + "".join(self.frame_records())}, files, {crate}, sourced), [])
+        self.assertEqual(vir_trust.check({crate: log + "".join(self.core_records())}, files, {crate}, sourced), [])
         for altered in ("", log.replace(self.mounted, "euhedral-core/src/verus/slot.rs"),
                         log.replace("::t%slot", "::t%other"), log.replace("1:8: 1:10", "1:7: 1:10")):
             with self.subTest(log=altered):
-                self.assertTrue(vir_trust.check({crate: altered + "".join(self.frame_records())}, files, {crate}, sourced))
+                self.assertTrue(vir_trust.check({crate: altered + "".join(self.core_records())}, files, {crate}, sourced))
 
     def test_a_local_copy_cannot_replace_a_declared_production_file(self):
-        self.lib.write_text("mod slot;" + self.frame_declarations)
+        self.lib.write_text("mod slot;" + self.root_declarations)
         (self.lib.parent / "slot.rs").write_text(self.source.read_text())
         with self.assertRaisesRegex(ValueError, "no module in the proof build"):
             vir_trust.read_proven(self.root)
 
     def test_only_the_core_proof_module_can_own_the_production_operations(self):
-        self.lib.write_text('#[path = "../ingest/slot.rs"] mod alternate;' + self.frame_declarations)
+        self.lib.write_text('#[path = "../ingest/slot.rs"] mod alternate;' + self.root_declarations)
         with self.assertRaisesRegex(ValueError, "expected production module"):
             vir_trust.read_proven(self.root)
 
@@ -621,11 +631,11 @@ class ProductionCore(unittest.TestCase):
         crate = "euhedral_core"
         module = crate + "::t%verus::t%slot"
         log = function(module + "::f", module, span="1:1: 1:10 (#0)").replace("c/src/m.rs", self.mounted)
-        self.assertTrue(any(client in problem for problem in vir_trust.check({crate: log + "".join(self.frame_records())}, files, {crate}, sourced)))
+        self.assertTrue(any(client in problem for problem in vir_trust.check({crate: log + "".join(self.core_records())}, files, {crate}, sourced)))
         owner = module + "::t%admission"
         record = function(owner + "::client", owner, mode="Proof", span="1:1: 1:21 (#0)",
                           body=block("1:19: 1:21 (#0)")).replace("c/src/m.rs", "euhedral-core/" + client)
-        self.assertEqual(vir_trust.check({crate: log + record + "".join(self.frame_records())}, files, {crate}, sourced), [])
+        self.assertEqual(vir_trust.check({crate: log + record + "".join(self.core_records())}, files, {crate}, sourced), [])
         path.rename(path.with_name("copy.rs"))
         with self.assertRaises(ValueError):
             vir_trust.read_proven(self.root)
@@ -1752,6 +1762,19 @@ TypParam "F"))) (Typ Bool))) (Typ Bool)) :msg None)
         ):
             self.assertIn("assume", uses(changed))
         self.assertIn("assume", uses(receipt, owner + "::other"))
+
+        # The batch iterator's temporary follows seven bindings, not six.
+        batch = "euhedral_core::t%verus::t%generic_batch"
+        param = '(Param :name (VarIdent "active" (VarIdentDisambiguate RustcId 8)))'
+
+        def batch_uses(body):
+            log = function(batch + "::drain", batch, body=f"(Block {earlier} {param} {binding} {read} {body})")
+            item, = vir_trust.parse(log)
+            return vir_trust.uses_in_body(vir_trust.spanned(item, "Function"), set())
+
+        self.assertEqual(batch_uses(receipt), {})
+        for changed in ("", receipt + receipt, receipt.replace(':field "0"', ':field "1"')):
+            self.assertIn("assume", batch_uses(changed))
 
 
 if __name__ == "__main__":

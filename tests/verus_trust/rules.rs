@@ -263,6 +263,7 @@ pub(super) fn proven_problems(
                 && at.checked_sub(2).is_some_and(|start| {
                     allows_owned_write_transition(path, tokens, start)
                         || allows_collection_prophecy(path, tokens, start)
+                        || super::generics::allows_dispatch_prophecy(path, tokens, start)
                         || super::frames::allows_batch_annotation(path, tokens, start, attribute)
                 });
             let release = attribute == "atomic" && release_attribute == Some(at);
@@ -396,6 +397,14 @@ pub(super) fn proven_problems(
                     name.as_str(),
                     "vstd::raw_ptr::PointsTo" | "vstd::raw_ptr::ptr_ref"
                 );
+            let key_home = path == "euhedral-core/src/generics/key_slot/home.rs"
+                && name == "vstd::raw_ptr::PointsTo";
+            let key_pacing = path == "euhedral-core/src/generics/key_slot/pacing.rs"
+                && matches!(
+                    name.as_str(),
+                    "vstd::std_specs::bits::axiom_u128_leading_zeros"
+                        | "vstd::std_specs::bits::u128_leading_zeros"
+                );
             let frame_owner_client = path == "euhedral-core/src/frames/verus/ownership.rs"
                 && matches!(
                     name.as_str(),
@@ -426,6 +435,8 @@ pub(super) fn proven_problems(
                 && !signal_record
                 && !chain_balance
                 && !frame_owner_client
+                && !key_home
+                && !key_pacing
                 && !queue_raw_owner
                 && !bounded_head_permission
                 && !is_tagged_cell
@@ -4451,6 +4462,12 @@ fn allows_atomic_cas_retry(path: &str, tokens: &[Token], start: usize) -> bool {
     };
     let name = |after: usize| tail.get(after).map(|token| token.text.as_str());
     match path {
+        "euhedral-core/src/generics/drain_count/state.rs" => {
+            is_declared(&[
+                "fn", "retry", "<", "const", "RETIRE", ":", "bool", ",", "const", "FOLLOW", ":",
+                "bool", ">",
+            ]) && implementation_item(tokens, start, &["impl", "State", "{"])
+        }
         "euhedral-core/src/ingest/pipeline_runner/admission.rs" => {
             is_declared(&["pub", "(", "super", ")", "fn"])
                 && name(5) == Some("try_enter")
