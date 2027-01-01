@@ -264,7 +264,8 @@ pub(super) fn proven_problems(
                     allows_owned_write_transition(path, tokens, start)
                         || allows_collection_prophecy(path, tokens, start)
                         || super::generics::allows_dispatch_prophecy(path, tokens, start)
-                        || super::ingest_queue::allows_offer_prophecy(path, tokens, start)
+                        || (ghost_only
+                            && super::ingest::allows_handoff_prophecy(path, tokens, start))
                         || super::frames::allows_batch_annotation(path, tokens, start, attribute)
                 });
             let release = attribute == "atomic" && release_attribute == Some(at);
