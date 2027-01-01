@@ -21,7 +21,9 @@ lookup rejects an out-of-range index or a mismatched epoch.
 A full reader borrows the entry array until its callback returns. Borrowing
 the array prevents mailbox drain from replacing entries. A populated full
 entry couples its data pointer to the strong reference in the same entry.
-The verified snapshot lookup returns an entry only when its epoch matches.
+Mailbox drain installs an entry at the selected index and takes ownership
+of the displaced entry. The verified snapshot lookup returns an entry
+only when its epoch matches.
 That match identifies the cell that installed the value.
 
 Light and cold reads keep strong references in a cache owned by the
@@ -32,6 +34,8 @@ append preserves all previously retained owners. On drop, the inline
 prefix is drained in order, and each initialized owner is moved out once. A nested
 read can promote the reader in place. An outer light read resolves a
 populated full entry by cloning its strong reference into the outer cache.
+The slot proof checks that publication preserves allocation identity and a
+light read either pins the same allocation or returns the expired weak holder.
 
 Reference counting and dynamic type erasure, thread-local reader access,
 borrow and destructor behavior, and placement publication remain native

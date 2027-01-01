@@ -26,7 +26,10 @@ use super::identity::{IdentityAllocator, successor};
 use super::registry::UpstreamRegistry;
 #[cfg(test)]
 use super::view_storage::HELD_INLINE;
-use super::view_storage::{Held, Slots, SnapshotEntry, retained, snapshot_value};
+use super::view_storage::native::same_weak_allocation;
+use super::view_storage::{
+    Held, SlotRead, Slots, SnapshotEntry, SnapshotSlot, install_snapshot, retained, snapshot_value,
+};
 use euhedral_data_structures::queues::{Consumer, MpscQueue, Multi, Producer, Single};
 use euhedral_data_structures::sync::{HotScope, LifecycleMutex};
 use std::any::Any;
@@ -40,7 +43,6 @@ use std::sync::{Arc, Weak};
 static NEXT_CELL_EPOCH: IdentityAllocator = IdentityAllocator::new();
 
 type Value = Arc<dyn Any + Send + Sync>;
-type WeakValue = Weak<dyn Any + Send + Sync>;
 
 /// A slot of lattice state of type `T`, made by [`UpstreamRegistry::cell`].
 pub struct Cell<T> {
@@ -64,13 +66,8 @@ impl<T> std::fmt::Debug for Cell<T> {
     }
 }
 
-/// What a reader holds for one cell: nothing, the value, or (for a light reader) a weak reference to it.
-#[derive(Clone)]
-enum Slot {
-    Empty,
-    Full(Value),
-    Light(WeakValue),
-}
+/// The owner of one entry in a reader snapshot.
+type Slot = SnapshotSlot<dyn Any + Send + Sync>;
 
 /// One value sent to a reader.
 struct Update {
@@ -141,11 +138,7 @@ struct Store {
 impl Store {
     /// What a reader of the given kind holds for `value`.
     fn slot(value: &Option<Value>, light: bool) -> Slot {
-        match value {
-            None => Slot::Empty,
-            Some(value) if light => Slot::Light(Arc::downgrade(value)),
-            Some(value) => Slot::Full(value.clone()),
-        }
+        Slot::for_reader(value.as_ref(), light)
     }
 
     fn slots(&self, light: bool) -> Vec<Entry> {
@@ -431,11 +424,7 @@ impl ViewState {
                     values.resize(update.cell + 1, Entry::EMPTY);
                 }
                 let entry = Entry::from_slot(update.epoch, update.slot);
-                replaced.push(
-                    std::mem::replace(&mut values[update.cell], entry)
-                        .value
-                        .slot,
-                );
+                replaced.push(install_snapshot(&mut values, update.cell, entry).value.slot);
             }
             if self.evicted.load(Ordering::Acquire) {
                 // Keep `dirty` set so the next `with_view` notices eviction and re-registers.
@@ -1012,13 +1001,10 @@ impl View<'_> {
     fn upgrade<T>(state: &ViewState, cell: &Cell<T>) -> Found {
         loop {
             let dead = match snapshot_value(&state.values.borrow(), cell.id, cell.epoch) {
-                Some(entry) => match &entry.slot {
-                    Slot::Empty => return Found::Nothing,
-                    Slot::Full(value) => return Found::Value(value.clone()),
-                    Slot::Light(weak) => match weak.upgrade() {
-                        Some(value) => return Found::Value(value),
-                        None => weak.clone(),
-                    },
+                Some(entry) => match entry.slot.read() {
+                    SlotRead::Empty => return Found::Nothing,
+                    SlotRead::Pinned(value) => return Found::Value(value),
+                    SlotRead::Expired(weak) => weak.clone(),
                 },
                 None => return Found::Cold,
             };
@@ -1035,7 +1021,7 @@ impl View<'_> {
                             slot: Slot::Light(now),
                             ..
                         },
-                }) if epoch == cell.epoch && !Weak::ptr_eq(&now, &dead) => {}
+                }) if epoch == cell.epoch && !same_weak_allocation(&now, &dead) => {}
                 Some(Entry {
                     epoch,
                     value:

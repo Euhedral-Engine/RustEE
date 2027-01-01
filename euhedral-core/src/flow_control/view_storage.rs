@@ -1,8 +1,15 @@
 // verus: proven
 //! Callback-local owners retain values by epoch.
 
+use self::native::{WeakRef, clone_strong, downgrade, upgrade};
+#[cfg(verus_keep_ghost)]
+use self::native::{strong_allocation, weak_allocation};
 use std::mem::MaybeUninit;
+use std::sync::Arc;
 use vstd::prelude::*;
+
+#[path = "verus/view_native.rs"]
+pub(super) mod native;
 
 verus! {
 
@@ -171,10 +178,81 @@ impl<T> Slots<T> {
 }
 
 
+pub(super) enum SnapshotSlot<T: ?Sized> {
+    Empty,
+    Full(Arc<T>),
+    Light(WeakRef<T>),
+}
+
+pub(super) enum SlotRead<'a, T: ?Sized> {
+    Empty,
+    Pinned(Arc<T>),
+    Expired(&'a WeakRef<T>),
+}
+
+impl<T: ?Sized> SnapshotSlot<T> {
+    pub(super) fn for_reader(value: Option<&Arc<T>>, light: bool) -> (slot: Self)
+        ensures
+            match value {
+                None => slot is Empty,
+                Some(owner) if light => slot is Light
+                    && weak_allocation(&slot->Light_0) == strong_allocation(owner),
+                Some(owner) => slot is Full
+                    && strong_allocation(&slot->Full_0) == strong_allocation(owner),
+            },
+    {
+        match value {
+            None => Self::Empty,
+            Some(owner) if light => Self::Light(downgrade(owner)),
+            Some(owner) => Self::Full(clone_strong(owner)),
+        }
+    }
+
+    pub(super) fn read(&self) -> (read: SlotRead<'_, T>)
+        ensures
+            match self {
+                Self::Empty => read is Empty,
+                Self::Full(owner) => read is Pinned
+                    && strong_allocation(&read->Pinned_0) == strong_allocation(owner),
+                Self::Light(weak) => match read {
+                    SlotRead::Empty => false,
+                    SlotRead::Pinned(owner) => strong_allocation(&owner) == weak_allocation(weak),
+                    SlotRead::Expired(expired) => expired == weak,
+                },
+            },
+    {
+        match self {
+            Self::Empty => SlotRead::Empty,
+            Self::Full(owner) => SlotRead::Pinned(clone_strong(owner)),
+            Self::Light(weak) => match upgrade(weak) {
+                Some(owner) => SlotRead::Pinned(owner),
+                None => SlotRead::Expired(weak),
+            },
+        }
+    }
+}
+
 #[cfg_attr(not(verus_keep_ghost), derive(Clone))]
 pub(super) struct SnapshotEntry<T> {
     pub(super) epoch: u64,
     pub(super) value: T,
+}
+
+/// Installs a published entry and returns the displaced owner.
+#[inline]
+pub(super) fn install_snapshot<T>(
+    entries: &mut Vec<SnapshotEntry<T>>,
+    id: usize,
+    entry: SnapshotEntry<T>,
+) -> (previous: SnapshotEntry<T>)
+    requires id < old(entries)@.len(),
+    ensures
+        final(entries)@ == old(entries)@.update(id as int, entry),
+        previous == old(entries)@[id as int],
+{
+    let mut previous = entry;
+    entries.set_and_swap(id, &mut previous);
+    previous
 }
 
 #[inline]
@@ -353,5 +431,16 @@ impl<T> Drop for Held<T> {
     #[inline]
     fn drop(&mut self) {
         self.release_inline();
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+impl<T: ?Sized> Clone for SnapshotSlot<T> {
+    fn clone(&self) -> Self {
+        match self {
+            Self::Empty => Self::Empty,
+            Self::Full(owner) => Self::Full(owner.clone()),
+            Self::Light(weak) => Self::Light(weak.clone()),
+        }
     }
 }
