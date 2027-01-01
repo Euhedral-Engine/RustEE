@@ -17,7 +17,7 @@ use std::fmt;
 use std::num::NonZeroUsize;
 use std::panic::{self, AssertUnwindSafe};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 
 /// Input refused because the runner no longer admits chains; the input is handed back.
 pub struct AdmissionClosed<I>(pub I);
@@ -174,7 +174,8 @@ impl Shared {
     /// whichever is later.
     fn kill(&self) {
         let (closed, cancelled, last) = self.admission.cancel(
-            || self.kill_switch.store(true, Ordering::SeqCst),
+            &self.kill_switch,
+            AtomicBool::store,
             || panic::catch_unwind(AssertUnwindSafe(|| self.source.close_unfired())),
             &self.cancellation_ready,
             || {

@@ -6,10 +6,12 @@ use core::sync::atomic::Ordering;
 use euhedral_weak_memory::atomic_weak::full_fence::LocalOrder;
 #[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::atomic_weak::full_fence::{Event, sequenced_before};
+use euhedral_weak_memory::atomic_weak::std_bool::AtomicBool;
 use euhedral_weak_memory::atomic_weak::*;
 use euhedral_weak_memory::invariant::ObjectiveInvariant;
 #[cfg(verus_keep_ghost)]
-use euhedral_weak_memory::thread_view::{ThreadView, ViewSeen};
+use euhedral_weak_memory::thread_view::ThreadView;
+use euhedral_weak_memory::thread_view::ViewSeen;
 use vstd::cell::CellId;
 use vstd::invariant::InvariantPredicate;
 use vstd::open_atomic_invariant;
@@ -150,23 +152,23 @@ impl Admission {
 
     #[inline]
     #[verifier::exec_allows_no_decreases_clause]
-    pub(super) fn try_enter(&self, Tracked(input): Tracked<Credit>) -> (out: (bool, Tracked<Credit>, Ghost<u64>))
+    pub(super) fn try_enter(&self, Tracked(input): Tracked<Credit>,
+        Tracked(view): Tracked<&mut ViewSeen>) -> (out: (bool, Tracked<Credit>, Ghost<u64>))
         requires self.capacity(input, 1),
-        ensures
+        ensures final(view)@.contains(old(view)@),
             out.0 == (out.2@ < CLOSED),
             out.0 ==> self.active(out.1@) && out.2@ < CLOSED - 1,
             !out.0 ==> out.1@ == input,
     {
         proof { use_type_invariant(self); }
-        let tracked mut view = ViewSeen::new();
         let tracked mut space = input;
         let mut current;
         open_atomic_invariant!(self.inv.borrow().inner() => inner => {
-            let (v, _) = self.word.load(Ordering::Acquire, Tracked(&mut view), Tracked(&inner.0));
+            let (v, _) = self.word.load(Ordering::Acquire, Tracked(&mut *view), Tracked(&inner.0));
             current = v;
         });
         loop
-            invariant self.linked(), self.capacity(space, 1), space == input,
+            invariant self.linked(), view@.contains(old(view)@), self.capacity(space, 1), space == input,
         {
             if current >= CLOSED { return (false, Tracked(space), Ghost(current)); }
             let next = current + 1;
@@ -178,7 +180,7 @@ impl Admission {
                 let ghost key = self.inv@.constant();
                 let (observed, Ghost(update)) = self.word.compare_exchange_weak(
                     current, next, Ordering::AcqRel, Ordering::Acquire,
-                    Tracked(&mut view), Tracked(&mut points),
+                    Tracked(&mut *view), Tracked(&mut points),
                 );
                 result = observed;
                 proof {
@@ -204,12 +206,12 @@ impl Admission {
     }
 
     #[inline]
-    pub(super) fn reserve(&self, Tracked(input): Tracked<Credit>) -> (out: ((), Tracked<Credit>, Ghost<u64>))
+    pub(super) fn reserve(&self, Tracked(input): Tracked<Credit>,
+        Tracked(view): Tracked<&mut ViewSeen>) -> (out: ((), Tracked<Credit>, Ghost<u64>))
         requires self.capacity(input, 1),
-        ensures self.active(out.1@), count(out.2@) < CLOSED - 1,
+        ensures final(view)@.contains(old(view)@), self.active(out.1@), count(out.2@) < CLOSED - 1,
     {
         proof { use_type_invariant(self); }
-        let tracked mut view = ViewSeen::new();
         let tracked credit;
         let ghost prior;
         open_atomic_invariant!(self.inv.borrow().inner() => inner => {
@@ -217,7 +219,7 @@ impl Admission {
             let ghost h = points.hist();
             let ghost key = self.inv@.constant();
             let (_v, Ghost(update)) = self.word.fetch_add_wrapping(1, Ordering::AcqRel,
-                Tracked(&mut view), Tracked(&mut points));
+                Tracked(&mut *view), Tracked(&mut points));
             proof { prior = _v; }
             proof {
                 let t = update.load_timestamp;
@@ -235,12 +237,12 @@ impl Admission {
     }
 
     #[inline]
-    pub(super) fn finish(&self, Tracked(input): Tracked<Credit>) -> (out: (bool, Tracked<Credit>, Ghost<u64>))
+    pub(super) fn finish(&self, Tracked(input): Tracked<Credit>,
+        Tracked(view): Tracked<&mut ViewSeen>) -> (out: (bool, Tracked<Credit>, Ghost<u64>))
         requires self.active(input),
-        ensures self.capacity(out.1@, 1), count(out.2@) > 0, out.0 == (out.2@ == CLOSED + 1),
+        ensures final(view)@.contains(old(view)@), self.capacity(out.1@, 1), count(out.2@) > 0, out.0 == (out.2@ == CLOSED + 1),
     {
         proof { use_type_invariant(self); }
-        let tracked mut view = ViewSeen::new();
         let tracked credit;
         let prior;
         open_atomic_invariant!(self.inv.borrow().inner() => inner => {
@@ -248,7 +250,7 @@ impl Admission {
             let ghost h = points.hist();
             let ghost key = self.inv@.constant();
             let (v, Ghost(update)) = self.word.fetch_sub_wrapping(1, Ordering::AcqRel,
-                Tracked(&mut view), Tracked(&mut points));
+                Tracked(&mut *view), Tracked(&mut points));
             prior = v;
             proof {
                 let t = update.load_timestamp;
@@ -266,12 +268,12 @@ impl Admission {
     }
 
     #[inline]
-    pub(super) fn close(&self, Tracked(held): Tracked<Option<&Credit>>) -> (out: (bool, Ghost<u64>))
+    pub(super) fn close(&self, Tracked(held): Tracked<Option<&Credit>>,
+        Tracked(view): Tracked<&mut ViewSeen>) -> (out: (bool, Ghost<u64>))
         requires held matches Some(c) ==> self.active(*c),
-        ensures out.0 == (count(out.1@) == 0), held.is_some() ==> !out.0,
+        ensures final(view)@.contains(old(view)@), out.0 == (count(out.1@) == 0), held.is_some() ==> !out.0,
     {
         proof { use_type_invariant(self); }
-        let tracked mut view = ViewSeen::new();
 
         let prior;
         open_atomic_invariant!(self.inv.borrow().inner() => inner => {
@@ -279,7 +281,7 @@ impl Admission {
             let ghost h = points.hist();
             let ghost key = self.inv@.constant();
             let (v, Ghost(update)) = self.word.fetch_or(CLOSED, Ordering::AcqRel,
-                Tracked(&mut view), Tracked(&mut points));
+                Tracked(&mut *view), Tracked(&mut points));
             prior = v;
             proof {
                 let t = update.load_timestamp;
@@ -305,7 +307,7 @@ impl Admission {
         requires end.requires(()),
         ensures out.0 == (count(out.1@) == 0), out.0 ==> end.ensures((), ()),
     {
-        let (empty, word) = self.close(Tracked(None));
+        let (empty, word) = self.close(Tracked(None), Tracked(&mut ViewSeen::new()));
         if empty { end(); }
         (empty, word)
     }
@@ -317,9 +319,10 @@ impl Admission {
 impl Admission {
     #[inline]
     #[verus_spec(
-        with Tracked(entry): Tracked<Credit> -> out: (Tracked<Credit>, Ghost<u64>)
+        with Tracked(entry): Tracked<Credit>, Tracked(view): Tracked<&mut ViewSeen>
+            -> out: (Tracked<Credit>, Ghost<u64>, Ghost<Credit>)
         requires self.active(entry), end.requires(()),
-        ensures self.capacity(out.0@, 1), count(out.1@) > 0,
+        ensures out.2@ == entry, self.capacity(out.0@, 1), count(out.1@) > 0, final(view)@.contains(old(view)@),
             out.1@ == CLOSED + 1 ==> end.ensures((), ()),
     )]
     #[allow(
@@ -327,11 +330,14 @@ impl Admission {
         reason = "the erased return requires a tail expression"
     )]
     pub(super) fn chain_finished(&self, end: impl FnOnce()) {
-        let (last, _space, _word) = self.finish(verus_exec_expr! { Tracked(entry) });
+        let (last, _space, _word) = self.finish(
+            verus_exec_expr! { Tracked(entry) },
+            verus_exec_expr! { Tracked(view) },
+        );
         if last {
             end();
         }
-        proof_with! { |= (_space, _word) }
+        proof_with! { |= (_space, _word, Ghost(entry)) }
         ()
     }
 
@@ -339,32 +345,41 @@ impl Admission {
         with Tracked(space): Tracked<Credit>, Tracked(view): Tracked<&mut ViewSeen>
             -> out: (Tracked<Credit>, Ghost<u64>, Ghost<(Event, nat)>, Ghost<(Event, nat)>)
         requires
-            self.capacity(space, 1), kill.requires(()), close.requires(()),
+            self.capacity(space, 1), kill.requires((switch, true, Ordering::SeqCst)), close.requires(()),
             ready.known(old(view)@), cancel.requires(()),
         ensures
-            self.capacity(out.0@, 1),
-            kill.ensures((), ()), ready.published(out.2@.0, out.2@.1), ready.observed(out.3@.0, out.3@.1, true),
+            self.capacity(out.0@, 1), final(view)@.contains(old(view)@),
+            kill.ensures((switch, true, Ordering::SeqCst), ()),
+            ready.published(out.2@.0, out.2@.1), ready.observed(out.3@.0, out.3@.1, true),
             sequenced_before(out.2@.0, out.3@.0),
             close.ensures((), result.0), cancel.ensures((), result.1),
             result.2 == (out.1@ == CLOSED + 1),
     )]
     pub(super) fn cancel<E>(
         &self,
-        kill: impl FnOnce(),
+        switch: &AtomicBool,
+        kill: impl FnOnce(&AtomicBool, bool, Ordering),
         close: impl FnOnce() -> Result<(), E>,
         ready: &Cancellation,
         cancel: impl FnOnce() -> Result<(), E>,
     ) -> (Result<(), E>, Result<(), E>, bool) {
-        kill();
-        let (_, _reservation, _) = self.reserve(verus_exec_expr! { Tracked(space) });
-        let (_empty, _) = self.close(verus_exec_expr! { Tracked(Some(_reservation.borrow())) });
+        kill(switch, true, Ordering::SeqCst);
+        let (_, _reservation, _) = self.reserve(
+            verus_exec_expr! { Tracked(space) },
+            verus_exec_expr! { Tracked(&mut *view) },
+        );
+        let (_empty, _) = self.close(
+            verus_exec_expr! { Tracked(Some(_reservation.borrow())) },
+            verus_exec_expr! { Tracked(&mut *view) },
+        );
+        proof! { ready.known_later(old(view)@, view@); }
         proof! { assert(!_empty); }
         let closed = close();
         let mut order = LocalOrder::begin();
         let (_published, (enabled, _observed, _)) =
-            ready.publish_and_check(&mut order, verus_exec_expr! { Tracked(view) });
+            ready.publish_and_check(&mut order, verus_exec_expr! { Tracked(&mut *view) });
         let cancelled = if enabled { cancel() } else { Ok(()) };
-        let (last, _free, _word) = self.finish(_reservation);
+        let (last, _free, _word) = self.finish(_reservation, verus_exec_expr! { Tracked(view) });
         proof_with! { |= (_free, _word, _published, _observed) }
         (closed, cancelled, last)
     }

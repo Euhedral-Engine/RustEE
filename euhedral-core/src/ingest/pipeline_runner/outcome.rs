@@ -225,7 +225,7 @@ impl<T> Slot<T> {
 
     #[inline(always)]
     fn change(&self, value: Option<T>, Tracked(grant): Tracked<Option<Grant<T>>>,
-        Tracked(reader): Tracked<Option<Reader<T>>>)
+        Tracked(reader): Tracked<Option<Reader<T>>>, Tracked(start): Tracked<ViewSeen>)
         -> (result: Transition<T>)
         requires
             reader.is_some() == (value.is_none() && self.single_reader()),
@@ -235,6 +235,7 @@ impl<T> Slot<T> {
         ensures
             value.is_some() ==> result.3 && result.0.is_none() && result.1@.is_none()
                 && result.2@.is_some() && self.published(result.2@.unwrap(), value.unwrap()),
+            result.2@ matches Some((_, Some(r))) ==> r.1@.contains(start@),
             reader.is_some() ==> result.0.is_some(),
             value.is_none() ==> result.0.is_some() == result.1@.is_some(),
             result.1@ matches Some(r) ==> self.taken(r, result.0),
@@ -244,7 +245,7 @@ impl<T> Slot<T> {
         let expected = if publishing { EMPTY } else { SET };
         let busy = if publishing { WRITING } else { TAKING };
         let next = if publishing { SET } else { EMPTY };
-        let tracked mut view = if reader.is_some() { reader.tracked_borrow().1 } else { ViewSeen::new() };
+        let tracked mut view = if reader.is_some() { reader.tracked_borrow().1 } else { start };
         let tracked issued;
         let success;
         let ghost key = self.invariant@.constant();
@@ -414,21 +415,25 @@ impl<T> Slot<T> {
             None,
             verus_exec_expr! { Tracked(None) },
             verus_exec_expr! { Tracked(reader) },
+            verus_exec_expr! { Tracked(ViewSeen::new()) },
         );
         (prior, receipt)
     }
 
     #[inline]
     #[verus_spec(claimed =>
-        with Tracked(right): Tracked<Grant<T>> -> published: Tracked<Option<Published<T>>>
+        with Tracked(right): Tracked<Grant<T>>, Tracked(view): Tracked<ViewSeen>
+            -> published: Tracked<Option<Published<T>>>
         requires self.fresh(right),
         ensures claimed, published@.is_some(), self.published(published@.unwrap(), value),
+            published@ matches Some((_, Some(r))) ==> r.1@.contains(view@),
     )]
     pub(super) fn publish(&self, value: T) -> bool {
         let (_, _, _receipt, claimed) = self.change(
             Some(value),
             verus_exec_expr! { Tracked(Some(right)) },
             verus_exec_expr! { Tracked(None) },
+            verus_exec_expr! { Tracked(view) },
         );
         proof_with! { |= _receipt }
         claimed
