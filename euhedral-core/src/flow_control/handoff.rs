@@ -52,7 +52,7 @@ pub(super) fn publish<T>(producer: &Producer<T, Multi>, item: T) {
 }
 
 #[cfg(verus_keep_ghost)]
-type QueueStart<T> = (
+pub(super) type QueueStart<T> = (
     MpLiveSession<T, TaggedSlot<T>>,
     MpCycleBudget,
     MpCycleObserver,

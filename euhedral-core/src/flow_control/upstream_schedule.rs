@@ -1,9 +1,9 @@
 // verus: proven
 
-#[cfg(verus_keep_ghost)]
-use super::math::unsigned_multiply_high;
 #[cfg(not(verus_keep_ghost))]
 use crate::utils::math::unsigned_multiply_high;
+#[cfg(verus_keep_ghost)]
+use crate::verus::math::unsigned_multiply_high;
 use vstd::prelude::*;
 
 verus! {
@@ -130,6 +130,39 @@ pub(super) fn hold_for_request<T>(
 }
 
 #[inline]
+pub(super) fn release_serviced<T, C>(
+    claim: Option<C>,
+    release: impl FnOnce(&T, C),
+    pending: &mut Option<T>,
+    pending_stopped: &mut bool,
+    entry: T,
+    hold: bool,
+    stopped: bool,
+) -> (requeue: Option<T>)
+    requires claim.is_some() ==> release.requires((&entry, claim.unwrap())),
+    ensures
+        claim.is_some() ==> release.ensures((&entry, claim.unwrap()), ()),
+        if !hold || (!stopped && *old(pending_stopped) && old(pending).is_some()) {
+            &&& *final(pending) == *old(pending)
+            &&& *final(pending_stopped) == *old(pending_stopped)
+            &&& requeue == Some(entry)
+        } else {
+            &&& *final(pending) == Some(entry)
+            &&& *final(pending_stopped) == stopped
+            &&& requeue == *old(pending)
+        },
+{
+    if let Some(claim) = claim {
+        release(&entry, claim);
+    }
+    if hold {
+        hold_for_request(pending, pending_stopped, entry, stopped)
+    } else {
+        Some(entry)
+    }
+}
+
+#[inline]
 pub(super) fn take_bucket(limit: u64, bucket: u64) -> (split: (u64, u64))
     ensures
         split.0 == if limit < bucket { limit } else { bucket },
@@ -138,6 +171,81 @@ pub(super) fn take_bucket(limit: u64, bucket: u64) -> (split: (u64, u64))
 {
     let request = if limit < bucket { limit } else { bucket };
     (request, limit - request)
+}
+
+#[inline]
+pub(super) fn service_bucket(
+    remaining: u64,
+    total: u64,
+    bucket: u64,
+    service: impl FnOnce(u64) -> u64,
+) -> (next: (u64, u64))
+    requires
+        remaining as int + total as int <= u64::MAX,
+        forall|request: u64| #[trigger] service.requires((request,)),
+        forall|request: u64, pulled: u64|
+            #[trigger] service.ensures((request,), pulled) ==> pulled <= request,
+    ensures
+        next.0 <= remaining,
+        remaining > 0 && bucket > 0 ==> next.0 < remaining,
+        total <= next.1,
+        next.0 as int + next.1 as int <= remaining as int + total as int,
+        service.ensures(((remaining - next.0) as u64,), (next.1 - total) as u64),
+{
+    let (request, remaining) = take_bucket(remaining, bucket);
+    let pulled = service(request);
+    (remaining, total + pulled)
+}
+
+pub(super) enum ServiceCycle {
+    Retry,
+    Miss,
+    Served { remaining: u64, pulled: u64 },
+}
+
+#[inline]
+#[verifier::exec_allows_no_decreases_clause]
+pub(super) fn run_service<State>(
+    mut state: State,
+    demand: u64,
+    handle_count: impl Fn(&State) -> u64,
+    step: impl Fn(State, u64) -> (State, ServiceCycle),
+) -> (result: (State, u64))
+    requires
+        forall|s: State| #[trigger] handle_count.requires((&s,)),
+        forall|s: State, remaining: u64| #[trigger] step.requires((s, remaining)),
+        forall|s: State, remaining: u64, next: (State, ServiceCycle)|
+            #[trigger] step.ensures((s, remaining), next)
+                ==> (next.1 matches ServiceCycle::Served { remaining: left, pulled } ==>
+                    left < remaining && left as int + pulled as int <= remaining as int),
+    ensures result.1 <= demand,
+{
+    let mut remaining = demand;
+    let mut total = 0;
+    let mut cycles = 0;
+    while cycles < handle_count(&state) && remaining > 0
+        invariant
+            total as int + remaining as int <= demand as int,
+            forall|s: State| #[trigger] handle_count.requires((&s,)),
+            forall|s: State, left: u64| #[trigger] step.requires((s, left)),
+            forall|s: State, left: u64, next: (State, ServiceCycle)|
+                #[trigger] step.ensures((s, left), next)
+                    ==> (next.1 matches ServiceCycle::Served { remaining: after, pulled } ==>
+                        after < left && after as int + pulled as int <= left as int),
+    {
+        let (next, outcome) = step(state, remaining);
+        state = next;
+        match outcome {
+            ServiceCycle::Retry => {}
+            ServiceCycle::Miss => cycles += 1,
+            ServiceCycle::Served { remaining: left, pulled } => {
+                remaining = left;
+                total += pulled;
+                cycles = 0;
+            }
+        }
+    }
+    (state, total)
 }
 
 #[inline]

@@ -11,6 +11,7 @@
 //! - [`UpstreamRegistry`]: the [`UpstreamHandle`]s feeding a lattice and the workers servicing
 //!   them, each through its own [`UpstreamQueue`].
 
+mod claim;
 #[cfg(not(verus_keep_ghost))]
 pub mod edge;
 mod edge_flag;
@@ -29,8 +30,10 @@ mod registry_workers;
 #[cfg(test)]
 #[path = "../../tests/unit/flow_control/testing.rs"]
 pub(crate) mod testing;
+mod upstream_handoff;
 #[cfg(not(verus_keep_ghost))]
 pub mod upstream_queue;
+mod upstream_schedule;
 #[cfg(not(verus_keep_ghost))]
 pub mod vertex;
 #[path = "vertex/operations.rs"]
