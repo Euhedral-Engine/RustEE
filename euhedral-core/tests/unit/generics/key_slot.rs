@@ -419,3 +419,24 @@ fn a_second_key_is_dropped_not_leaked_in_a_release_build() {
     drop(slot);
     assert_eq!(drops.load(SeqCst), 2);
 }
+
+#[test]
+#[cfg(debug_assertions)]
+fn a_displaced_key_is_dropped_and_the_incoming_key_stays_home() {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    let first = Arc::new(AtomicUsize::new(0));
+    let incoming = Arc::new(AtomicUsize::new(0));
+    let slot = KeySlot::with_key(Key::boxed(&first));
+
+    let result = catch_unwind(AssertUnwindSafe(|| slot.home(Key::boxed(&incoming))));
+    assert!(result.is_err());
+    assert_eq!(first.load(SeqCst), 1);
+    assert_eq!(incoming.load(SeqCst), 0);
+    let key = slot.take().expect("the incoming key stays home");
+    assert!(Arc::ptr_eq(&key.drops, &incoming));
+    drop(key);
+    drop(slot);
+    assert_eq!(first.load(SeqCst), 1);
+    assert_eq!(incoming.load(SeqCst), 1);
+}

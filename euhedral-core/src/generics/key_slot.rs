@@ -77,15 +77,15 @@ impl<K: Frame> KeySlot<K> {
     /// leaked.)
     pub fn home(&self, key: TypedFrame<K>) {
         let previous = self.home.swap(key.into_raw(), Ordering::AcqRel);
-        debug_assert!(
-            previous.is_null(),
-            "a key was homed while the slot already held one"
-        );
         if !previous.is_null() {
             // SAFETY: a non-null pointer in the slot is a `TypedFrame::into_raw` from `with_key`, `home` or
             // `home_replacement`, and the swap took it out, so this call alone owns the allocation now.
             drop(unsafe { TypedFrame::<K>::from_raw(previous) });
         }
+        debug_assert!(
+            previous.is_null(),
+            "a key was homed while the slot already held one"
+        );
     }
 
     /// Homes the replacement of a key that was dropped without having run, only if the slot is empty (one
