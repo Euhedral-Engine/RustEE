@@ -753,6 +753,7 @@ pub(super) fn select_for_service<H>(
                 None => final(shuffle)@ == old(shuffle)@ && final(queue).budget() == old(queue).budget(),
                 Some(entry) => if old(shuffle)@.len() == window {
                     &&& final(shuffle)@ =~= seq![entry]
+                    &&& published@.to_multiset() =~= old(shuffle)@.to_multiset()
                     &&& final(queue).budget() + 2 * old(shuffle)@.len() == old(queue).budget()
                 } else {
                     &&& final(shuffle)@ == old(shuffle)@.push(entry)
@@ -839,6 +840,71 @@ pub(super) ghost struct ServiceReturn<H> {
 }
 
 
+#[verifier::reject_recursive_types(H)]
+#[allow(dead_code, reason = "erased service-cycle trace")]
+pub(super) ghost struct CycleRecord<H> {
+    pub(super) before: ServiceCustody<H>,
+    pub(super) after: ServiceCustody<H>,
+    pub(super) selected: Option<Dequeued<H>>,
+    pub(super) branch: Selection<H>,
+    pub(super) returned: Option<ServiceReturn<H>>,
+    pub(super) published: Seq<Dequeued<H>>,
+}
+
+impl<H> CycleRecord<H> {
+    pub(super) open spec fn authenticated(
+        &self, receipts: Seq<MpOfferReceipt<QueueEntry<H>, TaggedSlot<QueueEntry<H>>>>,
+    ) -> bool {
+        &&& receipts.len() == self.published.len()
+        &&& forall|i: int| 0 <= i < self.published.len() ==>
+            #[trigger] self.after.handles.session().published_offer(&receipts[i], self.published[i].payload())
+    }
+
+
+    pub(super) open spec fn valid(&self, pulling: bool) -> bool {
+        &&& !pulling && self.before.pending.is_some() ==> self.selected == self.before.pending
+        &&& self.after.handles.session() == self.before.handles.session()
+        &&& self.after.handles.budget() + 2 * self.published.len() == self.before.handles.budget()
+        &&& if let Some(record) = self.returned {
+            &&& self.branch == Selection::Acquired(record.acquired)
+            &&& self.selected == Some(record.acquired.entry())
+            &&& record.entry.payload().handle == record.acquired.entry().payload().handle
+            &&& record.entry.observation() == record.acquired.entry().observation()
+            &&& record.claim == record.acquired.claim()
+            &&& record.prior.pending == if pulling { self.before.pending } else { None }
+            &&& record.prior.pending_stopped == self.before.pending_stopped
+            &&& record.prior.shuffle@ == self.before.shuffle@
+            &&& record.prior.shuffle_window == self.before.shuffle_window
+            &&& record.prior.handles.budget() == self.before.handles.budget()
+            &&& self.after.returned(&record.prior, record.entry, record.observation.hold,
+                record.observation.stopped, self.published)
+        } else {
+            &&& self.after.pending == if pulling { self.before.pending } else { None }
+            &&& match self.branch {
+                Selection::Empty => self.selected.is_none() && self.published.len() == 0
+                    && self.after.shuffle@ == self.before.shuffle@,
+                Selection::Flushed => self.selected.is_none() && self.after.shuffle@.len() == 0
+                    && self.published.to_multiset() =~= self.before.shuffle@.to_multiset(),
+                Selection::Retired(entry) => self.selected == Some(entry)
+                    && self.published.len() == 0 && self.after.shuffle@ == self.before.shuffle@,
+                Selection::Contended => {
+                    let entry = self.selected.unwrap();
+                    &&& self.selected.is_some()
+                    &&& if self.before.shuffle@.len() == self.before.shuffle_window {
+                        &&& self.after.shuffle@ =~= seq![entry]
+                        &&& self.published.to_multiset() =~= self.before.shuffle@.to_multiset()
+                    } else {
+                        &&& self.after.shuffle@ == self.before.shuffle@.push(entry)
+                        &&& self.published.len() == 0
+                    }
+                },
+                Selection::Acquired(_) => false,
+            }
+        }
+    }
+}
+
+
 impl<H> ServiceCustody<H> {
     pub(super) open spec fn ready(&self) -> bool {
         &&& self.handles.linked()
@@ -850,7 +916,7 @@ impl<H> ServiceCustody<H> {
     }
 
     pub(super) open spec fn returned(
-        &self, prior: &Self, entry: Dequeued<H>, hold: bool, stopped: bool,
+        &self, prior: &Self, entry: Dequeued<H>, hold: bool, stopped: bool, published: Seq<Dequeued<H>>,
     ) -> bool {
         let keep = !stopped && prior.pending_stopped && prior.pending.is_some();
         let requeue = if !hold || keep { Some(entry) } else { prior.pending };
@@ -860,6 +926,7 @@ impl<H> ServiceCustody<H> {
             None => self.shuffle@ == prior.shuffle@ && self.handles.budget() == prior.handles.budget(),
             Some(item) => if prior.shuffle@.len() == prior.shuffle_window {
                 &&& self.shuffle@ =~= seq![item]
+                &&& published.to_multiset() =~= prior.shuffle@.to_multiset()
                 &&& self.handles.budget() + 2 * prior.shuffle@.len() == prior.handles.budget()
             } else {
                 &&& self.shuffle@ == prior.shuffle@.push(item)
@@ -871,7 +938,10 @@ impl<H> ServiceCustody<H> {
 }
 
 pub(super) trait ServiceHooks<H> {
-    fn complete(&self, handle: &H) -> bool;
+    spec fn completed_observation(&self, handle: &H, observed: bool) -> bool;
+
+    fn complete(&self, handle: &H) -> (complete: bool)
+        ensures self.completed_observation(handle, complete);
 
     fn acquire(&self, handle: &H) -> Option<Claim>;
 
@@ -927,6 +997,7 @@ impl<H> ServiceCustody<H> {
                 + if out is Served { 1int } else { 0int },
             published@.len() as int + final(self).shuffle@.len() as int <= old(self).shuffle@.len() as int
                 + (*final(attempts) as int - *old(attempts) as int),
+            !pulling && old(self).pending.is_some() ==> chosen@ == old(self).pending,
             returned@.is_some() <==> out is Served,
             receipts@.len() == published@.len(),
             final(self).handles.budget() + 2 * published@.len() == old(self).handles.budget(),
@@ -976,10 +1047,12 @@ impl<H> ServiceCustody<H> {
                 &&& final(hooks).discharged(&record.entry.payload().handle, record.claim)
                 &&& record.entry.from_session(&final(self).handles.session())
                 &&& record.prior.shuffle@ == old(self).shuffle@
+                &&& record.prior.shuffle_window == old(self).shuffle_window
+                &&& record.prior.handles.budget() == old(self).handles.budget()
                 &&& record.prior.pending == if pulling { old(self).pending } else { None }
                 &&& record.prior.pending_stopped == old(self).pending_stopped
                 &&& final(self).returned(
-                    &record.prior, record.entry, record.observation.hold, record.observation.stopped,
+                    &record.prior, record.entry, record.observation.hold, record.observation.stopped, published@,
                 )
             },
         opens_invariants any
@@ -1081,7 +1154,7 @@ impl<H> ServiceCustody<H> {
                     let ghost result = returned.unwrap();
                     assert(self.nonproductive_count as int <= old(self).nonproductive_count as int + 1);
                     assert(self.handles.budget() as int + 2 * published.len() as int == result.prior.handles.budget() as int);
-                    assert(self.returned(&result.prior, result.entry, observation.hold, observation.stopped));
+                    assert(self.returned(&result.prior, result.entry, observation.hold, observation.stopped, published));
                     assert(published.len() as int + self.shuffle@.len() as int <= old(self).shuffle@.len() as int + 1);
                 }
                 ServiceCycle::Served {
@@ -1109,7 +1182,7 @@ impl<H> ServiceCustody<H> {
                 #[trigger] final(self).handles.session().published_offer(&receipts@[i], published@[i].payload()),
             final(self).handles.session() == old(self).handles.session(),
             final(self).shuffle_window == old(self).shuffle_window,
-            final(self).returned(old(self), acquired.entry(), hold, stopped),
+            final(self).returned(old(self), acquired.entry(), hold, stopped, published@),
             final(self).nonproductive_count == old(self).nonproductive_count,
             release.ensures((&acquired.entry(), acquired.claim()), ()) ,
         opens_invariants any
@@ -1145,6 +1218,10 @@ impl<H> ServiceCustody<H> {
     }
     #[inline]
     #[verus_spec(out =>
+        with -> prelude: Ghost<Option<MpOfferReceipt<QueueEntry<H>, TaggedSlot<QueueEntry<H>>>>>,
+            completion: Ghost<Option<bool>>,
+            origin: Ghost<ServiceCustody<H>>, trace: Ghost<Seq<CycleRecord<H>>>,
+            offers: Ghost<Seq<Seq<MpOfferReceipt<QueueEntry<H>, TaggedSlot<QueueEntry<H>>>>>>
         requires
             old(self).ready(),
             demand > 0, bucket > 0, handle_count > 0,
@@ -1155,6 +1232,30 @@ impl<H> ServiceCustody<H> {
             forall|hash: u64| #[trigger] mix.requires((hash,)),
         ensures
             final(self).ready(),
+            origin@.handles.session() == old(self).handles.session(),
+            origin@.shuffle@ == old(self).shuffle@,
+            origin@.pending_stopped == old(self).pending_stopped,
+            if pulling && !old(self).pending_stopped {
+                &&& origin@.pending.is_none()
+                &&& completion@.is_some() == old(self).pending.is_some()
+                &&& completion@ matches Some(observed) ==> old(self).pending matches Some(entry)
+                    && old(hooks).completed_observation(&entry.payload().handle, observed)
+                &&& prelude@.is_some() <==> completion@ == Some(false)
+            } else {
+                &&& origin@.pending == old(self).pending
+                &&& prelude@.is_none()
+                &&& completion@.is_none()
+            },
+            prelude@ matches Some(receipt) ==> old(self).pending matches Some(entry)
+                && origin@.handles.session().published_offer(&receipt, entry.payload()),
+            origin@.handles.budget() + if prelude@.is_some() { 2nat } else { 0nat } == old(self).handles.budget(),
+            trace@.len() == 0 ==> *final(self) == origin@,
+            trace@.len() > 0 ==> trace@[0].before == origin@ && trace@.last().after == *final(self),
+            offers@.len() == trace@.len(),
+            forall|i: int| 0 <= i < trace@.len() ==>
+                #[trigger] trace@[i].valid(pulling) && trace@[i].authenticated(offers@[i]),
+            forall|i: int| 0 < i < trace@.len() ==> (#[trigger] trace@[i]).before == trace@[i - 1].after,
+
             final(self).handles.session() == old(self).handles.session(),
             final(self).handles.budget() >= 2 * final(self).shuffle@.len(),
             out.0 <= demand,
@@ -1175,20 +1276,30 @@ impl<H> ServiceCustody<H> {
         pulling: bool,
         mix: impl Fn(u64) -> u64 + Copy,
     ) -> (u64, u64, u64) {
+        proof_decl! {
+            let ghost mut routed = None;
+            let ghost mut completion_observed = None;
+            let ghost mut trace = Seq::<CycleRecord<H>>::empty();
+            let ghost mut offers = Seq::<Seq<MpOfferReceipt<QueueEntry<H>, TaggedSlot<QueueEntry<H>>>>>::empty();
+        }
         if pulling && !self.pending_stopped {
             if let Some(entry) = self.pending.take() {
-                if hooks.complete(entry.handle()) {
+                let complete = hooks.complete(entry.handle());
+                proof_decl! { completion_observed = Some(complete); }
+                if complete {
                     if !entry.productive() {
                         self.nonproductive_count = self.nonproductive_count.saturating_sub(1);
                     }
                 } else {
-                    proof_with! { => Tracked(_receipt) }
+                    proof_with! { => Tracked(receipt) }
                     let () = self.handles.offer(entry);
+                    proof_decl! { routed = Some(receipt); }
                 }
             }
         }
 
         proof_decl! {
+            let ghost origin = *self;
             let ghost cap = handle_count as int + 1;
             let ghost max_attempts = (demand as int + 1) * cap;
         }
@@ -1200,6 +1311,30 @@ impl<H> ServiceCustody<H> {
         #[cfg_attr(verus_keep_ghost, verus_spec(
             invariant
                 self.ready(),
+                origin.handles.session() == old(self).handles.session(),
+                origin.shuffle@ == old(self).shuffle@,
+            origin.pending_stopped == old(self).pending_stopped,
+            if pulling && !old(self).pending_stopped {
+                &&& origin.pending.is_none()
+                &&& completion_observed.is_some() == old(self).pending.is_some()
+                &&& completion_observed matches Some(observed) ==> old(self).pending matches Some(entry)
+                    && old(hooks).completed_observation(&entry.payload().handle, observed)
+                &&& routed.is_some() <==> completion_observed == Some(false)
+            } else {
+                &&& origin.pending == old(self).pending
+                &&& routed.is_none()
+                &&& completion_observed.is_none()
+            },
+            routed matches Some(receipt) ==> old(self).pending matches Some(entry)
+                && origin.handles.session().published_offer(&receipt, entry.payload()),
+            origin.handles.budget() + if routed.is_some() { 2nat } else { 0nat } == old(self).handles.budget(),
+            trace.len() == 0 ==> *self == origin,
+            trace.len() > 0 ==> trace[0].before == origin && trace.last().after == *self,
+            offers.len() == trace.len(),
+            forall|i: int| 0 <= i < trace.len() ==>
+                #[trigger] trace[i].valid(pulling) && trace[i].authenticated(offers[i]),
+            forall|i: int| 0 < i < trace.len() ==> (#[trigger] trace[i]).before == trace[i - 1].after,
+
                 bucket > 0, cap > 0,
                 cap == handle_count as int + 1,
                 max_attempts == (demand as int + 1) * cap,
@@ -1222,13 +1357,14 @@ impl<H> ServiceCustody<H> {
         ))]
         while cycles < handle_count && remaining > 0 {
             proof_decl! {
+                let ghost before = *self;
                 let ghost used = demand as int - remaining as int;
                 assert(used * cap + (cycles as int) < (demand as int + 1) * cap) by (nonlinear_arith)
                     requires used < demand as int, (cycles as int) < cap, 0 < cap;
                 assert((attempts as int) < max_attempts);
                 assert(self.handles.budget() >= 4 * self.shuffle_window);
             }
-            proof_with! { => (Ghost(_returned), Ghost(_selected), Ghost(_branch), Ghost(_published), Ghost(_receipts)) }
+            proof_with! { => (Ghost(returned), Ghost(selected), Ghost(branch), Ghost(published), Ghost(receipts)) }
             let outcome = self.service_cycle(
                 hooks,
                 &mut attempts,
@@ -1238,6 +1374,15 @@ impl<H> ServiceCustody<H> {
                 pulling,
                 mix,
             );
+            proof_decl! {
+                let ghost step = CycleRecord {
+                    before, after: *self, selected, branch, returned, published,
+                };
+                assert(step.valid(pulling));
+                assert(step.authenticated(receipts));
+                trace = trace.push(step);
+                offers = offers.push(receipts);
+            }
             match outcome {
                 ServiceCycle::Retry => {}
                 ServiceCycle::Miss => cycles += 1,
@@ -1264,6 +1409,7 @@ impl<H> ServiceCustody<H> {
                     max_attempts == (demand as int + 1) * cap;
             assert(attempts as int <= max_attempts);
         }
+        proof_with! { |= (Ghost(routed), Ghost(completion_observed), Ghost(origin), Ghost(trace), Ghost(offers)) }
         (total, attempts, failed)
     }
 
