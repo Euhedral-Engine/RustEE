@@ -86,7 +86,6 @@ GENERIC_MODULES = {
 INGEST_PROOFS = {
     "src/ingest/verus/array.rs": "ingest_array",
     "src/ingest/verus/dead_letter.rs": "ingest_dead_letter",
-    "src/ingest/verus/delivery.rs": "ingest_delivery",
     "src/ingest/verus/queue.rs": "ingest_queue",
     "src/ingest/verus/single_use.rs": "ingest_single_use",
     "src/ingest/pipeline_runner/verus/chain.rs": "pipeline_chain",

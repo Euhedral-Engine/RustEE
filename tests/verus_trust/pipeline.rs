@@ -117,7 +117,7 @@ pub(super) fn problems(sources: &[Source]) -> Vec<String> {
     if !sources.iter().any(|s| {
         s.path == admission
             && sha256(s.text.as_bytes())
-                == "7639c81f3f378a96f9908c397e0e333d1431191b87e124e47192602ddb80b5e1"
+                == "ced07d786fda865694e079a38e9809879028352242d5c338c14a7f70fa05d50d"
     }) {
         issues.push(format!(
             "{admission}: cancellation differs from its reviewed dispatch"
@@ -252,8 +252,14 @@ fn pipeline_dispatch_preserves_ownership_and_close_order() {
         (
             "pipeline_runner/admission",
             "kill(switch, true, Ordering::SeqCst);",
-            "kill(other, false, Ordering::SeqCst);",
+            "kill(other, true, Ordering::SeqCst);",
         ),
+        (
+            "pipeline_runner/admission",
+            "kill(switch, true, Ordering::SeqCst);",
+            "kill(switch, false, Ordering::SeqCst);",
+        ),
+        ("pipeline_runner/admission", "out.2@ == entry,", ""),
         (
             "pipeline_runner/admission",
             "use euhedral_weak_memory::atomic_weak::std_bool::AtomicBool;",
@@ -289,6 +295,7 @@ fn pipeline_dispatch_preserves_ownership_and_close_order() {
         let path = format!("euhedral-core/src/ingest/{module}.rs");
         let index = sources.iter().position(|s| s.path == path).unwrap();
         let original = sources[index].text.clone();
+        assert!(original.contains(before), "{path}: {before}");
         sources[index].text = original.replacen(before, after, 1);
         assert!(!problems(&sources).is_empty(), "{module}: {before}");
         sources[index].text = original;

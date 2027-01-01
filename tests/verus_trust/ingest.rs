@@ -135,27 +135,23 @@ const BINDINGS: &[(&str, &str)] = &[
     ),
     (
         "src/ingest/verus/array.rs",
-        "e6dd9c0b3f488a4afb112eff508813ad62b126964ba234bff5b45fb2cfe5af95",
+        "55004a6e39f21c995589774eacbfd6f8f02745d8a99051e63bc4dba371ff8828",
     ),
     (
         "src/ingest/verus/dead_letter.rs",
-        "2c828c533ebf829bcfd819c9ec4d1eebefde7ec2516968a487f962f542c884b4",
-    ),
-    (
-        "src/ingest/verus/delivery.rs",
-        "83685884406458206f09a32da8cef3c61f9d85e6aaaf7047863a8af33480892f",
+        "3377f99467272bab485dc683cf5850f1a7d9505235e400b94605c96385ab9030",
     ),
     (
         "src/ingest/verus/queue.rs",
-        "1d0091d21197cc2730f0953b03521abadb1759a9bd2f55bc62e88feaeff53c32",
+        "cdc8a448f42df51b90ae4a0220bbb3b3c14a41ff7763c495c6667a0eda59788b",
     ),
     (
         "src/ingest/verus/single_use.rs",
-        "b37f364ad6e9498b1bd464e6a02260c96ac77e3af4e00dfc0927cb935d9eff91",
+        "495947831dfd70ea4c4d2d16e827c67b964c5699dde970882751c447679a2eab",
     ),
     (
         "src/ingest/pipeline_runner/verus/chain.rs",
-        "ae6d82763b94979294d1fc79e2d248e424a794f3ea0979021d49851aa4132b9f",
+        "a658d9ba5dd51479229ab04d64dcab1529ddfc60fbd5a1f219ea47b34d3de46d",
     ),
     (
         "tests/unit/ingest/pipeline_runner/submission.rs",
@@ -337,6 +333,11 @@ fn ingest_clients_keep_their_dispatch_arguments_and_receipts() {
     let (_, _, mut sources) = super::read_workspace();
     let initial = problems(&sources);
     assert!(initial.is_empty(), "{initial:?}");
+    let array = "src/ingest/verus/array.rs";
+    let letter = "src/ingest/verus/dead_letter.rs";
+    let queue = "src/ingest/verus/queue.rs";
+    let single = "src/ingest/verus/single_use.rs";
+    let chain = "src/ingest/pipeline_runner/verus/chain.rs";
     for (file, before, after) in [
         (
             "src/ingest/mod.rs",
@@ -368,56 +369,52 @@ fn ingest_clients_keep_their_dispatch_arguments_and_receipts() {
             "fn kill(&self)",
             "#[cfg(test)] fn kill(&self)",
         ),
+        (array, "Destination::Partition(0)", "Destination::Random"),
         (
-            "src/ingest/verus/array.rs",
-            "Destination::Partition(0)",
-            "Destination::Random",
-        ),
-        (
-            "src/ingest/verus/dead_letter.rs",
-            "assert(after.is_none());",
-            "",
-        ),
-        (
-            "src/ingest/verus/delivery.rs",
-            "call_ensures(dispatch_owner,",
-            "call_ensures(discard,",
-        ),
-        (
-            "src/ingest/verus/queue.rs",
-            "r.item() == Some(frame)",
+            array,
+            "publications[i - 1].slot_position() < publications[i].slot_position()",
             "true",
         ),
+        (array, "mut_ref_future(prior.2)", "mut_ref_current(prior.2)"),
         (
-            "src/ingest/verus/queue.rs",
-            "Tracked(*credits)",
-            "Tracked(other)",
+            letter,
+            "call_ensures(sample_liveness,",
+            "call_ensures(other,",
         ),
+        (letter, "mut_ref_future(*letter).is_none()", "true"),
+        (queue, "r.item() == Some(frame)", "true"),
+        (queue, "call_ensures(consume, (f,), ())", "true"),
+        (queue, "batch.stopped matches Some(f)", "false"),
+        (queue, "Tracked(*credits)", "Tracked(other)"),
         (
-            "src/ingest/verus/single_use.rs",
-            "fire.ensures((), ())",
-            "true",
+            queue,
+            "session.dequeued_matches_offer(",
+            "session.alternate(",
         ),
+        (queue, "removed.id() == count.id()", "true"),
+        (single, "order::acquired(", "order::alternate("),
+        (single, "push.ensures((receiver, frame), ())", "true"),
+        (single, "fire.ensures((), ())", "true"),
         (
             "src/ingest/single_use/slot.rs",
             "callbacks.2.ensures((), ())",
             "true",
         ),
+        (chain, "Ordering::SeqCst", "Ordering::Release"),
+        (chain, "Ordering::Acquire", "Ordering::Relaxed"),
         (
-            "src/ingest/pipeline_runner/verus/chain.rs",
-            "Ordering::SeqCst",
-            "Ordering::Release",
+            chain,
+            "call_ensures(step_transfer::dispatch,",
+            "call_ensures(other::dispatch,",
         ),
         (
-            "src/ingest/pipeline_runner/verus/chain.rs",
-            "Ordering::Acquire",
-            "Ordering::Relaxed",
+            chain,
+            "call_ensures(Reader::_VERUS_VERIFIED_poll_partition,",
+            "call_ensures(other::poll,",
         ),
-        (
-            "src/ingest/pipeline_runner/verus/chain.rs",
-            "Slot::_VERUS_VERIFIED_take",
-            "other::take",
-        ),
+        (chain, "Slot::_VERUS_VERIFIED_take", "other::take"),
+        (chain, "finished.1.2@ == entry@", "true"),
+        (chain, "finished.1.2@ == receipt.0@", "true"),
         (
             "tests/unit/ingest/pipeline_runner/submission.rs",
             "reporter.same_result(",

@@ -2,7 +2,7 @@
 
 use super::rules::{
     method_sha, required_effects, unconditional_item_start, unconditional_private_module,
-    unique_item_body, unique_item_start,
+    unique_item_body,
 };
 use super::tokens::{Token, tokens};
 use super::workspace::Source;
@@ -16,19 +16,21 @@ pub(super) fn allows_offer_prophecy(path: &str, body: &[Token], start: usize) ->
     if path != OFFER {
         return false;
     }
-    let prefix = tokens(
-        "verus! {
-        type Receipt<T> = (Ghost<usize>, Tracked<Option<Published<T>>>, Tracked<Settlement>);",
-    );
+    let head = tokens("verus! {");
+    let Some(root) = unconditional_item_start(body, &head) else {
+        return false;
+    };
+    let Some(items) = unique_item_body(body, "verus! {") else {
+        return false;
+    };
     let declaration = tokens(
         "#[verifier::prophetic]
         pub(super) open spec fn offered<T: CompactPointer>(
             before_offer: impl FnOnce(), count: &ClosableCount, writer: &Writer<T>,
-            destination: Destination, frame: T, result: Result<(), T>,
+            destination: Destination, frame: T, result: Result<(), T>, attempt: Attempt<T>,
         ) -> bool {",
     );
-    unconditional_item_start(body, &prefix).is_some_and(|at| start == at + prefix.len())
-        && unique_item_start(body, &declaration) == Some(start)
+    unconditional_item_start(items, &declaration).is_some_and(|at| start == root + head.len() + at)
 }
 
 type Dispatch = (&'static str, &'static [(&'static str, &'static str)]);
@@ -269,7 +271,6 @@ pub(super) fn problems(sources: &[Source]) -> Vec<String> {
     }
     for declaration in [
         "use crate::frames::FrameBox;",
-        "use crate::generics::{AbstractExecutor, DownstreamSlot, FastReceiverKind, FrameSink, LatticeReceiver, LatticeSource,};",
         "use signal::DrainSignal;",
         "use transfer::{Destination, deliver, finish_if_empty, publish_counted};",
         "type FrameProducer = transfer::Writer<FrameBox>;",
@@ -281,7 +282,7 @@ pub(super) fn problems(sources: &[Source]) -> Vec<String> {
     }
     let fields = unique_item_body(&body, "pub(crate) struct QueueSource {").unwrap_or_default();
     let chain = tokens("published_after_close: DrainSignal<true>,");
-    if unique_item_start(fields, &chain).is_none() {
+    if super::rules::unique_item_start(fields, &chain).is_none() {
         issues.push(format!("{QUEUE}: missing chained publication signal"));
     }
     for (head, methods) in DISPATCH {
@@ -315,8 +316,7 @@ fn queue_adapters_keep_the_checked_arguments_and_cleanup() {
             "published_after_close: DrainSignal,",
         ),
         ("mod transfer;", "#[cfg(test)] mod transfer;"),
-        ("use crate::generics::{", "use crate::alternate::{"),
-        ("|frame| executor.run(frame)", "|frame| drop(frame)"),
+        ("use crate::frames::FrameBox;", "use other::FrameBox;"),
         ("transfer::Writer<FrameBox>", "OtherWriter"),
         ("Destination::Seed(seed)", "Destination::Random"),
         ("partition >= self.partitions()", "false"),
@@ -413,6 +413,8 @@ fn only_the_counted_offer_witness_can_observe_future_budgets() {
     assert!(rejected(QUEUE, &text));
     for (before, after) in [
         ("spec fn offered", "spec fn alternate"),
+        ("attempt: Attempt<T>", "attempt: Ghost<T>"),
+        ("verus! {", "#[cfg(test)] verus! {"),
         ("before_offer: impl FnOnce()", "before_offer: impl Fn()"),
         (
             "#[verifier::prophetic]",
