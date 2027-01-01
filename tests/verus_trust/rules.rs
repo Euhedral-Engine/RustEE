@@ -1424,6 +1424,7 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
             &[
                 ("success", "Ok(())"),
                 ("dispatch_owner", "dispatch(owner)"),
+                ("on_error", "if let Err(error) = result { handle(error); }"),
                 (
                     "dispatch_with_discarded_error",
                     "let _ = error; dispatch_owner(frame, recycle)",
