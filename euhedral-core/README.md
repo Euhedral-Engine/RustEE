@@ -17,7 +17,7 @@ their **lifecycle events**: a frame's `do_finally` can hand the next frame to a 
 | Module | Main types |
 |---|---|
 | [`frames`](src/frames/mod.rs) | `Frame`, `FrameHeader`, `FrameError`; stock frames: `RunnableFrame`, `OnceFrame` (calls an `FnOnce(bool)` at most once: `true` when it ran, `false` when canceled via `cancel` or skipped by an executor because it was killed; nothing on any other end without running), `CallbackFrame`, `ArrayFrame`, `CollectionFrame`, `DummyFrame`, `BenchmarkFrame`; stepped frames: `StepFrame`, `Stepper`, `NextStep`; typed pipelines: `PipelineFrame`, `PipelineBuilder`, `Outcome`, `Status`. |
-| [`generics`](src/generics/mod.rs) | `LatticeSource`, `LatticeReceiver`, `LatticeTerminal`, `LatticeInterceptor`, `FrameSink` and `FramePusher` connect producers and consumers. `SourceCell` and `SourceGuard` coordinate access. `DownstreamSlot` holds a receiver. `DrainCount` and `RetireOutcome` support graceful drain. `KeySlot` holds a reusable key. `KeyPacing` spaces out empty polls and reports invalid windows through `KeyPacingError`. `CloneableObject` and `AbstractExecutor` support cloning and execution. |
+| [`generics`](src/generics/mod.rs) | `LatticeSource`, `LatticeReceiver`, `LatticeTerminal` and `LatticeInterceptor` connect producers and consumers. `FramePusher<T>` accepts every frame of type `T` passed to it. `FrameSink` can refuse a frame. `SourceCell` and `SourceGuard` coordinate access. `DownstreamSlot` holds a receiver. `DrainCount` and `RetireOutcome` support graceful drain. `KeySlot` holds a reusable key. `KeyPacing` spaces out empty polls and reports invalid windows through `KeyPacingError`. `CloneableObject` and `AbstractExecutor` support cloning and execution. |
 | [`ingest`](src/ingest/mod.rs) | Ready-made `LatticeSource`s behind the `IngestSink` trait: `QueueIngestSink` (`DEFAULT_CHUNK`), `ArrayIngestSink`, `PipelineRunner` (with `PipelineControl`, `AdmissionClosed`, and `PartitionAdmissionError`); `SingleUseSource`; and `DeadLetterHandle` (with `DeadLetterReason`, `give_up`). |
 | [`control_plane`](src/control_plane/mod.rs) | `ControlPlaneLattice` (with `LatticeError`, `UtilizationSource`), `ControlPlaneShard`, `ControlPlaneFragment`, `ControlPlaneCache`, `CacheDirectory`, `PlacementPicker`, `Countdown`, `DecisionTree`, `BodyCost`, `BodyCostView`, `ExecutionPath`, `participation`, and `locality_allows`. |
 | [`config`](src/config/mod.rs) | `LatticeConfig`, `FragmentConfig`, `CacheConfig`, `IdlePolicy` with `DeepIdlePolicy`, `FixedTiming`, and `IdleTimingFunction` (`TimingProvider`, `TimingModel`), `CloneConfig`, `CloneLivenessRegistry`. |
@@ -33,18 +33,17 @@ their **lifecycle events**: a frame's `do_finally` can hand the next frame to a 
 A frame implements [`Frame`](src/frames/mod.rs): a `FrameHeader` and usually `execute`. A frame is
 owned by whoever holds its `Box`, so it needs no locking and is never touched by two threads at once.
 
-An executor that receives a frame:
-
-1. skips a frame that is not alive (its **kill switch** is set) and calls `do_finally`;
-2. otherwise calls `execute`, then `do_finally` when it returns `Ok` or `FrameError::Cancelled`,
-   and `do_finally_with_error` for any other error or a panic.
+The default `AbstractExecutor` methods skip execution and call `do_finally` when
+a frame's kill switch is set. For a live frame, they call `execute`, then
+`do_finally` on success or `FrameError::Cancelled`. Other errors and caught
+execution panics go to `do_finally_with_error`. An override supplies its own behavior.
 
 The finalizer takes the frame by value and decides where it goes next. By default it calls `recycle`, which returns a pooled frame to its
 `FrameManager` and drops any other frame. A finalizer that hands a follow-up frame to a source is
 how frames chain into a graph.
 
-The ingest sinks are `LatticeSource`s, so any executor can be attached to one without a lattice.
-This runs a batch on the calling thread:
+An executor can attach to an ingest source without a lattice.
+This example runs a batch on the calling thread.
 
 ```rust
 use euhedral_core::frames::{Frame, FrameBox, FrameError, FrameHeader, TypedFrame};

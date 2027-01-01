@@ -1,5 +1,4 @@
-//! The interfaces frames flow through: lattice sources, receivers and interceptors, and the
-//! simpler hand-off points frames use themselves.
+//! Lattice interfaces, frame acceptance, cloning and execution.
 
 use crate::frames::runnable::invoke;
 use crate::frames::{discard, dispatch_owner, on_error};

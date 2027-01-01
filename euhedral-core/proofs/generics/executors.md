@@ -1,4 +1,9 @@
-# Executor guarantees
+# Default executor proofs
+
+Verus checks the operations used by the default `AbstractExecutor::run`
+and `run_batch`. It does not verify an implementer's `execute` body,
+custom hooks or overrides of those defaults. The checks assume the
+supplied callbacks meet their contracts on normal return.
 
 ## Ownership and routing
 
@@ -32,6 +37,8 @@ and selects continuation exactly for an unwind. The completion and
 finalizer helpers pass caught payloads to their reporters through the
 [same error handoff](../../src/frames/base/ownership.rs) as a refused offer.
 
+## Native boundary
+
 A diagnostic borrows its inputs. If formatting or the logger unwinds,
 the adapter discards that panic without logging it. The error finalizer
 still receives the original error. If disposing of a panic payload
@@ -39,8 +46,6 @@ unwinds, the adapter forgets the secondary payload to avoid another
 unwind. The [executor tests](../../tests/executor_logging.rs) check
 error identity, finalization counts and progress through the remaining
 batch after a diagnostic panic.
-
-## Native boundary
 
 The [adapter](../../src/generics/executor.rs) supplies liveness and
 cancellation tests, timing, frame hooks, and the actual calls to
@@ -53,7 +58,8 @@ require normal return. No progress or unwind safety claim applies to
 arbitrary hook implementations.
 
 For attachment, [shared forwarding](../../src/generics/base/defaults.rs)
-preserves the selected CPU, executor and pushed frame. The terminal
-requests `u64::MAX`. A direct handle is produced exactly when the
-supplied type test succeeds. CPU selection, type identity, erasure,
-reference counting and wiring are native.
+preserves the selected CPU, executor and pushed frame. The executor's
+terminal passes `u64::MAX` to `request` when given an upstream handle.
+How the source handles demand is outside the proof. A direct handle is
+produced exactly when the supplied type test succeeds. CPU selection,
+type identity, erasure, reference counting and wiring are native.

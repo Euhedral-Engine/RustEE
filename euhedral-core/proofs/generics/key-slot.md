@@ -1,5 +1,10 @@
 # Key ownership and pacing
 
+## Recommendation for polling
+
+Let the polling key be the sole writer of its pacing state. The proof
+does not establish which callers update that state.
+
 ## Ownership
 
 The [key home](../../src/generics/key_slot/home.rs) owns a pointer word.
@@ -46,8 +51,7 @@ current thread view to the checked operation. The `Backoff` receipt records
 the sampled step, optional increment and deadline write. A `Reset` records
 whether the current samples required both fields to be cleared.
 All accesses are Relaxed. Each observation describes a sample, with no
-freshness or simultaneous snapshot guarantee. The polling key should be
-the sole writer.
+freshness or simultaneous snapshot guarantee.
 
 Clock reads, conversion from durations to input nanoseconds, default
 bounds, and the decision to reset on a fresh event remain native. The

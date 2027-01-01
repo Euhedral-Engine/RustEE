@@ -29,7 +29,8 @@ pub trait CloneableObject: Send + Sync + 'static {
         defaults::ignore(())
     }
 
-    /// Before startup, touch and reset allocated state on the clone's CPU for local placement.
+    /// For local placement, override this to touch and reset state on the clone's CPU
+    /// before startup. The default does nothing.
     fn first_touch(&self) {
         defaults::ignore(())
     }
@@ -47,7 +48,7 @@ pub trait CloneableObject: Send + Sync + 'static {
         defaults::ignore(snapshot);
     }
 
-    /// Attaches `stream` as a source of frames for this clone.
+    /// Supplies an input stream. The default ignores it.
     fn input(self: Arc<Self>, stream: Arc<dyn LatticeSource>) {
         defaults::ignore(stream);
     }
@@ -70,10 +71,12 @@ pub trait CloneableObject: Send + Sync + 'static {
         defaults::ignore(drain);
     }
 
-    /// Clears trial-specific buffered work and controller state and returns the
-    /// number of buffered frames dropped. Reset single-consumer state on its owning
-    /// thread and acknowledge by the deadline. After close, drop all remaining
-    /// frames without waiting for that thread.
+    /// The default drops no frames and returns zero.
+    ///
+    /// Overrides must clear trial-specific buffered work and controller state and
+    /// return the exact number of buffered frames dropped. Reset single-consumer
+    /// state on its owning thread and acknowledge by the deadline. After close,
+    /// drop all remaining frames without waiting for that thread.
     fn reset(&self, deadline: Instant) -> u64 {
         defaults::reset(deadline)
     }

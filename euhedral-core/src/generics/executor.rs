@@ -11,7 +11,8 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 
 /// Executes frames and owns their finalization.
-/// Attaching an input requests unbounded demand and runs each pushed frame.
+/// The input receiver requests unbounded demand when given an upstream handle
+/// and passes each pushed frame to [`run`](Self::run).
 pub trait AbstractExecutor: Sized + Send + Sync + 'static {
     /// The CPU this executor runs on, if it is bound to one.
     fn cpu(&self) -> Option<usize>;
@@ -22,16 +23,16 @@ pub trait AbstractExecutor: Sized + Send + Sync + 'static {
     /// A new executor like this one, for `cpu`.
     fn hook_on_clone(&self, cpu: Option<usize>) -> Self;
 
-    /// A new executor on the first of `config`'s effective CPUs.
+    /// The default passes the first effective CPU to [`hook_on_clone`](Self::hook_on_clone).
     fn clone_for(&self, config: &CloneConfig) -> Self {
         defaults::forward(config.effective_cpus().first(), |cpu| {
             self.hook_on_clone(cpu)
         })
     }
 
-    /// Executes a live frame. Dead, successful and canceled frames finish normally.
-    /// Failures and unwinding panics go to the error finalizer even if logging
-    /// panics. An unwinding finalizer panic is reported without retrying the hook.
+    /// The default executes only live frames. Dead, successful and canceled frames
+    /// finish normally. Other errors and caught execution panics go to the error
+    /// finalizer even if logging panics. A panicking finalizer is never retried.
     ///
     /// Use [`time_execute`] around the body alone to record execution time.
     #[inline]
@@ -59,7 +60,7 @@ pub trait AbstractExecutor: Sized + Send + Sync + 'static {
         );
     }
 
-    /// Drains frames in order and keeps the vector's capacity. An unwinding panic
+    /// The default drains frames in order and keeps the vector's capacity. A caught panic
     /// in execution or finalization leaves the remaining frames ready to run.
     #[inline]
     #[allow(

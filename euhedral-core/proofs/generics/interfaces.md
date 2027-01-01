@@ -1,46 +1,55 @@
-# Interface guarantees
+# Interface recommendations and proof scope
 
-## Demand and delivery
+## Recommendations for pull implementations
 
-A pull delivers up to its demand directly to the consumer and reports the
-actual count. It takes ready frames only. It cannot wait for work, generate
-frames to satisfy demand, push, or bank unused demand. It stops before the
-first matching frame and leaves it in place. A partitioned source may
-continue with other partitions.
+Keep `pull` synchronous. Pass up to `demand` ready frames directly to the
+consumer and return the number delivered. Do not wait for work, generate
+frames to meet demand, push frames or bank unused demand.
 
-A request signals demand. A source may bank, throttle or discard it,
-including on reentry. Each source owns that choice.
+Check `stop` before handing over each frame. Leave a matching frame in
+place and stop that pull. A partitioned source may continue pulling from
+other partitions.
 
-These are contracts for implementations. The traits have no default pull
-or request body. The [terminal](executors.md) requests unbounded demand.
+## What implementations supply
 
-## Shared defaults
+`LatticeSource` has no default `pull` or `request`. The trait cannot enforce
+the stop check. RustEE's sources honor it. The [single-use source](../ingest/single-use.md)
+withholds the matching frame. The [queue](../ingest/queue.md) stops only
+the affected partition.
 
-The [default operations](../../src/generics/base/defaults.rs) share
-[ownership transfers](../../src/frames/base/ownership.rs) and
-[action invocation](../../src/frames/runnable/task.rs) with frames.
-The [interface proof clients](../../src/generics/verus/interfaces.rs)
-check the values passed to callbacks and returned to callers.
+A request signals demand for pushes. Each source may bank, throttle or
+discard demand, including on reentry.
 
-- Completion registration returns the supplied callback in `Err`. The
-  default receiver runs the submitted serialization action immediately.
-  Receivers coordinating source access must serialize actions outside
-  active pulls and requests. That coordination belongs to the override.
+`FramePusher<T>` accepts every frame of type `T` passed to it.
+`FrameSink::offer` allows refusal. The implementation must return the
+same frame untouched on refusal. Receivers that coordinate source access
+must provide their own serialization outside active pulls and requests.
+
+These proofs exclude third-party implementations of methods without a
+default and third-party overrides. They do not establish that a custom
+source honors `stop`, a sink returns the original frame or a receiver
+serializes actions.
+
+## Checked defaults and forwarding
+
+The [proof clients](../../src/generics/verus/interfaces.rs) check the
+[shared operations](../../src/generics/base/defaults.rs) on normal return,
+assuming the supplied callbacks meet their contracts.
+
+- Default completion registration returns the supplied callback in `Err`.
+  The default receiver runs the serialization action immediately.
   Neither endpoint advertises a direct handle by default.
-- Default interceptor attachment consumes the supplied handle without
-  invoking a hook. Lifecycle hooks that ignore input leave the receiver
-  outside the operation. The default clone reports started, ready and
-  drained, drops zero buffered frames on reset and exposes no optional
-  output, placement or registry. Placement forwarding passes the original
-  configuration to the clone hook and returns its result.
-- The blanket pusher passes the original value to the supplied function.
-  A sink supplies its own `offer` body. Given a sink that returns the
-  original frame untouched on refusal, the [settlement operation](../../src/frames/base/ownership.rs)
-  passes that frame to its refusal handler.
+- The default interceptor ignores attachment. Clone defaults report
+  started, ready and drained, return zero on reset and expose no optional
+  output, placement or registry. The forwarding operation passes the
+  original configuration to the clone hook and returns its result.
+- The blanket `FramePusher` implementation calls the supplied function
+  with the original frame.
+- Given a sink refusal containing the original frame, the
+  [settlement operation](../../src/frames/base/ownership.rs) passes
+  that frame to its refusal handler.
 
 ## Native boundary
 
-Rust owns the trait objects, reference counts, destructors and dynamic
-calls. Callback contracts apply on normal return. Arbitrary overrides,
-side effects inside callbacks, concurrent scheduling and the identity
-guarantee required of a sink are outside these proofs.
+Trait objects, reference counts, destructors, dynamic dispatch, callback
+side effects and concurrent scheduling remain outside these proofs.

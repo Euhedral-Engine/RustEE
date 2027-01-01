@@ -30,8 +30,11 @@ ordering handles exported by `euhedral_core::frame_ordering`.
 
 ## Generics
 
-- [Interfaces](generics/interfaces.md) cover default behavior and ownership transfer.
-- [Executors](generics/executors.md) cover dispatch, finalizer selection, batch order and recovery.
+- [Interfaces](generics/interfaces.md) separate recommended pull behavior
+  from checked defaults and ownership transfers. Third-party implementations
+  of required methods and overrides are outside the proofs.
+- [Default executor operations](generics/executors.md) cover dispatch,
+  finalizer selection, batch order and recovery under callback contracts.
 - [Source access](generics/source-cell.md) tracks the exclusive permit from claim to release.
 - [Receiver publication](generics/downstream-slot.md) connects a live observation or
   notifying completion to the installer's original view. For overlapping attachment

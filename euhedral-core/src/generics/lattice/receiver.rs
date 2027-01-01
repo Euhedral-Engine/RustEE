@@ -16,9 +16,10 @@ pub trait LatticeReceiver: LatticeTerminal {
 
     /// Runs an action immediately by default.
     ///
-    /// Receivers that coordinate source access must run actions exactly once, one
-    /// at a time in submission order, outside any pull or request. Run immediately
-    /// when idle. Otherwise hand off to the worker releasing the source without waiting.
+    /// If you coordinate source access, override this method to run actions exactly
+    /// once in submission order, one at a time outside any pull or request. Run
+    /// immediately when idle. Otherwise hand off to the worker releasing the source
+    /// without waiting.
     fn serialize(&self, action: Box<dyn FnOnce() + Send>) {
         defaults::invoke(action);
     }

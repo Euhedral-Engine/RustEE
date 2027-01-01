@@ -1,8 +1,7 @@
 use super::generic_defaults as defaults;
 
-/// A thread-safe destination that accepts every frame.
+/// Accepts every frame of type `T` passed to it.
 pub trait FramePusher<T>: Send + Sync {
-    /// Transfers ownership of the frame.
     fn push(&self, frame: T);
 }
 

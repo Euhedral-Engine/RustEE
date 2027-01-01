@@ -1,7 +1,7 @@
 use crate::frames::FrameBox;
 
-/// A thread-safe destination that can refuse a frame.
+/// Accepts or refuses a frame.
 pub trait FrameSink: Send + Sync {
-    /// Takes ownership on success. On refusal, returns the same frame untouched.
+    /// Return `Ok(())` to accept. On refusal, return the same frame untouched in `Err`.
     fn offer(&self, frame: FrameBox) -> Result<(), FrameBox>;
 }

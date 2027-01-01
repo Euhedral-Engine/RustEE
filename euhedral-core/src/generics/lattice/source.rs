@@ -7,16 +7,25 @@ use std::sync::Arc;
 
 /// Supplies frames by request or direct pull.
 ///
-/// One worker at a time drives a source. Calls can reenter on the same thread.
-/// Keep each visit short and nonblocking. Put expensive or recurring work in frames.
+/// # Recommendations for implementers
+///
+/// Keep visits short and nonblocking. Allow for reentry on the same thread.
+/// Put expensive or recurring work in frames.
 pub trait LatticeSource: Send + Sync {
     /// Attaches the receiver for pushed frames.
     fn add_downstream(self: Arc<Self>, downstream: Arc<dyn LatticeReceiver>);
 
-    /// Hands up to `demand` ready frames directly to `consumer` and returns the number delivered.
-    /// Never wait for work, generate frames, push or bank demand during a pull.
-    /// Stop before handing over the first frame matching `stop` and leave it in place.
-    /// A partitioned source can continue pulling from other partitions.
+    /// Requests frames for immediate delivery.
+    ///
+    /// # Recommended behavior
+    ///
+    /// Keep the pull synchronous. Pass up to `demand` ready frames directly to
+    /// `consumer` and return the number delivered.
+    /// Do not wait for work, generate frames, push or bank demand during a pull.
+    /// Check `stop` before each delivery. Leave a matching frame in place and stop.
+    /// A partitioned source may continue pulling from other partitions.
+    ///
+    /// There is no default implementation. The trait cannot enforce the stop check.
     fn pull(
         &self,
         consumer: &mut dyn FnMut(FrameBox),
@@ -26,7 +35,7 @@ pub trait LatticeSource: Send + Sync {
 
     /// Signals demand for pushes now or later. Zero requests nothing and
     /// `u64::MAX` requests unbounded delivery. A source may bank, throttle or
-    /// discard demand, including on reentry. Each push is a separate admission.
+    /// discard demand, including on reentry.
     fn request(&self, demand: u64);
 
     /// Finishes the source.
@@ -35,9 +44,9 @@ pub trait LatticeSource: Send + Sync {
     /// Reports whether the source has finished.
     fn is_complete(&self) -> bool;
 
-    /// Registers a nonblocking completion callback or returns it untouched.
-    /// A completed source may run the callback during registration. Concurrent
-    /// registration may run an earlier callback even on refusal. The default refuses.
+    /// The default refuses the nonblocking callback and returns it untouched in `Err`.
+    /// An override may run it immediately if complete. On refusal, return it
+    /// untouched. Concurrent registration may still run an earlier callback.
     fn on_complete(&self, callback: Callback) -> Result<(), Callback> {
         defaults::refuse(callback)
     }
