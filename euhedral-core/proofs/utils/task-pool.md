@@ -31,9 +31,11 @@ size observation. Size observations are samples. Exact queue size at
 quiescence additionally requires the queue's idle size witness.
 
 A worker missing its first claim posts a poll signal, marks itself parked
-and attempts one more claim before parking. A worker that polled empty
-rechecks the signal and gate after publishing its intent to park. The
-SC events identify the corresponding flag, claim and release order.
+and attempts one more claim before parking. After an empty poll, the
+worker enters the idle check only if its first claim succeeded and
+shutdown is not ready. If no signal is pending, it publishes its intent
+to park and rechecks the gate and signal. The SC events identify the
+corresponding flag, claim and release order.
 When the retry observes a claim before its holder releases, the holder's
 post-fence recheck must read the contender's signal or a later write.
 The retry returns its publication and failed claim evidence before the
