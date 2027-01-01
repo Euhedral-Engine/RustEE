@@ -18,13 +18,10 @@ pub(super) uninterp spec fn abs(a: f64) -> f64;
 
 #[inline]
 #[verifier::external_body]
-pub(super) fn validate(alpha: f64)
-    ensures alpha > 0.0 && alpha <= 1.0,
+pub(super) fn valid_weight(alpha: f64) -> (valid: bool)
+    ensures valid == (alpha > 0.0 && alpha <= 1.0),
 {
-    assert!(
-        alpha > 0.0 && alpha <= 1.0,
-        "alpha must be in (0, 1], got {alpha}"
-    );
+    alpha > 0.0 && alpha <= 1.0
 }
 
 #[inline]

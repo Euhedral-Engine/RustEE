@@ -4,6 +4,7 @@ mod arithmetic;
 #[cfg(verus_keep_ghost)]
 #[path = "verus/state.rs"]
 mod state;
+mod weight_error;
 
 #[cfg(verus_keep_ghost)]
 use super::clock::{elapsed, nanos, tick};
@@ -89,7 +90,9 @@ impl FlowRecorder {
     pub fn with_window(window: Option<Duration>, alpha: f64) -> (out: Self)
         ensures out.initialized(window, alpha),
     {
-        arithmetic::validate(alpha);
+        if !arithmetic::valid_weight(alpha) {
+            weight_error::invalid_weight(alpha);
+        }
         let window = match window {
             Some(width) if width.is_zero() => None,
             value => value,

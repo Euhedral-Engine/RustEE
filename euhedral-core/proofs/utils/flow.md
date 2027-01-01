@@ -35,7 +35,10 @@ access to each permission across nested callbacks.
 ## Recorder
 
 [FlowRecorder](../../src/utils/flow_recorder/mod.rs) treats a zero window as
-unbounded. Its [transition contracts](../../src/utils/flow_recorder/verus/state.rs)
+unbounded. The constructor checks the weight predicate before creating a
+recorder. Only a weight outside `0 < alpha <= 1`, including NaN, can
+reach the [native panic](../../src/utils/flow_recorder/weight_error.rs).
+Its [transition contracts](../../src/utils/flow_recorder/verus/state.rs)
 check the following behavior for each recording.
 
 - The first recording saves the time and units, sets the count to one and
@@ -67,7 +70,7 @@ The [clock contracts](../../src/utils/verus/clock.rs) trust standard time
 comparisons, duration conversions and saturated elapsed time. Clock
 samples need not advance. The [numeric contracts](../../src/utils/flow_recorder/arithmetic.rs)
 and [EWMA](../../src/utils/math.rs) trust floating-point arithmetic,
-comparisons, casts, rounding and the weight check on normal return.
+comparisons, casts and rounding.
 Verus checks which arguments reach each calculation and where the results
 go. Floating-point accuracy, invalid-weight panic behavior, derived trait
 implementations and platform clocks remain native.
