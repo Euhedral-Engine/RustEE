@@ -50,3 +50,14 @@ links concurrently.
 For custom nodes, topology reasoning assumes that repeated calls to `edge`
 identify the same edge and that an override of `fast_node_erased` represents
 the same node and edge. Built-in nodes supply these associations directly.
+
+The paired notification proof assumes the selector accepts the installed
+receiver and that the successful attachment and winning close are the only
+callers of its notification flag. Every attempted notification identifies
+the first winning transition, including an attempt that lost. Callback
+completion assumes that the winning callback returns normally.
+
+The in-view handoff carries the relaxed closure sample, the acquired
+publication, and the original frame into dispatch. The public
+`push_downstream` traversal remains native and uses the verified live
+lookup at each edge.
