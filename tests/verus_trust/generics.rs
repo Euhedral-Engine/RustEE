@@ -18,7 +18,7 @@ const DEFAULT_EXECUTOR: &str = "45daca776f2dcc23f32163b734bb564749cc4d66dd5f8178
 const BINDINGS: &[(&str, &str)] = &[
     (
         "mod.rs",
-        "c6e2d3233de8b60a3a0f3207bb6ba66d0cc4035c691a569ece4eb2287215dedf",
+        "31d6d9c8bd78967c39429ee02c20fac925925c65830a20ecae4a25fbc97d5504",
     ),
     (
         "lattice.rs",
@@ -30,11 +30,11 @@ const BINDINGS: &[(&str, &str)] = &[
     ),
     (
         "lattice/receiver.rs",
-        "1d5ff2e44050915733477051b2ca2db5b08305eeb99943f6cb31a8f74f586cad",
+        "82b26b9ff455d05559fdf608adb21ea4a05a3a18314e0a2ac1ef2595070e8f53",
     ),
     (
         "lattice/source.rs",
-        "7ce01d8e7eae9180faf0a87a123f431110fd1237d2206566035954a84882abef",
+        "546925df555eeb3fc526bcdfedc083e043cef720d6fd2cf8e7cd52069fe5cb39",
     ),
     (
         "lattice/terminal.rs",
@@ -42,19 +42,19 @@ const BINDINGS: &[(&str, &str)] = &[
     ),
     (
         "cloneable.rs",
-        "2d88fb4fb4a424879a7094678e0f2eaa4a5f998eb3e679347c0523020262bf7a",
+        "9f5a5ffeafa000eee9098dd6ad77124965f78f9de4eaab1f273aaf6845b7281d",
     ),
     (
         "frame_pusher.rs",
-        "1857e8a1600e9c4ecc534d6fe130643dc46794833f9c27919aa7220b21bb39fa",
+        "5f6b4228255c8b1e5e24e076e5718359638abf91e8a62ef2378f3b6376eb90a1",
     ),
     (
         "frame_sink.rs",
-        "8e386820d78841733d5890135e26a542a2b8222b4822e2e547ee751ad08fca77",
+        "6ff7ec1275d6965f38aaa95b9927a46d9b1ff3c816e0d701a516507772c66ab8",
     ),
     (
         "executor.rs",
-        "a2fe798fe760b82d0fe3e975415774acd3b5e7f8587d37d523bb697940e8d9f3",
+        "1913322e086fc597098c2eaa2e7a66eb4d6afc1c5d450e1e4b96935b0a9ee661",
     ),
     (
         "base/defaults.rs",
