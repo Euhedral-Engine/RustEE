@@ -1,8 +1,8 @@
 pub use super::claim::{Claim, ClaimKey};
 use super::identity::IdentityAllocator;
 use super::upstream_handoff::{
-    AcquiredEntry, Dequeued, QueueEntry, Selection, UpstreamHandoff, buffer_dequeued,
-    finish_dequeued, flush_dequeued, select_for_service,
+    AcquiredEntry, Dequeued, QueueEntry, Selection, UpstreamHandoff, flush_dequeued,
+    return_acquired, select_for_service,
 };
 use super::upstream_schedule::{
     ServiceCycle, pull_bucket, pull_outcome, reclassified_count, run_service, service_bucket,
@@ -699,19 +699,6 @@ impl UpstreamQueue {
         entry.set_productive(productive);
     }
 
-    /// Returns a serviced or contended handle to the queue through the shuffle window.
-    #[inline]
-    fn buffer_for_requeue(&mut self, entry: ServicedEntry) {
-        buffer_dequeued(
-            &mut self.handles,
-            &mut self.shuffle,
-            &mut self.seed,
-            self.shuffle_window,
-            hasher_api::mix,
-            entry,
-        );
-    }
-
     #[inline]
     fn flush_shuffle(&mut self) {
         flush_dequeued(
@@ -926,18 +913,19 @@ impl Drop for Acquired<'_> {
         let Some(acquired) = self.acquired.take() else {
             return;
         };
-        let (entry, claim) = acquired.into_parts();
-        if let Some(entry) = finish_dequeued(
-            Some(claim),
-            |entry, claim| entry.handle().release(claim),
+        return_acquired(
+            &mut self.queue.handles,
             &mut self.queue.pending_request,
             &mut self.queue.pending_stopped,
-            entry,
+            &mut self.queue.shuffle,
+            &mut self.queue.seed,
+            self.queue.shuffle_window,
+            hasher_api::mix,
+            acquired,
             self.hold_for_request,
             self.stopped,
-        ) {
-            self.queue.buffer_for_requeue(entry);
-        }
+            |entry, claim| entry.handle().release(claim),
+        );
     }
 }
 

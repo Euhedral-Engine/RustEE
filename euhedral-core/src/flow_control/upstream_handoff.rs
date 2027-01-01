@@ -524,6 +524,7 @@ pub(super) fn next_dequeued<H>(
         final(queue).budget() + 2 * published@.len() == old(queue).budget(),
         if old(entries)@.len() == window {
             &&& published@.to_multiset() =~= old(entries)@.to_multiset()
+            &&& published@.len() == old(entries)@.len()
             &&& final(entries)@ =~= seq![entry]
         } else {
             &&& published@.len() == 0
@@ -651,5 +652,78 @@ pub(super) fn select_for_service<H>(
             let () = buffer_dequeued(queue, shuffle, seed, window, mix, entry);
             Selection::Contended
         }
+    }
+}
+
+#[inline]
+#[verus_spec(
+    requires
+        old(queue).linked(),
+        old(shuffle)@.len() <= window,
+        window > 0,
+        old(queue).budget() >= 2 * old(shuffle)@.len(),
+        (*old(pending)) matches Some(entry) ==> entry.from_session(&old(queue).session()),
+        acquired.entry().from_session(&old(queue).session()),
+        forall|i: int| 0 <= i < old(shuffle)@.len()
+            ==> #[trigger] old(shuffle)@[i].from_session(&old(queue).session()),
+        forall|hash: u64| #[trigger] mix.requires((hash,)),
+        release.requires((&acquired.entry(), acquired.claim())),
+    ensures
+        release.ensures((&acquired.entry(), acquired.claim()), ()),
+        final(queue).linked(),
+        final(queue).session() == old(queue).session(),
+        final(shuffle)@.len() <= window,
+        (*final(pending)) matches Some(entry) ==> entry.from_session(&final(queue).session()),
+        forall|i: int| 0 <= i < final(shuffle)@.len()
+            ==> #[trigger] final(shuffle)@[i].from_session(&final(queue).session()),
+        ({
+            let keep = !stopped && *old(pending_stopped) && old(pending).is_some();
+            let requeue = if !hold || keep { Some(acquired.entry()) } else { *old(pending) };
+            &&& *final(pending) == if !hold || keep { *old(pending) } else { Some(acquired.entry()) }
+            &&& *final(pending_stopped) == if !hold || keep { *old(pending_stopped) } else { stopped }
+            &&& match requeue {
+                None => final(shuffle)@ == old(shuffle)@ && final(queue).budget() == old(queue).budget(),
+                Some(entry) => if old(shuffle)@.len() == window {
+                    &&& final(shuffle)@ =~= seq![entry]
+                    &&& final(queue).budget() + 2 * old(shuffle)@.len() == old(queue).budget()
+                } else {
+                    &&& final(shuffle)@ == old(shuffle)@.push(entry)
+                    &&& final(queue).budget() == old(queue).budget()
+                },
+            }
+        }),
+    opens_invariants any
+)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "loans the existing worker fields without moving their ownership"
+)]
+pub(super) fn return_acquired<H>(
+    queue: &mut UpstreamHandoff<H>,
+    pending: &mut Option<Dequeued<H>>,
+    pending_stopped: &mut bool,
+    shuffle: &mut Vec<Dequeued<H>>,
+    seed: &mut u64,
+    window: usize,
+    mix: impl Fn(u64) -> u64,
+    acquired: AcquiredEntry<H>,
+    hold: bool,
+    stopped: bool,
+    release: impl FnOnce(&Dequeued<H>, Claim),
+) {
+    let (entry, claim) = acquired.into_parts();
+    proof_with! { Ghost(queue.session()) }
+    let requeue = finish_dequeued(
+        Some(claim),
+        release,
+        pending,
+        pending_stopped,
+        entry,
+        hold,
+        stopped,
+    );
+    if let Some(entry) = requeue {
+        proof_with! { => (Ghost(_published), Ghost(_offers)) }
+        let () = buffer_dequeued(queue, shuffle, seed, window, mix, entry);
     }
 }
