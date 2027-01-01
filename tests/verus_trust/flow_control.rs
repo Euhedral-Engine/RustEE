@@ -6,6 +6,43 @@ use super::tokens::{Token, tokens};
 
 const MODULE: &str = "euhedral-core/src/flow_control/mod.rs";
 const RECEIVER: &str = "euhedral-core/src/flow_control/hot_receiver.rs";
+const SCHEDULE: &str = "euhedral-core/src/flow_control/upstream_schedule.rs";
+const QUEUE: &str = "euhedral-core/src/flow_control/upstream_queue.rs";
+const NATIVE_SCHEDULE: &[&str] = &["use crate::utils::math::unsigned_multiply_high;"];
+const NATIVE_QUEUE_CALLS: &[(&str, &str)] = &[
+    (
+        "reclassify",
+        "self.nonproductive_count =
+        reclassified_count(self.nonproductive_count, entry.productive, productive);
+        entry.productive = productive;",
+    ),
+    (
+        "hold_for_request",
+        "if let Some(previous) = hold_for_request(
+        &mut self.pending_request, &mut self.pending_stopped, entry, stopped,
+    ) { self.buffer_for_requeue(previous); }",
+    ),
+    (
+        "flush_shuffle",
+        "while self.shuffle.len() > 1 {
+        self.seed = hasher_api::mix(self.seed.wrapping_add(1));
+        let entry = take_shuffled(&mut self.shuffle, self.seed);
+        self.offer(entry);
+    }",
+    ),
+    (
+        "pull_buckets",
+        "pull_bucket(
+        demand, self.pull_bucket_target.get(), self.cached_up_count,
+        self.pull_bucket_division_mode == PullBucketDivisionMode::Ceil,
+    )",
+    ),
+    (
+        "scale_acquire_contention",
+        "upstream_schedule::scale_acquire_contention(
+        failed, attempts, ACQUIRE_CONTENTION_SCALE)",
+    ),
+];
 const NATIVE_RECEIVER: &[&str] = &[
     "use crate::frames::FrameBox;",
     "use crate::generics::FramePusher;",
@@ -64,6 +101,7 @@ pub(super) fn allows_native_item(path: &str, body: &[Token], start: usize) -> bo
     let items = match path {
         MODULE => NATIVE_MODULE,
         RECEIVER => NATIVE_RECEIVER,
+        SCHEDULE => NATIVE_SCHEDULE,
         _ => return false,
     };
     items
@@ -110,6 +148,7 @@ pub(super) fn problems(sources: &[Source]) -> Vec<String> {
     for (path, native_items, shared_item) in [
         (MODULE, NATIVE_MODULE, "pub mod hot_receiver;"),
         (RECEIVER, NATIVE_RECEIVER, "verus! {"),
+        (SCHEDULE, NATIVE_SCHEDULE, "verus! {"),
     ] {
         let Some(source) = sources.iter().find(|source| source.path == path) else {
             problems.push(format!("{path}:1: missing flow-control proof source"));
@@ -163,6 +202,51 @@ pub(super) fn problems(sources: &[Source]) -> Vec<String> {
                 "{path}:1: flow-control policy is not mounted in both builds"
             ));
         }
+    }
+    if !sources.iter().find(|source| source.path == QUEUE).is_some_and(|source| {
+        let body = tokens(&source.text);
+        [
+            r#"#[path = "upstream_schedule.rs"] mod upstream_schedule;"#,
+            "use upstream_schedule::{
+                hold_for_request, pull_bucket, pull_outcome, reclassified_count, take_bucket, take_shuffled,
+            };",
+            "let (pulled, hold, productive) = pull_outcome(
+                result, stopped, was_productive, result == Some(0) && !stopped && observing.pushed(),
+            ); *hold_for_request = hold; (pulled, productive)",
+            "let (request, remaining) = take_bucket(limit, bucket);
+            limit = remaining;
+            total += Acquired::new(self, entry, claim).service(pull.as_mut(), request);",
+        ]
+        .iter()
+        .all(|site| unique_item_start(&body, &tokens(site)).is_some())
+            && NATIVE_QUEUE_CALLS.iter().all(|(method, site)| {
+                super::rules::method_body(&body, method)
+                    .is_some_and(|body| unique_item_start(body, &tokens(site)).is_some())
+            })
+    }) {
+        problems.push(format!("{QUEUE}:1: upstream scheduling calls differ from the audited adapter"));
+    }
+    let math = "euhedral-core/src/utils/math.rs";
+    if !sources
+        .iter()
+        .find(|source| source.path == math)
+        .is_some_and(|source| {
+            let body = tokens(&source.text);
+            unique_item_start(
+                &body,
+                &tokens(
+                    r#"
+            #[path = "math/multiply_high.rs"] mod multiply_high;
+            pub use multiply_high::unsigned_multiply_high;
+        "#,
+                ),
+            )
+            .is_some()
+        })
+    {
+        problems.push(format!(
+            "{math}:1: multiply-high must re-export the verified function"
+        ));
     }
     problems
 }

@@ -492,6 +492,10 @@ class ProductionCore(unittest.TestCase):
         self.mounts = {}
         self.declarations = {}
         paths = {name: path for path, name in vir_trust.CORE_MODULES.items()}
+        paths["math"] = "src/utils/math.rs"
+        (self.core / paths["math"]).parent.mkdir(parents=True, exist_ok=True)
+        (self.core / paths["math"]).write_text("")
+        self.lib.write_text(self.lib.read_text() + '#[path = "../utils/math.rs"] mod math;')
         for relative, module in vir_trust.CORE_MODULES.items():
             direct = relative in vir_trust.FLOW_MODULES
             source = self.core / relative

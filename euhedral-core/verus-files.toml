@@ -4,6 +4,7 @@
 proven = [
     "src/flow_control/hot_receiver.rs",
     "src/flow_control/mod.rs",
+    "src/flow_control/upstream_schedule.rs",
     "src/frames/base/batch.rs",
     "src/frames/base/header_flags.rs",
     "src/frames/base/header_values.rs",
@@ -61,6 +62,7 @@ proven = [
     "src/utils/flow_context/verus/permissions.rs",
     "src/utils/flow_recorder/mod.rs",
     "src/utils/flow_recorder/verus/state.rs",
+    "src/utils/math/multiply_high.rs",
     "src/utils/random/splitmix.rs",
     "src/utils/spin_wait.rs",
     "src/utils/stop_watch.rs",
@@ -86,8 +88,8 @@ proven = [
 "src/utils/flow_recorder/weight_error.rs" = "7399c0a05b90c9f27e95861c54e6c34ae404f12dfd5773aab9527011d5769802"
 "src/utils/interval.rs" = "1a7c357d468b9a503b2948a948d8287d89020fb38b791b6f290c145e73022e25"
 "src/utils/local_cell.rs" = "3fe0254de52f4e247eb593cb9a529f19a8b43f50bed01ecc151530c23b754bd3"
-"src/utils/math.rs" = "5162c3bd2b753ce4172ef75aa55f20f189feda079c89e5f66e5c7b0d18cdee4b"
+"src/utils/math.rs" = "f0179074791d9996deb98c93071ae0e1a431aa51b8aad4afe759b2f3415dad6a"
 "src/utils/verus/calibration.rs" = "eb526071d13d395f68099a8f7c26e63c4d846348a6e78a38a8b313f74079cdc8"
 "src/utils/verus/clock.rs" = "188ffdf4572edd5e89e30007876bb7309b3a233821f544004cc008c099d04843"
 "src/utils/verus/spin_wait.rs" = "89fd9a56fa872397c977756dc7688bb6078fc7a614ac9e62f16aafb625255d8a"
-"src/verus/mod.rs" = "c4b5011d8f05b5b7d79c1edb39c40c49cfd94b93d294a5b94c280ef701004f0d"
+"src/verus/mod.rs" = "5d6c4f0809a0d41f6cd81c7019897691e8431f5d146c8524a1955c029ec93204"

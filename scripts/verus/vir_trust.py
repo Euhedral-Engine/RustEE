@@ -127,7 +127,11 @@ FLOW_MODULES = {
 }
 ROUTING_POLICY = "src/flow_control/routing_policy.rs"
 ROUTING_POLICY_MODULE = "euhedral_core::flow_control::routing_policy"
-CORE_MODULES = FLOW_MODULES | FRAME_MODULES | FRAME_CLIENTS | GENERIC_MODULES | INGEST_PROOFS | UTILITY_MODULES
+FLOW_ADAPTER_MODULES = {
+    "src/flow_control/upstream_schedule.rs": "upstream_schedule",
+    "src/utils/math/multiply_high.rs": "math::multiply_high",
+}
+CORE_MODULES = FLOW_MODULES | FLOW_ADAPTER_MODULES | FRAME_MODULES | FRAME_CLIENTS | GENERIC_MODULES | INGEST_PROOFS | UTILITY_MODULES
 PATTERNS = (
     "external_body",
     "fn_specification",
@@ -1245,11 +1249,12 @@ def check(logs, proven, crates=(), sourced=None):
             problems.append(f"{crate}: no Exec or Proof function body from a proven file in its VIR log")
         if not functions:
             problems.append(f"{crate}: the VIR log holds none of the crate's functions")
-        client_problems = check_clients(crate_files, records, sourced.get(crate, ()))
+        crate_sources = (sourced or {}).get(crate, ())
+        client_problems = check_clients(crate_files, records, crate_sources)
         if not functions or client_problems:
             problems.extend(client_problems)
             continue
-        problems.extend(check_proven(crate_files, (sourced or {}).get(crate, ()), items, crate,
+        problems.extend(check_proven(crate_files, crate_sources, items, crate,
                                      functions, files, records, generated))
     return problems
 

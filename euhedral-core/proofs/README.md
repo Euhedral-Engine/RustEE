@@ -49,6 +49,13 @@ Use `proof_with!` to supply the thread view and bind receipts on a call.
 For example, `drain::State::close` returns true exactly when the caller
 receives the drain permission.
 
+## Flow control
+
+Routing strength and hot receiver retry disposition use shared verified
+operations. The receiver relies on the outcome returned by its native hook
+and on the native termination callback. [Upstream scheduling](flow_control/upstream_queue.md)
+covers bucket arithmetic, pull outcomes, replay selection and shuffle transfers.
+
 ## Utilities
 
 - [Sampling and waiting](utils/time.md) cover stopwatch cadence, deadline selection and wait phases.
@@ -64,7 +71,8 @@ contracts. The flow and random proofs rely on a single owner per thread-local ce
 ## Verification scope
 
 The [core proof module](../src/verus/mod.rs) loads production ingest, frame,
-generics and utility operations by path with ghost state enabled. Native builds load those
+generics, utility and scheduling operations by path with ghost state enabled. Routing
+strength and hot receiver retry operations use the public flow-control module. Native builds load those
 operations through adapters. The [file manifest](../verus-files.toml) lists
 checked files and pins the erased permission alias, crate root and proof
 module declarations.
@@ -73,7 +81,8 @@ The native source checks compare module declarations, dispatch bodies,
 arguments and result handling against the reviewed sources for
 [ingest](../../tests/verus_trust/ingest.rs),
 [frames](../../tests/verus_trust/frames.rs) and
-[generics](../../tests/verus_trust/generics.rs).
+[generics](../../tests/verus_trust/generics.rs), and
+[flow control](../../tests/verus_trust/flow_control.rs).
 The [trust checks](../../docs/verus/trust-checks.md)
 audit the boundary between the verified and native builds. Native callbacks
 require review.
