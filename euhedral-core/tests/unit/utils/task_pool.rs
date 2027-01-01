@@ -323,7 +323,7 @@ fn contended_consumer_claim_never_strands_submitted_tasks() {
     held.release_seq_cst();
     if pool.shared.needs_poll.load(Ordering::SeqCst)
         && let Some(guard) = pool.shared.jobs_consumer.try_claim()
-        && let PollOutcome::Task(t1) = poll_claimed(&pool.shared, guard)
+        && let PollOutcome::Task(t1) = pool.shared.poll_claimed(guard, notify)
     {
         t1();
     }
@@ -358,7 +358,7 @@ fn contended_consumer_claim_never_strands_submitted_tasks() {
     assert!(first_rx.try_recv().is_err());
     assert!(second_rx.try_recv().is_err());
 
-    let PollOutcome::Task(first) = poll_claimed(&pool.shared, held) else {
+    let PollOutcome::Task(first) = pool.shared.poll_claimed(held, notify) else {
         panic!("first task must be polled");
     };
     assert_eq!(
