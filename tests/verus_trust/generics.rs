@@ -11,7 +11,10 @@ use super::workspace::Source;
 const ROOT: &str = "euhedral-core/src/generics/";
 const EXECUTION: &str = "euhedral-core/src/generics/base/execution.rs";
 
-// Include imports, path literals, erased arguments, callbacks and unwind handlers.
+// Keep the stock receiver on AbstractExecutor's run and run_batch defaults.
+const DEFAULT_EXECUTOR: &str = "45daca776f2dcc23f32163b734bb564749cc4d66dd5f8178ee43e699801bbf4a";
+
+// Pin native calls, erased arguments and each client of the checked operations.
 const BINDINGS: &[(&str, &str)] = &[
     (
         "mod.rs",
@@ -101,6 +104,22 @@ const BINDINGS: &[(&str, &str)] = &[
         "downstream_slot/publication.rs",
         "ef97ec6818877e40e40640ecd7970a54ce0b3a729c7dc1a7c58e88a713ff5f0b",
     ),
+    (
+        "verus/interfaces.rs",
+        "210a9176e8805f1fd3a45919584bd03eefe79b7ba5747fae27219515871db56c",
+    ),
+    (
+        "verus/executor.rs",
+        "bf389188932e2e3fe61e22006adc7bcdae6ab117d01bb6f4add8a89b455ebb44",
+    ),
+    (
+        "downstream_slot/verus/order.rs",
+        "3bf61090136395de916ed7de49c685607049ad500b21f326b87e047b98672ed7",
+    ),
+    (
+        "drain_count/verus/history.rs",
+        "ff0cf8e0177dbcb48c8783c5e5569efdf67e3ecd94cba9669f6e780ebe6f7a8f",
+    ),
 ];
 
 pub(super) fn allows_dispatch_prophecy(path: &str, body: &[Token], start: usize) -> bool {
@@ -131,6 +150,8 @@ pub(super) fn problems(sources: &[Source]) -> Vec<String> {
         )
         .is_some()
             && unique_item_start(items, &tokens("mod generics;")).is_some()
+            && unconditional_item_start(items, &tokens("#[cfg(not(verus_keep_ghost))] pub mod impls;")).is_some()
+            && unique_item_start(items, &tokens("mod impls;")).is_some()
             && unconditional_module_item(
                 items, "#[cfg(verus_keep_ghost)] pub mod generic_ordering {",
                 "pub mod downstream {
@@ -148,7 +169,28 @@ pub(super) fn problems(sources: &[Source]) -> Vec<String> {
             )
     }) {
         problems
-            .push("euhedral-core/src/lib.rs:1: expected the native generics module and its public proof handles".to_owned());
+            .push("euhedral-core/src/lib.rs:1: expected the native generics and impls modules and public proof handles".to_owned());
+    }
+    let impls = "euhedral-core/src/impls/mod.rs";
+    if !source(impls).is_some_and(|root| {
+        let body = tokens(&root.text);
+        unconditional_item_start(&body, &tokens("pub mod default_executor;")).is_some()
+            && unique_item_start(&body, &tokens("mod default_executor;")).is_some()
+            && unconditional_item_start(
+                &body,
+                &tokens("pub use default_executor::DefaultExecutor;"),
+            )
+            .is_some()
+    }) {
+        problems.push(format!(
+            "{impls}:1: expected the stock DefaultExecutor export"
+        ));
+    }
+    let executor = "euhedral-core/src/impls/default_executor.rs";
+    if !source(executor).is_some_and(|s| sha256(s.text.as_bytes()) == DEFAULT_EXECUTOR) {
+        problems.push(format!(
+            "{executor}:1: stock dispatch must inherit the checked run and run_batch defaults"
+        ));
     }
     let proof_root = "euhedral-core/src/verus/mod.rs";
     if !source(proof_root).is_some_and(|root| {
@@ -432,19 +474,85 @@ fn generic_dispatch_uses_the_checked_interfaces_and_callbacks() {
             "use frame_ownership::{discard, dispatch_owner, on_error};",
             "use alternate::{discard, dispatch_owner, on_error};",
         ),
+        (
+            "lib.rs",
+            "pub mod impls;",
+            "#[path = \"alternate.rs\"] pub mod impls;",
+        ),
+        (
+            "impls/mod.rs",
+            "pub mod default_executor;",
+            "#[path = \"alternate.rs\"] pub mod default_executor;",
+        ),
+        (
+            "impls/mod.rs",
+            "pub use default_executor::DefaultExecutor;",
+            "pub use other::DefaultExecutor;",
+        ),
+        (
+            "impls/default_executor.rs",
+            "impl AbstractExecutor for DefaultExecutor {",
+            "impl AbstractExecutor for DefaultExecutor { fn run(&self, frame: FrameBox) { drop(frame); }",
+        ),
+        (
+            "impls/default_executor.rs",
+            "impl AbstractExecutor for DefaultExecutor {",
+            "impl AbstractExecutor for DefaultExecutor { fn run_batch(&self, frames: &mut Vec<FrameBox>) { frames.clear(); }",
+        ),
+        (
+            "generics/downstream_slot/verus/order.rs",
+            "pub proof fn notification_owner",
+            "pub(crate) proof fn notification_owner",
+        ),
+    ] {
+        rejects_change(&mut sources, file, before, after);
+    }
+}
+
+fn rejects_change(sources: &mut [Source], file: &str, before: &str, after: &str) {
+    let path = format!("euhedral-core/src/{file}");
+    let index = sources.iter().position(|s| s.path == path).unwrap();
+    let original = sources[index].text.clone();
+    assert!(original.contains(before), "{path}: {before}");
+    sources[index].text = original.replacen(before, after, 1);
+    assert!(
+        problems(sources)
+            .iter()
+            .any(|issue| issue.starts_with(&path)),
+        "{path}: {before}"
+    );
+    sources[index].text = original;
+}
+
+#[test]
+fn each_generic_client_keeps_its_proof_obligations() {
+    let (_, _, mut sources) = super::read_workspace();
+    let initial = problems(&sources);
+    assert!(initial.is_empty(), "{initial:?}");
+    for (file, proof) in [
+        (
+            "generics/verus/interfaces.rs",
+            "proof fn serialization_runs_the_supplied_action",
+        ),
+        (
+            "generics/verus/executor.rs",
+            "proof fn an_error_retains_its_frame_and_payload",
+        ),
+        (
+            "generics/downstream_slot/verus/order.rs",
+            "pub proof fn notification_owner",
+        ),
+        (
+            "generics/drain_count/verus/history.rs",
+            "pub proof fn acquires",
+        ),
     ] {
         let path = format!("euhedral-core/src/{file}");
-        let index = sources.iter().position(|s| s.path == path).unwrap();
-        let original = sources[index].text.clone();
-        assert!(original.contains(before), "{path}: {before}");
-        sources[index].text = original.replacen(before, after, 1);
-        assert!(
-            problems(&sources)
-                .iter()
-                .any(|issue| issue.starts_with(&path)),
-            "{path}: {before}"
-        );
-        sources[index].text = original;
+        let text = &sources.iter().find(|s| s.path == path).unwrap().text;
+        let definition = &text[text.find(proof).unwrap()..];
+        let end = definition.find("\n}\n").unwrap() + 3;
+        let deleted = definition[..end].to_owned();
+        rejects_change(&mut sources, file, &deleted, "");
     }
 }
 
