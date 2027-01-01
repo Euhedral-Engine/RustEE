@@ -10,31 +10,48 @@
 //! - [`UpstreamRegistry`]: the [`UpstreamHandle`]s feeding a lattice and the workers servicing
 //!   them, each through its own [`UpstreamQueue`].
 
+#[cfg(not(verus_keep_ghost))]
 pub mod edge;
+#[cfg(not(verus_keep_ghost))]
 pub mod hot_receiver;
+#[cfg(not(verus_keep_ghost))]
 pub mod hot_source;
+#[cfg(not(verus_keep_ghost))]
 pub mod placement;
+#[cfg(not(verus_keep_ghost))]
 pub mod registry;
 #[cfg(test)]
 #[path = "../../tests/unit/flow_control/testing.rs"]
 pub(crate) mod testing;
+#[cfg(not(verus_keep_ghost))]
 pub mod upstream_queue;
+#[cfg(not(verus_keep_ghost))]
 pub mod vertex;
+#[cfg(not(verus_keep_ghost))]
 pub mod views;
 
+#[cfg(not(verus_keep_ghost))]
 pub use edge::{LatticeEdge, LatticeNode, Retirement};
+#[cfg(not(verus_keep_ghost))]
 pub use hot_receiver::{LatticeHotReceiver, PushHook, Response};
+#[cfg(not(verus_keep_ghost))]
 pub use hot_source::LatticeHotSource;
+#[cfg(not(verus_keep_ghost))]
 pub use placement::{Placement, PlacementPolicy, PlacementView, SetBeforeStart};
+#[cfg(not(verus_keep_ghost))]
 pub use registry::{ThreadQueueHandle, UpstreamRegistry};
+#[cfg(not(verus_keep_ghost))]
 pub use upstream_queue::{
     Claim, ClaimKey, PullBucketDivisionMode, UpstreamHandle, UpstreamQueue, decay_contention,
 };
+#[cfg(not(verus_keep_ghost))]
 pub use vertex::{
     IngestError, LatticeClosed, LatticeVertex, Router, RoutingFunction, RoutingState,
     UpstreamInterceptor, route_by_hash,
 };
+#[cfg(not(verus_keep_ghost))]
 pub use views::{Cell, View, ViewHandle};
+
 
 /// How close to its [origin](crate::frames::FrameHeader::origin) a frame must stay.
 ///
