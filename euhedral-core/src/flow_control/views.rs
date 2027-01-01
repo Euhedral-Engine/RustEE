@@ -29,7 +29,8 @@ use super::view_storage::HELD_INLINE;
 use super::view_storage::native::{Value, same_weak_allocation, try_exclusive};
 use super::view_storage::{
     EntryValue, FullRead, RetainedCache, SlotRead, Slots, SnapshotEntry, SnapshotSlot, cold_pin,
-    install_snapshot, promote_snapshot, read_full, retain_cold, snapshot_value, with_snapshot,
+    install_snapshot, promote_snapshot, read_full, retain_cold, snapshot_value,
+    with_retained_cache, with_snapshot,
 };
 use euhedral_data_structures::queues::{Consumer, MpscQueue, Multi, Producer, Single};
 use euhedral_data_structures::sync::{HotScope, LifecycleMutex};
@@ -83,14 +84,6 @@ impl Entry {
         epoch: 0,
         value: EntryValue::empty(),
     };
-
-    #[inline]
-    fn from_slot(epoch: u64, slot: Slot) -> Self {
-        Self {
-            epoch,
-            value: EntryValue::new(slot),
-        }
-    }
 }
 
 struct Reader {
@@ -134,9 +127,13 @@ impl Store {
     }
 
     /// Stores `value` and sends it to every reader. Returns the value replaced.
-    fn replace(&mut self, cell: usize, value: Option<Value>) -> Option<Value> {
-        let replaced = self.slots.replace(cell, value.clone());
-        self.publish(cell, &value);
+    fn replace<T: Send + Sync + 'static>(
+        &mut self,
+        cell: usize,
+        value: Option<Arc<T>>,
+    ) -> Option<Value> {
+        let (replaced, published) = self.slots.set_typed(cell, value);
+        self.publish(cell, &published);
         replaced
     }
 
@@ -448,7 +445,6 @@ impl UpstreamRegistry {
             "cell does not belong to this registry"
         );
         let _cold = HotScope::leave();
-        let value: Option<Value> = value.map(Value::erase);
         let replaced = self.views().store.lock().replace(cell.id, value);
         // Outside the lock: dropping the last holder of a generation may take lifecycle locks of its own.
         drop(replaced);
@@ -473,7 +469,6 @@ impl UpstreamRegistry {
             "cell does not belong to this registry"
         );
         let _cold = HotScope::leave();
-        let value: Option<Value> = value.map(Value::erase);
         let replaced = {
             let mut store = self.views().store.lock();
             let held = store.slots.project::<T>(cell.id, cell.epoch);
@@ -858,11 +853,12 @@ fn with_light_view<R>(state: &ViewState, views: &Views, f: impl FnOnce(&View<'_>
     // Declared first, so it ends after the view: the values this read upgraded are let go of in a reader
     // context.
     let _reader = ReaderContext::enter();
-    let held = RetainedCache::new();
-    f(&View {
-        source: Source::Light { state, held: &held },
-        views,
-        cold: std::cell::Cell::new(None),
+    with_retained_cache(|held, _contents| {
+        f(&View {
+            source: Source::Light { state, held },
+            views,
+            cold: std::cell::Cell::new(None),
+        })
     })
 }
 
@@ -918,24 +914,20 @@ impl View<'_> {
 
     #[cold]
     #[inline(never)]
-    fn light_get<T: Send + Sync + 'static>(
-        &self,
+    fn light_get<'view, T: Send + Sync + 'static>(
+        &'view self,
         state: &ViewState,
-        held: &RetainedCache,
+        held: &'view RetainedCache,
         cell: &Cell<T>,
-    ) -> Option<&T> {
-        let existing = held.pin(cell.epoch);
-        let pointer = match existing {
-            Some(pointer) => pointer,
-            None => match Self::upgrade(state, cell) {
-                Found::Value(value) => held.retain(cell.epoch, value),
-                Found::Cold => return self.cold_get(cell),
-                Found::Nothing => return None,
-            },
-        };
-        // SAFETY: `held` keeps a clone of the `Arc` for the whole call, so the value lives as long as `self`;
-        // an entry is only ever added, and a value is an `Arc` allocation, which does not move.
-        unsafe { (&*pointer.as_ptr()).downcast_ref::<T>() }
+    ) -> Option<&'view T> {
+        if let Some(existing) = held.get(cell.epoch) {
+            return existing;
+        }
+        match Self::upgrade(state, cell) {
+            Found::Value(value) => held.keep(cell.epoch, value),
+            Found::Cold => self.cold_get(cell),
+            Found::Nothing => None,
+        }
     }
 
     /// The cell's current value under the lock, kept for the rest of the call.

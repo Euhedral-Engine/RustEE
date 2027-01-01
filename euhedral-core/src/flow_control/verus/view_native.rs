@@ -1,6 +1,9 @@
 // verus: trusted
 //! Standard reference-counted allocation operations used by views.
 
+#[cfg(verus_keep_ghost)]
+use super::Held;
+use super::RetainedCache;
 use std::any::Any;
 use std::cell::{Ref, RefCell, RefMut};
 #[cfg(verus_keep_ghost)]
@@ -305,4 +308,30 @@ impl ErasedPtr {
 pub(in crate::flow_control) fn new_contents<T>(value: T) -> RefCell<T> {
     proof_with! { |= Tracked::assume_new() }
     RefCell::new(value)
+}
+
+#[verus_verify]
+#[cfg_attr(verus_keep_ghost, verifier::external_body)]
+#[inline]
+#[verus_spec(value =>
+    with Tracked(contents): Tracked<&CellContents<Held<Value>>>
+    requires
+        cache.owns(contents),
+        exists|i: int| 0 <= i < contents.value().entries().len()
+            && strong_allocation(&(#[trigger] contents.value().entries()[i]).1) == pointer_allocation(&pointer),
+    ensures
+        value.is_some() <==> stored_type::<T>(pointer_allocation(&pointer)),
+        value.is_some() ==> *value.unwrap() == stored_value::<T>(pointer_allocation(&pointer)),
+)]
+#[allow(
+    clippy::needless_lifetimes,
+    reason = "the return borrows the cache, not the proof permission"
+)]
+pub(in crate::flow_control) unsafe fn project_cached<'cache, T: Send + Sync + 'static>(
+    pointer: ErasedPtr,
+    cache: &'cache RetainedCache,
+) -> Option<&'cache T> {
+    let _ = cache;
+    // SAFETY: a matching strong owner remains in the borrowed append-only cache.
+    unsafe { (&*pointer.0).downcast_ref::<T>() }
 }
