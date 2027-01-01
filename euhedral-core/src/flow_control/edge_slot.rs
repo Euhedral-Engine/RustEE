@@ -51,6 +51,7 @@ type Ticket<T> = Option<(Install, PointsTo<T>, ViewSeen)>;
 type Publication = (Ghost<StoreData>, Ghost<Event>, Tracked<IsThread>, Tracked<ViewSeen>);
 pub(crate) type AttachTrace = (Event, Event);
 pub(crate) type CloseTrace = (Event, Event, Event);
+type AttachNotification<T> = (Result<(), T>, Ghost<Option<(AttachTrace, bool)>>, Notification);
 type Observation<T> = (u8, Ghost<LoadData>, Ghost<Event>, Tracked<IsThread>, Tracked<Option<Borrow<T>>>);
 struct TagState;
 
@@ -417,7 +418,7 @@ impl<T> EdgeSlot<T> {
     pub(crate) fn attach_and_notify<'a, R>(
         &'a self, closed: &EdgeFlag, told: &EdgeFlag, value: T,
         select: impl FnOnce(&'a T) -> Option<R>, callback: impl FnOnce(R),
-    ) -> (out: (Result<(), T>, Ghost<Option<(AttachTrace, bool)>>, Notification))
+    ) -> (out: AttachNotification<T>)
         requires
             forall|target: &'a T| #[trigger] select.requires((target,)),
             forall|target: &'a T, receiver: R| #[trigger] select.ensures((target,), Some(receiver))
