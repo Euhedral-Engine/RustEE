@@ -902,6 +902,77 @@ fn polling_retries_a_queued_cancel_after_a_zero_progress_enter() {
     assert_eq!(io.pending(), 0);
 }
 
+#[test]
+fn a_completed_receive_keeps_its_timeout_alive_through_slot_reuse() {
+    let (ours, mut peer) = socket_pair(4096);
+    peer.write_all(&[9]).unwrap();
+    let first = AtomicBool::new(true);
+    let release = Arc::new(AtomicBool::new(false));
+    let released = release.clone();
+    let io = AsyncIo::open_with(
+        Box::new(move |submitter| {
+            if first.swap(false, Ordering::Relaxed) {
+                // SAFETY: the pinned receive is first. Keep the timeout queued after it.
+                return unsafe { submitter.enter::<libc::sigset_t>(1, 0, 0, None) };
+            }
+            if !released.load(Ordering::Acquire) {
+                return Err(io::Error::from_raw_os_error(libc::EBUSY));
+            }
+            submitter.submit()
+        }),
+        MAX_PIECE,
+    )
+    .unwrap();
+    let fd = ours.as_raw_fd();
+    io.recv_with(
+        fd,
+        buf(1),
+        OpOptions {
+            limit: Some(Duration::from_secs(3600)),
+        },
+        then(1),
+    )
+    .unwrap();
+    let mut first = poll(&io, 1);
+    let (tag, frame) = first.pop().unwrap();
+    assert_eq!(tag, 1);
+    let done = frame.done.unwrap();
+    assert_eq!(done.result.unwrap(), 1);
+    assert_eq!(done.buf.bytes, [9]);
+    let transport = uring_of(&io);
+    let ring = transport.ring().unwrap();
+    let weak = {
+        let reaper = ring.cq.try_enter().unwrap();
+        let limit = reaper
+            .trailing_limits
+            .values()
+            .next()
+            .expect("the queued timeout must stay pinned");
+        Arc::downgrade(limit)
+    };
+    assert_eq!(ring.in_kernel.load(Ordering::Acquire), 1);
+    io.recv(fd, buf(1), then(2)).unwrap();
+    assert_eq!(ring.in_kernel.load(Ordering::Acquire), 2);
+    assert!(weak.upgrade().is_some());
+    release.store(true, Ordering::Release);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while transport.has_aux_pending() {
+        assert!(Instant::now() < deadline, "the old timeout never retired");
+        io.reap();
+    }
+    assert!(weak.upgrade().is_none());
+    assert_eq!(ring.in_kernel.load(Ordering::Acquire), 1);
+    peer.write_all(&[8]).unwrap();
+    let mut second = poll(&io, 1);
+    let (tag, frame) = second.pop().unwrap();
+    assert_eq!(tag, 2);
+    let done = frame.done.unwrap();
+    assert_eq!(done.result.unwrap(), 1);
+    assert_eq!(done.buf.bytes, [8]);
+    assert_eq!(ring.in_kernel.load(Ordering::Acquire), 0);
+    assert_eq!(io.pending(), 0);
+}
+
 /// The stand-in backend with pieces of at most `max_piece` bytes: every read, write and send
 /// longer than that completes short and is resubmitted for the rest.
 fn short_pieces(max_piece: usize) -> Arc<AsyncIo> {

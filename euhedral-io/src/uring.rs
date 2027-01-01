@@ -15,6 +15,7 @@
 mod ops;
 
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::ffi::{CStr, CString};
 use std::fmt;
 use std::io;
@@ -136,8 +137,7 @@ struct Ring {
     unsubmitted: AtomicBool,
     /// Dekker flag indicating one or more slots in `ops` have `CANCEL_NEEDED` set.
     has_pending_cancels: AtomicBool,
-    /// The CQ reader keeps one interrupted token across SQ contention.
-    cq: SourceCell<Option<u64>>,
+    cq: SourceCell<Reaper>,
     /// Lock-free generation-tagged table of active kernel operations on this ring.
     ops: OpSlab<Op>,
     /// Reserved CQ credits, including interrupted operations awaiting resubmission.
@@ -145,6 +145,14 @@ struct Ring {
     capacity: usize,
     /// Completion-queue entries reserved exclusively for `IORING_OP_ASYNC_CANCEL`.
     reserve: usize,
+}
+
+#[derive(Default)]
+struct Reaper {
+    /// The CQ reader keeps one interrupted token across SQ contention.
+    interrupted: Option<u64>,
+    /// A timeout may still be on the SQ after its main slot has been reused.
+    trailing_limits: HashMap<u64, Arc<Limit>>,
 }
 
 /// The empty path for `statx(2)` with `AT_EMPTY_PATH`.
@@ -484,7 +492,7 @@ struct Op {
     kind: OpKind,
     buf: Buf,
     target: OpTarget,
-    limit: Option<Box<Limit>>,
+    limit: Option<Arc<Limit>>,
 }
 
 /// Monotonic deadline passed to `IORING_OP_LINK_TIMEOUT` (`spec` stays heap-pinned until reap).
@@ -506,13 +514,13 @@ fn monotonic_ns() -> u64 {
 }
 
 impl Limit {
-    fn after(limit: Duration) -> Box<Self> {
+    fn after(limit: Duration) -> Arc<Self> {
         let at_ns =
             monotonic_ns().saturating_add(u64::try_from(limit.as_nanos()).unwrap_or(u64::MAX));
         let spec = types::Timespec::new()
             .sec((at_ns / 1_000_000_000).min(i64::MAX as u64))
             .nsec((at_ns % 1_000_000_000) as u32);
-        Box::new(Self { spec, at_ns })
+        Arc::new(Self { spec, at_ns })
     }
 
     fn passed(&self) -> bool {
@@ -826,7 +834,7 @@ impl Ring {
             sq: ClaimCell::new(()),
             unsubmitted: AtomicBool::new(false),
             has_pending_cancels: AtomicBool::new(false),
-            cq: SourceCell::new(None),
+            cq: SourceCell::default(),
             ops: OpSlab::with_chunks(max_ops_per_slab, slab_min_chunk, slab_max_chunk),
             in_kernel: AtomicUsize::new(0),
             capacity,
@@ -1365,10 +1373,10 @@ enum Rearm {
 impl Ring {
     /// Only a parked token has retired all its SQEs. Other slots can still be in DMA.
     fn abandon_interrupted(&self) {
-        let Some(mut interrupted) = self.cq.try_enter() else {
+        let Some(mut reaper) = self.cq.try_enter() else {
             return;
         };
-        let Some(token) = interrupted.take() else {
+        let Some(token) = reaper.interrupted.take() else {
             return;
         };
         let cell = self.ops.interrupted(token);
@@ -1376,7 +1384,7 @@ impl Ring {
         let op = self.ops.complete(slot, cell);
         self.in_kernel
             .fetch_sub(1 + usize::from(op.limit.is_some()), Ordering::AcqRel);
-        drop(interrupted);
+        drop(reaper);
         contain_completion_panic(|| drop(op));
     }
 
@@ -1386,17 +1394,22 @@ impl Ring {
         cell: &OpCell<Op>,
         result: i32,
         credits: usize,
+        reaper: &mut Reaper,
         sink: &mut dyn PollEmit,
     ) {
         self.in_kernel.fetch_sub(credits, Ordering::AcqRel);
+        let aborted = cell.is_aborted_cancel();
         // SAFETY: the CQ reader exclusively owns the Busy slot until complete takes the op.
-        let outcome = unsafe {
-            cell.with_op_mut(|op| {
-                op.reap_result(result, cell.is_cancelled(), cell.is_aborted_cancel())
-            })
-        };
+        let outcome =
+            unsafe { cell.with_op_mut(|op| op.reap_result(result, cell.is_cancelled(), aborted)) };
         let (slot, _) = unpack_user_data(token);
         let op = self.ops.complete(slot, cell);
+        if credits == 1
+            && !aborted
+            && let Some(limit) = op.limit
+        {
+            reaper.trailing_limits.insert(token, limit);
+        }
         match op.target {
             OpTarget::Direct(direct) => direct.finish(op.buf, outcome, sink),
             OpTarget::Stepped { slot, gate } => {
@@ -1706,21 +1719,21 @@ impl Transport for UringTransport {
             {
                 ring.flush_cancels_and_unsubmitted(&*self.enter, &self.aux_in_kernel);
             }
-            let Some(mut interrupted) = ring.cq.try_enter() else {
+            let Some(mut reaper) = ring.cq.try_enter() else {
                 continue;
             };
             let mut cqe_count = 0u64;
             while (reaped as u64) < limit {
-                if let Some(token) = interrupted.take() {
+                if let Some(token) = reaper.interrupted.take() {
                     match self.rearm(ring, token) {
                         Rearm::Busy => {
-                            *interrupted = Some(token);
+                            reaper.interrupted = Some(token);
                             break;
                         }
                         Rearm::Submitted => break,
                         Rearm::Ended(credits) => {
                             let cell = ring.ops.interrupted(token);
-                            ring.finish(token, cell, -libc::ECANCELED, credits, sink);
+                            ring.finish(token, cell, -libc::ECANCELED, credits, &mut reaper, sink);
                             reaped += 1;
                             continue;
                         }
@@ -1749,10 +1762,11 @@ impl Transport for UringTransport {
                     let cancelled = result == -libc::ECANCELED || result == -libc::EINTR;
                     match ring.ops.reap_link(token, cancelled) {
                         LinkState::Retired => {
+                            reaper.trailing_limits.remove(&token);
                             ring.in_kernel.fetch_sub(1, Ordering::AcqRel);
                         }
                         LinkState::InFlight => {}
-                        LinkState::Interrupted => *interrupted = Some(token),
+                        LinkState::Interrupted => reaper.interrupted = Some(token),
                     }
                     continue;
                 }
@@ -1773,16 +1787,23 @@ impl Transport for UringTransport {
                         // The other CQE may arrive first. Never rebuild a linked pair until
                         // both entries have retired and both CQ credits are ours again.
                         if !linked || link_reaped {
-                            *interrupted = Some(user_data);
+                            reaper.interrupted = Some(user_data);
                         }
                         continue;
                     }
                 }
-                ring.finish(user_data, cell, result, 1 + usize::from(link_reaped), sink);
+                ring.finish(
+                    user_data,
+                    cell,
+                    result,
+                    1 + usize::from(link_reaped),
+                    &mut reaper,
+                    sink,
+                );
                 reaped += 1;
             }
-            if interrupted.is_some() {
-                interrupted.release_seq_cst();
+            if reaper.interrupted.is_some() {
+                reaper.release_seq_cst();
                 if !self.recovers_sockets() {
                     ring.abandon_interrupted();
                 }
