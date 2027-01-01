@@ -1,5 +1,6 @@
 // verus: proven
 
+pub(super) use super::{discard as ignore, dispatch_owner as forward, invoke};
 use vstd::prelude::*;
 
 verus! {
@@ -31,27 +32,6 @@ pub(super) fn reset<T>(deadline: T) -> (count: u64)
 {
     ignore(deadline);
     0
-}
-
-#[inline]
-pub(super) fn ignore<T>(input: T) {
-    let _ = input;
-}
-
-#[inline]
-pub(super) fn invoke(action: impl FnOnce())
-    requires action.requires(()),
-    ensures action.ensures((), ()),
-{
-    action();
-}
-
-#[inline]
-pub(super) fn forward<T, R>(input: T, send: impl FnOnce(T) -> R) -> (out: R)
-    requires send.requires((input,)),
-    ensures send.ensures((input,), out),
-{
-    send(input)
 }
 
 #[inline]

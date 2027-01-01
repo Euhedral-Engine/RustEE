@@ -50,7 +50,7 @@ pub(super) fn cast_pointer<T, U>(pointer: *mut T) -> (cast: *mut U)
 }
 
 #[inline(always)]
-pub(super) fn dispatch_owner<T, R>(
+pub(crate) fn dispatch_owner<T, R>(
     owner: T,
     dispatch: impl FnOnce(T) -> R,
 ) -> (out: R)
@@ -81,7 +81,7 @@ pub(super) fn success<E>() -> (out: Result<(), E>)
 }
 
 #[inline]
-pub(super) fn discard<T>(value: T) {
+pub(crate) fn discard<T>(value: T) {
     let _ = value;
 }
 

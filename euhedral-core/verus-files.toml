@@ -50,4 +50,4 @@ proven = [
 "src/frames/base/box_owner.rs" = "b0bf0f0bac42198b396feb64d0e69314da4988e156bf64ed8144f108959bdfa1"
 "src/ingest/access.rs" = "edb3bf40b7857a71248ba533827f8bc6e3c59f2516e57612458e1cdeeae98dc1"
 "src/lib.rs" = "22ac99cab53b45f55adc1ffff9295478ec2e4a244133bd6df78ab356c6f6af63"
-"src/verus/mod.rs" = "bf66122b680519163e319cd194e12eb2366e6b44b824e45f7abe12e1b6ba5bdb"
+"src/verus/mod.rs" = "e5746d4838bf56d01fc7ac05e1ecfb414ece0e8d1791feb519e98c7cdfe96898"

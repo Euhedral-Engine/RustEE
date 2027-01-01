@@ -1,6 +1,9 @@
 //! The interfaces frames flow through: lattice sources, receivers and interceptors, and the
 //! simpler hand-off points frames use themselves.
 
+use crate::frames::runnable::invoke;
+use crate::frames::{discard, dispatch_owner};
+
 #[path = "base/batch.rs"]
 mod generic_batch;
 #[path = "base/defaults.rs"]

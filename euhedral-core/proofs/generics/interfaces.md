@@ -16,12 +16,16 @@ or request body. The [terminal](executors.md) requests unbounded demand.
 
 ## Shared defaults
 
-The [operations](../../src/generics/base/defaults.rs) check the values
-passed to callbacks and returned to callers. The [interface proof clients](../../src/generics/verus/interfaces.rs)
-use their contracts directly.
+The [default operations](../../src/generics/base/defaults.rs) share
+[ownership transfers](../../src/frames/base/ownership.rs) and
+[action invocation](../../src/frames/runnable/task.rs) with frames.
+The [interface proof clients](../../src/generics/verus/interfaces.rs)
+check the values passed to callbacks and returned to callers.
 
 - Completion registration returns the supplied callback in `Err`. The
   default receiver runs the submitted serialization action immediately.
+  Receivers coordinating source access must serialize actions outside
+  active pulls and requests. That coordination belongs to the override.
   Neither endpoint advertises a direct handle by default.
 - Default interceptor attachment consumes the supplied handle without
   invoking a hook. Lifecycle hooks that ignore input leave the receiver

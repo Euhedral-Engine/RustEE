@@ -70,9 +70,10 @@ pub trait CloneableObject: Send + Sync + 'static {
         defaults::ignore(drain);
     }
 
-    /// Clears buffered work and returns the estimated number of discarded frames.
-    /// Reset single-consumer state on its owning thread by the deadline. After close,
-    /// drop all remaining frames without waiting for that thread.
+    /// Clears trial-specific buffered work and controller state and returns the
+    /// number of buffered frames dropped. Reset single-consumer state on its owning
+    /// thread and acknowledge by the deadline. After close, drop all remaining
+    /// frames without waiting for that thread.
     fn reset(&self, deadline: Instant) -> u64 {
         defaults::reset(deadline)
     }
