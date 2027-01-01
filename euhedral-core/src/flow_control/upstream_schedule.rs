@@ -1,0 +1,164 @@
+// verus: proven
+
+#[cfg(verus_keep_ghost)]
+use super::math::unsigned_multiply_high;
+#[cfg(not(verus_keep_ghost))]
+use crate::utils::math::unsigned_multiply_high;
+use vstd::prelude::*;
+
+verus! {
+
+#[inline]
+fn ceil_div_positive(value: u64, divisor: u64) -> (quotient: u64)
+    requires value > 0, divisor > 0,
+    ensures
+        quotient as int == 1 + (value as int - 1) / (divisor as int),
+        1 <= quotient <= value,
+{
+    let prior = value - 1;
+    assert(prior as int / divisor as int <= prior as int) by (nonlinear_arith)
+        requires divisor > 0;
+    1 + prior / divisor
+}
+
+#[inline]
+pub(super) fn pull_bucket(demand: u64, target: u64, handles: u64, ceil: bool) -> (bucket: u64)
+    requires target > 0,
+    ensures
+        demand == 0 || handles < 2 ==> bucket == demand,
+        demand > 0 ==> 1 <= bucket <= demand,
+        demand > 0 && handles >= 2 ==> {
+            let needed = if ceil { 1 + (demand as int - 1) / target as int }
+                else { demand as int / target as int };
+            let buckets = if needed < 1 { 1 } else if needed > handles { handles as int }
+                else { needed };
+            bucket as int == 1 + (demand as int - 1) / buckets
+        },
+{
+    if demand == 0 || handles < 2 {
+        return demand;
+    }
+    let needed = if ceil { ceil_div_positive(demand, target) } else { demand / target };
+    let buckets = if needed < 1 { 1 } else if needed > handles { handles } else { needed };
+    ceil_div_positive(demand, buckets)
+}
+
+#[inline]
+pub(super) fn pull_outcome(
+    result: Option<u64>,
+    stopped: bool,
+    previously_productive: bool,
+    pushed: bool,
+) -> (outcome: (u64, bool, bool))
+    ensures
+        outcome.0 == result.unwrap_or(0),
+        outcome.1 == (stopped || outcome.0 == 0),
+        result.is_none() || result == Some(0) && stopped ==> outcome.2 == previously_productive,
+        result == Some(0) && !stopped ==> outcome.2 == pushed,
+        outcome.0 > 0 ==> outcome.2,
+{
+    let pulled = result.unwrap_or(0);
+    let productive = match result {
+        Some(0) if !stopped => pushed,
+        Some(0) | None => previously_productive,
+        Some(_) => true,
+    };
+    (pulled, stopped || pulled == 0, productive)
+}
+
+#[inline]
+pub(super) fn take_shuffled<T>(entries: &mut Vec<T>, seed: u64) -> (entry: T)
+    requires 0 < old(entries)@.len() <= u64::MAX,
+    ensures
+        final(entries)@.len() + 1 == old(entries)@.len(),
+        ({
+            let index = (seed as int * old(entries)@.len()) / 0x1_0000_0000_0000_0000;
+            &&& 0 <= index < old(entries)@.len()
+            &&& entry == old(entries)@[index]
+            &&& final(entries)@ ==
+                old(entries)@.update(index, old(entries)@.last()).drop_last()
+        }),
+{
+    let length = entries.len();
+    let index = unsigned_multiply_high(seed, length as u64) as usize;
+    entries.swap_remove(index)
+}
+
+#[inline]
+pub(super) fn reclassified_count(count: u64, was_productive: bool, productive: bool) -> (next: u64)
+    requires was_productive && !productive ==> count < u64::MAX,
+    ensures
+        was_productive && !productive ==> next as int == count as int + 1,
+        !was_productive && productive && count > 0 ==> next as int == count as int - 1,
+        !was_productive && productive && count == 0 ==> next == 0,
+        was_productive == productive ==> next == count,
+{
+    if was_productive && !productive {
+        count + 1
+    } else if !was_productive && productive {
+        count.saturating_sub(1)
+    } else {
+        count
+    }
+}
+
+#[inline]
+pub(super) fn hold_for_request<T>(
+    pending: &mut Option<T>,
+    pending_stopped: &mut bool,
+    entry: T,
+    stopped: bool,
+) -> (requeue: Option<T>)
+    ensures
+        if !stopped && *old(pending_stopped) && old(pending).is_some() {
+            &&& *final(pending) == *old(pending)
+            &&& *final(pending_stopped)
+            &&& requeue == Some(entry)
+        } else {
+            &&& *final(pending) == Some(entry)
+            &&& *final(pending_stopped) == stopped
+            &&& requeue == *old(pending)
+        },
+{
+    if !stopped && *pending_stopped && pending.is_some() {
+        return Some(entry);
+    }
+    *pending_stopped = stopped;
+    let previous = pending.take();
+    *pending = Some(entry);
+    previous
+}
+
+#[inline]
+pub(super) fn take_bucket(limit: u64, bucket: u64) -> (split: (u64, u64))
+    ensures
+        split.0 == if limit < bucket { limit } else { bucket },
+        split.0 as int + split.1 as int == limit as int,
+        limit > 0 && bucket > 0 ==> split.1 < limit,
+{
+    let request = if limit < bucket { limit } else { bucket };
+    (request, limit - request)
+}
+
+#[inline]
+pub(super) fn scale_acquire_contention(failed: u64, attempts: u64, scale: u64) -> (scaled: u64)
+    requires attempts > 0, failed <= attempts,
+    ensures
+        scaled <= scale,
+        scaled as int ==
+            (failed as int * scale as int) / attempts as int,
+{
+    assert(failed as int * scale as int <= u128::MAX as int) by (nonlinear_arith)
+        requires 0 <= failed <= u64::MAX, 0 <= scale <= u64::MAX;
+    let numerator = failed as u128 * scale as u128;
+    assert(numerator as int / attempts as int <= scale as int)
+        by (nonlinear_arith)
+        requires
+            attempts > 0,
+            numerator as int == failed as int * scale as int,
+            failed <= attempts,
+    ;
+    (numerator / attempts as u128) as u64
+}
+
+} // verus!
