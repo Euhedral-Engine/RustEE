@@ -153,6 +153,40 @@ struct Reaper {
     interrupted: Option<u64>,
     /// A timeout may still be on the SQ after its main slot has been reused.
     trailing_limits: HashMap<u64, Arc<Limit>>,
+    /// Only rejected timeouts whose main operation is still outstanding.
+    detached: HashMap<u64, DetachedTimeout>,
+}
+
+enum DetachedTimeout {
+    Armed(u64),
+    Fired,
+}
+
+impl Reaper {
+    /// Offer one cancel at the original deadline, unless the caller already cancelled.
+    fn expire_detached(&mut self, ring: &Ring) -> bool {
+        if self.detached.is_empty() {
+            return false;
+        }
+        let now = monotonic_ns();
+        let mut offered = false;
+        self.detached.retain(|&token, timeout| {
+            if let DetachedTimeout::Armed(deadline) = timeout
+                && now >= *deadline
+            {
+                if ring.ops.request_cancel(token) != CancelAction::OfferCancel {
+                    return false;
+                }
+                *timeout = DetachedTimeout::Fired;
+                offered = true;
+            }
+            true
+        });
+        if offered {
+            ring.has_pending_cancels.store(true, Ordering::SeqCst);
+        }
+        offered
+    }
 }
 
 /// The empty path for `statx(2)` with `AT_EMPTY_PATH`.
@@ -1399,9 +1433,12 @@ impl Ring {
     ) {
         self.in_kernel.fetch_sub(credits, Ordering::AcqRel);
         let aborted = cell.is_aborted_cancel();
+        let expired = !reaper.detached.is_empty()
+            && matches!(reaper.detached.remove(&token), Some(DetachedTimeout::Fired));
         // SAFETY: the CQ reader exclusively owns the Busy slot until complete takes the op.
-        let outcome =
-            unsafe { cell.with_op_mut(|op| op.reap_result(result, cell.is_cancelled(), aborted)) };
+        let outcome = unsafe {
+            cell.with_op_mut(|op| op.reap_result(result, cell.is_cancelled() && !expired, aborted))
+        };
         let (slot, _) = unpack_user_data(token);
         let op = self.ops.complete(slot, cell);
         if credits == 1
@@ -1550,6 +1587,9 @@ impl Transport for UringTransport {
             target: op_target,
             limit: limit.map(Limit::after),
         };
+        if let Some(limit) = &op_record.limit {
+            ring.ops.set_deadline(slot, limit.at_ns);
+        }
         let (user_data, generation, _piece, built) =
             ring.ops.open(slot, op_record, |user_data, rec| {
                 rec.build_sqes(user_data, self.max_piece)
@@ -1765,7 +1805,13 @@ impl Transport for UringTransport {
                             reaper.trailing_limits.remove(&token);
                             ring.in_kernel.fetch_sub(1, Ordering::AcqRel);
                         }
-                        LinkState::InFlight => {}
+                        LinkState::InFlight(deadline) => {
+                            if result < 0 && !cancelled && result != -libc::ETIME {
+                                reaper
+                                    .detached
+                                    .insert(token, DetachedTimeout::Armed(deadline));
+                            }
+                        }
                         LinkState::Interrupted => reaper.interrupted = Some(token),
                     }
                     continue;
@@ -1802,6 +1848,7 @@ impl Transport for UringTransport {
                 );
                 reaped += 1;
             }
+            let expired = reaper.expire_detached(ring);
             if reaper.interrupted.is_some() {
                 reaper.release_seq_cst();
                 if !self.recovers_sockets() {
@@ -1810,11 +1857,12 @@ impl Transport for UringTransport {
             }
             if cqe_count > 0 {
                 ring.timeline.advance(cqe_count);
-                if ring.has_pending_cancels.load(Ordering::Acquire)
-                    || ring.unsubmitted.load(Ordering::Acquire)
-                {
-                    ring.flush_cancels_and_unsubmitted(&*self.enter, &self.aux_in_kernel);
-                }
+            }
+            if (expired || cqe_count > 0)
+                && (ring.has_pending_cancels.load(Ordering::Acquire)
+                    || ring.unsubmitted.load(Ordering::Acquire))
+            {
+                ring.flush_cancels_and_unsubmitted(&*self.enter, &self.aux_in_kernel);
             }
         }
         reaped

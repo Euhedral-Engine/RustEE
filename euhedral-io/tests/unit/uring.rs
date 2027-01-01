@@ -973,6 +973,119 @@ fn a_completed_receive_keeps_its_timeout_alive_through_slot_reuse() {
     assert_eq!(io.pending(), 0);
 }
 
+/// Submit the receive and timeout separately. Let the test decide when a cancel can enter.
+fn split_receive(fd: RawFd, limit: Duration) -> (Arc<AsyncIo>, OpId, Arc<AtomicBool>) {
+    let calls = AtomicUsize::new(0);
+    let release = Arc::new(AtomicBool::new(false));
+    let released = release.clone();
+    let io = AsyncIo::open_with(
+        Box::new(move |submitter| {
+            match calls.fetch_add(1, Ordering::Relaxed) {
+                // SAFETY: the first entry is a pinned receive, submitted without waiting.
+                0 => unsafe { submitter.enter::<libc::sigset_t>(1, 0, 0, None) },
+                1 => submitter.submit(),
+                _ if !released.load(Ordering::Acquire) => {
+                    Err(io::Error::from_raw_os_error(libc::EBUSY))
+                }
+                _ => submitter.submit(),
+            }
+        }),
+        MAX_PIECE,
+    )
+    .unwrap();
+    let id = io
+        .recv_with(fd, buf(1), OpOptions { limit: Some(limit) }, then(3))
+        .unwrap();
+    let ring = uring_of(&io).ring().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while ring.timeline.completed() == 0 {
+        assert!(
+            Instant::now() < deadline,
+            "the detached timeout never completed"
+        );
+        io.reap();
+    }
+    assert_eq!(ring.timeline.completed(), 1);
+    (io, id, release)
+}
+
+fn finish_split_receive(io: &AsyncIo, release: &AtomicBool) -> IoDone {
+    let transport = uring_of(io);
+    let ring = transport.ring().unwrap();
+    assert_eq!(
+        transport.aux_in_kernel.load(Ordering::Acquire),
+        1,
+        "one queued cancel"
+    );
+    release.store(true, Ordering::Release);
+    let mut frames = poll(io, 1);
+    let (tag, frame) = frames.pop().unwrap();
+    assert_eq!(tag, 3);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while transport.has_aux_pending() {
+        assert!(
+            Instant::now() < deadline,
+            "the cancel acknowledgment never arrived"
+        );
+        io.reap();
+    }
+    assert_eq!(ring.timeline.completed(), 3);
+    assert_eq!(ring.in_kernel.load(Ordering::Acquire), 0);
+    assert!(ring.cq.try_enter().unwrap().detached.is_empty());
+    assert_eq!(io.pending(), 0);
+    frame.done.unwrap()
+}
+
+#[test]
+fn a_silent_receive_observes_its_deadline_after_a_split_timeout() {
+    let (ours, _silent) = socket_pair(4096);
+    let (io, _, release) = split_receive(ours.as_raw_fd(), Duration::ZERO);
+    assert_eq!(io.reap(), 0);
+    let error = finish_split_receive(&io, &release).result.unwrap_err();
+    assert!(LimitPassed::is(&error), "{error:?}");
+}
+
+#[test]
+fn data_that_beats_a_detached_timeout_cancel_is_delivered() {
+    let (ours, mut peer) = socket_pair(4096);
+    let (io, _, release) = split_receive(ours.as_raw_fd(), Duration::ZERO);
+    peer.write_all(&[42]).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while io.unreaped_count() > 0 {
+        assert!(
+            Instant::now() < deadline,
+            "the ready receive did not complete before cancellation"
+        );
+        io.reap();
+    }
+    let done = finish_split_receive(&io, &release);
+    assert_eq!(done.result.unwrap(), 1);
+    assert_eq!(done.buf.bytes, [42]);
+}
+
+#[test]
+fn a_user_cancel_before_a_detached_deadline_stays_cancelled() {
+    let (ours, _silent) = socket_pair(4096);
+    let (io, id, release) = split_receive(ours.as_raw_fd(), Duration::from_secs(3600));
+    assert_eq!(io.reap(), 0);
+    let transport = uring_of(&io);
+    assert_eq!(transport.aux_in_kernel.load(Ordering::Acquire), 0);
+    assert_eq!(
+        transport
+            .ring()
+            .unwrap()
+            .cq
+            .try_enter()
+            .unwrap()
+            .detached
+            .len(),
+        1
+    );
+    io.cancel(id);
+    let error = finish_split_receive(&io, &release).result.unwrap_err();
+    assert!(Cancelled::is(&error), "{error:?}");
+}
+
 /// The stand-in backend with pieces of at most `max_piece` bytes: every read, write and send
 /// longer than that completes short and is resubmitted for the rest.
 fn short_pieces(max_piece: usize) -> Arc<AsyncIo> {
