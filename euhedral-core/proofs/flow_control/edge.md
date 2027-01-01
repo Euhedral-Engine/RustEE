@@ -9,8 +9,10 @@ payload.
 
 A narrow trusted borrow uses the acquired publication to return a reference
 bounded by the slot's lifetime. The slot stays immutable after publication.
-Its native destructor has exclusive access and takes the payload only when
-the tag is ready.
+The native destructor has exclusive access and supplies the terminal
+invariant state and its publication view. Checked teardown derives the final
+tag from that state and consumes the cell permission to take the original
+payload only when the tag is ready.
 
 # Closure and notification
 

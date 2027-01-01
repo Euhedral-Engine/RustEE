@@ -504,17 +504,45 @@ impl<T> EdgeSlot<T> {
     }
 }
 
+/// Checks the final tag under exclusive access and consumes custody exactly once.
+#[inline]
+fn take_for_drop<T>(
+    atomic: &mut PAtomicWeakU8, payload: &mut PCell<T>,
+    Ghost(key): Ghost<Key>, Tracked(state): Tracked<State<T>>,
+    Tracked(seen): Tracked<ViewSeen>,
+) -> (removed: Option<T>)
+    requires
+        old(atomic).loc() == key.0,
+        old(payload).id() == key.3,
+        TagState::inv(key, state),
+        !(state.1.1.0@ is Installing),
+        state.1.1.0@ is Ready
+            ==> seen@.contains(state.1.1.1.unwrap().thread_view()),
+    ensures
+        removed.is_some() == (state.1.1.0@ is Ready),
+        state.1.1.0@ is Ready ==> removed == Some(state.1.1.1.unwrap().value().value()),
+{
+    let tracked (point, (_, (phase, custody))) = state;
+    let ghost tip = match phase@ {
+        Phase::Ready(write) => write.timestamp,
+        _ => key.1,
+    };
+    proof {
+        let history = point.hist();
+        assert forall|t: nat| #[trigger] history.contains_timestamp(t) implies t <= tip by {}
+    }
+    let tag = atomic.word_for_drop(Tracked(point), Ghost(tip));
+    if *tag == READY {
+        let tracked mut cell = custody.tracked_unwrap().into_inner(seen);
+        Some(payload.take(Tracked(&mut cell)))
+    } else {
+        None
+    }
+}
+
+
 } // verus!
 
 #[cfg(not(verus_keep_ghost))]
-impl<T> Drop for EdgeSlot<T> {
-    fn drop(&mut self) {
-        let tag = self
-            .atomic
-            .word_for_drop(Tracked::assume_new(), Ghost::assume_new());
-        if *tag == READY {
-            // Exclusive access rules out writers and readers. A READY slot owns exactly one payload.
-            drop(self.payload.take(Tracked::assume_new()));
-        }
-    }
-}
+#[path = "edge_slot/teardown.rs"]
+mod teardown;
