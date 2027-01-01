@@ -1,14 +1,16 @@
 # Flow measurements
 
-## Acquisition contention
+## Unitless fixed-point measurements
 
-[AverageFlow](../../src/utils/average_flow.rs) starts empty. A reset returns
-it to that state. A sample above 1,000,000 returns the rejected value and
-leaves the average unchanged. The first valid sample becomes the average.
-Thereafter each step moves toward the sample by the integer part of one
-sixteenth of the distance. Verus checks the arithmetic in both directions,
-including absence of overflow, the bounds between the old and new samples,
-and preservation of the scale. Error formatting remains native.
+[AverageFlow](../../src/utils/average_flow.rs) averages unitless fixed-point
+measurements on the inclusive scale `0..=1_000_000`. It starts empty and
+returns to that state on reset. A sample above the scale returns the rejected
+value and leaves the average unchanged. The first valid sample sets the
+average. Each later valid sample moves the average toward the sample by
+one sixteenth of the distance, rounded down. Verus checks the arithmetic in
+both directions, including absence of overflow, the bounds between the
+previous average and the sample, and preservation of the scale. Error
+formatting remains native.
 
 ## Worker demand
 

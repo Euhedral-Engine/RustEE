@@ -7,15 +7,15 @@ verus! {
 /// The fixed-point scale of an acquisition-contention sample: `SCALE` is full contention.
 pub const ACQUIRE_CONTENTION_SCALE: u64 = 1_000_000;
 
-/// A fixed-point EWMA of samples in `0..=`[`ACQUIRE_CONTENTION_SCALE`], with no clock reads or
-/// floating-point work.
+/// An exponentially weighted moving average of unitless fixed-point measurements
+/// on the inclusive scale `0..=1_000_000`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct AverageFlow {
     value: Option<u64>,
 }
 
 impl AverageFlow {
-    /// Each sample moves the average by `1 / DIVISOR` of its distance from the sample.
+    /// The divisor for the integer step from the current average toward a later sample.
     pub const DIVISOR: u64 = 16;
 
     pub closed spec fn average(&self) -> Option<u64> {
@@ -28,7 +28,8 @@ impl AverageFlow {
         Self { value: None }
     }
 
-    /// Folds in one sample; the first sample since a reset is taken as is.
+    /// The first valid sample sets the average. Each later valid sample moves it toward
+    /// the sample by the distance divided by [`Self::DIVISOR`], rounded down.
     pub fn record(&mut self, sample: u64) -> (out: Result<(), SampleOutOfRange>)
         ensures
             sample > ACQUIRE_CONTENTION_SCALE ==>
@@ -58,7 +59,7 @@ impl AverageFlow {
         Ok(())
     }
 
-    /// The average, once at least one sample has been recorded since the last reset.
+    /// The average after the first valid sample since construction or reset.
     pub fn value(&self) -> (out: Option<u64>)
         ensures out == self.average(),
     {
