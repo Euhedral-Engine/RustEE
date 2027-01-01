@@ -28,6 +28,10 @@ mod contracts;
 mod demand;
 #[path = "../ingest/dead_letter/dispatch.rs"]
 mod dispatch;
+#[path = "../generics/downstream_slot/publication.rs"]
+pub(crate) mod downstream_publication;
+#[path = "../generics/drain_count/state.rs"]
+pub(crate) mod drain_state;
 #[path = "../frames/base/batch.rs"]
 mod frame_batch;
 #[path = "../frames/verus/defaults.rs"]
@@ -56,6 +60,10 @@ mod header_flags;
 mod header_proof;
 #[path = "../frames/base/header_values.rs"]
 pub(crate) mod header_values;
+#[path = "../generics/key_slot/home.rs"]
+pub(crate) mod key_home;
+#[path = "../generics/key_slot/pacing.rs"]
+pub(crate) mod key_pacing;
 #[path = "../frames/once/continuation.rs"]
 mod once_continuation;
 #[path = "../ingest/pipeline_runner/outcome.rs"]
@@ -74,6 +82,8 @@ mod runnable_task;
 mod signal;
 #[path = "../ingest/single_use/slot.rs"]
 mod slot;
+#[path = "../generics/source_cell/claim.rs"]
+pub(crate) mod source_claim;
 #[path = "../frames/step/terminal.rs"]
 mod step_terminal;
 #[path = "../frames/step/transfer.rs"]
