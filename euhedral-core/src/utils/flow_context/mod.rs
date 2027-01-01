@@ -1,5 +1,6 @@
 // verus: proven
 
+mod local;
 #[cfg(verus_keep_ghost)]
 #[path = "verus/permissions.rs"]
 mod permissions;
@@ -11,10 +12,6 @@ use super::local_cell::{_VERUS_VERIFIED_create, _VERUS_VERIFIED_read, _VERUS_VER
 use super::local_cell::{create, read, write};
 use std::cell::Cell;
 use vstd::prelude::*;
-
-thread_local! {
-    static SLOT: Slot = const { Slot::new() };
-}
 
 #[verus_verify]
 struct Slot {
@@ -109,26 +106,6 @@ impl Slot {
         write(&self.active, false);
         proof_with! { Tracked(&mut access.counters) }
         self.context.clear_counters();
-    }
-}
-
-impl FlowContext {
-    /// Runs `f` with this thread's context, or with `None` if the thread has not initialized one.
-    #[inline]
-    pub fn with<R>(f: impl FnOnce(Option<&FlowContext>) -> R) -> R {
-        SLOT.with(|slot| f(slot.current()))
-    }
-
-    /// Gives this thread a context, keeping the counters of one it already has.
-    #[inline]
-    pub fn initialize() {
-        SLOT.with(Slot::initialize);
-    }
-
-    /// Removes this thread's context; a later [`initialize`](Self::initialize) starts from zero.
-    #[inline]
-    pub fn clear() {
-        SLOT.with(Slot::clear);
     }
 }
 

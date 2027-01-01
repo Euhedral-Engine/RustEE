@@ -2,6 +2,7 @@
 //! flow statistics, per-thread flow bookkeeping, and CPU-work calibration.
 
 pub mod average_flow;
+mod average_flow_error;
 pub mod calibration;
 pub mod flow_context;
 pub mod flow_recorder;
