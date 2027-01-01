@@ -1,10 +1,21 @@
 // verus: proven
-use euhedral_data_structures::sync::Mailbox;
+#[cfg(verus_keep_ghost)]
+use euhedral_data_structures::sync::ReleaseOwner;
+use euhedral_data_structures::sync::{ClaimCell, Mailbox};
 #[cfg(verus_keep_ghost)]
 use euhedral_data_structures::sync::{MailboxCompleted, MailboxObservation, ValueAuth};
+use euhedral_weak_memory::atomic_weak::full_fence::LocalOrder;
+#[cfg(verus_keep_ghost)]
+use euhedral_weak_memory::atomic_weak::full_fence::{EventKind, sequenced_before};
 #[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::thread_view::ViewSeen;
 use vstd::prelude::*;
+
+#[cfg(verus_keep_ghost)]
+#[path = "verus/wake_step.rs"]
+mod wake_step;
+#[cfg(verus_keep_ghost)]
+use wake_step::DrainStep;
 
 verus! {
 
@@ -55,4 +66,107 @@ pub(super) fn install_snapshot<T>(mailbox: &Mailbox<T>, installed: &mut T) -> bo
     };
     proof_with! { |= Tracked(outcome) }
     replaced
+}
+
+verus! {
+
+pub(super) struct WakeState<T> {
+    pub(super) threads: T,
+    pub(super) served_epoch: u64,
+}
+
+} // verus!
+
+#[verus_spec(done =>
+    with -> step: Ghost<DrainStep<T>>
+    requires
+        slot.wf(), slot.shared_access(),
+        mailbox.wf(), mailbox.accepts(None),
+        forall|state: WakeState<T>| #[trigger] slot.valid(state),
+        forall|state: WakeState<T>| #[trigger] slot.valid_release(state, Some(ReleaseOwner::standalone())),
+        read_epoch.requires(()),
+        forall|snapshot: &T| #[trigger] notify.requires((snapshot,)),
+    ensures
+        match step@ {
+            DrainStep::ClaimedElsewhere(attempt) => done && match attempt.kind() {
+                EventKind::FailedCas { location, .. } => location == slot.location(),
+                _ => false,
+            },
+            DrainStep::Released { previous_snapshot, snapshot, incoming, old_epoch, served, observed, notified, release, fence, recheck } => {
+                &&& snapshot == incoming.unwrap_or(previous_snapshot)
+                &&& read_epoch.ensures((), served)
+                &&& read_epoch.ensures((), observed)
+                &&& notified == (old_epoch != served || (incoming.is_some() && served != 0))
+                &&& notified ==> notify.ensures((&snapshot,), ())
+                &&& sequenced_before(release, fence)
+                &&& recheck.is_some() == (served == observed)
+                &&& match recheck {
+                    Some((event, sample)) => {
+                        &&& sequenced_before(fence, event)
+                        &&& sample.instance_id() == mailbox.history_id()
+                        &&& done == sample.element().1.is_none()
+                    },
+                    None => !done,
+                }
+            },
+        },
+    opens_invariants any
+)]
+pub(super) fn drain_step<T>(
+    slot: &ClaimCell<WakeState<T>>,
+    mailbox: &Mailbox<T>,
+    read_epoch: impl Fn() -> u64,
+    notify: impl FnOnce(&T),
+) -> bool {
+    let mut order = LocalOrder::begin();
+    proof_decl! { let tracked mut seen = ViewSeen::new(); }
+    let (guard, _attempt, _thread, _) = verus_exec_expr! {
+        slot.try_claim_event(&mut order, Tracked(&mut seen))
+    };
+    if let Some(mut state) = guard {
+        proof_decl! {
+            let ghost old_epoch = state.payload_value().served_epoch;
+            let ghost previous_snapshot = state.payload_value().threads;
+            let ghost mut recheck = None;
+        }
+        proof_with! { => Tracked(_taken) }
+        let replaced = install_snapshot(mailbox, &mut state.threads);
+        let epoch = read_epoch();
+        let notified = serve_epoch(&mut state.served_epoch, epoch, replaced);
+        if notified {
+            notify(&state.threads);
+        }
+        proof_decl! { let ghost snapshot = state.payload_value().threads; }
+        let served = state.served_epoch;
+        let (_release, _fence, _thread, _, _) = state.release_seq_cst_event(&mut order);
+        let observed = read_epoch();
+        let done = if observed == served {
+            let (empty, _read, _event, _reader) = verus_exec_expr! {
+                mailbox.is_empty_seq_cst_event(&mut order, Tracked(None))
+            };
+            proof! {
+                _thread.get().agrees(_reader.get());
+                recheck = Some((_event@, _read@));
+            }
+            empty
+        } else {
+            false
+        };
+        proof_decl! {
+            let ghost incoming = match _taken.1 {
+                Some(value) => Some(value@@),
+                None => None,
+            };
+            let ghost step = DrainStep::Released {
+                previous_snapshot, snapshot, incoming, old_epoch, served, observed, notified,
+                release: _release@, fence: _fence@, recheck,
+            };
+        }
+        proof_with! { |= Ghost(step) }
+        done
+    } else {
+        proof_decl! { let ghost step = DrainStep::ClaimedElsewhere(_attempt@); }
+        proof_with! { |= Ghost(step) }
+        true
+    }
 }
