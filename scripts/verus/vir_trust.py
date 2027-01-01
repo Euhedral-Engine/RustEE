@@ -44,6 +44,8 @@ ROOTS = {"weak": "euhedral_weak_memory", "structures": "euhedral_data_structures
 FILE_LIST = "verus-files.toml"
 PROOF_CLIENTS = "tests/unit/"
 CORE = "euhedral-core"
+VSTD_VERSION = tomllib.loads((ROOT / CORE / "Cargo.toml").read_text())["dependencies"]["vstd"].removeprefix("=")
+VSTD_CMP = f"vstd-{VSTD_VERSION}/std_specs/cmp.rs"
 INGEST_CLIENTS = PROOF_CLIENTS + "ingest/"
 FRAME_BATCH = "src/frames/base/batch.rs"
 FRAME_CLIENTS = {
@@ -949,10 +951,15 @@ def recorder_adapter(record):
 
 
 def derived_average_equality(record):
-    return (record.owner == "euhedral_core::verus::average_flow" and record.source == "std_specs/cmp.rs"
-            and record.mode == "Spec" and not record.external
-            and record.path.rpartition("::")[0] == record.owner
-            and re.fullmatch(r"default%extension_impl%impl&%[0-9]+%%%obeys_eq_spec", last(record.path)))
+    if record.owner != "euhedral_core::verus::average_flow" or record.mode != "Spec" or record.external:
+        return False
+    owner, _, name = record.path.rpartition("::")
+    if owner != record.owner or not re.fullmatch(r"default%extension_impl%impl&%[0-9]+%%%obeys_eq_spec", name):
+        return False
+    # Direct Verus uses a crate-relative span. Cargo uses a registry or versioned vendor directory.
+    source = pathlib.PurePosixPath(record.source)
+    return (record.source == "std_specs/cmp.rs" or source.match(f"registry/src/*/{VSTD_CMP}")
+            or source.match(f"vendor/{VSTD_CMP}"))
 
 
 def check_clients(files, records):
