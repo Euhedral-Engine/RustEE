@@ -952,6 +952,7 @@ impl<T> ClaimGuard<'_, T> {
         &&& unlock.execution() == fence.execution()
         &&& fence.execution() == execution()
         &&& fence.kind() == EventKind::Fence
+        &&& unlock.thread() == thread@
         &&& fence.thread() == thread@
         &&& last == Some(fence)
         &&& sequenced_before(unlock, fence)
@@ -1431,6 +1432,7 @@ impl<T> ClaimGuard<'_, T> {
             outcome@.0@.execution() == outcome@.1@.execution(),
             outcome@.1@.execution() == execution(),
             outcome@.1@.kind() == EventKind::Fence,
+            outcome@.0@.thread() == outcome@.2@,
             outcome@.1@.thread() == outcome@.2@,
             sequenced_before(outcome@.0@, outcome@.1@),
             match outcome@.0@.kind() {
