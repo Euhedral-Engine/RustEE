@@ -19,6 +19,8 @@ impl<T> Slots<T> {
 
     pub(super) closed spec fn value_list(&self) -> Seq<Option<T>> { self.values@ }
 
+    pub(super) closed spec fn free_list(&self) -> Seq<usize> { self.free@ }
+
     pub(super) closed spec fn has_epoch(&self, id: usize, epoch: u64) -> bool {
         &&& epoch > 0
         &&& id < self.epochs@.len()
@@ -32,6 +34,8 @@ impl<T> Slots<T> {
             ==> (#[trigger] self.free@[i]) < self.epochs@.len()
                 && self.epochs@[self.free@[i] as int] == 0
                 && self.values@[self.free@[i] as int].is_none()
+        &&& forall|id: usize| id < self.epochs@.len() && #[trigger] self.epochs@[id as int] == 0
+            ==> self.free@.contains(id)
     }
 
     pub(super) const fn new() -> (slots: Self)
@@ -46,19 +50,50 @@ impl<T> Slots<T> {
             final(self).valid(),
             final(self).has_epoch(id, epoch),
             final(self).value_list()[id as int].is_none(),
-            forall|index: int| 0 <= index < old(self).epoch_list().len() && index != id
-                ==> (#[trigger] final(self).epoch_list()[index]) == old(self).epoch_list()[index]
-                    && final(self).value_list()[index] == old(self).value_list()[index],
+            if old(self).free_list().len() == 0 {
+                &&& id as int == old(self).epoch_list().len()
+                &&& final(self).free_list() == old(self).free_list()
+                &&& final(self).epoch_list() == old(self).epoch_list().push(epoch)
+                &&& final(self).value_list() == old(self).value_list().push(None)
+            } else {
+                &&& id == old(self).free_list().last()
+                &&& old(self).epoch_list()[id as int] == 0
+                &&& final(self).free_list() == old(self).free_list().drop_last()
+                &&& final(self).epoch_list() == old(self).epoch_list().update(id as int, epoch)
+                &&& final(self).value_list() == old(self).value_list()
+            },
+
     {
         match self.free.pop() {
             Some(id) => {
                 self.epochs.set(id, epoch);
+                proof {
+                    let before = old(self).free@;
+                    assert forall|other: usize| other < self.epochs@.len()
+                        && #[trigger] self.epochs@[other as int] == 0
+                        implies self.free@.contains(other) by {
+                        assert(other != id);
+                        assert(old(self).epochs@[other as int] == 0);
+                        assert(before.contains(other));
+                        let position = choose|i: int| 0 <= i < before.len() && before[i] == other;
+                        assert(position < self.free@.len());
+                        assert(self.free@[position] == other);
+                    }
+                }
                 id
             }
             None => {
                 let id = self.values.len();
                 self.values.push(None);
                 self.epochs.push(epoch);
+                proof {
+                    assert forall|other: usize| other < self.epochs@.len()
+                        && #[trigger] self.epochs@[other as int] == 0
+                        implies self.free@.contains(other) by {
+                        assert(other != id);
+                        assert(old(self).epochs@[other as int] == 0);
+                    }
+                }
                 id
             }
         }
@@ -93,6 +128,7 @@ impl<T> Slots<T> {
         ensures
             final(self).valid(),
             final(self).epoch_list() == old(self).epoch_list(),
+            final(self).free_list() == old(self).free_list(),
             final(self).value_list() == old(self).value_list().update(id as int, value),
             previous == old(self).value_list()[id as int],
     {
@@ -106,16 +142,30 @@ impl<T> Slots<T> {
         ensures
             final(self).valid(),
             value == old(self).value_list()[id as int],
-            final(self).epoch_list()[id as int] == 0,
-            final(self).value_list()[id as int].is_none(),
-            forall|index: int| 0 <= index < old(self).epoch_list().len() && index != id
-                ==> (#[trigger] final(self).epoch_list()[index]) == old(self).epoch_list()[index]
-                    && final(self).value_list()[index] == old(self).value_list()[index],
+            final(self).epoch_list() == old(self).epoch_list().update(id as int, 0),
+            final(self).value_list() == old(self).value_list().update(id as int, None),
+            final(self).free_list() == old(self).free_list().push(id),
+
     {
         self.epochs.set(id, 0);
         let mut value = None;
         self.values.set_and_swap(id, &mut value);
         self.free.push(id);
+        proof {
+            let before = old(self).free@;
+            assert forall|other: usize| other < self.epochs@.len()
+                && #[trigger] self.epochs@[other as int] == 0
+                implies self.free@.contains(other) by {
+                let position = if other == id {
+                    before.len() as int
+                } else {
+                    assert(old(self).epochs@[other as int] == 0);
+                    assert(before.contains(other));
+                    choose|i: int| 0 <= i < before.len() && before[i] == other
+                };
+                assert(self.free@[position] == other);
+            }
+        }
         value
     }
 }
