@@ -13,6 +13,7 @@ use vstd::prelude::*;
 
 verus! {
 
+#[verifier::reject_recursive_types(E)]
 pub(super) struct Worker<T, E> {
     pub(super) queue_id: u64,
     pub(super) producer: Producer<E, Multi>,
