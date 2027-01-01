@@ -20,7 +20,7 @@ use super::vertex_operations::{
     COMPLETE, REGISTERED, REGISTERING, RetirementGate, RouteIndex, UNREGISTERED,
     apply_valid_mapping, close_then, complete_registration, dispatch_route, forward_placed_frame,
     materialize_routes, prefers_core_origin, prefers_socket_origin, publish_registration,
-    route_hash_index, route_nonempty, select_route,
+    reserve_routing, route_hash_index, route_nonempty, select_route,
 };
 use super::views::Cell;
 use super::views::View;
@@ -149,6 +149,7 @@ impl Table {
 /// go.
 pub struct RoutingState {
     table: Table,
+    _routing_owner: Option<Arc<()>>,
     vertex: Weak<LatticeVertex>,
 }
 
@@ -343,6 +344,7 @@ pub struct LatticeVertex {
     edge: LatticeEdge,
     name: String,
     downstream_count: usize,
+    routing_owner: Arc<()>,
     core: Arc<RoutingCore>,
     /// Java's `routingUpdateLock` and the state it guards.
     book: LifecycleMutex<Book>,
@@ -449,6 +451,7 @@ impl LatticeVertex {
             edge: LatticeEdge::for_node(registry, Arc::new(AtomicBool::new(false)), this.clone()),
             name,
             downstream_count,
+            routing_owner: Arc::new(()),
             core,
             book: LifecycleMutex::new(Book {
                 references: HashMap::new(),
@@ -519,7 +522,8 @@ impl LatticeVertex {
     /// the new generation drops are closed once the generations routing to them are released.
     ///
     /// Returns false, changing nothing, unless the vertex is draining and open, every active id is
-    /// below [`downstream_count`](Self::downstream_count), and every active id has a handle. The
+    /// below [`downstream_count`](Self::downstream_count), and every active id has a handle.
+    /// An edge must be fresh or reserved by this vertex's live routing generations. The
     /// caller must stop pushes for the drain to mean anything: setting the flag does not wait for
     /// pushes in flight.
     ///
@@ -581,15 +585,22 @@ impl LatticeVertex {
         table.mappings = mappings;
 
         {
+            let owner = Arc::downgrade(&self.routing_owner);
+            let edges: Vec<_> = table.unique_handles().map(|handle| handle.edge()).collect();
             let mut book = self.book.lock();
-            // Java's `drain.get()`: a volatile read here, where `serviceable` reads opaque.
             if !self.edge.drain_flag().load(Ordering::Acquire) || self.is_closed() {
                 return false;
             }
-            for handle in table.unique_handles() {
-                handle.edge().set_parent(Some(&this));
+            if !reserve_routing(
+                &edges,
+                |edge| edge.reserve_routing_owner(&owner),
+                |edge| edge.release_routing_owner(&owner),
+            ) {
+                return false;
+            }
+            for edge in edges {
                 book.references
-                    .entry(key(handle.edge()))
+                    .entry(key(edge))
                     .or_insert_with(|| Reference {
                         generations: 0,
                         retirements: Vec::new(),
@@ -597,19 +608,32 @@ impl LatticeVertex {
                     .generations += 1;
             }
         }
-        // Not under the book: the replaced generation's last holder releases it, and the release takes the book.
-        self.publish(table);
-        true
+
+        let next = self.generation(table);
+        for handle in next.table.unique_handles() {
+            handle.edge().set_parent(Some(&this));
+        }
+        self.edge.registry().set_cell_if(
+            &self.core.routing,
+            |_| !self.core.closed.load(Ordering::SeqCst),
+            Some(next),
+        )
+    }
+
+    fn generation(&self, table: Table) -> Arc<RoutingState> {
+        let routing_owner = (!table.mappings.is_empty()).then(|| self.routing_owner.clone());
+        Arc::new(RoutingState {
+            table,
+            _routing_owner: routing_owner,
+            vertex: self.this.clone(),
+        })
     }
 
     /// Sends a generation with `table` to every worker, and lets go of the one it replaces. Java retires the old state
     /// first and publishes second, so a reader that finds the retired state waits for the writer between the two;
     /// here the new one is published first and no reader waits.
     fn publish(&self, table: Table) {
-        let next = Arc::new(RoutingState {
-            table,
-            vertex: self.this.clone(),
-        });
+        let next = self.generation(table);
         self.edge
             .registry()
             .set_cell(&self.core.routing, Some(next));
@@ -623,14 +647,21 @@ impl LatticeVertex {
         let mut closing = Vec::new();
         let mut retirements = Vec::new();
         {
+            let refs: Vec<_> = table
+                .unique_handles()
+                .map(|handle| (handle, handle.edge()))
+                .collect();
+            let owner = Arc::downgrade(&self.routing_owner);
             let mut book = self.book.lock();
-            for handle in table.unique_handles() {
-                let key = key(handle.edge());
-                let Some(reference) = book.references.get_mut(&key) else {
-                    continue;
-                };
+            for (handle, edge) in refs {
+                let key = key(edge);
+                let reference = book
+                    .references
+                    .get_mut(&key)
+                    .expect("registered generation");
                 reference.generations -= 1;
                 if reference.generations == 0 {
+                    edge.retire_routing_owner(&owner);
                     let reference = book.references.remove(&key).expect("present above");
                     closing.push(handle.clone());
                     retirements.extend(reference.retirements);

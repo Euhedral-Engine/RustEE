@@ -125,6 +125,98 @@ pub(super) fn close_then<T, R>(
     after()
 }
 
+#[derive(PartialEq, Eq)]
+pub(super) enum RoutingReservation {
+    Acquired,
+    Existing,
+    Refused,
+}
+
+pub(super) fn reserve_routing<E>(
+    edges: &[E],
+    reserve: impl Fn(&E) -> RoutingReservation,
+    release: impl Fn(&E),
+) -> (accepted: bool)
+    requires
+        forall|i: int| 0 <= i < edges@.len() ==> #[trigger] reserve.requires((&edges@[i],)),
+        forall|i: int| 0 <= i < edges@.len() ==> #[trigger] release.requires((&edges@[i],)),
+    ensures
+        accepted ==> forall|i: int| 0 <= i < edges@.len() ==>
+            #[trigger] reserve.ensures((&edges@[i],), RoutingReservation::Acquired)
+            || reserve.ensures((&edges@[i],), RoutingReservation::Existing),
+        !accepted ==> exists|failed: int| 0 <= failed < edges@.len()
+            && #[trigger] reserve.ensures((&edges@[failed],), RoutingReservation::Refused)
+            && forall|i: int| 0 <= i < failed ==>
+                #[trigger] reserve.ensures((&edges@[i],), RoutingReservation::Existing)
+                || (reserve.ensures((&edges@[i],), RoutingReservation::Acquired)
+                    && release.ensures((&edges@[i],), ())),
+{
+    let mut acquired = Vec::with_capacity(edges.len());
+    let mut index = 0;
+    while index < edges.len()
+        invariant
+            index <= edges@.len(),
+            acquired@.len() == index,
+            forall|i: int| 0 <= i < edges@.len() ==> #[trigger] reserve.requires((&edges@[i],)),
+            forall|i: int| 0 <= i < edges@.len() ==> #[trigger] release.requires((&edges@[i],)),
+            forall|i: int| 0 <= i < index ==>
+                reserve.ensures((&edges@[i],),
+                    if #[trigger] acquired@[i] { RoutingReservation::Acquired } else { RoutingReservation::Existing }),
+        decreases edges@.len() - index,
+    {
+        match reserve(&edges[index]) {
+            RoutingReservation::Acquired => acquired.push(true),
+            RoutingReservation::Existing => acquired.push(false),
+            RoutingReservation::Refused => {
+                let mut cursor = index;
+                while cursor > 0
+                    invariant
+                        cursor <= index < edges@.len(),
+                        acquired@.len() == index,
+                        forall|i: int| 0 <= i < index ==> #[trigger] release.requires((&edges@[i],)),
+                        forall|i: int| cursor <= i < index && acquired@[i] ==>
+                            #[trigger] release.ensures((&edges@[i],), ()),
+                    decreases cursor,
+                {
+                    cursor -= 1;
+                    if acquired[cursor] {
+                        release(&edges[cursor]);
+                    }
+                }
+                assert forall|i: int| 0 <= i < index implies
+                    #[trigger] reserve.ensures((&edges@[i],), RoutingReservation::Existing)
+                    || (reserve.ensures((&edges@[i],), RoutingReservation::Acquired)
+                        && release.ensures((&edges@[i],), ()))
+                by {
+                    if acquired@[i] {
+                        assert(release.ensures((&edges@[i],), ()));
+                    }
+                }
+                assert(exists|failed: int| 0 <= failed < edges@.len()
+                    && #[trigger] reserve.ensures((&edges@[failed],), RoutingReservation::Refused)
+                    && forall|i: int| 0 <= i < failed ==>
+                        #[trigger] reserve.ensures((&edges@[i],), RoutingReservation::Existing)
+                        || (reserve.ensures((&edges@[i],), RoutingReservation::Acquired)
+                            && release.ensures((&edges@[i],), ()))) by {
+                    let failed = index as int;
+                    assert(reserve.ensures((&edges@[failed],), RoutingReservation::Refused));
+                }
+                return false;
+            }
+        }
+        index += 1;
+    }
+    assert forall|i: int| 0 <= i < edges@.len() implies
+        #[trigger] reserve.ensures((&edges@[i],), RoutingReservation::Acquired)
+        || reserve.ensures((&edges@[i],), RoutingReservation::Existing)
+    by {
+        if acquired@[i] {
+            assert(reserve.ensures((&edges@[i],), RoutingReservation::Acquired));
+        }
+    }
+    true
+}
+
 pub(super) struct RetirementGate {
     pending: usize,
     ready: bool,

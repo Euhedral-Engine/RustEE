@@ -3,11 +3,13 @@ use super::edge_slot::EdgeSlot;
 use super::registry::UpstreamRegistry;
 use super::upstream_queue::UpstreamHandle;
 use super::vertex::LatticeVertex;
+use super::vertex_operations::RoutingReservation;
 use super::views::{Cell, View};
 use crate::control_plane::ControlPlaneCache;
 use crate::frames::{Failure, FrameBox};
 use crate::generics::LatticeReceiver;
 use crate::utils::spin_wait;
+use euhedral_data_structures::sync::LifecycleMutex;
 use std::any::Any;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
@@ -151,11 +153,18 @@ pub struct LatticeEdge {
     /// concrete internal dispatch.
     self_edge: Weak<LatticeEdge>,
     parent: Cell<ParentRef>,
+    routing_owner: LifecycleMutex<RoutingOwner>,
     downstream: EdgeSlot<Downstream>,
     closed: EdgeFlag,
     /// Whether the receiver below was told the edge completed: the closing thread and an attach that finds the
     /// edge closed both try, and the first to take the flag tells.
     told: EdgeFlag,
+}
+
+enum RoutingOwner {
+    Unowned,
+    Owned(Weak<()>),
+    Retired,
 }
 
 impl LatticeEdge {
@@ -180,6 +189,7 @@ impl LatticeEdge {
             node,
             self_edge: Weak::new(),
             parent: registry.cell(),
+            routing_owner: LifecycleMutex::new(RoutingOwner::Unowned),
             downstream: EdgeSlot::new(),
             closed: EdgeFlag::new(),
             told: EdgeFlag::new(),
@@ -236,6 +246,39 @@ impl LatticeEdge {
     /// frame path, and it should not become a reader (a reader's mailbox collects every change of the lattice).
     pub fn parent(&self) -> Option<Arc<dyn LatticeNode>> {
         self.registry.cell_value(&self.parent)?.0.upgrade()
+    }
+
+    pub(super) fn reserve_routing_owner(&self, requester: &Weak<()>) -> RoutingReservation {
+        let mut owner = self.routing_owner.lock();
+        match &*owner {
+            RoutingOwner::Owned(existing) if existing.ptr_eq(requester) => {
+                RoutingReservation::Existing
+            }
+            RoutingOwner::Owned(existing) if existing.strong_count() != 0 => {
+                RoutingReservation::Refused
+            }
+            RoutingOwner::Retired => RoutingReservation::Refused,
+            RoutingOwner::Unowned | RoutingOwner::Owned(_) => {
+                *owner = RoutingOwner::Owned(requester.clone());
+                RoutingReservation::Acquired
+            }
+        }
+    }
+
+    pub(super) fn release_routing_owner(&self, requester: &Weak<()>) {
+        let mut owner = self.routing_owner.lock();
+        debug_assert!(
+            matches!(&*owner, RoutingOwner::Owned(existing) if existing.ptr_eq(requester))
+        );
+        *owner = RoutingOwner::Unowned;
+    }
+
+    pub(super) fn retire_routing_owner(&self, requester: &Weak<()>) {
+        let mut owner = self.routing_owner.lock();
+        debug_assert!(
+            matches!(&*owner, RoutingOwner::Owned(existing) if existing.ptr_eq(requester))
+        );
+        *owner = RoutingOwner::Retired;
     }
 
     /// Makes `parent` the node above this edge, or detaches the edge with `None`. The edge holds its
