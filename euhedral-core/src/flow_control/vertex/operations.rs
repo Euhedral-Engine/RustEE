@@ -222,6 +222,40 @@ impl RetirementGate {
     }
 }
 
+pub(super) fn accepted_mapping(publish: impl FnOnce() -> bool) -> (accepted: bool)
+    requires publish.requires(()),
+    ensures accepted, exists|installed: bool| #[trigger] publish.ensures((), installed),
+{
+    publish();
+    true
+}
+
+pub(super) fn await_attachment(complete: bool, closed: bool, draining: bool) -> (wait: bool)
+    ensures wait == (!complete && !closed && draining),
+{
+    !complete && !closed && draining
+}
+
+pub(super) fn attach_if_open(
+    closed: bool,
+    complete: impl FnOnce(),
+    register: impl FnOnce(),
+) -> (started: bool)
+    requires closed ==> complete.requires(()), !closed ==> register.requires(()),
+    ensures
+        started == !closed,
+        closed ==> complete.ensures((), ()),
+        !closed ==> register.ensures((), ()),
+{
+    if closed {
+        complete();
+        false
+    } else {
+        register();
+        true
+    }
+}
+
 pub(super) fn apply_valid_mapping<M, R, E>(
     mapping: M,
     preflight: impl FnOnce(&M) -> Result<(), E>,

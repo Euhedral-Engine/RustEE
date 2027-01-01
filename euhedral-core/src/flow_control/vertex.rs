@@ -17,9 +17,10 @@ use super::placement::{Placement, SetBeforeStart};
 use super::registry::UpstreamRegistry;
 use super::upstream_queue::{Claim, ClaimKey, UpstreamHandle, note_routed_push};
 use super::vertex_operations::{
-    RetirementGate, RouteIndex, apply_valid_mapping, close_then, dispatch_route,
-    forward_placed_frame, materialize_routes, prefers_core_origin, prefers_socket_origin,
-    reserve_routing, route_hash_index, route_nonempty, select_route,
+    RetirementGate, RouteIndex, accepted_mapping, apply_valid_mapping, attach_if_open,
+    await_attachment, close_then, dispatch_route, forward_placed_frame, materialize_routes,
+    prefers_core_origin, prefers_socket_origin, reserve_routing, route_hash_index, route_nonempty,
+    select_route,
 };
 use super::vertex_registration::Registration;
 use super::views::Cell;
@@ -28,6 +29,7 @@ use crate::control_plane::locality_allows;
 use crate::frames::{Failure, FrameBox};
 use crate::generics::{LatticeReceiver, LatticeSource, LatticeTerminal, SourceCell};
 use crate::ingest::{QueueSource, SingleUseSource};
+use crate::utils::discard_panic_payload;
 use euhedral_data_structures::atomics::CachePadded;
 use euhedral_data_structures::queues::{Consumer, MpscQueue, Multi, Producer, Single};
 use euhedral_data_structures::sync::{HotScope, LifecycleMutex};
@@ -523,9 +525,10 @@ impl LatticeVertex {
     ///
     /// Returns false, changing nothing, unless the vertex is draining and open, every active id is
     /// below [`downstream_count`](Self::downstream_count), and every active id has a handle.
-    /// An edge must be fresh or reserved by this vertex's live routing generations. The
-    /// caller must stop pushes for the drain to mean anything: setting the flag does not wait for
-    /// pushes in flight.
+    /// An edge must be fresh or reserved by this vertex's live routing generations.
+    /// A successful reservation returns true even if a concurrent close prevents publication.
+    /// The caller must stop pushes for the drain to mean anything: setting the flag does not
+    /// wait for pushes in flight.
     ///
     /// # Panics
     ///
@@ -613,11 +616,13 @@ impl LatticeVertex {
         for handle in next.table.unique_handles() {
             handle.edge().set_parent(Some(&this));
         }
-        self.edge.registry().set_cell_if(
-            &self.core.routing,
-            |_| !self.core.closed.load(Ordering::SeqCst),
-            Some(next),
-        )
+        accepted_mapping(|| {
+            self.edge.registry().set_cell_if(
+                &self.core.routing,
+                |_| !self.core.closed.load(Ordering::SeqCst),
+                Some(next),
+            )
+        })
     }
 
     fn generation(&self, table: Table) -> Arc<RoutingState> {
@@ -676,7 +681,8 @@ impl LatticeVertex {
         let close_retirements = close_then(
             &closing,
             |handle| {
-                if panic::catch_unwind(AssertUnwindSafe(|| handle.close())).is_err() {
+                if let Err(payload) = panic::catch_unwind(AssertUnwindSafe(|| handle.close())) {
+                    discard_panic_payload(payload);
                     log::error!(target: &self.name, "failed to close a retired downstream");
                 }
             },
@@ -716,7 +722,8 @@ impl LatticeVertex {
     }
 
     /// Closes the vertex to routing, then runs `after_routes_retire` once every generation has
-    /// been released and every downstream closed; at once if that has already happened.
+    /// been released and every downstream closed while this vertex is live. Dropping the last
+    /// vertex owner hands off pending callbacks without waiting for held generations.
     pub fn close_after_routes_retire(&self, after_routes_retire: impl FnOnce() + Send + 'static) {
         let after_routes_retire: Retirement = Box::new(after_routes_retire);
         {
@@ -993,7 +1000,8 @@ impl LatticeNode for LatticeVertex {
 }
 
 fn run_retirement(name: &str, action: Retirement) {
-    if panic::catch_unwind(AssertUnwindSafe(action)).is_err() {
+    if let Err(payload) = panic::catch_unwind(AssertUnwindSafe(action)) {
+        discard_panic_payload(payload);
         log::error!(target: name, "failed to retire a downstream owner");
     }
 }
@@ -1253,14 +1261,15 @@ struct RegistrationAbort<'a> {
 
 impl Drop for RegistrationAbort<'_> {
     fn drop(&mut self) {
-        if self.armed
-            && self.interceptor.finish()
-            && let Err(payload) = panic::catch_unwind(AssertUnwindSafe(|| {
-                self.interceptor.let_go_of_the_source(true);
-            }))
-        {
-            // A cleanup panic or its payload must not replace the publication panic.
-            std::mem::forget(payload);
+        if self.armed {
+            self.interceptor.finish_with(|| {
+                if let Err(payload) = panic::catch_unwind(AssertUnwindSafe(|| {
+                    self.interceptor.let_go_of_the_source(true);
+                })) {
+                    // A cleanup panic or its payload must not replace the publication panic.
+                    std::mem::forget(payload);
+                }
+            });
         }
     }
 }
@@ -1356,14 +1365,23 @@ impl UpstreamInterceptor {
         if self.registration.is_complete(Ordering::SeqCst) {
             self.let_go_of_the_source(true);
         }
-        let vertex = self.vertex.upgrade();
-        if let Some(vertex) = &vertex {
-            crate::utils::spin_wait::await_while(|| {
-                !self.is_complete_direct() && vertex.is_draining()
-            });
-        }
-        self.register_handle(handle);
-        if vertex.is_none_or(|vertex| vertex.is_closed()) {
+        let Some(vertex) = self.vertex.upgrade() else {
+            self.complete();
+            return true;
+        };
+        crate::utils::spin_wait::await_while(|| {
+            await_attachment(
+                self.is_complete_direct(),
+                vertex.is_closed(),
+                vertex.is_draining(),
+            )
+        });
+        let started = attach_if_open(
+            vertex.core.closed.load(Ordering::SeqCst),
+            || self.complete(),
+            || self.register_handle(handle),
+        );
+        if started && vertex.is_closed() {
             self.complete();
         }
         true
@@ -1373,7 +1391,7 @@ impl UpstreamInterceptor {
         let _ = self.registration.publish(
             handle,
             || self.registry.count_handle(),
-            || self.registry.remove_handle(),
+            |_| self.registry.remove_handle(),
             |handle| {
                 let mut abort = RegistrationAbort {
                     interceptor: self,
@@ -1395,7 +1413,13 @@ impl UpstreamInterceptor {
 
     /// Marks the interceptor complete; returns whether this call did.
     fn finish(&self) -> bool {
-        self.registration.finish(|| self.registry.remove_handle()).0
+        self.finish_with(|| {})
+    }
+
+    fn finish_with(&self, on_first: impl FnOnce()) -> bool {
+        self.registration
+            .finish(|_| self.registry.remove_handle(), on_first)
+            .0
     }
 
     /// Drops the source, after completing it if `complete_it`, once no `pull` or `request` of it

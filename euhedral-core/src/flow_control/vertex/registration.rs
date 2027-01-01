@@ -8,6 +8,9 @@ use vstd::cell::CellId;
 use vstd::invariant::InvariantPredicate;
 use vstd::open_atomic_invariant;
 use vstd::prelude::*;
+use vstd::resource::Loc;
+use vstd::resource::algebra::Resource;
+use vstd::resource::frac::FractionRA;
 
 verus! {
 
@@ -18,8 +21,9 @@ const REGISTERING: u8 = 1;
 pub(super) const REGISTERED: u8 = 2;
 pub(super) const COMPLETE: u8 = 3;
 
-type State = (AtomicPointsTo<u8>, Ghost<nat>);
-type Key = (CellId, nat);
+pub(super) type CountObligation = Resource<FractionRA>;
+type State = (AtomicPointsTo<u8>, (Ghost<nat>, Option<CountObligation>));
+type Key = (CellId, nat, Loc);
 
 spec fn valid_step(before: u8, after: u8) -> bool {
     after == COMPLETE || (after <= REGISTERED && after as int == before as int + 1)
@@ -40,7 +44,13 @@ struct RegistrationState;
 
 impl InvariantPredicate<Key, State> for RegistrationState {
     closed spec fn inv(key: Key, state: State) -> bool {
-        state.0.loc() == key.0 && ordered_state(state.0.hist(), key.1, state.1@)
+        &&& state.0.loc() == key.0
+        &&& ordered_state(state.0.hist(), key.1, state.1.0@)
+        &&& state.1.1.is_some() == (
+            state.0.hist().value(state.1.0@) == REGISTERED
+            || state.0.hist().value(state.1.0@) == UNREGISTERED
+        )
+        &&& state.1.1 matches Some(count) ==> count.loc() == key.2 && count.value() == FractionRA::Frac(1real)
     }
 }
 
@@ -115,7 +125,8 @@ impl Registration {
 
     pub(super) const fn new() -> (registration: Self) {
         let (phase, Tracked(points), Tracked(initial), Ghost(start)) = PAtomicWeakU8::new(UNREGISTERED);
-        let ghost key = (phase.loc(), start);
+        let tracked count = Resource::alloc(FractionRA::Frac(1real));
+        let ghost key = (phase.loc(), start, count.loc());
         proof {
             let history = points.hist();
             assert(history.get(start) == Some((UNREGISTERED, initial@)));
@@ -125,23 +136,39 @@ impl Registration {
                 }
             }
         }
-        let tracked history = ObjectiveInvariant::new(key, (points, Ghost(start)), 0);
+        let tracked history = ObjectiveInvariant::new(key, (points, (Ghost(start), Some(count))), 0);
         Self { phase, history: Tracked(history) }
     }
 
-    fn advance(&self, current: u8, next: u8, Tracked(view): Tracked<&mut ViewSeen>)
-        -> (result: Result<u8, u8>)
-        requires next <= REGISTERED, valid_step(current, next),
-        ensures match result {
-            Ok(observed) => observed == current,
-            Err(observed) => observed <= COMPLETE && observed != current,
-        },
+    pub(super) closed spec fn obligation(&self) -> Loc { self.history@.constant().2 }
+
+    pub(super) open spec fn owns_count(&self, count: CountObligation) -> bool {
+        count.loc() == self.obligation() && count.value() == FractionRA::Frac(1real)
+    }
+
+    fn advance(
+        &self, current: u8, next: u8, Tracked(view): Tracked<&mut ViewSeen>,
+        Tracked(input): Tracked<Option<CountObligation>>,
+    )
+        -> (result: (Result<u8, u8>, Tracked<Option<CountObligation>>))
+        requires
+            next <= REGISTERED, valid_step(current, next),
+            input.is_some() == (next == REGISTERED),
+            input matches Some(obligation) ==> self.owns_count(obligation),
+        ensures
+            match result.0 {
+                Ok(observed) => observed == current
+                    && result.1@.is_some() == (next == REGISTERING)
+                    && (result.1@ matches Some(obligation) ==> self.owns_count(obligation)),
+                Err(observed) => observed <= COMPLETE && observed != current && result.1@ == input,
+            },
     {
+        let tracked mut count = input;
         proof { use_type_invariant(self); }
         let result;
         open_atomic_invariant!(self.history.borrow().inner() => state => {
             let ghost before = state.0.hist();
-            let ghost tip = state.1@;
+            let ghost tip = state.1.0@;
             let ghost start = self.history@.constant().1;
             let (outcome, Ghost(update)) = self.phase.compare_exchange(
                 current, next, Ordering::SeqCst, Ordering::SeqCst,
@@ -154,7 +181,13 @@ impl Registration {
                         let source = update.load_timestamp;
                         assert(before.get_value(source) == Some(observed));
                         append_state(before, state.0.hist(), start, tip, source, next, update);
-                        state.1 = Ghost(tip + 1);
+                        state.1.0 = Ghost(tip + 1);
+                        assert(before.value(tip) == observed);
+                        if next == REGISTERED {
+                            state.1.1 = Some(count.tracked_take());
+                        } else {
+                            count = Some(state.1.1.tracked_take());
+                        }
                     },
                     Err(observed) => {
                         assert(before.get_value(update.load_timestamp) == Some(observed));
@@ -163,7 +196,7 @@ impl Registration {
                 }
             }
         });
-        result
+        (result, Tracked(count))
     }
 
     #[inline]
@@ -184,40 +217,62 @@ impl Registration {
         &self,
         handle: H,
         increment: impl FnOnce(),
-        decrement: impl FnOnce(),
+        decrement: impl FnOnce(Tracked<CountObligation>),
         publish: impl FnOnce(H),
     ) -> (outcome: Option<bool>)
-        requires increment.requires(()), decrement.requires(()), publish.requires((handle,)),
+        requires
+            increment.requires(()), publish.requires((handle,)),
+            forall|count: Tracked<CountObligation>| self.owns_count(count@) ==>
+                #[trigger] decrement.requires((count,)),
         ensures
             outcome == Some(true) ==> increment.ensures((), ()) && publish.ensures((handle,), ()),
-            outcome == Some(false) ==> increment.ensures((), ()) && decrement.ensures((), ()),
+            outcome == Some(false) ==> increment.ensures((), ())
+                && exists|count: Tracked<CountObligation>| self.owns_count(count@)
+                    && #[trigger] decrement.ensures((count,), ()),
     {
         let tracked mut view = ViewSeen::new();
-        if self.advance(UNREGISTERED, REGISTERING, Tracked(&mut view)).is_err() {
+        let (started, Tracked(count)) = self.advance(
+            UNREGISTERED, REGISTERING, Tracked(&mut view), Tracked(None),
+        );
+        if started.is_err() {
             return None;
         }
         increment();
-        if self.advance(REGISTERING, REGISTERED, Tracked(&mut view)).is_err() {
-            decrement();
+        let (settled, Tracked(count)) = self.advance(
+            REGISTERING, REGISTERED, Tracked(&mut view), Tracked(count),
+        );
+        if settled.is_err() {
+            let tracked remaining = count.tracked_unwrap();
+            decrement(Tracked(remaining));
             return Some(false);
         }
         publish(handle);
         Some(true)
     }
 
-    pub(super) fn finish(&self, remove: impl FnOnce()) -> (outcome: (bool, Ghost<u8>))
-        requires remove.requires(()),
+    pub(super) fn finish(
+        &self,
+        remove: impl FnOnce(Tracked<CountObligation>),
+        on_first: impl FnOnce(),
+    ) -> (outcome: (bool, Ghost<u8>))
+        requires
+            on_first.requires(()),
+            forall|count: Tracked<CountObligation>| self.owns_count(count@) ==>
+                #[trigger] remove.requires((count,)),
         ensures
             outcome.0 == (outcome.1@ != COMPLETE),
             outcome.1@ <= COMPLETE,
-            outcome.1@ == REGISTERED ==> remove.ensures((), ()),
+            outcome.0 ==> on_first.ensures((), ()),
+            outcome.1@ == REGISTERED ==> exists|count: Tracked<CountObligation>|
+                self.owns_count(count@) && #[trigger] remove.ensures((count,), ()),
     {
         proof { use_type_invariant(self); }
         let tracked mut view = ViewSeen::new();
         let previous;
+        let tracked mut count = None;
         open_atomic_invariant!(self.history.borrow().inner() => state => {
             let ghost before = state.0.hist();
-            let ghost tip = state.1@;
+            let ghost tip = state.1.0@;
             let ghost start = self.history@.constant().1;
             let (observed, Ghost(update)) = self.phase.swap(
                 COMPLETE, Ordering::SeqCst, Tracked(&mut view), Tracked(&mut state.0),
@@ -228,13 +283,23 @@ impl Registration {
                 assert(before.get_value(source) == Some(observed));
                 assert(before.value(source) == observed);
                 append_state(before, state.0.hist(), start, tip, source, COMPLETE, update);
-                state.1 = Ghost(tip + 1);
+                state.1.0 = Ghost(tip + 1);
+                if observed == REGISTERED {
+                    count = Some(state.1.1.tracked_take());
+                } else {
+                    state.1.1 = None;
+                }
             }
         });
         if previous == REGISTERED {
-            remove();
+            let tracked remaining = count.tracked_unwrap();
+            remove(Tracked(remaining));
         }
-        (previous != COMPLETE, Ghost(previous))
+        let first = previous != COMPLETE;
+        if first {
+            on_first();
+        }
+        (first, Ghost(previous))
     }
 }
 
