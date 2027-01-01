@@ -12,7 +12,7 @@ use std::ops::{Deref, DerefMut};
 /// Successful and failed claims use sequential consistency for wakeups.
 pub struct SourceCell<T> {
     value: UnsafeCell<T>,
-    /// The token of the thread inside, or 0.
+    /// Token of the thread that entered, or 0.
     inside: Gate,
 }
 
@@ -39,8 +39,8 @@ impl<T> SourceCell<T> {
     ///
     /// # Panics
     ///
-    /// If the cell is already entered: "again on the same thread (a nested entry)" or "from
-    /// another thread while one is inside". The check is made in every build.
+    /// Panics in every build if the cell is already entered. The diagnostic compares the
+    /// calling thread with the thread that entered, even if the guard has since moved.
     #[inline]
     #[track_caller]
     pub fn enter(&self) -> SourceGuard<'_, T> {
@@ -51,7 +51,7 @@ impl<T> SourceCell<T> {
         }
     }
 
-    /// The claim: `Err(true)` when this thread holds it, `Err(false)` when another does.
+    /// A refusal reports whether the calling thread made the active claim.
     #[inline]
     fn claim(&self) -> Result<SourceGuard<'_, T>, bool> {
         let token = thread_token();
