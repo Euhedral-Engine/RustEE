@@ -1,8 +1,11 @@
 //! The workspace reader: every source file of every member and the root's tests (each member's `probes` folder
 //! excepted), and the Cargo manifests' tables. It fails closed: a directory it cannot read is an error.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+
+use super::Token;
 
 /// One source file: its path from the workspace root, the member it belongs to and its text.
 pub(super) struct Source {
@@ -142,4 +145,118 @@ pub(super) fn package_name(text: &str) -> Option<String> {
         .1
         .iter()
         .find_map(|l| value_of(l, "name"))
+}
+
+/// Modules reachable from one conventional library root in the native and release Verus builds.
+pub(super) fn module_reachability(
+    root: &str,
+    sources: &BTreeMap<&str, (&Source, &[Token])>,
+    proof: bool,
+) -> BTreeSet<String> {
+    use super::rules::close_of;
+
+    let mut visited = BTreeSet::new();
+    let mut pending = vec![(root.to_owned(), true)];
+    while let Some((path, redirected_mount)) = pending.pop() {
+        let Some(&(source, body)) = sources.get(path.as_str()) else {
+            continue;
+        };
+        if !visited.insert(path.clone()) {
+            continue;
+        }
+        let (parent, file) = path.rsplit_once('/').unwrap();
+        let dir = if redirected_mount || matches!(file, "lib.rs" | "mod.rs") {
+            parent.to_owned()
+        } else {
+            path.strip_suffix(".rs").unwrap().to_owned()
+        };
+        let lines: Vec<&str> = source.text.lines().collect();
+        let text = |at: usize| body.get(at).map_or("", |token| token.text.as_str());
+        let mut enabled = true;
+        let mut redirected = None;
+        let mut at = 0;
+        while at < body.len() {
+            let inner = text(at + 1) == "!";
+            let open = at + 1 + usize::from(inner);
+            if text(at) == "#" && text(open) == "[" {
+                let end = close_of(body, open);
+                if text(open + 1) == "cfg" {
+                    let attribute: Vec<_> = body[open + 1..end]
+                        .iter()
+                        .map(|token| token.text.as_str())
+                        .collect();
+                    enabled &= match attribute.as_slice() {
+                        ["cfg", "(", "verus_keep_ghost", ")"] => proof,
+                        ["cfg", "(", "not", "(", "verus_keep_ghost", ")", ")"] => !proof,
+                        _ => false,
+                    };
+                }
+                if text(open + 1) == "cfg_attr"
+                    && body[open + 1..end]
+                        .iter()
+                        .any(|t| matches!(t.text.as_str(), "path" | "cfg"))
+                {
+                    enabled = false;
+                }
+                if inner && !enabled {
+                    visited.remove(&path);
+                    break;
+                }
+                if text(open + 1) == "path" {
+                    redirected = Some(
+                        lines[body[at].line - 1]
+                            .trim()
+                            .strip_prefix("#[path = \"")
+                            .and_then(|line| line.split_once("\"]").map(|(path, _)| path))
+                            .and_then(|relative| resolve_path(parent, relative)),
+                    );
+                }
+                at = end + 1;
+                continue;
+            }
+            if text(at) == "mod" && text(at + 2) == ";" && enabled {
+                let name = text(at + 1);
+                match redirected.take() {
+                    Some(Some(target)) => pending.push((target, true)),
+                    Some(None) => {}
+                    None => {
+                        let flat = format!("{dir}/{name}.rs");
+                        let nested = format!("{dir}/{name}/mod.rs");
+                        if !sources.contains_key(flat.as_str()) {
+                            pending.push((nested, false));
+                        } else if !sources.contains_key(nested.as_str()) {
+                            pending.push((flat, false));
+                        }
+                    }
+                }
+            }
+            if matches!(text(at), ";" | "{") {
+                enabled = true;
+                redirected = None;
+            }
+            at = if matches!(text(at), "(" | "[" | "{") {
+                close_of(body, at) + 1
+            } else {
+                at + 1
+            };
+        }
+    }
+    visited
+}
+
+pub(super) fn resolve_path(parent: &str, relative: &str) -> Option<String> {
+    if relative.starts_with('/') || relative.contains(['\\', '"']) {
+        return None;
+    }
+    let mut parts: Vec<_> = parent.split('/').collect();
+    for part in relative.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop()?;
+            }
+            _ => parts.push(part),
+        }
+    }
+    Some(parts.join("/"))
 }
