@@ -1133,9 +1133,37 @@ impl RetainedCache {
         requires self.owns(&contents), fetch.requires(()),
         ensures
             self.owns(&after@),
-            after@.value().entries().take(contents.value().entries().len() as int)
-                =~= contents.value().entries(),
-            output is Cold ==> after@.value().entries() == contents.value().entries(),
+            ({
+                let before = contents.value().entries();
+                let entries = after@.value().entries();
+                &&& before.len() <= entries.len()
+                &&& entries.take(before.len() as int) =~= before
+                &&& if retained_projection::<T>(before, epoch, None) {
+                    exists|fetched: CacheFetch| #[trigger] fetch.ensures((), fetched)
+                        && match fetched {
+                            CacheFetch::Value(owner) => entries == before.push((epoch, owner))
+                                && match output {
+                                    CacheRead::Answer(value) =>
+                                        {
+                                            let allocation = strong_allocation(&owner);
+                                            &&& value.is_some() <==> stored_type::<T>(allocation)
+                                            &&& value.is_some() ==> *value.unwrap() == stored_value::<T>(allocation)
+                                        },
+                                    CacheRead::Cold => false,
+                                },
+                            CacheFetch::Cold => entries == before && output is Cold,
+                            CacheFetch::Nothing => entries == before && match output {
+                                CacheRead::Answer(value) => value.is_none(),
+                                CacheRead::Cold => false,
+                            },
+                        }
+                } else {
+                    entries == before && match output {
+                        CacheRead::Answer(value) => retained_projection(before, epoch, Some(value)),
+                        CacheRead::Cold => false,
+                    }
+                }
+            }),
     )]
     pub(super) fn read<T: Send + Sync + 'static>(
         &self,
@@ -1147,10 +1175,17 @@ impl RetainedCache {
             self.get(epoch)
         };
         let result = match cached {
-            Some(value) => (
-                CacheRead::Answer(value),
-                verus_exec_expr! { Tracked(contents) },
-            ),
+            Some(value) => {
+                proof! {
+                    let entries = contents.value().entries();
+                    let i = choose|i: int| 0 <= i < entries.len() && (#[trigger] entries[i]).0 == epoch;
+                    assert(!retained_projection::<T>(entries, epoch, None));
+                }
+                (
+                    CacheRead::Answer(value),
+                    verus_exec_expr! { Tracked(contents) },
+                )
+            }
             None => match fetch() {
                 CacheFetch::Value(owner) => {
                     proof_decl! { let tracked after; }

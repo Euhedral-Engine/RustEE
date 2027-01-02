@@ -146,8 +146,26 @@ impl ColdCache {
         requires self.owns(&contents), fetch.requires(()),
         ensures
             self.owns(&after@),
-            Self::entries(&after@).take(Self::entries(&contents).len() as int)
-                =~= Self::entries(&contents),
+            ({
+                let before = Self::entries(&contents);
+                let entries = Self::entries(&after@);
+                &&& before.len() <= entries.len()
+                &&& entries.take(before.len() as int) =~= before
+                &&& if super::retained_projection::<T>(before, epoch, None) {
+                    exists|fetched: Option<Value>| #[trigger] fetch.ensures((), fetched)
+                        && match fetched {
+                            Some(owner) => entries == before.push((epoch, owner))
+                                && {
+                                    let allocation = super::native::strong_allocation(&owner);
+                                    &&& output.is_some() <==> super::native::stored_type::<T>(allocation)
+                                    &&& output.is_some() ==> *output.unwrap() == super::native::stored_value::<T>(allocation)
+                                },
+                            None => entries == before && output.is_none(),
+                        }
+                } else {
+                    entries == before && super::retained_projection(before, epoch, Some(output))
+                }
+            }),
     )]
     pub(in crate::flow_control) fn read<T: Send + Sync + 'static>(
         &self,
@@ -160,7 +178,14 @@ impl ColdCache {
             self.get(epoch)
         };
         let result = match cached {
-            Some(value) => (value, verus_exec_expr! { Tracked(restored) }),
+            Some(value) => {
+                proof! {
+                    let entries = Self::entries(&restored);
+                    let i = choose|i: int| 0 <= i < entries.len() && (#[trigger] entries[i]).0 == epoch;
+                    assert(!super::retained_projection::<T>(entries, epoch, None));
+                }
+                (value, verus_exec_expr! { Tracked(restored) })
+            }
             None => match fetch() {
                 Some(owner) => {
                     proof_decl! { let tracked after; }
