@@ -375,6 +375,41 @@ fn complete_while_accepting_never_frees_the_receiver_in_use() {
 }
 
 #[test]
+fn racing_attaches_install_one_receiver_and_refuse_the_rest() {
+    const ATTACHERS: usize = if cfg!(miri) { 3 } else { 8 };
+    let rounds = if cfg!(miri) { 3 } else { 200 };
+    for _ in 0..rounds {
+        let source = Arc::new(LatticeHotSource::new());
+        let receivers: Vec<Arc<Tally>> =
+            (0..ATTACHERS).map(|_| Arc::new(Tally::default())).collect();
+        let barrier = Barrier::new(ATTACHERS);
+        thread::scope(|scope| {
+            for receiver in &receivers {
+                let (source, barrier) = (&source, &barrier);
+                scope.spawn(move || {
+                    barrier.wait();
+                    source.clone().add_downstream(receiver.clone());
+                });
+            }
+        });
+        let attached: Vec<_> = receivers
+            .iter()
+            .filter(|receiver| receiver.upstreams.load(Ordering::SeqCst) == 1)
+            .collect();
+        assert_eq!(attached.len(), 1);
+        let refused: usize = receivers
+            .iter()
+            .map(|receiver| receiver.errors.load(Ordering::SeqCst))
+            .sum();
+        assert_eq!(refused, ATTACHERS - 1);
+
+        let outcomes = Arc::new(Outcomes::default());
+        source.accept(Counted::new(1, &outcomes));
+        assert_eq!(attached[0].pushes.load(Ordering::SeqCst), 1);
+    }
+}
+
+#[test]
 fn dropping_the_source_drops_every_receiver_it_kept() {
     // One receiver attached and not completed, one refused.
     let live = Arc::new(LatticeHotSource::new());
@@ -460,10 +495,12 @@ fn attach_racing_complete_tells_every_receiver_exactly_once() {
         });
 
         for receiver in first.iter().chain(&attached) {
-            if receiver.errors.load(Ordering::SeqCst) == 0 {
+            let errors = receiver.errors.load(Ordering::SeqCst);
+            if errors == 0 {
                 assert_eq!(receiver.upstreams.load(Ordering::SeqCst), 1);
                 assert_eq!(receiver.completes.load(Ordering::SeqCst), 1);
             } else {
+                assert_eq!(errors, 1);
                 assert_eq!(receiver.upstreams.load(Ordering::SeqCst), 0);
                 assert_eq!(receiver.completes.load(Ordering::SeqCst), 0);
             }

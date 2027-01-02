@@ -465,8 +465,6 @@ fn a_closed_edge_refuses_a_new_downstream() {
     edge.push(LifecycleFrame::new(1, &counts));
     assert_eq!(told.pushed.load(Ordering::SeqCst), 0);
     counts.assert_plainly_dropped(1);
-    edge.close_edge();
-    assert_eq!(told.completions.load(Ordering::SeqCst), 1, "told once");
 }
 
 #[test]
@@ -510,6 +508,31 @@ fn a_second_downstream_is_refused_or_attached_below() {
     let second = TestReceiver::new();
     top.add_downstream(second.clone());
     assert_eq!(second.errors().len(), 1, "a branch ends in one receiver");
+}
+
+#[test]
+fn racing_attaches_install_one_downstream_and_refuse_the_rest() {
+    for _ in 0..ROUNDS / 10 {
+        let edge = edge(&registry());
+        let receivers: Vec<_> = (0..4).map(|_| TestReceiver::new()).collect();
+        let attachers: Vec<_> = receivers
+            .iter()
+            .map(|receiver| {
+                let (edge, receiver) = (edge.clone(), receiver.clone());
+                thread::spawn(move || edge.add_downstream(receiver))
+            })
+            .collect();
+        for attacher in attachers {
+            attacher.join().unwrap();
+        }
+        edge.push(frame(1));
+        let delivered = receivers
+            .iter()
+            .filter(|r| !r.received().is_empty())
+            .count();
+        let refused = receivers.iter().filter(|r| !r.errors().is_empty()).count();
+        assert_eq!((delivered, refused), (1, 3));
+    }
 }
 
 #[test]

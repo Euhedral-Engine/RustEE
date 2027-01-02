@@ -1226,6 +1226,33 @@ fn the_shuffle_advances_when_several_contended_handles_return() {
 }
 
 #[test]
+fn a_full_shuffle_window_flushes_before_taking_more() {
+    let (handles, producer, consumer) = MpscQueue::new_with_handles(64);
+    let count = Arc::new(PaddedAtomicLong::new(0));
+    let mut queue = UpstreamQueue::new(
+        None,
+        UpstreamHandoff::from_handles(consumer, producer),
+        count.clone(),
+        2,
+    );
+    let added: Vec<Arc<TestHandle>> = (0..5)
+        .map(|_| {
+            let handle = Arc::new(TestHandle::default());
+            handle.set_available(false);
+            assert!(handles.producer().offer(Entry::new(handle.clone())).is_ok());
+            count.increment_and_get();
+            handle
+        })
+        .collect();
+
+    queue.pull(&mut |_| {}, &mut |_| false, 64);
+
+    assert!(queue.custody.shuffle.is_empty());
+    assert_eq!(handles.size_long(), 5);
+    assert!(added.iter().all(|handle| handle.attempts() == 1));
+}
+
+#[test]
 fn completed_handles_leave_the_queue() {
     let mut fixture = Fixture::new();
     let completed = fixture.add_test();
