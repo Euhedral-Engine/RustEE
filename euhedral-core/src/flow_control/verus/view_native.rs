@@ -4,8 +4,9 @@
 #[cfg(verus_keep_ghost)]
 use super::Held;
 use super::RetainedCache;
+use super::cold::ColdCache;
 use std::any::Any;
-use std::cell::{Ref, RefCell, RefMut};
+use std::cell::{Cell, Ref, RefCell, RefMut};
 #[cfg(verus_keep_ghost)]
 use std::ops::{Deref, DerefMut};
 use std::sync::Arc;
@@ -191,6 +192,16 @@ pub assume_specification<'a, 'b, T: ?Sized>[<RefMut<'a, T> as DerefMut>::deref_m
 ;
 
 
+/// Standard RefCell with its underlying mutation API sealed behind the permission.
+#[repr(transparent)]
+pub(in crate::flow_control) struct ManagedRefCell<T>(RefCell<T>);
+
+impl<T> ManagedRefCell<T> {
+    pub closed spec fn inner(&self) -> &RefCell<T> {
+        &self.0
+    }
+}
+
 /// Exclusive proof ownership of the contents between successful borrows.
 #[allow(dead_code, reason = "erased RefCell continuity permission")]
 pub tracked struct CellContents<T> {
@@ -199,7 +210,9 @@ pub tracked struct CellContents<T> {
 }
 
 impl<T> CellContents<T> {
-    pub closed spec fn matches(&self, cell: &RefCell<T>) -> bool { self.cell == *cell }
+    pub closed spec fn matches(&self, cell: &ManagedRefCell<T>) -> bool { self.cell == *cell.inner() }
+
+    pub closed spec fn owner(&self) -> RefCell<T> { self.cell }
 
     pub closed spec fn value(&self) -> T { self.value }
 }
@@ -232,13 +245,13 @@ impl<'a, T> BorrowedContents<'a, T> {
 #[verifier::external_body]
 #[inline]
 pub(in crate::flow_control) fn borrow_shared_contents<'a, T>(
-    cell: &'a RefCell<T>,
+    cell: &'a ManagedRefCell<T>,
     Tracked(contents): Tracked<&'a CellContents<T>>,
 ) -> (guard: Ref<'a, T>)
     requires contents.matches(cell),
-    ensures shared_owner(&guard) == cell, *shared_value(&guard) == contents.value(),
+    ensures shared_owner(&guard) == cell.inner(), *shared_value(&guard) == contents.value(),
 {
-    cell.borrow()
+    cell.0.borrow()
 }
 
 #[verifier::external_body]
@@ -253,25 +266,96 @@ pub(in crate::flow_control) fn release_shared<T>(guard: Ref<'_, T>)
 #[verifier::external_body]
 #[inline]
 pub(in crate::flow_control) fn borrow_contents<'a, T>(
-    cell: &'a RefCell<T>,
+    cell: &'a ManagedRefCell<T>,
     Tracked(contents): Tracked<CellContents<T>>,
 ) -> (borrowed: BorrowedContents<'a, T>)
     requires contents.matches(cell),
-    ensures borrowed.owner() == cell, borrowed.value() == contents.value(),
+    ensures borrowed.owner() == cell.inner(), borrowed.value() == contents.value(),
 {
-    BorrowedContents { guard: cell.borrow_mut() }
+    BorrowedContents { guard: cell.0.borrow_mut() }
 }
 
 /// Consume the guard that holds proof ownership and return that ownership to the cell.
 #[verifier::external_body]
 #[inline]
 pub(in crate::flow_control) fn return_contents<T>(
+    _cell: &ManagedRefCell<T>,
     borrowed: BorrowedContents<'_, T>,
 ) -> (out: Tracked<CellContents<T>>)
-    ensures out@.matches(borrowed.owner()), out@.value() == borrowed.value(),
+    requires borrowed.owner() == _cell.inner(),
+    ensures out@.matches(_cell), out@.value() == borrowed.value(),
 {
     drop(borrowed);
     Tracked::assume_new()
+}
+
+
+/// A standard Cell with no untracked executable mutation path.
+#[repr(transparent)]
+pub(in crate::flow_control) struct ManagedCell<T>(Cell<Option<T>>);
+
+#[allow(dead_code, reason = "erased ownership of cold Cell contents")]
+pub tracked struct MoveContents<T> {
+    owner: Cell<Option<T>>,
+    value: Option<T>,
+}
+
+impl<T> MoveContents<T> {
+    pub closed spec fn matches(&self, cell: &ManagedCell<T>) -> bool {
+        self.owner == cell.0
+    }
+
+    pub closed spec fn value(&self) -> Option<T> { self.value }
+}
+
+/// Owns the moved-out contents until explicit restoration or unwind.
+pub(in crate::flow_control) struct RestoreContents<'a, T> {
+    cell: &'a ManagedCell<T>,
+    value: Option<T>,
+}
+
+impl<'a, T> RestoreContents<'a, T> {
+    pub closed spec fn owner(&self) -> &'a ManagedCell<T> { self.cell }
+
+    pub closed spec fn value(&self) -> Option<T> { self.value }
+
+    #[inline]
+    pub(in crate::flow_control) fn get(&self) -> (value: &Option<T>)
+        ensures *value == self.value(),
+    {
+        &self.value
+    }
+
+    #[inline]
+    pub(in crate::flow_control) fn get_mut(&mut self) -> (value: &mut Option<T>)
+        ensures
+            *value == old(self).value(),
+            *final(value) == final(self).value(),
+            final(self).owner() == old(self).owner(),
+    {
+        &mut self.value
+    }
+
+    #[inline]
+    #[verifier::external_body]
+    pub(in crate::flow_control) fn restore(mut self) -> (contents: Tracked<MoveContents<T>>)
+        ensures contents@.matches(self.owner()), contents@.value() == self.value(),
+    {
+        self.cell.0.set(self.value.take());
+        Tracked::assume_new()
+    }
+}
+
+#[inline]
+#[verifier::external_body]
+pub(in crate::flow_control) fn take_moved<T>(
+    cell: &ManagedCell<T>,
+    Tracked(contents): Tracked<MoveContents<T>>,
+) -> (guard: RestoreContents<'_, T>)
+    requires contents.matches(cell),
+    ensures guard.owner() == cell, guard.value() == contents.value(),
+{
+    RestoreContents { cell, value: cell.0.take() }
 }
 
 } // verus!
@@ -290,14 +374,6 @@ impl Clone for WeakValue {
     }
 }
 
-#[cfg(not(verus_keep_ghost))]
-impl ErasedPtr {
-    #[inline]
-    pub(in crate::flow_control) fn as_ptr(&self) -> *const (dyn Any + Send + Sync) {
-        self.0
-    }
-}
-
 #[verus_verify]
 #[cfg_attr(verus_keep_ghost, verifier::external_body)]
 #[inline]
@@ -305,9 +381,9 @@ impl ErasedPtr {
     with -> contents: Tracked<CellContents<T>>
     ensures contents@.matches(&cell), contents@.value() == value,
 )]
-pub(in crate::flow_control) fn new_contents<T>(value: T) -> RefCell<T> {
+pub(in crate::flow_control) fn new_contents<T>(value: T) -> ManagedRefCell<T> {
     proof_with! { |= Tracked::assume_new() }
-    RefCell::new(value)
+    ManagedRefCell(RefCell::new(value))
 }
 
 #[verus_verify]
@@ -334,4 +410,50 @@ pub(in crate::flow_control) unsafe fn project_cached<'cache, T: Send + Sync + 's
     let _ = cache;
     // SAFETY: a matching strong owner remains in the borrowed append-only cache.
     unsafe { (&*pointer.0).downcast_ref::<T>() }
+}
+
+#[verus_verify]
+#[cfg_attr(verus_keep_ghost, verifier::external_body)]
+#[inline]
+#[verus_spec(value =>
+    with Tracked(contents): Tracked<&MoveContents<Box<Vec<(u64, Value)>>>>
+    requires
+        _cache.owns(contents),
+        exists|i: int| 0 <= i < ColdCache::entries(contents).len()
+            && strong_allocation(&(#[trigger] ColdCache::entries(contents)[i]).1) == pointer_allocation(&pointer),
+    ensures
+        value.is_some() <==> stored_type::<T>(pointer_allocation(&pointer)),
+        value.is_some() ==> *value.unwrap() == stored_value::<T>(pointer_allocation(&pointer)),
+)]
+#[allow(
+    clippy::needless_lifetimes,
+    reason = "the return borrows the cache, not the proof permission"
+)]
+pub(super) unsafe fn project_cold<'cache, T: Send + Sync + 'static>(
+    pointer: ErasedPtr,
+    _cache: &'cache ColdCache,
+) -> Option<&'cache T> {
+    // SAFETY: restoration leaves a matching owner in the borrowed cache.
+    unsafe { (&*pointer.0).downcast_ref::<T>() }
+}
+
+#[verus_verify]
+#[cfg_attr(verus_keep_ghost, verifier::external_body)]
+#[inline]
+#[verus_spec(cell =>
+    with -> contents: Tracked<MoveContents<T>>
+    ensures contents@.matches(&cell), contents@.value().is_none(),
+)]
+pub(in crate::flow_control) const fn new_movable<T>() -> ManagedCell<T> {
+    proof_with! { |= Tracked::assume_new() }
+    ManagedCell(Cell::new(None))
+}
+
+#[cfg(not(verus_keep_ghost))]
+impl<T> Drop for RestoreContents<'_, T> {
+    fn drop(&mut self) {
+        if let Some(value) = self.value.take() {
+            self.cell.0.set(Some(value));
+        }
+    }
 }
