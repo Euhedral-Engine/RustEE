@@ -27,8 +27,10 @@ use euhedral_graph::clock::Clock;
 use euhedral_hardware_utils::affinity;
 use euhedral_io::{AsyncIo, AsyncIoOptions};
 use euhedral_net::dns::{
-    AsyncDnsResolver, DnsConfigSnapshot, DnsError, DnsResolver, DnsResolverConfig,
-    IpFamilyPreference, RecordType, decode_name,
+    AsyncDnsResolver, DEFAULT_NDOTS, DnsConfigError, DnsConfigSnapshot, DnsError, DnsResolver,
+    DnsResolverConfig, IpFamilyPreference, MAX_DNS_NAME_TEXT_LEN, MAX_NDOTS, RecordType,
+    ResolvConf, decode_name, expand_search_candidates, normalize_search_domain, parse_resolv_conf,
+    read_bounded_text,
 };
 use euhedral_net::error::RefuseReason;
 
@@ -1158,4 +1160,695 @@ fn delivers_ordered_and_unordered_outcomes_and_stop_after_immediate_drop_without
     assert_eq!(fixture.io.pending(), 0);
     fixture.io.complete_gracefully();
     fixture.lattice.close().wait();
+}
+
+#[test]
+fn parse_resolv_conf_handles_nameservers_comments_search_domain_and_ndots() {
+    let sample = "\
+# Leading hash comment\r\n\
+; Leading semicolon comment\n\
+nameserver 10.96.0.10 # inline hash\r\n\
+nameserver 10.96.0.10 ; duplicate ignored\n\
+nameserver 2001:4860:4860::8888\n\
+nameserver 2001:4860:4860::8888 ; duplicate v6 ignored\n\
+nameserver fe80::1%eth0 ; zone-scoped IPv6 ignored\n\
+nameserver not-an-ip\n\
+nameserver [::1]\n\
+domain first.example ignored.second\n\
+search .Default.Svc.Cluster.Local. svc.cluster.local. CLUSTER.LOCAL svc.cluster.local ..bad.dot bad.dot.. a..b . ..\n\
+options timeout:2 ndots:5 attempts:3\n\
+options ndots:+2 ndots:-1 ndots:abc ndots:\n\
+";
+    let parsed = parse_resolv_conf(sample);
+    assert_eq!(
+        parsed,
+        ResolvConf {
+            nameservers: vec![
+                SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 96, 0, 10)), 53),
+                SocketAddr::new(
+                    IpAddr::V6(Ipv6Addr::new(0x2001, 0x4860, 0x4860, 0, 0, 0, 0, 0x8888)),
+                    53,
+                ),
+            ],
+            search_domains: vec![
+                "default.svc.cluster.local".to_owned(),
+                "svc.cluster.local".to_owned(),
+                "cluster.local".to_owned(),
+            ],
+            ndots: 5,
+        }
+    );
+
+    // Last-wins: domain overrides prior search, and empty search clears previous domain/search.
+    let domain_wins = parse_resolv_conf("search a.local b.local\ndomain Only.One. extra.ignored\n");
+    assert_eq!(domain_wins.search_domains, vec!["only.one".to_owned()]);
+    assert_eq!(domain_wins.ndots, DEFAULT_NDOTS);
+
+    let cleared = parse_resolv_conf("domain kept.local\nsearch   # cleared\n");
+    assert!(cleared.search_domains.is_empty());
+
+    // ndots edge cases: 0, >15, >u32::MAX, and invalid tokens leave previous valid ndots intact.
+    assert_eq!(parse_resolv_conf("options ndots:0\n").ndots, 0);
+    assert_eq!(parse_resolv_conf("options ndots:15\n").ndots, MAX_NDOTS);
+    assert_eq!(parse_resolv_conf("options ndots:16\n").ndots, MAX_NDOTS);
+    assert_eq!(
+        parse_resolv_conf("options ndots:9999999999999999999999999\n").ndots,
+        MAX_NDOTS
+    );
+    assert_eq!(parse_resolv_conf("options ndots:+5\n").ndots, DEFAULT_NDOTS);
+    assert_eq!(parse_resolv_conf("options ndots:-1\n").ndots, DEFAULT_NDOTS);
+    assert_eq!(
+        parse_resolv_conf("options ndots:5\noptions ndots:2\n").ndots,
+        2
+    );
+
+    // Search domain normalization rejects repeated leading/trailing/internal dots.
+    assert_eq!(
+        normalize_search_domain(".Example.COM.").unwrap(),
+        "example.com"
+    );
+    for bad in [
+        "", ".", "..", "...", "..a.com", "a.com..", "a..com", "-a.com", "a-.com",
+    ] {
+        assert!(
+            matches!(normalize_search_domain(bad), Err(DnsError::InvalidHost)),
+            "expected InvalidHost for {bad:?}"
+        );
+    }
+}
+
+#[test]
+fn read_bounded_text_and_from_system_constructors_behave_deterministically() {
+    // Under bound and exact bound keep complete input even without trailing newline.
+    let short = b"nameserver 1.1.1.1";
+    assert_eq!(
+        read_bounded_text(&short[..], 64).as_deref(),
+        Some("nameserver 1.1.1.1")
+    );
+    assert_eq!(
+        read_bounded_text(&short[..], short.len()).as_deref(),
+        Some("nameserver 1.1.1.1")
+    );
+
+    // Oversized input truncates cleanly at the last newline within the bound.
+    let multi = b"nameserver 1.1.1.1\nnameserver 8.8.8.8\nnameserver 9.9.9.9\n";
+    let truncated = read_bounded_text(&multi[..], 28).expect("keeps first full line");
+    assert_eq!(truncated, "nameserver 1.1.1.1\n");
+
+    // Oversized input without any newline inside the bound drops partial data cleanly.
+    let no_newline = b"nameserver 1.1.1.1 without newline";
+    assert_eq!(read_bounded_text(&no_newline[..], 10), None);
+
+    // Pure constructor combines resolv.conf and hosts texts while keeping defaults intact.
+    let cfg = DnsResolverConfig::from_system_texts(
+        Some("nameserver 127.0.0.53\nsearch svc.local\noptions ndots:5\n"),
+        Some("127.0.0.1 localhost db\n"),
+    );
+    assert_eq!(
+        cfg.servers,
+        vec![SocketAddr::new(
+            IpAddr::V4(Ipv4Addr::new(127, 0, 0, 53)),
+            53
+        )]
+    );
+    assert_eq!(cfg.search_domains, vec!["svc.local".to_owned()]);
+    assert_eq!(cfg.ndots, 5);
+    assert_eq!(
+        cfg.static_hosts.get("db"),
+        Some(&vec![IpAddr::V4(Ipv4Addr::LOCALHOST)])
+    );
+    assert!(cfg.validate().is_ok());
+
+    // Cold-startup loader never panics and always yields a valid config.
+    let sys_cfg = DnsResolverConfig::from_system();
+    assert!(sys_cfg.validate().is_ok());
+}
+
+#[test]
+fn config_and_snapshot_validate_search_domains_ndots_and_expand_candidates() {
+    let mut cfg = DnsResolverConfig::default();
+    assert_eq!(cfg.ndots, DEFAULT_NDOTS);
+    assert!(cfg.search_domains.is_empty());
+
+    // Out-of-range ndots rejected with rejected value in error.
+    let mut bad_ndots = cfg.clone();
+    bad_ndots.ndots = MAX_NDOTS + 1;
+    let err = bad_ndots.validate().unwrap_err();
+    assert_eq!(err, DnsConfigError::InvalidNdots(16));
+    assert!(err.to_string().contains("16"));
+    assert_eq!(
+        DnsConfigSnapshot::new(bad_ndots),
+        Err(DnsConfigError::InvalidNdots(16))
+    );
+
+    // Invalid search domain rejected by both validate() and DnsConfigSnapshot::new().
+    for bad_domain in [
+        "",
+        ".",
+        "..corp.local",
+        "corp.local..",
+        "corp..local",
+        "bad host",
+    ] {
+        let mut bad_cfg = cfg.clone();
+        bad_cfg.search_domains.push(bad_domain.to_owned());
+        assert_eq!(
+            bad_cfg.validate(),
+            Err(DnsConfigError::InvalidSearchDomain(bad_domain.to_owned()))
+        );
+        assert_eq!(
+            DnsConfigSnapshot::new(bad_cfg),
+            Err(DnsConfigError::InvalidSearchDomain(bad_domain.to_owned()))
+        );
+    }
+
+    // Valid snapshot normalizes and deduplicates search domains.
+    cfg.ndots = 5;
+    cfg.search_domains = vec![
+        "Default.Svc.Cluster.Local.".to_owned(),
+        ".svc.cluster.local".to_owned(),
+        "SVC.CLUSTER.LOCAL.".to_owned(),
+        "cluster.local".to_owned(),
+    ];
+    cfg.static_hosts.insert(
+        "LocalDb".to_owned(),
+        vec![IpAddr::V4(Ipv4Addr::new(10, 0, 0, 9))],
+    );
+    let snap = DnsConfigSnapshot::new(cfg).expect("valid snapshot");
+    assert_eq!(snap.ndots(), 5);
+    assert_eq!(
+        snap.search_domains(),
+        &[
+            "default.svc.cluster.local".to_owned(),
+            "svc.cluster.local".to_owned(),
+            "cluster.local".to_owned(),
+        ]
+    );
+
+    // Short service name with dot_count (0) < ndots (5): search suffixes first, bare last.
+    assert_eq!(
+        snap.resolve_candidates("api").unwrap(),
+        vec![
+            "api.default.svc.cluster.local",
+            "api.svc.cluster.local",
+            "api.cluster.local",
+            "api",
+        ]
+    );
+
+    // Host with dot_count (5) >= ndots (5): bare first, then search suffixes.
+    assert_eq!(
+        snap.resolve_candidates("a.b.c.d.e.f").unwrap(),
+        vec![
+            "a.b.c.d.e.f",
+            "a.b.c.d.e.f.default.svc.cluster.local",
+            "a.b.c.d.e.f.svc.cluster.local",
+            "a.b.c.d.e.f.cluster.local",
+        ]
+    );
+
+    // Trailing-dot FQDN bypasses search domains even when dot_count < ndots.
+    assert_eq!(
+        snap.resolve_candidates("api.internal.").unwrap(),
+        vec!["api.internal"]
+    );
+
+    // `files dns` static host precedence: bare placed FIRST even when dot_count < ndots.
+    assert_eq!(
+        snap.resolve_candidates("LOCALDB").unwrap(),
+        vec![
+            "localdb",
+            "localdb.default.svc.cluster.local",
+            "localdb.svc.cluster.local",
+            "localdb.cluster.local",
+        ]
+    );
+
+    // Overlong (> 253 bytes) candidates are filtered out while exact 253-byte candidates stay,
+    // and standalone expand_search_candidates deduplicates case-insensitively.
+    let long_label = "a".repeat(60);
+    let long_host = format!("{long_label}.{long_label}.{long_label}.{long_label}");
+    assert_eq!(long_host.len(), 243);
+    // 243 + 1 + 9 = 253 (fits), 243 + 1 + 10 = 254 (filtered).
+    let domains = vec![
+        "1234567890".to_owned(),
+        "Fit9Chars".to_owned(),
+        "fit9chars.".to_owned(),
+    ];
+    let expanded = expand_search_candidates(&long_host, &domains, 5, |_| false).unwrap();
+    assert_eq!(expanded.len(), 2);
+    assert_eq!(expanded[0].len(), MAX_DNS_NAME_TEXT_LEN);
+    assert_eq!(expanded[0], format!("{long_host}.fit9chars"));
+    assert_eq!(expanded[1], long_host);
+}
+
+#[test]
+fn search_ndots_expands_on_nxdomain_and_caches_resolved_candidate() {
+    let seen_queries = Arc::new(Mutex::new(Vec::<String>::new()));
+    let seen_srv = seen_queries.clone();
+    let expected_ip = IpAddr::V4(Ipv4Addr::new(10, 42, 0, 7));
+
+    let mock = MockDnsServer::start(
+        Box::new(move |txid, qname, qtype| {
+            seen_srv.lock().unwrap().push(qname.to_owned());
+            if qname == "payments.svc.cluster.local" {
+                UdpBehavior::Reply(build_dns_reply(
+                    txid,
+                    qname,
+                    qtype,
+                    0,
+                    false,
+                    &[],
+                    &[(qname, expected_ip, 120)],
+                ))
+            } else {
+                // NXDOMAIN (RCODE = 3) for earlier candidates.
+                UdpBehavior::Reply(build_dns_reply(txid, qname, qtype, 3, false, &[], &[]))
+            }
+        }),
+        None,
+    );
+
+    let fixture = Fixture::new();
+    let config = DnsResolverConfig {
+        servers: vec![mock.addr],
+        search_domains: vec![
+            "default.svc.cluster.local".to_owned(),
+            "svc.cluster.local".to_owned(),
+            "cluster.local".to_owned(),
+        ],
+        ndots: 5,
+        family_preference: IpFamilyPreference::V4Only,
+        query_timeout: Duration::from_secs(30),
+        max_attempts_per_server: 1,
+        ..DnsResolverConfig::default()
+    };
+    let resolver = fixture.start_resolver(config);
+    let cancel = Arc::new(AtomicBool::new(false));
+
+    let (_, rx) = fixture.resolve(&resolver, "payments", 8080, &cancel, None);
+    let addrs = rx
+        .recv_timeout(PATIENCE)
+        .expect("search lookup completes")
+        .expect("resolved via second search suffix");
+    assert_eq!(addrs, vec![SocketAddr::new(expected_ip, 8080)]);
+    assert_eq!(
+        *seen_queries.lock().unwrap(),
+        vec![
+            "payments.default.svc.cluster.local".to_owned(),
+            "payments.svc.cluster.local".to_owned(),
+        ]
+    );
+
+    // Concrete candidate name is cached: resolving the concrete FQDN hits cache with zero UDP.
+    let before_concrete = mock.udp_count();
+    let (_, rx_concrete) = fixture.resolve(
+        &resolver,
+        "payments.svc.cluster.local.",
+        8080,
+        &cancel,
+        None,
+    );
+    assert_eq!(
+        rx_concrete.recv_timeout(PATIENCE).unwrap().unwrap(),
+        vec![SocketAddr::new(expected_ip, 8080)]
+    );
+    assert_eq!(mock.udp_count(), before_concrete);
+
+    // Re-resolving "payments" probes candidate 0 (uncached NXDOMAIN), then hits cache on
+    // candidate 1 without sending a second UDP query for candidate 1.
+    let (_, rx_again) = fixture.resolve(&resolver, "payments", 8080, &cancel, None);
+    assert_eq!(
+        rx_again.recv_timeout(PATIENCE).unwrap().unwrap(),
+        vec![SocketAddr::new(expected_ip, 8080)]
+    );
+    assert_eq!(
+        *seen_queries.lock().unwrap(),
+        vec![
+            "payments.default.svc.cluster.local".to_owned(),
+            "payments.svc.cluster.local".to_owned(),
+            "payments.default.svc.cluster.local".to_owned(),
+        ]
+    );
+
+    fixture.finish(resolver);
+}
+
+#[test]
+fn search_advances_on_no_records_and_exhausted_candidates_returns_nxdomain() {
+    let seen_queries = Arc::new(Mutex::new(Vec::<String>::new()));
+    let seen_srv = seen_queries.clone();
+    let expected_ip = IpAddr::V4(Ipv4Addr::new(10, 42, 0, 8));
+
+    let mock = MockDnsServer::start(
+        Box::new(move |txid, qname, qtype| {
+            seen_srv.lock().unwrap().push(qname.to_owned());
+            match qname {
+                // NOERROR with 0 answers -> NoRecords -> advance to next candidate.
+                "worker.ns1.local" => {
+                    UdpBehavior::Reply(build_dns_reply(txid, qname, qtype, 0, false, &[], &[]))
+                }
+                "worker.ns2.local" => UdpBehavior::Reply(build_dns_reply(
+                    txid,
+                    qname,
+                    qtype,
+                    0,
+                    false,
+                    &[],
+                    &[(qname, expected_ip, 60)],
+                )),
+                _ => UdpBehavior::Reply(build_dns_reply(txid, qname, qtype, 3, false, &[], &[])),
+            }
+        }),
+        None,
+    );
+
+    let fixture = Fixture::new();
+    let config = DnsResolverConfig {
+        servers: vec![mock.addr],
+        search_domains: vec!["ns1.local".to_owned(), "ns2.local".to_owned()],
+        ndots: 5,
+        family_preference: IpFamilyPreference::V4Only,
+        query_timeout: Duration::from_secs(30),
+        max_attempts_per_server: 1,
+        ..DnsResolverConfig::default()
+    };
+    let resolver = fixture.start_resolver(config);
+    let cancel = Arc::new(AtomicBool::new(false));
+
+    // NoRecords on candidate 0 advances cleanly to candidate 1.
+    let (_, rx) = fixture.resolve(&resolver, "worker", 9000, &cancel, None);
+    assert_eq!(
+        rx.recv_timeout(PATIENCE).unwrap().unwrap(),
+        vec![SocketAddr::new(expected_ip, 9000)]
+    );
+    assert_eq!(
+        *seen_queries.lock().unwrap(),
+        vec!["worker.ns1.local".to_owned(), "worker.ns2.local".to_owned()]
+    );
+
+    // Exhausted candidates: tries ns1, ns2, then bare, and returns NxDomain.
+    seen_queries.lock().unwrap().clear();
+    let (_, rx_miss) = fixture.resolve(&resolver, "missing", 9000, &cancel, None);
+    let err = rx_miss.recv_timeout(PATIENCE).unwrap().unwrap_err();
+    assert!(
+        matches!(err, DnsError::NxDomain),
+        "expected NxDomain after exhausting candidates, got {err:?}"
+    );
+    assert_eq!(
+        *seen_queries.lock().unwrap(),
+        vec![
+            "missing.ns1.local".to_owned(),
+            "missing.ns2.local".to_owned(),
+            "missing".to_owned(),
+        ]
+    );
+
+    fixture.finish(resolver);
+}
+
+#[test]
+fn search_respects_static_hosts_precedence_and_trailing_dot_fqdn_bypass() {
+    let seen_queries = Arc::new(Mutex::new(Vec::<String>::new()));
+    let seen_srv = seen_queries.clone();
+    let fqdn_ip = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 99));
+
+    let mock = MockDnsServer::start(
+        Box::new(move |txid, qname, qtype| {
+            seen_srv.lock().unwrap().push(qname.to_owned());
+            if qname == "db" {
+                UdpBehavior::Reply(build_dns_reply(
+                    txid,
+                    qname,
+                    qtype,
+                    0,
+                    false,
+                    &[],
+                    &[(qname, fqdn_ip, 60)],
+                ))
+            } else {
+                UdpBehavior::Reply(build_dns_reply(txid, qname, qtype, 3, false, &[], &[]))
+            }
+        }),
+        None,
+    );
+
+    let fixture = Fixture::new();
+    let mut config = DnsResolverConfig {
+        servers: vec![mock.addr],
+        search_domains: vec!["svc.cluster.local".to_owned()],
+        ndots: 5,
+        family_preference: IpFamilyPreference::V4Only,
+        query_timeout: Duration::from_secs(30),
+        max_attempts_per_server: 1,
+        ..DnsResolverConfig::default()
+    };
+    let static_ip = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 55));
+    config
+        .static_hosts
+        .insert("cache".to_owned(), vec![static_ip]);
+    let resolver = fixture.start_resolver(config);
+    let cancel = Arc::new(AtomicBool::new(false));
+
+    // `files dns` precedence: "cache" hits static_hosts immediately with zero UDP traffic.
+    let (_, rx_static) = fixture.resolve(&resolver, "cache", 6379, &cancel, None);
+    assert_eq!(
+        rx_static.recv_timeout(PATIENCE).unwrap().unwrap(),
+        vec![SocketAddr::new(static_ip, 6379)]
+    );
+    assert_eq!(mock.udp_count(), 0);
+
+    // Trailing-dot FQDN "db." bypasses search_domains even with ndots:5.
+    let (_, rx_fqdn) = fixture.resolve(&resolver, "db.", 5432, &cancel, None);
+    assert_eq!(
+        rx_fqdn.recv_timeout(PATIENCE).unwrap().unwrap(),
+        vec![SocketAddr::new(fqdn_ip, 5432)]
+    );
+    assert_eq!(*seen_queries.lock().unwrap(), vec!["db".to_owned()]);
+
+    fixture.finish(resolver);
+}
+
+#[test]
+fn search_stops_immediately_on_non_retryable_errors() {
+    let seen_queries = Arc::new(Mutex::new(Vec::<String>::new()));
+    let seen_srv = seen_queries.clone();
+    let mock = MockDnsServer::start(
+        Box::new(move |_, qname, _| {
+            seen_srv.lock().unwrap().push(qname.to_owned());
+            // Truncated/corrupt 4-byte packet -> MalformedPacket.
+            UdpBehavior::Reply(vec![0x00, 0x01, 0x80, 0x00])
+        }),
+        None,
+    );
+
+    let fixture = Fixture::new();
+    let config = DnsResolverConfig {
+        servers: vec![mock.addr],
+        search_domains: vec!["first.local".to_owned(), "second.local".to_owned()],
+        ndots: 5,
+        family_preference: IpFamilyPreference::V4Only,
+        query_timeout: Duration::from_secs(30),
+        max_attempts_per_server: 1,
+        ..DnsResolverConfig::default()
+    };
+    let resolver = fixture.start_resolver(config);
+    let cancel = Arc::new(AtomicBool::new(false));
+
+    let (_, rx) = fixture.resolve(&resolver, "broken", 443, &cancel, None);
+    let err = rx.recv_timeout(PATIENCE).unwrap().unwrap_err();
+    assert!(
+        matches!(err, DnsError::MalformedPacket),
+        "expected MalformedPacket, got {err:?}"
+    );
+    assert_eq!(
+        *seen_queries.lock().unwrap(),
+        vec!["broken.first.local".to_owned()],
+        "non-retryable error must not probe subsequent candidates"
+    );
+
+    // NoServers also fails immediately without falling through to later candidates.
+    let mut no_srv_cfg = DnsResolverConfig {
+        servers: Vec::new(),
+        search_domains: vec!["first.local".to_owned(), "second.local".to_owned()],
+        ndots: 5,
+        ..DnsResolverConfig::default()
+    };
+    no_srv_cfg.static_hosts.insert(
+        "nosrv.second.local".to_owned(),
+        vec![IpAddr::V4(Ipv4Addr::LOCALHOST)],
+    );
+    resolver.reload_config(DnsConfigSnapshot::new(no_srv_cfg).expect("valid snapshot"));
+
+    let (_, rx_no_srv) = fixture.resolve(&resolver, "nosrv", 443, &cancel, None);
+    let err = rx_no_srv.recv_timeout(PATIENCE).unwrap().unwrap_err();
+    assert!(
+        matches!(err, DnsError::NoServers),
+        "expected NoServers, got {err:?}"
+    );
+
+    fixture.finish(resolver);
+}
+
+#[test]
+fn search_cancels_mid_expansion_without_probing_remaining_candidates() {
+    let seen_queries = Arc::new(Mutex::new(Vec::<String>::new()));
+    let seen_srv = seen_queries.clone();
+    let (second_seen_tx, second_seen_rx) = channel::<()>();
+    let second_seen_tx = Mutex::new(Some(second_seen_tx));
+
+    let mock = MockDnsServer::start(
+        Box::new(move |txid, qname, qtype| {
+            seen_srv.lock().unwrap().push(qname.to_owned());
+            if qname == "svc.first.local" {
+                UdpBehavior::Reply(build_dns_reply(txid, qname, qtype, 3, false, &[], &[]))
+            } else {
+                if let Some(tx) = second_seen_tx.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                UdpBehavior::SilentDrop
+            }
+        }),
+        None,
+    );
+
+    let fixture = Fixture::new();
+    let config = DnsResolverConfig {
+        servers: vec![mock.addr],
+        search_domains: vec![
+            "first.local".to_owned(),
+            "second.local".to_owned(),
+            "third.local".to_owned(),
+        ],
+        ndots: 5,
+        family_preference: IpFamilyPreference::V4Only,
+        query_timeout: Duration::from_secs(60),
+        max_attempts_per_server: 1,
+        ..DnsResolverConfig::default()
+    };
+    let resolver = fixture.start_resolver(config);
+    let cancel = Arc::new(AtomicBool::new(false));
+
+    let (handle, rx) = fixture.resolve(&resolver, "svc", 443, &cancel, None);
+    second_seen_rx
+        .recv_timeout(PATIENCE)
+        .expect("resolver advanced to second candidate");
+
+    handle.cancel();
+    let err = rx
+        .recv_timeout(PATIENCE)
+        .expect("canceled search completed promptly")
+        .unwrap_err();
+    assert!(
+        matches!(err, DnsError::Canceled),
+        "expected Canceled, got {err:?}"
+    );
+    assert_eq!(
+        *seen_queries.lock().unwrap(),
+        vec!["svc.first.local".to_owned(), "svc.second.local".to_owned(),]
+    );
+
+    fixture.finish(resolver);
+}
+
+#[test]
+fn reload_config_updates_search_domains_and_ndots() {
+    let seen_queries = Arc::new(Mutex::new(Vec::<String>::new()));
+    let seen_srv = seen_queries.clone();
+    let ip_v1 = IpAddr::V4(Ipv4Addr::new(10, 10, 1, 1));
+    let ip_v2 = IpAddr::V4(Ipv4Addr::new(10, 10, 2, 2));
+    let ip_bare = IpAddr::V4(Ipv4Addr::new(10, 10, 3, 3));
+
+    let mock = MockDnsServer::start(
+        Box::new(move |txid, qname, qtype| {
+            seen_srv.lock().unwrap().push(qname.to_owned());
+            let ip = match qname {
+                "app.v1.local" => Some(ip_v1),
+                "app.v2.local" => Some(ip_v2),
+                "app" => Some(ip_bare),
+                _ => None,
+            };
+            if let Some(ip) = ip {
+                UdpBehavior::Reply(build_dns_reply(
+                    txid,
+                    qname,
+                    qtype,
+                    0,
+                    false,
+                    &[],
+                    &[(qname, ip, 60)],
+                ))
+            } else {
+                UdpBehavior::Reply(build_dns_reply(txid, qname, qtype, 3, false, &[], &[]))
+            }
+        }),
+        None,
+    );
+
+    let fixture = Fixture::new();
+    let cfg1 = DnsResolverConfig {
+        servers: vec![mock.addr],
+        search_domains: vec!["v1.local".to_owned()],
+        ndots: 5,
+        family_preference: IpFamilyPreference::V4Only,
+        query_timeout: Duration::from_secs(30),
+        max_attempts_per_server: 1,
+        ..DnsResolverConfig::default()
+    };
+    let resolver = fixture.start_resolver(cfg1);
+    let cancel = Arc::new(AtomicBool::new(false));
+
+    let (_, rx1) = fixture.resolve(&resolver, "app", 80, &cancel, None);
+    assert_eq!(
+        rx1.recv_timeout(PATIENCE).unwrap().unwrap(),
+        vec![SocketAddr::new(ip_v1, 80)]
+    );
+
+    // Reload to search v2.local.
+    let cfg2 = DnsResolverConfig {
+        servers: vec![mock.addr],
+        search_domains: vec!["v2.local".to_owned()],
+        ndots: 5,
+        family_preference: IpFamilyPreference::V4Only,
+        query_timeout: Duration::from_secs(30),
+        max_attempts_per_server: 1,
+        clear_cache_on_reload: true,
+        ..DnsResolverConfig::default()
+    };
+    resolver.reload_config(DnsConfigSnapshot::new(cfg2).expect("valid cfg2"));
+
+    let (_, rx2) = fixture.resolve(&resolver, "app", 80, &cancel, None);
+    assert_eq!(
+        rx2.recv_timeout(PATIENCE).unwrap().unwrap(),
+        vec![SocketAddr::new(ip_v2, 80)]
+    );
+
+    // Reload ndots to 0 so bare "app" is tried first ahead of search_domains.
+    let cfg3 = DnsResolverConfig {
+        servers: vec![mock.addr],
+        search_domains: vec!["v2.local".to_owned()],
+        ndots: 0,
+        family_preference: IpFamilyPreference::V4Only,
+        query_timeout: Duration::from_secs(30),
+        max_attempts_per_server: 1,
+        clear_cache_on_reload: true,
+        ..DnsResolverConfig::default()
+    };
+    resolver.reload_config(DnsConfigSnapshot::new(cfg3).expect("valid cfg3"));
+
+    let (_, rx3) = fixture.resolve(&resolver, "app", 80, &cancel, None);
+    assert_eq!(
+        rx3.recv_timeout(PATIENCE).unwrap().unwrap(),
+        vec![SocketAddr::new(ip_bare, 80)]
+    );
+    assert_eq!(
+        *seen_queries.lock().unwrap(),
+        vec![
+            "app.v1.local".to_owned(),
+            "app.v2.local".to_owned(),
+            "app".to_owned(),
+        ]
+    );
+
+    fixture.finish(resolver);
 }

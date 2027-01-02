@@ -39,7 +39,9 @@ pub use client::{
 };
 #[cfg(any(target_os = "linux", target_os = "android", windows))]
 pub use dns::AsyncDnsResolver;
-pub use dns::{DnsCancelHandle, DnsConfigError, DnsError, DnsResolver, DnsResolverConfig};
+pub use dns::{
+    DnsCancelHandle, DnsConfigError, DnsError, DnsResolver, DnsResolverConfig, ResolvConf,
+};
 pub use error::{
     DefaultErrorReplyFormatter, ErrorReply, ErrorReplyContext, ErrorReplyFormatter, ProtocolError,
     RefuseReason, Refused, ServerErrorOrigin, StreamAbortReason, StreamClientError,

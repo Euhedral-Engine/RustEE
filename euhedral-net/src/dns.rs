@@ -5,9 +5,11 @@
 //! - [`codec`]: pure sans-IO RFC 1035 / EDNS0 query encoding and strict response decoding with
 //!   strictly monotonic compression-pointer loop defense (`#![forbid(unsafe_code)]`, portable to
 //!   all targets and Miri-clean).
-//! - [`DnsResolverConfig`], [`DnsConfigSnapshot`], [`parse_hosts_file`], and [`DnsCache`]:
-//!   explicitly validated configuration, immutable config snapshots for lock-free live reload
-//!   (`ES-7`), `/etc/hosts` / Windows hosts parsing, and bounded TTL caching.
+//! - [`DnsResolverConfig`], [`DnsConfigSnapshot`], [`ResolvConf`], [`parse_resolv_conf`],
+//!   [`parse_hosts_file`], [`expand_search_candidates`], and [`DnsCache`]: explicitly validated
+//!   configuration, immutable config snapshots for lock-free live reload (`ES-7`), system
+//!   `resolv.conf` / hosts parsing with `search`/`ndots` candidate expansion, and bounded TTL
+//!   caching.
 //! - [`DnsResolver`] and [`DnsCancelHandle`]: non-blocking continuation-based resolver boundary
 //!   with refusal semantics (`Refused<DnsContinuation>`) and immediate in-flight cancellation.
 //! - [`AsyncDnsResolver`] (on Linux, Android, and Windows): single-writer `Station` +
@@ -232,6 +234,10 @@ pub enum DnsConfigError {
     },
     /// A key in `static_hosts` failed RFC 1035 hostname validation.
     InvalidStaticHost(String),
+    /// An entry in `search_domains` failed DNS search-domain validation.
+    InvalidSearchDomain(String),
+    /// `ndots` exceeded [`MAX_NDOTS`] (`15`).
+    InvalidNdots(u8),
     /// Upstream `servers` list was empty when network servers were explicitly required.
     NoServers,
     /// Attaching the resolver source to the `ControlPlaneLattice` failed.
@@ -257,6 +263,12 @@ impl fmt::Display for DnsConfigError {
             ),
             Self::InvalidStaticHost(host) => {
                 write!(f, "invalid static_hosts hostname: {host:?}")
+            }
+            Self::InvalidSearchDomain(domain) => {
+                write!(f, "invalid search_domains entry: {domain:?}")
+            }
+            Self::InvalidNdots(ndots) => {
+                write!(f, "ndots must be in 0..={MAX_NDOTS}, got {ndots}")
             }
             Self::NoServers => f.write_str("DNS resolver requires at least one upstream server"),
             Self::LatticeAttachFailed => {
@@ -707,12 +719,16 @@ pub fn parse_hosts_file(contents: &str) -> BTreeMap<String, Vec<IpAddr>> {
 
 /// Caller-supplied configuration for [`AsyncDnsResolver`].
 ///
-/// Every timeout, retry count, EDNS buffer size, cache bound, and upstream server list is
-/// caller-configured and validated at construction (`ES-5`, `ES-11`).
+/// Every timeout, retry count, EDNS buffer size, cache bound, search list, `ndots` threshold,
+/// and upstream server list is caller-configured and validated at construction (`ES-5`, `ES-11`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DnsResolverConfig {
     /// Ordered upstream DNS nameserver socket addresses (`ip:port`, typically port `53`).
     pub servers: Vec<SocketAddr>,
+    /// Ordered DNS search domains appended to non-FQDN hostnames (normalized on snapshot build).
+    pub search_domains: Vec<String>,
+    /// Minimum dot count for trying the bare hostname before `search_domains` (`0..=15`, default `1`).
+    pub ndots: u8,
     /// Per-attempt UDP/TCP timeout (`> Duration::ZERO`).
     pub query_timeout: Duration,
     /// Attempts per server before falling back to the next server (`>= 1`).
@@ -741,6 +757,8 @@ impl Default for DnsResolverConfig {
     fn default() -> Self {
         Self {
             servers: Vec::new(),
+            search_domains: Vec::new(),
+            ndots: DEFAULT_NDOTS,
             query_timeout: DEFAULT_QUERY_TIMEOUT,
             max_attempts_per_server: DEFAULT_MAX_ATTEMPTS_PER_SERVER,
             max_attempt_timers: None,
@@ -757,6 +775,40 @@ impl Default for DnsResolverConfig {
 }
 
 impl DnsResolverConfig {
+    /// Builds a configuration from optional `resolv.conf(5)` and hosts file text.
+    ///
+    /// Keeps all other settings at their [`DnsResolverConfig::default()`] values.
+    pub fn from_system_texts(resolv_conf: Option<&str>, hosts: Option<&str>) -> Self {
+        let mut cfg = Self::default();
+        if let Some(text) = resolv_conf {
+            let parsed = parse_resolv_conf(text);
+            cfg.servers = parsed.nameservers;
+            cfg.search_domains = parsed.search_domains;
+            cfg.ndots = parsed.ndots;
+        }
+        if let Some(text) = hosts {
+            cfg.static_hosts = parse_hosts_file(text);
+        }
+        cfg
+    }
+
+    /// Loads system DNS settings at cold startup without panicking.
+    ///
+    /// On Unix, performs bounded reads of `/etc/resolv.conf` ([`MAX_RESOLV_CONF_BYTES`]) and
+    /// `/etc/hosts` ([`MAX_HOSTS_FILE_BYTES`]); missing or unreadable files degrade gracefully to
+    /// empty fields. On non-Unix targets, returns [`DnsResolverConfig::default()`].
+    pub fn from_system() -> Self {
+        #[cfg(unix)]
+        {
+            let (resolv, hosts) = resolv_conf::read_system_texts();
+            Self::from_system_texts(resolv.as_deref(), hosts.as_deref())
+        }
+        #[cfg(not(unix))]
+        {
+            Self::default()
+        }
+    }
+
     /// Validates all configuration bounds (`ES-5`, `ES-11`).
     ///
     /// Empty `servers` is permitted so static-hosts-only configurations can be built; network
@@ -764,6 +816,14 @@ impl DnsResolverConfig {
     /// [`validate_with_servers`](Self::validate_with_servers) to require at least one upstream
     /// nameserver upfront.
     pub fn validate(&self) -> Result<(), DnsConfigError> {
+        if self.ndots > MAX_NDOTS {
+            return Err(DnsConfigError::InvalidNdots(self.ndots));
+        }
+        for raw_domain in &self.search_domains {
+            if normalize_search_domain(raw_domain).is_err() {
+                return Err(DnsConfigError::InvalidSearchDomain(raw_domain.clone()));
+            }
+        }
         if !(MIN_EDNS_UDP_PAYLOAD_SIZE..=MAX_EDNS_UDP_PAYLOAD_SIZE)
             .contains(&self.edns_udp_payload_size)
         {
@@ -807,11 +867,12 @@ impl DnsResolverConfig {
 pub struct DnsConfigSnapshot {
     config: DnsResolverConfig,
     normalized_static_hosts: BTreeMap<String, Vec<IpAddr>>,
+    normalized_search_domains: Vec<String>,
 }
 
 impl DnsConfigSnapshot {
-    /// Validates `config`, normalizes its `static_hosts` keys to lowercase ASCII without trailing
-    /// dots, and wraps the immutable snapshot in an `Arc`.
+    /// Validates `config`, normalizes its `static_hosts` keys and `search_domains` to lowercase
+    /// ASCII without leading/trailing dots, and wraps the immutable snapshot in an `Arc`.
     pub fn new(config: DnsResolverConfig) -> Result<Arc<Self>, DnsConfigError> {
         config.validate()?;
         let mut normalized_static_hosts: BTreeMap<String, Vec<IpAddr>> = BTreeMap::new();
@@ -825,9 +886,18 @@ impl DnsConfigSnapshot {
                 }
             }
         }
+        let mut normalized_search_domains = Vec::with_capacity(config.search_domains.len());
+        for raw_domain in &config.search_domains {
+            let normalized = normalize_search_domain(raw_domain)
+                .map_err(|_| DnsConfigError::InvalidSearchDomain(raw_domain.clone()))?;
+            if !normalized_search_domains.contains(&normalized) {
+                normalized_search_domains.push(normalized);
+            }
+        }
         Ok(Arc::new(Self {
             config,
             normalized_static_hosts,
+            normalized_search_domains,
         }))
     }
 
@@ -837,12 +907,46 @@ impl DnsConfigSnapshot {
         &self.config
     }
 
+    /// Returns the normalized, deduplicated search domains for this snapshot.
+    #[inline]
+    pub fn search_domains(&self) -> &[String] {
+        &self.normalized_search_domains
+    }
+
+    /// Returns the validated `ndots` threshold for this snapshot (`0..=15`).
+    #[inline]
+    pub const fn ndots(&self) -> u8 {
+        self.config.ndots
+    }
+
     /// Looks up a normalized (lowercase, no trailing dot) hostname in the static hosts table.
     #[inline]
     pub fn lookup_static(&self, normalized_host: &str) -> Option<&[IpAddr]> {
         self.normalized_static_hosts
             .get(normalized_host)
             .map(Vec::as_slice)
+    }
+
+    /// Builds the ordered list of candidate hostnames for `raw_host` under this snapshot's
+    /// `search_domains`, `ndots`, and `static_hosts` (`files dns` precedence).
+    pub fn resolve_candidates(&self, raw_host: &str) -> Result<Vec<String>, DnsError> {
+        let is_fqdn = raw_host.ends_with('.');
+        let normalized = normalize_host(raw_host)?;
+        Ok(self.candidates_for_normalized(normalized, is_fqdn))
+    }
+
+    pub(crate) fn candidates_for_normalized(
+        &self,
+        normalized: String,
+        is_fqdn: bool,
+    ) -> Vec<String> {
+        resolv_conf::expand_normalized_candidates(
+            normalized,
+            is_fqdn,
+            &self.normalized_search_domains,
+            self.config.ndots,
+            |host| self.normalized_static_hosts.contains_key(host),
+        )
     }
 }
 
@@ -1156,6 +1260,14 @@ impl<R: DnsResolver + ?Sized> DnsResolver for Arc<R> {
         (**self).resolve(host, port, cancel, deadline, then)
     }
 }
+
+pub mod resolv_conf;
+
+pub use resolv_conf::{
+    DEFAULT_DNS_PORT, DEFAULT_NDOTS, MAX_DNS_NAME_TEXT_LEN, MAX_HOSTS_FILE_BYTES, MAX_NDOTS,
+    MAX_RESOLV_CONF_BYTES, ResolvConf, expand_search_candidates, normalize_search_domain,
+    parse_resolv_conf, read_bounded_text,
+};
 
 #[cfg(any(target_os = "linux", target_os = "android", windows))]
 mod async_resolver;
