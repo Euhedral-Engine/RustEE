@@ -11,12 +11,11 @@ use self::native::{
 };
 #[cfg(verus_keep_ghost)]
 use self::native::{
-    data_address, exclusive_owner, exclusive_value, pointer_allocation, shared_owner, shared_value,
-    stored_type, stored_value, strong_allocation, weak_allocation,
+    data_address, exclusive_owner, exclusive_value, pointer_allocation, shared_value, stored_type,
+    stored_value, strong_allocation, weak_allocation,
 };
-#[cfg(verus_keep_ghost)]
 use std::cell::Ref;
-use std::cell::{RefCell, RefMut};
+use std::cell::RefMut;
 use std::mem::MaybeUninit;
 use std::sync::Arc;
 use vstd::prelude::*;
@@ -1302,22 +1301,19 @@ pub(super) fn with_retained_cache<R>(
 #[verus_spec(result =>
     with Ghost(domain): Ghost<Option<Loc>>
     requires
-        forall|guard: Ref<'_, Vec<SnapshotEntry<EntryValue>>>| shared_owner(&guard) == entries
-            ==> snapshot_valid(shared_value(&guard)@, domain, true),
-        forall|snapshot: &[SnapshotEntry<EntryValue>]| snapshot_valid(snapshot@, domain, true)
+        snapshot_valid(shared_value(&held)@, domain, true),
+        forall|snapshot: &[SnapshotEntry<EntryValue>]| snapshot@ == shared_value(&held)@
             ==> guarded.requires((snapshot,)),
-    ensures exists|guard: Ref<'_, Vec<SnapshotEntry<EntryValue>>>, snapshot: &[SnapshotEntry<EntryValue>]| {
-        &&& shared_owner(&guard) == entries
-        &&& snapshot@ == shared_value(&guard)@
+    ensures exists|snapshot: &[SnapshotEntry<EntryValue>]| {
+        &&& snapshot@ == shared_value(&held)@
         &&& snapshot_valid(snapshot@, domain, true)
         &&& guarded.ensures((snapshot,), result)
     },
 )]
 pub(super) fn with_snapshot<R>(
-    entries: &RefCell<Vec<SnapshotEntry<EntryValue>>>,
+    held: Ref<'_, Vec<SnapshotEntry<EntryValue>>>,
     guarded: impl FnOnce(&[SnapshotEntry<EntryValue>]) -> R,
 ) -> R {
-    let held = entries.borrow();
     let snapshot = held.as_slice();
     proof! { assert(snapshot@ == shared_value(&held)@); }
     guarded(snapshot)
