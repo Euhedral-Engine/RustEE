@@ -469,7 +469,11 @@ source keeps its native module identity. An exception needs review when
 a historical proof build mounts a production source under a different
 module identity, or when proof coverage depends on an unchecked body or
 external specification. Core's [mount manifest](../../euhedral-core/verus-mounts.toml)
-pins the native and release identities of its historical mounts.
+pins the native and release identities of its historical mounts. It also
+records existing required coverage, including spec-only baseline modules.
+The audit rejects relabeling a baseline source as trusted or removing its
+checked body. Discovery covers ordinary new proof modules without extending
+the baseline.
 
 The [core proof module](../../euhedral-core/src/verus/mod.rs) loads
 production ingest, frame and selected flow-control operations by path.

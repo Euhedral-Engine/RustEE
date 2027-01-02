@@ -202,19 +202,33 @@ def inherited_exclusions(text, crate="euhedral_weak_memory"):
     return exclusion_paths(text, r"\blet _ = <([\w:]+)(?:<[^;]*>)? as AmbiguousIfObjective<_>>::check;", crate)
 
 
-def local_inherited_exclusions(found):
+def crate_names(root):
+    """Map inventory scopes to the Rust identities declared by Cargo."""
+    names = {"vstd": "vstd"}
+    identities = {"vstd"}
+    for member, manifest in workspace_members(root).items():
+        package = manifest["package"]["name"]
+        crate = manifest.get("lib", {}).get("name", package.replace("-", "_"))
+        if member in names or crate in identities:
+            raise ValueError(f"ambiguous Objective crate identity for {member}: {crate}")
+        names[member] = crate
+        identities.add(crate)
+    return names
+
+
+def local_inherited_exclusions(found, names):
     """Count top-level Verus-enabled probes in their defining or pinned source."""
     paths = {}
     for key in found:
         file, _ = key
         if not file.startswith("vstd/"):
-            paths.setdefault(file, set()).add(qualified_name(key))
+            paths.setdefault(file, set()).add(qualified_name(key, names))
     for key, file in QUEUE_PROBE_SOURCES.items():
         if key in found and (ROOT / file).is_file():
-            paths.setdefault(file, set()).add(qualified_name(key))
+            paths.setdefault(file, set()).add(qualified_name(key, names))
 
     grouped = {CORE_STORAGE_PROBE: CORE_STORAGE_TYPES, POOL_PROBE: POOL_TYPES}
-    inventory = {qualified_name(key) for key in found}
+    inventory = {qualified_name(key, names) for key in found}
     for probe, types in grouped.items():
         if (ROOT / probe).is_file() and set(types) <= inventory:
             paths[probe] = set(types)
@@ -232,7 +246,7 @@ def local_inherited_exclusions(found):
         # The final item cannot be nested in a disabled module, comment, or string literal.
         check = LOCAL_CHECK.fullmatch(block)
         if check:
-            crate = file.split("/", 1)[0].replace("-", "_")
+            crate = names[file.split("/", 1)[0]]
             probes = re.findall(
                 r"\blet\s+_\s*=\s*<(crate::[\w:]+)(<[\w\s:,<>]+>)?\s+as\s+AmbiguousIfObjective<_>>::check\s*;",
                 check["probes"],
@@ -251,13 +265,13 @@ def local_inherited_exclusions(found):
                     continue
             elif len(probes) != 1:
                 continue
-            names = {crate + "::" + name.removeprefix("crate::") for name, _ in probes}
-            if names <= defined:
-                checked.update(names)
+            witnessed = {crate + "::" + name.removeprefix("crate::") for name, _ in probes}
+            if witnessed <= defined:
+                checked.update(witnessed)
     return checked
 
 
-def qualified_name(key):
+def qualified_name(key, names):
     """Rust path for an inventory entry in the source layout."""
     if key == FRAME_BOX_OWNER:
         return "euhedral_core::verus::box_owner::BoxOwner"
@@ -269,15 +283,15 @@ def qualified_name(key):
         modules.pop(0)
     if leaf not in {"lib", "mod"}:
         modules.append(leaf)
-    return "::".join([scope.replace("-", "_"), *modules, name])
+    return "::".join([names[scope], *modules, name])
 
 
-def exclusion_problems(listed, direct, inherited):
+def exclusion_problems(listed, direct, inherited, names):
     for kind, checked, evidence in [
         ("negative", direct, "negative impl"),
         ("contains-negative", inherited, "inherited type check"),
     ]:
-        claimed = {qualified_name(key) for key, value in listed.items() if value == kind}
+        claimed = {qualified_name(key, names) for key, value in listed.items() if value == kind}
         for name in sorted(claimed - checked):
             yield f"{name} is listed `{kind}` but has no {evidence}"
         for name in sorted(checked - claimed):
@@ -296,8 +310,8 @@ def read_list():
     return entries
 
 
-def propose(key, direct, inherited):
-    name = qualified_name(key)
+def propose(key, direct, inherited, names):
+    name = qualified_name(key, names)
     if name in direct:
         return "negative"
     if name in inherited:
@@ -307,24 +321,25 @@ def propose(key, direct, inherited):
 
 def main(argv):
     found, listed = scan(), read_list()
+    names = crate_names(ROOT)
     objective_source = NEGATIVES.read_text()
     direct = direct_exclusions(objective_source)
     inherited_path = INHERITED.relative_to(NEGATIVES.parent).as_posix()
     inherited_module = f'#[path = "{inherited_path}"]\nmod exclusions;'
-    inherited = local_inherited_exclusions(found)
+    inherited = local_inherited_exclusions(found, names)
     if inherited_module in strip_comments(objective_source):
         inherited.update(inherited_exclusions(INHERITED.read_text()))
     missing = sorted(found - listed.keys())
     if "--propose" in argv:
         for key in missing:
-            print(f"{key[0]} {key[1]} {propose(key, direct, inherited)}")
+            print(f"{key[0]} {key[1]} {propose(key, direct, inherited, names)}")
         return 0
     problems = []
     for key in missing:
-        problems.append(f"not classified: {key[0]} {key[1]} {propose(key, direct, inherited)}  (proposed)")
+        problems.append(f"not classified: {key[0]} {key[1]} {propose(key, direct, inherited, names)}  (proposed)")
     for key in sorted(listed.keys() - found):
         problems.append(f"listed but not found: {key[0]} {key[1]}")
-    problems.extend(exclusion_problems(listed, direct, inherited))
+    problems.extend(exclusion_problems(listed, direct, inherited, names))
     for place in hand_impls():
         problems.append(f"{place}: an `Objective` impl written by hand; use `objective_tokens!`")
     for p in problems:
