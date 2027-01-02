@@ -227,7 +227,7 @@ fn scan_modules(
 ) -> Result<bool, &'static str> {
     use super::rules::close_of;
 
-    let text = |at: usize| body.get(at).map_or("", |token| token.text.as_str());
+    let text = |at: usize| body.get(at).map_or("", normalized_identifier);
     let mut enabled = true;
     let mut redirected = None;
     let mut ambiguous = false;
@@ -240,7 +240,7 @@ fn scan_modules(
             let attribute = &body[open + 1..end];
             match text(open + 1) {
                 "cfg" => {
-                    let condition: Vec<_> = attribute.iter().map(|t| t.text.as_str()).collect();
+                    let condition: Vec<_> = attribute.iter().map(normalized_identifier).collect();
                     enabled &= match condition.as_slice() {
                         ["cfg", "(", "verus_keep_ghost", ")"] => proof,
                         ["cfg", "(", "not", "(", "verus_keep_ghost", ")", ")"] => !proof,
@@ -252,10 +252,15 @@ fn scan_modules(
                     };
                 }
                 "cfg_attr" => {
-                    if attribute.iter().any(|t| t.text == "cfg") {
+                    if attribute
+                        .iter()
+                        .any(|token| normalized_identifier(token) == "cfg")
+                    {
                         enabled &= !proof;
                     }
-                    ambiguous |= attribute.iter().any(|t| t.text == "path");
+                    ambiguous |= attribute
+                        .iter()
+                        .any(|token| normalized_identifier(token) == "path");
                 }
                 "path" => {
                     let literal = text(open + 3);
@@ -273,12 +278,11 @@ fn scan_modules(
             at = end + 1;
             continue;
         }
-        if text(at) == "mod" && matches!(text(at + 2), ";" | "{") && enabled {
+        if body[at].text == "mod" && matches!(text(at + 2), ";" | "{") && enabled {
             if ambiguous || redirected == Some(None) {
                 return Err("conditional or unsupported module path in the trust check");
             }
             let name = text(at + 1);
-            let name = name.strip_prefix("r#").unwrap_or(name);
             if text(at + 2) == "{" {
                 let child = redirected
                     .take()
@@ -317,6 +321,11 @@ fn scan_modules(
         };
     }
     Ok(true)
+}
+
+/// Raw identifiers have the same names in Rust metadata and module paths.
+fn normalized_identifier(token: &Token) -> &str {
+    token.text.strip_prefix("r#").unwrap_or(&token.text)
 }
 
 pub(super) fn resolve_path(parent: &str, relative: &str) -> Option<String> {

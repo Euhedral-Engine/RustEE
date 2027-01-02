@@ -3741,6 +3741,9 @@ fn a_native_module_must_be_reachable_from_the_crate_root() {
         "// mod native;",
         "#[cfg(test)] mod native;",
         "#![cfg(any())] mod native;",
+        "#[r#cfg(any())] mod native;",
+        "#[cfg(r#any())] mod native;",
+        "#[r#cfg_attr(verus_keep_ghost, r#cfg(any()))] mod native;",
         "#[cfg(not(verus_keep_ghost))] mod native;",
         "#[cfg_attr(verus_keep_ghost, cfg(any()))] mod native;",
         "unused_macro! { mod native; }",
@@ -3774,6 +3777,8 @@ fn possible_native_mounts_cannot_load_a_proof_leaf() {
         r#"#[cfg(target_os = "linux")] #[path = "verus/ordinary.rs"] mod shadow;"#,
         r#"#[path="verus/ordinary.rs"] mod shadow;"#,
         r#"#[path="verus/ordinary.rs"] mod r#type;"#,
+        r#"#[r#path="verus/ordinary.rs"] mod shadow;"#,
+        r#"#[r#cfg(r#all())] #[r#path="verus/ordinary.rs"] mod r#type;"#,
         r#"mod wrapper { #[path = "../verus/ordinary.rs"] mod shadow; }"#,
     ] {
         assert!(
@@ -3781,8 +3786,12 @@ fn possible_native_mounts_cannot_load_a_proof_leaf() {
             "{extra}"
         );
     }
-    let conditional = r#"#[cfg_attr(unix, path = "verus/ordinary.rs")] mod shadow;"#;
-    assert!(names(&check(conditional), "unsupported module path"));
+    for conditional in [
+        r#"#[cfg_attr(unix, path = "verus/ordinary.rs")] mod shadow;"#,
+        r#"#[r#cfg_attr(unix, r#path = "verus/ordinary.rs")] mod shadow;"#,
+    ] {
+        assert!(names(&check(conditional), "unsupported module path"));
+    }
 }
 
 #[test]
