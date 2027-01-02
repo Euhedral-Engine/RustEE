@@ -31,6 +31,11 @@ pub(super) fn raw_string_start(chars: &[char], at: usize) -> Option<(usize, usiz
 }
 
 pub(super) fn tokens(text: &str) -> Vec<Token> {
+    scan(text, false)
+}
+
+/// Read code tokens, optionally retaining string literals for module paths.
+pub(super) fn scan(text: &str, strings: bool) -> Vec<Token> {
     let chars: Vec<char> = text.chars().collect();
     let mut out = Vec::new();
     let (mut i, mut line) = (0, 1);
@@ -63,6 +68,8 @@ pub(super) fn tokens(text: &str) -> Vec<Token> {
                 }
             }
         } else if let Some((hashes, quote)) = raw_string_start(&chars, i) {
+            let start = i;
+            let start_line = line;
             i = quote + 1;
             while i < chars.len() {
                 let closes = chars[i] == '"'
@@ -79,7 +86,15 @@ pub(super) fn tokens(text: &str) -> Vec<Token> {
                     break;
                 }
             }
+            if strings {
+                out.push(Token {
+                    text: chars[start..i].iter().collect(),
+                    line: start_line,
+                });
+            }
         } else if c == '"' || (c == 'b' && chars.get(i + 1) == Some(&'"')) {
+            let start = i;
+            let start_line = line;
             i += if c == 'b' { 2 } else { 1 };
             while i < chars.len() && chars[i] != '"' {
                 if chars[i] == '\\' {
@@ -89,6 +104,12 @@ pub(super) fn tokens(text: &str) -> Vec<Token> {
                 i += 1;
             }
             i += 1;
+            if strings {
+                out.push(Token {
+                    text: chars[start..i.min(chars.len())].iter().collect(),
+                    line: start_line,
+                });
+            }
         } else if c == '\'' {
             // A lifetime (`'a`) has no closing quote; a character literal does.
             let next = chars.get(i + 1).copied().unwrap_or(' ');

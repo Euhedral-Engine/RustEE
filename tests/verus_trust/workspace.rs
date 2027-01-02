@@ -147,101 +147,147 @@ pub(super) fn package_name(text: &str) -> Option<String> {
         .find_map(|l| value_of(l, "name"))
 }
 
-/// Modules reachable from one conventional library root in the native and release Verus builds.
+/// The conventional root or the path set explicitly in the crate's library table.
+pub(super) fn library_root(member: &str, manifest: &str) -> Option<String> {
+    let path = toml_tables(manifest)
+        .into_iter()
+        .find(|(table, _)| table == "lib")
+        .and_then(|(_, lines)| lines.iter().find_map(|line| value_of(line, "path")));
+    let root = resolve_path(member, path.as_deref().unwrap_or("src/lib.rs"))?;
+    root.strip_prefix(member)?.starts_with('/').then_some(root)
+}
+
+/// Possible native reachability and guaranteed release Verus reachability.
 pub(super) fn module_reachability(
     root: &str,
     sources: &BTreeMap<&str, (&Source, &[Token])>,
     proof: bool,
-) -> BTreeSet<String> {
-    use super::rules::close_of;
-
+) -> Result<BTreeSet<String>, String> {
+    let mut inspected = BTreeSet::new();
     let mut visited = BTreeSet::new();
     let mut pending = vec![(root.to_owned(), true)];
     while let Some((path, redirected_mount)) = pending.pop() {
-        let Some(&(source, body)) = sources.get(path.as_str()) else {
+        let Some(&(source, _)) = sources.get(path.as_str()) else {
             continue;
         };
-        if !visited.insert(path.clone()) {
+        if !inspected.insert((path.clone(), redirected_mount)) {
             continue;
         }
         let (parent, file) = path.rsplit_once('/').unwrap();
         let dir = if redirected_mount || matches!(file, "lib.rs" | "mod.rs") {
-            parent.to_owned()
+            parent
         } else {
-            path.strip_suffix(".rs").unwrap().to_owned()
+            path.strip_suffix(".rs").unwrap()
         };
-        let lines: Vec<&str> = source.text.lines().collect();
-        let text = |at: usize| body.get(at).map_or("", |token| token.text.as_str());
-        let mut enabled = true;
-        let mut redirected = None;
-        let mut at = 0;
-        while at < body.len() {
-            let inner = text(at + 1) == "!";
-            let open = at + 1 + usize::from(inner);
-            if text(at) == "#" && text(open) == "[" {
-                let end = close_of(body, open);
-                if text(open + 1) == "cfg" {
-                    let attribute: Vec<_> = body[open + 1..end]
-                        .iter()
-                        .map(|token| token.text.as_str())
-                        .collect();
-                    enabled &= match attribute.as_slice() {
-                        ["cfg", "(", "verus_keep_ghost", ")"] => proof,
-                        ["cfg", "(", "not", "(", "verus_keep_ghost", ")", ")"] => !proof,
-                        _ => false,
-                    };
-                }
-                if text(open + 1) == "cfg_attr"
-                    && body[open + 1..end]
-                        .iter()
-                        .any(|t| matches!(t.text.as_str(), "path" | "cfg"))
-                {
-                    enabled = false;
-                }
-                if inner && !enabled {
-                    visited.remove(&path);
-                    break;
-                }
-                if text(open + 1) == "path" {
-                    redirected = Some(
-                        lines[body[at].line - 1]
-                            .trim()
-                            .strip_prefix("#[path = \"")
-                            .and_then(|line| line.split_once("\"]").map(|(path, _)| path))
-                            .and_then(|relative| resolve_path(parent, relative)),
-                    );
-                }
-                at = end + 1;
-                continue;
-            }
-            if text(at) == "mod" && text(at + 2) == ";" && enabled {
-                let name = text(at + 1);
-                match redirected.take() {
-                    Some(Some(target)) => pending.push((target, true)),
-                    Some(None) => {}
-                    None => {
-                        let flat = format!("{dir}/{name}.rs");
-                        let nested = format!("{dir}/{name}/mod.rs");
-                        if !sources.contains_key(flat.as_str()) {
-                            pending.push((nested, false));
-                        } else if !sources.contains_key(nested.as_str()) {
-                            pending.push((flat, false));
-                        }
-                    }
-                }
-            }
-            if matches!(text(at), ";" | "{") {
-                enabled = true;
-                redirected = None;
-            }
-            at = if matches!(text(at), "(" | "[" | "{") {
-                close_of(body, at) + 1
-            } else {
-                at + 1
-            };
+        let body = super::tokens::scan(&source.text, true);
+        if scan_modules(&body, parent, dir, proof, sources, &mut pending)
+            .map_err(|reason| format!("{path}:1: {reason}"))?
+        {
+            visited.insert(path);
         }
     }
-    visited
+    Ok(visited)
+}
+
+fn scan_modules(
+    body: &[Token],
+    parent: &str,
+    dir: &str,
+    proof: bool,
+    sources: &BTreeMap<&str, (&Source, &[Token])>,
+    pending: &mut Vec<(String, bool)>,
+) -> Result<bool, &'static str> {
+    use super::rules::close_of;
+
+    let text = |at: usize| body.get(at).map_or("", |token| token.text.as_str());
+    let mut enabled = true;
+    let mut redirected = None;
+    let mut ambiguous = false;
+    let mut at = 0;
+    while at < body.len() {
+        let inner = text(at + 1) == "!";
+        let open = at + 1 + usize::from(inner);
+        if text(at) == "#" && text(open) == "[" {
+            let end = close_of(body, open);
+            let attribute = &body[open + 1..end];
+            match text(open + 1) {
+                "cfg" => {
+                    let condition: Vec<_> = attribute.iter().map(|t| t.text.as_str()).collect();
+                    enabled &= match condition.as_slice() {
+                        ["cfg", "(", "verus_keep_ghost", ")"] => proof,
+                        ["cfg", "(", "not", "(", "verus_keep_ghost", ")", ")"] => !proof,
+                        ["cfg", "(", "test" | "doctest", ")"] => false,
+                        ["cfg", "(", "debug_assertions", ")"] => !proof,
+                        ["cfg", "(", "any", "(", ")", ")"] => false,
+                        ["cfg", "(", "all", "(", ")", ")"] => true,
+                        _ => !proof,
+                    };
+                }
+                "cfg_attr" => {
+                    if attribute.iter().any(|t| t.text == "cfg") {
+                        enabled &= !proof;
+                    }
+                    ambiguous |= attribute.iter().any(|t| t.text == "path");
+                }
+                "path" => {
+                    let literal = text(open + 3);
+                    let relative = literal.strip_prefix('"').and_then(|s| s.strip_suffix('"'));
+                    redirected = Some(relative.and_then(|path| resolve_path(parent, path)));
+                }
+                _ => {}
+            }
+            if inner && ambiguous && enabled {
+                return Err("conditional module paths are unsupported by the trust check");
+            }
+            if inner && !enabled {
+                return Ok(false);
+            }
+            at = end + 1;
+            continue;
+        }
+        if text(at) == "mod" && matches!(text(at + 2), ";" | "{") && enabled {
+            if ambiguous || redirected == Some(None) {
+                return Err("conditional or unsupported module path in the trust check");
+            }
+            let name = text(at + 1);
+            if text(at + 2) == "{" {
+                let child = redirected
+                    .take()
+                    .flatten()
+                    .unwrap_or_else(|| format!("{dir}/{name}"));
+                let close = close_of(body, at + 2);
+                scan_modules(
+                    &body[at + 3..close],
+                    &child,
+                    &child,
+                    proof,
+                    sources,
+                    pending,
+                )?;
+            } else if let Some(Some(target)) = redirected.take() {
+                pending.push((target, true));
+            } else {
+                let flat = format!("{dir}/{name}.rs");
+                let nested = format!("{dir}/{name}/mod.rs");
+                if !sources.contains_key(flat.as_str()) {
+                    pending.push((nested, false));
+                } else if !sources.contains_key(nested.as_str()) {
+                    pending.push((flat, false));
+                }
+            }
+        }
+        if matches!(text(at), ";" | "{") {
+            enabled = true;
+            redirected = None;
+            ambiguous = false;
+        }
+        at = if matches!(text(at), "(" | "[" | "{") {
+            close_of(body, at) + 1
+        } else {
+            at + 1
+        };
+    }
+    Ok(true)
 }
 
 pub(super) fn resolve_path(parent: &str, relative: &str) -> Option<String> {

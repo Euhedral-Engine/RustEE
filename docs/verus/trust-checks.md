@@ -372,9 +372,11 @@ inventory changes. A missing, stale, or unexpected inventory fails the
 check. The update command checks the source rules before writing.
 Review an inventory diff with the source changes that produced it.
 
-Labeled native modules must be connected to the crate's library root.
-The check follows ordinary Rust module declarations and explicit paths
-in the native and release Verus configurations. Proven files must be
+Labeled native modules must be connected to the crate's configured library root.
+The check follows Rust module declarations and explicit paths in inline and
+file modules. An unresolved configuration counts as possible in native
+builds and cannot establish coverage in release Verus builds. Conditional
+module paths are rejected when their declaration could be active. Proven files must be
 reachable in release verification. The audited native leaves under
 `verus/` keep their existing scoped exceptions.
 
