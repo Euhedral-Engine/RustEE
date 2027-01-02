@@ -180,12 +180,57 @@ jobs:
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         run: |
           if [ "$EVENT" = pull_request ]; then
-            base="refs/remotes/origin/$DEFAULT_BRANCH"
+            base=$(/usr/bin/git rev-parse --verify "refs/remotes/origin/$DEFAULT_BRANCH^{commit}")
+            planner=$(/usr/bin/git ls-tree --full-tree "$base" -- scripts/verus/inventory.py)
             trusted=$(mktemp -d)
-            if /usr/bin/git show "$base:scripts/verus/inventory.py" > "$trusted/inventory.py"; then
+            if [ -n "$planner" ]; then
+              /usr/bin/git show "$base:scripts/verus/inventory.py" > "$trusted/inventory.py"
               /usr/bin/python3 -I "$trusted/inventory.py" --github-output "$GITHUB_OUTPUT"
             else
-              /usr/bin/python3 -I scripts/verus/inventory.py --github-output "$GITHUB_OUTPUT"
+              # Bootstrap from the default branch's legacy matrix only while the planner is absent.
+              /usr/bin/git show "$base:.gitea/workflows/ci.yml" > "$trusted/ci.yml"
+              /usr/bin/python3 -I - "$trusted/ci.yml" "$GITHUB_OUTPUT" <<'PYTHON'
+          import json
+          from pathlib import Path
+          import re
+          import sys
+          import tomllib
+
+          workflow, output = map(Path, sys.argv[1:])
+          legacy, = re.findall(r"""^      verus_matrix: '([^']+)'$""", workflow.read_text(), re.M)
+          matrix = json.loads(legacy)
+          rows = matrix["include"]
+          expected = {row["crate"] for row in rows}
+          if not expected or len(expected) != len(rows):
+              raise ValueError("Invalid trusted legacy proof matrix")
+
+          def read(path):
+              if path.is_symlink() or path.resolve() != path.absolute():
+                  raise ValueError(f"Symlinked proof declaration: {path}")
+              with path.open("rb") as source:
+                  return tomllib.load(source)
+
+          actual = set()
+          for member in read(Path("Cargo.toml"))["workspace"]["members"]:
+              if not re.fullmatch(r"[a-z][a-z0-9-]*", member):
+                  raise ValueError(f"Unsupported workspace member: {member!r}")
+              package = read(Path(member) / "Cargo.toml")["package"]
+              inventory = Path(member) / "verus-files.toml"
+              enabled = package.get("metadata", {}).get("verus", {}).get("verify", False)
+              if inventory.is_symlink() or type(enabled) is not bool or (enabled and not inventory.is_file()):
+                  raise ValueError(f"Missing or unsupported proof declaration: {member}")
+              if inventory.exists() and enabled != bool(read(inventory).get("proven", [])):
+                  raise ValueError(f"Proof inventory disagrees with Cargo metadata: {member}")
+              if enabled:
+                  name = package["name"]
+                  if name in actual:
+                      raise ValueError(f"Duplicate verified Cargo package: {name}")
+                  actual.add(name)
+          if actual != expected:
+              raise ValueError("Trusted legacy proof matrix disagrees with verified workspace packages")
+          with output.open("a") as stream:
+              stream.write(f"verus_matrix={json.dumps(matrix, separators=(',', ':'))}\n")
+          PYTHON
             fi
           else
             /usr/bin/python3 -I scripts/verus/inventory.py --github-output "$GITHUB_OUTPUT"

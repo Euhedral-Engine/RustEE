@@ -11,7 +11,7 @@ from unittest.mock import Mock, patch
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from action_graph import ActionGraph, SourceInputs, file_key
 from catalog import NORMAL_TESTS, inventory
-from proof_digest import proof_inventory
+from proof_digest import discover, proof_inventory
 from digest import compact_catalog, compute, gpu_identity, main, metadata, test_settings
 from pick_workflow import catalog_names
 
@@ -261,19 +261,19 @@ class DigestTests(unittest.TestCase):
     def test_verus_roots_run_in_the_staged_workspace_and_fail_safe(self):
         bazel = Mock()
         image = "test@sha256:" + "a" * 64
-        for row in proof_inventory(Path(__file__).resolve().parents[2]).values():
+        workspace = Path(__file__).resolve().parents[2]
+        rows = proof_inventory(workspace)
+        for row in rows.values():
             for name in (*row["harness"], ".bazelversion"):
                 path = self.workspace / name
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.touch()
-        rows = proof_inventory(Path(__file__).resolve().parents[2])
         with patch("digest.proof_digests", return_value={}) as staged:
             self.assertEqual({}, compute(self.workspace, bazel, rows, image))
         sent = staged.call_args.args[2]
         self.assertEqual({name: roots for name, (roots, _) in sent.items()}, {
-            "verus/euhedral-weak-memory": ["//:weak"],
-            "verus/euhedral-data-structures": ["//:structures"],
-            "verus/euhedral-core": ["//:core"],
+            f"verus/{proof.package}": [f"//:{layer}"]
+            for layer, proof in discover(workspace).items()
         })
         self.assertIn("scripts/verus/probes.py", sent["verus/euhedral-weak-memory"][1]["harness"])
         self.assertNotIn("scripts/verus/probes.py", sent["verus/euhedral-core"][1]["harness"])

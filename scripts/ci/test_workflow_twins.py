@@ -127,11 +127,13 @@ def forge_only(step):
 def proof_workspace(tree):
     root = pathlib.Path(ROOT)
     shutil.copy(root / "Cargo.toml", tree)
-    for member in root.glob("euhedral-*/Cargo.toml"):
-        destination = tree / member.parent.name
-        destination.mkdir()
-        shutil.copy(member, destination)
-        inventory = member.parent / "verus-files.toml"
+    import tomllib
+
+    for member in tomllib.loads((root / "Cargo.toml").read_text())["workspace"]["members"]:
+        destination = tree / member
+        destination.mkdir(parents=True)
+        shutil.copy(root / member / "Cargo.toml", destination)
+        inventory = root / member / "verus-files.toml"
         if inventory.is_file():
             shutil.copy(inventory, destination)
 
@@ -726,6 +728,73 @@ class Gitea(unittest.TestCase):
             "${{ needs.changes.outputs.verus_matrix }}",
         )
 
+    def test_proof_planner_bootstrap_requires_trusted_matrix_and_ignores_pr_code(self):
+        command = step(GITEA, "changes", "Discover release proofs")["run"]
+        with tempfile.TemporaryDirectory() as directory:
+            fixture = pathlib.Path(directory)
+            (fixture / ".gitea/workflows").mkdir(parents=True)
+            (fixture / ".gitea/workflows/ci.yml").write_text(
+                """      verus_matrix: '{"include":[{"root":"sample","crate":"sample","memory_gib":13}]}'\n"""
+            )
+            (fixture / "sample").mkdir()
+            (fixture / "Cargo.toml").write_text('[workspace]\nmembers = ["sample"]\n')
+            (fixture / "sample/Cargo.toml").write_text(
+                '[package]\nname = "sample"\n[package.metadata.verus]\nverify = true\n'
+            )
+            inventory = fixture / "sample/verus-files.toml"
+            inventory.write_text('proven = ["src/lib.rs"]\n')
+
+            def git(*arguments):
+                return subprocess.check_output(["/usr/bin/git", *arguments], cwd=fixture, text=True).strip()
+
+            git("init", "-q")
+            git("add", ".gitea")
+            git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.test", "commit", "-qm", "fixture")
+            git("update-ref", "refs/remotes/origin/main", "HEAD")
+            (fixture / "scripts/verus").mkdir(parents=True)
+            planner = fixture / "scripts/verus/inventory.py"
+            planner.write_text('raise SystemExit("PR code ran")\n')
+            receipt = fixture / "outputs"
+
+            def invoke():
+                return subprocess.run(
+                    ["/usr/bin/bash", "-eo", "pipefail", "-c", command],
+                    cwd=fixture, text=True, capture_output=True,
+                    env=os.environ | {"EVENT": "pull_request", "DEFAULT_BRANCH": "main", "GITHUB_OUTPUT": str(receipt)},
+                )
+
+            result = invoke()
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("proofs=true", receipt.read_text())
+            receipt.unlink()
+
+            inventory.unlink()
+            result = invoke()
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("Missing or unsupported proof declaration", result.stderr)
+            self.assertFalse(receipt.exists())
+            inventory.write_text('proven = ["src/lib.rs"]\n')
+            (fixture / "sample/Cargo.toml").write_text(
+                '[package]\nname = "unlisted"\n[package.metadata.verus]\nverify = true\n'
+            )
+            result = invoke()
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("matrix disagrees", result.stderr)
+            self.assertFalse(receipt.exists())
+
+            planner.write_text("print('trusted planner')\n")
+            git("add", str(planner.relative_to(fixture)))
+            git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.test", "commit", "-qm", "planner")
+            git("update-ref", "refs/remotes/origin/main", "HEAD")
+            blob = git("rev-parse", "HEAD:scripts/verus/inventory.py")
+            (fixture / ".git/objects" / blob[:2] / blob[2:]).unlink()
+            planner.write_text('raise SystemExit("PR code ran")\n')
+            result = invoke()
+            self.assertNotEqual(result.returncode, 0)
+            self.assertNotIn("PR code ran", result.stderr)
+            self.assertNotIn("matrix disagrees", result.stderr)
+            self.assertFalse(receipt.exists())
+
     def test_a_failed_proof_fails_the_run(self):
         for doc in (GITEA, GITHUB):
             self.assertIn("needs.changes.outputs.proofs == 'true'", doc["jobs"]["verus"]["if"])
@@ -833,9 +902,11 @@ class Gitea(unittest.TestCase):
                 return {path.stem: path.read_bytes() for path in output.glob("*.tar")}
 
             before = inputs()
-            self.assertEqual(set(before), {"workspace", "member-euhedral-weak-memory", "member-euhedral-data-structures",
-                                           "member-euhedral-core", "member-euhedral-hashing",
-                                           "member-euhedral-hardware-utils", "vendor", "verus"})
+            sys.path.insert(0, os.path.join(ROOT, "scripts", "verus"))
+            from inventory import discover
+
+            members = {f"member-{member}" for proof in discover(tree).values() for member in proof.inputs}
+            self.assertEqual(set(before), {"workspace", "vendor", "verus"} | members)
             for name, changed in (
                 ("tests/verus_trust/ingest.rs", set()),
                 ("euhedral-hashing/BUILD.bazel", set()),

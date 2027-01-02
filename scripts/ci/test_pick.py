@@ -328,7 +328,7 @@ class AttestTests(unittest.TestCase):
         )
         self.assertEqual(schedule["miri_matrix"], {"include": rows[1:]})
         self.assertEqual(schedule["verus_matrix"], {
-            "include": VERUS_MATRIX["include"][1:],
+            "include": [row for row in VERUS_MATRIX["include"] if row["crate"] != "euhedral-weak-memory"],
         })
         self.assertFalse(schedule["release_run"])
 
