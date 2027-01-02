@@ -377,9 +377,12 @@ alone can keep an inventory without enabling a release proof job.
 CI discovers verified crates from their Cargo metadata and inventories,
 so adding a crate or module requires no shared list edits.
 
-Labeled native modules must be connected to the crate's library root.
-The check follows ordinary Rust module declarations and explicit paths
-in the native and release Verus configurations. Proven files must be
+Labeled native modules must be connected to the crate's conventional
+`src/lib.rs` library root. Library root overrides fail the check.
+The check follows Rust module declarations and explicit paths in inline and
+file modules. An unresolved configuration counts as possible in native
+builds and cannot establish coverage in release Verus builds. Conditional
+module paths are rejected when their declaration could be active. Proven files must be
 reachable in release verification. The audited native leaves under
 `verus/` keep their existing scoped exceptions.
 

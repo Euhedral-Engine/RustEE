@@ -525,12 +525,24 @@ fn check(root_manifest: &str, manifests: &[(String, String)], sources: &[Source]
     problems.extend(role_checkout::problems(sources, &tokenized));
     let workspace_members: BTreeSet<_> = workspace::members(root_manifest).into_iter().collect();
     for (member, files) in &labelled {
-        let root = format!("{member}/src/lib.rs");
+        let manifest = manifests.iter().find(|(name, _)| name == member).unwrap();
+        let Some(root) = workspace::library_root(member, &manifest.1) else {
+            problems.push(format!("{member}/Cargo.toml: unsupported library root"));
+            continue;
+        };
         if !workspace_members.contains(member) && !indexed.contains_key(root.as_str()) {
             continue;
         }
-        let proof = workspace::module_reachability(&root, &indexed, true);
-        let native = workspace::module_reachability(&root, &indexed, false);
+        let (proof, native) = match (
+            workspace::module_reachability(&root, &indexed, true),
+            workspace::module_reachability(&root, &indexed, false),
+        ) {
+            (Ok(proof), Ok(native)) => (proof, native),
+            (Err(problem), _) | (_, Err(problem)) => {
+                problems.push(problem);
+                continue;
+            }
+        };
         for &(source, kind) in files {
             if !proof.contains(&source.path)
                 && (kind == Label::Proven || !native.contains(&source.path))
@@ -3738,6 +3750,76 @@ fn a_native_module_must_be_reachable_from_the_crate_root() {
             "{disconnected}"
         );
     }
+}
+
+#[test]
+fn possible_native_mounts_cannot_load_a_proof_leaf() {
+    let mount = "#[cfg(verus_keep_ghost)]\n#[path = \"verus/ordinary.rs\"]\nmod ordinary;";
+    let host = format!("{PROVEN}{mount}\n");
+    let leaf = format!("{PROVEN}proof fn verified() {{}}\n");
+    let check = |extra: &str| {
+        problems_of(
+            "[workspace]\nmembers = [\"c\"]\n",
+            MANIFEST,
+            &[
+                ("src/lib.rs", &format!("mod host; {extra}")),
+                ("src/host.rs", &host),
+                ("src/verus/ordinary.rs", &leaf),
+            ],
+        )
+    };
+    assert!(check("").is_empty());
+    for extra in [
+        r#"#[cfg(all())] #[path = "verus/ordinary.rs"] mod shadow;"#,
+        r#"#[cfg(target_os = "linux")] #[path = "verus/ordinary.rs"] mod shadow;"#,
+        r#"#[path="verus/ordinary.rs"] mod shadow;"#,
+        r#"#[path="verus/ordinary.rs"] mod r#type;"#,
+        r#"mod wrapper { #[path = "../verus/ordinary.rs"] mod shadow; }"#,
+    ] {
+        assert!(
+            names(&check(extra), "mounted in the native build"),
+            "{extra}"
+        );
+    }
+    let conditional = r#"#[cfg_attr(unix, path = "verus/ordinary.rs")] mod shadow;"#;
+    assert!(names(&check(conditional), "unsupported module path"));
+}
+
+#[test]
+fn trust_inventories_require_a_conventional_library_root() {
+    let root = "[workspace]\nmembers = [\"c\"]\n";
+    let conventional = format!("{MANIFEST}[lib]\ndoctest = false\n");
+    let label = format!("{PROVEN}fn checked() {{}}\n");
+    assert!(problems_of(root, &conventional, &[("src/lib.rs", &label)]).is_empty());
+    for manifest in [
+        format!("{MANIFEST}[lib]\npath = \"src/actual.rs\"\n"),
+        format!("{MANIFEST}[lib]\n\"path\" = \"src/actual.rs\"\n"),
+        format!("lib.path = \"src/actual.rs\"\n{MANIFEST}"),
+        format!("lib = {{ path = \"src/actual.rs\" }}\n{MANIFEST}"),
+    ] {
+        let problems = problems_of(root, &manifest, &[("src/lib.rs", &label)]);
+        assert!(names(&problems, "unsupported library root"), "{manifest}");
+    }
+}
+
+#[test]
+fn a_nested_lib_file_resolves_children_below_its_own_module_directory() {
+    let root = "[workspace]\nmembers = [\"c\"]\n";
+    let proven = format!("{PROVEN}fn checked() {{}}\n");
+    let check = |child| {
+        problems_of(
+            root,
+            MANIFEST,
+            &[
+                ("src/lib.rs", "mod outer;"),
+                ("src/outer.rs", "mod lib;"),
+                ("src/outer/lib.rs", "mod child;"),
+                (child, &proven),
+            ],
+        )
+    };
+    assert!(check("src/outer/lib/child.rs").is_empty());
+    assert!(names(&check("src/outer/child.rs"), "disconnected"));
 }
 
 #[test]
