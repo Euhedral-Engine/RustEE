@@ -2941,6 +2941,29 @@ fn fifo_path(name: &str) -> (TempFile, std::ffi::CString) {
     (guard, path)
 }
 
+fn nonblocking_fifo_writer_without_a_reader_completes_with_enxio(io: Arc<AsyncIo>) {
+    let (fifo, _) = fifo_path("fifo-nonblocking");
+    for extra in [0, libc::O_CREAT | libc::O_NOFOLLOW] {
+        io.open_file(
+            &fifo.0,
+            libc::O_WRONLY | libc::O_NONBLOCK | extra,
+            0o644,
+            Box::new(|result| Done::boxed(1, None, Some(result))),
+        )
+        .unwrap();
+        let mut completions = if io.backend() == crate::IoBackend::Positional {
+            assert_eq!(io.reap(), 1, "the first open attempt must complete");
+            pull_all(&io)
+        } else {
+            poll(&io, 1)
+        };
+        assert_eq!(completions.len(), 1);
+        let result = completions[0].1.accepted.take().expect("open result");
+        assert_eq!(result.unwrap_err().raw_os_error(), Some(libc::ENXIO));
+        assert_eq!(io.pending(), 0);
+    }
+}
+
 fn open_spec(write: bool) -> crate::OpenSpec {
     crate::OpenSpec {
         read: !write,
@@ -3585,6 +3608,7 @@ on_both_engines!(
     truncate_shrinks_grows_zeroes_and_fails_in_completion_for_bad_or_readonly_fd,
     unlink_removes_file_and_fails_in_completion_for_missing_path_or_directory,
     opening_or_renaming_what_is_not_there_fails_with_the_kernels_error,
+    nonblocking_fifo_writer_without_a_reader_completes_with_enxio,
     requests_push_completions_downstream,
 );
 
