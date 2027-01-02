@@ -4,6 +4,7 @@ construct the way a text scan once missed: `()..admit()`, an `Objective` impl un
 and `Ordering::Relaxed` in attribute-style code, with an external body nothing calls, and an `assume_specification` of
 another crate's function, which keeps that crate's name; and on small logs written by hand."""
 
+import os
 import pathlib
 import sys
 import tempfile
@@ -503,7 +504,7 @@ class ProductionCore(unittest.TestCase):
             source.write_text("fn f() {}")
             parent, _, name = module.rpartition("::")
             host = self.core / paths[parent] if parent else self.core / "src/lib.rs" if direct else self.lib
-            mount = source.relative_to(host.parent).as_posix() if parent or direct else "../" + relative.removeprefix("src/")
+            mount = pathlib.Path(os.path.relpath(source, host.parent)).as_posix()
             declaration = f'#[path = "{mount}"] mod {name};'
             self.declarations[relative] = host, declaration
             alias = module if direct else f"verus::{module}"
