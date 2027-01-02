@@ -1,5 +1,12 @@
 # How the trust is checked
 
+Release proof jobs discover Cargo workspace members with `package.metadata.verus.verify = true`
+and a nonempty proven inventory in `verus-files.toml`. A trusted-only inventory can also
+record hand-reviewed inputs for a member without its own release proof job. Each release
+proof uses the selected crate and its local Cargo dependency closure. A crate can expose
+a `verus` feature for proof-specific dependencies. The weak-memory job also verifies
+`vstd` and runs the independent memory-ordering probes.
+
 The `verus_trust` source check classifies the Rust files it scans.
 It skips each member's `probes/` directory. The [probe runner](../../scripts/verus/probes.py)
 checks the [weak memory cases](../../euhedral-weak-memory/probes)

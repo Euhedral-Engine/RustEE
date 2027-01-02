@@ -124,6 +124,18 @@ def forge_only(step):
     return step.get("name", "").endswith(("(gitea)", "(github)"))
 
 
+def proof_workspace(tree):
+    root = pathlib.Path(ROOT)
+    shutil.copy(root / "Cargo.toml", tree)
+    for member in root.glob("euhedral-*/Cargo.toml"):
+        destination = tree / member.parent.name
+        destination.mkdir()
+        shutil.copy(member, destination)
+        inventory = member.parent / "verus-files.toml"
+        if inventory.is_file():
+            shutil.copy(inventory, destination)
+
+
 def shared(doc, job):
     """The steps of `job` both files must have, with every key but the one Gitea-only condition `MERGE_SKIP_IF`."""
     result = [
@@ -233,7 +245,7 @@ class Twins(unittest.TestCase):
             self.assertNotIn(banned, text)
 
     def test_the_changes_outputs_are_the_same_set_and_every_use_is_declared(self):
-        self.assertEqual(set(GITEA["jobs"]["changes"]["outputs"]) - {"verified_merge", "verus_matrix"},
+        self.assertEqual(set(GITEA["jobs"]["changes"]["outputs"]) - {"verified_merge"},
                          set(GITHUB["jobs"]["changes"]["outputs"]))
         for doc in (GITEA, GITHUB):
             declared = set(doc["jobs"]["changes"]["outputs"])
@@ -458,11 +470,11 @@ class Gitea(unittest.TestCase):
         # A skip publishes every output as a run affecting nothing does: the `merge` step's value, else `affected`'s.
         for name, value in GITEA["jobs"]["changes"]["outputs"].items():
             if name == "proofs":
-                self.assertEqual(value, "${{ steps.merge.outputs.euhedral_core || steps.affected.outputs.euhedral_core }}")
+                self.assertEqual(value, "${{ steps.merge.outputs.proofs || steps.proof_plan.outputs.proofs }}")
             elif name == "verified_merge":
                 self.assertEqual(value, "${{ steps.merge.outputs.skip }}")
             elif name == "verus_matrix":
-                self.assertEqual(len(json.loads(value)["include"]), 3)
+                self.assertEqual(value, "${{ steps.merge.outputs.verus_matrix || steps.proof_plan.outputs.verus_matrix }}")
             else:
                 self.assertEqual(value, f"${{{{ steps.merge.outputs.{name} || steps.affected.outputs.{name} }}}}")
         self.assertNotIn("steps.merge", json.dumps(GITHUB["jobs"]["changes"]))
@@ -699,31 +711,25 @@ class Gitea(unittest.TestCase):
             self.assertIn("runs-on", body, job)
 
     def test_verus_jobs_display_the_crate_for_each_proof_root(self):
-        expected = {"include": [
-            {"root": "weak", "crate": "euhedral-weak-memory"},
-            {"root": "structures", "crate": "euhedral-data-structures"},
-            {"root": "core", "crate": "euhedral-core"},
-        ]}
         for doc in (GITEA, GITHUB):
             job = doc["jobs"]["verus"]
             self.assertEqual(job.get("name"), "verus (${{ matrix.crate }})")
-            matrix = job["strategy"]["matrix"]
+            source = "needs.changes.outputs.verus_matrix"
             if doc is GITEA:
-                self.assertEqual(matrix, "${{ fromJSON(needs.pick.outputs.verus_matrix || needs.changes.outputs.verus_matrix) }}")
-                raw = GITEA["jobs"]["changes"]["outputs"]["verus_matrix"]
-                matrix = json.loads(raw)
-                self.assertEqual([row["memory_gib"] for row in matrix["include"]], [4, 32, 13])
-                self.assertEqual(
-                    step(GITEA, "pick", "Compare trusted job history (gitea)")["env"]["VERUS_MATRIX"],
-                    "${{ needs.changes.outputs.verus_matrix }}",
-                )
-                matrix = {"include": [{k: v for k, v in row.items() if k != "memory_gib"} for row in matrix["include"]]}
-            self.assertEqual(matrix, expected)
+                source = "needs.pick.outputs.verus_matrix || " + source
+            self.assertEqual(job["strategy"]["matrix"], f"${{{{ fromJSON({source}) }}}}")
+            self.assertIn("steps.proof_plan.outputs.verus_matrix", doc["jobs"]["changes"]["outputs"]["verus_matrix"])
+            planner = step(doc, "changes", "Discover release proofs")
+            self.assertIn('inventory.py --github-output "$GITHUB_OUTPUT"', planner["run"])
+        self.assertEqual(
+            step(GITEA, "pick", "Compare trusted job history (gitea)")["env"]["VERUS_MATRIX"],
+            "${{ needs.changes.outputs.verus_matrix }}",
+        )
 
     def test_a_failed_proof_fails_the_run(self):
         for doc in (GITEA, GITHUB):
             self.assertIn("needs.changes.outputs.proofs == 'true'", doc["jobs"]["verus"]["if"])
-            self.assertIn("steps.affected.outputs.euhedral_core", doc["jobs"]["changes"]["outputs"]["proofs"])
+            self.assertIn("steps.proof_plan.outputs.proofs", doc["jobs"]["changes"]["outputs"]["proofs"])
             commands = [step.get("run") for step in steps(doc, "verus")]
             self.assertIn('/usr/bin/python3 -I scripts/verus/measure_step.py release /usr/bin/bash scripts/verus/release.sh "$PROOF_ROOT"',
                           commands)
@@ -778,6 +784,8 @@ class Gitea(unittest.TestCase):
             for name in ("proofs.bazel.in", "verify.sh", "pack_inputs.sh"):
                 (scripts / name).touch()
             (root / ".bazelversion").touch()
+            shutil.copy(pathlib.Path(ROOT) / "scripts/verus/inventory.py", scripts)
+            proof_workspace(root)
             for memory, mib in ((None, 22937), ("4", 2867), ("13", 9318), ("32", 22937), ("", None)):
                 with self.subTest(memory=memory):
                     runner_temp = root / f"runner-{memory}"
@@ -803,15 +811,17 @@ class Gitea(unittest.TestCase):
             output = tree / "archives"
             for folder in ("vendor", ".cargo", "verus"):
                 (output / folder).mkdir(parents=True)
+            proof_workspace(tree)
+            scripts = tree / "scripts/verus"
+            scripts.mkdir(parents=True)
+            for name in ("inventory.py", "proofs.bazel.in", "route_vir.py", "check_verified.py"):
+                shutil.copy(pathlib.Path(ROOT) / "scripts/verus" / name, scripts)
             files = (
-                "Cargo.toml", "Cargo.lock", "mise.toml", "scripts/ci/verus-version",
-                "scripts/verus/route_vir.py", "scripts/verus/check_verified.py",
-                "euhedral-gpu/examples/demo.rs", "euhedral-memory/examples/demo.rs",
-                "euhedral-weak-memory/src/lib.rs", "euhedral-data-structures/tests/unit/queues/core/pending.rs",
+                "Cargo.lock", "mise.toml", "scripts/ci/verus-version",
+                "euhedral-gpu/examples/demo.rs", "euhedral-hardware-utils/src/lib.rs",
+                "euhedral-core/src/lib.rs", "euhedral-data-structures/tests/unit/queues/core/pending.rs",
                 "tests/verus_trust/ingest.rs", "euhedral-hashing/src/lib.rs",
-                "euhedral-hashing/build.rs", "euhedral-hashing/BUILD.bazel", "euhedral-hashing/verus-files.toml",
-                "euhedral-core/src/ingest/queue.rs", "euhedral-core/src/verus/mod.rs",
-                "euhedral-hardware-utils/src/lib.rs", "euhedral-hashing/Cargo.toml",
+                "euhedral-hashing/build.rs", "euhedral-hashing/BUILD.bazel",
             )
             for name in files:
                 path = tree / name
@@ -823,16 +833,17 @@ class Gitea(unittest.TestCase):
                 return {path.stem: path.read_bytes() for path in output.glob("*.tar")}
 
             before = inputs()
-            self.assertEqual(set(before), {"workspace", "weak", "structures", "core", "vendor", "verus"})
+            self.assertEqual(set(before), {"workspace", "member-euhedral-weak-memory", "member-euhedral-data-structures",
+                                           "member-euhedral-core", "member-euhedral-hashing",
+                                           "member-euhedral-hardware-utils", "vendor", "verus"})
             for name, changed in (
                 ("tests/verus_trust/ingest.rs", set()),
                 ("euhedral-hashing/BUILD.bazel", set()),
-                ("euhedral-hashing/verus-files.toml", set()),
-                ("euhedral-core/src/ingest/queue.rs", {"core"}),
-                ("euhedral-core/src/verus/mod.rs", {"core"}),
-                ("euhedral-hashing/src/lib.rs", {"structures"}),
-                ("euhedral-data-structures/tests/unit/queues/core/pending.rs", {"structures"}),
-                ("euhedral-hashing/build.rs", {"structures"}),
+                ("euhedral-gpu/examples/demo.rs", set()),
+                ("euhedral-core/src/lib.rs", {"member-euhedral-core"}),
+                ("euhedral-hashing/src/lib.rs", {"member-euhedral-hashing"}),
+                ("euhedral-data-structures/tests/unit/queues/core/pending.rs", {"member-euhedral-data-structures"}),
+                ("euhedral-hashing/build.rs", {"member-euhedral-hashing"}),
             ):
                 with self.subTest(name=name):
                     (tree / name).write_text("changed")
@@ -883,14 +894,16 @@ class Gitea(unittest.TestCase):
                         with open(executable, "w") as f:
                             f.write(f"#!/usr/bin/bash\n{script}\n")
                         os.chmod(executable, 0o700)
-                    for archive in ("workspace", "weak", "structures", "core", "vendor", "verus"):
+                    pathlib.Path(directory, "targets.txt").write_text("")
+                    for archive in ("workspace", "vendor", "verus"):
                         files = (["scripts/verus/check_verified.py", "euhedral-core/Cargo.toml"]
                                  if archive == "workspace" else ["--files-from=/dev/null"])
                         subprocess.run(["tar", "-cf", os.path.join(directory, archive + ".tar"), *files],
                                        cwd=ROOT, check=True)
                     result = subprocess.run(
                         ["/usr/bin/python3", "-I", os.path.join(scripts, "measure_step.py"), "release",
-                         "/usr/bin/bash", os.path.join(scripts, "verify.sh"), layer, "result.zst"],
+                         "/usr/bin/bash", os.path.join(scripts, "verify.sh"), "result.zst", package, package.replace("-", "_"),
+                         mode, "verus" if flags else "-"],
                         cwd=directory,
                         env={"PATH": bin_dir + os.pathsep + os.defpath},
                         capture_output=True,
@@ -906,13 +919,16 @@ class Gitea(unittest.TestCase):
 
     def test_verus_dependent_jobs_propagate_their_audit_without_repeating_probes(self):
         with tempfile.TemporaryDirectory() as directory:
-            for name in ("measure_step.py", "post_checks.py"):
-                shutil.copy(os.path.join(ROOT, "scripts", "verus", name), directory)
-            with open(os.path.join(directory, "vir_trust.py"), "w") as audit:
+            scripts = pathlib.Path(directory) / "scripts/verus"
+            scripts.mkdir(parents=True)
+            proof_workspace(pathlib.Path(directory))
+            for name in ("measure_step.py", "post_checks.py", "inventory.py"):
+                shutil.copy(pathlib.Path(ROOT) / "scripts/verus" / name, scripts)
+            with (scripts / "vir_trust.py").open("w") as audit:
                 audit.write("import sys\nassert sys.argv[1] == 'vir'\n"
                             "sys.exit({'structures': 42, 'core': 73}[sys.argv[2]])\n")
             for root, status in (("structures", 42), ("core", 73)):
-                result = subprocess.run(["/usr/bin/python3", "-I", "post_checks.py", "vir", root],
+                result = subprocess.run(["/usr/bin/python3", "-I", str(scripts / "post_checks.py"), "vir", root],
                                         cwd=directory, capture_output=True, text=True)
                 self.assertEqual(result.returncode, status, result.stderr)
                 self.assertIn("verus-metrics step=vir-trust", result.stderr)
@@ -925,7 +941,8 @@ class Gitea(unittest.TestCase):
                 with self.subTest(audit=audit_status, probes=probe_status), tempfile.TemporaryDirectory() as directory:
                     scripts = os.path.join(directory, "scripts", "verus")
                     os.makedirs(scripts)
-                    for name in ("measure_step.py", "post_checks.py"):
+                    proof_workspace(pathlib.Path(directory))
+                    for name in ("measure_step.py", "post_checks.py", "inventory.py"):
                         shutil.copy(os.path.join(ROOT, "scripts", "verus", name), scripts)
                     gate = os.path.join(directory, "probe_started")
                     done = os.path.join(directory, "probe_done")

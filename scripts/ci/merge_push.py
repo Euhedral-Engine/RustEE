@@ -161,6 +161,7 @@ def nothing_affected(crates, reason):
     out.update({"lint_any": "false", "lint_packages": "", "lint_crates": ""})
     out.update({crate: "false" for crate in crates})
     out.update({"miri": "false", "miri_matrix": '{"include":[]}', "miri_reasons": "", "reason": reason})
+    out.update({"proofs": "false", "verus_matrix": '{"include":[]}'})
     return out
 
 

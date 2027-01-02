@@ -112,7 +112,7 @@ def inventory(workspace, query, *, windows_only=False):
             [target] = test_arguments(row, shards)
             add("miri", target, "--test_tag_filters=miri", miri_row=row,
                 harness=("scripts/ci/run_miri_shard.py", TARGET_WRAPPER))
-    return rows | proof_inventory()
+    return rows | proof_inventory(workspace)
 
 
 if __name__ == "__main__":

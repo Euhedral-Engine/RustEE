@@ -242,6 +242,11 @@ class DigestTests(unittest.TestCase):
             file.parent.mkdir(parents=True, exist_ok=True)
             file.touch()
         (self.workspace / "Cargo.toml").write_text('[workspace]\nmembers = ["crate"]\n')
+        (self.workspace / "crate").mkdir()
+        (self.workspace / "crate/Cargo.toml").write_text(
+            '[package]\nname = "crate"\n[package.metadata.verus]\nverify = true\n'
+        )
+        (self.workspace / "crate/verus-files.toml").write_text('proven = ["src/lib.rs"]\n')
         (self.workspace / "scripts/ci/miri-shards.json").write_text(
             '[{"name":"sample","commands":["cargo miri test -p crate"],"seeds":1}]'
         )
@@ -256,12 +261,12 @@ class DigestTests(unittest.TestCase):
     def test_verus_roots_run_in_the_staged_workspace_and_fail_safe(self):
         bazel = Mock()
         image = "test@sha256:" + "a" * 64
-        for row in proof_inventory().values():
+        for row in proof_inventory(Path(__file__).resolve().parents[2]).values():
             for name in (*row["harness"], ".bazelversion"):
                 path = self.workspace / name
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.touch()
-        rows = proof_inventory()
+        rows = proof_inventory(Path(__file__).resolve().parents[2])
         with patch("digest.proof_digests", return_value={}) as staged:
             self.assertEqual({}, compute(self.workspace, bazel, rows, image))
         sent = staged.call_args.args[2]
@@ -282,7 +287,7 @@ class DigestTests(unittest.TestCase):
     def test_probe_driver_mode_changes_weak_proof_execution_identity(self):
         from proof_digest import PROBE_DRIVER, proof_inventory
 
-        rows = proof_inventory()
+        rows = proof_inventory(Path(__file__).resolve().parents[2])
         weak = rows["verus/euhedral-weak-memory"]
         core = rows["verus/euhedral-core"]
         for name in (*weak["harness"], ".bazelversion"):

@@ -69,8 +69,8 @@ jobs:
       euhedral_data_structures: ${{ steps.merge.outputs.euhedral_data_structures || steps.affected.outputs.euhedral_data_structures }}
       euhedral_hashing: ${{ steps.merge.outputs.euhedral_hashing || steps.affected.outputs.euhedral_hashing }}
       euhedral_hardware_utils: ${{ steps.merge.outputs.euhedral_hardware_utils || steps.affected.outputs.euhedral_hardware_utils }}
-      proofs: ${{ steps.merge.outputs.euhedral_core || steps.affected.outputs.euhedral_core }}
-      verus_matrix: '{"include":[{"root":"weak","crate":"euhedral-weak-memory","memory_gib":4},{"root":"structures","crate":"euhedral-data-structures","memory_gib":32},{"root":"core","crate":"euhedral-core","memory_gib":13}]}'
+      proofs: ${{ steps.merge.outputs.proofs || steps.proof_plan.outputs.proofs }}
+      verus_matrix: ${{ steps.merge.outputs.verus_matrix || steps.proof_plan.outputs.verus_matrix }}
       euhedral_core: ${{ steps.merge.outputs.euhedral_core || steps.affected.outputs.euhedral_core }}
       euhedral_graph: ${{ steps.merge.outputs.euhedral_graph || steps.affected.outputs.euhedral_graph }}
       euhedral_io: ${{ steps.merge.outputs.euhedral_io || steps.affected.outputs.euhedral_io }}
@@ -171,6 +171,27 @@ jobs:
             /usr/bin/python3 -I scripts/ci/select_checks.py --github-output "$GITHUB_OUTPUT"
           fi
 
+      - name: Discover release proofs
+        id: proof_plan
+        if: steps.merge.outputs.skip != 'true'
+        env:
+          PATH: /usr/bin:/bin
+          EVENT: ${{ github.event_name }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          if [ "$EVENT" = pull_request ]; then
+            base="refs/remotes/origin/$DEFAULT_BRANCH"
+            trusted=$(mktemp -d)
+            if /usr/bin/git show "$base:scripts/verus/inventory.py" > "$trusted/inventory.py"; then
+              /usr/bin/python3 -I "$trusted/inventory.py" --github-output "$GITHUB_OUTPUT"
+            else
+              /usr/bin/python3 -I scripts/verus/inventory.py --github-output "$GITHUB_OUTPUT"
+            fi
+          else
+            /usr/bin/python3 -I scripts/verus/inventory.py --github-output "$GITHUB_OUTPUT"
+          fi
+          echo 'proofs=true' >> "$GITHUB_OUTPUT"
+
       - name: Test CI and proof tooling
         if: steps.merge.outputs.skip != 'true'
         env:
@@ -188,6 +209,7 @@ jobs:
           /usr/bin/python3 -I scripts/ci/test_check_vendored_module.py
           /usr/bin/python3 -I scripts/ci/test_publish_wiki.py
           /usr/bin/python3 -I scripts/ci/test_merge_push.py
+          /usr/bin/python3 -I scripts/verus/test_inventory.py
           /usr/bin/python3 -I scripts/verus/test_vir_trust.py
           /usr/bin/python3 -I scripts/verus/test_objective_audit.py
           /usr/bin/python3 -I scripts/verus/test_probes.py
@@ -337,6 +359,7 @@ jobs:
             base="refs/remotes/origin/$DEFAULT_BRANCH"
             if /usr/bin/git show "$base:scripts/ci/pick_workflow.py" > "$trusted/pick_workflow.py" &&
                /usr/bin/git show "$base:scripts/ci/selection_wire.py" > "$trusted/selection_wire.py"; then
+              /usr/bin/git show "$base:scripts/verus/inventory.py" > "$trusted/inventory.py" || rm -f "$trusted/inventory.py"
               /usr/bin/python3 -I "$trusted/pick_workflow.py"
             fi
           else
