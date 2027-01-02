@@ -708,7 +708,7 @@ impl UpstreamRegistry {
                     }
                     state.drain_slow();
                 }
-                let result = with_snapshot(&state.values, |values| {
+                let result = with_snapshot(state.values.borrow(), |values| {
                     (f.take().expect("closure runs once"))(&View {
                         source: Source::Full(values),
                         views: self.views(),
@@ -808,7 +808,7 @@ impl UpstreamRegistry {
             Some((state, ReaderKind::Full | ReaderKind::AutoFull)) => {
                 self.cache_fast_view(state.clone());
                 state.drain();
-                with_snapshot(&state.values, |values| {
+                with_snapshot(state.values.borrow(), |values| {
                     f(&View {
                         source: Source::Full(values),
                         views: self.views(),
