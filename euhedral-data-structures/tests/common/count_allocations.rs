@@ -27,20 +27,20 @@ fn count_layout(size: usize, align: usize, change: isize) {
             && size == layout.size()
             && align == layout.align()
         {
-            tracked.set(Some((layout, balance + change)));
+            tracked.set(Some((layout, balance.wrapping_add(change))));
         }
     });
 }
 
 fn count_allocation() {
     // Absent while the thread is being torn down; nothing is measured then.
-    let _ = ALLOCATIONS.try_with(|count| count.set(count.get() + 1));
+    let _ = ALLOCATIONS.try_with(|count| count.set(count.get().wrapping_add(1)));
 }
 
 struct Counting;
 
 // SAFETY: every call forwards unchanged to the system allocator; the counter is thread-local and
-// const-initialized, so counting does not allocate.
+// const-initialized. Fallible TLS access and wrapping arithmetic keep counting from unwinding.
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         count_allocation();
