@@ -29,7 +29,10 @@ class VerifiedCrate:
 
 
 def read_manifest(directory):
-    with (directory / "Cargo.toml").open("rb") as source:
+    path = directory / "Cargo.toml"
+    if path.is_symlink():
+        raise ValueError(f"Symlinked Cargo manifest: {path}")
+    with path.open("rb") as source:
         return tomllib.load(source)
 
 

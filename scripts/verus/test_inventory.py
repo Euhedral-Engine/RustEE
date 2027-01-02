@@ -106,6 +106,15 @@ class InventoryTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Unsupported local proof dependency"):
             discover(self.root)
 
+    def test_symlinked_manifest_is_rejected(self):
+        self.workspace(["new-proof"])
+        self.member("new-proof", verified=True)
+        original = self.root / "new-proof/Cargo.toml"
+        original.rename(original.with_name("other.toml"))
+        original.symlink_to("other.toml")
+        with self.assertRaisesRegex(ValueError, "Symlinked Cargo manifest"):
+            discover(self.root)
+
     def test_colliding_bazel_root_names_fail_closed(self):
         self.workspace(["core", "euhedral-core"])
         self.member("core", verified=True)

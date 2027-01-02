@@ -219,8 +219,12 @@ jobs:
               enabled = package.get("metadata", {}).get("verus", {}).get("verify", False)
               if inventory.is_symlink() or type(enabled) is not bool or (enabled and not inventory.is_file()):
                   raise ValueError(f"Missing or unsupported proof declaration: {member}")
-              if inventory.exists() and enabled != bool(read(inventory).get("proven", [])):
-                  raise ValueError(f"Proof inventory disagrees with Cargo metadata: {member}")
+              if inventory.exists():
+                  if not inventory.is_file():
+                      raise ValueError(f"Unsupported proof inventory: {member}")
+                  proven = read(inventory).get("proven", [])
+                  if not isinstance(proven, list) or enabled != bool(proven):
+                      raise ValueError(f"Proof inventory disagrees with Cargo metadata: {member}")
               if enabled:
                   name = package["name"]
                   if name in actual:
