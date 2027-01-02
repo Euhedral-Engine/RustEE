@@ -15,6 +15,8 @@ verus! {
 #[cfg(verus_keep_ghost)]
 pub(in crate::flow_control) type EpochLabel = spec_fn(nat) -> bool;
 
+pub(in crate::flow_control) type EpochFact = PublicationFact<EpochLabel>;
+
 pub(in crate::flow_control) struct CellEpoch<T> {
     number: u64,
     #[allow(dead_code, reason = "erased persistent type fact")]
@@ -57,6 +59,14 @@ impl<T> CellEpoch<T> {
         Some(Self { number, fact: Tracked(fact), marker: PhantomData })
     }
 
+    pub(in crate::flow_control) proof fn duplicate(tracked &self) -> (tracked fact: EpochFact)
+        ensures fact@ == self.number(), fact.id() == self.publication().id(),
+            fact.label() == (|allocation: nat| stored_type::<T>(allocation)),
+    {
+        use_type_invariant(self);
+        self.fact.borrow().duplicate()
+    }
+
     pub(in crate::flow_control) proof fn matches_publication(
         tracked &self,
         tracked other: &PublicationFact<EpochLabel>,
@@ -70,3 +80,6 @@ impl<T> CellEpoch<T> {
 }
 
 } // verus!
+
+#[cfg(not(verus_keep_ghost))]
+const _: () = assert!(size_of::<CellEpoch<u8>>() == size_of::<u64>());
