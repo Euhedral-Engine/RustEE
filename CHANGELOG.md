@@ -32,6 +32,7 @@ Compact index of RustEE changes, newest first. Scan [Breaking Changes](#breaking
 
 | Date | Crates | Summary | Migration / Details |
 |---|---|---|---|
+| 2027-01-02 | net | Add `search_domains` and `ndots` to `DnsResolverConfig` and `InvalidSearchDomain`/`InvalidNdots` to `DnsConfigError` | Add `..DnsResolverConfig::default()` (or both fields) to exhaustive `DnsResolverConfig` literals and handle the two new `DnsConfigError` variants in exhaustive matches. [Details](docs/changelog/2027-01.md#system-resolvconf-loading-and-searchndots-dns-expansion-euhedral-net-2027-01-02) |
 | 2026-12-29 | gpu | Fake execution logs include opaque library calls | Add a `FakeOp::LibraryCall` arm to exhaustive matches. [Details](docs/changelog/2026-12.md#step-opaque-library-calls-on-the-fake-gpu-euhedral-gpu-2026-12-29) |
 | 2026-12-29 | io | Configure broadcast and address reuse on UDP bind | Add both fields to exhaustive `UdpSocketOptions` literals or use struct update syntax. [Details](docs/changelog/2026-12.md#configure-broadcast-and-address-reuse-on-udp-bind-euhedral-io-2026-12-29) |
 | 2026-12-29 | gpu, graph | CUDA owned stream handles are query-only | Use the owner for submission or create shared lanes with `open_shared_lanes`. [Details](docs/changelog/2026-12.md#cuda-owned-stream-handles-are-query-only-euhedral-gpu-euhedral-graph-2026-12-29) |
@@ -149,6 +150,7 @@ Compact index of RustEE changes, newest first. Scan [Breaking Changes](#breaking
 
 | Date | Crates | Label | Upgrade Impact | Summary | Details |
 |---|---|---|---|---|---|
+| 2027-01-02 | net | `breaking` | Breaking | System resolv.conf loading and search/ndots DNS expansion | [Details](docs/changelog/2027-01.md#system-resolvconf-loading-and-searchndots-dns-expansion-euhedral-net-2027-01-02) |
 | 2027-01-01 | core | `fix` | Behavior | Preserve accepted vertex mappings during close | [Details](docs/changelog/2027-01.md#preserve-accepted-vertex-mappings-during-close-euhedral-core-2027-01-01) |
 | 2027-01-01 | core | `tests` | None | Verify core flow control | [Details](docs/changelog/2027-01.md#verify-core-flow-control-euhedral-core-2027-01-01) |
 | 2027-01-01 | core | `tests` | None | Verify core utilities | [Details](docs/changelog/2027-01.md#verify-core-utilities-euhedral-core-2027-01-01) |

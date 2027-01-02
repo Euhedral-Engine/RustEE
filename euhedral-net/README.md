@@ -23,7 +23,7 @@ cancellable non-blocking DNS (`AsyncDnsResolver`), a multi-protocol lattice serv
 | [`RequestParser`, `ResponseParser`, `Limits`](src/parse.rs) and [`write_response`, `write_request`, `write_chunked_head`](src/write.rs) | Pure sans-IO strict HTTP/1.1 parser and writer primitives. |
 | [`proto::h1`, `proto::h2`, `proto::h3`](src/proto/mod.rs) | Pure sans-IO HTTP/1.1 (bidirectional chunked, trailers, read-to-close), HTTP/2 + HPACK (RFC 9113/7541), and HTTP/3 + QPACK + `H3EndpointCore` (RFC 9114/9204 over `quinn-proto`). |
 | [`TlsServerConfig`, `TlsClientConfig`, `TlsOffloadMode`, `TlsDriver`, `tls::tls12_gcm_tx_explicit_iv`](src/tls.rs) | Explicit-trust TLS 1.2/1.3, ALPN negotiation, and Linux kTLS (`SOL_TLS`) (`feature = "tls"`, enabled by default). |
-| [`DnsResolver`, `AsyncDnsResolver`, `DnsResolverConfig`](src/dns.rs) | Cancellable non-blocking DNS resolver over UDP and TCP. |
+| [`DnsResolver`, `AsyncDnsResolver`, `DnsResolverConfig`, `ResolvConf`](src/dns.rs) | Cancellable non-blocking DNS resolver over UDP and TCP with system `resolv.conf`/`hosts` loading and `search`/`ndots` expansion. |
 | [`EuhedralHttpServer`, `HttpServerConfig`, `HttpServerHandle`, `StopPolicy`](src/server/mod.rs) | Multi-protocol HTTP/1.1, HTTP/2 (`h2`/`h2c`), and HTTP/3 lattice server with a four-phase graceful stop (Linux, Android, Windows). |
 | [`EuhedralHttpClient`, `ClientConfig`, `CallOptions`, `ClientResponseHandler`, `ClientResponseSource`](src/client/mod.rs) | Streaming HTTP/1.1, HTTP/2, and HTTP/3 client with `ConnectionPool`/`CleanH1Conn`, `RedirectSanitizer`, caller `RetryPolicy`, and range validation. |
 
@@ -36,7 +36,7 @@ cancellable non-blocking DNS (`AsyncDnsResolver`), a multi-protocol lattice serv
 - `http3`: implies `tls` and enables `quinn-proto` plus the first-party sans-IO HTTP/3 + QPACK
   engine (`euhedral_net::proto::h3`).
 
-All pure sans-IO codecs (`piece`, `message`, `parse`, `write`, `proto`, `timeouts`, `station`, `dns::codec`, and
+All pure sans-IO codecs (`piece`, `message`, `parse`, `write`, `proto`, `timeouts`, `station`, `dns::{codec, resolv_conf}`, and
 `client::{pool, redirect, retry, range}`) build with `--no-default-features` on every platform.
 
 ## Standalone TCP TLS
@@ -573,6 +573,9 @@ threads or requiring a separate ingest sink. `AsyncDnsResolver` (`Clone`) and `D
 
 Key `DnsResolverConfig` defaults (validated by `AsyncDnsResolver::start`):
 
+- `servers`: empty (`DnsResolverConfig::from_system()` loads host settings at cold startup)
+- `search_domains`: empty (validated and normalized to lowercase ASCII without leading/trailing dots)
+- `ndots`: `1` (range `0..=15`)
 - `query_timeout`: `2 s`
 - `max_attempt_timers`: `None` (unbounded)
 - `max_attempts_per_server`: `2`
@@ -581,6 +584,14 @@ Key `DnsResolverConfig` defaults (validated by `AsyncDnsResolver::start`):
 - `cache_capacity`: `1024` (`0` disables caching)
 - `min_ttl`: `1 s`, `max_ttl`: `3600 s`
 - `clear_cache_on_reload`: `true`
+
+Use `DnsResolverConfig::from_system()` at startup to load `/etc/resolv.conf` (bounded to 64 KiB)
+and `/etc/hosts` (bounded to 1 MiB) on Unix without panicking; on non-Unix targets it returns
+`DnsResolverConfig::default()`. `DnsResolverConfig::from_system_texts`, `dns::parse_resolv_conf`,
+`dns::expand_search_candidates`, and `dns::DnsConfigSnapshot::resolve_candidates` are pure and
+thread safe. Static hosts take precedence over search expansion (`files dns`), trailing-dot FQDNs
+bypass `search_domains`, and `AsyncDnsResolver` advances to the next candidate only on `NxDomain`
+or `NoRecords` under the caller's shared deadline and cancellation handle.
 
 The resolver reserves an attempt timer for each requested address family before starting a
 network query. `DnsError::Io` reports unavailable capacity. A reload applies the new limit to

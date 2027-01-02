@@ -452,3 +452,115 @@ fn dns_actor_delivers_ordered_and_unordered_frames_via_request_and_drains_stop_b
     exec.run(stop_frame);
     assert_eq!(stop_hits.load(Ordering::Acquire), 1);
 }
+
+#[test]
+fn search_candidates_share_single_caller_deadline() {
+    let step = StepClock::new();
+    let clock = Clock::stepped(Arc::clone(&step));
+    let t0 = clock.now();
+    let deadline = t0 + Duration::from_secs(10);
+    let io = AsyncIo::unattached(AsyncIoOptions::default()).expect("open AsyncIo");
+    let config = DnsResolverConfig {
+        servers: vec![SocketAddr::from((Ipv4Addr::LOCALHOST, 9))],
+        search_domains: vec!["a.local".to_owned(), "b.local".to_owned()],
+        ndots: 5,
+        family_preference: IpFamilyPreference::V4Only,
+        query_timeout: Duration::from_secs(30),
+        max_attempts_per_server: 1,
+        ..DnsResolverConfig::default()
+    };
+    let actor =
+        AsyncDnsResolver::new_actor(&io, clock, config).expect("build the resolver's source");
+    let resolver = AsyncDnsResolver {
+        inner: Arc::new(ResolverHandleInner {
+            actor: actor.clone(),
+        }),
+    };
+    let (_, queue_producer, mut frames) = MpscQueue::<FrameBox>::with_pool_and_handles(16, 2);
+    actor.clone().add_downstream(Arc::new(Capture {
+        producer: queue_producer,
+    }));
+    let exec = DefaultExecutor::new();
+    let mut visit = || {
+        actor.request(16);
+        while let Some(frame) = frames.poll() {
+            exec.run(frame);
+        }
+    };
+
+    let timed_out = Arc::new(AtomicUsize::new(0));
+    let timed_out_cb = timed_out.clone();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let _handle = resolver
+        .resolve(
+            "db",
+            5432,
+            &cancel,
+            Some(deadline),
+            Box::new(move |res| {
+                assert!(
+                    matches!(res, Err(DnsError::Timeout)),
+                    "expected Timeout when shared deadline expires mid-search, got {res:?}"
+                );
+                unordered_count_frame(201, 13, timed_out_cb)
+            }),
+        )
+        .unwrap_or_else(|r| panic!("resolve refused: {}", r.reason));
+
+    visit();
+    let query_id = {
+        let state = actor.state.enter();
+        assert_eq!(state.reserved_timer_slots, 1);
+        let (&id, q) = state.active_queries.iter().next().unwrap();
+        assert_eq!(q.current_host(), "db.a.local");
+        assert_eq!(
+            q.subqueries[FAMILY_A_IDX]
+                .as_ref()
+                .unwrap()
+                .attempt_deadline,
+            deadline
+        );
+        id
+    };
+
+    // Advance 4 s (6 s remain) and fail candidate 0 with NXDOMAIN -> candidate 1 must reuse the
+    // same timer reservation and clamp its attempt deadline to the original shared deadline.
+    step.advance_by(Duration::from_secs(4));
+    {
+        let mut state = actor.state.enter();
+        actor.finish_subquery(
+            &mut state,
+            query_id,
+            FAMILY_A_IDX,
+            SubQueryOutcome::NxDomain,
+        );
+        assert_eq!(state.reserved_timer_slots, 1);
+        let q = state.active_queries.get(&query_id).unwrap();
+        assert_eq!(q.current_host(), "db.b.local");
+        assert_eq!(
+            q.subqueries[FAMILY_A_IDX]
+                .as_ref()
+                .unwrap()
+                .attempt_deadline,
+            deadline
+        );
+    }
+
+    // Advance the remaining 6 s so `now == deadline`, then fail candidate 1 with NXDOMAIN.
+    // Candidate 2 ("db") must not start; the query must finish immediately with Timeout.
+    step.advance_by(Duration::from_secs(6));
+    {
+        let mut state = actor.state.enter();
+        actor.finish_subquery(
+            &mut state,
+            query_id,
+            FAMILY_A_IDX,
+            SubQueryOutcome::NxDomain,
+        );
+        assert!(state.active_queries.is_empty());
+        assert_eq!(state.reserved_timer_slots, 0);
+    }
+
+    visit();
+    assert_eq!(timed_out.load(Ordering::Acquire), 1);
+}

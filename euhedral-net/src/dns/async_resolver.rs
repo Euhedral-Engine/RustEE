@@ -203,6 +203,7 @@ impl<O: IntoDnsEvent + Send + 'static> Drop for DnsIoFrame<O> {
 struct PendingResolve {
     query_id: u64,
     host: String,
+    is_fqdn: bool,
     port: u16,
     cancel: Arc<AtomicBool>,
     deadline: Option<Instant>,
@@ -268,6 +269,47 @@ enum SubQueryOutcome {
     Error(DnsError),
 }
 
+enum CandidateProbe {
+    Resolved(Vec<SocketAddr>),
+    Network(usize),
+    Exhausted,
+}
+
+fn probe_sync_candidates(
+    candidates: &[String],
+    start_idx: usize,
+    port: u16,
+    config: &DnsConfigSnapshot,
+    mut cache: Option<&mut DnsCache>,
+    now: Instant,
+) -> CandidateProbe {
+    let pref = config.config().family_preference;
+    for (idx, candidate) in candidates.iter().enumerate().skip(start_idx) {
+        if let Some(static_ips) = config.lookup_static(candidate) {
+            let ordered = filter_and_order_ips(static_ips, pref);
+            if !ordered.is_empty() {
+                let addrs = ordered
+                    .into_iter()
+                    .map(|ip| SocketAddr::new(ip, port))
+                    .collect();
+                return CandidateProbe::Resolved(addrs);
+            }
+            continue;
+        }
+        if let Some(cache) = cache.as_deref_mut()
+            && let Some(cached_ips) = cache.get(candidate, pref, now)
+        {
+            let addrs = cached_ips
+                .into_iter()
+                .map(|ip| SocketAddr::new(ip, port))
+                .collect();
+            return CandidateProbe::Resolved(addrs);
+        }
+        return CandidateProbe::Network(idx);
+    }
+    CandidateProbe::Exhausted
+}
+
 struct SubQuery {
     qtype: RecordType,
     server_idx: usize,
@@ -324,7 +366,8 @@ impl SubQuery {
 }
 
 struct InFlightQuery {
-    host: String,
+    candidates: Vec<String>,
+    candidate_idx: usize,
     port: u16,
     cancel: Arc<AtomicBool>,
     canceled: bool,
@@ -339,6 +382,11 @@ struct InFlightQuery {
 }
 
 impl InFlightQuery {
+    #[inline]
+    fn current_host(&self) -> &str {
+        &self.candidates[self.candidate_idx]
+    }
+
     #[inline]
     fn is_canceled(&self) -> bool {
         self.canceled || self.cancel.load(Ordering::Acquire)
@@ -511,30 +559,30 @@ impl DnsActor {
 
         let pref = state.config.config().family_preference;
 
-        // Fast path 1: static hosts table.
-        if let Some(static_ips) = state.config.lookup_static(&req.host) {
-            let ordered = filter_and_order_ips(static_ips, pref);
-            let result = if ordered.is_empty() {
-                Err(DnsError::NoRecords)
-            } else {
-                Ok(ordered
-                    .into_iter()
-                    .map(|ip| SocketAddr::new(ip, req.port))
-                    .collect())
-            };
-            let _ = self.station.emit(then(result));
-            return;
-        }
+        // Build ordered candidates (placing any bare static host first for `files dns`
+        // precedence), then advance through leading static-host and cache entries uniformly.
+        let candidates = state
+            .config
+            .candidates_for_normalized(take(&mut req.host), req.is_fqdn);
 
-        // Fast path 2: bounded TTL cache hit.
-        if let Some(cached_ips) = state.cache.get(&req.host, pref, now) {
-            let addrs = cached_ips
-                .into_iter()
-                .map(|ip| SocketAddr::new(ip, req.port))
-                .collect();
-            let _ = self.station.emit(then(Ok(addrs)));
-            return;
-        }
+        let candidate_idx = match probe_sync_candidates(
+            &candidates,
+            0,
+            req.port,
+            &state.config,
+            Some(&mut state.cache),
+            now,
+        ) {
+            CandidateProbe::Resolved(addrs) => {
+                let _ = self.station.emit(then(Ok(addrs)));
+                return;
+            }
+            CandidateProbe::Exhausted => {
+                let _ = self.station.emit(then(Err(DnsError::NoRecords)));
+                return;
+            }
+            CandidateProbe::Network(idx) => idx,
+        };
 
         // Network resolution requires at least one configured upstream server.
         if state.config.config().servers.is_empty() {
@@ -560,7 +608,8 @@ impl DnsActor {
                 .then(|| SubQuery::new(RecordType::Aaaa, now)),
         ];
         let query = InFlightQuery {
-            host: req.host.clone(),
+            candidates,
+            candidate_idx,
             port: req.port,
             cancel: req.cancel.clone(),
             canceled: false,
@@ -663,7 +712,7 @@ impl DnsActor {
             };
             let cfg = query.config.config();
             (
-                query.host.clone(),
+                query.current_host().to_owned(),
                 sub.qtype,
                 cfg.servers[sub.server_idx],
                 cfg.edns_udp_payload_size,
@@ -984,7 +1033,7 @@ impl DnsActor {
                 return;
             };
             let canceled = query.is_canceled();
-            let host = query.host.clone();
+            let host = query.current_host().to_owned();
             let cfg = query.config.config();
             let max_cname_hops = cfg.max_cname_hops;
             let Some(sub) = query.subqueries[family_idx].as_mut() else {
@@ -1497,7 +1546,7 @@ impl DnsActor {
                 return;
             };
             let canceled = query.is_canceled();
-            let host = query.host.clone();
+            let host = query.current_host().to_owned();
             let max_cname_hops = query.config.config().max_cname_hops;
             let Some(sub) = query.subqueries[family_idx].as_mut() else {
                 return;
@@ -1731,7 +1780,7 @@ impl DnsActor {
     }
 
     fn finish_subquery(
-        &self,
+        self: &Arc<Self>,
         state: &mut DnsState,
         query_id: u64,
         family_idx: usize,
@@ -1748,7 +1797,7 @@ impl DnsActor {
         self.maybe_finish_query(state, query_id);
     }
 
-    fn maybe_finish_query(&self, state: &mut DnsState, query_id: u64) {
+    fn maybe_finish_query(self: &Arc<Self>, state: &mut DnsState, query_id: u64) {
         let ready = state
             .active_queries
             .get(&query_id)
@@ -1759,9 +1808,8 @@ impl DnsActor {
         let Some(mut query) = state.active_queries.remove(&query_id) else {
             return;
         };
-        state.reserved_timer_slots -= query.timer_slots;
 
-        let result = if query.is_canceled() {
+        let mut result = if query.is_canceled() {
             Err(DnsError::Canceled)
         } else {
             let pref = query.config.config().family_preference;
@@ -1814,21 +1862,76 @@ impl DnsActor {
                     let now = self.station.now();
                     state
                         .cache
-                        .insert(&query.host, pref, ordered.clone(), ttl, now);
+                        .insert(query.current_host(), pref, ordered.clone(), ttl, now);
                 }
                 Ok(ordered
                     .into_iter()
                     .map(|ip| SocketAddr::new(ip, query.port))
                     .collect())
-            } else if saw_nxdomain {
-                Err(DnsError::NxDomain)
             } else if let Some(err) = first_error {
                 Err(err)
+            } else if saw_nxdomain {
+                Err(DnsError::NxDomain)
             } else {
                 Err(DnsError::NoRecords)
             }
         };
 
+        // Only NXDOMAIN and NoRecords advance to subsequent search candidates; other errors fail
+        // immediately without probing further suffixes.
+        if matches!(result, Err(DnsError::NxDomain | DnsError::NoRecords))
+            && query.candidate_idx + 1 < query.candidates.len()
+        {
+            if state.stopping || state.finished || query.is_canceled() {
+                result = Err(DnsError::Canceled);
+            } else {
+                let now = self.station.now();
+                if query.deadline.is_some_and(|d| now >= d) {
+                    result = Err(DnsError::Timeout);
+                } else {
+                    let cache = (query.config_gen == state.config_gen).then_some(&mut state.cache);
+                    match probe_sync_candidates(
+                        &query.candidates,
+                        query.candidate_idx + 1,
+                        query.port,
+                        &query.config,
+                        cache,
+                        now,
+                    ) {
+                        CandidateProbe::Resolved(addrs) => {
+                            result = Ok(addrs);
+                        }
+                        CandidateProbe::Exhausted => {
+                            result = Err(DnsError::NoRecords);
+                        }
+                        CandidateProbe::Network(next_idx) => {
+                            if query.config.config().servers.is_empty() {
+                                result = Err(DnsError::NoServers);
+                            } else {
+                                let pref = query.config.config().family_preference;
+                                query.candidate_idx = next_idx;
+                                query.subqueries = [
+                                    pref.wants_v4().then(|| SubQuery::new(RecordType::A, now)),
+                                    pref.wants_v6()
+                                        .then(|| SubQuery::new(RecordType::Aaaa, now)),
+                                ];
+                                query.outcomes = [None, None];
+                                state.active_queries.insert(query_id, query);
+                                if pref.wants_v4() {
+                                    self.start_udp_attempt(state, query_id, FAMILY_A_IDX);
+                                }
+                                if pref.wants_v6() {
+                                    self.start_udp_attempt(state, query_id, FAMILY_AAAA_IDX);
+                                }
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        state.reserved_timer_slots -= query.timer_slots;
         query.deliver(&self.station, result);
         self.maybe_finish_stop(state);
     }
@@ -2018,6 +2121,7 @@ impl DnsResolver for AsyncDnsResolver {
         }
 
         // Validate hostname at entry (`ES-11`).
+        let is_fqdn = host.ends_with('.');
         let normalized = match normalize_host(host) {
             Ok(name) => name,
             Err(err) => {
@@ -2041,6 +2145,7 @@ impl DnsResolver for AsyncDnsResolver {
         actor.station.post(DnsEvent::Resolve(PendingResolve {
             query_id,
             host: normalized,
+            is_fqdn,
             port,
             cancel: cancel.clone(),
             deadline,

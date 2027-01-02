@@ -4,11 +4,12 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use super::{
-    DEFAULT_EDNS_UDP_PAYLOAD_SIZE, DEFAULT_MAX_CNAME_HOPS, DnsCache, DnsCancelHandle,
-    DnsConfigError, DnsConfigSnapshot, DnsError, DnsIpRecord, DnsResolverConfig,
-    IpFamilyPreference, MAX_COMPRESSION_JUMPS, MAX_DNS_LABEL_LEN, MAX_DNS_WIRE_NAME_LEN,
-    RecordType, decode_name, decode_response, encode_query, normalize_host, parse_hosts_file,
-    parse_ip_literal,
+    DEFAULT_EDNS_UDP_PAYLOAD_SIZE, DEFAULT_MAX_CNAME_HOPS, DEFAULT_NDOTS, DnsCache,
+    DnsCancelHandle, DnsConfigError, DnsConfigSnapshot, DnsError, DnsIpRecord, DnsResolverConfig,
+    IpFamilyPreference, MAX_COMPRESSION_JUMPS, MAX_DNS_LABEL_LEN, MAX_DNS_NAME_TEXT_LEN,
+    MAX_DNS_WIRE_NAME_LEN, MAX_NDOTS, RecordType, ResolvConf, decode_name, decode_response,
+    encode_query, expand_search_candidates, normalize_host, normalize_search_domain,
+    parse_hosts_file, parse_ip_literal, parse_resolv_conf, read_bounded_text,
 };
 
 /// Encodes a dotted hostname into uncompressed RFC 1035 wire labels.
@@ -776,4 +777,270 @@ fn dns_cancel_handle_is_idempotent() {
     assert!(handle.is_canceled());
     assert!(flag.load(Ordering::Acquire));
     assert_eq!(hook_calls.load(Ordering::Acquire), 1);
+}
+
+#[test]
+fn parse_resolv_conf_handles_nameservers_comments_search_domain_and_ndots() {
+    let sample = "\
+# Leading hash comment\r\n\
+; Leading semicolon comment\n\
+nameserver 10.96.0.10 # inline hash\r\n\
+nameserver 10.96.0.10 ; duplicate ignored\n\
+nameserver 2001:4860:4860::8888\n\
+nameserver 2001:4860:4860::8888 ; duplicate v6 ignored\n\
+nameserver fe80::1%eth0 ; zone-scoped IPv6 ignored\n\
+nameserver not-an-ip\n\
+nameserver [::1]\n\
+domain first.example ignored.second\n\
+search .Default.Svc.Cluster.Local. svc.cluster.local. CLUSTER.LOCAL svc.cluster.local ..bad.dot bad.dot.. a..b . ..\n\
+options timeout:2 ndots:5 attempts:3\n\
+options ndots:+2 ndots:-1 ndots:abc ndots:\n\
+";
+    let parsed = parse_resolv_conf(sample);
+    assert_eq!(
+        parsed,
+        ResolvConf {
+            nameservers: vec![
+                SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 96, 0, 10)), 53),
+                SocketAddr::new(
+                    IpAddr::V6(Ipv6Addr::new(0x2001, 0x4860, 0x4860, 0, 0, 0, 0, 0x8888)),
+                    53,
+                ),
+            ],
+            search_domains: vec![
+                "default.svc.cluster.local".to_owned(),
+                "svc.cluster.local".to_owned(),
+                "cluster.local".to_owned(),
+            ],
+            ndots: 5,
+        }
+    );
+
+    // Last-wins: domain overrides prior search, and empty search or bare domain clears earlier entries.
+    let domain_wins = parse_resolv_conf("search a.local b.local\ndomain Only.One. extra.ignored\n");
+    assert_eq!(domain_wins.search_domains, vec!["only.one".to_owned()]);
+    assert_eq!(domain_wins.ndots, DEFAULT_NDOTS);
+
+    let cleared_by_search = parse_resolv_conf("domain kept.local\nsearch   # cleared\n");
+    assert!(cleared_by_search.search_domains.is_empty());
+
+    let cleared_by_bare_domain =
+        parse_resolv_conf("search kept.local other.local\ndomain  ; bare\n");
+    assert!(cleared_by_bare_domain.search_domains.is_empty());
+
+    // ndots edge cases: 0, 15, >15, u8::MAX (255), u8::MAX+1 (256), >u32::MAX, and invalid tokens.
+    assert_eq!(parse_resolv_conf("options ndots:0\n").ndots, 0);
+    assert_eq!(parse_resolv_conf("options ndots:15\n").ndots, MAX_NDOTS);
+    assert_eq!(parse_resolv_conf("options ndots:16\n").ndots, MAX_NDOTS);
+    assert_eq!(parse_resolv_conf("options ndots:255\n").ndots, MAX_NDOTS);
+    assert_eq!(parse_resolv_conf("options ndots:256\n").ndots, MAX_NDOTS);
+    assert_eq!(
+        parse_resolv_conf("options ndots:9999999999999999999999999\n").ndots,
+        MAX_NDOTS
+    );
+    assert_eq!(parse_resolv_conf("options ndots:+5\n").ndots, DEFAULT_NDOTS);
+    assert_eq!(parse_resolv_conf("options ndots:-1\n").ndots, DEFAULT_NDOTS);
+    assert_eq!(
+        parse_resolv_conf("options ndots:5\noptions ndots:2\n").ndots,
+        2
+    );
+
+    // Search domain normalization rejects repeated leading/trailing/internal dots.
+    assert_eq!(
+        normalize_search_domain(".Example.COM.").unwrap(),
+        "example.com"
+    );
+    for bad in [
+        "", ".", "..", "...", "..a.com", "a.com..", "a..com", "-a.com", "a-.com",
+    ] {
+        assert!(
+            matches!(normalize_search_domain(bad), Err(DnsError::InvalidHost)),
+            "expected InvalidHost for {bad:?}"
+        );
+    }
+}
+
+#[test]
+fn read_bounded_text_and_from_system_texts_behave_deterministically() {
+    // Under bound and exact bound keep complete input even without trailing newline.
+    let short = b"nameserver 1.1.1.1";
+    assert_eq!(
+        read_bounded_text(&short[..], 64).as_deref(),
+        Some("nameserver 1.1.1.1")
+    );
+    assert_eq!(
+        read_bounded_text(&short[..], short.len()).as_deref(),
+        Some("nameserver 1.1.1.1")
+    );
+
+    // Oversized input truncates cleanly at the last newline within the bound.
+    let multi = b"nameserver 1.1.1.1\nnameserver 8.8.8.8\nnameserver 9.9.9.9\n";
+    let truncated = read_bounded_text(&multi[..], 28).expect("keeps first full line");
+    assert_eq!(truncated, "nameserver 1.1.1.1\n");
+
+    // Oversized input without any newline inside the bound drops partial data cleanly.
+    let no_newline = b"nameserver 1.1.1.1 without newline";
+    assert_eq!(read_bounded_text(&no_newline[..], 10), None);
+
+    // (None, None) matches DnsResolverConfig::default() exactly.
+    let empty_cfg = DnsResolverConfig::from_system_texts(None, None);
+    assert_eq!(empty_cfg, DnsResolverConfig::default());
+
+    // (Some(_), None) populates resolv.conf fields and leaves static_hosts empty.
+    let resolv_only = DnsResolverConfig::from_system_texts(
+        Some("nameserver 127.0.0.53\nsearch svc.local\noptions ndots:5\n"),
+        None,
+    );
+    assert_eq!(
+        resolv_only.servers,
+        vec![SocketAddr::new(
+            IpAddr::V4(Ipv4Addr::new(127, 0, 0, 53)),
+            53
+        )]
+    );
+    assert_eq!(resolv_only.search_domains, vec!["svc.local".to_owned()]);
+    assert_eq!(resolv_only.ndots, 5);
+    assert!(resolv_only.static_hosts.is_empty());
+    assert!(resolv_only.validate().is_ok());
+
+    // (None, Some(_)) populates static_hosts and leaves resolv.conf fields at defaults.
+    let hosts_only = DnsResolverConfig::from_system_texts(None, Some("127.0.0.1 localhost db\n"));
+    assert!(hosts_only.servers.is_empty());
+    assert!(hosts_only.search_domains.is_empty());
+    assert_eq!(hosts_only.ndots, DEFAULT_NDOTS);
+    assert_eq!(
+        hosts_only.static_hosts.get("db"),
+        Some(&vec![IpAddr::V4(Ipv4Addr::LOCALHOST)])
+    );
+    assert!(hosts_only.validate().is_ok());
+
+    // (Some(_), Some(_)) combines both sources.
+    let both = DnsResolverConfig::from_system_texts(
+        Some("nameserver 127.0.0.53\nsearch svc.local\noptions ndots:5\n"),
+        Some("127.0.0.1 localhost db\n"),
+    );
+    assert_eq!(both.servers, resolv_only.servers);
+    assert_eq!(both.search_domains, resolv_only.search_domains);
+    assert_eq!(both.ndots, 5);
+    assert_eq!(both.static_hosts, hosts_only.static_hosts);
+    assert!(both.validate().is_ok());
+}
+
+#[test]
+fn config_and_snapshot_validate_search_domains_ndots_and_expand_candidates() {
+    let mut cfg = DnsResolverConfig::default();
+    assert_eq!(cfg.ndots, DEFAULT_NDOTS);
+    assert!(cfg.search_domains.is_empty());
+
+    // Out-of-range ndots rejected with rejected value in error.
+    let mut bad_ndots = cfg.clone();
+    bad_ndots.ndots = MAX_NDOTS + 1;
+    let err = bad_ndots.validate().unwrap_err();
+    assert_eq!(err, DnsConfigError::InvalidNdots(16));
+    assert!(err.to_string().contains("16"));
+    assert_eq!(
+        DnsConfigSnapshot::new(bad_ndots),
+        Err(DnsConfigError::InvalidNdots(16))
+    );
+
+    // Invalid search domain rejected by both validate() and DnsConfigSnapshot::new().
+    for bad_domain in [
+        "",
+        ".",
+        "..corp.local",
+        "corp.local..",
+        "corp..local",
+        "bad host",
+    ] {
+        let mut bad_cfg = cfg.clone();
+        bad_cfg.search_domains.push(bad_domain.to_owned());
+        assert_eq!(
+            bad_cfg.validate(),
+            Err(DnsConfigError::InvalidSearchDomain(bad_domain.to_owned()))
+        );
+        assert_eq!(
+            DnsConfigSnapshot::new(bad_cfg),
+            Err(DnsConfigError::InvalidSearchDomain(bad_domain.to_owned()))
+        );
+    }
+
+    // Valid snapshot normalizes and deduplicates search domains.
+    cfg.ndots = 5;
+    cfg.search_domains = vec![
+        "Default.Svc.Cluster.Local.".to_owned(),
+        ".svc.cluster.local".to_owned(),
+        "SVC.CLUSTER.LOCAL.".to_owned(),
+        "cluster.local".to_owned(),
+    ];
+    cfg.static_hosts.insert(
+        "LocalDb".to_owned(),
+        vec![IpAddr::V4(Ipv4Addr::new(10, 0, 0, 9))],
+    );
+    let snap = DnsConfigSnapshot::new(cfg).expect("valid snapshot");
+    assert_eq!(snap.ndots(), 5);
+    assert_eq!(
+        snap.search_domains(),
+        &[
+            "default.svc.cluster.local".to_owned(),
+            "svc.cluster.local".to_owned(),
+            "cluster.local".to_owned(),
+        ]
+    );
+
+    // Short service name with dot_count (0) < ndots (5): search suffixes first, bare last.
+    assert_eq!(
+        snap.resolve_candidates("api").unwrap(),
+        vec![
+            "api.default.svc.cluster.local",
+            "api.svc.cluster.local",
+            "api.cluster.local",
+            "api",
+        ]
+    );
+
+    // Host with dot_count (5) >= ndots (5): bare first, then search suffixes.
+    assert_eq!(
+        snap.resolve_candidates("a.b.c.d.e.f").unwrap(),
+        vec![
+            "a.b.c.d.e.f",
+            "a.b.c.d.e.f.default.svc.cluster.local",
+            "a.b.c.d.e.f.svc.cluster.local",
+            "a.b.c.d.e.f.cluster.local",
+        ]
+    );
+
+    // Trailing-dot FQDN bypasses search domains even when dot_count < ndots.
+    assert_eq!(
+        snap.resolve_candidates("api.internal.").unwrap(),
+        vec!["api.internal"]
+    );
+
+    // `files dns` static host precedence: bare placed FIRST even when dot_count < ndots.
+    assert_eq!(
+        snap.resolve_candidates("LOCALDB").unwrap(),
+        vec![
+            "localdb",
+            "localdb.default.svc.cluster.local",
+            "localdb.svc.cluster.local",
+            "localdb.cluster.local",
+        ]
+    );
+
+    // Overlong (> 253 bytes) and invalid search_domains entries are skipped, exact 253-byte
+    // candidates stay, and standalone expand_search_candidates deduplicates case-insensitively.
+    let long_label = "a".repeat(60);
+    let long_host = format!("{long_label}.{long_label}.{long_label}.{long_label}");
+    assert_eq!(long_host.len(), 243);
+    // 243 + 1 + 9 = 253 (fits), 243 + 1 + 10 = 254 (filtered).
+    let domains = vec![
+        "..invalid.domain".to_owned(),
+        "1234567890".to_owned(),
+        "Fit9Chars".to_owned(),
+        "fit9chars.".to_owned(),
+    ];
+    let expanded = expand_search_candidates(&long_host, &domains, 5, |_| false).unwrap();
+    assert_eq!(expanded.len(), 2);
+    assert_eq!(expanded[0].len(), MAX_DNS_NAME_TEXT_LEN);
+    assert_eq!(expanded[0], format!("{long_host}.fit9chars"));
+    assert_eq!(expanded[1], long_host);
 }

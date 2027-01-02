@@ -387,3 +387,11 @@ fn h2_conn_is_goaway_finalized_is_public() {
 
     let _: fn(&H2Conn) -> bool = H2Conn::is_goaway_finalized;
 }
+
+#[test]
+fn dns_from_system_returns_valid_config() {
+    use euhedral_net::DnsResolverConfig;
+
+    let cfg = DnsResolverConfig::from_system();
+    assert!(cfg.validate().is_ok());
+}
