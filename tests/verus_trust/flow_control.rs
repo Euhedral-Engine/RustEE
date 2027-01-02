@@ -153,7 +153,7 @@ const NATIVE_SCHEDULE: &[&str] = &["use crate::utils::math::unsigned_multiply_hi
 const NATIVE_BINDINGS: &[(&str, &str)] = &[
     (
         "euhedral-core/src/flow_control/views.rs",
-        "a17e7f506de90f184d61b898ef4fc3f532e270193d07c802174eefeda535aacd",
+        "767a58fb5b9567bf96e052ecf1117fd95ff65a695fa6ae43e1322738b57ce5bb",
     ),
     (
         "euhedral-core/src/flow_control/edge.rs",
