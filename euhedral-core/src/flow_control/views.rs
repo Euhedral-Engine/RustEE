@@ -881,7 +881,7 @@ impl View<'_> {
     /// lock instead: the id was freed and given to this cell after the view's last drain (a read in progress does not
     /// drain, and the view still holds the dead cell's value), or the writer dropped this light reader for a mailbox
     /// that backed up and skipped the offer that this read needs.
-    #[inline]
+    #[inline(always)]
     pub fn get<T: Send + Sync + 'static>(&self, cell: &Cell<T>) -> Option<&T> {
         match &self.source {
             Source::Full(entries) => {
