@@ -123,6 +123,23 @@ impl<Label> AllocationReceipt<Label> {
         }
     }
 
+    pub(super) proof fn distinct_from_publication(
+        tracked &mut self,
+        tracked other: &PublicationFact<Label>,
+    )
+        requires old(self).id() == other.id(),
+        ensures *final(self) == *old(self), final(self)@ != other@,
+    {
+        use_type_invariant(&*self);
+        use_type_invariant(other);
+        self.issued.validate_2(&other.issued);
+        if self.identity == other.identity {
+            let ids = ISet::empty().insert(self.identity);
+            assert(ids.contains(self.identity));
+            assert((IdentityLedger::op(self.issued.value(), other.issued.value()).0)(self.identity) is Conflict);
+        }
+    }
+
     pub(super) proof fn publish(tracked self, label: Label)
         -> (tracked fact: PublicationFact<Label>)
         ensures fact.id() == self.id(), fact@ == self@, fact.label() == label,

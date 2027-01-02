@@ -39,24 +39,39 @@ populated full entry by cloning its strong reference into the outer cache.
 The slot proof checks that publication preserves allocation identity and a
 light read either pins the same allocation or returns the expired weak holder.
 
-## Native premises
+## Publication and guarded reads
 
-- The authority that installs values associates each epoch with the concrete
-  type of its invariant cell. Publisher and mailbox delivery preserve that
-  association across snapshot creation, drain, promotion, and reuse. The
-  full-read proof requires this typed entry invariant at the reader boundary.
-- The thread-local registry selects the correct incarnation, keeps snapshot
-  ownership on its reader thread, and observes dirty and evicted flags.
-  Registration, reentrant callbacks, mailbox ordering, and reader teardown
-  remain native.
-- A callback owns its retained cache until its borrows expire. Light and cold
-  lookup and insertion preserve the strong owner behind each returned
-  pointer. In the native callback, that owner stays in the cache through
-  typed projection and use of the reference.
-- Standard Arc and Weak reference counting, RefCell guard exclusion,
+Each cell holds the persistent type fact issued with its epoch. The store
+keeps those facts in the allocator domain used to create the cells. A
+write checks the cell's epoch and agrees on its type before installing
+and publishing the owner. Initial snapshots, mailbox entries, and
+promotion retain the publication facts. A matching full read derives
+the concrete type by comparing the live cell fact with the historical
+publication fact. The projection borrows the strong snapshot owner for
+the lifetime of the returned reference.
+
+Light and cold reads each have a sealed contents permission. A shared
+light lookup uses the current RefCell guard. A cold lookup moves the Cell
+contents under a stack guard and restores them before projecting. It
+restores them before starting a registry fetch on a miss. The unwind
+guard restores moved owners if a cache operation panics. The shared get
+drivers thread the permissions through lookup, fallback, and insertion.
+Both cache histories preserve all owners held before a read.
+
+## Native boundaries
+
+- Native TLS code selects the live reader and its allocator domain, owns
+  the snapshot through dispatch, observes dirty and evicted flags, and
+  schedules mailbox delivery and teardown. The checked snapshot borrow
+  requires the selected native array to satisfy the same invariant as
+  snapshot creation, guarded installation, and promotion.
+- The native callback invokes the public view on the calling thread.
+  The verified get drivers accept and return the corresponding cache
+  permissions. Reference lifetimes tie returned values to the actual
+  cache or snapshot reference.
+- Standard reference counting, RefCell guard continuity, Cell movement,
   Any projection, and payload destructors supply their native semantics.
   Placement replacement requires synchronized exclusive access. Both
-  callback paths borrow the current policy under that premise and invoke
-  the callback with the selected CPU set. The fallback is used when the
-  view returns no CPU set. The registry's CPU publication and the effects
-  of the user policy remain native.
+  callback paths borrow the current policy and use the selected CPU set,
+  with lazy fallback for an absent set. Registry CPU publication and
+  user policy effects remain native.

@@ -29,10 +29,11 @@ use super::view_storage::HELD_INLINE;
 use super::view_storage::cold::ColdCache;
 use super::view_storage::epoch::{CellEpoch, EpochLabel};
 use super::view_storage::native::{Value, same_weak_allocation, try_exclusive};
+use super::view_storage::read;
 use super::view_storage::{
-    CacheFetch, CacheRead, EntryValue, FullRead, PublishedSlot, RetainedCache, SlotRead, Slots,
-    SnapshotEntry, SnapshotSlot, install_snapshot, promote_snapshot, read_full, snapshot_value,
-    with_retained_cache, with_snapshot,
+    CacheFetch, EntryValue, PublishedSlot, RetainedCache, SlotRead, Slots, SnapshotEntry,
+    SnapshotSlot, install_snapshot, promote_snapshot, snapshot_value, with_retained_cache,
+    with_snapshot,
 };
 use euhedral_data_structures::queues::{Consumer, MpscQueue, Multi, Producer, Single};
 use euhedral_data_structures::sync::{HotScope, LifecycleMutex};
@@ -113,9 +114,7 @@ struct Store {
 
 impl Store {
     fn slots(&self, light: bool) -> Vec<Entry> {
-        (0..self.slots.epochs().len())
-            .map(|id| Entry::from_published(self.slots.publish(id, light)))
-            .collect()
+        self.slots.snapshot(light)
     }
 
     /// Stores `value` and sends it to every reader. Returns the value replaced.
@@ -124,7 +123,7 @@ impl Store {
         cell: &Cell<T>,
         value: Option<Arc<T>>,
     ) -> Option<Value> {
-        let (replaced, _published) = self.slots.set_typed(cell.id, &cell.epoch, value);
+        let replaced = self.slots.set_typed(cell.id, &cell.epoch, value);
         self.publish(cell.id);
         replaced
     }
@@ -170,10 +169,11 @@ impl Views {
     /// An id for a new cell, and its globally unique nonzero epoch: a dropped cell's id or a new
     /// slot.
     fn allocate<T>(&self) -> (usize, CellEpoch<T>) {
-        let epoch = CellEpoch::claim(&NEXT_CELL_EPOCH).expect("flow control identities exhausted");
+        let (number, receipt) = NEXT_CELL_EPOCH.try_allocate_with_receipt();
+        let number = number.expect("flow control identities exhausted");
         let _cold = HotScope::leave();
         let mut store = self.store.lock();
-        let id = store.slots.allocate_typed(&epoch);
+        let (id, epoch) = store.slots.allocate_typed(number, receipt);
         store.publish(id);
         (id, epoch)
     }
@@ -393,8 +393,11 @@ impl ViewState {
                 if values.len() <= update.cell {
                     values.resize(update.cell + 1, Entry::EMPTY);
                 }
-                let entry = Entry::from_published(update.published);
-                replaced.push(install_snapshot(&mut values, update.cell, entry).value.slot);
+                replaced.push(
+                    install_snapshot(&mut values, update.cell, update.published)
+                        .value
+                        .slot,
+                );
             }
             if self.evicted.load(Ordering::Acquire) {
                 // Keep `dirty` set so the next `with_view` notices eviction and re-registers.
@@ -863,7 +866,7 @@ enum Source<'a> {
 /// The calling thread's view of the cells for one call of [`UpstreamRegistry::with_view`].
 pub struct View<'a> {
     source: Source<'a>,
-    /// The registry store this view belongs to, checked only on [`cold_get`](Self::cold_get) so
+    /// The registry store this view belongs to, checked only on [`fetch_cold`](Self::fetch_cold) so
     /// foreign-registry cells return `None` with zero hot-path overhead.
     views: &'a Views,
     /// Values read under the lock for this call, where the view could not answer (see [`get`](Self::get)). One null
@@ -883,9 +886,10 @@ impl View<'_> {
         match &self.source {
             Source::Full(entries) => {
                 // SAFETY: the matching epoch identifies the Cell<T> that installed the value.
-                match unsafe { read_full(entries, cell.id, &cell.epoch) } {
-                    FullRead::Present(value) => value,
-                    FullRead::Missing => self.cold_get(cell),
+                unsafe {
+                    read::full(entries, &self.cold, cell.id, &cell.epoch, &|| {
+                        self.fetch_cold(cell)
+                    })
                 }
             }
             Source::Light { state, held } => self.light_get(state, held, cell),
@@ -900,22 +904,23 @@ impl View<'_> {
         held: &'view RetainedCache,
         cell: &Cell<T>,
     ) -> Option<&'view T> {
-        match held.read(cell.epoch.id(), &|| Self::upgrade(state, cell)) {
-            CacheRead::Answer(value) => value,
-            CacheRead::Cold => self.cold_get(cell),
-        }
+        read::light(
+            held,
+            &self.cold,
+            cell.epoch.id(),
+            &|| Self::upgrade(state, cell),
+            &|| self.fetch_cold(cell),
+        )
     }
 
     /// The cell's current value under the lock, kept for the rest of the call.
     #[cold]
     #[inline(never)]
-    fn cold_get<T: Send + Sync + 'static>(&self, cell: &Cell<T>) -> Option<&T> {
+    fn fetch_cold<T>(&self, cell: &Cell<T>) -> Option<Value> {
         if !std::ptr::eq(Arc::as_ptr(&cell.views), self.views) {
             return None;
         }
-        self.cold.read(cell.epoch.id(), &|| {
-            cell.views.value(cell.id, cell.epoch.id())
-        })
+        cell.views.value(cell.id, cell.epoch.id())
     }
 
     /// Upgrades the light reader's reference to a cell's value (one reference-count update, and no copy of the weak
