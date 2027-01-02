@@ -21,6 +21,10 @@ use std::mem::MaybeUninit;
 use std::sync::Arc;
 use vstd::prelude::*;
 
+#[path = "view_epoch.rs"]
+pub(super) mod epoch;
+use epoch::CellEpoch;
+
 #[path = "view_cold.rs"]
 pub(super) mod cold;
 
@@ -209,14 +213,15 @@ impl Slots<Value> {
     pub(super) fn set_typed<T: Send + Sync + 'static>(
         &mut self,
         id: usize,
+        _epoch: &CellEpoch<T>,
         value: Option<Arc<T>>,
     ) -> (owners: (Option<Value>, Option<Value>))
         requires
             old(self).valid(),
-            id < old(self).epoch_list().len(),
-            old(self).epoch_list()[id as int] > 0,
+            old(self).has_epoch(id, _epoch.number()),
         ensures
             final(self).valid(),
+            final(self).has_epoch(id, _epoch.number()),
             final(self).epoch_list() == old(self).epoch_list(),
             final(self).free_list() == old(self).free_list(),
             owners.0 == old(self).value_list()[id as int],
@@ -649,6 +654,17 @@ impl<T> Held<T> {
 
 }
 
+pub(super) enum CacheFetch {
+    Value(Value),
+    Cold,
+    Nothing,
+}
+
+pub(super) enum CacheRead<'a, T> {
+    Answer(Option<&'a T>),
+    Cold,
+}
+
 /// The light callback owns this cache until its references expire.
 #[repr(transparent)]
 pub(super) struct RetainedCache {
@@ -897,6 +913,55 @@ impl RetainedCache {
         };
         proof_with! { |= Tracked(after) }
         projected
+    }
+
+    #[inline]
+    #[verus_spec(output =>
+        with Tracked(contents): Tracked<CellContents<Held<Value>>>
+            -> after: Tracked<CellContents<Held<Value>>>
+        requires self.owns(&contents), fetch.requires(()),
+        ensures
+            self.owns(&after@),
+            after@.value().entries().take(contents.value().entries().len() as int)
+                =~= contents.value().entries(),
+            output is Cold ==> after@.value().entries() == contents.value().entries(),
+    )]
+    pub(super) fn read<T: Send + Sync + 'static>(
+        &self,
+        epoch: u64,
+        fetch: impl FnOnce() -> CacheFetch,
+    ) -> CacheRead<'_, T> {
+        let cached = {
+            proof_with! { Tracked(&contents) }
+            self.get(epoch)
+        };
+        let result = match cached {
+            Some(value) => (
+                CacheRead::Answer(value),
+                verus_exec_expr! { Tracked(contents) },
+            ),
+            None => match fetch() {
+                CacheFetch::Value(owner) => {
+                    proof_decl! { let tracked after; }
+                    let value = {
+                        proof_with! { Tracked(contents) => Tracked(after) }
+                        self.keep(epoch, owner)
+                    };
+                    (
+                        CacheRead::Answer(value),
+                        verus_exec_expr! { Tracked(after) },
+                    )
+                }
+                CacheFetch::Cold => (CacheRead::Cold, verus_exec_expr! { Tracked(contents) }),
+                CacheFetch::Nothing => (
+                    CacheRead::Answer(None),
+                    verus_exec_expr! { Tracked(contents) },
+                ),
+            },
+        };
+        let (read, _after) = result;
+        proof_with! { |= _after }
+        read
     }
 }
 
