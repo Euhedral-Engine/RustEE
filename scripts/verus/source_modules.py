@@ -20,6 +20,7 @@ PROOF_CFG = {
     "test": False,
     "debug_assertions": False,
     "doc": False,
+    "doctest": False,
     "loom": False,
 }
 
@@ -79,14 +80,14 @@ def meta_arguments(tokens):
     return args
 
 
-def proof_cfg(predicate):
+def proof_cfg(predicate, *, ghost=True):
     """Evaluate cfg predicates whose values are fixed by the proof build."""
     if predicate:
         key = predicate[0].removeprefix("r#")
         if len(predicate) == 1 and key in PROOF_CFG:
-            return PROOF_CFG[key]
+            return ghost if key == "verus_keep_ghost" else PROOF_CFG[key]
         if key in ("all", "any", "not") and len(predicate) > 1:
-            values = [proof_cfg(argument) for argument in meta_arguments(predicate[1:])]
+            values = [proof_cfg(argument, ghost=ghost) for argument in meta_arguments(predicate[1:])]
             if key == "all":
                 return all(values)
             if key == "any":
@@ -96,7 +97,7 @@ def proof_cfg(predicate):
     raise ValueError(f"unsupported proof configuration: {' '.join(predicate)}")
 
 
-def proof_attributes(attributes):
+def proof_attributes(attributes, *, ghost=True):
     """Keep active attributes, or return None if cfg removes the item."""
     active = []
     for attr in attributes:
@@ -107,14 +108,14 @@ def proof_attributes(attributes):
             args = meta_arguments(attr[1:])
             if len(args) != 1:
                 raise ValueError("expected one cfg predicate")
-            if not proof_cfg(args[0]):
+            if not proof_cfg(args[0], ghost=ghost):
                 return None
         elif key == "cfg_attr":
             args = meta_arguments(attr[1:])
             if not args:
                 raise ValueError("expected a cfg_attr predicate")
-            if proof_cfg(args[0]):
-                expanded = proof_attributes(args[1:])
+            if proof_cfg(args[0], ghost=ghost):
+                expanded = proof_attributes(args[1:], ghost=ghost)
                 if expanded is None:
                     return None
                 active.extend(expanded)
@@ -123,14 +124,14 @@ def proof_attributes(attributes):
     return active
 
 
-def active_scope(tokens, ends, at):
+def active_scope(tokens, ends, at, *, ghost=True):
     """Test the inner attributes before a file or inline module can own code."""
     attributes = []
     while tokens[at:at + 3] == ["#", "!", "["]:
         end = ends[at + 2]
         attributes.append(tokens[at + 3:end])
         at = end + 1
-    active = proof_attributes(attributes)
+    active = proof_attributes(attributes, ghost=ghost)
     if active is not None and any(attr[0] == "path" for attr in active):
         raise ValueError("unsupported inner module path attribute")
     return active is not None
@@ -212,10 +213,10 @@ def scope_items(tokens, ends, start, stop, macro_starts=None):
         attributes = []
 
 
-def declarations(tokens, ends, start, stop):
+def declarations(tokens, ends, start, stop, *, ghost=True):
     """Resolve the direct module declarations retained by the proof build."""
     for kind, name, attributes, body in scope_items(tokens, ends, start, stop):
-        if kind != "module" or (active := proof_attributes(attributes)) is None:
+        if kind != "module" or (active := proof_attributes(attributes, ghost=ghost)) is None:
             continue
         paths = [attr for attr in active if attr[0] == "path"]
         if len(paths) > 1:
@@ -230,7 +231,7 @@ def declarations(tokens, ends, start, stop):
         yield name, path, body
 
 
-def modules_of(crate, texts, inherited_rules=None):
+def modules_of(crate, texts, inherited_rules=None, *, ghost=True):
     """Map declared Rust file paths to module names below the crate root."""
     modules, owners = {}, {}
     roots = [root for root in ("src/lib.rs", "src/main.rs") if root in texts]
@@ -245,7 +246,7 @@ def modules_of(crate, texts, inherited_rules=None):
     def visit_file(relative, module, ordinary_dir, outer_rules):
         tokens = list(source_tokens(texts[relative]))
         ends = group_ends(tokens)
-        if not active_scope(tokens, ends, 0):
+        if not active_scope(tokens, ends, 0, ghost=ghost):
             return
         if relative in modules:
             raise ValueError(f"ambiguous module for {relative}: {modules[relative]} and {module}")
@@ -261,19 +262,19 @@ def modules_of(crate, texts, inherited_rules=None):
             for kind, name, attributes, _ in scope_items(tokens, ends, start, stop):
                 if kind not in ("module", "namespace", "macro_rule"):
                     continue
-                active = proof_attributes(attributes)
+                active = proof_attributes(attributes, ghost=ghost)
                 if active is None:
                     continue
                 if any(attr[0] == "macro_use" for attr in active):
                     raise ValueError(f"unsupported macro_use in {module}")
                 if kind == "macro_rule":
                     outer_rules.add(name)
-        for name, path, body in declarations(tokens, ends, start, stop):
+        for name, path, body in declarations(tokens, ends, start, stop, ghost=ghost):
             child = f"{module}::{name}"
             ordinary = posixpath.join(ordinary_dir, name)
             explicit = posixpath.normpath(posixpath.join(path_dir, path)) if path is not None else None
             if body is not None:
-                if active_scope(tokens, ends, body[0]):
+                if active_scope(tokens, ends, body[0], ghost=ghost):
                     claim(child, f"inline in {relative}")
                     directory = explicit if explicit is not None else ordinary
                     visit_scope(tokens, ends, *body, child, directory, directory, relative, outer_rules)

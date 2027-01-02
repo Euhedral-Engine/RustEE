@@ -440,12 +440,21 @@ diagnostics about automatic quantifier trigger selection. A run that only compil
 nothing, so the exit status alone proves nothing. The proof actions use the Rust toolchain binaries directly so shell
 wrappers cannot drop the environment variables that tell Verus which crates to check.
 
-Three required jobs verify weak memory with vstd, data structures and
-core independently. The [core proof module](../../euhedral-core/src/verus/mod.rs)
-loads production ingest, frame and selected flow-control operations by path.
-The shared flow-control module supplies the other verified operations. These sources must
-appear in the core file list and supply checked bodies at their production
-paths. Frame adapters and the batch cursor are pinned to the native calls
+The release jobs discover verification crates from workspace members whose
+Cargo manifests enable Verus. For an ordinary proof, label its source
+`// verus: proven`, update the crate's proof inventory, and declare
+Verus-only modules under the Verus cfg in the owning module's `verus/`
+folder. The audit resolves the checked module and source path from the
+declarations. A shared production source keeps its native module identity.
+Core's [historical mounts](../../euhedral-core/verus-mounts.toml) pin both
+identities when the existing core proof build mounts a production source
+under a different name. Ordinary proof modules need no mount pin.
+
+The [core proof module](../../euhedral-core/src/verus/mod.rs) loads
+production ingest, frame and selected flow-control operations by path.
+The shared flow-control module supplies the other verified operations.
+These sources appear in the core file list and supply checked bodies at
+their production paths. Frame adapters and the batch cursor are pinned to the native calls
 and argument bindings reviewed for the proof. For the
 [default frame methods](../../euhedral-core/proofs/frames/ownership.md#default-frame-methods),
 the source checks tie the trait bodies to the checked operations for success,

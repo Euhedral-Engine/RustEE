@@ -11,6 +11,27 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import objective_audit  # noqa: E402
 
 
+class WorkspaceDiscovery(unittest.TestCase):
+    def test_new_workspace_member_is_audited_under_its_manifest_path(self):
+        root = pathlib.Path(self.enterContext(tempfile.TemporaryDirectory()))
+        (root / "Cargo.toml").write_text('[workspace]\nmembers = ["proof-example"]\n')
+        member = root / "proof-example"
+        (member / "src").mkdir(parents=True)
+        (member / "Cargo.toml").write_text('[package]\nname = "named-example"\n')
+        source = member / "src/lib.rs"
+        source.write_text("tracked struct Permission {}\nunsafe impl Objective for Permission {}\n")
+        orphan = root / "euhedral-orphan"
+        orphan.mkdir()
+        (orphan / "lib.rs").write_text(source.read_text())
+        vstd = root / "vstd"
+        vstd.mkdir()
+        with patch.object(objective_audit, "ROOT", root), patch.object(
+            objective_audit, "vstd_dir", return_value=vstd,
+        ):
+            self.assertEqual(objective_audit.scan(), {("proof-example/src/lib.rs", "Permission")})
+            self.assertEqual(objective_audit.hand_impls(), ["proof-example/src/lib.rs:2"])
+
+
 class ExclusionClassifications(unittest.TestCase):
     def test_distinct_permissions_require_their_own_negative_impl(self):
         raw = ("vstd/raw_ptr.rs", "PointsTo")
