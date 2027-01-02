@@ -448,3 +448,12 @@ pub(in crate::flow_control) const fn new_movable<T>() -> ManagedCell<T> {
     proof_with! { |= Tracked::assume_new() }
     ManagedCell(Cell::new(None))
 }
+
+#[cfg(not(verus_keep_ghost))]
+impl<T> Drop for RestoreContents<'_, T> {
+    fn drop(&mut self) {
+        if let Some(value) = self.value.take() {
+            self.cell.0.set(Some(value));
+        }
+    }
+}
