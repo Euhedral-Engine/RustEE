@@ -231,9 +231,11 @@ def declarations(tokens, ends, start, stop, *, ghost=True):
         yield name, path, body
 
 
-def modules_of(crate, texts, inherited_rules=None, *, ghost=True):
+def modules_of(crate, texts, inherited_rules=None, *, ghost=True, owners=None):
     """Map declared Rust file paths to module names below the crate root."""
-    modules, owners = {}, {}
+    modules = {}
+    if owners is None:
+        owners = {}
     roots = [root for root in ("src/lib.rs", "src/main.rs") if root in texts]
     if len(roots) != 1:
         raise ValueError(f"{crate}: expected one crate root, found {roots}")

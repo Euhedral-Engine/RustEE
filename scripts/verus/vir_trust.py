@@ -810,7 +810,8 @@ def read_proven(root, *, only=None):
                 raise ValueError(f"{member}/{relative}: proven source missing from {FILE_LIST}")
         rules = {}
         modules = modules_of(crate, texts, inherited_rules=rules)
-        native_modules = modules_of(crate, texts, ghost=False)
+        native_owners = {}
+        native_modules = modules_of(crate, texts, ghost=False, owners=native_owners)
         sourced[crate] = set(modules.values())
         if member == CORE:
             pins = tomllib.loads((member_dir / FILE_LIST).read_text()).get("trusted", {})
@@ -828,6 +829,10 @@ def read_proven(root, *, only=None):
                 raise ValueError(f"{member}/{relative}: proven, but no module in the proof build declares this file")
             if relative.startswith(PROOF_CLIENTS) and relative in native_modules:
                 raise ValueError(f"{member}/{relative}: proof client is mounted in the native build")
+            module = modules[relative]
+            native_owner = native_owners.get(module)
+            if native_owner is not None and native_owner != relative:
+                raise ValueError(f"{member}/{relative}: proof module {module} replaces native owner {native_owner}")
             native_module = native_modules.get(relative)
             expected = native_module
             if relative in mounts:
@@ -842,6 +847,10 @@ def read_proven(root, *, only=None):
                 requires_body=relative.startswith(PROOF_CLIENTS) or relative in mounts or relative in required,
                 spec_only=relative in spec_only,
             )
+            if (native_module is None and not relative.startswith(PROOF_CLIENTS)
+                    and any(definition.mode == "Exec" and not definition.declaration and not definition.derived
+                            for definition in file.functions)):
+                raise ValueError(f"{file.path}: executable proof source has no native module")
             if relative in spec_only and any(definition.mode != "Spec" for definition in file.functions):
                 raise ValueError(f"{file.path}: spec-only source contains an Exec or Proof declaration")
             found.setdefault(crate, []).append(file)
