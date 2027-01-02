@@ -1047,6 +1047,32 @@ fn rename_durable_moves_replaces_propagates_errors_and_refuses_bad_inputs() {
 }
 
 #[test]
+fn remove_dir_preserves_files_and_removes_empty_directories() {
+    both(|io| {
+        let dir = scratch("remove-dir");
+        io.create_dir_mode(&dir, 0o700, unit_then(1)).unwrap();
+        one(io).raw.unwrap().unwrap();
+        let file = dir.join("data");
+        std::fs::write(&file, b"keep").unwrap();
+        for path in [&dir, &file] {
+            io.remove_dir(path, unit_then(2)).unwrap();
+            one(io).raw.unwrap().unwrap_err();
+        }
+        assert_eq!(std::fs::read(&file).unwrap(), b"keep");
+        io.unlink(&file, unit_then(3)).unwrap();
+        one(io).raw.unwrap().unwrap();
+        io.remove_dir(&dir, unit_then(4)).unwrap();
+        one(io).raw.unwrap().unwrap();
+        assert!(!dir.try_exists().unwrap());
+        io.remove_dir(&dir, unit_then(5)).unwrap();
+        assert_eq!(
+            one(io).raw.unwrap().unwrap_err().kind(),
+            std::io::ErrorKind::NotFound
+        );
+    });
+}
+
+#[test]
 fn create_dir_and_create_dir_all_work_and_report_errors() {
     both(|io| {
         let root = scratch("dir-ops-create");

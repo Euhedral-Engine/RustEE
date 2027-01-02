@@ -768,6 +768,8 @@ pub(crate) trait Sys: Send + Sync + 'static {
     fn truncate_file(&self, file: Handle, len: i64) -> io::Result<()>;
     /// `DeleteFileW` (removes a file, never a directory). Blocks: the engine calls it on the pool.
     fn unlink(&self, path: &Path) -> io::Result<()>;
+    /// Removes a single empty directory.
+    fn remove_dir(&self, path: &Path) -> io::Result<()>;
     /// Lists the entries of the directory at `path` (excluding `.` and `..`). Blocks: the engine
     /// calls it on the pool.
     fn list_dir(&self, path: &Path) -> io::Result<Vec<DirEntry>>;

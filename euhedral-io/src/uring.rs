@@ -446,9 +446,11 @@ enum OpKind {
     },
     UnlinkAt {
         path: CString,
+        flags: i32,
     },
     MkDirAt {
         path: CString,
+        mode: libc::mode_t,
     },
     ReadDirChunk {
         fd: RawFd,
@@ -741,12 +743,14 @@ impl Op {
             OpKind::SyncAll { fd } => opcode::Fsync::new(types::Fd(*fd)).build(),
             OpKind::Close { fd } => opcode::Close::new(types::Fd(*fd)).build(),
             OpKind::Ftruncate { fd, len } => opcode::Ftruncate::new(types::Fd(*fd), *len).build(),
-            OpKind::UnlinkAt { path } => {
-                opcode::UnlinkAt::new(types::Fd(libc::AT_FDCWD), path.as_ptr()).build()
+            OpKind::UnlinkAt { path, flags } => {
+                opcode::UnlinkAt::new(types::Fd(libc::AT_FDCWD), path.as_ptr())
+                    .flags(*flags)
+                    .build()
             }
-            OpKind::MkDirAt { path } => {
+            OpKind::MkDirAt { path, mode } => {
                 opcode::MkDirAt::new(types::Fd(libc::AT_FDCWD), path.as_ptr())
-                    .mode(0o777)
+                    .mode(*mode)
                     .build()
             }
             OpKind::ReadDirChunk { .. } => opcode::Nop::new().build(),
@@ -1372,7 +1376,8 @@ impl UringTransport {
                 fd: *dir_fd as RawFd,
             },
             PrimitiveOp::CloseFd { fd } => OpKind::Close { fd: *fd as RawFd },
-            PrimitiveOp::Mkdir { path } => OpKind::MkDirAt {
+            PrimitiveOp::Mkdir { path, unix_mode } => OpKind::MkDirAt {
+                mode: *unix_mode as libc::mode_t,
                 path: c_path(path)?,
             },
             PrimitiveOp::ReadDirChunk { dir_fd } => OpKind::ReadDirChunk {
@@ -1393,7 +1398,12 @@ impl UringTransport {
                     OpKind::SyncAll { fd: *file as RawFd }
                 }
             }
+            PrimitiveOp::Rmdir { path } => OpKind::UnlinkAt {
+                path: c_path(path)?,
+                flags: libc::AT_REMOVEDIR,
+            },
             PrimitiveOp::Unlink { path } => OpKind::UnlinkAt {
+                flags: 0,
                 path: c_path(path)?,
             },
             PrimitiveOp::JoinHandle { .. } | PrimitiveOp::WinPoolOp { .. } => {
