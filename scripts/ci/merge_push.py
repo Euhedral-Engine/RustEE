@@ -22,6 +22,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+from pathlib import Path
 import re
 import subprocess
 import sys
@@ -161,7 +162,7 @@ def nothing_affected(crates, reason):
     out.update({"lint_any": "false", "lint_packages": "", "lint_crates": ""})
     out.update({crate: "false" for crate in crates})
     out.update({"miri": "false", "miri_matrix": '{"include":[]}', "miri_reasons": "", "reason": reason})
-    out.update({"proofs": "false", "verus_matrix": '{"include":[]}'})
+    out["proofs"] = "false"
     return out
 
 
@@ -173,8 +174,13 @@ def main(argv=None):
         skip, reason = decide(os.environ)
         lines = {"skip": "true"} if skip else {}
         if skip:
-            root = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..")
+            root = Path(__file__).resolve().parents[2]
+            sys.path.insert(0, str(root / "scripts/verus"))
+            from inventory import discover, matrix
+
             lines.update(nothing_affected(workspace_crates(root), reason))
+            # The picker still needs the proof catalog when the jobs are skipped.
+            lines["verus_matrix"] = json.dumps(matrix(discover(root)), separators=(",", ":"))
     except Exception as error:  # fail closed: whatever went wrong, the pipeline runs
         skip, reason, lines = False, f"the decision failed ({type(error).__name__})", {}
     with open(args.github_output, "a") as out:
