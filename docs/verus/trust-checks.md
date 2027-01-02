@@ -1,12 +1,5 @@
 # How the trust is checked
 
-Release proof jobs discover Cargo workspace members with `package.metadata.verus.verify = true`
-and a nonempty proven inventory in `verus-files.toml`. A trusted-only inventory can also
-record hand-reviewed inputs for a member without its own release proof job. Each release
-proof uses the selected crate and its local Cargo dependency closure. A crate can expose
-a `verus` feature for proof-specific dependencies. The weak-memory job also verifies
-`vstd` and runs the independent memory-ordering probes.
-
 The `verus_trust` source check classifies the Rust files it scans.
 It skips each member's `probes/` directory. The [probe runner](../../scripts/verus/probes.py)
 checks the [weak memory cases](../../euhedral-weak-memory/probes)
@@ -365,19 +358,24 @@ changes to the owner and its SHA-256 pin together.
 
 ## File manifests
 
-Each crate with labeled files has a `verus-files.toml` beside its `Cargo.toml`: its proven files, and
-its trusted files with the SHA-256 of each. The same test writes them: run normally it fails when a committed list
-differs from what the labels give; run with `VERUS_FILES_UPDATE=1` it rewrites them:
+Label an ordinary proof file `// verus: proven` and declare it under
+`#[cfg(verus_keep_ghost)]` in the owning module's `verus/` folder.
+For a workspace crate's first proof, enable `verify = true` under
+`[package.metadata.verus]` in its `Cargo.toml`. Give the crate a
+`verus` feature when it needs proof-specific Cargo dependencies.
+
+Refresh the crate's `verus-files.toml` from its labels:
 
 ```sh
 VERUS_FILES_UPDATE=1 mise exec -- bash scripts/ci/workspace_checks.sh
 ```
 
-The test discovers members from the workspace manifest and inventories
-from their labels. A new crate or module needs its local source and
-inventory changes. A missing, stale, or unexpected inventory fails the
-check. The update command checks the source rules before writing.
-Review an inventory diff with the source changes that produced it.
+Review the inventory diff with the source changes. Each inventory records
+proven paths and the SHA-256 of trusted files. The source check rejects
+missing, stale or unexpected inventories. A crate with trusted files
+alone can keep an inventory without enabling a release proof job.
+CI discovers verified crates from their Cargo metadata and inventories,
+so adding a crate or module requires no shared list edits.
 
 Labeled native modules must be connected to the crate's library root.
 The check follows ordinary Rust module declarations and explicit paths
@@ -463,15 +461,12 @@ diagnostics about automatic quantifier trigger selection. A run that only compil
 nothing, so the exit status alone proves nothing. The proof actions use the Rust toolchain binaries directly so shell
 wrappers cannot drop the environment variables that tell Verus which crates to check.
 
-The release jobs discover verification crates from workspace members whose
-Cargo manifests enable Verus. For an ordinary proof, label its source
-`// verus: proven`, update the crate's proof inventory, and declare
-Verus-only modules under the Verus cfg in the owning module's `verus/`
-folder. The audit resolves the checked module and source path from the
-declarations. A shared production source keeps its native module identity.
-Core's [historical mounts](../../euhedral-core/verus-mounts.toml) pin both
-identities when the existing core proof build mounts a production source
-under a different name. Ordinary proof modules need no mount pin.
+The audit resolves ordinary modules from their declarations. A production
+source keeps its native module identity. An exception needs review when
+a historical proof build mounts a production source under a different
+module identity, or when proof coverage depends on an unchecked body or
+external specification. Core's [mount manifest](../../euhedral-core/verus-mounts.toml)
+pins the native and release identities of its historical mounts.
 
 The [core proof module](../../euhedral-core/src/verus/mod.rs) loads
 production ingest, frame and selected flow-control operations by path.
@@ -494,11 +489,38 @@ use the compiler's synthesized spec reads. The comparison ignores expression
 locations and renumbers local identifiers by declaration order while
 retaining their kinds and binding identity across the function. Missing,
 duplicate or altered resolutions and explicit source assumptions fail the audit.
+### Verify a crate locally
+
+Install the [pinned Verus release](../../scripts/ci/verus-version) on
+`PATH`. From the workspace root, run the verifier and audit the same
+checkout. This example checks core using Bash:
+
+```bash
+set -eo pipefail
+mkdir -p target
+work=$(mktemp -d "$PWD/target/verus.XXXXXXXX")
+package=euhedral-core
+REAL_CARGO="$(command -v cargo)" CARGO="$PWD/scripts/verus/route_vir.py" \
+  VIR_PACKAGE="$package" VIR_OUTPUT="$work/vir" CARGO_TARGET_DIR="$work/target" \
+  cargo-verus verus focus --locked --release -p "$package" --features verus \
+    -- --log vir 2>&1 | tee "$work/verify.log"
+python3 -I scripts/verus/check_verified.py "$work/verify.log" "$package"
+python3 -I scripts/verus/vir_trust.py "$work/vir" core
+```
+
+Omit `--features verus` for a crate without that feature. The audit's
+crate selector is the Cargo package name, with aliases `weak`,
+`structures` and `core` for the existing roots. For weak memory, use
+`verify` in place of `focus` and include `vstd` before the package in
+the verification-count check. CI also runs the independent weak-memory
+probes.
+
+### Proof build inputs
+
 Each Bazel action includes the locked sources of its dependencies and
 builds their specifications. Each job checks the verification counts and
-audits its compressed VIR even on cache hits. The weak-memory job also
-runs the probes and Objective audit. Ingest edits leave both lower
-actions reusable. The actions use
+audits its compressed VIR even on cache hits. The Objective audit runs separately from the
+release proof jobs. The actions use
 fresh target directories, offline vendored sources, the pinned Verus
 bundle and a digest of the Rust toolchain. Gitea pull requests can read
 the protected cache. Proof jobs that run on main publish results for later
