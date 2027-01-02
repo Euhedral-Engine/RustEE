@@ -315,14 +315,8 @@ CORE_ENUM_RESOLUTIONS = {
     "euhedral_core::flow_control::upstream_handoff::impl&%7::_VERUS_VERIFIED_run": (
         "b3027610e91ee7a35f9fb5d5dfead06e4c62ca67c1e7ecf1e0a5d75597306cf9",
     ),
-    "euhedral_core::flow_control::view_storage::impl&%6::read": (
-        "669b8ec898669974ee4f71bd1b64e6d057edfdbd48a178a1a36026e265012e72",
-    ),
     "euhedral_core::flow_control::view_storage::cold::impl&%1::_VERUS_VERIFIED_get": (
         "c0a9806d8ab522ac222694cfa091fbe3196a92e39e7f3145c4d4912d3e91cac7",
-    ),
-    "euhedral_core::flow_control::view_storage::impl&%11::_VERUS_VERIFIED_get": (
-        "9cd159e8a6531b66a64b35000546bae9266196de2fa9dbeb8fe122a9b181434c",
     ),
 }
 
