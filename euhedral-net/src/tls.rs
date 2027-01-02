@@ -13,7 +13,7 @@ use std::mem::replace;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
-use bytes::{Buf, BytesMut};
+use bytes::{Buf, Bytes, BytesMut};
 #[cfg(any(target_os = "linux", target_os = "android", windows))]
 use euhedral_io::{AsyncIo, KtlsCipherInfo, KtlsProbe, KtlsSock, OwnedSock, TlsRecordType};
 #[cfg(feature = "http3")]
@@ -145,6 +145,12 @@ impl AlpnProtocol {
     }
 }
 
+impl From<AlpnProtocol> for Bytes {
+    fn from(protocol: AlpnProtocol) -> Self {
+        Self::from_static(protocol.as_wire_bytes())
+    }
+}
+
 /// Supported TLS protocol versions configurable on [`TlsClientOptions`] and [`TlsServerOptions`].
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -228,8 +234,14 @@ impl fmt::Debug for ServerCertSource {
 /// Validation error returned when building [`TlsClientConfig`] or [`TlsServerConfig`].
 #[derive(Debug)]
 pub enum TlsConfigError {
-    /// `alpn_protocols` must contain at least one protocol.
+    /// HTTP configurations must contain at least one protocol.
     EmptyAlpnProtocols,
+    /// A TCP wire identifier must contain 1 to 255 bytes.
+    InvalidAlpnLength(usize),
+    /// Duplicate identifier in a TCP wire offer.
+    DuplicateWireAlpn(Bytes),
+    /// The encoded ALPN extension would exceed its two-byte length field.
+    AlpnListTooLong(usize),
     /// `alpn_protocols` listed the same protocol more than once.
     DuplicateAlpnProtocol(AlpnProtocol),
     /// `AlpnProtocol::Http3` is only valid on QUIC/UDP configs, not TCP TLS configs.
@@ -253,6 +265,9 @@ impl fmt::Display for TlsConfigError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::EmptyAlpnProtocols => f.write_str("alpn_protocols must not be empty"),
+            Self::InvalidAlpnLength(n) => write!(f, "ALPN identifier length {n} outside 1..=255"),
+            Self::DuplicateWireAlpn(token) => write!(f, "duplicate ALPN identifier {token:?}"),
+            Self::AlpnListTooLong(n) => write!(f, "ALPN extension length {n} exceeds 65535"),
             Self::DuplicateAlpnProtocol(p) => {
                 write!(f, "duplicate ALPN protocol in configuration: {p:?}")
             }
@@ -299,6 +314,8 @@ pub enum TlsError {
     InvalidRecordHeader { length: u16 },
     /// Negotiated ALPN wire token was not among the configured allowed ALPN protocols.
     UnconfiguredAlpn(Vec<u8>),
+    /// A peer omitted ALPN when the TCP application required negotiation.
+    MissingAlpn,
     /// Peer sent a non-`close_notify` TLS alert with description code `desc`.
     Alert(u8),
     /// Peer exceeded `max_post_handshake_tickets` `NewSessionTicket` messages.
@@ -321,6 +338,7 @@ impl fmt::Display for TlsError {
                     "invalid TLS record length {length} (max {MAX_TLS_RECORD_PAYLOAD})"
                 )
             }
+            Self::MissingAlpn => f.write_str("peer did not negotiate a required ALPN protocol"),
             Self::UnconfiguredAlpn(raw) => write!(f, "unconfigured ALPN protocol: {raw:?}"),
             Self::Alert(desc) => write!(f, "peer sent TLS alert description {desc}"),
             Self::TooManyTlsTickets { max } => {
@@ -342,12 +360,10 @@ impl Error for TlsError {
     }
 }
 
-fn validate_common_tls_options(
+fn validate_http_alpn(
     alpn_protocols: &[AlpnProtocol],
-    tls_versions: &[TlsProtocolVersion],
-    ktls_tx_rekey_retire_records: u64,
     for_quic: bool,
-) -> Result<Vec<&'static SupportedProtocolVersion>, TlsConfigError> {
+) -> Result<(), TlsConfigError> {
     if alpn_protocols.is_empty() {
         return Err(TlsConfigError::EmptyAlpnProtocols);
     }
@@ -364,6 +380,78 @@ fn validate_common_tls_options(
         }
     }
 
+    Ok(())
+}
+
+/// Immutable negotiation policy shared by all drivers created from a configuration.
+#[derive(Clone, Debug)]
+struct AlpnPolicy {
+    offered: Arc<[Bytes]>,
+    required: bool,
+    for_quic: bool,
+}
+
+impl AlpnPolicy {
+    fn http(protocols: &[AlpnProtocol], for_quic: bool) -> Result<Self, TlsConfigError> {
+        validate_http_alpn(protocols, for_quic)?;
+        Ok(Self {
+            offered: protocols.iter().copied().map(Bytes::from).collect(),
+            required: false,
+            for_quic,
+        })
+    }
+
+    fn tcp(protocols: &[Bytes]) -> Result<Self, TlsConfigError> {
+        validate_tcp_alpn(protocols)?;
+        Ok(Self {
+            offered: Arc::from(protocols),
+            required: !protocols.is_empty(),
+            for_quic: false,
+        })
+    }
+
+    fn negotiated(&self, raw: Option<&[u8]>) -> Result<Option<Bytes>, TlsError> {
+        match raw {
+            None if self.required => Err(TlsError::MissingAlpn),
+            None => Ok(None),
+            Some(token) => self
+                .offered
+                .iter()
+                .find(|p| p.as_ref() == token)
+                .cloned()
+                .map(Some)
+                .ok_or_else(|| TlsError::UnconfiguredAlpn(token.to_vec())),
+        }
+    }
+}
+
+fn validate_tcp_alpn(protocols: &[Bytes]) -> Result<(), TlsConfigError> {
+    let mut seen = std::collections::HashSet::new();
+    // The extension includes a two-byte list length and a one-byte length per name.
+    let mut len = 2;
+    for token in protocols {
+        if !(1..=255).contains(&token.len()) {
+            return Err(TlsConfigError::InvalidAlpnLength(token.len()));
+        }
+        len += 1 + token.len();
+        if len > usize::from(u16::MAX) {
+            return Err(TlsConfigError::AlpnListTooLong(len));
+        }
+        if token.as_ref() == AlpnProtocol::Http3.as_wire_bytes() {
+            return Err(TlsConfigError::Http3NotAllowedOnTcp);
+        }
+        if !seen.insert(token) {
+            return Err(TlsConfigError::DuplicateWireAlpn(token.clone()));
+        }
+    }
+    Ok(())
+}
+
+fn validate_common_tls_options(
+    tls_versions: &[TlsProtocolVersion],
+    ktls_tx_rekey_retire_records: u64,
+    for_quic: bool,
+) -> Result<Vec<&'static SupportedProtocolVersion>, TlsConfigError> {
     if tls_versions.is_empty() {
         return Err(TlsConfigError::EmptyTlsVersions);
     }
@@ -393,9 +481,9 @@ fn validate_common_tls_options(
 
 /// Caller-supplied options for constructing a validated [`TlsClientConfig`].
 #[derive(Debug)]
-pub struct TlsClientOptions {
+pub struct TlsClientOptions<P = AlpnProtocol> {
     pub trust: ClientTrust,
-    pub alpn_protocols: Vec<AlpnProtocol>,
+    pub alpn_protocols: Vec<P>,
     pub tls_versions: Vec<TlsProtocolVersion>,
     pub identity: Option<ClientIdentity>,
     pub enable_sni: bool,
@@ -411,9 +499,20 @@ impl TlsClientOptions {
     /// Creates client TLS options with explicit `trust` and standard TCP defaults (`[Http2, Http11]`,
     /// TLS 1.3 + TLS 1.2, 0-RTT disabled, `TlsOffloadMode::Auto`).
     pub fn new(trust: ClientTrust) -> Self {
+        Self::defaults(trust, vec![AlpnProtocol::Http2, AlpnProtocol::Http11])
+    }
+
+    /// Standalone TCP TLS. An empty list omits ALPN. A nonempty list requires a match.
+    pub fn new_tcp(trust: ClientTrust, alpn_protocols: Vec<Bytes>) -> TlsClientOptions<Bytes> {
+        TlsClientOptions::defaults(trust, alpn_protocols)
+    }
+}
+
+impl<P> TlsClientOptions<P> {
+    fn defaults(trust: ClientTrust, alpn_protocols: Vec<P>) -> Self {
         Self {
             trust,
-            alpn_protocols: vec![AlpnProtocol::Http2, AlpnProtocol::Http11],
+            alpn_protocols,
             tls_versions: vec![TlsProtocolVersion::Tls13, TlsProtocolVersion::Tls12],
             identity: None,
             enable_sni: true,
@@ -429,9 +528,10 @@ impl TlsClientOptions {
 
 /// Validated, immutable client TLS configuration.
 #[derive(Clone, Debug)]
-pub struct TlsClientConfig {
+pub struct TlsClientConfig<P = AlpnProtocol> {
     rustls: Arc<ClientConfig>,
-    alpn_protocols: Vec<AlpnProtocol>,
+    alpn_protocols: Vec<P>,
+    alpn: AlpnPolicy,
     enable_0rtt: bool,
     max_post_handshake_tickets: usize,
     ktls_tx_rekey_retire_records: u64,
@@ -442,24 +542,42 @@ pub struct TlsClientConfig {
 impl TlsClientConfig {
     /// Validates `options` and constructs a TCP [`TlsClientConfig`].
     pub fn new(options: TlsClientOptions) -> Result<Self, TlsConfigError> {
-        let rustls = build_rustls_client_config(&options, false)?;
-        Ok(Self {
+        let alpn = AlpnPolicy::http(&options.alpn_protocols, false)?;
+        let rustls = build_rustls_client_config(&options, &alpn)?;
+        Ok(Self::from_rustls(options, rustls, alpn))
+    }
+
+    /// Validates `options` and builds a QUIC [`QuicClientConfig`] sharing [`provider`].
+    #[cfg(feature = "http3")]
+    pub fn new_quic(options: TlsClientOptions) -> Result<QuicClientConfig, TlsConfigError> {
+        let alpn = AlpnPolicy::http(&options.alpn_protocols, true)?;
+        let rustls = build_rustls_client_config(&options, &alpn)?;
+        QuicClientConfig::try_from(Arc::new(rustls))
+            .map_err(|err| TlsConfigError::QuicCrypto(err.to_string()))
+    }
+
+    /// Builds a standalone TCP driver configuration, separate from HTTP and QUIC.
+    pub fn new_tcp(
+        options: TlsClientOptions<Bytes>,
+    ) -> Result<TlsClientConfig<Bytes>, TlsConfigError> {
+        let alpn = AlpnPolicy::tcp(&options.alpn_protocols)?;
+        let rustls = build_rustls_client_config(&options, &alpn)?;
+        Ok(TlsClientConfig::from_rustls(options, rustls, alpn))
+    }
+}
+
+impl<P> TlsClientConfig<P> {
+    fn from_rustls(options: TlsClientOptions<P>, rustls: ClientConfig, alpn: AlpnPolicy) -> Self {
+        Self {
             rustls: Arc::new(rustls),
+            alpn,
             alpn_protocols: options.alpn_protocols,
             enable_0rtt: options.enable_0rtt,
             max_post_handshake_tickets: options.max_post_handshake_tickets,
             ktls_tx_rekey_retire_records: options.ktls_tx_rekey_retire_records,
             handshake_limit: options.handshake_limit,
             offload: options.offload,
-        })
-    }
-
-    /// Validates `options` and builds a QUIC [`QuicClientConfig`] sharing [`provider`].
-    #[cfg(feature = "http3")]
-    pub fn new_quic(options: TlsClientOptions) -> Result<QuicClientConfig, TlsConfigError> {
-        let rustls = build_rustls_client_config(&options, true)?;
-        QuicClientConfig::try_from(Arc::new(rustls))
-            .map_err(|err| TlsConfigError::QuicCrypto(err.to_string()))
+        }
     }
 
     /// Returns the underlying immutable `rustls::ClientConfig`.
@@ -470,7 +588,7 @@ impl TlsClientConfig {
 
     /// Returns the configured ALPN preference list.
     #[inline]
-    pub fn alpn_protocols(&self) -> &[AlpnProtocol] {
+    pub fn alpn_protocols(&self) -> &[P] {
         &self.alpn_protocols
     }
 
@@ -515,22 +633,21 @@ impl TlsClientConfig {
         Ok(TlsDriver::new(
             Connection::Client(conn),
             self.offload,
-            self.alpn_protocols.clone(),
+            self.alpn.clone(),
             self.max_post_handshake_tickets,
             self.ktls_tx_rekey_retire_records,
         ))
     }
 }
 
-fn build_rustls_client_config(
-    options: &TlsClientOptions,
-    for_quic: bool,
+fn build_rustls_client_config<P>(
+    options: &TlsClientOptions<P>,
+    alpn: &AlpnPolicy,
 ) -> Result<ClientConfig, TlsConfigError> {
     let versions = validate_common_tls_options(
-        &options.alpn_protocols,
         &options.tls_versions,
         options.ktls_tx_rekey_retire_records,
-        for_quic,
+        alpn.for_quic,
     )?;
 
     let builder = ClientConfig::builder_with_provider(Arc::clone(provider()))
@@ -551,14 +668,11 @@ fn build_rustls_client_config(
         None => wants_auth.with_no_client_auth(),
     };
 
-    cfg.alpn_protocols = options
-        .alpn_protocols
-        .iter()
-        .map(|p| p.as_wire_bytes().to_vec())
-        .collect();
+    cfg.alpn_protocols = alpn.offered.iter().map(|p| p.to_vec()).collect();
     cfg.enable_sni = options.enable_sni;
     cfg.enable_early_data = options.enable_0rtt;
-    cfg.enable_secret_extraction = !for_quic && options.offload != TlsOffloadMode::UserspaceOnly;
+    cfg.enable_secret_extraction =
+        !alpn.for_quic && options.offload != TlsOffloadMode::UserspaceOnly;
     cfg.resumption = if options.session_resumption_capacity == 0 {
         Resumption::disabled()
     } else {
@@ -568,10 +682,10 @@ fn build_rustls_client_config(
 }
 
 /// Caller-supplied options for constructing a validated [`TlsServerConfig`].
-pub struct TlsServerOptions {
+pub struct TlsServerOptions<P = AlpnProtocol> {
     pub cert_source: ServerCertSource,
     pub client_verifier: Option<Arc<dyn ClientCertVerifier>>,
-    pub alpn_protocols: Vec<AlpnProtocol>,
+    pub alpn_protocols: Vec<P>,
     pub tls_versions: Vec<TlsProtocolVersion>,
     pub session_resumption_capacity: usize,
     pub enable_0rtt: bool,
@@ -585,10 +699,24 @@ impl TlsServerOptions {
     /// Creates server TLS options with explicit `cert_source` and standard TCP defaults
     /// (`[Http2, Http11]`, TLS 1.3 + TLS 1.2, 0-RTT disabled, `TlsOffloadMode::Auto`).
     pub fn new(cert_source: ServerCertSource) -> Self {
+        Self::defaults(cert_source, vec![AlpnProtocol::Http2, AlpnProtocol::Http11])
+    }
+
+    /// Standalone TCP TLS. An empty list omits ALPN. A nonempty list requires a match.
+    pub fn new_tcp(
+        cert_source: ServerCertSource,
+        alpn_protocols: Vec<Bytes>,
+    ) -> TlsServerOptions<Bytes> {
+        TlsServerOptions::defaults(cert_source, alpn_protocols)
+    }
+}
+
+impl<P> TlsServerOptions<P> {
+    fn defaults(cert_source: ServerCertSource, alpn_protocols: Vec<P>) -> Self {
         Self {
             cert_source,
             client_verifier: None,
-            alpn_protocols: vec![AlpnProtocol::Http2, AlpnProtocol::Http11],
+            alpn_protocols,
             tls_versions: vec![TlsProtocolVersion::Tls13, TlsProtocolVersion::Tls12],
             session_resumption_capacity: 256,
             enable_0rtt: false,
@@ -600,7 +728,7 @@ impl TlsServerOptions {
     }
 }
 
-impl fmt::Debug for TlsServerOptions {
+impl<P: fmt::Debug> fmt::Debug for TlsServerOptions<P> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("TlsServerOptions")
             .field("cert_source", &self.cert_source)
@@ -628,11 +756,12 @@ impl fmt::Debug for TlsServerOptions {
 
 /// Validated, immutable server TLS configuration.
 #[derive(Clone)]
-pub struct TlsServerConfig {
+pub struct TlsServerConfig<P = AlpnProtocol> {
     rustls: Arc<ServerConfig>,
     #[cfg(feature = "http3")]
     quic: Option<Arc<QuicServerConfig>>,
-    alpn_protocols: Vec<AlpnProtocol>,
+    alpn_protocols: Vec<P>,
+    alpn: AlpnPolicy,
     enable_0rtt: bool,
     max_post_handshake_tickets: usize,
     ktls_tx_rekey_retire_records: u64,
@@ -640,7 +769,7 @@ pub struct TlsServerConfig {
     offload: TlsOffloadMode,
 }
 
-impl fmt::Debug for TlsServerConfig {
+impl<P: fmt::Debug> fmt::Debug for TlsServerConfig<P> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let mut s = f.debug_struct("TlsServerConfig");
         s.field("alpn_protocols", &self.alpn_protocols)
@@ -669,7 +798,8 @@ impl TlsServerConfig {
     /// client verifier is also pre-built so one `Arc<TlsServerConfig>` can live-reload both TCP
     /// and HTTP/3 listeners atomically.
     pub fn new(options: TlsServerOptions) -> Result<Self, TlsConfigError> {
-        let rustls = build_rustls_server_config(&options, false)?;
+        let alpn = AlpnPolicy::http(&options.alpn_protocols, false)?;
+        let rustls = build_rustls_server_config(&options, &alpn)?;
         #[cfg(feature = "http3")]
         let quic = if options.tls_versions.contains(&TlsProtocolVersion::Tls13) {
             let quic_opts = TlsServerOptions {
@@ -694,17 +824,13 @@ impl TlsServerConfig {
         } else {
             None
         };
-        Ok(Self {
-            rustls: Arc::new(rustls),
-            #[cfg(feature = "http3")]
-            quic,
-            alpn_protocols: options.alpn_protocols,
-            enable_0rtt: options.enable_0rtt,
-            max_post_handshake_tickets: options.max_post_handshake_tickets,
-            ktls_tx_rekey_retire_records: options.ktls_tx_rekey_retire_records,
-            handshake_limit: options.handshake_limit,
-            offload: options.offload,
-        })
+        #[cfg_attr(not(feature = "http3"), allow(unused_mut))]
+        let mut config = Self::from_rustls(options, rustls, alpn);
+        #[cfg(feature = "http3")]
+        {
+            config.quic = quic;
+        }
+        Ok(config)
     }
 
     /// Validates QUIC/HTTP/3 `options` (`AlpnProtocol::Http3` and TLS 1.3 only) and wraps the
@@ -712,13 +838,15 @@ impl TlsServerConfig {
     /// `HttpServerConfig::quic_tls` and `HttpServerHandle::reload_quic_tls`.
     #[cfg(feature = "http3")]
     pub fn new_for_quic(options: TlsServerOptions) -> Result<Self, TlsConfigError> {
-        let rustls = build_rustls_server_config(&options, true)?;
+        let alpn = AlpnPolicy::http(&options.alpn_protocols, true)?;
+        let rustls = build_rustls_server_config(&options, &alpn)?;
         let rustls = Arc::new(rustls);
         let quic = QuicServerConfig::try_from(Arc::clone(&rustls))
             .map_err(|err| TlsConfigError::QuicCrypto(err.to_string()))?;
         Ok(Self {
             rustls,
             quic: Some(Arc::new(quic)),
+            alpn,
             alpn_protocols: options.alpn_protocols,
             enable_0rtt: options.enable_0rtt,
             max_post_handshake_tickets: options.max_post_handshake_tickets,
@@ -731,7 +859,8 @@ impl TlsServerConfig {
     /// Validates `options` and builds a QUIC [`QuicServerConfig`] sharing [`provider`].
     #[cfg(feature = "http3")]
     pub fn new_quic(options: TlsServerOptions) -> Result<QuicServerConfig, TlsConfigError> {
-        let rustls = build_rustls_server_config(&options, true)?;
+        let alpn = AlpnPolicy::http(&options.alpn_protocols, true)?;
+        let rustls = build_rustls_server_config(&options, &alpn)?;
         QuicServerConfig::try_from(Arc::new(rustls))
             .map_err(|err| TlsConfigError::QuicCrypto(err.to_string()))
     }
@@ -743,6 +872,32 @@ impl TlsServerConfig {
         self.quic.clone()
     }
 
+    /// Builds a standalone TCP driver configuration, separate from HTTP and QUIC.
+    pub fn new_tcp(
+        options: TlsServerOptions<Bytes>,
+    ) -> Result<TlsServerConfig<Bytes>, TlsConfigError> {
+        let alpn = AlpnPolicy::tcp(&options.alpn_protocols)?;
+        let rustls = build_rustls_server_config(&options, &alpn)?;
+        Ok(TlsServerConfig::from_rustls(options, rustls, alpn))
+    }
+}
+
+impl<P> TlsServerConfig<P> {
+    fn from_rustls(options: TlsServerOptions<P>, rustls: ServerConfig, alpn: AlpnPolicy) -> Self {
+        Self {
+            rustls: Arc::new(rustls),
+            #[cfg(feature = "http3")]
+            quic: None,
+            alpn,
+            alpn_protocols: options.alpn_protocols,
+            enable_0rtt: options.enable_0rtt,
+            max_post_handshake_tickets: options.max_post_handshake_tickets,
+            ktls_tx_rekey_retire_records: options.ktls_tx_rekey_retire_records,
+            handshake_limit: options.handshake_limit,
+            offload: options.offload,
+        }
+    }
+
     /// Returns the underlying immutable `rustls::ServerConfig`.
     #[inline]
     pub fn rustls_config(&self) -> &Arc<ServerConfig> {
@@ -751,7 +906,7 @@ impl TlsServerConfig {
 
     /// Returns the configured ALPN preference list.
     #[inline]
-    pub fn alpn_protocols(&self) -> &[AlpnProtocol] {
+    pub fn alpn_protocols(&self) -> &[P] {
         &self.alpn_protocols
     }
 
@@ -792,22 +947,21 @@ impl TlsServerConfig {
         Ok(TlsDriver::new(
             Connection::Server(conn),
             self.offload,
-            self.alpn_protocols.clone(),
+            self.alpn.clone(),
             self.max_post_handshake_tickets,
             self.ktls_tx_rekey_retire_records,
         ))
     }
 }
 
-fn build_rustls_server_config(
-    options: &TlsServerOptions,
-    for_quic: bool,
+fn build_rustls_server_config<P>(
+    options: &TlsServerOptions<P>,
+    alpn: &AlpnPolicy,
 ) -> Result<ServerConfig, TlsConfigError> {
     let versions = validate_common_tls_options(
-        &options.alpn_protocols,
         &options.tls_versions,
         options.ktls_tx_rekey_retire_records,
-        for_quic,
+        alpn.for_quic,
     )?;
 
     let builder = ServerConfig::builder_with_provider(Arc::clone(provider()))
@@ -826,13 +980,10 @@ fn build_rustls_server_config(
         ServerCertSource::Resolver(resolver) => wants_cert.with_cert_resolver(Arc::clone(resolver)),
     };
 
-    cfg.alpn_protocols = options
-        .alpn_protocols
-        .iter()
-        .map(|p| p.as_wire_bytes().to_vec())
-        .collect();
+    cfg.alpn_protocols = alpn.offered.iter().map(|p| p.to_vec()).collect();
     cfg.max_early_data_size = if options.enable_0rtt { 16_384 } else { 0 };
-    cfg.enable_secret_extraction = !for_quic && options.offload != TlsOffloadMode::UserspaceOnly;
+    cfg.enable_secret_extraction =
+        !alpn.for_quic && options.offload != TlsOffloadMode::UserspaceOnly;
     if options.session_resumption_capacity == 0 {
         cfg.session_storage = Arc::new(rustls::server::NoServerSessionStorage {});
     } else {
@@ -1061,10 +1212,12 @@ impl TlsPhase {
 }
 
 /// Summary returned after feeding ciphertext into [`TlsDriver::feed_ciphertext`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TlsStep {
     pub phase: TlsPhase,
     pub negotiated_alpn: Option<AlpnProtocol>,
+    /// Exact negotiated protocol, including non-HTTP identifiers.
+    pub negotiated_alpn_bytes: Option<Bytes>,
     pub plaintext_available: usize,
     pub wants_write: bool,
     /// During [`TlsPhase::DrainingForKtls`], `Some(n)` when a partial straddling record at the
@@ -1116,8 +1269,9 @@ enum TlsState<K> {
 pub struct TlsDriver<K = KtlsSock> {
     state: TlsState<K>,
     offload: TlsOffloadMode,
-    allowed_alpn: Vec<AlpnProtocol>,
+    alpn: AlpnPolicy,
     negotiated_alpn: Option<AlpnProtocol>,
+    negotiated_alpn_bytes: Option<Bytes>,
     raw_cipher_buf: BytesMut,
     plaintext_buf: BytesMut,
     max_post_handshake_tickets: usize,
@@ -1134,15 +1288,16 @@ impl<K> TlsDriver<K> {
     fn new(
         conn: Connection,
         offload: TlsOffloadMode,
-        allowed_alpn: Vec<AlpnProtocol>,
+        alpn: AlpnPolicy,
         max_post_handshake_tickets: usize,
         ktls_tx_rekey_retire_records: u64,
     ) -> Self {
         Self {
             state: TlsState::Handshaking(Box::new(conn)),
             offload,
-            allowed_alpn,
+            alpn,
             negotiated_alpn: None,
+            negotiated_alpn_bytes: None,
             raw_cipher_buf: BytesMut::with_capacity(4096),
             plaintext_buf: BytesMut::new(),
             max_post_handshake_tickets,
@@ -1171,6 +1326,11 @@ impl<K> TlsDriver<K> {
     #[inline]
     pub const fn negotiated_alpn(&self) -> Option<AlpnProtocol> {
         self.negotiated_alpn
+    }
+
+    /// Returns the exact negotiated identifier, including after kTLS cutover.
+    pub fn negotiated_alpn_bytes(&self) -> Option<&[u8]> {
+        self.negotiated_alpn_bytes.as_deref()
     }
 
     /// Returns the number of decrypted plaintext bytes waiting in the driver's buffer.
@@ -1305,7 +1465,8 @@ impl<K> TlsDriver<K> {
 
         Ok(TlsStep {
             phase: self.phase(),
-            negotiated_alpn: self.negotiated_alpn,
+            negotiated_alpn: self.negotiated_alpn(),
+            negotiated_alpn_bytes: self.negotiated_alpn_bytes.clone(),
             plaintext_available: self.plaintext_buf.len(),
             wants_write: self.wants_write(),
             missing_record_bytes,
@@ -1344,20 +1505,10 @@ impl<K> TlsDriver<K> {
             return Err(TlsError::InvalidState("expected Handshaking state"));
         };
 
-        // Validate negotiated ALPN against caller-configured allowed_alpn.
-        if let Some(raw_alpn) = tls.alpn_protocol() {
-            let parsed = AlpnProtocol::from_wire_bytes(raw_alpn);
-            match parsed {
-                Some(proto) if self.allowed_alpn.contains(&proto) => {
-                    self.negotiated_alpn = Some(proto);
-                }
-                _ => {
-                    let bad = raw_alpn.to_vec();
-                    self.state = TlsState::Userspace(tls);
-                    return Err(TlsError::UnconfiguredAlpn(bad));
-                }
-            }
-        }
+        self.negotiated_alpn_bytes = self.alpn.negotiated(tls.alpn_protocol())?;
+        self.negotiated_alpn = self
+            .negotiated_alpn_bytes()
+            .and_then(AlpnProtocol::from_wire_bytes);
 
         let suite_supported = tls
             .negotiated_cipher_suite()
@@ -1621,7 +1772,7 @@ impl<K> fmt::Debug for TlsDriver<K> {
         f.debug_struct("TlsDriver")
             .field("phase", &self.phase())
             .field("offload", &self.offload)
-            .field("negotiated_alpn", &self.negotiated_alpn)
+            .field("negotiated_alpn", &self.negotiated_alpn_bytes)
             .field("raw_cipher_buffered", &self.raw_cipher_buf.len())
             .field("plaintext_buffered", &self.plaintext_buf.len())
             .field("tickets_seen", &self.tickets_seen)
