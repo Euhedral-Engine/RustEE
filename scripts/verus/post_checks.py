@@ -10,6 +10,8 @@ import tempfile
 
 
 SCRIPTS = Path(__file__).resolve().parent
+sys.path.insert(0, str(SCRIPTS))
+from inventory import discover
 
 
 def measured(label, script, *arguments):
@@ -18,10 +20,13 @@ def measured(label, script, *arguments):
 
 
 def main(argv):
-    if len(argv) != 2 or argv[1] not in {"weak", "structures", "core"}:
-        raise SystemExit("usage: post_checks.py VIR_DIRECTORY weak|structures|core")
+    if len(argv) != 2:
+        raise SystemExit("usage: post_checks.py VIR_DIRECTORY LAYER")
+    proof = discover(SCRIPTS.parents[1]).get(argv[1])
+    if proof is None:
+        raise SystemExit(f"Unknown proof layer: {argv[1]}")
     audit = measured("vir-trust", "vir_trust.py", *argv)
-    if argv[1] != "weak":
+    if not proof.verify_vstd:
         return subprocess.run(audit).returncode
 
     # One of the eight job threads remains available for the audit.

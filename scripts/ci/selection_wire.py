@@ -10,6 +10,7 @@ TRUSTED_PICK_PATHS = [
     "scripts/ci/native_identity.py", "scripts/ci/pick_workflow.py", "scripts/ci/proof_digest.py",
     "scripts/ci/run_selected.py", "scripts/ci/run_miri_shard.py", "scripts/ci/select_checks.py",
     "scripts/ci/windows_picker.py", "scripts/ci/run_windows_selected.sh", "scripts/ci/windows_wire.py",
+    "scripts/verus/inventory.py",
     "scripts/ci/analyze_windows.sh", "scripts/ci/windows_clippy.sh", "scripts/ci/selection_wire.py",
 ]
 ANCESTOR = re.compile(r"[0-9a-f]{40}")

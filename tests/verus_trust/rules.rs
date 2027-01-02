@@ -213,7 +213,7 @@ pub(super) fn proven_problems(
     tokens: &[Token],
     ghost_only: bool,
     listed_vstd: bool,
-    mounts: Option<TestMounts>,
+    mounts: Option<TestMounts<'_>>,
 ) -> Vec<(usize, String)> {
     let unit_test_mount = mounts.and_then(|m| m.unit_test_line);
     let text = |at: usize| tokens.get(at).map_or("", |t| t.text.as_str());
@@ -544,7 +544,9 @@ pub(super) fn proven_problems(
             && before(at, 1) == "["
             && text(at + 1) == "="
             && unit_test_mount.map(|line| line + 1) != Some(token.line)
-            && mounts.and_then(|m| m.proof_path_token) != Some(at)
+            && !mounts.is_some_and(|m| {
+                m.proof_path_token == Some(at) || m.ordinary_proof_paths.contains(&at)
+            })
             && !super::flow_control::allows_leaf_mount(path, tokens, at)
             && !at
                 .checked_sub(9)

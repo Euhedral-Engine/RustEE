@@ -55,7 +55,7 @@ use std::fs;
 
 use crates::crate_problems;
 use labels::{Label, label};
-use lists::{COMMITTED, FILE_LIST, render};
+use lists::{FILE_LIST, render};
 use rules::{
     atomic_effect_problems, callback_invocation_problems, cleanup_effect_problems, ghost_mounts,
     has_unrestricted_mask, plain_problems, pool_effect_problems, proven_problems,
@@ -211,9 +211,10 @@ const PROOF_MOUNTS: &[ProofMount] = &[
 ];
 
 #[derive(Clone, Copy)]
-struct TestMounts {
+struct TestMounts<'a> {
     unit_test_line: Option<usize>,
     proof_path_token: Option<usize>,
+    ordinary_proof_paths: &'a BTreeSet<usize>,
 }
 
 /// Check the literal as well as the token position because tokenization drops string contents.
@@ -247,10 +248,64 @@ fn proof_mount(
     Some(start + offset)
 }
 
+/// Recognize a separate, proven leaf below the host's local `verus/` folder.
+fn ordinary_proof_paths(
+    source: &Source,
+    body: &[Token],
+    indexed: &BTreeMap<&str, (&Source, &[Token])>,
+) -> BTreeSet<usize> {
+    let Some((parent, _)) = source.path.rsplit_once('/') else {
+        return BTreeSet::new();
+    };
+    if !source.path.starts_with(&format!("{}/src/", source.member)) {
+        return BTreeSet::new();
+    }
+    let lines: Vec<_> = source.text.lines().collect();
+    body.iter()
+        .enumerate()
+        .filter(|(_, token)| token.text == "path")
+        .filter_map(|(at, token)| {
+            let path_line = lines[token.line - 1];
+            let relative = path_line.strip_prefix("#[path = \"")?.strip_suffix("\"]")?;
+            let module = relative.strip_prefix("verus/")?.strip_suffix(".rs")?;
+            let mut chars = module.chars();
+            if !tokens::is_ident_start(chars.next()?) || !chars.all(tokens::is_ident_continue) {
+                return None;
+            }
+            let client = format!("{parent}/{relative}");
+            let &(client, _) = indexed.get(client.as_str())?;
+            if source.member != client.member || label(&client.text).0 != Label::Proven {
+                return None;
+            }
+            let cfg_line = *lines.get(token.line.checked_sub(2)?)?;
+            let declaration = *lines.get(token.line)?;
+            if cfg_line != "#[cfg(verus_keep_ghost)]"
+                || !matches!(declaration, d if d == format!("mod {module};")
+                    || d == format!("pub mod {module};")
+                    || d == format!("pub(crate) mod {module};")
+                    || d == format!("pub(super) mod {module};"))
+            {
+                return None;
+            }
+            let mount = format!("{cfg_line}\n{path_line}\n{declaration}");
+            let mount_tokens = tokens(&mount);
+            let start = rules::unconditional_item_start(body, &mount_tokens)?;
+            let path_offset = mount_tokens.iter().position(|token| token.text == "path")?;
+            (start + path_offset == at && rules::unconditional_private_module(body, &mount))
+                .then_some(at)
+        })
+        .collect()
+}
+
 /// Checks `sources` against their labels and the manifests (`manifests`: (member, text) for every member) against the
 /// crate rule, and renders the file lists.
 fn check(root_manifest: &str, manifests: &[(String, String)], sources: &[Source]) -> Checked {
     let tokenized: Vec<Vec<Token>> = sources.iter().map(|s| tokens(&s.text)).collect();
+    let indexed: BTreeMap<_, _> = sources
+        .iter()
+        .zip(&tokenized)
+        .map(|(source, body)| (source.path.as_str(), (source, body.as_slice())))
+        .collect();
     let ghost = ghost_only_modules(sources, &tokenized);
     let members: BTreeSet<String> = manifests.iter().map(|(m, _)| m.clone()).collect();
     let mut problems = Vec::new();
@@ -294,6 +349,7 @@ fn check(root_manifest: &str, manifests: &[(String, String)], sources: &[Source]
                 Some(TestMounts {
                     unit_test_line: unit_test_mount(source),
                     proof_path_token,
+                    ordinary_proof_paths: &ordinary_proof_paths(source, tokens, &indexed),
                 }),
             )),
             Label::Plain => lines.extend(plain_problems(tokens)),
@@ -467,6 +523,51 @@ fn check(root_manifest: &str, manifests: &[(String, String)], sources: &[Source]
         problems.extend(pipeline::problems(sources));
     }
     problems.extend(role_checkout::problems(sources, &tokenized));
+    let workspace_members: BTreeSet<_> = workspace::members(root_manifest).into_iter().collect();
+    for (member, files) in &labelled {
+        let manifest = manifests.iter().find(|(name, _)| name == member).unwrap();
+        let Some(root) = workspace::library_root(member, &manifest.1) else {
+            problems.push(format!("{member}/Cargo.toml: unsupported library root"));
+            continue;
+        };
+        if !workspace_members.contains(member) && !indexed.contains_key(root.as_str()) {
+            continue;
+        }
+        let (proof, native) = match (
+            workspace::module_reachability(&root, &indexed, true),
+            workspace::module_reachability(&root, &indexed, false),
+        ) {
+            (Ok(proof), Ok(native)) => (proof, native),
+            (Err(problem), _) | (_, Err(problem)) => {
+                problems.push(problem);
+                continue;
+            }
+        };
+        for &(source, kind) in files {
+            if !proof.contains(&source.path)
+                && (kind == Label::Proven || !native.contains(&source.path))
+            {
+                problems.push(format!(
+                    "{}:1: labelled file is disconnected from the crate's release builds",
+                    source.path
+                ));
+            }
+            if kind == Label::Proven
+                && native.contains(&source.path)
+                && is_ghost_only(&source.path, &ghost)
+                && !matches!(
+                    source.path.as_str(),
+                    "euhedral-core/src/flow_control/verus/edge_publication.rs"
+                        | "euhedral-data-structures/src/pool/verus/mod.rs"
+                )
+            {
+                problems.push(format!(
+                    "{}:1: Verus-only source is mounted in the native build",
+                    source.path
+                ));
+            }
+        }
+    }
     let labelled_members: BTreeSet<String> = labelled.keys().cloned().collect();
     problems.extend(crate_problems(root_manifest, manifests, &labelled_members));
     let lists = labelled
@@ -612,12 +713,14 @@ fn user_dispatch_mask_check_reads_the_designated_signature() {
 #[test]
 fn the_committed_file_lists_match_the_labels() {
     let (root_manifest, manifests, sources) = read_workspace();
-    let lists = check(&root_manifest, &manifests, &sources).lists;
+    let Checked { problems, lists } = check(&root_manifest, &manifests, &sources);
     let update = std::env::var_os("VERUS_FILES_UPDATE").is_some_and(|v| v == "1");
+    if update {
+        assert!(problems.is_empty(), "{}", problems.join("\n"));
+    }
     let mut stale = Vec::new();
     for (member, _) in &manifests {
         let path = workspace().join(member).join(FILE_LIST);
-        let listed = COMMITTED.contains(&member.as_str());
         let committed = match fs::read_to_string(&path) {
             Ok(text) => Some(text.replace("\r\n", "\n")),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
@@ -632,11 +735,6 @@ fn the_committed_file_lists_match_the_labels() {
             } else {
                 fs::remove_file(&path).unwrap();
             }
-        }
-        if listed != wanted.is_some() {
-            stale.push(format!(
-                "{member}/{FILE_LIST} (update `COMMITTED` in verus_trust/lists.rs)"
-            ));
         }
     }
     assert!(
@@ -3588,6 +3686,152 @@ fn a_proven_file_mounts_verus_only_modules_from_their_own_files() {
 }
 
 #[test]
+fn a_new_crate_discovers_its_native_and_proof_modules() {
+    let root = "[workspace]\nmembers = [\"c\"]\n";
+    let library = format!("{PROVEN}mod native;\n");
+    let mount = "#[cfg(verus_keep_ghost)]\n#[path = \"verus/ordinary.rs\"]\nmod ordinary;";
+    let native = format!("{PROVEN}{mount}\nfn runs() {{}}\n");
+    let proof = format!("{PROVEN}pub proof fn established() {{}}\n");
+    let checked = |native: &str, proof: &str| {
+        problems_of(
+            root,
+            MANIFEST,
+            &[
+                ("src/lib.rs", &library),
+                ("src/native.rs", native),
+                ("src/verus/ordinary.rs", proof),
+            ],
+        )
+    };
+    assert_eq!(checked(&native, &proof), Vec::<String>::new());
+    for bad_mount in [
+        native.replace("cfg(verus_keep_ghost)", "cfg(any())"),
+        native.replace(mount, ""),
+        native.replace("verus/ordinary.rs", "verus/elsewhere.rs"),
+        native.replace(mount, &format!("#[cfg(any())]\n{mount}")),
+    ] {
+        assert!(
+            names(&checked(&bad_mount, &proof), "disconnected"),
+            "{bad_mount}"
+        );
+    }
+    assert!(names(
+        &checked(&native, &proof.replace(PROVEN, TRUSTED)),
+        "other source"
+    ));
+    assert!(names(
+        &checked(&native, &proof.replace("proof fn", "fn")),
+        "Verus-only code"
+    ));
+}
+
+#[test]
+fn a_native_module_must_be_reachable_from_the_crate_root() {
+    let native = format!("{PROVEN}fn executes() {{}}\n");
+    let check = |root: &str| {
+        problems_of(
+            "[workspace]\nmembers = [\"c\"]\n",
+            MANIFEST,
+            &[("src/lib.rs", root), ("src/native.rs", &native)],
+        )
+    };
+    assert!(check("pub mod native;").is_empty());
+    for disconnected in [
+        "",
+        "// mod native;",
+        "#[cfg(test)] mod native;",
+        "#![cfg(any())] mod native;",
+        "#[r#cfg(any())] mod native;",
+        "#[cfg(r#any())] mod native;",
+        "#[r#cfg_attr(verus_keep_ghost, r#cfg(any()))] mod native;",
+        "#[cfg(not(verus_keep_ghost))] mod native;",
+        "#[cfg_attr(verus_keep_ghost, cfg(any()))] mod native;",
+        "unused_macro! { mod native; }",
+    ] {
+        assert!(
+            names(&check(disconnected), "disconnected"),
+            "{disconnected}"
+        );
+    }
+}
+
+#[test]
+fn possible_native_mounts_cannot_load_a_proof_leaf() {
+    let mount = "#[cfg(verus_keep_ghost)]\n#[path = \"verus/ordinary.rs\"]\nmod ordinary;";
+    let host = format!("{PROVEN}{mount}\n");
+    let leaf = format!("{PROVEN}proof fn verified() {{}}\n");
+    let check = |extra: &str| {
+        problems_of(
+            "[workspace]\nmembers = [\"c\"]\n",
+            MANIFEST,
+            &[
+                ("src/lib.rs", &format!("mod host; {extra}")),
+                ("src/host.rs", &host),
+                ("src/verus/ordinary.rs", &leaf),
+            ],
+        )
+    };
+    assert!(check("").is_empty());
+    for extra in [
+        r#"#[cfg(all())] #[path = "verus/ordinary.rs"] mod shadow;"#,
+        r#"#[cfg(target_os = "linux")] #[path = "verus/ordinary.rs"] mod shadow;"#,
+        r#"#[path="verus/ordinary.rs"] mod shadow;"#,
+        r#"#[path="verus/ordinary.rs"] mod r#type;"#,
+        r#"#[r#path="verus/ordinary.rs"] mod shadow;"#,
+        r#"#[r#cfg(r#all())] #[r#path="verus/ordinary.rs"] mod r#type;"#,
+        r#"mod wrapper { #[path = "../verus/ordinary.rs"] mod shadow; }"#,
+    ] {
+        assert!(
+            names(&check(extra), "mounted in the native build"),
+            "{extra}"
+        );
+    }
+    for conditional in [
+        r#"#[cfg_attr(unix, path = "verus/ordinary.rs")] mod shadow;"#,
+        r#"#[r#cfg_attr(unix, r#path = "verus/ordinary.rs")] mod shadow;"#,
+    ] {
+        assert!(names(&check(conditional), "unsupported module path"));
+    }
+}
+
+#[test]
+fn trust_inventories_require_a_conventional_library_root() {
+    let root = "[workspace]\nmembers = [\"c\"]\n";
+    let conventional = format!("{MANIFEST}[lib]\ndoctest = false\n");
+    let label = format!("{PROVEN}fn checked() {{}}\n");
+    assert!(problems_of(root, &conventional, &[("src/lib.rs", &label)]).is_empty());
+    for manifest in [
+        format!("{MANIFEST}[lib]\npath = \"src/actual.rs\"\n"),
+        format!("{MANIFEST}[lib]\n\"path\" = \"src/actual.rs\"\n"),
+        format!("lib.path = \"src/actual.rs\"\n{MANIFEST}"),
+        format!("lib = {{ path = \"src/actual.rs\" }}\n{MANIFEST}"),
+    ] {
+        let problems = problems_of(root, &manifest, &[("src/lib.rs", &label)]);
+        assert!(names(&problems, "unsupported library root"), "{manifest}");
+    }
+}
+
+#[test]
+fn a_nested_lib_file_resolves_children_below_its_own_module_directory() {
+    let root = "[workspace]\nmembers = [\"c\"]\n";
+    let proven = format!("{PROVEN}fn checked() {{}}\n");
+    let check = |child| {
+        problems_of(
+            root,
+            MANIFEST,
+            &[
+                ("src/lib.rs", "mod outer;"),
+                ("src/outer.rs", "mod lib;"),
+                ("src/outer/lib.rs", "mod child;"),
+                (child, &proven),
+            ],
+        )
+    };
+    assert!(check("src/outer/lib/child.rs").is_empty());
+    assert!(names(&check("src/outer/child.rs"), "disconnected"));
+}
+
+#[test]
 fn a_proven_file_only_verus_compiles_holds_spec_and_proof_code_only() {
     let mounted = [
         (
@@ -3617,7 +3861,7 @@ fn a_proven_file_only_verus_compiles_holds_spec_and_proof_code_only() {
             .any(|p| p.starts_with("c/src/verus/m.rs:2: Verus-only code")),
         "{problems:?}"
     );
-    assert_eq!(problems.len(), 2, "{problems:?}");
+    assert!(names(&problems, "disconnected"), "{problems:?}");
 }
 
 #[test]

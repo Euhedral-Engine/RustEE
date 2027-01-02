@@ -4,6 +4,7 @@
 import argparse
 import json
 import os
+from pathlib import Path
 import subprocess
 import sys
 
@@ -12,6 +13,7 @@ from pick import (
     add_arguments, check_execution, clean_merge, device_runtime_matches, evidence, execution,
     group_step, match_history, merged_checks, run_git, run_jobs, target_evidence, valid_digests, windows_group,
 )
+from pick_workflow import discover, verus_groups
 from selection_wire import decode as decode_selection
 from windows_wire import unpack as unpack_windows
 
@@ -205,6 +207,10 @@ def main():
         parser.error("Attestation API must match the current workflow repository")
     try:
         api = Gitea(args.api_url, args.repository, token)
+        expected = verus_groups(f"verus/{proof.package}" for proof in discover(Path.cwd()).values())
+        actual = {name: group for name, group in args.groups.items() if name.startswith("verus/")}
+        if any(expected.get(name) != group for name, group in actual.items()):
+            raise ValueError("Attestation proof groups disagree with workspace discovery")
         jobs = run_jobs(api, args.run_id, args.sha)
         for name, state, description in prepare_records(api, args, jobs, os.environ):
             api.request(f"/statuses/{args.sha}", {

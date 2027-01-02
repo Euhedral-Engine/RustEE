@@ -2,10 +2,6 @@
 # Stage one Bazel package without the generated Cargo BUILD package boundaries.
 set -euo pipefail
 layer=$1
-case $layer in
-    weak|structures|core) ;;
-    *) echo "Unknown proof layer: $layer" >&2; exit 1 ;;
-esac
 memory_mib=22937
 if [[ -v VERUS_MEMORY_GIB ]]; then
     if [[ ! $VERUS_MEMORY_GIB =~ ^[1-9][0-9]{0,5}$ ]]; then
@@ -15,11 +11,11 @@ if [[ -v VERUS_MEMORY_GIB ]]; then
     # The Bazel actions share the runner's lease with the server JVM.
     memory_mib=$((VERUS_MEMORY_GIB * 1024 * 70 / 100))
 fi
+/usr/bin/python3 -I scripts/verus/inventory.py --layer "$layer"
 work=$RUNNER_TEMP/verus-out
 mkdir "$work"
 cp .bazelversion "$work"
 touch "$work/MODULE.bazel"
-cp scripts/verus/proofs.bazel.in "$work/BUILD.bazel"
 cp scripts/verus/verify.sh "$work"
 cp -r "$RUNNER_TEMP/verus/verus-x86-linux" "$work/verus"
 # The runner's shell proxies depend on job variables and can drop Verus driver flags.

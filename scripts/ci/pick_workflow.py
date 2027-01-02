@@ -12,6 +12,11 @@ from tempfile import TemporaryDirectory
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from selection_wire import MAX_SELECTION_BYTES, TRUSTED_PICK_PATHS, encode as encode_selection
 
+# The PR picker receives its inventory module from the trusted revision.
+if Path(__file__).resolve().parent.name == "ci":
+    sys.path.append(str(Path(__file__).resolve().parents[1] / "verus"))
+from inventory import discover, matrix as proof_matrix
+
 
 GROUPS = {
     "linux-tests": ("Linux Bazel checks", "Run Bazel tests"),
@@ -24,11 +29,6 @@ GROUPS = {
 }
 DIGEST = re.compile(r"[0-9a-f]{16}")
 MAX_OUTPUT_BYTES = MAX_SELECTION_BYTES
-VERUS_ROWS = (
-    ("weak", "euhedral-weak-memory"),
-    ("structures", "euhedral-data-structures"),
-    ("core", "euhedral-core"),
-)
 RELEASE_KEYS = {
     "release-core/euhedral-core:unit_test",
     "release-graph/euhedral-graph:unit_test",
@@ -144,21 +144,14 @@ def verus_groups(catalog):
     verify = "Verify release proofs"
     audit = "Audit release VIR"
     groups = {}
-    for _, crate in VERUS_ROWS:
-        key = f"verus/{crate}"
-        if key not in catalog:
-            continue
+    for key in sorted(name for name in catalog if name.startswith("verus/")):
+        crate = key.removeprefix("verus/")
         groups[key] = {"job": f"verus ({crate})", "step": verify, "required_steps": [verify, audit]}
     return groups
 
 
 def remaining_verus_rows(matrix, carried):
     rows = matrix["include"]
-    roots = {(row["root"], row["crate"]) for row in rows}
-    if len(rows) != len(VERUS_ROWS) or roots != set(VERUS_ROWS):
-        raise ValueError("Invalid Verus proof roots")
-    if any(type(row.get("memory_gib")) is not int or not 1 <= row["memory_gib"] <= 999999 for row in rows):
-        raise ValueError("Invalid Verus memory request")
     return [row for row in rows if f'verus/{row["crate"]}' not in carried]
 
 
@@ -188,6 +181,10 @@ def choose(env):
     if inputs is None:
         return {}
     base_sha, catalog, digests = inputs
+    verus_matrix = proof_matrix(discover(Path.cwd()))
+    expected_proofs = {f'verus/{row["crate"]}' for row in verus_matrix["include"]}
+    if expected_proofs != set(verus_groups(catalog)) or json.loads(env.get("VERUS_MATRIX", "")) != verus_matrix:
+        raise ValueError("Verus matrix and digest catalog disagree with workspace discovery")
     groups = {
         key: dict(zip(("job", "step"), GROUPS[key.split("/", 1)[0]]))
         for key in sorted(catalog) if key.split("/", 1)[0] in GROUPS
@@ -223,7 +220,6 @@ def choose(env):
 
         shards = load_shards(Path("scripts/ci/miri-shards.json").read_text(encoding="utf-8"))
         matrix = json.loads(env["MIRI_MATRIX"]) if env.get("MIRI_MATRIX") else None
-        verus_matrix = json.loads(env["VERUS_MATRIX"]) if env.get("VERUS_MATRIX") else None
         schedule = remaining_work(selection, matrix, lambda row: test_arguments(row, shards), verus_matrix)
     device_keys = {key for key in groups if key.startswith("device/")}
     carried = selection["carried"].keys() | selection["merged"].keys()

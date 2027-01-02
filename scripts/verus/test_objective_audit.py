@@ -11,6 +11,39 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import objective_audit  # noqa: E402
 
 
+NAMES = objective_audit.crate_names(objective_audit.ROOT)
+
+
+class WorkspaceDiscovery(unittest.TestCase):
+    def test_new_workspace_member_is_audited_under_its_manifest_path(self):
+        root = pathlib.Path(self.enterContext(tempfile.TemporaryDirectory()))
+        (root / "Cargo.toml").write_text('[workspace]\nmembers = ["proof-example"]\n')
+        member = root / "proof-example"
+        (member / "src").mkdir(parents=True)
+        (member / "Cargo.toml").write_text('[package]\nname = "named-example"\n')
+        source = member / "src/lib.rs"
+        source.write_text("tracked struct Permission {}\nunsafe impl Objective for Permission {}\n")
+        orphan = root / "euhedral-orphan"
+        orphan.mkdir()
+        (orphan / "lib.rs").write_text(source.read_text())
+        vstd = root / "vstd"
+        vstd.mkdir()
+        with patch.object(objective_audit, "ROOT", root), patch.object(
+            objective_audit, "vstd_dir", return_value=vstd,
+        ):
+            self.assertEqual(objective_audit.scan(), {("proof-example/src/lib.rs", "Permission")})
+            self.assertEqual(objective_audit.hand_impls(), ["proof-example/src/lib.rs:2"])
+            names = objective_audit.crate_names(root)
+            listed = {("proof-example/src/lib.rs", "Permission"): "negative"}
+            self.assertEqual(list(objective_audit.exclusion_problems(
+                listed, {"named_example::Permission"}, set(), names,
+            )), [])
+            (orphan / "Cargo.toml").write_text('[package]\nname = "named_example"\n')
+            (root / "Cargo.toml").write_text('[workspace]\nmembers = ["proof-example", "euhedral-orphan"]\n')
+            with self.assertRaisesRegex(ValueError, "ambiguous Objective crate identity"):
+                objective_audit.crate_names(root)
+
+
 class ExclusionClassifications(unittest.TestCase):
     def test_distinct_permissions_require_their_own_negative_impl(self):
         raw = ("vstd/raw_ptr.rs", "PointsTo")
@@ -20,7 +53,7 @@ class ExclusionClassifications(unittest.TestCase):
         )
         listed = {raw: "negative", cell: "negative"}
         self.assertEqual(
-            list(objective_audit.exclusion_problems(listed, direct, set())),
+            list(objective_audit.exclusion_problems(listed, direct, set(), NAMES)),
             ["vstd::cell::pcell::PointsTo is listed `negative` but has no negative impl"],
         )
 
@@ -33,14 +66,14 @@ class ExclusionClassifications(unittest.TestCase):
         check = "let _ = <vstd::simple_pptr::PointsTo<()> as AmbiguousIfObjective<_>>::check;"
         inherited = objective_audit.inherited_exclusions(check)
         listed = {raw: "negative", wrapper: "contains-negative"}
-        self.assertEqual(list(objective_audit.exclusion_problems(listed, direct, inherited)), [])
+        self.assertEqual(list(objective_audit.exclusion_problems(listed, direct, inherited, NAMES)), [])
         self.assertEqual(
-            list(objective_audit.exclusion_problems(listed, direct, set())),
+            list(objective_audit.exclusion_problems(listed, direct, set(), NAMES)),
             ["vstd::simple_pptr::PointsTo is listed `contains-negative` but has no inherited type check"],
         )
         direct_only = {raw: "negative", wrapper: "negative"}
         self.assertEqual(
-            list(objective_audit.exclusion_problems(direct_only, direct, inherited)),
+            list(objective_audit.exclusion_problems(direct_only, direct, inherited, NAMES)),
             [
                 "vstd::simple_pptr::PointsTo is listed `negative` but has no negative impl",
                 "vstd::simple_pptr::PointsTo is missing a `contains-negative` entry for its inherited type check",
@@ -73,9 +106,9 @@ const _: fn() = || {
                 file = objective_audit.ROOT / location[0]
                 file.parent.mkdir(parents=True, exist_ok=True)
                 file.write_text(source)
-            inherited = objective_audit.local_inherited_exclusions({self.claim, self.other})
+            inherited = objective_audit.local_inherited_exclusions({self.claim, self.other}, NAMES)
         return not list(
-            objective_audit.exclusion_problems({self.claim: "contains-negative"}, set(), inherited)
+            objective_audit.exclusion_problems({self.claim: "contains-negative"}, set(), inherited, NAMES)
         )
 
     def test_accepts_the_active_ambiguity_check_in_the_claim_source(self):
@@ -94,8 +127,8 @@ const _: fn() = || {
 
             def review(proof, kind):
                 source.write_text(self.declaration.replace("Claim", "BoxOwner") + proof)
-                inherited = objective_audit.local_inherited_exclusions({claim})
-                return list(objective_audit.exclusion_problems({claim: kind}, set(), inherited))
+                inherited = objective_audit.local_inherited_exclusions({claim}, NAMES)
+                return list(objective_audit.exclusion_problems({claim: kind}, set(), inherited, NAMES))
 
             self.assertEqual(review(probe, "contains-negative"), [])
             self.assertTrue(review(probe, "objective"))
@@ -118,12 +151,12 @@ const _: fn() = || {
                 source.write_text(self.declaration)
                 pinned = objective_audit.ROOT / location
                 pinned.parent.mkdir(parents=True, exist_ok=True)
-                name = objective_audit.qualified_name(key)
+                name = objective_audit.qualified_name(key, NAMES)
                 rust_name = name.replace("euhedral_data_structures", "crate")
                 check = self.check.replace("crate::queue::Claim<u64, Slot<u64>>", f"{rust_name}<u64>")
                 check = check.replace("let _ = <", "let _ =\n        <")
                 pinned.write_text("fn containing_item() {\n}\n" + check)
-                self.assertEqual(objective_audit.local_inherited_exclusions({key}), {name})
+                self.assertEqual(objective_audit.local_inherited_exclusions({key}, NAMES), {name})
 
                 for mutation in [
                     check.replace("verus_keep_ghost", "any()"),
@@ -133,10 +166,10 @@ const _: fn() = || {
                     check.replace("<u64>", "<ViewSeen>"),
                 ]:
                     pinned.write_text("fn containing_item() {\n}\n" + mutation)
-                    self.assertEqual(objective_audit.local_inherited_exclusions({key}), set())
+                    self.assertEqual(objective_audit.local_inherited_exclusions({key}, NAMES), set())
                 pinned.write_text("fn containing_item() {\n}\n" + check)
                 pinned.rename(pinned.with_name("unrelated.rs"))
-                self.assertEqual(objective_audit.local_inherited_exclusions({key}), set())
+                self.assertEqual(objective_audit.local_inherited_exclusions({key}, NAMES), set())
 
     def test_core_storage_evidence_requires_the_exact_active_mount_and_types(self):
         with tempfile.TemporaryDirectory() as directory, patch.object(
@@ -198,24 +231,24 @@ const _: fn() = || {
                 declared = root / file
                 declared.parent.mkdir(parents=True, exist_ok=True)
                 declared.touch()
-            self.assertEqual(objective_audit.local_inherited_exclusions(found), set(expected))
+            self.assertEqual(objective_audit.local_inherited_exclusions(found, NAMES), set(expected))
 
             check.write_text(candidate.replace("verus_keep_ghost", "any()"))
-            self.assertEqual(objective_audit.local_inherited_exclusions(found), set())
+            self.assertEqual(objective_audit.local_inherited_exclusions(found, NAMES), set())
             check.write_text('const FAKE: &str = r#"' + candidate + '"#;')
-            self.assertEqual(objective_audit.local_inherited_exclusions(found), set())
+            self.assertEqual(objective_audit.local_inherited_exclusions(found, NAMES), set())
             check.write_text(candidate.replace("InitialQueueWords", "AnotherType"))
-            self.assertEqual(objective_audit.local_inherited_exclusions(found), set())
+            self.assertEqual(objective_audit.local_inherited_exclusions(found, NAMES), set())
             check.write_text(candidate.replace("BoundedActors<u64,", "BoundedActors<u128,"))
-            self.assertEqual(objective_audit.local_inherited_exclusions(found), set())
+            self.assertEqual(objective_audit.local_inherited_exclusions(found, NAMES), set())
             check.write_text(candidate.replace("GrowingStart<u64,", "GrowingStart<u128,"))
-            self.assertEqual(objective_audit.local_inherited_exclusions(found), set())
+            self.assertEqual(objective_audit.local_inherited_exclusions(found, NAMES), set())
 
             check.write_text(candidate.replace("SlotRight<u64,", "SlotRight<u128,"))
-            self.assertEqual(objective_audit.local_inherited_exclusions(found), set())
+            self.assertEqual(objective_audit.local_inherited_exclusions(found, NAMES), set())
 
             check.write_text(candidate.replace("ChunkGenerations<u64,", "ChunkGenerations<u128,"))
-            self.assertEqual(objective_audit.local_inherited_exclusions(found), set())
+            self.assertEqual(objective_audit.local_inherited_exclusions(found, NAMES), set())
 
     def test_rejects_disabled_ambiguity_checks(self):
         checks = {

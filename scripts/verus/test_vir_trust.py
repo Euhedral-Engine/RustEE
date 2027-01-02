@@ -9,6 +9,7 @@ import pathlib
 import sys
 import tempfile
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
@@ -422,10 +423,15 @@ methods!(C, take);"""
 class RootAudit(unittest.TestCase):
     def setUp(self):
         self.directory = pathlib.Path(self.enterContext(tempfile.TemporaryDirectory()))
-        self.crates = set(vir_trust.ROOTS.values())
+        self.inventory = {
+            layer: SimpleNamespace(crate=crate, package=crate.replace("_", "-"), verify_vstd=layer == "weak")
+            for layer, crate in {"weak": "euhedral_weak_memory", "structures": "euhedral_data_structures",
+                                 "core": "euhedral_core"}.items()
+        }
+        self.crates = {entry.crate for entry in self.inventory.values()}
         self.files = {name: [vir_trust.ProvenFile(f"{name}/src/m.rs", f"{name}::m", "fn f() {}")]
                       for name in self.crates}
-        self.enterContext(patch.object(vir_trust, "verified_members", return_value=self.crates))
+        self.enterContext(patch.object(vir_trust, "discover", return_value=self.inventory))
         self.enterContext(patch.object(vir_trust, "proof_lists", side_effect=lambda root: [
             (crate, crate, ["proven.rs"]) for crate in sorted(self.crates)
         ]))
@@ -474,6 +480,34 @@ class RootAudit(unittest.TestCase):
         self.assertNotEqual(self.audit(), 0)
 
 
+class WorkspaceDiscovery(unittest.TestCase):
+    def test_new_verified_workspace_member_supplies_its_own_log(self):
+        directory = pathlib.Path(self.enterContext(tempfile.TemporaryDirectory()))
+        root = directory / "workspace"
+        package = root / "verification-example"
+        src = package / "src"
+        src.mkdir(parents=True)
+        (root / "Cargo.toml").write_text('[workspace]\nmembers = ["verification-example"]\n')
+        (package / "Cargo.toml").write_text(
+            '[package]\nname = "verification-example"\n[package.metadata.verus]\nverify = true\n'
+        )
+        (package / "verus-files.toml").write_text('proven = ["src/lib.rs"]\n')
+        (src / "lib.rs").write_text("fn f() {}")
+        audit = directory / "new-audit"
+        crate = "verification_example"
+        (audit / crate).mkdir(parents=True)
+        (audit / "verify.log").write_text(
+            "Checking verification-example v0.1.0\nverification results:: 1 verified, 0 errors\n"
+        )
+        (audit / crate / "crate.vir").write_text(
+            function(f"{crate}::f", crate, span="1:1: 1:10 (#0)").replace(
+                "c/src/m.rs", "verification-example/src/lib.rs"
+            )
+        )
+        with patch.object(vir_trust, "ROOT", root):
+            self.assertEqual(vir_trust.main([str(audit), "verification-example"]), 0)
+
+
 class ProductionCore(unittest.TestCase):
     def setUp(self):
         self.root = pathlib.Path(self.enterContext(tempfile.TemporaryDirectory()))
@@ -484,7 +518,10 @@ class ProductionCore(unittest.TestCase):
         (self.core / "verus-files.toml").write_text('proven = ["src/ingest/slot.rs"]')
         (self.core / "Cargo.toml").write_text('[package]\nname = "euhedral-core"\n[package.metadata.verus]\nverify = true')
         self.mounted = "euhedral-core/src/verus/../ingest/slot.rs"
-        (self.core / "src/lib.rs").write_text('#[cfg(verus_keep_ghost)] mod verus;')
+        self.native = ('#[cfg(not(verus_keep_ghost))] #[path = "ingest/slot.rs"] mod native_slot;'
+                       '#[cfg(not(verus_keep_ghost))] #[path = "frames/base/batch.rs"] mod batch;'
+                       '#[cfg(not(verus_keep_ghost))] #[path = "generics/base/execution.rs"] mod execution;')
+        (self.core / "src/lib.rs").write_text(self.native + '#[cfg(verus_keep_ghost)] mod verus;')
         self.lib = self.core / "src/verus/mod.rs"
         self.lib.parent.mkdir()
         self.lib.write_text('#[path = "../ingest/slot.rs"] mod slot;')
@@ -492,22 +529,29 @@ class ProductionCore(unittest.TestCase):
 
         self.mounts = {}
         self.declarations = {}
-        paths = {name: path for path, name in vir_trust.CORE_MODULES.items()}
-        paths["math"] = "src/utils/math.rs"
-        (self.core / paths["math"]).parent.mkdir(parents=True, exist_ok=True)
-        (self.core / paths["math"]).write_text("")
-        self.lib.write_text(self.lib.read_text() + '#[path = "../utils/math.rs"] mod math;')
-        for relative, module in vir_trust.CORE_MODULES.items():
-            direct = relative in vir_trust.FLOW_MODULES
+        mounts = {
+            "src/frames/base/batch.rs": "verus::frame_batch",
+            "src/generics/base/execution.rs": "verus::generic_execution",
+            "src/flow_control/mod.rs": "flow_control",
+        }
+        (self.core / vir_trust.MOUNT_LIST).write_text(
+            'required = ["src/flow_control/mod.rs"]\nspec_only = []\n'
+            '[mounts]\n"src/ingest/slot.rs" = ["native_slot", "verus::slot"]\n'
+            '"src/frames/base/batch.rs" = ["batch", "verus::frame_batch"]\n'
+            '"src/generics/base/execution.rs" = ["execution", "verus::generic_execution"]\n'
+        )
+        paths = {name: path for path, name in mounts.items()}
+        paths["verus"] = "src/verus/mod.rs"
+        for relative, module in mounts.items():
             source = self.core / relative
             source.parent.mkdir(parents=True, exist_ok=True)
             source.write_text("fn f() {}")
             parent, _, name = module.rpartition("::")
-            host = self.core / paths[parent] if parent else self.core / "src/lib.rs" if direct else self.lib
+            host = self.core / paths[parent] if parent else self.core / "src/lib.rs"
             mount = pathlib.Path(os.path.relpath(source, host.parent)).as_posix()
             declaration = f'#[path = "{mount}"] mod {name};'
             self.declarations[relative] = host, declaration
-            alias = module if direct else f"verus::{module}"
+            alias = module
             self.mounts[relative] = relative, alias.replace("::", "::t%")
         self.root_declarations = ""
         for host, declaration in self.declarations.values():
@@ -544,22 +588,25 @@ class ProductionCore(unittest.TestCase):
                 original = host.read_text()
                 for replacement in ("", declaration.replace("mod ", "mod redirected_")):
                     host.write_text(original.replace(declaration, replacement))
-                    with self.assertRaises(ValueError):
+                    if path == "src/flow_control/mod.rs" and replacement:
                         vir_trust.read_proven(self.root)
+                    else:
+                        with self.assertRaises(ValueError):
+                            vir_trust.read_proven(self.root)
                 host.write_text(original)
                 manifest = self.core / "verus-files.toml"
                 listed = manifest.read_text()
                 remaining = [other for other in self.mounts if other != path]
                 manifest.write_text("proven = " + repr(["src/ingest/slot.rs", *remaining]))
-                with self.assertRaisesRegex(ValueError, "missing core proof sources"):
+                with self.assertRaisesRegex(ValueError, "missing pinned proof sources"):
                     vir_trust.read_proven(self.root)
                 manifest.write_text(listed)
         self.list_sources()
-        with self.assertRaisesRegex(ValueError, "no proven production ingest sources"):
+        with self.assertRaisesRegex(ValueError, "missing pinned proof sources"):
             vir_trust.read_proven(self.root)
 
     def test_frame_and_ingest_coverage_cannot_replace_generics(self):
-        listed = ["src/ingest/slot.rs", *vir_trust.FRAME_MODULES, *vir_trust.FRAME_CLIENTS]
+        listed = ["src/ingest/slot.rs", vir_trust.FRAME_BATCH]
         (self.core / "verus-files.toml").write_text("proven = " + repr(listed))
         with self.assertRaisesRegex(ValueError, "src/generics/base/execution.rs"):
             vir_trust.read_proven(self.root)
@@ -618,8 +665,108 @@ class ProductionCore(unittest.TestCase):
             vir_trust.read_proven(self.root)
 
     def test_the_proof_build_must_mount_the_ingest_operations(self):
-        (self.core / "src/lib.rs").write_text('#[cfg(not(verus_keep_ghost))] mod verus;')
+        (self.core / "src/lib.rs").write_text(self.native)
         with self.assertRaisesRegex(ValueError, "no module in the proof build"):
+            vir_trust.read_proven(self.root)
+
+    def test_baseline_ghost_client_requires_its_own_body(self):
+        relative = "src/verus/header.rs"
+        path = self.core / relative
+        path.write_text("// verus: proven\n")
+        self.lib.write_text(self.lib.read_text() + "mod header;")
+        manifest = self.core / vir_trust.MOUNT_LIST
+        manifest.write_text(manifest.read_text().replace(
+            'required = ["src/flow_control/mod.rs"]',
+            f'required = ["src/flow_control/mod.rs", "{relative}"]',
+        ))
+        self.list_sources("src/ingest/slot.rs", relative)
+        files, sourced = vir_trust.read_proven(self.root)
+        crate = "euhedral_core"
+        module = crate + "::t%verus::t%slot"
+        log = function(module + "::f", module, span="1:1: 1:10 (#0)").replace("c/src/m.rs", self.mounted)
+        problems = vir_trust.check({crate: log + "".join(self.core_records())}, files, {crate}, sourced)
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn(f"{relative}: no Exec or Proof function body", problems[0])
+        path.write_text("// verus: trusted\n")
+        self.list_sources("src/ingest/slot.rs")
+        with self.assertRaisesRegex(ValueError, "missing pinned proof sources.*header.rs"):
+            vir_trust.read_proven(self.root)
+
+    def test_raw_attributes_select_the_same_module_in_each_build(self):
+        texts = {
+            "src/lib.rs": (
+                '#[r#cfg(r#not(r#verus_keep_ghost))] #[r#path = "native.rs"] mod shared;'
+                '#[r#cfg(r#verus_keep_ghost)] #[r#path = "checked.rs"] mod shared;'
+                '#[r#cfg(r#any())] mod disabled;'
+            ),
+            "src/native.rs": "",
+            "src/checked.rs": "",
+            "src/disabled.rs": "",
+        }
+        self.assertEqual(
+            vir_trust.modules_of("c", texts), {"src/lib.rs": "c", "src/checked.rs": "c::shared"},
+        )
+        self.assertEqual(
+            vir_trust.modules_of("c", texts, ghost=False), {"src/lib.rs": "c", "src/native.rs": "c::shared"},
+        )
+
+    def test_new_proof_module_is_discovered_without_an_alias(self):
+        module = "src/verus/ordinary.rs"
+        (self.core / module).write_text("// verus: proven\nproof fn verify() {}")
+        self.lib.write_text(self.lib.read_text() + "mod ordinary;")
+        self.list_sources("src/ingest/slot.rs", module)
+        files, _ = vir_trust.read_proven(self.root)
+        discovered = {file.path: file.module for file in files["euhedral_core"]}
+        self.assertEqual(discovered[f"euhedral-core/{module}"], "euhedral_core::verus::ordinary")
+
+    def test_a_new_labeled_proof_cannot_be_omitted_from_the_inventory(self):
+        (self.lib.parent / "ordinary.rs").write_text("// verus: proven\nproof fn verify() {}")
+        self.lib.write_text(self.lib.read_text() + "mod ordinary;")
+        with self.assertRaisesRegex(ValueError, "proven source missing from verus-files.toml"):
+            vir_trust.read_proven(self.root)
+
+    def test_a_proven_file_cannot_replace_another_native_module_owner(self):
+        source = "src/verified.rs"
+        (self.core / source).write_text("proof fn checked() {}")
+        (self.core / "src/shadow.rs").write_text("fn runtime() {}")
+        lib = self.core / "src/lib.rs"
+        original = lib.read_text()
+        self.list_sources("src/ingest/slot.rs", source)
+        for declaration in ('#[path = "shadow.rs"] mod runtime;', 'mod runtime { fn native() {} }'):
+            with self.subTest(declaration=declaration):
+                lib.write_text(original + "#[cfg(not(verus_keep_ghost))]" + declaration
+                               + '#[cfg(verus_keep_ghost)] #[path = "verified.rs"] mod runtime;')
+                with self.assertRaisesRegex(ValueError, "proof module euhedral_core::runtime replaces native owner"):
+                    vir_trust.read_proven(self.root)
+
+    def test_an_unresolved_native_declaration_cannot_hide_a_competing_owner(self):
+        source = "src/verus/checked.rs"
+        (self.core / source).write_text("proof fn checked() {}")
+        (self.core / "native.rs").write_text("fn runtime() {}")
+        lib = self.core / "src/lib.rs"
+        lib.write_text(lib.read_text() +
+                       '#[cfg(not(verus_keep_ghost))] #[path = "../native.rs"] mod runtime;'
+                       '#[cfg(verus_keep_ghost)] #[path = "verus/checked.rs"] mod runtime;')
+        self.list_sources("src/ingest/slot.rs", source)
+        with self.assertRaisesRegex(ValueError, "unresolved active native module euhedral_core::runtime"):
+            vir_trust.read_proven(self.root)
+
+    def test_an_executable_production_proof_requires_a_native_source(self):
+        source = "src/verus/ordinary.rs"
+        (self.core / source).write_text("fn runtime() {}")
+        self.lib.write_text(self.lib.read_text() + "mod ordinary;")
+        self.list_sources("src/ingest/slot.rs", source)
+        with self.assertRaisesRegex(ValueError, "executable proof source has no native module"):
+            vir_trust.read_proven(self.root)
+
+    def test_a_native_module_must_keep_its_identity_in_verification(self):
+        source = "src/new_runtime.rs"
+        (self.core / source).write_text("fn f() {}")
+        lib = self.core / "src/lib.rs"
+        lib.write_text(lib.read_text() + '#[cfg(not(verus_keep_ghost))] mod new_runtime;'
+                       '#[cfg(verus_keep_ghost)] #[path = "new_runtime.rs"] mod other;')
+        self.list_sources("src/ingest/slot.rs", source)
+        with self.assertRaisesRegex(ValueError, "expected production module euhedral_core::new_runtime"):
             vir_trust.read_proven(self.root)
 
     def test_a_mounted_admission_client_must_supply_its_own_verified_body(self):
@@ -633,7 +780,7 @@ class ProductionCore(unittest.TestCase):
         path.parent.mkdir(parents=True)
         path.write_text("proof fn client() {}")
         self.list_sources("src/ingest/slot.rs", client)
-        self.source.write_text(f'fn f() {{}} #[path = "../../{client}"] mod admission;')
+        self.source.write_text(f'fn f() {{}} #[cfg(verus_keep_ghost)] #[path = "../../{client}"] mod admission;')
         files, sourced = vir_trust.read_proven(self.root)
         crate = "euhedral_core"
         module = crate + "::t%verus::t%slot"
@@ -849,7 +996,7 @@ class MountedProofClients(unittest.TestCase):
         for declaration, problem in (
             ("", "no module"),
             (self.MOUNT.replace("verus_keep_ghost", "test"), "no module"),
-            (self.MOUNT.replace(self.CLIENT, "tests/unit/queues/other.rs"), "no module"),
+            (self.MOUNT.replace(self.CLIENT, "tests/unit/queues/other.rs"), "unresolved active proof module"),
             (self.MOUNT + self.MOUNT.replace("mod actual_arc_role_control", "mod again"), "ambiguous module"),
         ):
             with self.subTest(declaration=declaration):
@@ -1667,7 +1814,9 @@ class VirTrust(unittest.TestCase):
         shared = root_function("a", "Exec", BODY) + root_function("b", "Proof", BODY)
         self.assertEqual(
             vir_trust.check({"a": shared, "b": shared}, ROOT_FILES, ROOT_FILES),
-            ["b: VIR log has the same contents as a"],
+            ["a: foreign verified body in VIR: b::t%m::f",
+             "b: VIR log has the same contents as a",
+             "b: foreign verified body in VIR: a::t%m::f"],
         )
 
     def test_swapped_root_logs_do_not_prove_either_crate(self):
@@ -1690,7 +1839,7 @@ class VirTrust(unittest.TestCase):
                 self.assertIn("a: no Exec or Proof function body from a proven file in its VIR log", problems)
 
     def test_the_workspace_s_verified_crates_are_found_from_their_manifests(self):
-        found = vir_trust.verified_members(vir_trust.ROOT)
+        found = {entry.crate for entry in vir_trust.discover(vir_trust.ROOT).values()}
         self.assertTrue({"euhedral_weak_memory", "euhedral_data_structures"} <= found, found)
         self.assertIn("euhedral_core", found)
 

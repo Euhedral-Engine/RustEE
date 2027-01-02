@@ -1,8 +1,11 @@
 //! The workspace reader: every source file of every member and the root's tests (each member's `probes` folder
 //! excepted), and the Cargo manifests' tables. It fails closed: a directory it cannot read is an error.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+
+use super::Token;
 
 /// One source file: its path from the workspace root, the member it belongs to and its text.
 pub(super) struct Source {
@@ -142,4 +145,202 @@ pub(super) fn package_name(text: &str) -> Option<String> {
         .1
         .iter()
         .find_map(|l| value_of(l, "name"))
+}
+
+/// The trust inventory uses Cargo's conventional library root.
+pub(super) fn library_root(member: &str, manifest: &str) -> Option<String> {
+    for (table, lines) in toml_tables(manifest) {
+        if table.starts_with("lib.") || table.contains('\\') {
+            return None;
+        }
+        if table == "lib"
+            && lines.iter().any(|line| {
+                let key = line.split_once('=').map_or("", |(key, _)| key);
+                !matches!(
+                    key.trim().trim_matches(['"', '\'']),
+                    "name"
+                        | "crate-type"
+                        | "test"
+                        | "doctest"
+                        | "bench"
+                        | "doc"
+                        | "proc-macro"
+                        | "harness"
+                        | "edition"
+                        | "required-features"
+                )
+            })
+        {
+            return None;
+        }
+        if table.is_empty()
+            && lines.iter().any(|line| {
+                line.split_once('=')
+                    .is_some_and(|(key, _)| key.trim() != "cargo-features")
+            })
+        {
+            return None;
+        }
+    }
+    Some(format!("{member}/src/lib.rs"))
+}
+
+/// Possible native reachability and guaranteed release Verus reachability.
+pub(super) fn module_reachability(
+    root: &str,
+    sources: &BTreeMap<&str, (&Source, &[Token])>,
+    proof: bool,
+) -> Result<BTreeSet<String>, String> {
+    let mut inspected = BTreeSet::new();
+    let mut visited = BTreeSet::new();
+    let mut pending = vec![(root.to_owned(), true)];
+    while let Some((path, redirected_mount)) = pending.pop() {
+        let Some(&(source, _)) = sources.get(path.as_str()) else {
+            continue;
+        };
+        if !inspected.insert((path.clone(), redirected_mount)) {
+            continue;
+        }
+        let (parent, file) = path.rsplit_once('/').unwrap();
+        let dir = if redirected_mount || file == "mod.rs" {
+            parent
+        } else {
+            path.strip_suffix(".rs").unwrap()
+        };
+        let body = super::tokens::scan(&source.text, true);
+        if scan_modules(&body, parent, dir, proof, sources, &mut pending)
+            .map_err(|reason| format!("{path}:1: {reason}"))?
+        {
+            visited.insert(path);
+        }
+    }
+    Ok(visited)
+}
+
+fn scan_modules(
+    body: &[Token],
+    parent: &str,
+    dir: &str,
+    proof: bool,
+    sources: &BTreeMap<&str, (&Source, &[Token])>,
+    pending: &mut Vec<(String, bool)>,
+) -> Result<bool, &'static str> {
+    use super::rules::close_of;
+
+    let text = |at: usize| body.get(at).map_or("", normalized_identifier);
+    let mut enabled = true;
+    let mut redirected = None;
+    let mut ambiguous = false;
+    let mut at = 0;
+    while at < body.len() {
+        let inner = text(at + 1) == "!";
+        let open = at + 1 + usize::from(inner);
+        if text(at) == "#" && text(open) == "[" {
+            let end = close_of(body, open);
+            let attribute = &body[open + 1..end];
+            match text(open + 1) {
+                "cfg" => {
+                    let condition: Vec<_> = attribute.iter().map(normalized_identifier).collect();
+                    enabled &= match condition.as_slice() {
+                        ["cfg", "(", "verus_keep_ghost", ")"] => proof,
+                        ["cfg", "(", "not", "(", "verus_keep_ghost", ")", ")"] => !proof,
+                        ["cfg", "(", "test" | "doctest", ")"] => false,
+                        ["cfg", "(", "debug_assertions", ")"] => !proof,
+                        ["cfg", "(", "any", "(", ")", ")"] => false,
+                        ["cfg", "(", "all", "(", ")", ")"] => true,
+                        _ => !proof,
+                    };
+                }
+                "cfg_attr" => {
+                    if attribute
+                        .iter()
+                        .any(|token| normalized_identifier(token) == "cfg")
+                    {
+                        enabled &= !proof;
+                    }
+                    ambiguous |= attribute
+                        .iter()
+                        .any(|token| normalized_identifier(token) == "path");
+                }
+                "path" => {
+                    let literal = text(open + 3);
+                    let relative = literal.strip_prefix('"').and_then(|s| s.strip_suffix('"'));
+                    redirected = Some(relative.and_then(|path| resolve_path(parent, path)));
+                }
+                _ => {}
+            }
+            if inner && ambiguous && enabled {
+                return Err("conditional module paths are unsupported by the trust check");
+            }
+            if inner && !enabled {
+                return Ok(false);
+            }
+            at = end + 1;
+            continue;
+        }
+        if body[at].text == "mod" && matches!(text(at + 2), ";" | "{") && enabled {
+            if ambiguous || redirected == Some(None) {
+                return Err("conditional or unsupported module path in the trust check");
+            }
+            let name = text(at + 1);
+            if text(at + 2) == "{" {
+                let child = redirected
+                    .take()
+                    .flatten()
+                    .unwrap_or_else(|| format!("{dir}/{name}"));
+                let close = close_of(body, at + 2);
+                scan_modules(
+                    &body[at + 3..close],
+                    &child,
+                    &child,
+                    proof,
+                    sources,
+                    pending,
+                )?;
+            } else if let Some(Some(target)) = redirected.take() {
+                pending.push((target, true));
+            } else {
+                let flat = format!("{dir}/{name}.rs");
+                let nested = format!("{dir}/{name}/mod.rs");
+                if !sources.contains_key(flat.as_str()) {
+                    pending.push((nested, false));
+                } else if !sources.contains_key(nested.as_str()) {
+                    pending.push((flat, false));
+                }
+            }
+        }
+        if matches!(text(at), ";" | "{") {
+            enabled = true;
+            redirected = None;
+            ambiguous = false;
+        }
+        at = if matches!(text(at), "(" | "[" | "{") {
+            close_of(body, at) + 1
+        } else {
+            at + 1
+        };
+    }
+    Ok(true)
+}
+
+/// Raw identifiers have the same names in Rust metadata and module paths.
+fn normalized_identifier(token: &Token) -> &str {
+    token.text.strip_prefix("r#").unwrap_or(&token.text)
+}
+
+pub(super) fn resolve_path(parent: &str, relative: &str) -> Option<String> {
+    if relative.starts_with('/') || relative.contains(['\\', '"']) {
+        return None;
+    }
+    let mut parts: Vec<_> = parent.split('/').collect();
+    for part in relative.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop()?;
+            }
+            _ => parts.push(part),
+        }
+    }
+    Some(parts.join("/"))
 }

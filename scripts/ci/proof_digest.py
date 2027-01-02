@@ -9,13 +9,10 @@ from tempfile import TemporaryDirectory
 from action_graph import SourceInputs, file_key
 
 
-PROOF_CRATES = {
-    "weak": "euhedral-weak-memory",
-    "structures": "euhedral-data-structures",
-    "core": "euhedral-core",
-}
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "verus"))
+from inventory import discover
 PROOF_SCRIPTS = (
-    "check_verified.py", "macro_bindings.py", "measure_step.py", "pack_inputs.sh",
+    "check_verified.py", "inventory.py", "macro_bindings.py", "measure_step.py", "pack_inputs.sh",
     "post_checks.py", "release.sh", "route_vir.py", "source_functions.py",
     "source_modules.py", "vir_trust.py",
 )
@@ -23,23 +20,22 @@ PROBE_DRIVER = "scripts/verus/capture_probe.py"
 PINS = ("Cargo.lock", "mise.toml", "rust-toolchain.toml", "scripts/ci/verus-version")
 
 
-def proof_inventory():
+def proof_inventory(workspace):
     common = tuple(f"scripts/verus/{name}" for name in PROOF_SCRIPTS) + PINS
     return {
-        f"verus/{crate}": {
+        f"verus/{proof.package}": {
             "job": "verus", "step": "verus", "kind": "build",
             "targets": [f"//:{layer}"], "flags": [],
-            "harness": common + (("scripts/verus/probes.py", PROBE_DRIVER) if layer == "weak" else ()),
-            "executable_inputs": (PROBE_DRIVER,) if layer == "weak" else (),
+            "harness": common + (("scripts/verus/probes.py", PROBE_DRIVER) if proof.verify_vstd else ()),
+            "executable_inputs": (PROBE_DRIVER,) if proof.verify_vstd else (),
         }
-        for layer, crate in PROOF_CRATES.items()
+        for layer, proof in discover(workspace).items()
     }
 
 
 def stage(workspace, package):
     for source, name in (
         (".bazelversion", ".bazelversion"),
-        ("scripts/verus/proofs.bazel.in", "BUILD.bazel"),
         ("scripts/verus/verify.sh", "verify.sh"),
     ):
         shutil.copyfile(workspace / source, package / name)

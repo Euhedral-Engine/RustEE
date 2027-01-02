@@ -19,7 +19,7 @@ need a recognized invocation and expansion. A crate with proven files or a works
 `[package.metadata.verus] verify = true` must supply its own log with an Exec or Proof body from a proven file.
 The log records representation, while check_verified.py checks aggregate solver results.
 
-Usage: vir_trust.py <log dir> [weak|structures|core]. A single root also requires its verification log.
+Usage: vir_trust.py <log dir> [layer]. A single root also requires its verification log.
 """
 
 from collections import Counter, defaultdict
@@ -36,115 +36,21 @@ import tomllib
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 from macro_bindings import crate_externs, source_macro_calls  # noqa: E402
 import check_verified  # noqa: E402
+from inventory import discover, workspace_members
 from source_functions import source_functions
 from source_modules import IDENTIFIER, modules_of  # noqa: E402
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
-ROOTS = {"weak": "euhedral_weak_memory", "structures": "euhedral_data_structures", "core": "euhedral_core"}
 FILE_LIST = "verus-files.toml"
 PROOF_CLIENTS = "tests/unit/"
+MOUNT_LIST = "verus-mounts.toml"
 CORE = "euhedral-core"
 VSTD_VERSION = tomllib.loads((ROOT / CORE / "Cargo.toml").read_text())["dependencies"]["vstd"].removeprefix("=")
 VSTD_CMP = f"vstd-{VSTD_VERSION}/std_specs/cmp.rs"
-INGEST_CLIENTS = PROOF_CLIENTS + "ingest/"
 FRAME_BATCH = "src/frames/base/batch.rs"
-FRAME_CLIENTS = {
-    "src/frames/verus/header.rs": "header_proof",
-    "src/frames/verus/ownership.rs": "frame_ownership_client",
-    "src/frames/verus/ordering_client.rs": "frame_ordering_client",
-    "src/frames/verus/defaults.rs": "frame_defaults",
-}
-FRAME_MODULES = {
-    FRAME_BATCH: "frame_batch",
-    "src/frames/base/header_flags.rs": "header_flags",
-    "src/frames/base/header_values.rs": "header_values",
-    "src/frames/base/ownership.rs": "frame_ownership",
-    "src/frames/verus/ordering.rs": "frame_ordering_receipts",
-    "src/frames/benchmark/routing.rs": "benchmark_routing",
-    "src/frames/callback/result.rs": "callback_result",
-    "src/frames/once/continuation.rs": "once_continuation",
-    "src/frames/pipeline/payload.rs": "pipeline_payload",
-    "src/frames/pipeline/report.rs": "pipeline_report",
-    "src/frames/pipeline/routing.rs": "pipeline_routing",
-    "src/frames/pipeline/transition.rs": "pipeline_transition",
-    "src/frames/runnable/task.rs": "runnable_task",
-    "src/frames/step/terminal.rs": "step_terminal",
-    "src/frames/step/transfer.rs": "step_transfer",
-}
-GENERIC_MODULES = {
-    "src/generics/base/batch.rs": "generic_batch",
-    "src/generics/base/defaults.rs": "generic_defaults",
-    "src/generics/base/execution.rs": "generic_execution",
-    "src/generics/downstream_slot/publication.rs": "downstream_publication",
-    "src/generics/downstream_slot/verus/order.rs": "downstream_publication::order",
-    "src/generics/drain_count/state.rs": "drain_state",
-    "src/generics/drain_count/verus/history.rs": "drain_state::history",
-    "src/generics/key_slot/home.rs": "key_home",
-    "src/generics/key_slot/pacing.rs": "key_pacing",
-    "src/generics/source_cell/claim.rs": "source_claim",
-    "src/generics/verus/executor.rs": "generic_executor_client",
-    "src/generics/verus/interfaces.rs": "generic_interfaces_client",
-}
-INGEST_PROOFS = {
-    "src/ingest/verus/array.rs": "ingest_array",
-    "src/ingest/verus/dead_letter.rs": "ingest_dead_letter",
-    "src/ingest/verus/queue.rs": "ingest_queue",
-    "src/ingest/verus/single_use.rs": "ingest_single_use",
-    "src/ingest/pipeline_runner/verus/chain.rs": "pipeline_chain",
-}
-UTILITY_MODULES = {
-    "src/utils/average_flow.rs": "average_flow",
-    "src/utils/calibration/run.rs": "calibration",
-    "src/utils/flow_context/mod.rs": "flow_context",
-    "src/utils/flow_context/verus/permissions.rs": "flow_context::permissions",
-    "src/utils/flow_recorder/mod.rs": "flow_recorder",
-    "src/utils/flow_recorder/verus/state.rs": "flow_recorder::state",
-    "src/utils/random/splitmix.rs": "random",
-    "src/utils/spin_wait.rs": "spin_wait",
-    "src/utils/stop_watch.rs": "stop_watch",
-    "src/utils/task_pool/gate.rs": "task_pool::gate",
-    "src/utils/task_pool/protocol.rs": "task_pool",
-    "src/utils/task_pool/signals.rs": "task_pool::signals",
-    "src/utils/task_pool/verus/dispatch.rs": "task_pool::dispatch",
-    "src/utils/task_pool/verus/ledger.rs": "task_pool::gate::ledger",
-    "src/utils/task_pool/worker.rs": "task_pool::worker",
-    "src/utils/verus/measurement.rs": "measurement",
-    "src/utils/verus/random.rs": "random_stream",
-}
-# These modules declare only specification functions or ghost data.
-UTILITY_SPECS = {
-    "euhedral-core/src/utils/flow_context/verus/permissions.rs",
-    "euhedral-core/src/utils/flow_recorder/verus/state.rs",
-    "euhedral-core/src/utils/verus/random.rs",
-}
 RECORDER_ADAPTERS = {
     "euhedral_core::verus::flow_recorder::arithmetic": "euhedral-core/src/utils/flow_recorder/arithmetic.rs",
     "euhedral_core::verus::flow_recorder::weight_error": "euhedral-core/src/utils/flow_recorder/weight_error.rs",
-}
-FLOW_MODULES = {
-    "src/flow_control/placement.rs": "flow_control::placement",
-    "src/flow_control/vertex/registration.rs": "flow_control::vertex_registration",
-    "src/flow_control/verus/handoff_setup.rs": "flow_control::handoff::handoff_setup",
-    "src/flow_control/verus/registry_broadcast.rs": "flow_control::registry_workers::broadcast",
-    "src/flow_control/verus/edge_publication.rs": "flow_control::edge_slot::publication",
-    "src/flow_control/upstream_queue/schedule.rs": "flow_control::upstream_schedule",
-    "src/flow_control/upstream_queue/handoff.rs": "flow_control::upstream_handoff",
-    "src/flow_control/base/claim.rs": "flow_control::claim",
-    "src/flow_control/hot_receiver.rs": "flow_control::hot_receiver",
-    "src/flow_control/mod.rs": "flow_control",
-    "src/flow_control/edge/flag.rs": "flow_control::edge_flag",
-    "src/flow_control/edge/slot.rs": "flow_control::edge_slot",
-    "src/flow_control/base/handoff.rs": "flow_control::handoff",
-    "src/flow_control/base/identity.rs": "flow_control::identity",
-    "src/flow_control/registry/owner.rs": "flow_control::registry_owner",
-    "src/flow_control/registry/workers.rs": "flow_control::registry_workers",
-    "src/flow_control/verus/edge_order.rs": "flow_control::edge_slot::order",
-    "src/flow_control/vertex/operations.rs": "flow_control::vertex_operations",
-    "src/flow_control/views/storage.rs": "flow_control::view_storage",
-    "src/flow_control/views/cold.rs": "flow_control::view_storage::cold",
-    "src/flow_control/views/epoch.rs": "flow_control::view_storage::epoch",
-    "src/flow_control/views/read.rs": "flow_control::view_storage::read",
-    "src/flow_control/registry/wake.rs": "flow_control::wake",
 }
 ROUTING_POLICY_MODULE = "euhedral_core::flow_control::routing_policy"
 TRUSTED_FLOW_MODULES = {
@@ -153,13 +59,6 @@ TRUSTED_FLOW_MODULES = {
     "euhedral_core::flow_control::view_storage::native": "src/flow_control/verus/view_native.rs",
     "euhedral_core::flow_control::edge_slot::borrow": "src/flow_control/edge/slot/borrow.rs",
 }
-FLOW_ADAPTER_MODULES = {
-    "src/flow_control/hot_source/slot.rs": "hot_source_slot",
-    "src/flow_control/hot_source/word.rs": "hot_source_word",
-    "src/flow_control/verus/source_history.rs": "source_history",
-    "src/utils/math/multiply_high.rs": "math::multiply_high",
-}
-CORE_MODULES = FLOW_MODULES | FLOW_ADAPTER_MODULES | FRAME_MODULES | FRAME_CLIENTS | GENERIC_MODULES | INGEST_PROOFS | UTILITY_MODULES
 PATTERNS = (
     "external_body",
     "fn_specification",
@@ -815,26 +714,15 @@ def crate_uses(items, crate, by_item=None, audited_modules=()):
     return counts, functions
 
 
-def verified_members(root):
-    """The crate names of the workspace members whose manifest asks Verus to verify them."""
-    workspace = tomllib.loads((root / "Cargo.toml").read_text())["workspace"]
-    found = set()
-    for member in workspace.get("members", []):
-        manifest = tomllib.loads((root / member / "Cargo.toml").read_text())
-        package = manifest.get("package", {})
-        if package.get("metadata", {}).get("verus", {}).get("verify") is True:
-            found.add(package["name"].replace("-", "_"))
-    return found
-
-
 class ProvenFile:
     """A proven file: its path, its module (`crate::a::b`), the state machines it declares, whether it calls
     `objective_tokens!` and whether it defines a function."""
 
-    def __init__(self, path, module, text, outer_rules=(), externs=(), *, requires_body=False):
+    def __init__(self, path, module, text, outer_rules=(), externs=(), *, requires_body=False, spec_only=False):
         self.path = path
         self.module = module
         self.requires_body = requires_body
+        self.spec_only = spec_only
         self.machines, self.objective_modules = {}, set()
         self.plain_machines = set()
         for owner, macro, prefix, span in source_macro_calls(text, module, outer_rules, externs):
@@ -865,23 +753,22 @@ class ProvenFile:
 
 
 def proof_lists(root):
-    workspace = tomllib.loads((root / "Cargo.toml").read_text())["workspace"]
-    for member in workspace.get("members", []):
+    for member, manifest in workspace_members(root).items():
         listed = root / member / FILE_LIST
         if not listed.is_file():
             if member == CORE:
                 raise ValueError(f"{CORE}: missing production proof file list")
             continue
-        crate = tomllib.loads((root / member / "Cargo.toml").read_text())["package"]["name"].replace("-", "_")
+        package = manifest["package"]
+        crate = manifest.get("lib", {}).get("name", package["name"].replace("-", "_"))
         yield member, crate, tomllib.loads(listed.read_text()).get("proven", [])
 
 
-def check_inventory(root):
-    required = set(ROOTS.values())
-    verified = verified_members(root)
+def check_inventory(root, inventory):
+    required = {entry.crate for entry in inventory.values()}
     listed = {crate for _, crate, proven in proof_lists(root) if proven}
-    if verified != required or listed != required:
-        raise ValueError(f"expected {sorted(required)}, verified {sorted(verified)}, proven {sorted(listed)}")
+    if listed != required:
+        raise ValueError(f"expected proven files for {sorted(required)}, found {sorted(listed)}")
 
 
 def read_proven(root, *, only=None):
@@ -894,32 +781,37 @@ def read_proven(root, *, only=None):
             path.relative_to(root / member).as_posix(): path.read_text() for path in (root / member / "src").rglob("*.rs")
         }
         member_dir = (root / member).resolve()
-        production = {}
-        if member == CORE:
-            missing = CORE_MODULES.keys() - set(proven)
-            if missing:
-                raise ValueError(f"{CORE}: missing core proof sources: {sorted(missing)}")
+        mounts, required, spec_only = {}, set(), set()
+        mount_file = member_dir / MOUNT_LIST
+        if member == CORE and not mount_file.is_file():
+            raise ValueError(f"{member}: missing historical proof mount policy")
+        if mount_file.is_file():
+            if mount_file.is_symlink():
+                raise ValueError(f"{member}: proof mount policy must be a regular file")
+            policy = tomllib.loads(mount_file.read_text())
+            mounts = policy["mounts"]
+            required, spec_only = set(policy["required"]), set(policy["spec_only"])
+            if spec_only - required:
+                raise ValueError(f"{member}: spec-only exceptions must belong to the coverage baseline")
+            if missing := (mounts.keys() | required) - set(proven):
+                raise ValueError(f"{member}: missing pinned proof sources: {sorted(missing)}")
         for relative in proven:
-            if member == CORE:
-                if relative in CORE_MODULES:
-                    production[relative] = CORE_MODULES[relative]
-                elif not relative.startswith(("src/ingest/", INGEST_CLIENTS)):
-                    raise ValueError(f"{member}/{relative}: expected an explicitly inventoried core proof input")
-                elif relative.startswith("src/ingest/") and "/verus/" not in relative:
-                    production[relative] = pathlib.PurePosixPath(relative).stem
-            elif not relative.startswith(PROOF_CLIENTS):
-                continue
             path = pathlib.PurePosixPath(relative)
             source = member_dir / path
-            if (path.as_posix() != relative or ".." in path.parts or path.suffix != ".rs"
+            if (path.is_absolute() or path.as_posix() != relative or ".." in path.parts or path.suffix != ".rs"
+                    or not relative.startswith(("src/", PROOF_CLIENTS))
                     or source.resolve() != source or not source.is_file()):
-                kind = "core proof input" if member == CORE else f"proof client beneath {PROOF_CLIENTS}"
+                kind = "proof client" if relative.startswith(PROOF_CLIENTS) else "production source"
                 raise ValueError(f"{member}/{relative}: expected a regular {kind}")
             texts[relative] = source.read_text()
-        if member == CORE and not any(path.startswith("src/ingest/") and "/verus/" not in path for path in production):
-            raise ValueError(f"{CORE}: no proven production ingest sources")
+        listed = set(proven)
+        for relative, text in texts.items():
+            if text.partition("\n")[0] == "// verus: proven" and relative not in listed:
+                raise ValueError(f"{member}/{relative}: proven source missing from {FILE_LIST}")
         rules = {}
-        modules = modules_of(crate, texts, inherited_rules=rules)
+        modules = modules_of(crate, texts, inherited_rules=rules, require_resolved=True)
+        native_owners = {}
+        native_modules = modules_of(crate, texts, ghost=False, owners=native_owners, require_resolved=True)
         sourced[crate] = set(modules.values())
         if member == CORE:
             pins = tomllib.loads((member_dir / FILE_LIST).read_text()).get("trusted", {})
@@ -935,15 +827,33 @@ def read_proven(root, *, only=None):
         for relative in proven:
             if relative not in modules:
                 raise ValueError(f"{member}/{relative}: proven, but no module in the proof build declares this file")
-            if relative in production:
-                prefix = crate if relative in FLOW_MODULES else f"{crate}::verus"
-                expected = f"{prefix}::{production[relative]}"
-                if modules[relative] != expected:
-                    raise ValueError(f"{member}/{relative}: expected production module {expected}")
-            found.setdefault(crate, []).append(ProvenFile(
+            if relative.startswith(PROOF_CLIENTS) and relative in native_modules:
+                raise ValueError(f"{member}/{relative}: proof client is mounted in the native build")
+            module = modules[relative]
+            native_owner = native_owners.get(module)
+            if native_owner is not None and native_owner != relative:
+                raise ValueError(f"{member}/{relative}: proof module {module} replaces native owner {native_owner}")
+            native_module = native_modules.get(relative)
+            expected = native_module
+            if relative in mounts:
+                native_name, proof_name = mounts[relative]
+                if native_name == proof_name or native_module != f"{crate}::{native_name}":
+                    raise ValueError(f"{member}/{relative}: expected native module {crate}::{native_name}")
+                expected = f"{crate}::{proof_name}"
+            if expected and modules[relative] != expected:
+                raise ValueError(f"{member}/{relative}: expected production module {expected}")
+            file = ProvenFile(
                 posixpath.normpath(f"{member}/{relative}"), modules[relative], texts[relative], rules[relative], externs,
-                requires_body=relative.startswith(PROOF_CLIENTS) or relative in production,
-            ))
+                requires_body=relative.startswith(PROOF_CLIENTS) or relative in mounts or relative in required,
+                spec_only=relative in spec_only,
+            )
+            if (native_module is None and not relative.startswith(PROOF_CLIENTS)
+                    and any(definition.mode == "Exec" and not definition.declaration and not definition.derived
+                            for definition in file.functions)):
+                raise ValueError(f"{file.path}: executable proof source has no native module")
+            if relative in spec_only and any(definition.mode != "Spec" for definition in file.functions):
+                raise ValueError(f"{file.path}: spec-only source contains an Exec or Proof declaration")
+            found.setdefault(crate, []).append(file)
     return found, sourced
 
 
@@ -1144,6 +1054,7 @@ def check_clients(files, records, sourced=()):
     if not clients:
         return []
     sources = {file.path: file for file in clients.values()}
+    boundaries = {file.module for file in files}
     problems = []
     mounted = set()
     with_bodies = set()
@@ -1159,9 +1070,9 @@ def check_clients(files, records, sourced=()):
                 continue  # Only direct or impl members of inventory-pinned trusted child modules.
         module, _, _ = path.rpartition("::")
         # An unknown descendant must still answer to its nearest mounted client.
-        file = sources.get(source) or clients.get(nearest_module(module, clients))
+        file = sources.get(source) or clients.get(nearest_module(module, boundaries))
         if file is None and owner_name:
-            file = clients.get(nearest_module(owner_name, clients))
+            file = clients.get(nearest_module(owner_name, boundaries))
         if file is None:
             continue
         owner = file.module
@@ -1186,9 +1097,7 @@ def check_clients(files, records, sourced=()):
         if record.has_body:
             with_bodies.add(file.module)
     for file in clients.values():
-        if file.path in UTILITY_SPECS and all(f.mode == "Spec" for f in file.functions):
-            continue
-        if file.module not in with_bodies:
+        if not file.spec_only and file.module not in with_bodies:
             problems.append(f"{file.path}: no Exec or Proof function body in its module `{file.module}`")
     return problems
 
@@ -1359,13 +1268,14 @@ def check_proven(crate_files, sourced, items, crate, functions, files, records, 
     return problems
 
 
-def check(logs, proven, crates=(), sourced=None):
+def check(logs, proven, crates=(), sourced=None, *, known_crates=()):
     """The problems found in each crate's log (logs: crate -> log text or None) for the proven files (crate ->
     [ProvenFile]); `crates`, roots that must supply a proven body; `sourced`, crate -> the modules with a file of their
     own."""
     problems = []
     seen = {}
-    for crate in sorted(set(proven) | set(logs) | set(crates)):
+    roots = set(crates) | set(proven)
+    for crate in sorted(roots | set(logs)):
         text = logs.get(crate)
         if not text:
             problems.append(f"{crate}: no VIR log, or an empty one: the check cannot see what Verus checked")
@@ -1379,8 +1289,8 @@ def check(logs, proven, crates=(), sourced=None):
             problems.append(f"{crate}: {error}")
             continue
         # Independent jobs cannot compare their logs. A combined log must not serve two roots.
-        if crate in ROOTS.values():
-            foreign = set(ROOTS.values()) - {crate}
+        if crate in roots:
+            foreign = (roots | set(known_crates)) - {crate}
             for item in items:
                 function = spanned(item, "Function")
                 if function is None or field(function, ":mode") not in ("Exec", "Proof"):
@@ -1408,24 +1318,28 @@ def check(logs, proven, crates=(), sourced=None):
 
 def main(argv):
     try:
+        inventory = discover(ROOT)
+        check_inventory(ROOT, inventory)
         if argv == ["--check-inventory"]:
-            check_inventory(ROOT)
             return 0
         if len(argv) not in (1, 2):
             raise SystemExit(__doc__)
         directory = pathlib.Path(argv[0])
         layer = argv[1] if len(argv) == 2 else None
-        if layer is not None and layer not in ROOTS:
+        if layer is not None and layer not in inventory:
             raise ValueError(f"unknown proof layer: {layer}")
-        if layer is not None:
-            check_inventory(ROOT)
-        crate = ROOTS.get(layer)
+        entry = inventory.get(layer)
+        crate = entry.crate if entry else None
         proven, sourced = read_proven(ROOT, only={crate} if crate else None)
     except ValueError as error:
         print(f"FAIL {error}")
         return 1
-    crates = {crate} if crate else verified_members(ROOT)
+    known_crates = {entry.crate for entry in inventory.values()}
+    crates = {crate} if crate else known_crates
     logged = {path.name for path in directory.iterdir() if path.is_dir()} if directory.is_dir() else set()
+    if logged - crates:
+        print(f"FAIL unexpected VIR roots: {sorted(logged - crates)}")
+        return 1
     if layer is not None:
         if set(proven) != {crate}:
             print(f"FAIL {layer}: no proven files for {crate}")
@@ -1433,7 +1347,7 @@ def main(argv):
         if logged != {crate}:
             print(f"FAIL {layer}: expected only {crate} VIR, got {sorted(logged)}")
             return 1
-        counts = (["vstd"] if layer == "weak" else []) + [crate.replace("_", "-")]
+        counts = (["vstd"] if entry.verify_vstd else []) + [entry.package]
         if check_verified.main(["check_verified", directory / "verify.log", *counts]):
             return 1
     logs = {}
@@ -1449,7 +1363,7 @@ def main(argv):
             print(f"FAIL {crate}: VIR path points to the same file as {previous}")
             return 1
         logs[crate] = log.read_text()
-    problems = check(logs, proven, crates | set(proven), sourced)
+    problems = check(logs, proven, crates, sourced, known_crates=known_crates)
     for problem in problems:
         print(f"FAIL {problem}")
     if not problems:

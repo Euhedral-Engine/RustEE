@@ -30,6 +30,12 @@ check the assumptions and whether each contract states the public behavior.
 The general build switches are `#[cfg(verus_keep_ghost)]` and the
 lint-only `cfg_attr(not(doc), allow(...))`. An ordinary unit test uses
 `#[cfg(test)]` followed by its `#[path]` at the end of its module.
+An ordinary proof module can use a conventional external module declaration
+under `#[cfg(verus_keep_ghost)]`. For a sibling `verus/` directory, follow
+the guard with `#[path = "verus/name.rs"]` and `mod name;` on separate
+lines. The host and leaf both carry the proven label. The leaf contains
+specifications and proofs and must be reachable in the release Verus build.
+
 Two queue modules mount private proof callers under
 `#[cfg(verus_keep_ghost)]`. The [queue core](../../euhedral-data-structures/src/queues/core.rs)
 mounts the [pending publication caller](../../euhedral-data-structures/tests/unit/queues/core/pending.rs).
@@ -352,15 +358,33 @@ changes to the owner and its SHA-256 pin together.
 
 ## File manifests
 
-Each crate with labeled files has a `verus-files.toml` beside its `Cargo.toml`: its proven files, and
-its trusted files with the SHA-256 of each. The same test writes them: run normally it fails when a committed list
-differs from what the labels give; run with `VERUS_FILES_UPDATE=1` it rewrites them:
+Label an ordinary proof file `// verus: proven` and declare it under
+`#[cfg(verus_keep_ghost)]` in the owning module's `verus/` folder.
+For a workspace crate's first proof, enable `verify = true` under
+`[package.metadata.verus]` in its `Cargo.toml`. Give the crate a
+`verus` feature when it needs proof-specific Cargo dependencies.
+
+Refresh the crate's `verus-files.toml` from its labels:
 
 ```sh
 VERUS_FILES_UPDATE=1 mise exec -- bash scripts/ci/workspace_checks.sh
 ```
 
-A changed list is reviewed with the change that caused it.
+Review the inventory diff with the source changes. Each inventory records
+proven paths and the SHA-256 of trusted files. The source check rejects
+missing, stale or unexpected inventories. A crate with trusted files
+alone can keep an inventory without enabling a release proof job.
+CI discovers verified crates from their Cargo metadata and inventories,
+so adding a crate or module requires no shared list edits.
+
+Labeled native modules must be connected to the crate's conventional
+`src/lib.rs` library root. Library root overrides fail the check.
+The check follows Rust module declarations and explicit paths in inline and
+file modules. An unresolved configuration counts as possible in native
+builds and cannot establish coverage in release Verus builds. Conditional
+module paths are rejected when their declaration could be active. Proven files must be
+reachable in release verification. The audited native leaves under
+`verus/` keep their existing scoped exceptions.
 
 ## Release coverage
 
@@ -440,12 +464,25 @@ diagnostics about automatic quantifier trigger selection. A run that only compil
 nothing, so the exit status alone proves nothing. The proof actions use the Rust toolchain binaries directly so shell
 wrappers cannot drop the environment variables that tell Verus which crates to check.
 
-Three required jobs verify weak memory with vstd, data structures and
-core independently. The [core proof module](../../euhedral-core/src/verus/mod.rs)
-loads production ingest, frame and selected flow-control operations by path.
-The shared flow-control module supplies the other verified operations. These sources must
-appear in the core file list and supply checked bodies at their production
-paths. Frame adapters and the batch cursor are pinned to the native calls
+The audit requires active module declarations to resolve to their source files.
+A production
+source with executable definitions keeps its native module identity.
+The audit rejects a proof source that shadows a native module defined by
+another file or an inline declaration. An exception needs review when
+a historical proof build mounts a production source under a different
+module identity, or when proof coverage depends on an unchecked body or
+external specification. Core's [mount manifest](../../euhedral-core/verus-mounts.toml)
+pins the native and release identities of its historical mounts. It also
+records existing required coverage, including spec-only baseline modules.
+The audit rejects relabeling a baseline source as trusted or removing its
+checked body. Discovery covers ordinary new proof modules without extending
+the baseline.
+
+The [core proof module](../../euhedral-core/src/verus/mod.rs) loads
+production ingest, frame and selected flow-control operations by path.
+The shared flow-control module supplies the other verified operations.
+These sources appear in the core file list and supply checked bodies at
+their production paths. Frame adapters and the batch cursor are pinned to the native calls
 and argument bindings reviewed for the proof. For the
 [default frame methods](../../euhedral-core/proofs/frames/ownership.md#default-frame-methods),
 the source checks tie the trait bodies to the checked operations for success,
@@ -462,11 +499,38 @@ use the compiler's synthesized spec reads. The comparison ignores expression
 locations and renumbers local identifiers by declaration order while
 retaining their kinds and binding identity across the function. Missing,
 duplicate or altered resolutions and explicit source assumptions fail the audit.
+### Verify a crate locally
+
+Install the [pinned Verus release](../../scripts/ci/verus-version) on
+`PATH`. From the workspace root, run the verifier and audit the same
+checkout. This example checks core using Bash:
+
+```bash
+set -eo pipefail
+mkdir -p target
+work=$(mktemp -d "$PWD/target/verus.XXXXXXXX")
+package=euhedral-core
+REAL_CARGO="$(command -v cargo)" CARGO="$PWD/scripts/verus/route_vir.py" \
+  VIR_PACKAGE="$package" VIR_OUTPUT="$work/vir" CARGO_TARGET_DIR="$work/target" \
+  cargo-verus verus focus --locked --release -p "$package" --features verus \
+    -- --log vir 2>&1 | tee "$work/verify.log"
+python3 -I scripts/verus/check_verified.py "$work/verify.log" "$package"
+python3 -I scripts/verus/vir_trust.py "$work/vir" core
+```
+
+Omit `--features verus` for a crate without that feature. The audit's
+crate selector is the Cargo package name, with aliases `weak`,
+`structures` and `core` for the existing roots. For weak memory, use
+`verify` in place of `focus` and include `vstd` before the package in
+the verification-count check. CI also runs the independent weak-memory
+probes.
+
+### Proof build inputs
+
 Each Bazel action includes the locked sources of its dependencies and
 builds their specifications. Each job checks the verification counts and
-audits its compressed VIR even on cache hits. The weak-memory job also
-runs the probes and Objective audit. Ingest edits leave both lower
-actions reusable. The actions use
+audits its compressed VIR even on cache hits. The Objective audit runs separately from the
+release proof jobs. The actions use
 fresh target directories, offline vendored sources, the pinned Verus
 bundle and a digest of the Rust toolchain. Gitea pull requests can read
 the protected cache. Proof jobs that run on main publish results for later
