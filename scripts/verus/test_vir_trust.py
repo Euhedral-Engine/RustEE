@@ -535,6 +535,7 @@ class ProductionCore(unittest.TestCase):
             "src/flow_control/mod.rs": "flow_control",
         }
         (self.core / vir_trust.MOUNT_LIST).write_text(
+            'required = ["src/flow_control/mod.rs"]\nspec_only = []\n'
             '[mounts]\n"src/ingest/slot.rs" = ["native_slot", "verus::slot"]\n'
             '"src/frames/base/batch.rs" = ["batch", "verus::frame_batch"]\n'
             '"src/generics/base/execution.rs" = ["execution", "verus::generic_execution"]\n'
@@ -597,11 +598,8 @@ class ProductionCore(unittest.TestCase):
                 listed = manifest.read_text()
                 remaining = [other for other in self.mounts if other != path]
                 manifest.write_text("proven = " + repr(["src/ingest/slot.rs", *remaining]))
-                if path == "src/flow_control/mod.rs":
+                with self.assertRaisesRegex(ValueError, "missing pinned proof sources"):
                     vir_trust.read_proven(self.root)
-                else:
-                    with self.assertRaisesRegex(ValueError, "missing pinned proof sources"):
-                        vir_trust.read_proven(self.root)
                 manifest.write_text(listed)
         self.list_sources()
         with self.assertRaisesRegex(ValueError, "missing pinned proof sources"):
@@ -670,6 +668,47 @@ class ProductionCore(unittest.TestCase):
         (self.core / "src/lib.rs").write_text(self.native)
         with self.assertRaisesRegex(ValueError, "no module in the proof build"):
             vir_trust.read_proven(self.root)
+
+    def test_baseline_ghost_client_requires_its_own_body(self):
+        relative = "src/verus/header.rs"
+        path = self.core / relative
+        path.write_text("// verus: proven\n")
+        self.lib.write_text(self.lib.read_text() + "mod header;")
+        manifest = self.core / vir_trust.MOUNT_LIST
+        manifest.write_text(manifest.read_text().replace(
+            'required = ["src/flow_control/mod.rs"]',
+            f'required = ["src/flow_control/mod.rs", "{relative}"]',
+        ))
+        self.list_sources("src/ingest/slot.rs", relative)
+        files, sourced = vir_trust.read_proven(self.root)
+        crate = "euhedral_core"
+        module = crate + "::t%verus::t%slot"
+        log = function(module + "::f", module, span="1:1: 1:10 (#0)").replace("c/src/m.rs", self.mounted)
+        problems = vir_trust.check({crate: log + "".join(self.core_records())}, files, {crate}, sourced)
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn(f"{relative}: no Exec or Proof function body", problems[0])
+        path.write_text("// verus: trusted\n")
+        self.list_sources("src/ingest/slot.rs")
+        with self.assertRaisesRegex(ValueError, "missing pinned proof sources.*header.rs"):
+            vir_trust.read_proven(self.root)
+
+    def test_raw_attributes_select_the_same_module_in_each_build(self):
+        texts = {
+            "src/lib.rs": (
+                '#[r#cfg(r#not(r#verus_keep_ghost))] #[r#path = "native.rs"] mod shared;'
+                '#[r#cfg(r#verus_keep_ghost)] #[r#path = "checked.rs"] mod shared;'
+                '#[r#cfg(r#any())] mod disabled;'
+            ),
+            "src/native.rs": "",
+            "src/checked.rs": "",
+            "src/disabled.rs": "",
+        }
+        self.assertEqual(
+            vir_trust.modules_of("c", texts), {"src/lib.rs": "c", "src/checked.rs": "c::shared"},
+        )
+        self.assertEqual(
+            vir_trust.modules_of("c", texts, ghost=False), {"src/lib.rs": "c", "src/native.rs": "c::shared"},
+        )
 
     def test_new_proof_module_is_discovered_without_an_alias(self):
         module = "src/verus/ordinary.rs"

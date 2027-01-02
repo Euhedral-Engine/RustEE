@@ -448,7 +448,12 @@ folder. The audit resolves the checked module and source path from the
 declarations. A shared production source keeps its native module identity.
 Core's [historical mounts](../../euhedral-core/verus-mounts.toml) pin both
 identities when the existing core proof build mounts a production source
-under a different name. Ordinary proof modules need no mount pin.
+under a different name. The same file freezes the existing required
+coverage. The audit rejects relabeling a baseline source as trusted or
+removing its checked body. Its spec-only entries cover the baseline
+modules that declare ghost data or specifications. New ordinary proof
+modules are discovered from their declarations and do not extend the
+baseline.
 
 The [core proof module](../../euhedral-core/src/verus/mod.rs) loads
 production ingest, frame and selected flow-control operations by path.

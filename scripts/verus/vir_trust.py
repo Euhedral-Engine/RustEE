@@ -48,12 +48,6 @@ CORE = "euhedral-core"
 VSTD_VERSION = tomllib.loads((ROOT / CORE / "Cargo.toml").read_text())["dependencies"]["vstd"].removeprefix("=")
 VSTD_CMP = f"vstd-{VSTD_VERSION}/std_specs/cmp.rs"
 FRAME_BATCH = "src/frames/base/batch.rs"
-# These modules declare only specification functions or ghost data.
-UTILITY_SPECS = {
-    "euhedral-core/src/utils/flow_context/verus/permissions.rs",
-    "euhedral-core/src/utils/flow_recorder/verus/state.rs",
-    "euhedral-core/src/utils/verus/random.rs",
-}
 RECORDER_ADAPTERS = {
     "euhedral_core::verus::flow_recorder::arithmetic": "euhedral-core/src/utils/flow_recorder/arithmetic.rs",
     "euhedral_core::verus::flow_recorder::weight_error": "euhedral-core/src/utils/flow_recorder/weight_error.rs",
@@ -724,10 +718,11 @@ class ProvenFile:
     """A proven file: its path, its module (`crate::a::b`), the state machines it declares, whether it calls
     `objective_tokens!` and whether it defines a function."""
 
-    def __init__(self, path, module, text, outer_rules=(), externs=(), *, requires_body=False):
+    def __init__(self, path, module, text, outer_rules=(), externs=(), *, requires_body=False, spec_only=False):
         self.path = path
         self.module = module
         self.requires_body = requires_body
+        self.spec_only = spec_only
         self.machines, self.objective_modules = {}, set()
         self.plain_machines = set()
         for owner, macro, prefix, span in source_macro_calls(text, module, outer_rules, externs):
@@ -786,15 +781,19 @@ def read_proven(root, *, only=None):
             path.relative_to(root / member).as_posix(): path.read_text() for path in (root / member / "src").rglob("*.rs")
         }
         member_dir = (root / member).resolve()
-        mounts = {}
+        mounts, required, spec_only = {}, set(), set()
         mount_file = member_dir / MOUNT_LIST
         if member == CORE and not mount_file.is_file():
             raise ValueError(f"{member}: missing historical proof mount policy")
         if mount_file.is_file():
             if mount_file.is_symlink():
                 raise ValueError(f"{member}: proof mount policy must be a regular file")
-            mounts = tomllib.loads(mount_file.read_text())["mounts"]
-            if missing := mounts.keys() - set(proven):
+            policy = tomllib.loads(mount_file.read_text())
+            mounts = policy["mounts"]
+            required, spec_only = set(policy["required"]), set(policy["spec_only"])
+            if spec_only - required:
+                raise ValueError(f"{member}: spec-only exceptions must belong to the coverage baseline")
+            if missing := (mounts.keys() | required) - set(proven):
                 raise ValueError(f"{member}: missing pinned proof sources: {sorted(missing)}")
         for relative in proven:
             path = pathlib.PurePosixPath(relative)
@@ -838,11 +837,14 @@ def read_proven(root, *, only=None):
                 expected = f"{crate}::{proof_name}"
             if expected and modules[relative] != expected:
                 raise ValueError(f"{member}/{relative}: expected production module {expected}")
-            found.setdefault(crate, []).append(ProvenFile(
+            file = ProvenFile(
                 posixpath.normpath(f"{member}/{relative}"), modules[relative], texts[relative], rules[relative], externs,
-                requires_body=relative.startswith(PROOF_CLIENTS) or relative in mounts
-                or (member == CORE and native_module is not None),
-            ))
+                requires_body=relative.startswith(PROOF_CLIENTS) or relative in mounts or relative in required,
+                spec_only=relative in spec_only,
+            )
+            if relative in spec_only and any(definition.mode != "Spec" for definition in file.functions):
+                raise ValueError(f"{file.path}: spec-only source contains an Exec or Proof declaration")
+            found.setdefault(crate, []).append(file)
     return found, sourced
 
 
@@ -1086,9 +1088,7 @@ def check_clients(files, records, sourced=()):
         if record.has_body:
             with_bodies.add(file.module)
     for file in clients.values():
-        if file.path in UTILITY_SPECS and all(f.mode == "Spec" for f in file.functions):
-            continue
-        if file.module not in with_bodies:
+        if not file.spec_only and file.module not in with_bodies:
             problems.append(f"{file.path}: no Exec or Proof function body in its module `{file.module}`")
     return problems
 
