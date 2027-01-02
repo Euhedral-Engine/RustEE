@@ -39,6 +39,29 @@ cancellable non-blocking DNS (`AsyncDnsResolver`), a multi-protocol lattice serv
 All pure sans-IO codecs (`piece`, `message`, `parse`, `write`, `proto`, `timeouts`, `station`, `dns::codec`, and
 `client::{pool, redirect, retry, range}`) build with `--no-default-features` on every platform.
 
+## Standalone TCP TLS
+
+A protocol that upgrades an existing socket can pass an empty list to `TlsClientOptions::new_tcp`
+to omit ALPN. For direct TLS, a nonempty list requires the peer to negotiate one of the supplied
+byte strings. The server uses the same policy through `TlsServerOptions::new_tcp` and
+`TlsServerConfig::new_tcp`. These configurations are separate from the HTTP and QUIC helpers.
+
+```rust
+# #[cfg(feature = "tls")]
+# fn postgres(trust: euhedral_net::ClientTrust) -> Result<(), euhedral_net::tls::TlsConfigError> {
+use bytes::Bytes;
+use euhedral_net::{TlsClientConfig, TlsClientOptions};
+
+let options = TlsClientOptions::new_tcp(trust, vec![Bytes::from_static(b"postgresql")]);
+let config = TlsClientConfig::new_tcp(options)?;
+# Ok(())
+# }
+```
+
+`TlsStep::negotiated_alpn_bytes` holds the exact negotiated identifier. The HTTP helper
+`negotiated_alpn` only identifies known HTTP protocols. The driver retains the negotiated
+bytes across kTLS cutover.
+
 ## Zero-copy pieces and strict HTTP/1.1 parsing
 
 `Piece` wraps refcounted `bytes::Bytes` slices; slicing and cloning copy no bytes. `PieceChain` chains pieces and sends them through `euhedral-io`'s `VectoredBuf`

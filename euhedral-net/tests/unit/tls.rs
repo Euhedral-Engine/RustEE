@@ -345,6 +345,7 @@ fn userspace_tls13_and_tls12_handshakes_alpn_data_and_close_notify_vs_raw_eof() 
         assert_eq!(server.phase(), TlsPhase::Userspace);
         assert_eq!(client.negotiated_alpn(), Some(AlpnProtocol::Http11));
         assert_eq!(server.negotiated_alpn(), Some(AlpnProtocol::Http11));
+        assert_eq!(client.negotiated_alpn_bytes(), Some(b"http/1.1".as_slice()));
 
         // Exchange plaintext in both directions.
         client.write_plaintext(b"GET / HTTP/1.1\r\n\r\n").unwrap();
@@ -732,7 +733,7 @@ fn unconfigured_alpn_token_fails_closed_at_handshake_completion() {
     let s_cfg = TlsServerConfig::new(s_opts).unwrap();
 
     // Build a raw rustls client offering a mismatched/unconfigured ALPN ("h2") while restricting
-    // the TlsDriver's allowed_alpn to Http11 only, verifying fail-closed UnconfiguredAlpn.
+    // the driver's ALPN policy to Http11 only, verifying fail-closed UnconfiguredAlpn.
     let mut c_opts = TlsClientOptions::new(ClientTrust::RootStore(roots));
     c_opts.alpn_protocols = vec![AlpnProtocol::Http2];
     c_opts.offload = TlsOffloadMode::UserspaceOnly;
@@ -746,7 +747,7 @@ fn unconfigured_alpn_token_fails_closed_at_handshake_completion() {
     let mut client = TlsDriver::<FakeKtlsSock>::new(
         rustls::Connection::Client(conn),
         TlsOffloadMode::UserspaceOnly,
-        vec![AlpnProtocol::Http11],
+        super::AlpnPolicy::http(&[AlpnProtocol::Http11], false).unwrap(),
         8,
         1 << 23,
     );
@@ -775,6 +776,10 @@ fn unconfigured_alpn_token_fails_closed_at_handshake_completion() {
         }
     }
     assert!(saw_alpn_err, "unconfigured ALPN must fail closed");
+    assert!(matches!(
+        client.write_plaintext(b"payload"),
+        Err(TlsError::InvalidState(_))
+    ));
 }
 
 #[test]
@@ -900,4 +905,193 @@ fn ktls_coalesced_handshake_records_enforce_key_update_and_ticket_cap() {
         driver.handle_ktls_record(TlsRecordType::HANDSHAKE, &[4, 0, 0, 5, 0x01]),
         Err(TlsError::Alert(50))
     ));
+}
+
+fn tcp_pair(
+    client_protocols: Vec<bytes::Bytes>,
+    server_protocols: Vec<bytes::Bytes>,
+    version: TlsProtocolVersion,
+) -> (TlsDriver<FakeKtlsSock>, TlsDriver<FakeKtlsSock>) {
+    let (cert, key, roots) = generate_test_cert();
+    let mut client = TlsClientOptions::new_tcp(ClientTrust::RootStore(roots), client_protocols);
+    let mut server = TlsServerOptions::new_tcp(
+        ServerCertSource::Single {
+            certs: vec![cert],
+            key,
+        },
+        server_protocols,
+    );
+    client.tls_versions = vec![version];
+    server.tls_versions = vec![version];
+    let client = TlsClientConfig::new_tcp(client).unwrap();
+    let server = TlsServerConfig::new_tcp(server).unwrap();
+    assert_eq!(
+        client.rustls_config().alpn_protocols,
+        client.alpn_protocols()
+    );
+    assert_eq!(
+        server.rustls_config().alpn_protocols,
+        server.alpn_protocols()
+    );
+    (
+        client
+            .new_driver(ServerName::try_from("localhost").unwrap())
+            .unwrap(),
+        server.new_driver().unwrap(),
+    )
+}
+
+#[test]
+fn standalone_tcp_negotiates_exact_wire_identifiers_or_omits_alpn() {
+    use bytes::Bytes;
+
+    for version in [TlsProtocolVersion::Tls12, TlsProtocolVersion::Tls13] {
+        let postgres = Bytes::from_static(b"postgresql");
+        let binary = Bytes::from_static(b"\xff\0a");
+        for (client_offer, server_offer, expected) in [
+            (vec![], vec![], None),
+            (
+                vec![postgres.clone()],
+                vec![postgres.clone()],
+                Some(postgres.clone()),
+            ),
+            (
+                vec![postgres.clone(), binary.clone()],
+                vec![binary.clone(), postgres],
+                Some(binary),
+            ),
+        ] {
+            let (mut client, mut server) = tcp_pair(client_offer, server_offer, version);
+            drive_handshake_pair(&mut client, &mut server, KtlsProbe::Unsupported);
+            for driver in [&mut client, &mut server] {
+                assert_eq!(driver.phase(), TlsPhase::Userspace);
+                assert_eq!(driver.negotiated_alpn(), None);
+                assert_eq!(driver.negotiated_alpn_bytes(), expected.as_deref());
+            }
+            let mut wire = Vec::new();
+            client.write_plaintext(b"payload").unwrap();
+            client.drain_outbound_ciphertext(&mut wire).unwrap();
+            let step = server
+                .feed_ciphertext(&wire, KtlsProbe::Unsupported)
+                .unwrap();
+            assert_eq!(step.negotiated_alpn_bytes, expected);
+            assert_eq!(step.negotiated_alpn, None);
+            assert_eq!(server.drain_plaintext().as_slice(), b"payload");
+        }
+    }
+}
+
+#[test]
+fn negotiated_wire_protocol_survives_ktls_cutover() {
+    let token = bytes::Bytes::from_static(b"postgresql");
+    let (mut client, mut server) = tcp_pair(
+        vec![token.clone()],
+        vec![token.clone()],
+        TlsProtocolVersion::Tls13,
+    );
+    drive_handshake_pair(&mut client, &mut server, ALL_KTLS);
+    let backend = FakeKtlsBackend {
+        probe: ALL_KTLS,
+        attach_err: None,
+    };
+    for driver in [&mut client, &mut server] {
+        assert!(matches!(
+            driver
+                .try_cutover_to_ktls(&backend, 1, false, false)
+                .unwrap(),
+            CutoverOutcome::KernelOffload
+        ));
+        assert_eq!(driver.negotiated_alpn_bytes(), Some(token.as_ref()));
+    }
+}
+
+#[test]
+fn required_tcp_protocol_rejects_a_peer_without_alpn() {
+    let token = bytes::Bytes::from_static(b"postgresql");
+    let (mut client, mut server) = tcp_pair(vec![token], vec![], TlsProtocolVersion::Tls13);
+    let mut wire = Vec::new();
+    client.drain_outbound_ciphertext(&mut wire).unwrap();
+    server
+        .feed_ciphertext(&wire, KtlsProbe::Unsupported)
+        .unwrap();
+    wire.clear();
+    server.drain_outbound_ciphertext(&mut wire).unwrap();
+    assert!(matches!(
+        client.feed_ciphertext(&wire, KtlsProbe::Unsupported),
+        Err(TlsError::MissingAlpn)
+    ));
+    assert!(matches!(
+        client.write_plaintext(b"payload"),
+        Err(TlsError::InvalidState(_))
+    ));
+}
+
+#[test]
+fn tcp_wire_names_obey_tls_length_uniqueness_and_transport_constraints() {
+    use bytes::Bytes;
+
+    let (_, _, roots) = generate_test_cert();
+    let config = |protocols| {
+        TlsClientConfig::new_tcp(TlsClientOptions::new_tcp(
+            ClientTrust::RootStore(Arc::clone(&roots)),
+            protocols,
+        ))
+    };
+    for length in [0, 256] {
+        assert!(
+            matches!(config(vec![Bytes::from(vec![0; length])]), Err(TlsConfigError::InvalidAlpnLength(n)) if n == length)
+        );
+    }
+    let max = Bytes::from(vec![0; 255]);
+    assert!(config(vec![max.clone()]).is_ok());
+    assert!(matches!(
+        config(vec![max.clone(), max]),
+        Err(TlsConfigError::DuplicateWireAlpn(_))
+    ));
+    assert!(matches!(
+        config(vec![Bytes::from_static(b"h3")]),
+        Err(TlsConfigError::Http3NotAllowedOnTcp)
+    ));
+    let too_long = (0..=255).map(|i| Bytes::from(vec![i; 255])).collect();
+    assert!(matches!(
+        config(too_long),
+        Err(TlsConfigError::AlpnListTooLong(_))
+    ));
+}
+
+#[test]
+fn http_and_quic_constructors_still_require_http_protocols() {
+    let (cert, key, roots) = generate_test_cert();
+    let client = || {
+        let mut opts = TlsClientOptions::new(ClientTrust::RootStore(Arc::clone(&roots)));
+        opts.alpn_protocols.clear();
+        opts
+    };
+    let server = || {
+        let mut opts = TlsServerOptions::new(ServerCertSource::Single {
+            certs: vec![cert.clone()],
+            key: key.clone_key(),
+        });
+        opts.alpn_protocols.clear();
+        opts
+    };
+    assert!(matches!(
+        TlsClientConfig::new(client()),
+        Err(TlsConfigError::EmptyAlpnProtocols)
+    ));
+    assert!(matches!(
+        TlsServerConfig::new(server()),
+        Err(TlsConfigError::EmptyAlpnProtocols)
+    ));
+    #[cfg(feature = "http3")]
+    {
+        assert!(matches!(
+            TlsClientConfig::new_quic(client()),
+            Err(TlsConfigError::EmptyAlpnProtocols)
+        ));
+        assert!(matches!(
+            TlsServerConfig::new_for_quic(server()),
+            Err(TlsConfigError::EmptyAlpnProtocols)
+        ));
+    }
 }
