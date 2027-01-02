@@ -231,7 +231,7 @@ def declarations(tokens, ends, start, stop, *, ghost=True):
         yield name, path, body
 
 
-def modules_of(crate, texts, inherited_rules=None, *, ghost=True, owners=None):
+def modules_of(crate, texts, inherited_rules=None, *, ghost=True, owners=None, require_resolved=False):
     """Map declared Rust file paths to module names below the crate root."""
     modules = {}
     if owners is None:
@@ -283,6 +283,9 @@ def modules_of(crate, texts, inherited_rules=None, *, ghost=True, owners=None):
                 continue
             candidates = [explicit] if explicit is not None else [ordinary + ".rs", posixpath.join(ordinary, "mod.rs")]
             candidates = [candidate for candidate in candidates if candidate in texts]
+            if require_resolved and not candidates:
+                build = "proof" if ghost else "native"
+                raise ValueError(f"{relative}: unresolved active {build} module {child}")
             if len(candidates) > 1:
                 raise ValueError(f"ambiguous module {child}: {', '.join(candidates)}")
             if candidates:

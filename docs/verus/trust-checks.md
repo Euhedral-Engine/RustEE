@@ -445,7 +445,8 @@ Cargo manifests enable Verus. For an ordinary proof, label its source
 `// verus: proven`, update the crate's proof inventory, and declare
 Verus-only modules under the Verus cfg in the owning module's `verus/`
 folder. The audit resolves the checked module and source path from the
-declarations. A production source with executable definitions must be
+declarations. An active declaration must resolve to a source in the audit
+inputs. A production source with executable definitions must be
 present in the native build. The audit rejects a proof source that replaces
 a native module owned by another file or an inline declaration. Shared
 production sources keep their native module identity.

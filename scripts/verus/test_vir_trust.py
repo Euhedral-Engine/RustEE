@@ -739,6 +739,18 @@ class ProductionCore(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "proof module euhedral_core::runtime replaces native owner"):
                     vir_trust.read_proven(self.root)
 
+    def test_an_unresolved_native_declaration_cannot_hide_a_competing_owner(self):
+        source = "src/verus/checked.rs"
+        (self.core / source).write_text("proof fn checked() {}")
+        (self.core / "native.rs").write_text("fn runtime() {}")
+        lib = self.core / "src/lib.rs"
+        lib.write_text(lib.read_text() +
+                       '#[cfg(not(verus_keep_ghost))] #[path = "../native.rs"] mod runtime;'
+                       '#[cfg(verus_keep_ghost)] #[path = "verus/checked.rs"] mod runtime;')
+        self.list_sources("src/ingest/slot.rs", source)
+        with self.assertRaisesRegex(ValueError, "unresolved active native module euhedral_core::runtime"):
+            vir_trust.read_proven(self.root)
+
     def test_an_executable_production_proof_requires_a_native_source(self):
         source = "src/verus/ordinary.rs"
         (self.core / source).write_text("fn runtime() {}")
@@ -984,7 +996,7 @@ class MountedProofClients(unittest.TestCase):
         for declaration, problem in (
             ("", "no module"),
             (self.MOUNT.replace("verus_keep_ghost", "test"), "no module"),
-            (self.MOUNT.replace(self.CLIENT, "tests/unit/queues/other.rs"), "no module"),
+            (self.MOUNT.replace(self.CLIENT, "tests/unit/queues/other.rs"), "unresolved active proof module"),
             (self.MOUNT + self.MOUNT.replace("mod actual_arc_role_control", "mod again"), "ambiguous module"),
         ):
             with self.subTest(declaration=declaration):
