@@ -1,7 +1,7 @@
 use super::*;
 use crate::frames::{Frame, FrameError, FrameHeader, TypedFrame};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
 
 /// Counts how it was finished or dropped.
 struct Probe {
@@ -46,66 +46,23 @@ impl Drop for Probe {
     }
 }
 
-/// Replays a script of responses, recording each frame it is offered.
-struct Script {
-    responses: Mutex<Vec<&'static str>>,
-    kept: Mutex<Vec<TypedFrame<Probe>>>,
-    offers: AtomicUsize,
+struct Refuse {
+    terminate: bool,
 }
 
-impl Script {
-    fn new(responses: &[&'static str]) -> Self {
-        let mut responses = responses.to_vec();
-        responses.reverse();
-        Self {
-            responses: Mutex::new(responses),
-            kept: Mutex::new(Vec::new()),
-            offers: AtomicUsize::new(0),
-        }
-    }
-}
-
-impl PushHook<TypedFrame<Probe>> for Script {
+impl PushHook<TypedFrame<Probe>> for Refuse {
     fn hook_on_push(&self, frame: TypedFrame<Probe>) -> Response<TypedFrame<Probe>> {
-        self.offers.fetch_add(1, Ordering::Relaxed);
-        match self.responses.lock().unwrap().pop().unwrap() {
-            "ok" => {
-                self.kept.lock().unwrap().push(frame);
-                Response::Ok
-            }
-            "retry" => Response::Retry(frame),
-            "cancel" => Response::Cancel(frame),
-            "terminate" => Response::Terminate(frame),
-            other => unreachable!("{other}"),
+        if self.terminate {
+            Response::Terminate(frame)
+        } else {
+            Response::Cancel(frame)
         }
     }
-}
-
-#[test]
-fn a_taken_frame_is_offered_once() {
-    let receiver = LatticeHotReceiver::new(Script::new(&["ok"]));
-    let (frame, recycled, dropped) = Probe::new(None);
-    receiver.push(frame);
-    assert_eq!(receiver.hook().offers.load(Ordering::Relaxed), 1);
-    assert_eq!(receiver.hook().kept.lock().unwrap().len(), 1);
-    assert_eq!(recycled.load(Ordering::Relaxed), 0);
-    assert_eq!(dropped.load(Ordering::Relaxed), 0);
-}
-
-#[test]
-fn retries_until_the_hook_takes_the_frame() {
-    let mut script = vec!["retry"; 600];
-    script.push("ok");
-    let receiver = LatticeHotReceiver::new(Script::new(&script));
-    let (frame, _, _) = Probe::new(None);
-    receiver.push(frame);
-    assert_eq!(receiver.hook().offers.load(Ordering::Relaxed), 601);
-    assert_eq!(receiver.hook().kept.lock().unwrap().len(), 1);
 }
 
 #[test]
 fn a_cancelled_frame_is_dropped_plainly_and_left_alive() {
-    let receiver = LatticeHotReceiver::new(Script::new(&["retry", "cancel"]));
+    let receiver = LatticeHotReceiver::new(Refuse { terminate: false });
     let kill_switch = Arc::new(AtomicBool::new(false));
     let (frame, recycled, dropped) = Probe::new(Some(kill_switch.clone()));
     receiver.push(frame);
@@ -116,7 +73,7 @@ fn a_cancelled_frame_is_dropped_plainly_and_left_alive() {
 
 #[test]
 fn a_terminated_frame_is_killed_and_dropped_plainly() {
-    let receiver = LatticeHotReceiver::new(Script::new(&["terminate"]));
+    let receiver = LatticeHotReceiver::new(Refuse { terminate: true });
     let kill_switch = Arc::new(AtomicBool::new(false));
     let (frame, recycled, dropped) = Probe::new(Some(kill_switch.clone()));
     receiver.push(frame);

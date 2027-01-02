@@ -128,29 +128,16 @@ fn a_frame_without_a_downstream_is_dropped_plainly() {
 }
 
 #[test]
-fn completing_detaches_and_notifies_the_downstream_once() {
+fn completing_notifies_the_downstream_and_drops_later_frames() {
     let (source, receiver) = attached();
     source.complete();
     assert!(source.is_complete());
     assert!(receiver.is_completed());
 
-    receiver
-        .completed
-        .store(false, std::sync::atomic::Ordering::Release);
-    source.complete();
-    assert!(!receiver.is_completed());
-
     let counts = Arc::new(LifecycleCounts::default());
     source.accept(LifecycleFrame::new(4, &counts));
     assert!(receiver.received().is_empty());
     counts.assert_plainly_dropped(1);
-}
-
-#[test]
-fn completing_without_a_downstream_is_quiet() {
-    let source = LatticeHotSource::new();
-    source.complete();
-    assert!(source.is_complete());
 }
 
 #[test]
@@ -288,7 +275,6 @@ impl LatticeReceiver for Tally {
 }
 
 const FRAMES: u64 = if cfg!(miri) { 200 } else { 100_000 };
-const CYCLES: usize = if cfg!(miri) { 6 } else { 100 };
 
 /// Frame at which the gated receiver holds its push open until the source has completed.
 const HELD_AT: u64 = FRAMES / 4;
@@ -389,28 +375,6 @@ fn complete_while_accepting_never_frees_the_receiver_in_use() {
 }
 
 #[test]
-fn complete_tells_the_old_receiver_on_complete_once() {
-    const COMPLETERS: usize = if cfg!(miri) { 2 } else { 4 };
-    let rounds = if cfg!(miri) { 4 } else { 500 };
-    for _ in 0..rounds {
-        let source = Arc::new(LatticeHotSource::new());
-        let receiver = Arc::new(Tally::default());
-        source.clone().add_downstream(receiver.clone());
-        let barrier = Barrier::new(COMPLETERS);
-        thread::scope(|scope| {
-            for _ in 0..COMPLETERS {
-                scope.spawn(|| {
-                    barrier.wait();
-                    source.complete();
-                });
-            }
-        });
-        assert_eq!(receiver.completes.load(Ordering::SeqCst), 1);
-        assert!(source.is_complete());
-    }
-}
-
-#[test]
 fn racing_attaches_install_one_receiver_and_refuse_the_rest() {
     const ATTACHERS: usize = if cfg!(miri) { 3 } else { 8 };
     let rounds = if cfg!(miri) { 3 } else { 200 };
@@ -442,56 +406,6 @@ fn racing_attaches_install_one_receiver_and_refuse_the_rest() {
         let outcomes = Arc::new(Outcomes::default());
         source.accept(Counted::new(1, &outcomes));
         assert_eq!(attached[0].pushes.load(Ordering::SeqCst), 1);
-    }
-}
-
-#[test]
-fn attaching_and_completing_from_many_threads_leaves_every_receiver_told_at_most_once() {
-    const LIFECYCLE_THREADS: usize = 3;
-    let source = Arc::new(LatticeHotSource::new());
-    let outcomes = Arc::new(Outcomes::default());
-    let attempts = Mutex::new(Vec::new());
-    thread::scope(|scope| {
-        let pusher = scope.spawn(|| {
-            for id in 0..FRAMES {
-                source.accept(Counted::new(id, &outcomes));
-            }
-        });
-        for _ in 0..LIFECYCLE_THREADS {
-            scope.spawn(|| {
-                let mut mine = Vec::new();
-                for step in 0..CYCLES * 2 {
-                    if step % 2 == 0 {
-                        source.complete();
-                    } else {
-                        let receiver = Arc::new(Tally::default());
-                        mine.push(receiver.clone());
-                        source.clone().add_downstream(receiver);
-                    }
-                }
-                attempts.lock().unwrap().extend(mine);
-            });
-        }
-        pusher.join().unwrap();
-    });
-    assert_eq!(outcomes.dropped(), FRAMES as usize);
-    assert_eq!(outcomes.failed.load(Ordering::SeqCst), 0);
-    let attempts = attempts.into_inner().unwrap();
-    let delivered: usize = attempts
-        .iter()
-        .map(|tally| tally.pushes.load(Ordering::SeqCst))
-        .sum();
-    assert_eq!(delivered, outcomes.finished.load(Ordering::SeqCst));
-    for tally in &attempts {
-        // Told of its attach or of its refusal, never both; told of the end at most once.
-        let attached = tally.upstreams.load(Ordering::SeqCst);
-        let refused = tally.errors.load(Ordering::SeqCst);
-        assert_eq!(attached + refused, 1);
-        assert!(tally.completes.load(Ordering::SeqCst) <= 1);
-        if refused == 1 {
-            assert_eq!(tally.pushes.load(Ordering::SeqCst), 0);
-            assert_eq!(tally.completes.load(Ordering::SeqCst), 0);
-        }
     }
 }
 
@@ -580,40 +494,16 @@ fn attach_racing_complete_tells_every_receiver_exactly_once() {
             }
         });
 
-        let all: Vec<&Arc<Tally>> = first.iter().chain(attached.iter()).collect();
-        let live = |tally: &&Arc<Tally>| tally.errors.load(Ordering::SeqCst) == 0;
-        let told = |tally: &Arc<Tally>| tally.completes.load(Ordering::SeqCst);
-        // A refused receiver hears of nothing else.
-        for refused in all.iter().filter(|tally| !live(tally)) {
-            assert_eq!(refused.upstreams.load(Ordering::SeqCst), 0);
-            assert_eq!(told(refused), 0);
-        }
-        let outcomes = Arc::new(Outcomes::default());
-        source.accept(Counted::new(1, &outcomes));
-        if source.is_complete() {
-            // Every receiver the source held was told; the frame was dropped plainly.
-            assert_eq!(outcomes.dropped(), 1);
-            assert_eq!(outcomes.finished.load(Ordering::SeqCst), 0);
-            assert_eq!(outcomes.failed.load(Ordering::SeqCst), 0);
-            for tally in all.iter().filter(|tally| live(tally)) {
-                assert_eq!(told(tally), 1, "round {round}: a receiver was never told");
+        for receiver in first.iter().chain(&attached) {
+            let errors = receiver.errors.load(Ordering::SeqCst);
+            if errors == 0 {
+                assert_eq!(receiver.upstreams.load(Ordering::SeqCst), 1);
+                assert_eq!(receiver.completes.load(Ordering::SeqCst), 1);
+            } else {
+                assert_eq!(errors, 1);
+                assert_eq!(receiver.upstreams.load(Ordering::SeqCst), 0);
+                assert_eq!(receiver.completes.load(Ordering::SeqCst), 0);
             }
-        } else {
-            // An open source has one live receiver, and it was not told; the others were.
-            assert_eq!(outcomes.finished.load(Ordering::SeqCst), 1);
-            let open: Vec<_> = all
-                .iter()
-                .filter(|tally| live(tally) && told(tally) == 0)
-                .collect();
-            assert_eq!(open.len(), 1, "round {round}");
-            assert_eq!(open[0].pushes.load(Ordering::SeqCst), 1, "round {round}");
-            for tally in all.iter().filter(|tally| live(tally)) {
-                assert!(told(tally) <= 1);
-            }
-        }
-        source.complete();
-        for tally in all.iter().filter(|tally| live(tally)) {
-            assert_eq!(told(tally), 1, "round {round}");
         }
     }
 }

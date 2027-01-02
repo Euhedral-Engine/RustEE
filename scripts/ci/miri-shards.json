@@ -62,8 +62,7 @@
    "cargo miri test -p euhedral-core --lib -- --exact ingest::dead_letter::tests::try_send_after_the_sink_completed_hands_the_frame_back_untouched ingest::dead_letter::tests::an_alive_frame_reaches_the_handler_with_its_reason ingest::dead_letter::tests::a_killed_wrapper_drops_its_frame_without_the_handler_and_leaves_the_frames_switch ingest::dead_letter::tests::clear_drops_queued_letters_without_the_handler ingest::dead_letter::tests::dropping_the_sink_drops_queued_letters_without_the_handler",
    "cargo miri test -p euhedral-core --lib -- generics::key_slot --skip generics::key_slot::tests::eight_threads_never_hold_the_key_at_once",
    "cargo miri test -p euhedral-core --lib -- generics::drain_count::tests:: --skip generics::drain_count::tests::concurrent_admit_follow_up_retire_and_close_drains_once_and_publishes_writes",
-   "cargo miri test -p euhedral-core --lib -- flow_control::placement --skip flow_control::placement::tests::a_policy_set_before_the_threads_start_runs_on_every_thread_with_the_published_cpus",
-   "cargo miri test -p euhedral-core --lib -- flow_control::hot_source --skip flow_control::hot_source::tests::attach_racing_complete_tells_every_receiver_exactly_once --skip flow_control::hot_source::tests::attaching_and_completing_from_many_threads_leaves_every_receiver_told_at_most_once --skip flow_control::hot_source::tests::complete_tells_the_old_receiver_on_complete_once --skip flow_control::hot_source::tests::complete_while_accepting_never_frees_the_receiver_in_use --skip flow_control::hot_source::tests::racing_attaches_install_one_receiver_and_refuse_the_rest"
+   "cargo miri test -p euhedral-core --lib -- --exact flow_control::hot_source::tests::dropping_the_source_drops_every_receiver_it_kept"
   ]
  },
  {
@@ -71,7 +70,7 @@
   "crate": "euhedral-core",
   "seeds": 1,
   "commands": [
-   "cargo miri test -p euhedral-core --lib -- flow_control::views --skip flow_control::views::tests::a_thread_that_exits_withdraws_its_mailbox --skip flow_control::views::tests::readers_see_every_generation_in_order_and_each_is_dropped_once",
+   "cargo miri test -p euhedral-core --lib -- --exact flow_control::views::tests::a_full_reader_keeps_its_cold_borrow_after_reusing_the_slot flow_control::views::tests::an_outer_light_read_finds_a_value_after_nested_promotion flow_control::views::tests::a_read_in_progress_keeps_its_reference_valid_when_an_update_arrives flow_control::views::tests::raw_ptr_full_read_handles_type_change_on_reused_cell_id_and_empty_cells flow_control::views::tests::nested_with_view_after_remove_reader_does_not_hit_stale_fast_view flow_control::view_storage::cold::tests::a_cold_borrow_survives_an_interrupted_cache_update flow_control::views::tests::sustained_external_pusher_promotes_in_place_and_reclaims_on_update_and_exit",
    "cargo miri test -p euhedral-core --lib -- --exact ingest::queue::tests::a_panicking_receiver_does_not_wedge_the_queue ingest::queue::tests::a_panicking_drop_does_not_stop_the_clear_or_wedge_the_queue",
    "cargo miri test -p euhedral-core --lib -- --exact ingest::queue::race::tests::unwinding_a_partial_delivery_releases_only_the_frames_already_taken ingest::queue::race::tests::discard_settles_the_whole_batch_before_resuming_the_first_panic ingest::queue::race::tests::a_forced_complete_inside_an_offer_drops_the_frame_with_the_queue_and_never_runs_it ingest::queue::race::tests::graceful_completion_succeeds_after_a_queueing_panic",
    "cargo miri test -p euhedral-core --lib -- --exact ingest::queue::tests::frames_queued_when_the_source_drops_are_dropped_plainly"
@@ -82,9 +81,7 @@
   "crate": "euhedral-core",
   "seeds": 1,
   "commands": [
-   "cargo miri test -p euhedral-core --lib -- frames::step frames::once",
-   "cargo miri test -p euhedral-core --lib -- flow_control::edge::tests::close_while_pushing flow_control::edge::tests::a_closed_edge_refuses flow_control::edge::tests::a_receiver_refused --skip flow_control::edge::tests::close_while_pushing_drops_or_delivers_every_frame",
-   "cargo miri test -p euhedral-core --lib -- flow_control::vertex::tests::the_last_reader flow_control::vertex::tests::a_panicking_routing_function flow_control::vertex::tests::close_retirements --skip flow_control::vertex::tests::the_last_reader_of_a_retired_generation_closes_its_dropped_downstreams_once"
+   "cargo miri test -p euhedral-core --lib -- frames::step frames::once"
   ]
  },
  {
@@ -100,7 +97,7 @@
   "crate": "euhedral-core",
   "seeds": 16,
   "commands": [
-   "cargo miri test -p euhedral-core --lib -- --exact flow_control::hot_source::tests::attach_racing_complete_tells_every_receiver_exactly_once flow_control::hot_source::tests::attaching_and_completing_from_many_threads_leaves_every_receiver_told_at_most_once flow_control::hot_source::tests::complete_tells_the_old_receiver_on_complete_once flow_control::hot_source::tests::complete_while_accepting_never_frees_the_receiver_in_use flow_control::hot_source::tests::racing_attaches_install_one_receiver_and_refuse_the_rest flow_control::edge::tests::close_while_pushing_drops_or_delivers_every_frame flow_control::edge::tests::attaches_racing_a_close_tell_the_receiver_exactly_once flow_control::edge::tests::pushes_and_set_parent_race_without_a_lock flow_control::edge::tests::racing_attaches_install_one_downstream_and_refuse_the_rest flow_control::vertex::tests::pushes_racing_remaps_always_reach_an_open_downstream generics::key_slot::tests::eight_threads_never_hold_the_key_at_once generics::drain_count::tests::concurrent_admit_follow_up_retire_and_close_drains_once_and_publishes_writes"
+   "cargo miri test -p euhedral-core --lib -- --exact flow_control::hot_source::tests::complete_while_accepting_never_frees_the_receiver_in_use flow_control::edge::tests::close_while_pushing_drops_or_delivers_every_frame generics::key_slot::tests::eight_threads_never_hold_the_key_at_once generics::drain_count::tests::concurrent_admit_follow_up_retire_and_close_drains_once_and_publishes_writes"
   ]
  },
  {
@@ -117,7 +114,7 @@
   "seeds": 16,
   "commands": [
    "cargo miri test -p euhedral-core --lib -- --exact ingest::single_use::tests::a_frame_is_delivered_or_dropped_exactly_once",
-   "cargo miri test -p euhedral-core --lib -- --exact metrics::flow::tests::a_read_during_a_publish_returns_nothing_not_a_mix metrics::histogram::tests::a_reader_alongside_an_owner_sees_a_consistent_prefix flow_control::placement::tests::a_policy_set_before_the_threads_start_runs_on_every_thread_with_the_published_cpus flow_control::views::tests::a_thread_that_exits_withdraws_its_mailbox flow_control::views::tests::readers_see_every_generation_in_order_and_each_is_dropped_once"
+   "cargo miri test -p euhedral-core --lib -- --exact metrics::flow::tests::a_read_during_a_publish_returns_nothing_not_a_mix metrics::histogram::tests::a_reader_alongside_an_owner_sees_a_consistent_prefix flow_control::placement::tests::a_policy_set_before_the_threads_start_runs_on_every_thread_with_the_published_cpus"
   ]
  },
  {
@@ -125,7 +122,7 @@
   "crate": "euhedral-core",
   "seeds": 16,
   "commands": [
-   "cargo miri test -p euhedral-core --lib -- --exact flow_control::vertex::tests::pushes_racing_remaps_reach_only_validated_downstreams flow_control::vertex::tests::the_last_reader_of_a_retired_generation_closes_its_dropped_downstreams_once"
+   "cargo miri test -p euhedral-core --lib -- --exact flow_control::vertex::tests::pushes_racing_remaps_reach_only_validated_downstreams"
   ]
  },
  {

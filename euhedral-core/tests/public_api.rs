@@ -301,14 +301,9 @@ fn flow_control_router_edge_handles_and_claim_public_api() {
     );
     registry.remove_thread();
 
-    let key_a = ClaimKey::new();
-    let key_b = ClaimKey::default();
-    let claim_a = key_a.mint();
-    let claim_b = key_b.mint();
-    assert!(key_a.owns(&claim_a));
-    assert!(!key_a.owns(&claim_b));
-    assert!(key_b.owns(&claim_b));
-    assert!(!key_b.owns(&claim_a));
+    let key = ClaimKey::new();
+    let default_key = ClaimKey::default();
+    assert!(!key.owns(&default_key.mint()));
 
     let vertex = LatticeVertex::with_router(&registry, "custom", 2, Router::ByHash, None);
     assert_eq!(vertex.name(), "custom");

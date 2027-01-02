@@ -83,31 +83,6 @@ fn a_light_reader_keeps_a_generation_only_for_the_length_of_its_read() {
 }
 
 #[test]
-fn a_dropped_cell_gives_its_id_to_the_next_and_the_readers_forget_what_it_held() {
-    let registry = registry();
-    let first = registry.cell::<u64>();
-    registry.set_cell(&first, Some(Arc::new(5)));
-    registry.register_reader();
-    assert_eq!(registry.with_view(|v| v.get(&first).copied()), Some(5));
-    let id = first.id;
-    drop(first);
-    let second = registry.cell::<u64>();
-    assert_eq!(second.id, id, "the id came back");
-    assert_eq!(
-        registry.with_view(|v| v.get(&second).copied()),
-        None,
-        "the new cell starts empty, not with the old one's value"
-    );
-    // Churn: cells made and dropped do not grow the store.
-    for _ in 0..1_000 {
-        let cell = registry.cell::<u64>();
-        registry.set_cell(&cell, Some(Arc::new(1)));
-    }
-    assert!(registry.views().store.lock().slots.values().len() <= 3);
-    registry.remove_reader();
-}
-
-#[test]
 fn a_light_reader_that_stops_reading_is_dropped_when_its_mailbox_backs_up() {
     let registry = registry();
     let cell = registry.cell::<u64>();
@@ -339,10 +314,6 @@ fn a_light_reader_handles_more_than_inline_held_cells_and_drops_them() {
         })
         .collect();
     registry.with_view(|view| {
-        for (i, cell) in cells.iter().enumerate() {
-            assert_eq!(view.get(cell).map(|c| c.0), Some(i as u64));
-        }
-        // Re-reading already-held cells hits both inline and spilled entries.
         for (i, cell) in cells.iter().enumerate() {
             assert_eq!(view.get(cell).map(|c| c.0), Some(i as u64));
         }

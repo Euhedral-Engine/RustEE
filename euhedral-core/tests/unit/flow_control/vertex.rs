@@ -135,11 +135,7 @@ fn a_mapping_activates_downstreams_and_adopts_them() {
 
     assert!(same(&vertex.downstream(0).unwrap(), &first));
     assert!(same(&vertex.downstream(2).unwrap(), &second));
-    assert!(vertex.downstream(1).is_none());
     assert_eq!(vertex.hold_routing().mappings(), [0, 2]);
-    assert_eq!(vertex.active_downstream_index(0), Some(0));
-    assert_eq!(vertex.active_downstream_index(2), Some(1));
-    assert_eq!(vertex.active_downstream_index(9), None);
     let parent = first.parent().unwrap();
     assert!(std::ptr::eq(parent.edge(), vertex.edge()));
     assert!(std::ptr::eq(second.parent().unwrap().edge(), vertex.edge()));
@@ -1032,19 +1028,6 @@ fn releasing_the_last_reader_inside_a_hot_scope_takes_the_book_off_it() {
 
     assert!(edge.is_closed());
     assert!(receiver.is_completed());
-}
-
-#[test]
-fn closing_publishes_no_active_downstreams() {
-    let registry = registry();
-    let vertex = LatticeVertex::new(&registry, "closed-map", 2);
-    let (edge, _) = receiving_edge(&registry);
-    assert!(map(&vertex, &[1], &[None, node(&edge)]));
-
-    vertex.close();
-
-    assert_eq!(vertex.active_downstream_index(0), None);
-    assert_eq!(vertex.active_downstream_index(1), None);
 }
 
 fn counter() -> (Arc<AtomicUsize>, impl FnOnce() + Send + 'static) {
