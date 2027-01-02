@@ -142,6 +142,8 @@ FLOW_MODULES = {
     "src/flow_control/vertex/operations.rs": "flow_control::vertex_operations",
     "src/flow_control/view_storage.rs": "flow_control::view_storage",
     "src/flow_control/view_cold.rs": "flow_control::view_storage::cold",
+    "src/flow_control/view_epoch.rs": "flow_control::view_storage::epoch",
+    "src/flow_control/view_read.rs": "flow_control::view_storage::read",
     "src/flow_control/wake.rs": "flow_control::wake",
 }
 ROUTING_POLICY_MODULE = "euhedral_core::flow_control::routing_policy"
@@ -183,6 +185,19 @@ INFERRED_SPEC_READ = ["UnfinalizedReadKind", ":preliminary_kind", ["ReadKind", "
 # projections, inferred read IDs, types, local kinds and references must match.
 # The audit requires the exact multiset per function.
 CORE_ENUM_RESOLUTIONS = {
+    "euhedral_core::flow_control::view_storage::cold::impl&%1::_VERUS_VERIFIED_read": (
+        "6fbf9a6b3eae7013e58b5e2b255c58efb85e3b339d232e27a3d2c1e5ac874232",
+    ),
+    "euhedral_core::flow_control::view_storage::impl&%8::read": (
+        "669b8ec898669974ee4f71bd1b64e6d057edfdbd48a178a1a36026e265012e72",
+    ),
+    "euhedral_core::flow_control::view_storage::impl&%17::_VERUS_VERIFIED_get": (
+        "9cd159e8a6531b66a64b35000546bae9266196de2fa9dbeb8fe122a9b181434c",
+    ),
+    "euhedral_core::flow_control::view_storage::impl&%17::_VERUS_VERIFIED_read": (
+        "e51adca7ce15dd05044ec18e2df563451d30a6008c4e7048d0cb23c6c9e1923a",
+        "e51adca7ce15dd05044ec18e2df563451d30a6008c4e7048d0cb23c6c9e1923a",
+    ),
     "euhedral_core::verus::frame_batch::cursor::impl&%0::advance": (
         "d734de68ce8c939b686a6a792f6f4b20fcdf6ab7114b619a3637dee70ab87ab2",
         "248fa3f9fe2ce8022c611ac431e806cb8d985f70f6da03840fa11cae409ff07c",

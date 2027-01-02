@@ -5891,6 +5891,7 @@ fn ghost_only_problems(
         if !is_keep_ghost_attribute(tokens, at)
             || super::flow_control::allows_upstream_custody(path, tokens, at)
             || super::flow_control::allows_roster_custody(path, tokens, at)
+            || super::flow_control::allows_view_proof_item(path, tokens, at)
         {
             continue;
         }

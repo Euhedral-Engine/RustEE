@@ -71,6 +71,8 @@ Both cache histories preserve all owners held before a read.
   cache or snapshot reference.
 - Standard reference counting, RefCell guard continuity, Cell movement,
   Any projection, and payload destructors supply their native semantics.
+  The weak-reference duplication wrapper calls standard Weak::clone and
+  preserves the referenced allocation identity.
   Placement replacement requires synchronized exclusive access. Both
   callback paths borrow the current policy and use the selected CPU set,
   with lazy fallback for an absent set. Registry CPU publication and

@@ -12,6 +12,7 @@ const SCHEDULE: &str = "euhedral-core/src/flow_control/upstream_schedule.rs";
 const HOT_SLOT: &str = "euhedral-core/src/flow_control/hot_source/slot.rs";
 const IDENTITY: &str = "euhedral-core/src/flow_control/identity.rs";
 const PLACEMENT: &str = "euhedral-core/src/flow_control/placement.rs";
+const VIEW_EPOCH: &str = "euhedral-core/src/flow_control/view_epoch.rs";
 const VIEW_STORAGE: &str = "euhedral-core/src/flow_control/view_storage.rs";
 const EDGE_SLOT: &str = "euhedral-core/src/flow_control/edge_slot.rs";
 const EDGE_TEARDOWN: &str = "euhedral-core/src/flow_control/edge_slot/teardown.rs";
@@ -133,31 +134,16 @@ const NATIVE_PLACEMENT: &[&str] = &[
     }
 }"##,
 ];
-const NATIVE_VIEW_STORAGE: &[&str] = &[
-    r##"impl<T> Drop for Held<T> {
+const NATIVE_EPOCH: &[&str] = &[
+    "pub(in crate::flow_control) type EpochLabel = ();",
+    "const _: () = assert!(size_of::<CellEpoch<u8>>() == size_of::<u64>());",
+];
+const NATIVE_VIEW_STORAGE: &[&str] = &[r##"impl<T> Drop for Held<T> {
     #[inline]
     fn drop(&mut self) {
         self.release_inline();
     }
-}"##,
-    r##"impl Clone for SnapshotSlot {
-    fn clone(&self) -> Self {
-        match self {
-            Self::Empty => Self::Empty,
-            Self::Full(owner) => Self::Full(owner.clone()),
-            Self::Light(weak) => Self::Light(weak.clone()),
-        }
-    }
-}"##,
-    r##"impl Clone for EntryValue {
-    fn clone(&self) -> Self {
-        Self {
-            raw_ptr: self.raw_ptr,
-            slot: self.slot.clone(),
-        }
-    }
-}"##,
-];
+}"##];
 const NATIVE_VERTEX_OPERATIONS: &[&str] = &[
     "use crate::frames::decode_origin;",
     "use crate::utils::math::unsigned_multiply_high;",
@@ -167,7 +153,7 @@ const NATIVE_SCHEDULE: &[&str] = &["use crate::utils::math::unsigned_multiply_hi
 const NATIVE_BINDINGS: &[(&str, &str)] = &[
     (
         "euhedral-core/src/flow_control/views.rs",
-        "09efb2bcb6ad579da90e10bec09eec4d0bafe3bc77cdf862ceb37b9ec80235a1",
+        "a17e7f506de90f184d61b898ef4fc3f532e270193d07c802174eefeda535aacd",
     ),
     (
         "euhedral-core/src/flow_control/edge.rs",
@@ -244,6 +230,9 @@ fn native_item(item: &str) -> Vec<Token> {
 }
 
 pub(super) fn allows_native_item(path: &str, body: &[Token], start: usize) -> bool {
+    if path == VIEW_EPOCH && epoch_marker(body, start, "#[cfg(not(verus_keep_ghost))]") {
+        return true;
+    }
     let items = match path {
         MODULE => NATIVE_MODULE,
         RECEIVER => NATIVE_RECEIVER,
@@ -251,6 +240,7 @@ pub(super) fn allows_native_item(path: &str, body: &[Token], start: usize) -> bo
         HOT_SLOT => NATIVE_HOT_SLOT,
         IDENTITY => NATIVE_IDENTITY,
         PLACEMENT => NATIVE_PLACEMENT,
+        VIEW_EPOCH => NATIVE_EPOCH,
         VIEW_STORAGE => NATIVE_VIEW_STORAGE,
         EDGE_SLOT => NATIVE_EDGE_SLOT,
         VERTEX_OPERATIONS => NATIVE_VERTEX_OPERATIONS,
@@ -273,6 +263,40 @@ pub(super) fn allows_test_mount(path: &str, body: &[Token], start: usize) -> boo
     .any(|item| unique_item_start(body, &tokens(item)) == Some(start))
 }
 
+fn epoch_marker(body: &[Token], at: usize, attribute: &str) -> bool {
+    let declaration = tokens(
+        r#"pub(in crate::flow_control) struct CellEpoch<T> {
+        number: u64,
+        #[allow(dead_code, reason = "erased persistent type fact")]
+        fact: Tracked<PublicationFact<EpochLabel>>,
+        #[cfg(verus_keep_ghost)]
+        marker: PhantomData<T>,
+        #[cfg(not(verus_keep_ghost))]
+        marker: PhantomData<fn(T) -> T>,
+    }"#,
+    );
+    unique_item_start(body, &declaration).is_some_and(|start| {
+        unique_item_start(&declaration, &tokens(attribute))
+            .is_some_and(|offset| start + offset == at)
+    })
+}
+
+pub(super) fn allows_view_proof_item(path: &str, body: &[Token], at: usize) -> bool {
+    let declaration = match path {
+        VIEW_EPOCH if epoch_marker(body, at, "#[cfg(verus_keep_ghost)]") => return true,
+        VIEW_EPOCH => "pub(in crate::flow_control) type EpochLabel = spec_fn(nat) -> bool;",
+        VIEW_STORAGE => "pub(super) type LightContents = CellContents<Held<Value>>;",
+        "euhedral-core/src/flow_control/view_cold.rs" => {
+            "pub(super) type ColdContents = MoveContents<ColdValues>;"
+        }
+        _ => return false,
+    };
+    unique_item_start(
+        body,
+        &tokens(&format!("#[cfg(verus_keep_ghost)] {declaration}")),
+    ) == Some(at)
+}
+
 pub(super) fn allows_leaf_mount(path: &str, body: &[Token], at: usize) -> bool {
     let mounts: &[&str] = match path {
         EDGE_SLOT => &[
@@ -287,6 +311,8 @@ pub(super) fn allows_leaf_mount(path: &str, body: &[Token], at: usize) -> bool {
         VIEW_STORAGE => &[
             r#"#[path = "verus/view_native.rs"] pub(super) mod native;"#,
             r#"#[path = "view_cold.rs"] pub(super) mod cold;"#,
+            r#"#[path = "view_epoch.rs"] pub(super) mod epoch;"#,
+            r#"#[path = "view_read.rs"] pub(super) mod read;"#,
         ],
         MODULE => &[
             r#"#[path = "vertex/operations.rs"] mod vertex_operations;"#,
@@ -639,6 +665,7 @@ fn shared_root_mount(mut body: &[Token]) -> bool {
 pub(super) fn problems(sources: &[Source]) -> Vec<String> {
     let mut problems = Vec::new();
     for (path, native_items, shared_item) in [
+        (VIEW_EPOCH, NATIVE_EPOCH, "verus! {"),
         (MODULE, NATIVE_MODULE, "pub mod hot_receiver;"),
         (RECEIVER, NATIVE_RECEIVER, "verus! {"),
         (SCHEDULE, NATIVE_SCHEDULE, "verus! {"),
@@ -672,16 +699,23 @@ pub(super) fn problems(sources: &[Source]) -> Vec<String> {
             ));
         }
     }
-    let cold_mount = tokens(r#"#[path = "view_cold.rs"] pub(super) mod cold;"#);
+    let view_mounts = [
+        r#"#[path = "view_cold.rs"] pub(super) mod cold;"#,
+        r#"#[path = "view_epoch.rs"] pub(super) mod epoch;"#,
+        r#"#[path = "view_read.rs"] pub(super) mod read;"#,
+    ];
     if !sources
         .iter()
         .find(|source| source.path == VIEW_STORAGE)
         .is_some_and(|source| {
-            unconditional_item_start(&tokens(&source.text), &cold_mount).is_some()
+            let body = tokens(&source.text);
+            view_mounts
+                .iter()
+                .all(|mount| unconditional_item_start(&body, &tokens(mount)).is_some())
         })
     {
         problems.push(format!(
-            "{VIEW_STORAGE}:1: cold view storage must use its shared module"
+            "{VIEW_STORAGE}:1: cold storage and typed epochs must use their shared modules"
         ));
     }
     let root = "euhedral-core/src/lib.rs";
