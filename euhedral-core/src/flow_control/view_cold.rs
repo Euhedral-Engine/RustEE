@@ -8,6 +8,8 @@ use super::{cold_pin, retain_cold};
 use vstd::prelude::*;
 
 type ColdValues = Box<Vec<(u64, Value)>>;
+#[cfg(verus_keep_ghost)]
+pub(super) type ColdContents = MoveContents<ColdValues>;
 
 verus! {
 
