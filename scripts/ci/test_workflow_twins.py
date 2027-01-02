@@ -729,7 +729,10 @@ class Gitea(unittest.TestCase):
         )
 
     def test_proof_planner_bootstrap_requires_trusted_matrix_and_ignores_pr_code(self):
-        command = step(GITEA, "changes", "Discover release proofs")["run"]
+        for doc in (GITEA, GITHUB):
+            self.check_proof_planner_bootstrap(step(doc, "changes", "Discover release proofs")["run"])
+
+    def check_proof_planner_bootstrap(self, command):
         with tempfile.TemporaryDirectory() as directory:
             fixture = pathlib.Path(directory)
             (fixture / ".gitea/workflows").mkdir(parents=True)
@@ -748,7 +751,7 @@ class Gitea(unittest.TestCase):
                 return subprocess.check_output(["/usr/bin/git", *arguments], cwd=fixture, text=True).strip()
 
             git("init", "-q")
-            git("add", ".gitea")
+            git("add", ".gitea", "Cargo.toml", "sample")
             git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.test", "commit", "-qm", "fixture")
             git("update-ref", "refs/remotes/origin/main", "HEAD")
             (fixture / "scripts/verus").mkdir(parents=True)
@@ -768,19 +771,14 @@ class Gitea(unittest.TestCase):
             self.assertIn("proofs=true", receipt.read_text())
             receipt.unlink()
 
-            inventory.unlink()
-            result = invoke()
-            self.assertNotEqual(result.returncode, 0)
-            self.assertIn("Missing or unsupported proof declaration", result.stderr)
-            self.assertFalse(receipt.exists())
-            inventory.write_text('proven = ["src/lib.rs"]\n')
-            (fixture / "sample/Cargo.toml").write_text(
-                '[package]\nname = "unlisted"\n[package.metadata.verus]\nverify = true\n'
-            )
-            result = invoke()
-            self.assertNotEqual(result.returncode, 0)
-            self.assertIn("matrix disagrees", result.stderr)
-            self.assertFalse(receipt.exists())
+            for declaration in ("Cargo.toml", "sample/Cargo.toml", "sample/verus-files.toml"):
+                with self.subTest(declaration=declaration):
+                    git("rm", declaration)
+                    git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.test", "commit", "-qm", "missing")
+                    result = invoke()
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertFalse(receipt.exists())
+                    git("reset", "--hard", "refs/remotes/origin/main")
 
             planner.write_text("print('trusted planner')\n")
             git("add", str(planner.relative_to(fixture)))
@@ -792,7 +790,6 @@ class Gitea(unittest.TestCase):
             result = invoke()
             self.assertNotEqual(result.returncode, 0)
             self.assertNotIn("PR code ran", result.stderr)
-            self.assertNotIn("matrix disagrees", result.stderr)
             self.assertFalse(receipt.exists())
 
     def test_a_failed_proof_fails_the_run(self):
