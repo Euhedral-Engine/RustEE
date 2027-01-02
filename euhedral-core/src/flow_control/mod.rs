@@ -11,27 +11,36 @@
 //! - [`UpstreamRegistry`]: the [`UpstreamHandle`]s feeding a lattice and the workers servicing
 //!   them, each through its own [`UpstreamQueue`].
 
+#[path = "base/claim.rs"]
 mod claim;
 #[cfg(not(verus_keep_ghost))]
 pub mod edge;
+#[path = "edge/flag.rs"]
 mod edge_flag;
+#[path = "edge/slot.rs"]
 mod edge_slot;
+#[path = "base/handoff.rs"]
 mod handoff;
 pub mod hot_receiver;
 #[cfg(not(verus_keep_ghost))]
 pub mod hot_source;
+#[path = "base/identity.rs"]
 mod identity;
 pub mod placement;
 #[cfg(not(verus_keep_ghost))]
 pub mod registry;
+#[path = "registry/owner.rs"]
 mod registry_owner;
+#[path = "registry/workers.rs"]
 mod registry_workers;
 #[cfg(test)]
 #[path = "../../tests/unit/flow_control/testing.rs"]
 pub(crate) mod testing;
+#[path = "upstream_queue/handoff.rs"]
 mod upstream_handoff;
 #[cfg(not(verus_keep_ghost))]
 pub mod upstream_queue;
+#[path = "upstream_queue/schedule.rs"]
 mod upstream_schedule;
 #[cfg(not(verus_keep_ghost))]
 pub mod vertex;
@@ -39,9 +48,11 @@ pub mod vertex;
 mod vertex_operations;
 #[path = "vertex/registration.rs"]
 mod vertex_registration;
+#[path = "views/storage.rs"]
 mod view_storage;
 #[cfg(not(verus_keep_ghost))]
 pub mod views;
+#[path = "registry/wake.rs"]
 mod wake;
 
 #[cfg(not(verus_keep_ghost))]
@@ -66,6 +77,7 @@ pub use vertex::{
 #[cfg(not(verus_keep_ghost))]
 pub use views::{Cell, View, ViewHandle};
 
+#[path = "base/routing_policy.rs"]
 mod routing_policy;
 pub use routing_policy::RoutingPolicy;
 

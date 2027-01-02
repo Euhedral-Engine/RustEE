@@ -1,8 +1,11 @@
-euhedral-core/src/flow_control/edge_flag.rs FlagSample objective
-euhedral-core/src/flow_control/identity.rs AllocationReceipt objective
-euhedral-core/src/flow_control/identity.rs PublicationFact objective
-euhedral-core/src/flow_control/upstream_handoff.rs CycleRecord objective
-euhedral-core/src/flow_control/upstream_handoff.rs ServiceReturn objective
+euhedral-core/src/flow_control/base/identity.rs AllocationReceipt objective
+euhedral-core/src/flow_control/base/identity.rs PublicationFact objective
+euhedral-core/src/flow_control/edge/flag.rs FlagSample objective
+euhedral-core/src/flow_control/edge/slot.rs Phase objective
+euhedral-core/src/flow_control/edge/slot/borrow.rs Borrow objective
+euhedral-core/src/flow_control/registry/wake.rs DrainStep objective
+euhedral-core/src/flow_control/upstream_queue/handoff.rs CycleRecord objective
+euhedral-core/src/flow_control/upstream_queue/handoff.rs ServiceReturn objective
 euhedral-core/src/flow_control/vertex/registration.rs CountObligation objective
 euhedral-core/src/flow_control/vertex/registration.rs IncrementPermit objective
 euhedral-core/src/flow_control/verus/edge_publication.rs Seal objective
@@ -16,9 +19,6 @@ euhedral-core/src/flow_control/verus/view_native.rs ExRefMut objective
 euhedral-core/src/flow_control/verus/view_native.rs MoveContents objective
 euhedral-core/src/flow_control/verus/view_native.rs Value objective
 euhedral-core/src/flow_control/verus/view_native.rs WeakValue objective
-euhedral-core/src/flow_control/wake.rs DrainStep objective
-euhedral-core/src/flow_control/edge_slot.rs Phase objective
-euhedral-core/src/flow_control/edge_slot/borrow.rs Borrow objective
 euhedral-core/src/frames/base/box_owner.rs BoxOwner contains-negative
 euhedral-core/src/frames/verus/ordering.rs SwitchRead objective
 euhedral-core/src/frames/verus/ordering.rs SwitchWrite objective

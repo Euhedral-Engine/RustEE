@@ -1541,5 +1541,5 @@ impl<H> ServiceCustody<H> {
 }
 
 #[cfg(test)]
-#[path = "../../tests/unit/flow_control/upstream_handoff.rs"]
+#[path = "../../../tests/unit/flow_control/upstream_queue/handoff.rs"]
 mod tests;

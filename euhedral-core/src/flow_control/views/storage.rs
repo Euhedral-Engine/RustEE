@@ -20,19 +20,19 @@ use std::mem::MaybeUninit;
 use std::sync::Arc;
 use vstd::prelude::*;
 
-#[path = "view_read.rs"]
+#[path = "read.rs"]
 pub(super) mod read;
 
-#[path = "view_epoch.rs"]
+#[path = "epoch.rs"]
 pub(super) mod epoch;
 use super::identity::{AllocationReceipt, IdentityAllocator};
 use epoch::{CellEpoch, EpochFact, EpochLabel};
 use vstd::resource::Loc;
 
-#[path = "view_cold.rs"]
+#[path = "cold.rs"]
 pub(super) mod cold;
 
-#[path = "verus/view_native.rs"]
+#[path = "../verus/view_native.rs"]
 pub(super) mod native;
 
 verus! {

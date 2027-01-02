@@ -207,5 +207,5 @@ impl ColdCache {
 }
 
 #[cfg(test)]
-#[path = "../../tests/unit/flow_control/view_cold.rs"]
+#[path = "../../../tests/unit/flow_control/views/cold.rs"]
 mod tests;

@@ -484,18 +484,18 @@ pub(super) fn proven_problems(
             let flow_control = matches!(
                 (path, name.as_str()),
                 (
-                    "euhedral-core/src/flow_control/edge_flag.rs",
+                    "euhedral-core/src/flow_control/edge/flag.rs",
                     "vstd::resource::algebra::Resource"
                         | "vstd::resource::algebra::ResourceAlgebra"
                         | "vstd::resource::frac::FractionRA"
                 ) | (
-                    "euhedral-core/src/flow_control/wake.rs",
+                    "euhedral-core/src/flow_control/registry/wake.rs",
                     "vstd::wrapping::u64_specs::wrapping_add"
                 ) | (
                     "euhedral-core/src/flow_control/vertex/registration.rs",
                     "vstd::resource::algebra::Resource" | "vstd::resource::frac::FractionRA"
                 ) | (
-                    "euhedral-core/src/flow_control/identity.rs",
+                    "euhedral-core/src/flow_control/base/identity.rs",
                     "vstd::resource::algebra::Resource"
                         | "vstd::resource::algebra::ResourceAlgebra"
                 ) | (
@@ -503,7 +503,7 @@ pub(super) fn proven_problems(
                     "vstd::resource::algebra::Resource"
                         | "vstd::resource::algebra::ResourceAlgebra"
                 ) | (
-                    "euhedral-core/src/flow_control/edge_slot.rs",
+                    "euhedral-core/src/flow_control/edge/slot.rs",
                     "vstd::cell::pcell_maybe_uninit::PCell"
                         | "vstd::cell::pcell_maybe_uninit::PointsTo"
                 )
@@ -1278,7 +1278,7 @@ fn slot_word_problems(path: &str, tokens: &[Token]) -> Vec<(usize, String)> {
     const TAGS: &str = "euhedral-data-structures/src/queues/chunk/slot_link.rs";
     const BYTE: &str = "euhedral-weak-memory/src/atomic_weak.rs";
     const POINTER: &str = "euhedral-weak-memory/src/atomic_weak/pointer.rs";
-    const EDGE_SLOT: &str = "euhedral-core/src/flow_control/edge_slot.rs";
+    const EDGE_SLOT: &str = "euhedral-core/src/flow_control/edge/slot.rs";
     let (drop_sites, peek_sites) = match path {
         CHUNK => (0, 0),
         TAGGED_PAYLOAD | EDGE_SLOT => (1, 0),

@@ -21,13 +21,13 @@ use vstd::resource::ghost_var::GhostVar;
 use vstd::resource::ghost_var::GhostVarAuth;
 use vstd::thread::IsThread;
 
-#[path = "edge_slot/borrow.rs"]
+#[path = "slot/borrow.rs"]
 mod borrow;
 use borrow::{Borrow, borrow_published};
 #[cfg(verus_keep_ghost)]
-#[path = "verus/edge_order.rs"]
+#[path = "../verus/edge_order.rs"]
 mod order;
-#[path = "verus/edge_publication.rs"]
+#[path = "../verus/edge_publication.rs"]
 mod publication;
 #[cfg(verus_keep_ghost)]
 pub(crate) use order::paired_notification;
@@ -648,5 +648,5 @@ fn take_for_drop<T>(
 } // verus!
 
 #[cfg(not(verus_keep_ghost))]
-#[path = "edge_slot/teardown.rs"]
+#[path = "slot/teardown.rs"]
 mod teardown;

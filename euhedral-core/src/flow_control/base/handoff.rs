@@ -52,7 +52,7 @@ pub(super) fn publish<T>(producer: &Producer<T, Multi>, item: T) {
 }
 
 #[cfg(verus_keep_ghost)]
-#[path = "verus/handoff_setup.rs"]
+#[path = "../verus/handoff_setup.rs"]
 mod handoff_setup;
 #[cfg(verus_keep_ghost)]
 pub(super) use handoff_setup::{

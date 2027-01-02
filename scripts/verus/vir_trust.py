@@ -127,31 +127,31 @@ FLOW_MODULES = {
     "src/flow_control/verus/handoff_setup.rs": "flow_control::handoff::handoff_setup",
     "src/flow_control/verus/registry_broadcast.rs": "flow_control::registry_workers::broadcast",
     "src/flow_control/verus/edge_publication.rs": "flow_control::edge_slot::publication",
-    "src/flow_control/upstream_schedule.rs": "flow_control::upstream_schedule",
-    "src/flow_control/upstream_handoff.rs": "flow_control::upstream_handoff",
-    "src/flow_control/claim.rs": "flow_control::claim",
+    "src/flow_control/upstream_queue/schedule.rs": "flow_control::upstream_schedule",
+    "src/flow_control/upstream_queue/handoff.rs": "flow_control::upstream_handoff",
+    "src/flow_control/base/claim.rs": "flow_control::claim",
     "src/flow_control/hot_receiver.rs": "flow_control::hot_receiver",
     "src/flow_control/mod.rs": "flow_control",
-    "src/flow_control/edge_flag.rs": "flow_control::edge_flag",
-    "src/flow_control/edge_slot.rs": "flow_control::edge_slot",
-    "src/flow_control/handoff.rs": "flow_control::handoff",
-    "src/flow_control/identity.rs": "flow_control::identity",
-    "src/flow_control/registry_owner.rs": "flow_control::registry_owner",
-    "src/flow_control/registry_workers.rs": "flow_control::registry_workers",
+    "src/flow_control/edge/flag.rs": "flow_control::edge_flag",
+    "src/flow_control/edge/slot.rs": "flow_control::edge_slot",
+    "src/flow_control/base/handoff.rs": "flow_control::handoff",
+    "src/flow_control/base/identity.rs": "flow_control::identity",
+    "src/flow_control/registry/owner.rs": "flow_control::registry_owner",
+    "src/flow_control/registry/workers.rs": "flow_control::registry_workers",
     "src/flow_control/verus/edge_order.rs": "flow_control::edge_slot::order",
     "src/flow_control/vertex/operations.rs": "flow_control::vertex_operations",
-    "src/flow_control/view_storage.rs": "flow_control::view_storage",
-    "src/flow_control/view_cold.rs": "flow_control::view_storage::cold",
-    "src/flow_control/view_epoch.rs": "flow_control::view_storage::epoch",
-    "src/flow_control/view_read.rs": "flow_control::view_storage::read",
-    "src/flow_control/wake.rs": "flow_control::wake",
+    "src/flow_control/views/storage.rs": "flow_control::view_storage",
+    "src/flow_control/views/cold.rs": "flow_control::view_storage::cold",
+    "src/flow_control/views/epoch.rs": "flow_control::view_storage::epoch",
+    "src/flow_control/views/read.rs": "flow_control::view_storage::read",
+    "src/flow_control/registry/wake.rs": "flow_control::wake",
 }
 ROUTING_POLICY_MODULE = "euhedral_core::flow_control::routing_policy"
 TRUSTED_FLOW_MODULES = {
-    ROUTING_POLICY_MODULE: "src/flow_control/routing_policy.rs",
+    ROUTING_POLICY_MODULE: "src/flow_control/base/routing_policy.rs",
     "euhedral_core::flow_control::placement::cell_access": "src/flow_control/verus/placement_cell.rs",
     "euhedral_core::flow_control::view_storage::native": "src/flow_control/verus/view_native.rs",
-    "euhedral_core::flow_control::edge_slot::borrow": "src/flow_control/edge_slot/borrow.rs",
+    "euhedral_core::flow_control::edge_slot::borrow": "src/flow_control/edge/slot/borrow.rs",
 }
 FLOW_ADAPTER_MODULES = {
     "src/flow_control/hot_source/slot.rs": "hot_source_slot",
@@ -1118,7 +1118,7 @@ def routing_comparison_default(record):
 
 
 def service_hook_declaration(file, record, local_name):
-    if (file.path != f"{CORE}/src/flow_control/upstream_handoff.rs"
+    if (file.path != f"{CORE}/src/flow_control/upstream_queue/handoff.rs"
             or record.external or record.has_body
             or local_name not in {
                 "ServiceHooks::complete", "ServiceHooks::acquire",

@@ -135,5 +135,5 @@ impl ClaimKey {
 }
 
 #[cfg(test)]
-#[path = "../../tests/unit/flow_control/claim.rs"]
+#[path = "../../../tests/unit/flow_control/base/claim.rs"]
 mod tests;

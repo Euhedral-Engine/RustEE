@@ -8,16 +8,16 @@ use super::tokens::{Token, tokens};
 
 const MODULE: &str = "euhedral-core/src/flow_control/mod.rs";
 const RECEIVER: &str = "euhedral-core/src/flow_control/hot_receiver.rs";
-const SCHEDULE: &str = "euhedral-core/src/flow_control/upstream_schedule.rs";
+const SCHEDULE: &str = "euhedral-core/src/flow_control/upstream_queue/schedule.rs";
 const HOT_SLOT: &str = "euhedral-core/src/flow_control/hot_source/slot.rs";
-const IDENTITY: &str = "euhedral-core/src/flow_control/identity.rs";
+const IDENTITY: &str = "euhedral-core/src/flow_control/base/identity.rs";
 const PLACEMENT: &str = "euhedral-core/src/flow_control/placement.rs";
-const VIEW_EPOCH: &str = "euhedral-core/src/flow_control/view_epoch.rs";
-const VIEW_STORAGE: &str = "euhedral-core/src/flow_control/view_storage.rs";
-const EDGE_SLOT: &str = "euhedral-core/src/flow_control/edge_slot.rs";
-const EDGE_TEARDOWN: &str = "euhedral-core/src/flow_control/edge_slot/teardown.rs";
+const VIEW_EPOCH: &str = "euhedral-core/src/flow_control/views/epoch.rs";
+const VIEW_STORAGE: &str = "euhedral-core/src/flow_control/views/storage.rs";
+const EDGE_SLOT: &str = "euhedral-core/src/flow_control/edge/slot.rs";
+const EDGE_TEARDOWN: &str = "euhedral-core/src/flow_control/edge/slot/teardown.rs";
 const EDGE_TEARDOWN_SHA: &str = "1889eeb65e6f8f622d709ae963595e48f1b1cafd92ec784249e74d8e5eb19d88";
-const NATIVE_EDGE_SLOT: &[&str] = &[r#"#[path = "edge_slot/teardown.rs"] mod teardown;"#];
+const NATIVE_EDGE_SLOT: &[&str] = &[r#"#[path = "slot/teardown.rs"] mod teardown;"#];
 const VERTEX_OPERATIONS: &str = "euhedral-core/src/flow_control/vertex/operations.rs";
 const NATIVE_HOT_SLOT: &[&str] = &[
     "use super::word::{Refusal, State, classify};",
@@ -286,7 +286,7 @@ pub(super) fn allows_view_proof_item(path: &str, body: &[Token], at: usize) -> b
         VIEW_EPOCH if epoch_marker(body, at, "#[cfg(verus_keep_ghost)]") => return true,
         VIEW_EPOCH => "pub(in crate::flow_control) type EpochLabel = spec_fn(nat) -> bool;",
         VIEW_STORAGE => "pub(super) type LightContents = CellContents<Held<Value>>;",
-        "euhedral-core/src/flow_control/view_cold.rs" => {
+        "euhedral-core/src/flow_control/views/cold.rs" => {
             "pub(super) type ColdContents = MoveContents<ColdValues>;"
         }
         _ => return false,
@@ -297,32 +297,46 @@ pub(super) fn allows_view_proof_item(path: &str, body: &[Token], at: usize) -> b
     ) == Some(at)
 }
 
+const SHARED_FLOW_MOUNTS: &[&str] = &[
+    r#"#[path = "base/claim.rs"] mod claim;"#,
+    r#"#[path = "edge/flag.rs"] mod edge_flag;"#,
+    r#"#[path = "edge/slot.rs"] mod edge_slot;"#,
+    r#"#[path = "base/handoff.rs"] mod handoff;"#,
+    r#"#[path = "base/identity.rs"] mod identity;"#,
+    r#"#[path = "registry/owner.rs"] mod registry_owner;"#,
+    r#"#[path = "registry/workers.rs"] mod registry_workers;"#,
+    r#"#[path = "upstream_queue/handoff.rs"] mod upstream_handoff;"#,
+    r#"#[path = "upstream_queue/schedule.rs"] mod upstream_schedule;"#,
+    r#"#[path = "vertex/operations.rs"] mod vertex_operations;"#,
+    r#"#[path = "vertex/registration.rs"] mod vertex_registration;"#,
+    r#"#[path = "views/storage.rs"] mod view_storage;"#,
+    r#"#[path = "registry/wake.rs"] mod wake;"#,
+    r#"#[path = "base/routing_policy.rs"] mod routing_policy;"#,
+];
+
 pub(super) fn allows_leaf_mount(path: &str, body: &[Token], at: usize) -> bool {
     let mounts: &[&str] = match path {
         EDGE_SLOT => &[
-            r#"#[path = "edge_slot/borrow.rs"] mod borrow;"#,
-            r#"#[path = "edge_slot/teardown.rs"] mod teardown;"#,
-            r#"#[path = "verus/edge_order.rs"] mod order;"#,
-            r#"#[path = "verus/edge_publication.rs"] mod publication;"#,
+            r#"#[path = "slot/borrow.rs"] mod borrow;"#,
+            r#"#[path = "slot/teardown.rs"] mod teardown;"#,
+            r#"#[path = "../verus/edge_order.rs"] mod order;"#,
+            r#"#[path = "../verus/edge_publication.rs"] mod publication;"#,
         ],
         "euhedral-core/src/flow_control/placement.rs" => {
             &[r#"#[path = "verus/placement_cell.rs"] mod cell_access;"#]
         }
         VIEW_STORAGE => &[
-            r#"#[path = "verus/view_native.rs"] pub(super) mod native;"#,
-            r#"#[path = "view_cold.rs"] pub(super) mod cold;"#,
-            r#"#[path = "view_epoch.rs"] pub(super) mod epoch;"#,
-            r#"#[path = "view_read.rs"] pub(super) mod read;"#,
+            r#"#[path = "../verus/view_native.rs"] pub(super) mod native;"#,
+            r#"#[path = "cold.rs"] pub(super) mod cold;"#,
+            r#"#[path = "epoch.rs"] pub(super) mod epoch;"#,
+            r#"#[path = "read.rs"] pub(super) mod read;"#,
         ],
-        MODULE => &[
-            r#"#[path = "vertex/operations.rs"] mod vertex_operations;"#,
-            r#"#[path = "vertex/registration.rs"] mod vertex_registration;"#,
-        ],
-        "euhedral-core/src/flow_control/handoff.rs" => {
-            &[r#"#[path = "verus/handoff_setup.rs"] mod handoff_setup;"#]
+        MODULE => SHARED_FLOW_MOUNTS,
+        "euhedral-core/src/flow_control/base/handoff.rs" => {
+            &[r#"#[path = "../verus/handoff_setup.rs"] mod handoff_setup;"#]
         }
-        "euhedral-core/src/flow_control/registry_workers.rs" => {
-            &[r#"#[path = "verus/registry_broadcast.rs"] mod broadcast;"#]
+        "euhedral-core/src/flow_control/registry/workers.rs" => {
+            &[r#"#[path = "../verus/registry_broadcast.rs"] mod broadcast;"#]
         }
         _ => return false,
     };
@@ -373,7 +387,7 @@ pub(super) fn allows_initialized_slot(path: &str, body: &[Token], at: usize) -> 
 
 pub(super) fn allows_flow_loop_invariant(path: &str, body: &[Token], start: usize) -> bool {
     let (method, expected) = match path {
-        "euhedral-core/src/flow_control/upstream_handoff.rs" => (
+        "euhedral-core/src/flow_control/upstream_queue/handoff.rs" => (
             "flush_dequeued",
             r#"#[cfg_attr(verus_keep_ghost, verus_spec(
         invariant
@@ -394,7 +408,7 @@ pub(super) fn allows_flow_loop_invariant(path: &str, body: &[Token], start: usiz
     ))]
     while entries.len() > 1 {"#,
         ),
-        "euhedral-core/src/flow_control/registry_workers.rs" => (
+        "euhedral-core/src/flow_control/registry/workers.rs" => (
             "publish_all_registered",
             r#"#[cfg_attr(verus_keep_ghost, verus_spec(
         invariant
@@ -428,7 +442,7 @@ pub(super) fn allows_flow_loop_invariant(path: &str, body: &[Token], start: usiz
 }
 
 pub(super) fn allows_service_run_invariant(path: &str, body: &[Token], start: usize) -> bool {
-    if path != "euhedral-core/src/flow_control/upstream_handoff.rs" {
+    if path != "euhedral-core/src/flow_control/upstream_queue/handoff.rs" {
         return false;
     }
     let expected = tokens(
@@ -493,7 +507,7 @@ pub(super) fn allows_service_run_invariant(path: &str, body: &[Token], start: us
 }
 
 pub(super) fn allows_registry_seed_invariant(path: &str, body: &[Token], start: usize) -> bool {
-    if path != "euhedral-core/src/flow_control/registry_workers.rs" {
+    if path != "euhedral-core/src/flow_control/registry/workers.rs" {
         return false;
     }
     let expected = tokens(
@@ -526,7 +540,7 @@ pub(super) fn allows_registry_seed_invariant(path: &str, body: &[Token], start: 
 }
 
 pub(super) fn allows_roster_custody(path: &str, body: &[Token], at: usize) -> bool {
-    if path != "euhedral-core/src/flow_control/registry_workers.rs" {
+    if path != "euhedral-core/src/flow_control/registry/workers.rs" {
         return false;
     }
     [
@@ -551,7 +565,7 @@ pub(super) fn allows_roster_custody(path: &str, body: &[Token], at: usize) -> bo
 }
 
 pub(super) fn allows_service_retry(path: &str, body: &[Token], start: usize) -> bool {
-    path == "euhedral-core/src/flow_control/upstream_handoff.rs"
+    path == "euhedral-core/src/flow_control/upstream_queue/handoff.rs"
         && unique_item_start(
             body,
             &tokens(
@@ -574,7 +588,7 @@ pub(super) fn allows_service_retry(path: &str, body: &[Token], start: usize) -> 
 }
 
 pub(super) fn allows_upstream_custody(path: &str, body: &[Token], at: usize) -> bool {
-    if path != "euhedral-core/src/flow_control/upstream_handoff.rs" {
+    if path != "euhedral-core/src/flow_control/upstream_queue/handoff.rs" {
         return false;
     }
     [
@@ -679,7 +693,7 @@ pub(super) fn problems(sources: &[Source]) -> Vec<String> {
         (
             VIEW_STORAGE,
             NATIVE_VIEW_STORAGE,
-            r#"#[path = "verus/view_native.rs"] pub(super) mod native;"#,
+            r#"#[path = "../verus/view_native.rs"] pub(super) mod native;"#,
         ),
         (EDGE_SLOT, NATIVE_EDGE_SLOT, "verus! {"),
         (VERTEX_OPERATIONS, NATIVE_VERTEX_OPERATIONS, "verus! {"),
@@ -715,9 +729,9 @@ pub(super) fn problems(sources: &[Source]) -> Vec<String> {
         ));
     }
     let view_mounts = [
-        r#"#[path = "view_cold.rs"] pub(super) mod cold;"#,
-        r#"#[path = "view_epoch.rs"] pub(super) mod epoch;"#,
-        r#"#[path = "view_read.rs"] pub(super) mod read;"#,
+        r#"#[path = "cold.rs"] pub(super) mod cold;"#,
+        r#"#[path = "epoch.rs"] pub(super) mod epoch;"#,
+        r#"#[path = "read.rs"] pub(super) mod read;"#,
     ];
     if !sources
         .iter()
@@ -748,26 +762,13 @@ pub(super) fn problems(sources: &[Source]) -> Vec<String> {
         .find(|source| source.path == MODULE)
         .is_some_and(|source| {
             let body = tokens(&source.text);
-            [
-                "mod claim;",
-                "mod edge_flag;",
-                "mod edge_slot;",
-                "mod handoff;",
-                "mod identity;",
-                "pub mod placement;",
-                "mod registry_owner;",
-                "mod registry_workers;",
-                "mod upstream_handoff;",
-                "mod upstream_schedule;",
-                r#"#[path = "vertex/operations.rs"] mod vertex_operations;"#,
-                r#"#[path = "vertex/registration.rs"] mod vertex_registration;"#,
-                "mod view_storage;",
-                "mod wake;",
-                "mod routing_policy;",
-                "pub use routing_policy::RoutingPolicy;",
-            ]
-            .iter()
-            .all(|item| unconditional_item_start(&body, &tokens(item)).is_some())
+            SHARED_FLOW_MOUNTS
+                .iter()
+                .chain([
+                    &"pub mod placement;",
+                    &"pub use routing_policy::RoutingPolicy;",
+                ])
+                .all(|item| unconditional_item_start(&body, &tokens(item)).is_some())
         })
     {
         problems.push(format!(

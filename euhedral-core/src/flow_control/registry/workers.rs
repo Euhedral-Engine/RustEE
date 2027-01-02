@@ -87,7 +87,7 @@ pub(super) fn publish_registered<T, E>(workers: &[Worker<T, E>], index: usize, i
 }
 
 #[cfg(verus_keep_ghost)]
-#[path = "verus/registry_broadcast.rs"]
+#[path = "../verus/registry_broadcast.rs"]
 mod broadcast;
 #[cfg(verus_keep_ghost)]
 use super::handoff::{WorkerOffer, can_publish};
