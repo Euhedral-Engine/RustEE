@@ -18,56 +18,95 @@ verus! {
 
 broadcast use {group_view_history, group_thread_view_axioms};
 
-#[allow(dead_code, reason = "erased identity resource algebra")]
-struct IdentitySet(Option<ISet<u64>>);
+#[allow(dead_code, reason = "erased identity ledger entries")]
+enum Issuance<Label> {
+    Empty,
+    Unpublished,
+    Published(Label),
+    Conflict,
+}
 
-impl ResourceAlgebra for IdentitySet {
+impl<Label> Issuance<Label> {
+    spec fn combine(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Empty, entry) | (entry, Self::Empty) => entry,
+            (Self::Published(left), Self::Published(right)) if left == right => self,
+            _ => Self::Conflict,
+        }
+    }
+}
+
+#[allow(dead_code, reason = "erased identity resource algebra")]
+struct IdentityLedger<Label>(spec_fn(u64) -> Issuance<Label>);
+
+impl<Label> IdentityLedger<Label> {
+    spec fn unpublished(ids: ISet<u64>) -> Self {
+        Self(|epoch: u64| if ids.contains(epoch) { Issuance::Unpublished } else { Issuance::Empty })
+    }
+
+    spec fn published(epoch: u64, label: Label) -> Self {
+        Self(|key: u64| if key == epoch { Issuance::Published(label) } else { Issuance::Empty })
+    }
+
+    proof fn split_unpublished(left: ISet<u64>, right: ISet<u64>)
+        requires left.disjoint(right),
+        ensures Self::op(Self::unpublished(left), Self::unpublished(right))
+            == Self::unpublished(left.union(right)),
+    {
+        assert(Self::op(Self::unpublished(left), Self::unpublished(right)).0
+            =~= Self::unpublished(left.union(right)).0);
+    }
+}
+
+impl<Label> ResourceAlgebra for IdentityLedger<Label> {
     closed spec fn valid(self) -> bool {
-        self.0.is_some()
+        forall|epoch: u64| !(#[trigger] (self.0)(epoch) is Conflict)
     }
 
     closed spec fn op(a: Self, b: Self) -> Self {
-        match (a.0, b.0) {
-            (Some(left), Some(right)) if left.disjoint(right) => Self(Some(left.union(right))),
-            _ => Self(None),
-        }
+        Self(|epoch: u64| (a.0)(epoch).combine((b.0)(epoch)))
     }
 
     proof fn associative(a: Self, b: Self, c: Self) {
-        if let (Some(x), Some(y), Some(z)) = (a.0, b.0, c.0) {
-            assert(x.disjoint(y.union(z)) <==> x.disjoint(y) && x.disjoint(z));
-            assert(x.union(y).disjoint(z) <==> x.disjoint(z) && y.disjoint(z));
-            assert(x.union(y.union(z)) =~= x.union(y).union(z));
+        assert forall|epoch: u64| #[trigger] (Self::op(a, Self::op(b, c)).0)(epoch)
+            == (Self::op(Self::op(a, b), c).0)(epoch) by {
+            let left = (a.0)(epoch);
+            let middle = (b.0)(epoch);
+            let right = (c.0)(epoch);
+            assert(left.combine(middle.combine(right)) == left.combine(middle).combine(right));
         }
+        assert(Self::op(a, Self::op(b, c)).0 =~= Self::op(Self::op(a, b), c).0);
     }
 
     proof fn commutative(a: Self, b: Self) {
-        if let (Some(x), Some(y)) = (a.0, b.0) {
-            assert(x.union(y) =~= y.union(x));
-        }
+        assert(Self::op(a, b).0 =~= Self::op(b, a).0);
     }
 
-    proof fn valid_op(a: Self, b: Self) {}
+    proof fn valid_op(a: Self, b: Self) {
+        assert forall|epoch: u64| !(#[trigger] (a.0)(epoch) is Conflict) by {
+            assert(!((Self::op(a, b).0)(epoch) is Conflict));
+        }
+    }
 }
 
 #[allow(dead_code, reason = "erased identity allocation receipt")]
-pub(super) tracked struct AllocationReceipt {
-    issued: Resource<IdentitySet>,
+pub(super) tracked struct AllocationReceipt<Label = ()> {
+    issued: Resource<IdentityLedger<Label>>,
     identity: u64,
 }
 
-impl View for AllocationReceipt {
+impl<Label> View for AllocationReceipt<Label> {
     type V = u64;
 
     closed spec fn view(&self) -> u64 { self.identity }
 }
 
-impl AllocationReceipt {
+impl<Label> AllocationReceipt<Label> {
     pub(super) closed spec fn id(&self) -> Loc { self.issued.loc() }
 
     #[verifier::type_invariant]
     closed spec fn singleton(&self) -> bool {
-        self.issued.value() == IdentitySet(Some(ISet::empty().insert(self.identity)))
+        self.issued.value() == IdentityLedger::unpublished(ISet::empty().insert(self.identity))
     }
 
     pub(super) proof fn disjoint(tracked &mut self, tracked other: &Self)
@@ -80,13 +119,88 @@ impl AllocationReceipt {
         if self.identity == other.identity {
             let ids = ISet::empty().insert(self.identity);
             assert(ids.contains(self.identity));
-            assert(!ids.disjoint(ids));
+            assert((IdentityLedger::op(self.issued.value(), other.issued.value()).0)(self.identity) is Conflict);
         }
+    }
+
+    pub(super) proof fn publish(tracked self, label: Label)
+        -> (tracked fact: PublicationFact<Label>)
+        ensures fact.id() == self.id(), fact@ == self@, fact.label() == label,
+    {
+        use_type_invariant(&self);
+        let source = self.issued.value();
+        let target = IdentityLedger::published(self.identity, label);
+        assert forall|frame: Option<IdentityLedger<Label>>|
+            #![trigger Option::op(Some(source), frame), Option::op(Some(target), frame)]
+            Option::op(Some(source), frame).valid()
+            implies Option::op(Some(target), frame).valid() by {
+            if let Some(frame) = frame {
+                assert((frame.0)(self.identity) is Empty) by {
+                    assert(!((IdentityLedger::op(source, frame).0)(self.identity) is Conflict));
+                }
+                assert forall|epoch: u64|
+                    !(#[trigger] (IdentityLedger::op(target, frame).0)(epoch) is Conflict) by {
+                    if epoch != self.identity {
+                        assert(!((IdentityLedger::op(source, frame).0)(epoch) is Conflict));
+                    }
+                }
+            }
+        }
+        let tracked issued = self.issued.update(target);
+        PublicationFact { issued, identity: self.identity, label }
     }
 }
 
+#[allow(dead_code, reason = "erased identity publication fact")]
+pub(super) tracked struct PublicationFact<Label> {
+    issued: Resource<IdentityLedger<Label>>,
+    identity: u64,
+    ghost label: Label,
+}
+
+impl<Label> View for PublicationFact<Label> {
+    type V = u64;
+
+    closed spec fn view(&self) -> u64 { self.identity }
+}
+
+impl<Label> PublicationFact<Label> {
+    pub(super) closed spec fn id(&self) -> Loc { self.issued.loc() }
+
+    pub(super) closed spec fn label(&self) -> Label { self.label }
+
+    #[verifier::type_invariant]
+    closed spec fn singleton(&self) -> bool {
+        self.issued.value() == IdentityLedger::published(self.identity, self.label)
+    }
+
+    pub(super) proof fn duplicate(tracked &self) -> (tracked fact: Self)
+        ensures fact.id() == self.id(), fact@ == self@, fact.label() == self.label(),
+    {
+        use_type_invariant(self);
+        let published = self.issued.value();
+        assert(IdentityLedger::op(published, published).0 =~= published.0);
+        let tracked issued = self.issued.duplicate_previous(published);
+        Self { issued, identity: self.identity, label: self.label }
+    }
+
+    pub(super) proof fn agree(tracked &self, tracked other: &Self)
+        requires self.id() == other.id(), self@ == other@,
+        ensures self.label() == other.label(),
+    {
+        use_type_invariant(self);
+        use_type_invariant(other);
+        let tracked mut copy = self.duplicate();
+        use_type_invariant(&copy);
+        copy.issued.validate_2(&other.issued);
+        assert(!((IdentityLedger::op(copy.issued.value(), other.issued.value()).0)(self.identity)
+            is Conflict));
+    }
+
+}
+
 type AllocatorKey = (CellId, nat, Loc);
-type Shared = (AtomicPointsTo<u64>, (Ghost<nat>, Resource<IdentitySet>));
+type Shared<Label> = (AtomicPointsTo<u64>, (Ghost<nat>, Resource<IdentityLedger<Label>>));
 
 struct IdentityHistory;
 
@@ -94,12 +208,12 @@ spec fn unissued(next: u64) -> ISet<u64> {
     ISet::new(|id: u64| next <= id < u64::MAX)
 }
 
-impl InvariantPredicate<AllocatorKey, Shared> for IdentityHistory {
-    closed spec fn inv(key: AllocatorKey, state: Shared) -> bool {
+impl<Label> InvariantPredicate<AllocatorKey, Shared<Label>> for IdentityHistory {
+    closed spec fn inv(key: AllocatorKey, state: Shared<Label>) -> bool {
         &&& state.0.loc() == key.0
         &&& state.0.hist().is_max_timestamp(state.1.0@)
         &&& state.1.1.loc() == key.2
-        &&& state.1.1.value() == IdentitySet(Some(unissued(state.0.hist().value(state.1.0@))))
+        &&& state.1.1.value() == IdentityLedger::unpublished(unissued(state.0.hist().value(state.1.0@)))
         &&& forall|t: nat| #[trigger] state.0.hist().contains_timestamp(t)
             <==> key.1 <= t <= state.1.0@
         &&& forall|t: nat| (#[trigger] state.0.hist().get_value(t)).is_some()
@@ -107,13 +221,13 @@ impl InvariantPredicate<AllocatorKey, Shared> for IdentityHistory {
     }
 }
 
-pub(super) struct IdentityAllocator {
+pub(super) struct IdentityAllocator<Label = ()> {
     next: PAtomicWeakU64,
     #[allow(dead_code, reason = "erased identity history")]
-    history: Tracked<ObjectiveInvariant<AllocatorKey, Shared, IdentityHistory>>,
+    history: Tracked<ObjectiveInvariant<AllocatorKey, Shared<Label>, IdentityHistory>>,
 }
 
-impl IdentityAllocator {
+impl<Label> IdentityAllocator<Label> {
     #[verifier::type_invariant]
     closed spec fn linked(&self) -> bool {
         self.next.loc() == self.history@.constant().0
@@ -121,7 +235,7 @@ impl IdentityAllocator {
 
     pub(super) const fn new() -> Self {
         let (next, Tracked(points), _, Ghost(start)) = PAtomicWeakU64::new(1);
-        let tracked available = Resource::alloc(IdentitySet(Some(unissued(1))));
+        let tracked available = Resource::alloc(IdentityLedger::<Label>::unpublished(unissued(1)));
         let tracked history = ObjectiveInvariant::new(
             (next.loc(), start, available.loc()), (points, (Ghost(start), available)), 0,
         );
@@ -140,7 +254,7 @@ impl IdentityAllocator {
 
     #[verifier::exec_allows_no_decreases_clause]
     pub(super) fn try_allocate_with_receipt(&self)
-        -> (outcome: (Option<u64>, Tracked<Option<AllocationReceipt>>))
+        -> (outcome: (Option<u64>, Tracked<Option<AllocationReceipt<Label>>>))
         ensures
             outcome.0.is_some() == outcome.1@.is_some(),
             outcome.0.is_some() ==> {
@@ -204,9 +318,10 @@ impl IdentityAllocator {
                         assert(prior.get_value(source) == Some(current));
                         let singleton = ISet::empty().insert(current);
                         assert(unissued(next).union(singleton) =~= unissued(current));
+                        IdentityLedger::<Label>::split_unpublished(unissued(next), singleton);
                         let tracked (available, issued) = state.1.1.extract().split(
-                            IdentitySet(Some(unissued(next))),
-                            IdentitySet(Some(singleton)),
+                            IdentityLedger::unpublished(unissued(next)),
+                            IdentityLedger::unpublished(singleton),
                         );
                         state.1.1 = available;
                         receipt = Some(AllocationReceipt { issued, identity: current });
@@ -227,7 +342,7 @@ impl IdentityAllocator {
 } // verus!
 
 #[cfg(not(verus_keep_ghost))]
-impl IdentityAllocator {
+impl<Label> IdentityAllocator<Label> {
     pub(super) fn allocate(&self) -> u64 {
         self.try_allocate()
             .expect("flow control identities exhausted")
