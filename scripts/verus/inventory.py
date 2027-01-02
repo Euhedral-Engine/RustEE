@@ -135,7 +135,7 @@ def discover(root: Path) -> dict[str, VerifiedCrate]:
 
 
 def matrix(crates):
-    budgets = {"weak": 4, "structures": 32, "core": 13}
+    budgets = {"weak": 4, "structures": 33, "core": 13}
     return {"include": [
         {"root": layer, "crate": proof.package, "memory_gib": budgets.get(layer, 13)}
         for layer, proof in crates.items()
