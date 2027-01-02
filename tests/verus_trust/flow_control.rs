@@ -263,9 +263,7 @@ pub(super) fn allows_test_mount(path: &str, body: &[Token], start: usize) -> boo
     .any(|item| unique_item_start(body, &tokens(item)) == Some(start))
 }
 
-fn epoch_marker(body: &[Token], at: usize, attribute: &str) -> bool {
-    let declaration = tokens(
-        r#"pub(in crate::flow_control) struct CellEpoch<T> {
+const EPOCH_DECLARATION: &str = r#"pub(in crate::flow_control) struct CellEpoch<T> {
         number: u64,
         #[allow(dead_code, reason = "erased persistent type fact")]
         fact: Tracked<PublicationFact<EpochLabel>>,
@@ -273,8 +271,10 @@ fn epoch_marker(body: &[Token], at: usize, attribute: &str) -> bool {
         marker: PhantomData<T>,
         #[cfg(not(verus_keep_ghost))]
         marker: PhantomData<fn(T) -> T>,
-    }"#,
-    );
+    }"#;
+
+fn epoch_marker(body: &[Token], at: usize, attribute: &str) -> bool {
+    let declaration = tokens(EPOCH_DECLARATION);
     unique_item_start(body, &declaration).is_some_and(|start| {
         unique_item_start(&declaration, &tokens(attribute))
             .is_some_and(|offset| start + offset == at)
@@ -698,6 +698,21 @@ pub(super) fn problems(sources: &[Source]) -> Vec<String> {
                 "{path}:1: flow-control module mount or native adapter differs from the reviewed source"
             ));
         }
+    }
+    if !sources
+        .iter()
+        .find(|source| source.path == VIEW_EPOCH)
+        .is_some_and(|source| {
+            let body = tokens(&source.text);
+            unique_item_body(&body, "verus! {").is_some_and(|block| {
+                let scope = &block[..block.len() - 1];
+                unconditional_item_start(scope, &tokens(EPOCH_DECLARATION)).is_some()
+            })
+        })
+    {
+        problems.push(format!(
+            "{VIEW_EPOCH}:1: CellEpoch must retain the invariant native marker in its shared declaration"
+        ));
     }
     let view_mounts = [
         r#"#[path = "view_cold.rs"] pub(super) mod cold;"#,
