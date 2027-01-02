@@ -1,7 +1,7 @@
 // verus: proven
 //! A live cell carries the persistent type fact published by its epoch allocator.
 
-use super::super::identity::{IdentityAllocator, PublicationFact};
+use super::super::identity::{AllocationReceipt, PublicationFact};
 #[cfg(verus_keep_ghost)]
 use super::native::stored_type;
 use std::marker::PhantomData;
@@ -45,18 +45,15 @@ impl<T> CellEpoch<T> {
         self.number
     }
 
-    pub(in crate::flow_control) fn claim(allocator: &IdentityAllocator<EpochLabel>) -> (epoch: Option<Self>)
-        ensures epoch.is_some() ==> {
-            &&& epoch.unwrap().number() > 0
-            &&& epoch.unwrap().publication().id() == allocator.receipt_domain()
-        },
+    pub(in crate::flow_control) fn bind(
+        number: u64,
+        Tracked(receipt): Tracked<AllocationReceipt<EpochLabel>>,
+    ) -> (epoch: Self)
+        requires receipt@ == number,
+        ensures epoch.number() == number, epoch.publication().id() == receipt.id(),
     {
-        let (number, Tracked(receipt)) = allocator.try_allocate_with_receipt();
-        let number = number?;
-        let tracked fact = receipt.tracked_unwrap().publish(
-            |allocation: nat| stored_type::<T>(allocation),
-        );
-        Some(Self { number, fact: Tracked(fact), marker: PhantomData })
+        let tracked fact = receipt.publish(|allocation: nat| stored_type::<T>(allocation));
+        Self { number, fact: Tracked(fact), marker: PhantomData }
     }
 
     pub(in crate::flow_control) proof fn duplicate(tracked &self) -> (tracked fact: EpochFact)
