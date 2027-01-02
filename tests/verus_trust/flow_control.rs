@@ -25,7 +25,7 @@ const NATIVE_HOT_SLOT: &[&str] = &[
         fn default() -> Self { Self::new() }
     }",
 ];
-const NATIVE_IDENTITY: &[&str] = &["impl IdentityAllocator {
+const NATIVE_IDENTITY: &[&str] = &["impl<Label> IdentityAllocator<Label> {
     pub(super) fn allocate(&self) -> u64 {
         self.try_allocate().expect(\"flow control identities exhausted\")
     }
@@ -167,7 +167,7 @@ const NATIVE_SCHEDULE: &[&str] = &["use crate::utils::math::unsigned_multiply_hi
 const NATIVE_BINDINGS: &[(&str, &str)] = &[
     (
         "euhedral-core/src/flow_control/views.rs",
-        "4672b5aa263957154747e197d348e9b4ad2ce2fbc5f14684a0ea2595914a8c55",
+        "09efb2bcb6ad579da90e10bec09eec4d0bafe3bc77cdf862ceb37b9ec80235a1",
     ),
     (
         "euhedral-core/src/flow_control/edge.rs",
@@ -187,7 +187,7 @@ const NATIVE_BINDINGS: &[(&str, &str)] = &[
     ),
     (
         "euhedral-core/src/flow_control/vertex.rs",
-        "39051294423a0d1ab5698f85425be805c6a620b32f66a12647b336d97acdf817",
+        "ca8c899c1f069cfc1c3d580d9e95294787fee80a61df8fdbbcf218b9e6c0f5f0",
     ),
 ];
 const NATIVE_RECEIVER: &[&str] = &[
@@ -284,7 +284,10 @@ pub(super) fn allows_leaf_mount(path: &str, body: &[Token], at: usize) -> bool {
         "euhedral-core/src/flow_control/placement.rs" => {
             &[r#"#[path = "verus/placement_cell.rs"] mod cell_access;"#]
         }
-        VIEW_STORAGE => &[r#"#[path = "verus/view_native.rs"] pub(super) mod native;"#],
+        VIEW_STORAGE => &[
+            r#"#[path = "verus/view_native.rs"] pub(super) mod native;"#,
+            r#"#[path = "view_cold.rs"] pub(super) mod cold;"#,
+        ],
         MODULE => &[
             r#"#[path = "vertex/operations.rs"] mod vertex_operations;"#,
             r#"#[path = "vertex/registration.rs"] mod vertex_registration;"#,
@@ -308,7 +311,7 @@ pub(super) fn allows_identity_retry(path: &str, body: &[Token], start: usize) ->
             body,
             &tokens(
                 "#[verifier::exec_allows_no_decreases_clause] pub(super) fn try_allocate_with_receipt(&self)
-                -> (outcome: (Option<u64>, Tracked<Option<AllocationReceipt>>))",
+                -> (outcome: (Option<u64>, Tracked<Option<AllocationReceipt<Label>>>))",
             ),
         ) == Some(start)
 }
@@ -409,6 +412,9 @@ pub(super) fn allows_service_run_invariant(path: &str, body: &[Token], start: us
                 origin.handles.session() == old(self).handles.session(),
                 origin.shuffle@ == old(self).shuffle@,
             origin.pending_stopped == old(self).pending_stopped,
+            origin.nonproductive_count == if completion_observed == Some(true) {
+                removed_count(old(self).nonproductive_count, old(self).pending.unwrap().payload().productive)
+            } else { old(self).nonproductive_count },
             if pulling && !old(self).pending_stopped {
                 &&& origin.pending.is_none()
                 &&& completion_observed.is_some() == old(self).pending.is_some()
@@ -423,12 +429,14 @@ pub(super) fn allows_service_run_invariant(path: &str, body: &[Token], start: us
             routed matches Some(receipt) ==> old(self).pending matches Some(entry)
                 && origin.handles.session().published_offer(&receipt, entry.payload()),
             origin.handles.budget() + if routed.is_some() { 2nat } else { 0nat } == old(self).handles.budget(),
-            trace.len() == 0 ==> *self == origin,
-            trace.len() > 0 ==> trace[0].before == origin && trace.last().after == *self,
+            trace.len() == 0 ==> *self == origin && *hooks == *old(hooks),
+            trace.len() > 0 ==> trace[0].before == origin && trace.last().after == *self
+                && trace[0].selection_hooks == *old(hooks) && trace.last().release_hooks == *hooks,
             offers.len() == trace.len(),
             forall|i: int| 0 <= i < trace.len() ==>
                 #[trigger] trace[i].valid(pulling) && trace[i].authenticated(offers[i]),
-            forall|i: int| 0 < i < trace.len() ==> (#[trigger] trace[i]).before == trace[i - 1].after,
+            forall|i: int| 0 < i < trace.len() ==> (#[trigger] trace[i]).before == trace[i - 1].after
+                && trace[i].selection_hooks == trace[i - 1].release_hooks,
 
                 bucket > 0, cap > 0,
                 cap == handle_count as int + 1,
@@ -441,6 +449,7 @@ pub(super) fn allows_service_run_invariant(path: &str, body: &[Token], start: us
                 self.shuffle_window == old(self).shuffle_window,
                 total as int + remaining as int <= demand as int,
                 cycles <= handle_count,
+                totals(trace) == (total as int, attempts as int, failed as int),
                 failed <= attempts,
                 attempts as int <= (demand as int - remaining as int) * (handle_count as int + 1) + cycles as int,
                 self.nonproductive_count as int <= old(self).nonproductive_count as int
@@ -525,9 +534,9 @@ pub(super) fn allows_service_retry(path: &str, body: &[Token], start: usize) -> 
         clippy::collapsible_if,
         reason = "Verus checks the pending take without a let chain"
     )]
-    pub(super) fn run(
+    pub(super) fn run<Hooks: ServiceHooks<H>>(
         &mut self,
-        hooks: &mut impl ServiceHooks<H>,
+        hooks: &mut Hooks,
         demand: u64,
         bucket: u64,
         handle_count: u64,
@@ -662,6 +671,18 @@ pub(super) fn problems(sources: &[Source]) -> Vec<String> {
                 "{path}:1: flow-control module mount or native adapter differs from the reviewed source"
             ));
         }
+    }
+    let cold_mount = tokens(r#"#[path = "view_cold.rs"] pub(super) mod cold;"#);
+    if !sources
+        .iter()
+        .find(|source| source.path == VIEW_STORAGE)
+        .is_some_and(|source| {
+            unconditional_item_start(&tokens(&source.text), &cold_mount).is_some()
+        })
+    {
+        problems.push(format!(
+            "{VIEW_STORAGE}:1: cold view storage must use its shared module"
+        ));
     }
     let root = "euhedral-core/src/lib.rs";
     if !sources

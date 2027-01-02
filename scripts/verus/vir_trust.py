@@ -141,6 +141,7 @@ FLOW_MODULES = {
     "src/flow_control/verus/edge_order.rs": "flow_control::edge_slot::order",
     "src/flow_control/vertex/operations.rs": "flow_control::vertex_operations",
     "src/flow_control/view_storage.rs": "flow_control::view_storage",
+    "src/flow_control/view_cold.rs": "flow_control::view_storage::cold",
     "src/flow_control/wake.rs": "flow_control::wake",
 }
 ROUTING_POLICY_MODULE = "euhedral_core::flow_control::routing_policy"
@@ -277,14 +278,14 @@ CORE_ENUM_RESOLUTIONS = {
         "1a4300d4e1f0b4310638264045181d9a5a8f1cf4ab996f031a0bf28636adf89c",
     ),
     "euhedral_core::flow_control::upstream_handoff::impl&%7::_VERUS_VERIFIED_service_cycle": (
-        "c0a2360d74f6fcf467f2e31734c4c8052e7618f909be1afbc178870b5b5dcd2d",
-        "c38cb4be76253f4c2aa47d588a9284da29102fdd58cdb1e848229ea92d7b9bed",
-        "c0a2360d74f6fcf467f2e31734c4c8052e7618f909be1afbc178870b5b5dcd2d",
-        "c38cb4be76253f4c2aa47d588a9284da29102fdd58cdb1e848229ea92d7b9bed",
-        "c38cb4be76253f4c2aa47d588a9284da29102fdd58cdb1e848229ea92d7b9bed",
-        "c0a2360d74f6fcf467f2e31734c4c8052e7618f909be1afbc178870b5b5dcd2d",
-        "c38cb4be76253f4c2aa47d588a9284da29102fdd58cdb1e848229ea92d7b9bed",
-        "c0a2360d74f6fcf467f2e31734c4c8052e7618f909be1afbc178870b5b5dcd2d",
+        "d82dccc44793a3061b24c06e174938e854d3873c95a6f76be414ada4468d40bc",
+        "d8e0ab8c11d0769b8f321001fb74f79fdf97cf51a676b91a6ddd91b567ef560e",
+        "d82dccc44793a3061b24c06e174938e854d3873c95a6f76be414ada4468d40bc",
+        "d8e0ab8c11d0769b8f321001fb74f79fdf97cf51a676b91a6ddd91b567ef560e",
+        "d8e0ab8c11d0769b8f321001fb74f79fdf97cf51a676b91a6ddd91b567ef560e",
+        "d82dccc44793a3061b24c06e174938e854d3873c95a6f76be414ada4468d40bc",
+        "d8e0ab8c11d0769b8f321001fb74f79fdf97cf51a676b91a6ddd91b567ef560e",
+        "d82dccc44793a3061b24c06e174938e854d3873c95a6f76be414ada4468d40bc",
     ),
     "euhedral_core::flow_control::upstream_handoff::_VERUS_VERIFIED_return_acquired": (
         "0b94e754ff4decbd06c1cd2fa92f73f53b3ebcc67e31621cb072c09a3b37c340",
@@ -297,10 +298,16 @@ CORE_ENUM_RESOLUTIONS = {
         "9beace55281f3591dba6d6aa31faca5b8453430cc47d458613d3eb05d61ef09c",
     ),
     "euhedral_core::flow_control::upstream_handoff::impl&%7::_VERUS_VERIFIED_run": (
-        "43de1bdf8a594f82382ba34d3e96d668bb8587125eb35546493bf9e836ca5dfd",
+        "b3027610e91ee7a35f9fb5d5dfead06e4c62ca67c1e7ecf1e0a5d75597306cf9",
     ),
     "euhedral_core::flow_control::view_storage::impl&%6::read": (
         "669b8ec898669974ee4f71bd1b64e6d057edfdbd48a178a1a36026e265012e72",
+    ),
+    "euhedral_core::flow_control::view_storage::cold::impl&%1::_VERUS_VERIFIED_get": (
+        "c0a9806d8ab522ac222694cfa091fbe3196a92e39e7f3145c4d4912d3e91cac7",
+    ),
+    "euhedral_core::flow_control::view_storage::impl&%11::_VERUS_VERIFIED_get": (
+        "9cd159e8a6531b66a64b35000546bae9266196de2fa9dbeb8fe122a9b181434c",
     ),
 }
 
@@ -1107,10 +1114,12 @@ def service_hook_declaration(file, record, local_name):
             or local_name not in {
                 "ServiceHooks::complete", "ServiceHooks::acquire",
                 "ServiceHooks::release", "ServiceHooks::observe", "ServiceHooks::discharged",
-                "ServiceHooks::completed_observation",
+                "ServiceHooks::completed_observation", "ServiceHooks::acquisition_observation",
             }):
         return False
-    spec_declarations = {"ServiceHooks::discharged", "ServiceHooks::completed_observation"}
+    spec_declarations = {
+        "ServiceHooks::discharged", "ServiceHooks::completed_observation", "ServiceHooks::acquisition_observation",
+    }
     expected_mode = "Spec" if local_name in spec_declarations else "Exec"
     return record.mode == expected_mode and any(
         definition.declaration
@@ -1265,11 +1274,8 @@ def check_proven(crate_files, sourced, items, crate, functions, files, records, 
         ("euhedral_core::flow_control::hot_receiver", "impl&%0::arrow_0"): (
             "impl&%0::arrow_Retry_0", "impl&%0::arrow_Cancel_0", "impl&%0::arrow_Terminate_0",
         ),
-        ("euhedral_core::flow_control::vertex_operations", "impl&%4::arrow_1"): (
-            "impl&%4::arrow_Socket_1", "impl&%4::arrow_Core_1",
-        ),
-        ("euhedral_core::flow_control::vertex_operations", "impl&%4::arrow_2"): (
-            "impl&%4::arrow_Socket_2", "impl&%4::arrow_Core_2",
+        ("euhedral_core::flow_control::vertex_operations", "impl&%5::arrow_1"): (
+            "impl&%5::arrow_Socket_1", "impl&%5::arrow_Core_1",
         ),
     }
     for record in records:

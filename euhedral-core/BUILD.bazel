@@ -73,6 +73,7 @@ rust_library(
             "tests/unit/flow_control/upstream_handoff.rs",
             "tests/unit/flow_control/upstream_queue.rs",
             "tests/unit/flow_control/vertex.rs",
+            "tests/unit/flow_control/view_cold.rs",
             "tests/unit/flow_control/views.rs",
             "tests/unit/frames.rs",
             "tests/unit/frames/array.rs",

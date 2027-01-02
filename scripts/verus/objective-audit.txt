@@ -1,5 +1,6 @@
 euhedral-core/src/flow_control/edge_flag.rs FlagSample objective
 euhedral-core/src/flow_control/identity.rs AllocationReceipt objective
+euhedral-core/src/flow_control/identity.rs PublicationFact objective
 euhedral-core/src/flow_control/upstream_handoff.rs CycleRecord objective
 euhedral-core/src/flow_control/upstream_handoff.rs ServiceReturn objective
 euhedral-core/src/flow_control/vertex/registration.rs CountObligation objective
@@ -7,10 +8,12 @@ euhedral-core/src/flow_control/vertex/registration.rs IncrementPermit objective
 euhedral-core/src/flow_control/verus/edge_publication.rs Seal objective
 euhedral-core/src/flow_control/verus/placement_cell.rs Access objective
 euhedral-core/src/flow_control/verus/placement_cell.rs ExUnsafeCell objective
+euhedral-core/src/flow_control/verus/view_native.rs CellContents objective
 euhedral-core/src/flow_control/verus/view_native.rs ErasedPtr objective
 euhedral-core/src/flow_control/verus/view_native.rs ExRef objective
 euhedral-core/src/flow_control/verus/view_native.rs ExRefCell objective
 euhedral-core/src/flow_control/verus/view_native.rs ExRefMut objective
+euhedral-core/src/flow_control/verus/view_native.rs MoveContents objective
 euhedral-core/src/flow_control/verus/view_native.rs Value objective
 euhedral-core/src/flow_control/verus/view_native.rs WeakValue objective
 euhedral-core/src/flow_control/wake.rs DrainStep objective
