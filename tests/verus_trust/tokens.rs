@@ -123,6 +123,13 @@ pub(super) fn scan(text: &str, strings: bool) -> Vec<Token> {
             }
         } else if is_ident_start(c) {
             let start = i;
+            if strings
+                && c == 'r'
+                && chars.get(i + 1) == Some(&'#')
+                && chars.get(i + 2).is_some_and(|&c| is_ident_start(c))
+            {
+                i += 2;
+            }
             while i < chars.len() && is_ident_continue(chars[i]) {
                 i += 1;
             }

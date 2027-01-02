@@ -3773,6 +3773,7 @@ fn possible_native_mounts_cannot_load_a_proof_leaf() {
         r#"#[cfg(all())] #[path = "verus/ordinary.rs"] mod shadow;"#,
         r#"#[cfg(target_os = "linux")] #[path = "verus/ordinary.rs"] mod shadow;"#,
         r#"#[path="verus/ordinary.rs"] mod shadow;"#,
+        r#"#[path="verus/ordinary.rs"] mod r#type;"#,
         r#"mod wrapper { #[path = "../verus/ordinary.rs"] mod shadow; }"#,
     ] {
         assert!(
@@ -3785,23 +3786,40 @@ fn possible_native_mounts_cannot_load_a_proof_leaf() {
 }
 
 #[test]
-fn labels_follow_the_configured_library_root() {
+fn trust_inventories_require_a_conventional_library_root() {
     let root = "[workspace]\nmembers = [\"c\"]\n";
-    let manifest = format!("{MANIFEST}[lib]\npath = \"src/actual.rs\"\n");
+    let conventional = format!("{MANIFEST}[lib]\ndoctest = false\n");
     let label = format!("{PROVEN}fn checked() {{}}\n");
-    let check = |actual: &str| {
+    assert!(problems_of(root, &conventional, &[("src/lib.rs", &label)]).is_empty());
+    for manifest in [
+        format!("{MANIFEST}[lib]\npath = \"src/actual.rs\"\n"),
+        format!("{MANIFEST}[lib]\n\"path\" = \"src/actual.rs\"\n"),
+        format!("lib.path = \"src/actual.rs\"\n{MANIFEST}"),
+        format!("lib = {{ path = \"src/actual.rs\" }}\n{MANIFEST}"),
+    ] {
+        let problems = problems_of(root, &manifest, &[("src/lib.rs", &label)]);
+        assert!(names(&problems, "unsupported library root"), "{manifest}");
+    }
+}
+
+#[test]
+fn a_nested_lib_file_resolves_children_below_its_own_module_directory() {
+    let root = "[workspace]\nmembers = [\"c\"]\n";
+    let proven = format!("{PROVEN}fn checked() {{}}\n");
+    let check = |child| {
         problems_of(
             root,
-            &manifest,
+            MANIFEST,
             &[
-                ("src/lib.rs", "mod checked;"),
-                ("src/actual.rs", actual),
-                ("src/checked.rs", &label),
+                ("src/lib.rs", "mod outer;"),
+                ("src/outer.rs", "mod lib;"),
+                ("src/outer/lib.rs", "mod child;"),
+                (child, &proven),
             ],
         )
     };
-    assert!(check("mod checked;").is_empty());
-    assert!(names(&check(""), "disconnected"));
+    assert!(check("src/outer/lib/child.rs").is_empty());
+    assert!(names(&check("src/outer/child.rs"), "disconnected"));
 }
 
 #[test]

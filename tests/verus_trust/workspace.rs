@@ -147,14 +147,42 @@ pub(super) fn package_name(text: &str) -> Option<String> {
         .find_map(|l| value_of(l, "name"))
 }
 
-/// The conventional root or the path set explicitly in the crate's library table.
+/// The trust inventory uses Cargo's conventional library root.
 pub(super) fn library_root(member: &str, manifest: &str) -> Option<String> {
-    let path = toml_tables(manifest)
-        .into_iter()
-        .find(|(table, _)| table == "lib")
-        .and_then(|(_, lines)| lines.iter().find_map(|line| value_of(line, "path")));
-    let root = resolve_path(member, path.as_deref().unwrap_or("src/lib.rs"))?;
-    root.strip_prefix(member)?.starts_with('/').then_some(root)
+    for (table, lines) in toml_tables(manifest) {
+        if table.starts_with("lib.") || table.contains('\\') {
+            return None;
+        }
+        if table == "lib"
+            && lines.iter().any(|line| {
+                let key = line.split_once('=').map_or("", |(key, _)| key);
+                !matches!(
+                    key.trim().trim_matches(['"', '\'']),
+                    "name"
+                        | "crate-type"
+                        | "test"
+                        | "doctest"
+                        | "bench"
+                        | "doc"
+                        | "proc-macro"
+                        | "harness"
+                        | "edition"
+                        | "required-features"
+                )
+            })
+        {
+            return None;
+        }
+        if table.is_empty()
+            && lines.iter().any(|line| {
+                line.split_once('=')
+                    .is_some_and(|(key, _)| key.trim() != "cargo-features")
+            })
+        {
+            return None;
+        }
+    }
+    Some(format!("{member}/src/lib.rs"))
 }
 
 /// Possible native reachability and guaranteed release Verus reachability.
@@ -174,7 +202,7 @@ pub(super) fn module_reachability(
             continue;
         }
         let (parent, file) = path.rsplit_once('/').unwrap();
-        let dir = if redirected_mount || matches!(file, "lib.rs" | "mod.rs") {
+        let dir = if redirected_mount || file == "mod.rs" {
             parent
         } else {
             path.strip_suffix(".rs").unwrap()
@@ -250,6 +278,7 @@ fn scan_modules(
                 return Err("conditional or unsupported module path in the trust check");
             }
             let name = text(at + 1);
+            let name = name.strip_prefix("r#").unwrap_or(name);
             if text(at + 2) == "{" {
                 let child = redirected
                     .take()
