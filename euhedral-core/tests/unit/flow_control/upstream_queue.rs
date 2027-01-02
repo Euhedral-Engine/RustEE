@@ -210,7 +210,12 @@ impl Fixture {
     fn new() -> Self {
         let (handles, producer, consumer) = MpscQueue::new_with_handles(64);
         let count = Arc::new(PaddedAtomicLong::new(0));
-        let queue = UpstreamQueue::new(Some(0), consumer, producer, count.clone(), 8);
+        let queue = UpstreamQueue::new(
+            Some(0),
+            UpstreamHandoff::from_handles(consumer, producer),
+            count.clone(),
+            8,
+        );
         Self {
             queue,
             handles,
@@ -237,8 +242,8 @@ impl Fixture {
     /// Every handle the queue holds, wherever it is held.
     fn held(&self) -> u64 {
         self.handles.size_long()
-            + self.queue.shuffle.len() as u64
-            + u64::from(self.queue.pending_request.is_some())
+            + self.queue.custody.shuffle.len() as u64
+            + u64::from(self.queue.custody.pending.is_some())
     }
 
     fn pull(&mut self, demand: u64) -> u64 {
@@ -361,7 +366,7 @@ fn productivity_returns_with_useful_work() {
 
     assert_eq!(fixture.pull(64), 64);
     assert_eq!(fixture.queue.productive_handle_count(), 1);
-    assert_eq!(fixture.queue.nonproductive_count, 0);
+    assert_eq!(fixture.queue.custody.nonproductive_count, 0);
 }
 
 /// Whether frames were issued is the only evidence of productivity, for a request as for a pull: a request
@@ -398,7 +403,7 @@ fn a_request_that_issues_no_frame_shows_an_empty_source() {
         0,
         "the next one, which issued nothing, shows it empty again"
     );
-    assert_eq!(fixture.queue.nonproductive_count, 1);
+    assert_eq!(fixture.queue.custody.nonproductive_count, 1);
 }
 
 #[test]
@@ -754,8 +759,8 @@ fn a_trial_reset_restores_registration_order_and_productivity() {
 
     assert_eq!(fixture.held(), 3, "the completed handle is gone");
     let mut order = Vec::new();
-    while let Some(entry) = fixture.queue.handles.poll() {
-        order.push(entry.handle.sequence());
+    while let Some(entry) = fixture.queue.custody.handles.poll() {
+        order.push(entry.handle().sequence());
         fixture.queue.offer(entry);
         if order.len() == 3 {
             break;
@@ -803,7 +808,7 @@ fn a_panicking_handle_is_released_and_kept() {
     let upstream = fixture.add_test();
     upstream.set_pull_result(Some(0));
     fixture.pull(1);
-    assert_eq!(fixture.queue.nonproductive_count, 1);
+    assert_eq!(fixture.queue.custody.nonproductive_count, 1);
     upstream.pull_panics.store(true, Ordering::Relaxed);
 
     let outcome = catch_unwind(AssertUnwindSafe(|| fixture.pull(1)));
@@ -812,7 +817,7 @@ fn a_panicking_handle_is_released_and_kept() {
     assert!(!upstream.locked.load(Ordering::Relaxed));
     assert_eq!(upstream.releases.load(Ordering::Relaxed), 2);
     assert_eq!(
-        fixture.queue.nonproductive_count, 1,
+        fixture.queue.custody.nonproductive_count, 1,
         "a panic is no evidence"
     );
 
@@ -823,7 +828,7 @@ fn a_panicking_handle_is_released_and_kept() {
     assert_eq!(upstream.attempts(), 3);
     assert_eq!(upstream.releases.load(Ordering::Relaxed), 3);
     assert_eq!(fixture.held(), 1);
-    assert_eq!(fixture.queue.nonproductive_count, 0);
+    assert_eq!(fixture.queue.custody.nonproductive_count, 0);
 }
 
 #[test]
@@ -1133,7 +1138,7 @@ fn diagnostics_are_tracked_only_when_enabled() {
     assert_eq!(fixture.queue.total_acquisition_attempts(), 0);
 
     // The shuffle may have put the available handle first; restore the contended order.
-    while fixture.queue.handles.poll().is_some() {}
+    while fixture.queue.custody.handles.poll().is_some() {}
     fixture.enqueue(unavailable);
     fixture.enqueue(available);
     fixture.queue.set_acquire_diagnostics_enabled(true);
@@ -1198,16 +1203,6 @@ fn resetting_contention_clears_it() {
     assert_eq!(fixture.queue.acquire_contention(), None);
     assert_eq!(fixture.queue.contention_evidence_count(), 0);
     assert_eq!(fixture.queue.normalized_acquire_contention(), None);
-}
-
-#[test]
-fn scaling_is_exact_at_realistic_and_extreme_counts() {
-    assert_eq!(scale_acquire_contention(0, 32), 0);
-    assert_eq!(scale_acquire_contention(32, 32), 1_000_000);
-    assert_eq!(scale_acquire_contention(1, 3), 333_333);
-    assert_eq!(scale_acquire_contention(2, 3), 666_666);
-    assert_eq!(scale_acquire_contention(u64::MAX - 1, u64::MAX), 999_999);
-    assert_eq!(scale_acquire_contention(u64::MAX, u64::MAX), 1_000_000);
 }
 
 #[test]
@@ -1294,11 +1289,11 @@ fn worker_queues_get_independent_shuffle_seeds() {
             let (_, producer, consumer) = MpscQueue::new_with_handles(64);
             UpstreamQueue::new(
                 Some(cpu),
-                consumer,
-                producer,
+                UpstreamHandoff::from_handles(consumer, producer),
                 Arc::new(PaddedAtomicLong::new(0)),
                 8,
             )
+            .custody
             .seed
         })
         .collect();
@@ -1315,11 +1310,11 @@ fn the_shuffle_advances_when_several_serviced_handles_return() {
     let mut fixture = Fixture::new();
     let first = fixture.add_test();
     let second = fixture.add_test();
-    let seed = fixture.queue.seed;
+    let seed = fixture.queue.custody.seed;
 
     fixture.pull(4_096);
 
-    assert_ne!(fixture.queue.seed, seed);
+    assert_ne!(fixture.queue.custody.seed, seed);
     assert_eq!(first.attempts(), 1);
     assert_eq!(second.attempts(), 1);
     assert_eq!(fixture.held(), 2);
@@ -1332,11 +1327,11 @@ fn the_shuffle_advances_when_several_contended_handles_return() {
     let second = fixture.add_test();
     first.set_available(false);
     second.set_available(false);
-    let seed = fixture.queue.seed;
+    let seed = fixture.queue.custody.seed;
 
     fixture.pull(64);
 
-    assert_ne!(fixture.queue.seed, seed);
+    assert_ne!(fixture.queue.custody.seed, seed);
     assert_eq!(first.attempts(), 1);
     assert_eq!(second.attempts(), 1);
     assert_eq!(fixture.held(), 2);
@@ -1346,7 +1341,12 @@ fn the_shuffle_advances_when_several_contended_handles_return() {
 fn a_full_shuffle_window_flushes_before_taking_more() {
     let (handles, producer, consumer) = MpscQueue::new_with_handles(64);
     let count = Arc::new(PaddedAtomicLong::new(0));
-    let mut queue = UpstreamQueue::new(None, consumer, producer, count.clone(), 2);
+    let mut queue = UpstreamQueue::new(
+        None,
+        UpstreamHandoff::from_handles(consumer, producer),
+        count.clone(),
+        2,
+    );
     let added: Vec<Arc<TestHandle>> = (0..5)
         .map(|_| {
             let handle = Arc::new(TestHandle::default());
@@ -1359,7 +1359,7 @@ fn a_full_shuffle_window_flushes_before_taking_more() {
 
     queue.pull(&mut |_| {}, &mut |_| false, 64);
 
-    assert!(queue.shuffle.is_empty());
+    assert!(queue.custody.shuffle.is_empty());
     assert_eq!(handles.size_long(), 5);
     assert!(added.iter().all(|handle| handle.attempts() == 1));
 }
@@ -1392,7 +1392,7 @@ fn a_completed_unproductive_handle_is_reconciled() {
 
     assert_eq!(fixture.queue.productive_handle_count(), 1);
     assert_eq!(fixture.queue.true_upstream_count(), 1);
-    assert_eq!(fixture.queue.nonproductive_count, 0);
+    assert_eq!(fixture.queue.custody.nonproductive_count, 0);
     assert_eq!(fixture.held(), 1);
 }
 
@@ -1401,16 +1401,16 @@ fn a_completed_held_back_handle_is_reconciled() {
     let mut fixture = Fixture::new();
     let ready = fixture.add(SourceHandle::with_frames([]));
     fixture.pull(1);
-    assert_eq!(fixture.queue.nonproductive_count, 1);
+    assert_eq!(fixture.queue.custody.nonproductive_count, 1);
     ready.frames.lock().unwrap().push_back(ordered(1));
     fixture.pull_until_ordered(1);
-    assert!(fixture.queue.pending_request.is_some());
+    assert!(fixture.queue.custody.pending.is_some());
 
     ready.complete.store(true, Ordering::Relaxed);
     fixture.count.decrement_and_get();
 
     assert_eq!(fixture.queue.productive_handle_count(), 0);
-    assert_eq!(fixture.queue.nonproductive_count, 0);
+    assert_eq!(fixture.queue.custody.nonproductive_count, 0);
     assert_eq!(fixture.held(), 0);
 }
 
@@ -1487,13 +1487,13 @@ fn a_completed_unproductive_handle_met_by_a_pull_is_reconciled() {
     let nonproductive = fixture.add_test();
     nonproductive.set_pull_result(Some(0));
     fixture.pull(1);
-    assert_eq!(fixture.queue.nonproductive_count, 1);
+    assert_eq!(fixture.queue.custody.nonproductive_count, 1);
     let live = fixture.add_test();
 
     nonproductive.complete(&fixture.count);
     assert_eq!(fixture.pull(2), 2);
 
-    assert_eq!(fixture.queue.nonproductive_count, 0);
+    assert_eq!(fixture.queue.custody.nonproductive_count, 0);
     assert_eq!(live.attempts(), 1);
     assert_eq!(fixture.held(), 1);
 }
@@ -1504,7 +1504,7 @@ fn a_pull_skips_the_held_back_handle() {
     let ready = fixture.add(SourceHandle::with_frames([ordered(1)]));
     let other = fixture.add_test();
     fixture.pull_until_ordered(1);
-    assert!(fixture.queue.pending_request.is_some());
+    assert!(fixture.queue.custody.pending.is_some());
     let pulls = ready.pulls.load(Ordering::Relaxed);
 
     assert_eq!(fixture.pull_until_ordered(1), 1);
@@ -1542,13 +1542,13 @@ fn a_held_back_handle_counts_when_reconciling_completed_handles() {
     fixture.pull(1);
     let ready = fixture.add(SourceHandle::with_frames([ordered(1)]));
     fixture.pull_until_ordered(2 * 2048);
-    assert!(fixture.queue.pending_request.is_some());
+    assert!(fixture.queue.custody.pending.is_some());
     assert_eq!(ready.len(), 1);
 
     empty.complete(&fixture.count);
 
     assert_eq!(fixture.queue.productive_handle_count(), 1);
-    assert_eq!(fixture.queue.nonproductive_count, 0);
+    assert_eq!(fixture.queue.custody.nonproductive_count, 0);
     assert_eq!(fixture.held(), 1);
 }
 
@@ -1826,7 +1826,7 @@ fn an_acquisition_marks_the_handle_by_what_it_showed() {
                 }
             );
             assert_eq!(
-                fixture.queue.nonproductive_count,
+                fixture.queue.custody.nonproductive_count,
                 u64::from(!expected),
                 "{name}: the count follows the view"
             );
@@ -1982,7 +1982,7 @@ fn bulk_completions_reconcile_in_linear_scans() {
         "expected O(H) completion checks, got {total_checks} for {count} handles"
     );
     assert_eq!(fixture.queue.productive_handle_count(), 0);
-    assert_eq!(fixture.queue.nonproductive_count, 0);
+    assert_eq!(fixture.queue.custody.nonproductive_count, 0);
     assert_eq!(fixture.held(), 0);
 }
 
@@ -2000,7 +2000,7 @@ fn service_reclaims_completed_handles_when_none_remain_live() {
         .collect();
     // Leave one empty handle held in `pending_request`.
     fixture.pull(1);
-    assert!(fixture.queue.pending_request.is_some());
+    assert!(fixture.queue.custody.pending.is_some());
 
     for handle in &handles {
         handle.complete(&fixture.count);
@@ -2013,8 +2013,8 @@ fn service_reclaims_completed_handles_when_none_remain_live() {
         0,
         "idle service must not leak completed handles"
     );
-    assert_eq!(fixture.queue.nonproductive_count, 0);
-    assert!(fixture.queue.pending_request.is_none());
+    assert_eq!(fixture.queue.custody.nonproductive_count, 0);
+    assert!(fixture.queue.custody.pending.is_none());
 }
 
 #[test]
@@ -2033,7 +2033,10 @@ fn lazy_service_drops_completed_handles_without_full_queue_scans() {
         .collect();
     fixture.queue.pull_bucket_target = NonZeroU64::new(1).unwrap();
     fixture.pull(total as u64);
-    assert_eq!(fixture.queue.nonproductive_count, completed_count as u64);
+    assert_eq!(
+        fixture.queue.custody.nonproductive_count,
+        completed_count as u64
+    );
 
     for handle in &handles {
         handle.reset_complete_checks();
@@ -2087,7 +2090,7 @@ fn unswept_completed_unproductive_handle_does_not_mask_live_productive_handles()
     // `pending_request`, leaving `completed_unproductive` in `handles`.
     assert_eq!(fixture.pull(3), 1);
     assert_eq!(fixture.queue.productive_handle_count(), 1);
-    assert_eq!(fixture.queue.nonproductive_count, 2);
+    assert_eq!(fixture.queue.custody.nonproductive_count, 2);
 
     completed_unproductive.complete(&fixture.count);
 
@@ -2101,7 +2104,7 @@ fn unswept_completed_unproductive_handle_does_not_mask_live_productive_handles()
     // Lazy eviction during service drops the completed handle and reconciles `nonproductive_count`.
     assert_eq!(fixture.pull(2), 1);
     assert_eq!(fixture.held(), 2);
-    assert_eq!(fixture.queue.nonproductive_count, 1);
+    assert_eq!(fixture.queue.custody.nonproductive_count, 1);
     assert_eq!(fixture.queue.productive_handle_count(), 1);
     assert_eq!(live_productive.attempts(), 2);
     assert_eq!(live_unproductive.attempts(), 2);

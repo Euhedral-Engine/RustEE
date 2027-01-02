@@ -103,7 +103,7 @@ fn a_dropped_cell_gives_its_id_to_the_next_and_the_readers_forget_what_it_held()
         let cell = registry.cell::<u64>();
         registry.set_cell(&cell, Some(Arc::new(1)));
     }
-    assert!(registry.views().store.lock().values.len() <= 3);
+    assert!(registry.views().store.lock().slots.values().len() <= 3);
     registry.remove_reader();
 }
 
@@ -144,6 +144,7 @@ fn check_nested_read_of_a_reused_id(full: bool) {
     }
     assert_eq!(registry.with_view(|v| v.get(&old).copied()), Some(7));
     registry.with_view(|outer| {
+        let prior = outer.get(&old).unwrap();
         let id = old.id;
         drop(old);
         let new = registry.cell::<u64>();
@@ -155,6 +156,7 @@ fn check_nested_read_of_a_reused_id(full: bool) {
             "a nested read cannot drain, and must still not see the dead cell's 7"
         );
         assert_eq!(outer.get(&new).copied(), Some(9));
+        assert_eq!(*prior, 7);
     });
     registry.remove_reader();
 }
@@ -167,6 +169,49 @@ fn a_full_readers_nested_read_does_not_see_a_dropped_cells_value_in_a_reused_id(
 #[test]
 fn a_light_readers_nested_read_does_not_see_a_dropped_cells_value_in_a_reused_id() {
     check_nested_read_of_a_reused_id(false);
+}
+
+#[test]
+fn a_full_reader_keeps_its_cold_borrow_after_reusing_the_slot() {
+    let registry = registry();
+    let drops = Arc::new(AtomicUsize::new(0));
+    registry.register_reader();
+    registry.with_view(|view| {
+        let old = registry.cell::<Counted>();
+        registry.set_cell(&old, Some(Arc::new(Counted(7, drops.clone()))));
+        let prior = view.get(&old).unwrap();
+        let id = old.id;
+        registry.remove_reader();
+        drop(old);
+        assert_eq!(drops.load(Ordering::SeqCst), 0);
+
+        let replacement = registry.cell::<u64>();
+        assert_eq!(replacement.id, id);
+        registry.set_cell(&replacement, Some(Arc::new(9)));
+        assert_eq!(view.get(&replacement).copied(), Some(9));
+        assert_eq!(prior.0, 7);
+    });
+    assert_eq!(drops.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn an_outer_light_read_finds_a_value_after_nested_promotion() {
+    let registry = registry();
+    let cell = registry.cell::<u64>();
+    registry.set_cell(&cell, Some(Arc::new(7)));
+    registry.with_view(|outer| {
+        for _ in 0..PROMOTE_THRESHOLD {
+            assert_eq!(
+                registry.with_view(|inner| inner.get(&cell).copied()),
+                Some(7)
+            );
+        }
+        assert!(matches!(
+            registry.local_view_kind(),
+            Some((_, ReaderKind::AutoFull))
+        ));
+        assert_eq!(outer.get(&cell).copied(), Some(7));
+    });
 }
 
 /// The writer drops a light reader whose mailbox backed up and skips the offers after that; a read that was

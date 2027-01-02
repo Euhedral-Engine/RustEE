@@ -32,6 +32,54 @@ pub axiom fn sequenced_before_transitive(first: Event, middle: Event, last: Even
         sequenced_before(first, last),
 ;
 
+pub uninterp spec fn sc_rank(event: Event) -> int;
+
+pub open spec fn is_sc(event: Event) -> bool {
+    match event.kind() {
+        EventKind::Write { seq_cst, .. } => seq_cst,
+        EventKind::Load { .. } => event.is_sc_load(),
+        EventKind::Fence => true,
+        _ => false,
+    }
+}
+
+/// Sequenced-before SC operations are ordered in the same direction in the SC order.
+pub axiom fn sc_order_respects_sequence(first: Event, second: Event)
+    requires
+        first.occurred(), second.occurred(), first.execution() == second.execution(),
+        is_sc(first), is_sc(second), sequenced_before(first, second),
+    ensures sc_rank(first) < sc_rank(second),
+;
+
+pub open spec fn load_before_write(load: Event, write: Event) -> bool {
+    match (load.kind(), write.kind()) {
+        (
+            EventKind::Load { location: read_loc, source },
+            EventKind::Write { location: write_loc, timestamp, seq_cst: true },
+        ) => read_loc == write_loc && source < timestamp,
+        _ => false,
+    }
+}
+
+/// A read of an earlier modification is coherence-ordered before the later write.
+pub axiom fn sc_load_before_later_write(load: Event, write: Event)
+    requires
+        load.occurred(), write.occurred(), load.execution() == write.execution(),
+        is_sc(load), load_before_write(load, write),
+    ensures sc_rank(load) < sc_rank(write),
+;
+
+/// If a fence precedes a read that is coherence-ordered before an SC write,
+/// the fence precedes the write in the SC order.
+pub axiom fn sc_fence_before_later_write(fence: Event, load: Event, write: Event)
+    requires
+        fence.occurred(), load.occurred(), write.occurred(),
+        fence.execution() == load.execution(), load.execution() == write.execution(),
+        fence.kind() == EventKind::Fence, sequenced_before(fence, load),
+        load_before_write(load, write),
+    ensures sc_rank(fence) < sc_rank(write),
+;
+
 pub axiom fn recheck_after_publication(
     publication: Event,
     failure: Event,

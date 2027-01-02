@@ -181,6 +181,41 @@ fn edges_of_different_registries_cannot_link() {
 }
 
 #[test]
+fn an_edge_keeps_its_parent_when_offered_itself() {
+    let registry = registry();
+    let child = edge(&registry);
+    let parent = node(&edge(&registry));
+    child.set_parent(Some(&parent));
+    let itself = node(&child);
+
+    let rejected = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        child.set_parent(Some(&itself));
+    }));
+
+    assert!(rejected.is_err());
+    assert!(Arc::ptr_eq(&child.parent().unwrap(), &parent));
+}
+
+#[test]
+fn a_branch_stays_open_for_a_receiver_when_its_tip_is_offered_itself() {
+    let registry = registry();
+    let top = edge(&registry);
+    let tip = edge(&registry);
+    top.add_downstream_node(tip.clone());
+
+    let rejected = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        top.add_downstream_node(tip.clone());
+    }));
+
+    assert!(rejected.is_err());
+    assert!(Arc::ptr_eq(&tip.parent().unwrap(), &node(&top)));
+    let receiver = TestReceiver::new();
+    top.add_downstream(receiver.clone());
+    top.push(frame(1));
+    assert_eq!(receiver.received(), [1]);
+}
+
+#[test]
 fn a_second_receiver_is_rejected() {
     let edge = edge(&registry());
     let first = TestReceiver::new();

@@ -254,11 +254,13 @@ pub(super) fn proven_problems(
                     allows_pool_retry_attribute(path, tokens, start)
                         || mp_reserve_retry_attribute(path, tokens, start)
                         || allows_consumer_clear_attribute(path, tokens, start)
+                        || super::flow_control::allows_service_retry(path, tokens, start)
                 });
             let partial_loop = attribute == "exec_allows_no_decreases_clause"
                 && at.checked_sub(2).is_some_and(|start| {
                     super::frames::allows_batch_annotation(path, tokens, start, attribute)
                         || allows_utility_wait(path, tokens, start)
+                        || super::flow_control::allows_identity_retry(path, tokens, start)
                 });
             let prophetic = attribute == "prophetic"
                 && at.checked_sub(2).is_some_and(|start| {
@@ -309,7 +311,9 @@ pub(super) fn proven_problems(
                 "`requires false` lets a function be called only from dead code and is disallowed in proven files"
                     .to_owned(),
             );
-        } else if name.starts_with("assume") || name.starts_with("admit") {
+        } else if (name.starts_with("assume") || name.starts_with("admit"))
+            && !super::flow_control::allows_initialized_slot(path, tokens, at)
+        {
             add(
                 at,
                 "assumption",
@@ -322,7 +326,13 @@ pub(super) fn proven_problems(
                 && text(at + 1) == "("
                 && text(at + 2) == "verus_keep_ghost"
                 && text(at + 3) == ")";
-            if !keep_ghost && unit_test_mount != Some(token.line) {
+            if !keep_ghost
+                && unit_test_mount != Some(token.line)
+                && !at.checked_sub(2).is_some_and(|start| {
+                    super::flow_control::allows_native_item(path, tokens, start)
+                        || super::flow_control::allows_test_mount(path, tokens, start)
+                })
+            {
                 add(
                     at,
                     "build switch",
@@ -337,11 +347,16 @@ pub(super) fn proven_problems(
             if !lint_only
                 && !at.checked_sub(2).is_some_and(|start| {
                     allows_waiter_loop(path, tokens, start)
+                        || super::flow_control::allows_view_clone(path, tokens, start)
                         || chunk_teardown_loop_start(path, tokens, start).is_some()
                         || allows_pool_retry_attribute(path, tokens, start)
                         || allows_consumer_clear_attribute(path, tokens, start)
                         || allows_pool_loop_invariant(path, tokens, start)
                         || allows_task_pool_start_invariant(path, tokens, start)
+                        || super::flow_control::allows_flow_loop_invariant(path, tokens, start)
+                        || super::flow_control::allows_registry_seed_invariant(path, tokens, start)
+                        || super::flow_control::allows_service_run_invariant(path, tokens, start)
+                        || super::flow_control::allows_service_retry(path, tokens, start)
                         || mp_reserve_retry_attribute(path, tokens, start)
                         || mp_reserve_loop_invariant(path, tokens, start)
                         || queue_allocation_loop_start(path, tokens, start).is_some()
@@ -358,6 +373,12 @@ pub(super) fn proven_problems(
         } else if name == "verus_keep_ghost" {
             let keep_ghost = before(at, 1) == "(" && before(at, 2) == "cfg";
             if !keep_ghost
+                && !at.checked_sub(6).is_some_and(|start| {
+                    super::flow_control::allows_native_item(path, tokens, start)
+                })
+                && !at.checked_sub(6).is_some_and(|start| {
+                    super::flow_control::allows_view_clone(path, tokens, start)
+                })
                 && !at.checked_sub(4).is_some_and(|start| {
                     allows_waiter_loop(path, tokens, start)
                         || chunk_teardown_loop_start(path, tokens, start).is_some()
@@ -365,6 +386,10 @@ pub(super) fn proven_problems(
                         || allows_consumer_clear_attribute(path, tokens, start)
                         || allows_pool_loop_invariant(path, tokens, start)
                         || allows_task_pool_start_invariant(path, tokens, start)
+                        || super::flow_control::allows_flow_loop_invariant(path, tokens, start)
+                        || super::flow_control::allows_registry_seed_invariant(path, tokens, start)
+                        || super::flow_control::allows_service_run_invariant(path, tokens, start)
+                        || super::flow_control::allows_service_retry(path, tokens, start)
                         || mp_reserve_retry_attribute(path, tokens, start)
                         || mp_reserve_loop_invariant(path, tokens, start)
                         || queue_allocation_loop_start(path, tokens, start).is_some()
@@ -456,7 +481,35 @@ pub(super) fn proven_problems(
             );
             let signal_record = path == "euhedral-core/src/ingest/queue/signal.rs"
                 && name == "vstd::resource::algebra::Resource";
+            let flow_control = matches!(
+                (path, name.as_str()),
+                (
+                    "euhedral-core/src/flow_control/edge/flag.rs",
+                    "vstd::resource::algebra::Resource"
+                        | "vstd::resource::algebra::ResourceAlgebra"
+                        | "vstd::resource::frac::FractionRA"
+                ) | (
+                    "euhedral-core/src/flow_control/registry/wake.rs",
+                    "vstd::wrapping::u64_specs::wrapping_add"
+                ) | (
+                    "euhedral-core/src/flow_control/vertex/registration.rs",
+                    "vstd::resource::algebra::Resource" | "vstd::resource::frac::FractionRA"
+                ) | (
+                    "euhedral-core/src/flow_control/base/identity.rs",
+                    "vstd::resource::algebra::Resource"
+                        | "vstd::resource::algebra::ResourceAlgebra"
+                ) | (
+                    "euhedral-core/src/flow_control/verus/edge_publication.rs",
+                    "vstd::resource::algebra::Resource"
+                        | "vstd::resource::algebra::ResourceAlgebra"
+                ) | (
+                    "euhedral-core/src/flow_control/edge/slot.rs",
+                    "vstd::cell::pcell_maybe_uninit::PCell"
+                        | "vstd::cell::pcell_maybe_uninit::PointsTo"
+                )
+            );
             if !ALLOWED_VSTD.contains(&name.as_str())
+                && !flow_control
                 && !task_pool
                 && !signal_history
                 && !signal_record
@@ -491,7 +544,11 @@ pub(super) fn proven_problems(
             && before(at, 1) == "["
             && text(at + 1) == "="
             && unit_test_mount.map(|line| line + 1) != Some(token.line)
-            && mounts.and_then(|m| m.proof_path_token) != Some(at))
+            && mounts.and_then(|m| m.proof_path_token) != Some(at)
+            && !super::flow_control::allows_leaf_mount(path, tokens, at)
+            && !at
+                .checked_sub(9)
+                .is_some_and(|start| super::flow_control::allows_test_mount(path, tokens, start)))
             || (name.starts_with("include") && text(at + 1) == "!")
         {
             add(
@@ -501,7 +558,7 @@ pub(super) fn proven_problems(
             );
         }
     }
-    for (at, what) in ghost_only_problems(tokens, ghost_only, &machine) {
+    for (at, what) in ghost_only_problems(path, tokens, ghost_only, &machine) {
         problems.push((tokens[at].line, format!("Verus-only code: {what}")));
     }
     problems
@@ -1221,9 +1278,10 @@ fn slot_word_problems(path: &str, tokens: &[Token]) -> Vec<(usize, String)> {
     const TAGS: &str = "euhedral-data-structures/src/queues/chunk/slot_link.rs";
     const BYTE: &str = "euhedral-weak-memory/src/atomic_weak.rs";
     const POINTER: &str = "euhedral-weak-memory/src/atomic_weak/pointer.rs";
+    const EDGE_SLOT: &str = "euhedral-core/src/flow_control/edge/slot.rs";
     let (drop_sites, peek_sites) = match path {
         CHUNK => (0, 0),
-        TAGGED_PAYLOAD => (1, 0),
+        TAGGED_PAYLOAD | EDGE_SLOT => (1, 0),
         COMPACT => (1, 1),
         TAGS => (4, 2),
         BYTE => (1, 0),
@@ -1238,6 +1296,20 @@ fn slot_word_problems(path: &str, tokens: &[Token]) -> Vec<(usize, String)> {
         if tokens.iter().filter(|token| token.text == name).count() != sites {
             problems.push((1, format!("slot word access: unexpected use of {name}")));
         }
+    }
+    if path == EDGE_SLOT
+        && !method_body(tokens, "take_for_drop").is_some_and(|body| {
+            unique_item_start(
+                body,
+                &super::tokens::tokens("atomic.word_for_drop(Tracked(point), Ghost(tip))"),
+            )
+            .is_some()
+        })
+    {
+        problems.push((
+            1,
+            "slot word access: edge teardown must read its owned tag".to_owned(),
+        ));
     }
     if path == COMPACT
         && method_bounds(tokens, "peek_payload", None)
@@ -4417,6 +4489,17 @@ fn allows_task_pool_prophecy(path: &str, tokens: &[Token], start: usize) -> bool
 }
 
 fn allows_utility_wait(path: &str, tokens: &[Token], start: usize) -> bool {
+    if path == "euhedral-core/src/utils/spin_wait.rs" {
+        let retry = super::tokens::tokens(
+            "#[verifier::exec_allows_no_decreases_clause] pub(crate) fn retry",
+        );
+        if token_prefix_eq(&tokens[start..], &retry)
+            && method_bounds(tokens, "retry", None)
+                .is_some_and(|(at, _, _)| at + 2 == start + retry.len())
+        {
+            return true;
+        }
+    }
     let method = match path {
         "euhedral-core/src/utils/spin_wait.rs" => "await_while",
         TASK_GATE => "enter",
@@ -5761,6 +5844,7 @@ fn is_ghost_fn(tokens: &[Token], at: usize) -> bool {
 /// (outside a state machine); elsewhere, an item under `#[cfg(verus_keep_ghost)]` that is not a `use`, a `mod name;`
 /// or a spec or proof function.
 fn ghost_only_problems(
+    path: &str,
     tokens: &[Token],
     ghost_only: bool,
     machine: &[(usize, usize)],
@@ -5804,7 +5888,11 @@ fn ghost_only_problems(
         return problems;
     }
     for at in 0..tokens.len() {
-        if !is_keep_ghost_attribute(tokens, at) {
+        if !is_keep_ghost_attribute(tokens, at)
+            || super::flow_control::allows_upstream_custody(path, tokens, at)
+            || super::flow_control::allows_roster_custody(path, tokens, at)
+            || super::flow_control::allows_view_proof_item(path, tokens, at)
+        {
             continue;
         }
         let item = skip_attributes_and_visibility(tokens, at + 7);

@@ -49,6 +49,19 @@ Use `proof_with!` to supply the thread view and bind receipts on a call.
 For example, `drain::State::close` returns true exactly when the caller
 receives the drain permission.
 
+## Flow control
+
+- [Hot endpoints](flow_control/hot-endpoints.md) cover receiver retry disposition
+  and source slot ownership.
+- [Edges](flow_control/edge.md) cover receiver publication, close notification and
+  dispatch.
+- [Views](flow_control/views.md) cover identity allocation and view storage.
+- [Registry](flow_control/registry.md) covers worker roster and handle publication.
+- [Upstream scheduling](flow_control/upstream_queue.md) covers bucket arithmetic,
+  pull outcomes, replay selection and shuffle transfers.
+- [Vertices](flow_control/vertex.md) cover routing strength, route selection and
+  forwarding callbacks.
+
 ## Utilities
 
 - [Sampling and waiting](utils/time.md) cover stopwatch cadence, deadline selection and wait phases.
@@ -64,7 +77,8 @@ contracts. The flow and random proofs rely on a single owner per thread-local ce
 ## Verification scope
 
 The [core proof module](../src/verus/mod.rs) loads production ingest, frame,
-generics and utility operations by path with ghost state enabled. Native builds load those
+generics, utility and scheduling operations by path with ghost state enabled. Routing
+strength and hot receiver retry operations use the public flow-control module. Native builds load those
 operations through adapters. The [file manifest](../verus-files.toml) lists
 checked files and pins the erased permission alias, crate root and proof
 module declarations.
@@ -73,10 +87,18 @@ The native source checks compare module declarations, dispatch bodies,
 arguments and result handling against the reviewed sources for
 [ingest](../../tests/verus_trust/ingest.rs),
 [frames](../../tests/verus_trust/frames.rs) and
-[generics](../../tests/verus_trust/generics.rs).
+[generics](../../tests/verus_trust/generics.rs), and
+[flow control](../../tests/verus_trust/flow_control.rs).
 The [trust checks](../../docs/verus/trust-checks.md)
 audit the boundary between the verified and native builds. Native callbacks
 require review.
+
+Flow-control views rely on a narrow standard-library boundary for Arc and
+Weak allocation identity, Any type projection, and RefCell shared borrows.
+Placement relies on UnsafeCell projection under caller-owned shared or
+exclusive access. The trust manifest pins those wrappers. Access ordering,
+callback effects, and the lifetime of native payloads follow their caller
+contracts.
 
 ## Runtime coverage
 

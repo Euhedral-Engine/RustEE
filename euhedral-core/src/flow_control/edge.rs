@@ -1,15 +1,17 @@
+use super::edge_flag::EdgeFlag;
+use super::edge_slot::EdgeSlot;
 use super::registry::UpstreamRegistry;
 use super::upstream_queue::UpstreamHandle;
 use super::vertex::LatticeVertex;
+use super::vertex_operations::RoutingReservation;
 use super::views::{Cell, View};
 use crate::control_plane::ControlPlaneCache;
 use crate::frames::{Failure, FrameBox};
 use crate::generics::LatticeReceiver;
 use crate::utils::spin_wait;
+use euhedral_data_structures::sync::LifecycleMutex;
 use std::any::Any;
-use std::cell::UnsafeCell;
-use std::mem::MaybeUninit;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering, fence};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
 
 /// Work to run once a retiring edge can no longer receive frames.
@@ -89,6 +91,13 @@ pub(crate) enum Downstream {
 }
 
 impl Downstream {
+    fn receiver(&self) -> Option<&dyn LatticeReceiver> {
+        match self {
+            Self::Receiver(receiver) => Some(receiver.as_ref()),
+            _ => None,
+        }
+    }
+
     fn from_node(node: Arc<dyn LatticeNode>) -> Self {
         match FastNode::from_node(node) {
             FastNode::Vertex(vertex) => Self::Vertex(vertex),
@@ -123,10 +132,6 @@ impl Downstream {
 /// its parent alive. [`LatticeEdge::parent`] upgrades it and returns `None` once the parent has dropped.
 pub(crate) struct ParentRef(Weak<dyn LatticeNode>);
 
-const DOWNSTREAM_EMPTY: u8 = 0;
-const DOWNSTREAM_INSTALLING: u8 = 1;
-const DOWNSTREAM_READY: u8 = 2;
-
 /// The link every lattice node is built on, and the plain node that only links.
 ///
 /// An edge has at most one downstream: a receiver, which is the floor of the edge's branch, or
@@ -148,21 +153,19 @@ pub struct LatticeEdge {
     /// concrete internal dispatch.
     self_edge: Weak<LatticeEdge>,
     parent: Cell<ParentRef>,
-    /// Publication state for the inline `downstream` slot (`EMPTY` -> `INSTALLING` -> `READY`).
-    downstream_state: AtomicU8,
-    /// Inline downstream installed once by `install_downstream` and dropped when the edge drops.
-    downstream: UnsafeCell<MaybeUninit<Downstream>>,
-    closed: AtomicBool,
+    routing_owner: LifecycleMutex<RoutingOwner>,
+    downstream: EdgeSlot<Downstream>,
+    closed: EdgeFlag,
     /// Whether the receiver below was told the edge completed: the closing thread and an attach that finds the
     /// edge closed both try, and the first to take the flag tells.
-    told: AtomicBool,
+    told: EdgeFlag,
 }
 
-// SAFETY: `downstream` is written once by the single thread that transitions `downstream_state`
-// from `DOWNSTREAM_EMPTY` to `DOWNSTREAM_INSTALLING`, published via a `SeqCst` store of
-// `DOWNSTREAM_READY`, and thereafter only read through shared references after an `Acquire` load
-// observes `DOWNSTREAM_READY`. `Downstream` is `Send + Sync`.
-unsafe impl Sync for LatticeEdge {}
+enum RoutingOwner {
+    Unowned,
+    Owned(Weak<()>),
+    Retired,
+}
 
 impl LatticeEdge {
     /// A plain edge in `registry`, ignoring demand while `drain` is set.
@@ -186,10 +189,10 @@ impl LatticeEdge {
             node,
             self_edge: Weak::new(),
             parent: registry.cell(),
-            downstream_state: AtomicU8::new(DOWNSTREAM_EMPTY),
-            downstream: UnsafeCell::new(MaybeUninit::uninit()),
-            closed: AtomicBool::new(false),
-            told: AtomicBool::new(false),
+            routing_owner: LifecycleMutex::new(RoutingOwner::Unowned),
+            downstream: EdgeSlot::new(),
+            closed: EdgeFlag::new(),
+            told: EdgeFlag::new(),
         }
     }
 
@@ -197,43 +200,21 @@ impl LatticeEdge {
     /// after the winning installation finishes publishing. Sequentially consistent, as Java's
     /// `compareAndSet` is: [`close_edge`](Self::close_edge) pairs with it.
     fn install_downstream(&self, downstream: Downstream) -> Result<(), Downstream> {
-        match self.downstream_state.compare_exchange(
-            DOWNSTREAM_EMPTY,
-            DOWNSTREAM_INSTALLING,
-            Ordering::Acquire,
-            Ordering::Acquire,
-        ) {
-            Ok(_) => {
-                // SAFETY: winning `EMPTY -> INSTALLING` grants exclusive write access to
-                // `downstream`; no reader accesses it until `DOWNSTREAM_READY` is stored below.
-                unsafe {
-                    (*self.downstream.get()).write(downstream);
-                }
-                self.downstream_state
-                    .store(DOWNSTREAM_READY, Ordering::SeqCst);
-                Ok(())
-            }
-            Err(_) => {
-                spin_wait::await_while(|| {
-                    self.downstream_state.load(Ordering::Acquire) == DOWNSTREAM_INSTALLING
-                });
-                Err(downstream)
-            }
+        self.await_installation(self.downstream.try_install(downstream))
+    }
+
+    fn await_installation<T>(&self, outcome: Result<T, Downstream>) -> Result<T, Downstream> {
+        if outcome.is_err() {
+            spin_wait::await_while(|| self.downstream.installing());
         }
+        outcome
     }
 
     /// The downstream, if one is installed (Java's `getAcquire`). It lives as long as the edge:
     /// nothing replaces or frees it before the edge drops.
     #[inline]
     fn downstream(&self) -> Option<&Downstream> {
-        if self.downstream_state.load(Ordering::Acquire) == DOWNSTREAM_READY {
-            // SAFETY: `DOWNSTREAM_READY` is stored with `SeqCst` (Release) only after
-            // `downstream` is initialized, and nothing mutates it again before `Drop`, which the
-            // borrow of `self` rules out.
-            Some(unsafe { (*self.downstream.get()).assume_init_ref() })
-        } else {
-            None
-        }
+        self.downstream.get().0
     }
 
     pub fn registry(&self) -> &Arc<UpstreamRegistry> {
@@ -267,16 +248,54 @@ impl LatticeEdge {
         self.registry.cell_value(&self.parent)?.0.upgrade()
     }
 
+    pub(super) fn reserve_routing_owner(&self, requester: &Weak<()>) -> RoutingReservation {
+        let mut owner = self.routing_owner.lock();
+        match &*owner {
+            RoutingOwner::Owned(existing) if existing.ptr_eq(requester) => {
+                RoutingReservation::Existing
+            }
+            RoutingOwner::Owned(existing) if existing.strong_count() != 0 => {
+                RoutingReservation::Refused
+            }
+            RoutingOwner::Retired => RoutingReservation::Refused,
+            RoutingOwner::Unowned | RoutingOwner::Owned(_) => {
+                *owner = RoutingOwner::Owned(requester.clone());
+                RoutingReservation::Acquired
+            }
+        }
+    }
+
+    pub(super) fn release_routing_owner(&self, requester: &Weak<()>) {
+        let mut owner = self.routing_owner.lock();
+        debug_assert!(
+            matches!(&*owner, RoutingOwner::Owned(existing) if existing.ptr_eq(requester))
+        );
+        *owner = RoutingOwner::Unowned;
+    }
+
+    pub(super) fn retire_routing_owner(&self, requester: &Weak<()>) {
+        let mut owner = self.routing_owner.lock();
+        debug_assert!(
+            matches!(&*owner, RoutingOwner::Owned(existing) if existing.ptr_eq(requester))
+        );
+        *owner = RoutingOwner::Retired;
+    }
+
     /// Makes `parent` the node above this edge, or detaches the edge with `None`. The edge holds its
-    /// parent weakly.
+    /// parent weakly. The caller must keep parent links acyclic.
     ///
     /// # Panics
     ///
-    /// Panics if `parent` belongs to another registry.
+    /// Panics if `parent` belongs to another registry or uses this edge.
     pub fn set_parent(&self, parent: Option<&Arc<dyn LatticeNode>>) {
         if let Some(parent) = parent {
+            let parent_edge = parent.edge();
             assert!(
-                Arc::ptr_eq(&self.registry, &parent.edge().registry),
+                !std::ptr::eq(self, parent_edge),
+                "an edge cannot be its own parent"
+            );
+            assert!(
+                Arc::ptr_eq(&self.registry, &parent_edge.registry),
                 "linked edges must share one upstream registry"
             );
         }
@@ -353,14 +372,15 @@ impl LatticeEdge {
     /// instead. A receiver added to an edge that has closed is told it completed, once, whether the edge took it or
     /// refused it.
     pub fn add_downstream(&self, receiver: Arc<dyn LatticeReceiver>) {
-        let receiver = match self.install_downstream(Downstream::Receiver(receiver)) {
-            Ok(()) => {
-                // The close may have run before the receiver was installed and found nobody to tell.
-                if self.closed.load(Ordering::SeqCst) {
-                    self.tell_complete();
-                }
-                return;
-            }
+        let (outcome, _, _, _) = self.downstream.attach_and_notify(
+            &self.closed,
+            &self.told,
+            Downstream::Receiver(receiver),
+            Downstream::receiver,
+            LatticeReceiver::on_complete,
+        );
+        let receiver = match self.await_installation(outcome) {
+            Ok(()) => return,
             Err(Downstream::Receiver(receiver)) => receiver,
             Err(_) => unreachable!("the value handed back is the receiver set"),
         };
@@ -377,14 +397,19 @@ impl LatticeEdge {
 
     /// Extends this edge's branch with `node`: it becomes the downstream of this edge, or of the
     /// lowest node below it, and that edge becomes its parent. If the branch already ends in a
-    /// receiver, `node` is told of the error instead.
+    /// receiver, `node` is told of the error instead. The caller must keep downstream links acyclic.
     ///
     /// # Panics
     ///
-    /// Panics if `node` belongs to another registry.
+    /// Panics if `node` belongs to another registry or uses the edge where it would attach.
     pub fn add_downstream_node(&self, node: Arc<dyn LatticeNode>) {
+        let node_edge = node.edge();
         assert!(
-            Arc::ptr_eq(&self.registry, &node.edge().registry),
+            !std::ptr::eq(self, node_edge),
+            "an edge cannot be its own downstream"
+        );
+        assert!(
+            Arc::ptr_eq(&self.registry, &node_edge.registry),
             "linked edges must share one upstream registry"
         );
         let node = match self.install_downstream(Downstream::from_node(node)) {
@@ -435,16 +460,14 @@ impl LatticeEdge {
     /// or drops it plainly if there is none or the edge has closed.
     #[inline(always)]
     pub(crate) fn push_in_view(&self, view: &View<'_>, frame: FrameBox) {
-        match self.live_downstream() {
-            Some(Downstream::Vertex(vertex)) => vertex.push_in_view(view, frame),
-            Some(Downstream::Cache(cache)) => cache.push_direct(frame),
-            Some(Downstream::Receiver(receiver)) => receiver.push(frame),
-            Some(Downstream::CustomNode(node)) => node.push(frame),
-            Some(Downstream::Edge(next)) => {
-                LatticeVertex::push_edge_in_view_loop(view, next, frame)
-            }
-            None => {}
-        }
+        self.downstream
+            .send(&self.closed, frame, |downstream, frame| match downstream {
+                Downstream::Vertex(vertex) => vertex.push_in_view(view, frame),
+                Downstream::Cache(cache) => cache.push_direct(frame),
+                Downstream::Receiver(receiver) => receiver.push(frame),
+                Downstream::CustomNode(node) => node.push(frame),
+                Downstream::Edge(next) => LatticeVertex::push_edge_in_view_loop(view, next, frame),
+            });
     }
 
     /// Passes `error` to the downstream, if any.
@@ -463,32 +486,20 @@ impl LatticeEdge {
     /// load of the slot. No reference count: the slot's value lives as long as the edge.
     #[inline]
     pub(crate) fn live_downstream(&self) -> Option<&Downstream> {
-        if self.closed.load(Ordering::Relaxed) {
-            return None;
-        }
-        self.downstream()
-    }
-
-    /// Tells the receiver below, if any, that the edge completed, unless something did already.
-    fn tell_complete(&self) {
-        if let Some(Downstream::Receiver(receiver)) = self.downstream()
-            && !self.told.swap(true, Ordering::SeqCst)
-        {
-            receiver.on_complete();
-        }
+        self.downstream.live(&self.closed).0
     }
 
     /// Closes the edge for good: pushes stop reaching its downstream, and a receiver is told it is complete.
     /// Returns whether this call closed it.
     pub fn close_edge(&self) -> bool {
-        if self.closed.swap(true, Ordering::SeqCst) {
-            return false;
-        }
-        // Pairs with the attach that sets the downstream and then reads the flag: either that attach sees the edge
-        // closed, or this read of the downstream sees the attach.
-        fence(Ordering::SeqCst);
-        self.tell_complete();
-        true
+        self.downstream
+            .close_and_notify(
+                &self.closed,
+                &self.told,
+                Downstream::receiver,
+                LatticeReceiver::on_complete,
+            )
+            .0
     }
 
     /// Runs `action` once this edge can no longer receive frames from its parent: right away
@@ -497,18 +508,6 @@ impl LatticeEdge {
         match self.parent() {
             Some(parent) => parent.defer_child_retirement(self, action),
             None => action(),
-        }
-    }
-}
-
-impl Drop for LatticeEdge {
-    fn drop(&mut self) {
-        if *self.downstream_state.get_mut() == DOWNSTREAM_READY {
-            // SAFETY: `&mut self` rules out any concurrent access, and `DOWNSTREAM_READY` proves
-            // `downstream` was initialized and not yet dropped.
-            unsafe {
-                self.downstream.get_mut().assume_init_drop();
-            }
         }
     }
 }

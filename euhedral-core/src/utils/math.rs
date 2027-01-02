@@ -1,14 +1,9 @@
 // verus: trusted
 
+#[path = "math/multiply_high.rs"]
+mod multiply_high;
+pub use multiply_high::unsigned_multiply_high;
 use vstd::prelude::*;
-
-/// The high 64 bits of the 128-bit product of `a` and `b`.
-///
-/// Maps a hash onto `0..n` without division or bias: `unsigned_multiply_high(hash, n)`.
-#[inline]
-pub fn unsigned_multiply_high(a: u64, b: u64) -> u64 {
-    ((u128::from(a) * u128::from(b)) >> 64) as u64
-}
 
 verus! {
 

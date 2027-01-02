@@ -78,7 +78,7 @@ pub use runnable::{RunnableFrame, Task};
 pub use step::{NextStep, StepFrame, Stepper};
 
 #[path = "base/box_owner.rs"]
-mod box_owner;
+pub(crate) mod box_owner;
 #[path = "base/error.rs"]
 mod error;
 #[path = "base/header.rs"]
@@ -95,6 +95,7 @@ pub use error::{Failure, FrameError};
 pub use header::FrameHeader;
 pub(crate) use header::PlacementMark;
 use header::randomized_hash;
+pub(crate) use header_values::decode_origin;
 pub(crate) use ownership::{discard, dispatch_owner, on_error};
 
 use euhedral_data_structures::queues::{CompactPointer, PointerSlot};

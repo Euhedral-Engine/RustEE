@@ -22,35 +22,40 @@
 //!   if the thread goes idle while updates pile up past `LIGHT_BACKLOG`, `Store::replace` evicts it just like a light
 //!   reader so it recovers cleanly on its next read.
 
+use super::identity::{IdentityAllocator, successor};
 use super::registry::UpstreamRegistry;
+#[cfg(test)]
+use super::view_storage::HELD_INLINE;
+use super::view_storage::cold::ColdCache;
+use super::view_storage::epoch::{CellEpoch, EpochLabel};
+use super::view_storage::native::{Value, same_weak_allocation, try_exclusive};
+use super::view_storage::read;
+use super::view_storage::{
+    CacheFetch, EntryValue, PublishedSlot, RetainedCache, SlotRead, Slots, SnapshotEntry,
+    SnapshotSlot, install_snapshot, promote_snapshot, snapshot_value, with_retained_cache,
+    with_snapshot,
+};
 use euhedral_data_structures::queues::{Consumer, MpscQueue, Multi, Producer, Single};
 use euhedral_data_structures::sync::{HotScope, LifecycleMutex};
-use std::any::Any;
 use std::cell::RefCell;
 use std::marker::PhantomData;
-use std::mem::MaybeUninit;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering, fence};
+use std::sync::atomic::{AtomicBool, Ordering, fence};
 use std::sync::{Arc, Weak};
 
 /// Process-wide monotonic cell epoch generator starting at 1 (0 is reserved for `Entry::EMPTY`),
 /// ensuring no two `Cell<T>` instances across any registries can share an epoch.
-static NEXT_CELL_EPOCH: AtomicU64 = AtomicU64::new(1);
-
-type Value = Arc<dyn Any + Send + Sync>;
-type WeakValue = Weak<dyn Any + Send + Sync>;
+static NEXT_CELL_EPOCH: IdentityAllocator<EpochLabel> = IdentityAllocator::new();
 
 /// A slot of lattice state of type `T`, made by [`UpstreamRegistry::cell`].
 pub struct Cell<T> {
     id: usize,
-    /// How many times the id was freed before this cell got it: a view whose entry for the id has another epoch holds
-    /// a dead cell's value, not this one's.
-    epoch: u64,
+    /// Globally unique identity for this allocation of the slot.
+    epoch: CellEpoch<T>,
     views: Arc<Views>,
-    _marker: PhantomData<fn() -> T>,
 }
 
 impl<T> Drop for Cell<T> {
-    /// The cell's id goes back to the registry for the next cell, after every reader let go of what it held for it.
+    /// Returns the slot to the registry. Existing readers can still hold values from this cell's epoch.
     fn drop(&mut self) {
         self.views.free(self.id);
     }
@@ -62,51 +67,24 @@ impl<T> std::fmt::Debug for Cell<T> {
     }
 }
 
-/// What a reader holds for one cell: nothing, the value, or (for a light reader) a weak reference to it.
-#[derive(Clone)]
-enum Slot {
-    Empty,
-    Full(Value),
-    Light(WeakValue),
-}
+/// The owner of one entry in a reader snapshot.
+type Slot = SnapshotSlot;
 
 /// One value sent to a reader.
 struct Update {
     cell: usize,
-    epoch: u64,
-    slot: Slot,
+    published: PublishedSlot,
 }
 
 /// What a view holds for one cell id: the value, a direct data pointer for `Slot::Full` reads,
 /// and the epoch of the cell that value belongs to.
-#[derive(Clone)]
-struct Entry {
-    epoch: u64,
-    /// Data pointer derived from `Arc::as_ptr(&value).cast::<()>()` when `slot` is `Slot::Full`,
-    /// or null for `Slot::Empty` and `Slot::Light`.
-    raw_ptr: *const (),
-    slot: Slot,
-}
+type Entry = SnapshotEntry<EntryValue>;
 
 impl Entry {
     const EMPTY: Entry = Entry {
         epoch: 0,
-        raw_ptr: std::ptr::null(),
-        slot: Slot::Empty,
+        value: EntryValue::empty(),
     };
-
-    #[inline]
-    fn from_slot(epoch: u64, slot: Slot) -> Self {
-        let raw_ptr = match &slot {
-            Slot::Full(value) => Arc::as_ptr(value).cast::<()>(),
-            Slot::Empty | Slot::Light(_) => std::ptr::null(),
-        };
-        Self {
-            epoch,
-            raw_ptr,
-            slot,
-        }
-    }
 }
 
 struct Reader {
@@ -128,39 +106,29 @@ const LIGHT_BACKLOG: u64 = 1024;
 const PROMOTE_THRESHOLD: u32 = 64;
 
 /// The authoritative values, and the mailboxes to keep up to date. Changed under the lock only.
-#[derive(Default)]
 struct Store {
-    values: Vec<Option<Value>>,
-    /// The epoch of each id: how many cells have freed it.
-    epochs: Vec<u64>,
-    /// Ids of the cells that were dropped, for the next cell.
-    free: Vec<usize>,
+    slots: Slots<Value>,
     readers: Vec<Reader>,
     next_reader: u64,
 }
 
 impl Store {
-    /// What a reader of the given kind holds for `value`.
-    fn slot(value: &Option<Value>, light: bool) -> Slot {
-        match value {
-            None => Slot::Empty,
-            Some(value) if light => Slot::Light(Arc::downgrade(value)),
-            Some(value) => Slot::Full(value.clone()),
-        }
-    }
-
     fn slots(&self, light: bool) -> Vec<Entry> {
-        self.values
-            .iter()
-            .zip(&self.epochs)
-            .map(|(value, &epoch)| Entry::from_slot(epoch, Self::slot(value, light)))
-            .collect()
+        self.slots.snapshot(light)
     }
 
     /// Stores `value` and sends it to every reader. Returns the value replaced.
-    fn replace(&mut self, cell: usize, value: Option<Value>) -> Option<Value> {
-        let replaced = std::mem::replace(&mut self.values[cell], value.clone());
-        let epoch = self.epochs[cell];
+    fn replace<T: Send + Sync + 'static>(
+        &mut self,
+        cell: &Cell<T>,
+        value: Option<Arc<T>>,
+    ) -> Option<Value> {
+        let replaced = self.slots.set_typed(cell.id, &cell.epoch, value);
+        self.publish(cell.id);
+        replaced
+    }
+
+    fn publish(&mut self, cell: usize) {
         let mut evicted = false;
         for reader in &self.readers {
             if reader.kind.is_evictable() && reader.mailbox.size_long() > LIGHT_BACKLOG {
@@ -171,8 +139,7 @@ impl Store {
             }
             let _ = reader.mailbox.offer(Update {
                 cell,
-                epoch,
-                slot: Self::slot(&value, reader.kind.is_light()),
+                published: self.slots.publish(cell, reader.kind.is_light()),
             });
             reader.state.dirty.store(true, Ordering::Release);
         }
@@ -180,7 +147,6 @@ impl Store {
             self.readers
                 .retain(|reader| !reader.state.evicted.load(Ordering::Relaxed));
         }
-        replaced
     }
 }
 
@@ -194,39 +160,29 @@ impl Views {
         Self {
             store: LifecycleMutex::new(Store {
                 next_reader: 1,
-                ..Store::default()
+                slots: Slots::new_values(&NEXT_CELL_EPOCH),
+                readers: Vec::new(),
             }),
         }
     }
 
     /// An id for a new cell, and its globally unique nonzero epoch: a dropped cell's id or a new
     /// slot.
-    fn allocate(&self) -> (usize, u64) {
+    fn allocate<T>(&self) -> (usize, CellEpoch<T>) {
+        let (number, receipt) = NEXT_CELL_EPOCH.try_allocate_with_receipt();
+        let number = number.expect("flow control identities exhausted");
         let _cold = HotScope::leave();
         let mut store = self.store.lock();
-        match store.free.pop() {
-            Some(id) => (id, store.epochs[id]),
-            None => {
-                let epoch = NEXT_CELL_EPOCH.fetch_add(1, Ordering::Relaxed);
-                store.values.push(None);
-                store.epochs.push(epoch);
-                let id = store.values.len() - 1;
-                // Readers get an (empty) entry for the new id at their next drain, so that a read of a cell nobody has
-                // set yet finds one; a read that began before the drain finds none and reads under the lock.
-                drop(store.replace(id, None));
-                (id, epoch)
-            }
-        }
+        let (id, epoch) = store.slots.allocate_typed(number, receipt);
+        store.publish(id);
+        (id, epoch)
     }
 
     /// The current value of cell `id` if it is still the cell of `epoch`, read under the lock.
     fn value(&self, id: usize, epoch: u64) -> Option<Value> {
         let _cold = HotScope::leave();
         let store = self.store.lock();
-        if store.epochs.get(id) != Some(&epoch) {
-            return None;
-        }
-        store.values.get(id)?.clone()
+        store.slots.get(id, epoch).cloned()
     }
 
     /// Empties the cell `id` for every reader, and keeps the id for the next cell.
@@ -234,12 +190,8 @@ impl Views {
         let _cold = HotScope::leave();
         let replaced = {
             let mut store = self.store.lock();
-            // The next cell of this id gets a fresh process-wide epoch: a view that still holds
-            // the dead cell's value for the id (it cannot drain inside a read) sees that the epoch
-            // is not the new cell's.
-            store.epochs[id] = NEXT_CELL_EPOCH.fetch_add(1, Ordering::Relaxed);
-            let replaced = store.replace(id, None);
-            store.free.push(id);
+            let replaced = store.slots.retire_typed(id);
+            store.publish(id);
             replaced
         };
         // Outside the lock: dropping the last holder of a generation may take lifecycle locks of its own.
@@ -428,7 +380,7 @@ impl ViewState {
     fn drain_slow(&self) {
         let mut replaced = Vec::new();
         {
-            let Ok(mut values) = self.values.try_borrow_mut() else {
+            let Some(mut values) = try_exclusive(&self.values) else {
                 return;
             };
             let Ok(mut mailbox) = self.mailbox.try_borrow_mut() else {
@@ -441,8 +393,11 @@ impl ViewState {
                 if values.len() <= update.cell {
                     values.resize(update.cell + 1, Entry::EMPTY);
                 }
-                let entry = Entry::from_slot(update.epoch, update.slot);
-                replaced.push(std::mem::replace(&mut values[update.cell], entry).slot);
+                replaced.push(
+                    install_snapshot(&mut values, update.cell, update.published)
+                        .value
+                        .slot,
+                );
             }
             if self.evicted.load(Ordering::Acquire) {
                 // Keep `dirty` set so the next `with_view` notices eviction and re-registers.
@@ -467,7 +422,6 @@ impl UpstreamRegistry {
             id,
             epoch,
             views: self.views().clone(),
-            _marker: PhantomData,
         }
     }
 
@@ -483,8 +437,7 @@ impl UpstreamRegistry {
             "cell does not belong to this registry"
         );
         let _cold = HotScope::leave();
-        let value: Option<Value> = value.map(|value| value as Value);
-        let replaced = self.views().store.lock().replace(cell.id, value);
+        let replaced = self.views().store.lock().replace(cell, value);
         // Outside the lock: dropping the last holder of a generation may take lifecycle locks of its own.
         drop(replaced);
         self.drain_auto_full();
@@ -508,16 +461,13 @@ impl UpstreamRegistry {
             "cell does not belong to this registry"
         );
         let _cold = HotScope::leave();
-        let value: Option<Value> = value.map(|value| value as Value);
         let replaced = {
             let mut store = self.views().store.lock();
-            let held = store.values[cell.id]
-                .as_ref()
-                .and_then(|held| held.downcast_ref::<T>());
+            let held = store.slots.project::<T>(cell.id, cell.epoch.id());
             if !expected(held) {
                 return false;
             }
-            store.replace(cell.id, value)
+            store.replace(cell, value)
         };
         drop(replaced);
         self.drain_auto_full();
@@ -554,8 +504,7 @@ impl UpstreamRegistry {
         );
         let _cold = HotScope::leave();
         let store = self.views().store.lock();
-        let value = store.values.get(cell.id)?.clone()?;
-        value.downcast::<T>().ok()
+        store.slots.clone_typed::<T>(cell.id, cell.epoch.id())
     }
 
     /// Makes the calling thread a full reader: it gets a mailbox and a view that holds the values, and reads the cells
@@ -603,7 +552,7 @@ impl UpstreamRegistry {
             let (_, queue_producer, queue_consumer) = MpscQueue::new_with_handles(64);
             let mut store = self.views().store.lock();
             let reader_id = store.next_reader;
-            store.next_reader += 1;
+            store.next_reader = successor(reader_id).expect("reader identities exhausted");
             let slots = store.slots(light);
             let state = Arc::new(ViewState {
                 dirty: AtomicBool::new(false),
@@ -759,11 +708,12 @@ impl UpstreamRegistry {
                     }
                     state.drain_slow();
                 }
-                let values = state.values.borrow();
-                let result = (f.take().expect("closure runs once"))(&View {
-                    source: Source::Full(&values),
-                    views: self.views(),
-                    cold: std::cell::Cell::new(None),
+                let result = with_snapshot(state.values.borrow(), |values| {
+                    (f.take().expect("closure runs once"))(&View {
+                        source: Source::Full(values),
+                        views: self.views(),
+                        cold: ColdCache::new(),
+                    })
                 });
                 return Some(result);
             }
@@ -780,7 +730,7 @@ impl UpstreamRegistry {
     /// reusing its mailbox, `ViewState`, and `values` buffer with zero heap allocations.
     /// Returns `true` if promotion succeeded.
     fn promote_light_in_place(&self, state: &Arc<ViewState>) -> bool {
-        let Ok(mut values) = state.values.try_borrow_mut() else {
+        let Some(mut values) = try_exclusive(&state.values) else {
             return false;
         };
         let Ok(mut mailbox) = state.mailbox.try_borrow_mut() else {
@@ -808,15 +758,10 @@ impl UpstreamRegistry {
             reader.kind = ReaderKind::AutoFull;
             while mailbox.poll().is_some() {}
             state.dirty.store(false, Ordering::Release);
-            if values.len() < store.values.len() {
-                values.resize(store.values.len(), Entry::EMPTY);
+            if values.len() < store.slots.values().len() {
+                values.resize(store.slots.values().len(), Entry::EMPTY);
             }
-            for (entry, (val, &epoch)) in values
-                .iter_mut()
-                .zip(store.values.iter().zip(&store.epochs))
-            {
-                *entry = Entry::from_slot(epoch, Store::slot(val, false));
-            }
+            promote_snapshot(&mut values, &store.slots);
         }
         drop(mailbox);
         drop(values);
@@ -863,11 +808,12 @@ impl UpstreamRegistry {
             Some((state, ReaderKind::Full | ReaderKind::AutoFull)) => {
                 self.cache_fast_view(state.clone());
                 state.drain();
-                let values = state.values.borrow();
-                f(&View {
-                    source: Source::Full(&values),
-                    views: self.views(),
-                    cold: std::cell::Cell::new(None),
+                with_snapshot(state.values.borrow(), |values| {
+                    f(&View {
+                        source: Source::Full(values),
+                        views: self.views(),
+                        cold: ColdCache::new(),
+                    })
                 })
             }
             Some((state, ReaderKind::Light)) => with_light_view(&state, self.views(), f),
@@ -886,12 +832,12 @@ impl UpstreamRegistry {
         f(&View {
             source: Source::Full(&snapshot),
             views: self.views(),
-            cold: std::cell::Cell::new(None),
+            cold: ColdCache::new(),
         })
     }
 }
 
-/// Out-of-line light-reader execution so full-reader frames never allocate [`Held`] on their stack.
+/// Out-of-line light-reader execution so full-reader frames never allocate a cache on their stack.
 #[cold]
 #[inline(never)]
 fn with_light_view<R>(state: &ViewState, views: &Views, f: impl FnOnce(&View<'_>) -> R) -> R {
@@ -899,11 +845,12 @@ fn with_light_view<R>(state: &ViewState, views: &Views, f: impl FnOnce(&View<'_>
     // Declared first, so it ends after the view: the values this read upgraded are let go of in a reader
     // context.
     let _reader = ReaderContext::enter();
-    let held = RefCell::new(Held::new());
-    f(&View {
-        source: Source::Light { state, held: &held },
-        views,
-        cold: std::cell::Cell::new(None),
+    with_retained_cache(|held, _contents| {
+        f(&View {
+            source: Source::Light { state, held },
+            views,
+            cold: ColdCache::new(),
+        })
     })
 }
 
@@ -912,173 +859,68 @@ enum Source<'a> {
     /// A light reader's view: values upgraded during this call, kept until it ends.
     Light {
         state: &'a ViewState,
-        held: &'a RefCell<Held>,
+        held: &'a RetainedCache,
     },
-}
-
-/// The values a light read has upgraded: a handful, kept inline so that the read allocates nothing; a read of more
-/// cells than that spills to a vector.
-const HELD_INLINE: usize = 8;
-
-struct Held {
-    /// Initialized in `0..used`; uninitialized in `used..HELD_INLINE`.
-    inline: [MaybeUninit<(usize, Value)>; HELD_INLINE],
-    used: usize,
-    spill: Vec<(usize, Value)>,
-}
-
-impl Held {
-    #[inline]
-    fn new() -> Self {
-        Self {
-            inline: [const { MaybeUninit::uninit() }; HELD_INLINE],
-            used: 0,
-            spill: Vec::new(),
-        }
-    }
-
-    #[inline]
-    fn find(&self, id: usize) -> Option<*const (dyn Any + Send + Sync)> {
-        for slot in &self.inline[..self.used] {
-            // SAFETY: `0..self.used` are initialized by `push` and dropped only in `Drop`.
-            let (held, value) = unsafe { slot.assume_init_ref() };
-            if *held == id {
-                return Some(Arc::as_ptr(value));
-            }
-        }
-        if !self.spill.is_empty() {
-            return self
-                .spill
-                .iter()
-                .find(|(held, _)| *held == id)
-                .map(|(_, value)| Arc::as_ptr(value));
-        }
-        None
-    }
-
-    #[inline]
-    fn push(&mut self, id: usize, value: Value) {
-        if self.used < HELD_INLINE {
-            self.inline[self.used].write((id, value));
-            self.used += 1;
-        } else {
-            self.spill.push((id, value));
-        }
-    }
-}
-
-impl Drop for Held {
-    #[inline]
-    fn drop(&mut self) {
-        for slot in &mut self.inline[..self.used] {
-            // SAFETY: `0..self.used` are initialized and dropped once here.
-            unsafe { slot.assume_init_drop() };
-        }
-    }
 }
 
 /// The calling thread's view of the cells for one call of [`UpstreamRegistry::with_view`].
 pub struct View<'a> {
     source: Source<'a>,
-    /// The registry store this view belongs to, checked only on [`cold_get`](Self::cold_get) so
+    /// The registry store this view belongs to, checked only on [`fetch_cold`](Self::fetch_cold) so
     /// foreign-registry cells return `None` with zero hot-path overhead.
     views: &'a Views,
     /// Values read under the lock for this call, where the view could not answer (see [`get`](Self::get)). One null
     /// word, and nothing allocated, on every read that stays on the view.
-    cold: std::cell::Cell<Option<ColdValues>>,
+    cold: ColdCache,
 }
 
-/// Values a read took under the lock; boxed so that the view holds one word for them.
-type ColdValues = Box<Vec<(usize, Value)>>;
-
-/// What a light read found for a cell.
-enum Found {
-    Value(Value),
-    /// The view cannot tell: read the cell under the lock.
-    Cold,
-    Nothing,
-}
+type Found = CacheFetch;
 
 impl View<'_> {
     /// The value in `cell` as of the reader's last drain. Where the view cannot answer, the value is read under the
     /// lock instead: the id was freed and given to this cell after the view's last drain (a read in progress does not
     /// drain, and the view still holds the dead cell's value), or the writer dropped this light reader for a mailbox
     /// that backed up and skipped the offer that this read needs.
-    #[inline]
+    #[inline(always)]
     pub fn get<T: Send + Sync + 'static>(&self, cell: &Cell<T>) -> Option<&T> {
         match &self.source {
-            Source::Full(entries) => match entries.get(cell.id) {
-                Some(entry) if entry.epoch == cell.epoch => {
-                    if entry.raw_ptr.is_null() {
-                        None
-                    } else {
-                        // SAFETY: `entry.epoch == cell.epoch` guarantees this slot was written
-                        // exclusively through a `Cell<T>` (every freed cell id increments its
-                        // epoch), `entry.raw_ptr` came from `Arc::as_ptr(&value).cast::<()>()` on
-                        // the `Arc` stored in `entry.slot` (`Slot::Full`), and `entries` is
-                        // borrowed for the lifetime of `self`, keeping that `Arc` and its shared
-                        // provenance alive.
-                        Some(unsafe { &*entry.raw_ptr.cast::<T>() })
-                    }
+            Source::Full(entries) => {
+                // SAFETY: the matching epoch identifies the Cell<T> that installed the value.
+                unsafe {
+                    read::full(entries, &self.cold, cell.id, &cell.epoch, &|| {
+                        self.fetch_cold(cell)
+                    })
                 }
-                _ => self.cold_get(cell),
-            },
+            }
             Source::Light { state, held } => self.light_get(state, held, cell),
         }
     }
 
     #[cold]
     #[inline(never)]
-    fn light_get<T: Send + Sync + 'static>(
-        &self,
+    fn light_get<'view, T: Send + Sync + 'static>(
+        &'view self,
         state: &ViewState,
-        held: &RefCell<Held>,
+        held: &'view RetainedCache,
         cell: &Cell<T>,
-    ) -> Option<&T> {
-        let existing = held.borrow().find(cell.id);
-        let pointer = match existing {
-            Some(pointer) => pointer,
-            None => match Self::upgrade(state, cell) {
-                Found::Value(value) => {
-                    let pointer = Arc::as_ptr(&value);
-                    held.borrow_mut().push(cell.id, value);
-                    pointer
-                }
-                Found::Cold => return self.cold_get(cell),
-                Found::Nothing => return None,
-            },
-        };
-        // SAFETY: `held` keeps a clone of the `Arc` for the whole call, so the value lives as long as `self`;
-        // an entry is only ever added, and a value is an `Arc` allocation, which does not move.
-        let value: &(dyn Any + Send + Sync) = unsafe { &*pointer };
-        value.downcast_ref::<T>()
+    ) -> Option<&'view T> {
+        read::light(
+            held,
+            &self.cold,
+            cell.epoch.id(),
+            &|| Self::upgrade(state, cell),
+            &|| self.fetch_cold(cell),
+        )
     }
 
     /// The cell's current value under the lock, kept for the rest of the call.
     #[cold]
     #[inline(never)]
-    fn cold_get<T: Send + Sync + 'static>(&self, cell: &Cell<T>) -> Option<&T> {
+    fn fetch_cold<T>(&self, cell: &Cell<T>) -> Option<Value> {
         if !std::ptr::eq(Arc::as_ptr(&cell.views), self.views) {
             return None;
         }
-        let mut cold = self.cold.take().unwrap_or_default();
-        let existing = cold
-            .iter()
-            .find(|(id, _)| *id == cell.id)
-            .map(|(_, value)| Arc::as_ptr(value));
-        let pointer = match existing {
-            Some(pointer) => Some(pointer),
-            None => cell.views.value(cell.id, cell.epoch).map(|value| {
-                let pointer = Arc::as_ptr(&value);
-                cold.push((cell.id, value));
-                pointer
-            }),
-        };
-        self.cold.set(Some(cold));
-        // SAFETY: `cold` keeps a clone of the `Arc` for the whole call, so the value lives as long as `self`; an entry
-        // is only ever added, and a value is an `Arc` allocation, which does not move (the vector may).
-        let value: &(dyn Any + Send + Sync) = unsafe { &*pointer? };
-        value.downcast_ref::<T>()
+        cell.views.value(cell.id, cell.epoch.id())
     }
 
     /// Upgrades the light reader's reference to a cell's value (one reference-count update, and no copy of the weak
@@ -1086,15 +928,13 @@ impl View<'_> {
     /// before it died, so draining again finds the newer value.
     fn upgrade<T>(state: &ViewState, cell: &Cell<T>) -> Found {
         loop {
-            let dead = match state.values.borrow().get(cell.id) {
-                Some(entry) if entry.epoch == cell.epoch => match &entry.slot {
-                    Slot::Empty | Slot::Full(_) => return Found::Nothing,
-                    Slot::Light(weak) => match weak.upgrade() {
-                        Some(value) => return Found::Value(value),
-                        None => weak.clone(),
-                    },
+            let dead = match snapshot_value(&state.values.borrow(), cell.id, cell.epoch.id()) {
+                Some(entry) => match entry.slot.read() {
+                    SlotRead::Empty => return Found::Nothing,
+                    SlotRead::Pinned(value) => return Found::Value(value),
+                    SlotRead::Expired(weak) => weak.clone(),
                 },
-                _ => return Found::Cold,
+                None => return Found::Cold,
             };
             // A failed upgrade is a relaxed load of a count that reached zero. The thread that dropped the last
             // reference queued the replacement before it did; this fence makes that offer visible to the drain.
@@ -1104,14 +944,25 @@ impl View<'_> {
             match newer {
                 Some(Entry {
                     epoch,
-                    slot: Slot::Light(now),
-                    ..
-                }) if epoch == cell.epoch && !Weak::ptr_eq(&now, &dead) => {}
+                    value:
+                        EntryValue {
+                            slot: Slot::Light(now),
+                            ..
+                        },
+                }) if epoch == cell.epoch.id() && !same_weak_allocation(&now, &dead) => {}
+                Some(Entry {
+                    epoch,
+                    value:
+                        EntryValue {
+                            slot: Slot::Full(value),
+                            ..
+                        },
+                }) if epoch == cell.epoch.id() => return Found::Value(value),
                 _ if state.evicted.load(Ordering::Acquire) => {
                     // The writer dropped this reader and skipped the offer that replaced the value.
                     return Found::Cold;
                 }
-                Some(entry) if entry.epoch != cell.epoch => return Found::Cold,
+                Some(entry) if entry.epoch != cell.epoch.id() => return Found::Cold,
                 _ => return Found::Nothing,
             }
         }

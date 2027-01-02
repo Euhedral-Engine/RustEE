@@ -4,6 +4,7 @@ construct the way a text scan once missed: `()..admit()`, an `Objective` impl un
 and `Ordering::Relaxed` in attribute-style code, with an external body nothing calls, and an `assume_specification` of
 another crate's function, which keeps that crate's name; and on small logs written by hand."""
 
+import os
 import pathlib
 import sys
 import tempfile
@@ -492,16 +493,22 @@ class ProductionCore(unittest.TestCase):
         self.mounts = {}
         self.declarations = {}
         paths = {name: path for path, name in vir_trust.CORE_MODULES.items()}
+        paths["math"] = "src/utils/math.rs"
+        (self.core / paths["math"]).parent.mkdir(parents=True, exist_ok=True)
+        (self.core / paths["math"]).write_text("")
+        self.lib.write_text(self.lib.read_text() + '#[path = "../utils/math.rs"] mod math;')
         for relative, module in vir_trust.CORE_MODULES.items():
+            direct = relative in vir_trust.FLOW_MODULES
             source = self.core / relative
             source.parent.mkdir(parents=True, exist_ok=True)
             source.write_text("fn f() {}")
             parent, _, name = module.rpartition("::")
-            host = self.core / paths[parent] if parent else self.lib
-            mount = source.relative_to(host.parent).as_posix() if parent else "../" + relative.removeprefix("src/")
+            host = self.core / paths[parent] if parent else self.core / "src/lib.rs" if direct else self.lib
+            mount = pathlib.Path(os.path.relpath(source, host.parent)).as_posix()
             declaration = f'#[path = "{mount}"] mod {name};'
             self.declarations[relative] = host, declaration
-            self.mounts[relative] = "../" + relative.removeprefix("src/"), module.replace("::", "::t%")
+            alias = module if direct else f"verus::{module}"
+            self.mounts[relative] = relative, alias.replace("::", "::t%")
         self.root_declarations = ""
         for host, declaration in self.declarations.values():
             if host == self.lib:
@@ -515,9 +522,9 @@ class ProductionCore(unittest.TestCase):
     def core_records(self):
         crate = "euhedral_core"
         for path, alias in self.mounts.values():
-            module = f"{crate}::t%verus::t%{alias}"
+            module = f"{crate}::t%{alias}"
             yield function(module + "::f", module, span="1:1: 1:10 (#0)").replace(
-                "c/src/m.rs", "euhedral-core/src/verus/" + path
+                "c/src/m.rs", "euhedral-core/" + path
             )
 
     def test_each_frame_and_generics_root_and_body_is_required(self):
@@ -567,9 +574,9 @@ class ProductionCore(unittest.TestCase):
             "c/src/m.rs", self.mounted
         )
         mount, alias = self.mounts[batch]
-        owner = root + f"::t%{alias}::t%cursor"
+        owner = crate + f"::t%{alias}::t%cursor"
         cursor = function(owner + "::f", owner, span="1:14: 1:23 (#0)",
-                          body=block("1:21: 1:23 (#0)")).replace("c/src/m.rs", "euhedral-core/src/verus/" + mount)
+                          body=block("1:21: 1:23 (#0)")).replace("c/src/m.rs", "euhedral-core/" + mount)
         other = "".join(record for path, record in zip(self.mounts, self.core_records()) if path != batch)
         self.assertEqual(vir_trust.check({crate: ingest + other + cursor}, files, {crate}, sourced), [])
         wrong = cursor.replace("::t%cursor", "::t%alternate")

@@ -11,18 +11,25 @@
 //! the readers hold an `Arc`: the last holder of a generation to let go of it, the store or a worker's view, drops
 //! it, and the drop releases the downstreams no later generation routes to.
 
-use super::RoutingPolicy;
 use super::edge::{Downstream, FastNode, LatticeEdge, LatticeNode, Retirement};
+use super::identity::IdentityAllocator;
 use super::placement::{Placement, SetBeforeStart};
 use super::registry::UpstreamRegistry;
 use super::upstream_queue::{Claim, ClaimKey, UpstreamHandle, note_routed_push};
+use super::vertex_operations::{
+    ActiveRoutes, RetirementGate, RouteIndex, accepted_mapping, apply_valid_mapping,
+    attach_if_open, await_attachment, close_then, dispatch_route, forward_placed_frame,
+    materialize_routes, prefers_core_origin, prefers_socket_origin, reserve_routing,
+    route_hash_index, route_nonempty, select_route,
+};
+use super::vertex_registration::Registration;
 use super::views::Cell;
 use super::views::View;
 use crate::control_plane::locality_allows;
 use crate::frames::{Failure, FrameBox};
 use crate::generics::{LatticeReceiver, LatticeSource, LatticeTerminal, SourceCell};
 use crate::ingest::{QueueSource, SingleUseSource};
-use crate::utils::math::unsigned_multiply_high;
+use crate::utils::discard_panic_payload;
 use euhedral_data_structures::atomics::CachePadded;
 use euhedral_data_structures::queues::{Consumer, MpscQueue, Multi, Producer, Single};
 use euhedral_data_structures::sync::{HotScope, LifecycleMutex};
@@ -54,40 +61,11 @@ pub enum Router {
     Custom(RoutingFunction),
 }
 
-/// Routes to the origin's socket for a socket-local or tighter frame whose socket is active,
-/// otherwise by hash.
-#[inline]
-fn route_to_socket(frame: &FrameBox, state: &RoutingState) -> usize {
-    let header = frame.header();
-    if header.routing_policy() > RoutingPolicy::Anywhere
-        && let Some(origin) = header.origin()
-        && let Some(index) = state.active_index(origin.socket)
-    {
-        return index;
-    }
-    unsigned_multiply_high(header.routing_hash(), state.len() as u64) as usize
-}
-
-/// Routes to the origin's core for a cache-local frame whose core is active, otherwise by hash.
-/// The hash is rotated so the shard's choice does not repeat the lattice's.
-#[inline]
-fn route_to_core(frame: &FrameBox, state: &RoutingState) -> usize {
-    let header = frame.header();
-    if header.routing_policy() > RoutingPolicy::SocketLocal
-        && let Some(origin) = header.origin()
-        && let Some(index) = state.active_index(origin.core)
-    {
-        return index;
-    }
-    let rotated = header.routing_hash().rotate_left(31);
-    unsigned_multiply_high(rotated, state.len() as u64) as usize
-}
-
 /// The default routing: spreads frames over `map_size` slots by their routing hash, so frames with
 /// the same routing hash take the same slot.
 #[inline]
 pub fn route_by_hash(frame: &FrameBox, map_size: usize) -> usize {
-    unsigned_multiply_high(frame.header().routing_hash(), map_size as u64) as usize
+    route_hash_index(frame.header().routing_hash(), map_size)
 }
 
 /// Returned when a closed vertex is asked to take on an upstream.
@@ -136,30 +114,43 @@ fn key(edge: &LatticeEdge) -> usize {
 }
 
 /// What a generation holds: the routing table and the downstreams it routes to.
-#[derive(Default)]
 struct Table {
-    mappings: Vec<usize>,
-    active_indexes: Vec<Option<usize>>,
+    active: ActiveRoutes<FastNode>,
     handles: Vec<Option<Arc<dyn LatticeNode>>>,
-    /// Dense array of active downstream dispatch handles indexed directly by routing index
-    /// (`0..mappings.len()`), matching `mappings` order without double-indexing or `Option`.
-    active_fast: Box<[FastNode]>,
+}
+
+impl Default for Table {
+    fn default() -> Self {
+        Self::empty(0)
+    }
 }
 
 impl Table {
     fn empty(downstream_count: usize) -> Self {
         Self {
-            mappings: Vec::new(),
-            active_indexes: vec![None; downstream_count],
+            active: ActiveRoutes::empty(downstream_count),
             handles: vec![None; downstream_count],
-            active_fast: Box::new([]),
         }
+    }
+
+    fn materialize(
+        mappings: Vec<usize>,
+        downstream_count: usize,
+        inputs: &[Option<Arc<dyn LatticeNode>>],
+    ) -> Self {
+        let mut handles = vec![None; downstream_count];
+        let active = materialize_routes(mappings, &mut handles, |id| {
+            let handle = inputs[id].clone().expect("validated above");
+            let fast = FastNode::from_node(handle.clone());
+            (handle, fast)
+        });
+        Self { active, handles }
     }
 
     /// Each active downstream once, however many ids map to it.
     fn unique_handles(&self) -> impl Iterator<Item = &Arc<dyn LatticeNode>> {
-        let mut seen = HashSet::with_capacity(self.mappings.len());
-        self.mappings.iter().filter_map(move |&id| {
+        let mut seen = HashSet::with_capacity(self.active.mappings().len());
+        self.active.mappings().iter().filter_map(move |&id| {
             let handle = self.handles[id].as_ref()?;
             seen.insert(key(handle.edge())).then_some(handle)
         })
@@ -173,6 +164,7 @@ impl Table {
 /// go.
 pub struct RoutingState {
     table: Table,
+    _routing_owner: Option<Arc<()>>,
     vertex: Weak<LatticeVertex>,
 }
 
@@ -183,25 +175,21 @@ impl RoutingState {
 
     /// The number of active downstreams.
     pub fn len(&self) -> usize {
-        self.table.mappings.len()
+        self.table.active.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.table.mappings.is_empty()
+        self.table.active.is_empty()
     }
 
     /// The ids of the active downstreams, in ascending order: a routing index selects one.
     pub fn mappings(&self) -> &[usize] {
-        &self.table.mappings
+        self.table.active.mappings()
     }
 
     /// The routing index of downstream `downstream_id`, or `None` if it is inactive.
     pub fn active_index(&self, downstream_id: usize) -> Option<usize> {
-        self.table
-            .active_indexes
-            .get(downstream_id)
-            .copied()
-            .flatten()
+        self.table.active.active_index(downstream_id)
     }
 
     /// Downstream `downstream_id`, if it is active.
@@ -230,7 +218,7 @@ struct Reference {
 /// The rebalance state, under the vertex's lifecycle lock (Java's `routingUpdateLock`).
 struct Book {
     references: HashMap<usize, Reference>,
-    routing_closed: bool,
+    retirement: RetirementGate,
     close_retirements: Vec<Retirement>,
 }
 
@@ -259,13 +247,13 @@ impl RoutingCore {
     /// Picks the active downstream for `frame` in `view`, assuming the caller already checked
     /// that this vertex is open.
     #[inline(always)]
-    fn route_one_open<'v>(
+    fn select_in_state(
         &self,
-        view: &'v View<'_>,
+        view: &View<'_>,
+        state: &RoutingState,
         frame: &mut FrameBox,
         place: bool,
-    ) -> Option<&'v FastNode> {
-        let state = view.get(&self.routing)?;
+    ) -> RouteIndex {
         // The very first thing a routed frame meets: the placement policy, if one was set. Whether
         // the policy placed the frame changes nothing here: the routing honours whatever origin
         // the frame has.
@@ -275,29 +263,27 @@ impl RoutingCore {
         {
             placement.apply_in(view, frame);
         }
-        let active_fast = &state.table().active_fast;
-        if active_fast.is_empty() {
-            return None;
-        }
-        let index = match &self.router {
-            Router::ByHash => route_by_hash(frame, active_fast.len()),
-            Router::Socket => route_to_socket(frame, state),
-            Router::ShardCore => route_to_core(frame, state),
+        let header = frame.header();
+        match &self.router {
+            Router::ByHash => RouteIndex::Hash(header.routing_hash()),
+            Router::Socket => RouteIndex::Socket(
+                prefers_socket_origin(header.routing_policy()).then(|| header.packed_origin()),
+                header.routing_hash(),
+            ),
+            Router::ShardCore => RouteIndex::Core(
+                prefers_core_origin(header.routing_policy()).then(|| header.packed_origin()),
+                header.routing_hash(),
+            ),
             Router::Custom(route) => {
                 let index = route(frame, state);
                 assert!(
-                    index < active_fast.len(),
+                    index < state.len(),
                     "the routing function chose index {index} of {} active downstreams",
-                    active_fast.len()
+                    state.len()
                 );
-                index
+                RouteIndex::Custom(index)
             }
-        };
-        debug_assert!(index < active_fast.len());
-        // SAFETY: `active_fast` is non-empty; built-in routers return either a stored
-        // `active_index` in `0..active_fast.len()` or `unsigned_multiply_high(h, len) < len`,
-        // and `Router::Custom` asserted `index < active_fast.len()` above.
-        Some(unsafe { active_fast.get_unchecked(index) })
+        }
     }
 
     /// Picks the active downstream for `frame` in `view`, returning `None` if this vertex is
@@ -312,7 +298,12 @@ impl RoutingCore {
         if self.closed.load(Ordering::Acquire) {
             return None;
         }
-        self.route_one_open(view, frame, place)
+        let state = view.get(&self.routing)?;
+        let table = &state.table().active;
+        if table.is_empty() {
+            return None;
+        }
+        select_route(table, self.select_in_state(view, state, frame, place))
     }
 
     /// Routes `frame`, running the placement policy first if `place` and the vertex has a policy
@@ -322,7 +313,7 @@ impl RoutingCore {
     fn route_frame(
         &self,
         registry: &Arc<UpstreamRegistry>,
-        mut frame: FrameBox,
+        frame: FrameBox,
         place: bool,
     ) -> Result<(), FrameBox> {
         let _hot = HotScope::enter();
@@ -330,16 +321,19 @@ impl RoutingCore {
             return Err(frame);
         }
         registry.with_view(move |view| {
-            let Some(first) = self.route_one_open(view, &mut frame, place) else {
+            let Some(state) = view.get(&self.routing) else {
                 return Err(frame);
             };
-            match first {
-                FastNode::Vertex(shard) => shard.push_in_view(view, frame),
-                FastNode::Edge(edge) => edge.push_in_view(view, frame),
-                FastNode::Cache(cache) => cache.push_direct(frame),
-                FastNode::Custom(node) => node.push(frame),
-            }
-            Ok(())
+            let table = &state.table().active;
+            route_nonempty(table.len(), frame, |mut frame| {
+                let route = self.select_in_state(view, state, &mut frame, place);
+                dispatch_route(table, route, frame, |node, frame| match node {
+                    FastNode::Vertex(shard) => shard.push_in_view(view, frame),
+                    FastNode::Edge(edge) => edge.push_in_view(view, frame),
+                    FastNode::Cache(cache) => cache.push_direct(frame),
+                    FastNode::Custom(node) => node.push(frame),
+                })
+            })
         })
     }
 }
@@ -358,6 +352,7 @@ pub struct LatticeVertex {
     edge: LatticeEdge,
     name: String,
     downstream_count: usize,
+    routing_owner: Arc<()>,
     core: Arc<RoutingCore>,
     /// Java's `routingUpdateLock` and the state it guards.
     book: LifecycleMutex<Book>,
@@ -415,8 +410,9 @@ impl LatticeVertex {
     ///
     /// # Safety
     ///
-    /// As [`Placement::set_policy`]: nothing routes through or pulls from this vertex during the call, and every source
-    /// is ingested by an operation that happens after it.
+    /// The caller must have exclusive access to the policy and the placement flag during replacement, with no
+    /// outstanding shared references. Every later read must synchronize with the replacement. Set the policy
+    /// before ingesting any source.
     pub unsafe fn set_placement_policy(
         &self,
         policy: impl Fn(&mut FrameBox, &CpuSet) -> bool + Send + Sync + 'static,
@@ -424,8 +420,7 @@ impl LatticeVertex {
         let Some(placement) = &self.core.placement else {
             return false;
         };
-        // SAFETY: the caller's contract, passed on: nothing reads the policy or the flag during this call, and everything
-        // that reads them afterwards follows it.
+        // SAFETY: the caller has exclusive access to the policy and flag during replacement.
         unsafe {
             placement.set_policy(policy);
             self.core.custom.set(true);
@@ -464,10 +459,11 @@ impl LatticeVertex {
             edge: LatticeEdge::for_node(registry, Arc::new(AtomicBool::new(false)), this.clone()),
             name,
             downstream_count,
+            routing_owner: Arc::new(()),
             core,
             book: LifecycleMutex::new(Book {
                 references: HashMap::new(),
-                routing_closed: false,
+                retirement: RetirementGate::new(),
                 close_retirements: Vec::new(),
             }),
             upstream_sequence: AtomicU64::new(0),
@@ -534,13 +530,15 @@ impl LatticeVertex {
     /// the new generation drops are closed once the generations routing to them are released.
     ///
     /// Returns false, changing nothing, unless the vertex is draining and open, every active id is
-    /// below [`downstream_count`](Self::downstream_count), and every active id has a handle. The
-    /// caller must stop pushes for the drain to mean anything: setting the flag does not wait for
-    /// pushes in flight.
+    /// below [`downstream_count`](Self::downstream_count), and every active id has a handle.
+    /// An edge must be fresh or reserved by this vertex's live routing generations.
+    /// A successful reservation returns true even if a concurrent close prevents publication.
+    /// The caller must stop pushes for the drain to mean anything: setting the flag does not
+    /// wait for pushes in flight.
     ///
     /// # Panics
     ///
-    /// Panics if an active handle belongs to another registry.
+    /// Panics if an active handle belongs to another registry or links the vertex to itself.
     pub fn set_downstream_mapping(
         &self,
         active: &[usize],
@@ -555,36 +553,51 @@ impl LatticeVertex {
         if !valid {
             return false;
         }
-        let this: Arc<dyn LatticeNode> = self.this.upgrade().expect("a live vertex is shared");
-        for &id in &mappings {
-            let handle = handles[id].as_ref().expect("validated above");
-            assert!(
-                Arc::ptr_eq(self.edge.registry(), handle.edge().registry()),
-                "linked edges must share one upstream registry"
-            );
-        }
+        apply_valid_mapping(
+            mappings,
+            |mappings| {
+                for &id in mappings {
+                    let handle = handles[id].as_ref().expect("validated above");
+                    let edge = handle.edge();
+                    if !Arc::ptr_eq(self.edge.registry(), edge.registry()) {
+                        return Err("linked edges must share one upstream registry");
+                    }
+                    if ptr::eq(&self.edge, edge) {
+                        return Err("a lattice edge cannot be linked to itself");
+                    }
+                }
+                Ok(())
+            },
+            |mappings| self.install_mapping(mappings, handles),
+        )
+        .unwrap_or_else(|error| panic!("{error}"))
+    }
 
-        let mut table = Table::empty(self.downstream_count);
-        let mut active_fast = Vec::with_capacity(mappings.len());
-        for (index, &id) in mappings.iter().enumerate() {
-            let handle = handles[id].clone().expect("validated above");
-            table.active_indexes[id] = Some(index);
-            active_fast.push(FastNode::from_node(handle.clone()));
-            table.handles[id] = Some(handle);
-        }
-        table.active_fast = active_fast.into_boxed_slice();
-        table.mappings = mappings;
+    fn install_mapping(
+        &self,
+        mappings: Vec<usize>,
+        handles: &[Option<Arc<dyn LatticeNode>>],
+    ) -> bool {
+        let this: Arc<dyn LatticeNode> = self.this.upgrade().expect("a live vertex is shared");
+        let table = Table::materialize(mappings, self.downstream_count, handles);
 
         {
+            let owner = Arc::downgrade(&self.routing_owner);
+            let edges: Vec<_> = table.unique_handles().map(|handle| handle.edge()).collect();
             let mut book = self.book.lock();
-            // Java's `drain.get()`: a volatile read here, where `serviceable` reads opaque.
             if !self.edge.drain_flag().load(Ordering::Acquire) || self.is_closed() {
                 return false;
             }
-            for handle in table.unique_handles() {
-                handle.edge().set_parent(Some(&this));
+            if !reserve_routing(
+                &edges,
+                |edge| edge.reserve_routing_owner(&owner),
+                |edge| edge.release_routing_owner(&owner),
+            ) {
+                return false;
+            }
+            for edge in edges {
                 book.references
-                    .entry(key(handle.edge()))
+                    .entry(key(edge))
                     .or_insert_with(|| Reference {
                         generations: 0,
                         retirements: Vec::new(),
@@ -592,19 +605,34 @@ impl LatticeVertex {
                     .generations += 1;
             }
         }
-        // Not under the book: the replaced generation's last holder releases it, and the release takes the book.
-        self.publish(table);
-        true
+
+        let next = self.generation(table);
+        for handle in next.table.unique_handles() {
+            handle.edge().set_parent(Some(&this));
+        }
+        accepted_mapping(|| {
+            self.edge.registry().set_cell_if(
+                &self.core.routing,
+                |_| !self.core.closed.load(Ordering::SeqCst),
+                Some(next),
+            )
+        })
+    }
+
+    fn generation(&self, table: Table) -> Arc<RoutingState> {
+        let routing_owner = (!table.active.is_empty()).then(|| self.routing_owner.clone());
+        Arc::new(RoutingState {
+            table,
+            _routing_owner: routing_owner,
+            vertex: self.this.clone(),
+        })
     }
 
     /// Sends a generation with `table` to every worker, and lets go of the one it replaces. Java retires the old state
     /// first and publishes second, so a reader that finds the retired state waits for the writer between the two;
     /// here the new one is published first and no reader waits.
     fn publish(&self, table: Table) {
-        let next = Arc::new(RoutingState {
-            table,
-            vertex: self.this.clone(),
-        });
+        let next = self.generation(table);
         self.edge
             .registry()
             .set_cell(&self.core.routing, Some(next));
@@ -617,33 +645,55 @@ impl LatticeVertex {
         let _cold = HotScope::leave();
         let mut closing = Vec::new();
         let mut retirements = Vec::new();
-        let mut close_retirements = Vec::new();
         {
+            let refs: Vec<_> = table
+                .unique_handles()
+                .map(|handle| (handle, handle.edge()))
+                .collect();
+            let owner = Arc::downgrade(&self.routing_owner);
             let mut book = self.book.lock();
-            for handle in table.unique_handles() {
-                let key = key(handle.edge());
-                let Some(reference) = book.references.get_mut(&key) else {
-                    continue;
-                };
+            for (handle, edge) in refs {
+                let key = key(edge);
+                let reference = book
+                    .references
+                    .get_mut(&key)
+                    .expect("registered generation");
                 reference.generations -= 1;
                 if reference.generations == 0 {
+                    edge.retire_routing_owner(&owner);
                     let reference = book.references.remove(&key).expect("present above");
                     closing.push(handle.clone());
                     retirements.extend(reference.retirements);
                 }
             }
-            if self.is_closed() && book.references.is_empty() && !book.routing_closed {
-                book.routing_closed = true;
-                close_retirements = std::mem::take(&mut book.close_retirements);
+            if !closing.is_empty() {
+                book.retirement.start_close();
             }
         }
         // The generation's handles go with it, outside the lock.
         drop(table);
-        for handle in closing {
-            if panic::catch_unwind(AssertUnwindSafe(|| handle.close())).is_err() {
-                log::error!(target: &self.name, "failed to close a retired downstream");
-            }
-        }
+        let close_retirements = close_then(
+            &closing,
+            |handle| {
+                if let Err(payload) = panic::catch_unwind(AssertUnwindSafe(|| handle.close())) {
+                    discard_panic_payload(payload);
+                    log::error!(target: &self.name, "failed to close a retired downstream");
+                }
+            },
+            || {
+                let mut book = self.book.lock();
+                if !closing.is_empty() {
+                    book.retirement.finish_close();
+                }
+                let no_routes = book.references.is_empty();
+                if book.retirement.release_waiters(self.is_closed(), no_routes) {
+                    std::mem::take(&mut book.close_retirements)
+                } else {
+                    Vec::new()
+                }
+            },
+        );
+        drop(closing);
         let deferred: Vec<Retirement> = retirements.into_iter().chain(close_retirements).collect();
         if deferred.is_empty() {
             return;
@@ -666,13 +716,14 @@ impl LatticeVertex {
     }
 
     /// Closes the vertex to routing, then runs `after_routes_retire` once every generation has
-    /// been released and every downstream closed; at once if that has already happened.
+    /// been released and every downstream closed while this vertex is live. Dropping the last
+    /// vertex owner hands off pending callbacks without waiting for held generations.
     pub fn close_after_routes_retire(&self, after_routes_retire: impl FnOnce() + Send + 'static) {
         let after_routes_retire: Retirement = Box::new(after_routes_retire);
         {
             let mut book = self.book.lock();
             if self.core.closed.load(Ordering::Acquire) {
-                if !book.routing_closed {
+                if !book.retirement.ready() {
                     book.close_retirements.push(after_routes_retire);
                     return;
                 }
@@ -943,7 +994,8 @@ impl LatticeNode for LatticeVertex {
 }
 
 fn run_retirement(name: &str, action: Retirement) {
-    if panic::catch_unwind(AssertUnwindSafe(action)).is_err() {
+    if let Err(payload) = panic::catch_unwind(AssertUnwindSafe(action)) {
+        discard_panic_payload(payload);
         log::error!(target: name, "failed to retire a downstream owner");
     }
 }
@@ -986,9 +1038,9 @@ fn hand_off_with(
 /// A token for the calling thread: nonzero, and different from every other thread's.
 #[inline]
 fn thread_token() -> u64 {
-    static NEXT: AtomicU64 = AtomicU64::new(1);
+    static NEXT: IdentityAllocator = IdentityAllocator::new();
     thread_local! {
-        static TOKEN: u64 = NEXT.fetch_add(1, Ordering::Relaxed);
+        static TOKEN: u64 = NEXT.allocate();
     }
     TOKEN.with(|token| *token)
 }
@@ -1192,8 +1244,28 @@ pub struct UpstreamInterceptor {
     ///
     /// A leaked `Box` installed once by a compare-and-set and freed when the interceptor drops; null until then.
     identity: AtomicPtr<Weak<dyn LatticeSource>>,
-    complete: AtomicBool,
+    registration: Registration,
     this: Weak<UpstreamInterceptor>,
+}
+
+struct RegistrationAbort<'a> {
+    interceptor: &'a UpstreamInterceptor,
+    armed: bool,
+}
+
+impl Drop for RegistrationAbort<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.interceptor.finish_with(|| {
+                if let Err(payload) = panic::catch_unwind(AssertUnwindSafe(|| {
+                    self.interceptor.let_go_of_the_source(true);
+                })) {
+                    // A cleanup panic or its payload must not replace the publication panic.
+                    std::mem::forget(payload);
+                }
+            });
+        }
+    }
 }
 
 impl Drop for UpstreamInterceptor {
@@ -1224,7 +1296,7 @@ impl UpstreamInterceptor {
             drain: SourceCell::new(actions_consumer),
             upstream: UpstreamSlot::new(),
             identity: AtomicPtr::new(ptr::null_mut()),
-            complete: AtomicBool::new(false),
+            registration: Registration::new(),
             this: this.clone(),
         })
     }
@@ -1284,18 +1356,45 @@ impl UpstreamInterceptor {
         // The interceptor may have finished before the source arrived, with nothing to release.
         // Either the finisher's release sees the source installed above, or this check sees the
         // finish: both sides are sequentially consistent.
-        if self.complete.load(Ordering::SeqCst) {
+        if self.registration.is_complete(Ordering::SeqCst) {
             self.let_go_of_the_source(true);
         }
-        let vertex = self.vertex.upgrade();
-        match &vertex {
-            Some(vertex) => vertex.edge.add_upstream_handle(handle),
-            None => self.registry.add_handle(handle),
-        }
-        if vertex.is_none_or(|vertex| vertex.is_closed()) {
+        let Some(vertex) = self.vertex.upgrade() else {
+            self.complete();
+            return true;
+        };
+        crate::utils::spin_wait::await_while(|| {
+            await_attachment(
+                self.is_complete_direct(),
+                vertex.is_closed(),
+                vertex.is_draining(),
+            )
+        });
+        let started = attach_if_open(
+            vertex.core.closed.load(Ordering::SeqCst),
+            || self.complete(),
+            || self.register_handle(handle),
+        );
+        if started && vertex.is_closed() {
             self.complete();
         }
         true
+    }
+
+    fn register_handle(&self, handle: Arc<dyn UpstreamHandle>) {
+        let _ = self.registration.publish(
+            handle,
+            |_| self.registry.count_handle(),
+            |_| self.registry.remove_handle(),
+            |handle| {
+                let mut abort = RegistrationAbort {
+                    interceptor: self,
+                    armed: true,
+                };
+                self.registry.publish_counted_handle(handle);
+                abort.armed = false;
+            },
+        );
     }
 
     /// Completes the interceptor and its source, and stops counting it as a live handle.
@@ -1308,11 +1407,13 @@ impl UpstreamInterceptor {
 
     /// Marks the interceptor complete; returns whether this call did.
     fn finish(&self) -> bool {
-        let finished = !self.complete.swap(true, Ordering::SeqCst);
-        if finished {
-            self.registry.remove_handle();
-        }
-        finished
+        self.finish_with(|| {})
+    }
+
+    fn finish_with(&self, on_first: impl FnOnce()) -> bool {
+        self.registration
+            .finish(|_| self.registry.remove_handle(), on_first)
+            .0
     }
 
     /// Drops the source, after completing it if `complete_it`, once no `pull` or `request` of it
@@ -1396,7 +1497,7 @@ impl UpstreamInterceptor {
 
     #[inline]
     pub(crate) fn is_complete_direct(&self) -> bool {
-        self.complete.load(Ordering::Acquire)
+        self.registration.is_complete(Ordering::Acquire)
     }
 
     #[inline]
@@ -1406,7 +1507,10 @@ impl UpstreamInterceptor {
 
     #[inline]
     pub(crate) fn release_direct(&self, claim: Claim) {
-        self.assert_own(&claim);
+        assert!(
+            self.claim_key.authorize_release(claim),
+            "a claim is serviced only by the handle it was taken from"
+        );
         self.release_claim();
     }
 
@@ -1444,14 +1548,15 @@ impl UpstreamInterceptor {
                 let here = registry.worker_location();
                 placement.within(registry, |placement| {
                     let mut place_or_route = |mut frame: FrameBox| {
-                        if placement.apply(&mut frame)
-                            && !here.is_some_and(|here| locality_allows(&frame, here, None))
-                        {
-                            let routed = vertex.core.route_frame(registry, frame, false).is_ok();
-                            note_routed_push(self.claim_key.id(), routed);
-                        } else {
-                            consumer(frame);
-                        }
+                        let redirect = placement.apply(&mut frame)
+                            && !here.is_some_and(|here| locality_allows(&frame, here, None));
+                        forward_placed_frame(
+                            frame,
+                            redirect,
+                            |frame| vertex.core.route_frame(registry, frame, false).is_ok(),
+                            |routed| note_routed_push(self.claim_key.id(), routed),
+                            &mut *consumer,
+                        );
                     };
                     upstream.pull(&mut place_or_route, stop, demand)
                 })

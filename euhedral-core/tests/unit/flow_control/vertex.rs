@@ -187,6 +187,35 @@ fn mapping_a_handle_of_another_registry_panics() {
 }
 
 #[test]
+fn a_refused_second_routing_parent_leaves_both_mappings_unchanged() {
+    let registry = registry();
+    let first = LatticeVertex::new(&registry, "first-parent", 1);
+    let second = LatticeVertex::new(&registry, "second-parent", 2);
+    let (shared, receiver) = receiving_edge(&registry);
+    let (fresh, _) = receiving_edge(&registry);
+    assert!(map(&first, &[0], &[node(&shared)]));
+
+    assert!(!map(&second, &[0, 1], &[node(&fresh), node(&shared)]));
+    assert!(second.hold_routing().is_empty());
+    assert!(fresh.parent().is_none());
+    first.push(frame(1));
+    assert_eq!(receiver.received(), [1]);
+    assert!(map(&second, &[0], &[node(&fresh)]));
+}
+
+#[test]
+fn a_retired_edge_cannot_be_mapped_again() {
+    let registry = registry();
+    let vertex = LatticeVertex::new(&registry, "retired-edge", 1);
+    let (child, _) = receiving_edge(&registry);
+    assert!(map(&vertex, &[0], &[node(&child)]));
+    assert!(map(&vertex, &[], &[]));
+
+    assert!(!map(&vertex, &[0], &[node(&child)]));
+    assert!(vertex.hold_routing().is_empty());
+}
+
+#[test]
 fn a_remap_closes_downstreams_it_drops() {
     let registry = registry();
     let vertex = LatticeVertex::new(&registry, "remap", 4);
@@ -219,7 +248,6 @@ fn frames_route_by_hash() {
 
     assert_eq!(low_receiver.received(), [1]);
     assert_eq!(high_receiver.received(), [2]);
-    assert_eq!(route_by_hash(&frame(7), 1), 0);
 }
 
 #[test]
@@ -464,6 +492,55 @@ fn an_interceptor_routes_what_its_source_pushes() {
     source.emit(frame(6));
 
     assert_eq!(receiver.received(), [6]);
+}
+
+struct CompletingDuringAttach {
+    registry: Arc<UpstreamRegistry>,
+    live_count: AtomicU64,
+}
+
+impl LatticeSource for CompletingDuringAttach {
+    fn add_downstream(self: Arc<Self>, downstream: Arc<dyn LatticeReceiver>) {
+        downstream.on_complete();
+        self.live_count
+            .store(self.registry.upstream_handle_count(), Ordering::Release);
+    }
+
+    fn pull(
+        &self,
+        _consumer: &mut dyn FnMut(FrameBox),
+        _stop: &mut dyn FnMut(&FrameBox) -> bool,
+        _demand: u64,
+    ) -> u64 {
+        0
+    }
+
+    fn request(&self, _demand: u64) {}
+
+    fn complete(&self) {}
+
+    fn is_complete(&self) -> bool {
+        true
+    }
+}
+
+#[test]
+fn synchronous_completion_during_attachment_preserves_other_live_handles() {
+    let registry = registry();
+    let vertex = LatticeVertex::new(&registry, "attach-completion", 1);
+    let live = vertex.ingest(Arc::new(DeferredSource::default())).unwrap();
+    let source = Arc::new(CompletingDuringAttach {
+        registry: registry.clone(),
+        live_count: AtomicU64::new(0),
+    });
+
+    let complete = vertex.ingest(source.clone()).unwrap();
+    assert!(complete.is_complete());
+    assert_eq!(source.live_count.load(Ordering::Acquire), 1);
+    assert_eq!(registry.upstream_handle_count(), 1);
+
+    live.complete();
+    assert_eq!(registry.upstream_handle_count(), 0);
 }
 
 #[test]
@@ -1293,6 +1370,50 @@ fn close_retirements_wait_for_held_generations() {
     let (late, action) = counter();
     vertex.close_after_routes_retire(action);
     assert_eq!(late.load(Ordering::Acquire), 1, "routing is already closed");
+}
+
+struct ReenteringCompletion {
+    vertex: Weak<LatticeVertex>,
+    downstream_closing: Arc<AtomicBool>,
+    late_retirement_observed_close: Arc<AtomicBool>,
+}
+
+impl LatticeTerminal for ReenteringCompletion {
+    fn add_upstream(&self, _upstream: Arc<dyn LatticeSource>) {}
+}
+
+impl LatticeReceiver for ReenteringCompletion {
+    fn push(&self, _frame: FrameBox) {}
+
+    fn on_complete(&self) {
+        let vertex = self.vertex.upgrade().expect("vertex is closing");
+        let closing = self.downstream_closing.clone();
+        let observed = self.late_retirement_observed_close.clone();
+        self.downstream_closing.store(true, Ordering::Release);
+        vertex.close_after_routes_retire(move || {
+            observed.store(!closing.load(Ordering::Acquire), Ordering::Release);
+        });
+        self.downstream_closing.store(false, Ordering::Release);
+    }
+
+    fn on_error(&self, _error: Failure) {}
+}
+
+#[test]
+fn a_reentrant_close_retirement_waits_for_downstream_completion() {
+    let registry = registry();
+    let vertex = LatticeVertex::new(&registry, "reentrant-close", 1);
+    let child = LatticeEdge::new(&registry, Arc::new(AtomicBool::new(false)));
+    let observed = Arc::new(AtomicBool::new(false));
+    child.add_downstream(Arc::new(ReenteringCompletion {
+        vertex: Arc::downgrade(&vertex),
+        downstream_closing: Arc::new(AtomicBool::new(false)),
+        late_retirement_observed_close: observed.clone(),
+    }));
+    assert!(map(&vertex, &[0], &[node(&child)]));
+
+    vertex.close_after_routes_retire(|| {});
+    assert!(observed.load(Ordering::Acquire));
 }
 
 #[test]
@@ -2669,14 +2790,17 @@ fn unique_handles_preserves_order_and_deduplicates_across_many_downstreams() {
 
     // Map each node twice across non-adjacent ids, with interleaved None slots.
     let total_slots = count * 3;
-    let mut table = Table::empty(total_slots);
+    let mut handles = vec![None; total_slots];
     for (index, node) in nodes.iter().enumerate() {
         let first_id = index * 2;
         let duplicate_id = total_slots - 1 - index;
-        table.handles[first_id] = Some(node.clone());
-        table.handles[duplicate_id] = Some(node.clone());
+        handles[first_id] = Some(node.clone());
+        handles[duplicate_id] = Some(node.clone());
     }
-    table.mappings = (0..total_slots).collect();
+    let mappings = (0..total_slots)
+        .filter(|&id| handles[id].is_some())
+        .collect();
+    let table = Table::materialize(mappings, total_slots, &handles);
 
     let yielded: Vec<usize> = table
         .unique_handles()
@@ -3185,4 +3309,157 @@ fn external_interceptor_push_routes_while_open_and_stops_after_close() {
     interceptor.push(LifecycleFrame::killed(4, &counts));
     assert_eq!(receiver.received(), [1, 2]);
     counts.assert_plainly_dropped(2);
+}
+
+#[test]
+fn a_reserved_mapping_is_accepted_when_close_wins_publication() {
+    struct ClosingChild {
+        edge: Arc<LatticeEdge>,
+        vertex: Weak<LatticeVertex>,
+        close_started: AtomicBool,
+    }
+
+    impl LatticeNode for ClosingChild {
+        fn edge(&self) -> &LatticeEdge {
+            if let Some(vertex) = self.vertex.upgrade()
+                && !self.close_started.load(Ordering::Acquire)
+            {
+                let reserved = vertex.book.lock().references.contains_key(&key(&self.edge));
+                if reserved && !self.close_started.swap(true, Ordering::AcqRel) {
+                    vertex.close();
+                }
+            }
+            &self.edge
+        }
+
+        fn push(&self, frame: FrameBox) {
+            self.edge.push(frame);
+        }
+
+        fn on_error(&self, error: Failure) {
+            self.edge.on_error(error);
+        }
+
+        fn close(&self) {
+            self.edge.close();
+        }
+
+        fn is_closed(&self) -> bool {
+            self.edge.is_edge_closed()
+        }
+    }
+
+    let registry = registry();
+    let vertex = LatticeVertex::new(&registry, "close-during-remap", 1);
+    let (edge, _) = receiving_edge(&registry);
+    let child = Arc::new(ClosingChild {
+        edge: edge.clone(),
+        vertex: Arc::downgrade(&vertex),
+        close_started: AtomicBool::new(false),
+    });
+    assert!(map(&vertex, &[0], &[Some(child)]));
+    assert!(vertex.is_closed());
+    assert!(edge.is_closed());
+    assert!(vertex.hold_routing().is_empty());
+}
+
+#[test]
+fn closing_a_draining_vertex_releases_an_attaching_source() {
+    struct ClosingSource {
+        vertex: Weak<LatticeVertex>,
+        completed: AtomicBool,
+    }
+
+    impl LatticeSource for ClosingSource {
+        fn add_downstream(self: Arc<Self>, downstream: Arc<dyn LatticeReceiver>) {
+            self.vertex
+                .upgrade()
+                .expect("live attaching vertex")
+                .close();
+            downstream.add_upstream(self);
+        }
+
+        fn pull(
+            &self,
+            _consumer: &mut dyn FnMut(FrameBox),
+            _stop: &mut dyn FnMut(&FrameBox) -> bool,
+            _demand: u64,
+        ) -> u64 {
+            0
+        }
+
+        fn request(&self, _demand: u64) {}
+
+        fn complete(&self) {
+            self.completed.store(true, Ordering::Release);
+        }
+
+        fn is_complete(&self) -> bool {
+            self.completed.load(Ordering::Acquire)
+        }
+    }
+
+    let registry = registry();
+    let vertex = LatticeVertex::new(&registry, "close-while-draining", 1);
+    vertex.set_drain(true);
+    let source = Arc::new(ClosingSource {
+        vertex: Arc::downgrade(&vertex),
+        completed: AtomicBool::new(false),
+    });
+    let (finished, result) = mpsc::channel();
+    let attaching = thread::spawn({
+        let vertex = vertex.clone();
+        let source = source.clone();
+        move || finished.send(vertex.ingest(source).err()).unwrap()
+    });
+    let result = result.recv_timeout(HANG);
+    vertex.set_drain(false);
+    attaching.join().unwrap();
+
+    assert_eq!(
+        result.expect("the attaching source did not settle after close"),
+        Some(IngestError::Closed)
+    );
+    assert!(source.is_complete());
+    assert_eq!(registry.upstream_handle_count(), 0);
+}
+
+#[test]
+fn a_panicking_close_payload_cannot_interrupt_other_downstream_closes() {
+    struct PanickingPayload;
+
+    impl Drop for PanickingPayload {
+        fn drop(&mut self) {
+            panic!("the close payload failed during disposal");
+        }
+    }
+
+    struct BrokenReceiver;
+
+    impl LatticeTerminal for BrokenReceiver {
+        fn add_upstream(&self, _upstream: Arc<dyn LatticeSource>) {}
+    }
+
+    impl LatticeReceiver for BrokenReceiver {
+        fn push(&self, _frame: FrameBox) {}
+
+        fn on_complete(&self) {
+            panic::panic_any(PanickingPayload);
+        }
+
+        fn on_error(&self, _error: Failure) {}
+    }
+
+    let registry = registry();
+    let vertex = LatticeVertex::new(&registry, "close-payload", 2);
+    let broken = LatticeEdge::new(&registry, Arc::new(AtomicBool::new(false)));
+    broken.add_downstream(Arc::new(BrokenReceiver));
+    let (ordinary, receiver) = receiving_edge(&registry);
+    assert!(map(&vertex, &[0, 1], &[node(&broken), node(&ordinary)]));
+    let (retired, after_close) = counter();
+
+    vertex.close_after_routes_retire(after_close);
+
+    assert!(receiver.is_completed());
+    assert_eq!(retired.load(Ordering::Acquire), 1);
 }

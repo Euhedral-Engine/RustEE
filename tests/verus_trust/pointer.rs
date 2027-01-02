@@ -3,7 +3,7 @@
 use super::rules::unconditional_item_start;
 use super::{read_source, sha256, tokens, workspace};
 
-const POINTER: &str = "00ba4371de324b39aa9b3e3cd4847359c4c0f93493ecc7e15bd92e45fc9efd35";
+const POINTER: &str = "389d2367414187a7083db1ff2fd5727b6063943d634d61f3e9e6cca677ae8178";
 
 fn matches_binding(model: &str, pointer: &str) -> bool {
     let items = tokens(model);

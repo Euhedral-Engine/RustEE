@@ -22,6 +22,10 @@ arithmetic.
 The [utility proofs](proofs/README.md#utilities) cover sampling, waiting,
 calibration, per-thread random draws, flow statistics and task dispatch.
 
+The [flow-control proofs](proofs/README.md#flow-control) cover routing
+strength, endpoint ownership, edges, views, registry publication, upstream
+scheduling and vertex routing.
+
 ## Boundaries
 
 The [file manifest](verus-files.toml) lists the proved operations and pins
