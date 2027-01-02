@@ -348,6 +348,7 @@ pub(super) fn problems(sources: &[Source]) -> Vec<String> {
                 "pub use header::FrameHeader;",
                 "pub(crate) use error::RawExecResult;",
                 "pub(crate) use header::PlacementMark;",
+                "pub(crate) use header_values::decode_origin;",
                 "use header::randomized_hash;",
                 "pub(crate) use ownership::{discard, dispatch_owner, on_error};",
             ]

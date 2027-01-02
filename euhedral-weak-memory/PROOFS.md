@@ -213,10 +213,17 @@ matching execution and allocation identities and actual program-order
 edges. A failure must read an older claim modification for the publication
 result to apply. The result is a lower bound on the recheck's reads-from
 timestamp. Any value or guard interpretation, later overwrites, participation
-in the protocol, or progress still needs a client proof. The scope of the
-binding covers Boolean atomics and the two fence consequences. The pointer
-wrappers use the same event binding for sequentially consistent loads and
-swaps, with the swap's write at the successor of its actual read source.
+in the protocol, or progress still needs a client proof.
+
+The [event wrappers](src/atomic_weak/full_fence.rs) also bind pointer
+sequentially consistent loads and swaps, U64 sequentially consistent
+wrapping fetch-add and loads, and U8 sequentially consistent stores and
+acquire loads. A load records the timestamp of the write it read. A
+pointer swap and U64 fetch-add record a write at the successor of their
+actual read timestamp. A U8 store records the timestamp assigned to its
+release write. The Rust-to-RC11 binding of each wrapper and the target's
+implementation of these orderings remain manually reviewed trust
+boundaries.
 
 ## What the probes test
 

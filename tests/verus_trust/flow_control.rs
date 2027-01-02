@@ -711,6 +711,7 @@ pub(super) fn problems(sources: &[Source]) -> Vec<String> {
                 "mod upstream_handoff;",
                 "mod upstream_schedule;",
                 r#"#[path = "vertex/operations.rs"] mod vertex_operations;"#,
+                r#"#[path = "vertex/registration.rs"] mod vertex_registration;"#,
                 "mod view_storage;",
                 "mod wake;",
                 "mod routing_policy;",
