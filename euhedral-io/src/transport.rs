@@ -483,6 +483,7 @@ pub(crate) enum WinPoolOpKind {
     Unlink { path: PathBuf },
     ListDir { path: PathBuf },
     CreateDir { path: PathBuf },
+    RemoveDir { path: PathBuf },
     CreateDirAll { path: PathBuf },
 }
 
@@ -563,6 +564,10 @@ pub(crate) enum PrimitiveOp {
         fd: usize,
     },
     Mkdir {
+        path: PathBuf,
+        unix_mode: u32,
+    },
+    Rmdir {
         path: PathBuf,
     },
     OpenDir {

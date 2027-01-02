@@ -418,7 +418,7 @@ fn op_label(op: &PrimitiveOp) -> String {
         }
         PrimitiveOp::SyncDir { dir_fd } => format!("SyncDir({dir_fd})"),
         PrimitiveOp::CloseFd { fd } => format!("CloseFd({fd})"),
-        PrimitiveOp::Mkdir { path } => format!("Mkdir({})", display_path(path)),
+        PrimitiveOp::Mkdir { path, .. } => format!("Mkdir({})", display_path(path)),
         PrimitiveOp::OpenDir { path } => format!("OpenDir({})", display_path(path)),
         PrimitiveOp::ReadDirChunk { dir_fd } => format!("ReadDirChunk({dir_fd})"),
         PrimitiveOp::JoinHandle { handle } => format!("JoinHandle({handle})"),

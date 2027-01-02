@@ -1046,6 +1046,9 @@ impl WinTransport {
             WinPoolOpKind::Unlink { path } => Box::new(move || {
                 delivery.deliver(sys.unlink(&path).map(|()| StepOutcome::Unit));
             }),
+            WinPoolOpKind::RemoveDir { path } => Box::new(move || {
+                delivery.deliver(sys.remove_dir(&path).map(|()| StepOutcome::Unit));
+            }),
             WinPoolOpKind::ListDir { path } => Box::new(move || {
                 delivery.deliver(sys.list_dir(&path).map(StepOutcome::DirEntries));
             }),
@@ -2520,13 +2523,28 @@ pub(crate) fn submit_request(
             }
             start_pool(engine, WinPoolOpKind::Unlink { path }, buf, deadline, then)
         }
+        Request::RemoveDir { path } => {
+            if let Err(error) = check_path(&path) {
+                return Err(SubmitRefused { error, buf, then });
+            }
+            start_pool(
+                engine,
+                WinPoolOpKind::RemoveDir { path },
+                buf,
+                deadline,
+                then,
+            )
+        }
         Request::ListDir { path } => {
             if let Err(error) = check_path(&path) {
                 return Err(SubmitRefused { error, buf, then });
             }
             start_pool(engine, WinPoolOpKind::ListDir { path }, buf, deadline, then)
         }
-        Request::CreateDir { path } => {
+        Request::CreateDir {
+            path,
+            unix_mode: _unix_mode,
+        } => {
             if let Err(error) = check_path(&path) {
                 return Err(SubmitRefused { error, buf, then });
             }

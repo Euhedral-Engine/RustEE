@@ -50,7 +50,7 @@ use windows_sys::Win32::Storage::FileSystem::{
     IORING_HANDLE_REF, IORING_HANDLE_REF_0, IORING_OP_CODE, IORING_OP_READ, IORING_OP_WRITE,
     IORING_REF_RAW, IORING_SQE_FLAGS, IORING_VERSION, IORING_VERSION_1,
     IORING_VERSION_3 as WIN_IORING_VERSION_3, IOSQE_FLAGS_NONE, MOVEFILE_REPLACE_EXISTING,
-    MOVEFILE_WRITE_THROUGH, MoveFileExW, OPEN_ALWAYS, OPEN_EXISTING, ReadFile,
+    MOVEFILE_WRITE_THROUGH, MoveFileExW, OPEN_ALWAYS, OPEN_EXISTING, ReadFile, RemoveDirectoryW,
     SetFileInformationByHandle, WIN32_FIND_DATAW, WriteFile,
 };
 use windows_sys::Win32::System::IO::{
@@ -1266,6 +1266,13 @@ impl Sys for RealSys {
         let path = wide(path)?;
         // SAFETY: a NUL-terminated wide path.
         let ok = unsafe { DeleteFileW(path.as_ptr()) };
+        if ok == 0 { Err(last_error()) } else { Ok(()) }
+    }
+
+    fn remove_dir(&self, path: &Path) -> io::Result<()> {
+        let path = wide(path)?;
+        // SAFETY: `path` is a live NUL-terminated wide string.
+        let ok = unsafe { RemoveDirectoryW(path.as_ptr()) };
         if ok == 0 { Err(last_error()) } else { Ok(()) }
     }
 

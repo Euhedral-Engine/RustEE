@@ -1889,7 +1889,10 @@ impl<T: Transport> PrimaryStage<T> {
                     *final_result = Some(Ok(()));
                     return Ok(Submitted::done());
                 };
-                PrimitiveOp::Mkdir { path: path.clone() }
+                PrimitiveOp::Mkdir {
+                    path: path.clone(),
+                    unix_mode: 0o777,
+                }
             }
             CreateDirPhase::VerifyDir => {
                 let path = stack.last().expect("stack non-empty during verify");
