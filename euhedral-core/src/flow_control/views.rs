@@ -26,11 +26,12 @@ use super::identity::{IdentityAllocator, successor};
 use super::registry::UpstreamRegistry;
 #[cfg(test)]
 use super::view_storage::HELD_INLINE;
+use super::view_storage::cold::ColdCache;
 use super::view_storage::native::{Value, same_weak_allocation, try_exclusive};
 use super::view_storage::{
-    EntryValue, FullRead, RetainedCache, SlotRead, Slots, SnapshotEntry, SnapshotSlot, cold_pin,
-    install_snapshot, promote_snapshot, read_full, retain_cold, snapshot_value,
-    with_retained_cache, with_snapshot,
+    EntryValue, FullRead, RetainedCache, SlotRead, Slots, SnapshotEntry, SnapshotSlot,
+    install_snapshot, promote_snapshot, read_full, snapshot_value, with_retained_cache,
+    with_snapshot,
 };
 use euhedral_data_structures::queues::{Consumer, MpscQueue, Multi, Producer, Single};
 use euhedral_data_structures::sync::{HotScope, LifecycleMutex};
@@ -720,7 +721,7 @@ impl UpstreamRegistry {
                     (f.take().expect("closure runs once"))(&View {
                         source: Source::Full(values),
                         views: self.views(),
-                        cold: std::cell::Cell::new(None),
+                        cold: ColdCache::new(),
                     })
                 });
                 return Some(result);
@@ -820,7 +821,7 @@ impl UpstreamRegistry {
                     f(&View {
                         source: Source::Full(values),
                         views: self.views(),
-                        cold: std::cell::Cell::new(None),
+                        cold: ColdCache::new(),
                     })
                 })
             }
@@ -840,7 +841,7 @@ impl UpstreamRegistry {
         f(&View {
             source: Source::Full(&snapshot),
             views: self.views(),
-            cold: std::cell::Cell::new(None),
+            cold: ColdCache::new(),
         })
     }
 }
@@ -857,7 +858,7 @@ fn with_light_view<R>(state: &ViewState, views: &Views, f: impl FnOnce(&View<'_>
         f(&View {
             source: Source::Light { state, held },
             views,
-            cold: std::cell::Cell::new(None),
+            cold: ColdCache::new(),
         })
     })
 }
@@ -879,32 +880,7 @@ pub struct View<'a> {
     views: &'a Views,
     /// Values read under the lock for this call, where the view could not answer (see [`get`](Self::get)). One null
     /// word, and nothing allocated, on every read that stays on the view.
-    cold: std::cell::Cell<Option<ColdValues>>,
-}
-
-/// Values a read took under the lock; boxed so that the view holds one word for them.
-type ColdValues = Box<Vec<(u64, Value)>>;
-
-struct RestoreColdValues<'a> {
-    cell: &'a std::cell::Cell<Option<ColdValues>>,
-    values: Option<ColdValues>,
-}
-
-impl<'a> RestoreColdValues<'a> {
-    fn take(cell: &'a std::cell::Cell<Option<ColdValues>>) -> Self {
-        Self {
-            cell,
-            values: cell.take(),
-        }
-    }
-}
-
-impl Drop for RestoreColdValues<'_> {
-    fn drop(&mut self) {
-        if let Some(values) = self.values.take() {
-            self.cell.set(Some(values));
-        }
-    }
+    cold: ColdCache,
 }
 
 /// What a light read found for a cell.
@@ -959,27 +935,11 @@ impl View<'_> {
         if !std::ptr::eq(Arc::as_ptr(&cell.views), self.views) {
             return None;
         }
-        let existing = {
-            let cache = RestoreColdValues::take(&self.cold);
-            cache
-                .values
-                .as_ref()
-                .and_then(|entries| cold_pin(entries, cell.epoch))
-        };
-        let pointer = match existing {
-            Some(pointer) => pointer,
-            None => {
-                let value = cell.views.value(cell.id, cell.epoch)?;
-                let mut cache = RestoreColdValues::take(&self.cold);
-                retain_cold(
-                    cache.values.get_or_insert_with(Default::default),
-                    cell.epoch,
-                    value,
-                )
-            }
-        };
-        // SAFETY: the restored cache keeps the strong owner throughout this callback.
-        unsafe { (&*pointer.as_ptr()).downcast_ref::<T>() }
+        if let Some(value) = self.cold.get(cell.epoch) {
+            return value;
+        }
+        let value = cell.views.value(cell.id, cell.epoch)?;
+        self.cold.keep(cell.epoch, value)
     }
 
     /// Upgrades the light reader's reference to a cell's value (one reference-count update, and no copy of the weak

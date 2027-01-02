@@ -6,7 +6,9 @@ use self::native::{
     ErasedPtr, Value, WeakValue, clone_strong, data_ptr, downgrade, erased_ptr, project_data,
     upgrade,
 };
-use self::native::{borrow_contents, borrow_shared_contents, release_shared, return_contents};
+use self::native::{
+    ManagedRefCell, borrow_contents, borrow_shared_contents, release_shared, return_contents,
+};
 #[cfg(verus_keep_ghost)]
 use self::native::{
     data_address, exclusive_owner, exclusive_value, pointer_allocation, shared_owner, shared_value,
@@ -18,6 +20,9 @@ use std::cell::{RefCell, RefMut};
 use std::mem::MaybeUninit;
 use std::sync::Arc;
 use vstd::prelude::*;
+
+#[path = "view_cold.rs"]
+pub(super) mod cold;
 
 #[path = "verus/view_native.rs"]
 pub(super) mod native;
@@ -647,7 +652,7 @@ impl<T> Held<T> {
 /// The light callback owns this cache until its references expire.
 #[repr(transparent)]
 pub(super) struct RetainedCache {
-    cell: RefCell<Held<Value>>,
+    cell: ManagedRefCell<Held<Value>>,
 }
 
 impl RetainedCache {
@@ -680,7 +685,24 @@ impl Held<Value> {
     }
 }
 
-pub(super) closed spec fn retained_pointer(
+pub(super) open spec fn retained_projection<T>(
+    entries: Seq<(u64, Value)>, epoch: u64, read: Option<Option<&T>>,
+) -> bool {
+    match read {
+        Some(value) => exists|i: int| {
+            let owner = (#[trigger] entries[i]).1;
+            let allocation = strong_allocation(&owner);
+            &&& 0 <= i < entries.len()
+            &&& entries[i].0 == epoch
+            &&& forall|j: int| 0 <= j < i ==> (#[trigger] entries[j]).0 != epoch
+            &&& value.is_some() <==> stored_type::<T>(allocation)
+            &&& value.is_some() ==> *value.unwrap() == stored_value::<T>(allocation)
+        },
+        None => forall|i: int| 0 <= i < entries.len() ==> (#[trigger] entries[i]).0 != epoch,
+    }
+}
+
+pub(super) open spec fn retained_pointer(
     entries: Seq<(u64, Value)>, epoch: u64, pointer: Option<ErasedPtr>,
 ) -> bool {
     match pointer {
@@ -815,7 +837,7 @@ impl RetainedCache {
     pub(super) fn retain(&self, epoch: u64, value: Value) -> ErasedPtr {
         let mut guard = verus_exec_expr! { borrow_contents(&self.cell, Tracked(contents)) };
         let pointer = guard.get_mut().retain(epoch, value);
-        let _after = return_contents(guard);
+        let _after = return_contents(&self.cell, guard);
         proof_with! { |= _after }
         pointer
     }
@@ -824,8 +846,7 @@ impl RetainedCache {
     #[verus_spec(value =>
         with Tracked(contents): Tracked<&CellContents<Held<Value>>>
         requires self.owns(contents),
-        ensures value.is_some() <==> exists|i: int| 0 <= i < contents.value().entries().len()
-            && (#[trigger] contents.value().entries()[i]).0 == epoch,
+        ensures retained_projection(contents.value().entries(), epoch, value),
     )]
     #[allow(
         clippy::needless_lifetimes,
