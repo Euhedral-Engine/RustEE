@@ -911,7 +911,7 @@ impl View<'_> {
         held: &'view RetainedCache,
         cell: &Cell<T>,
     ) -> Option<&'view T> {
-        match held.read(cell.epoch.id(), || Self::upgrade(state, cell)) {
+        match held.read(cell.epoch.id(), &|| Self::upgrade(state, cell)) {
             CacheRead::Answer(value) => value,
             CacheRead::Cold => self.cold_get(cell),
         }
@@ -924,7 +924,7 @@ impl View<'_> {
         if !std::ptr::eq(Arc::as_ptr(&cell.views), self.views) {
             return None;
         }
-        self.cold.read(cell.epoch.id(), || {
+        self.cold.read(cell.epoch.id(), &|| {
             cell.views.value(cell.id, cell.epoch.id())
         })
     }

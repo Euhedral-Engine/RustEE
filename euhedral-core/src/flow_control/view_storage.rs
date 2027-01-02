@@ -957,7 +957,7 @@ impl RetainedCache {
     pub(super) fn read<T: Send + Sync + 'static>(
         &self,
         epoch: u64,
-        fetch: impl FnOnce() -> CacheFetch,
+        fetch: &impl Fn() -> CacheFetch,
     ) -> CacheRead<'_, T> {
         let cached = {
             proof_with! { Tracked(&contents) }
