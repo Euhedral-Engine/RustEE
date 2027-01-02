@@ -465,7 +465,9 @@ nothing, so the exit status alone proves nothing. The proof actions use the Rust
 wrappers cannot drop the environment variables that tell Verus which crates to check.
 
 The audit resolves ordinary modules from their declarations. A production
-source keeps its native module identity. An exception needs review when
+source with executable definitions keeps its native module identity.
+The audit rejects a proof source that shadows a native module defined by
+another file or an inline declaration. An exception needs review when
 a historical proof build mounts a production source under a different
 module identity, or when proof coverage depends on an unchecked body or
 external specification. Core's [mount manifest](../../euhedral-core/verus-mounts.toml)

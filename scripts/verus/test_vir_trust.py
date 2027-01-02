@@ -725,6 +725,28 @@ class ProductionCore(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "proven source missing from verus-files.toml"):
             vir_trust.read_proven(self.root)
 
+    def test_a_proven_file_cannot_replace_another_native_module_owner(self):
+        source = "src/verified.rs"
+        (self.core / source).write_text("proof fn checked() {}")
+        (self.core / "src/shadow.rs").write_text("fn runtime() {}")
+        lib = self.core / "src/lib.rs"
+        original = lib.read_text()
+        self.list_sources("src/ingest/slot.rs", source)
+        for declaration in ('#[path = "shadow.rs"] mod runtime;', 'mod runtime { fn native() {} }'):
+            with self.subTest(declaration=declaration):
+                lib.write_text(original + "#[cfg(not(verus_keep_ghost))]" + declaration
+                               + '#[cfg(verus_keep_ghost)] #[path = "verified.rs"] mod runtime;')
+                with self.assertRaisesRegex(ValueError, "proof module euhedral_core::runtime replaces native owner"):
+                    vir_trust.read_proven(self.root)
+
+    def test_an_executable_production_proof_requires_a_native_source(self):
+        source = "src/verus/ordinary.rs"
+        (self.core / source).write_text("fn runtime() {}")
+        self.lib.write_text(self.lib.read_text() + "mod ordinary;")
+        self.list_sources("src/ingest/slot.rs", source)
+        with self.assertRaisesRegex(ValueError, "executable proof source has no native module"):
+            vir_trust.read_proven(self.root)
+
     def test_a_native_module_must_keep_its_identity_in_verification(self):
         source = "src/new_runtime.rs"
         (self.core / source).write_text("fn f() {}")
