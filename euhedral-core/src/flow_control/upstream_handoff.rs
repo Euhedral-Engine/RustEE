@@ -363,7 +363,7 @@ pub(super) fn shuffle_dequeued<H>(entries: &mut Vec<Dequeued<H>>, seed: u64) -> 
         assert(before.to_multiset().count(selected) > 0);
         assert forall|item: Dequeued<H>|
             final(entries)@.to_multiset().insert(selected).count(item)
-                == before.to_multiset().count(item) by {
+                == #[trigger] before.to_multiset().count(item) by {
             assert(swapped.to_multiset().count(item)
                 == final(entries)@.to_multiset().insert(before.last()).count(item));
             assert(swapped.to_multiset().count(item)

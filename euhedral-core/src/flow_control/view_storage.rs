@@ -1282,7 +1282,7 @@ impl RetainedCache {
 #[inline]
 #[verus_spec(
     requires forall|cache: &RetainedCache, contents: Tracked<CellContents<Held<Value>>>|
-        cache.owns(&contents@) && contents@.value().entries().len() == 0
+        #[trigger] cache.owns(&contents@) && contents@.value().entries().len() == 0
             ==> run.requires((cache, contents)),
 )]
 pub(super) fn with_retained_cache<R>(
@@ -1306,7 +1306,7 @@ pub(super) fn with_retained_cache<R>(
             ==> guarded.requires((snapshot,)),
     ensures exists|snapshot: &[SnapshotEntry<EntryValue>]| {
         &&& snapshot@ == shared_value(&held)@
-        &&& snapshot_valid(snapshot@, domain, true)
+        &&& #[trigger] snapshot_valid(snapshot@, domain, true)
         &&& guarded.ensures((snapshot,), result)
     },
 )]
