@@ -23,7 +23,7 @@ use vstd::prelude::*;
 
 #[path = "view_epoch.rs"]
 pub(super) mod epoch;
-use super::identity::IdentityAllocator;
+use super::identity::{AllocationReceipt, IdentityAllocator};
 use epoch::{CellEpoch, EpochFact, EpochLabel};
 use vstd::resource::Loc;
 
@@ -57,11 +57,12 @@ impl<T> Slots<T> {
     pub(super) closed spec fn domain(&self) -> Option<Loc> { self.domain@ }
 
     pub(super) closed spec fn has_stamps(&self) -> bool {
-        forall|i: int| 0 <= i < self.epoch_list().len()
+        &&& forall|number: u64| #[trigger] self.stamps().contains_key(number)
+            ==> self.stamps()[number]@ == number
+                && self.domain() == Some(self.stamps()[number].id())
+        &&& forall|i: int| 0 <= i < self.epoch_list().len()
             && (#[trigger] self.epoch_list()[i]) > 0
             ==> self.stamps().contains_key(self.epoch_list()[i])
-                && self.stamps()[self.epoch_list()[i]]@ == self.epoch_list()[i]
-                && self.domain() == Some(self.stamps()[self.epoch_list()[i]].id())
     }
 
     proof fn stamp_at(&self, id: usize)
@@ -255,23 +256,52 @@ impl Slots<Value> {
     }
 
 
-    pub(super) fn allocate_typed<T>(&mut self, epoch: &CellEpoch<T>) -> (id: usize)
-        requires old(self).valid(), old(self).has_stamps(), old(self).values_typed(), epoch.number() > 0,
-            !old(self).stamps().contains_key(epoch.number()),
-            old(self).domain() == Some(epoch.publication().id()),
+    pub(super) fn allocate_typed<T>(
+        &mut self,
+        number: u64,
+        Tracked(receipt): Tracked<Option<AllocationReceipt<EpochLabel>>>,
+    ) -> (issued: (usize, CellEpoch<T>))
+        requires old(self).valid(), old(self).has_stamps(), old(self).values_typed(),
+            receipt.is_some(), receipt.unwrap()@ == number, number > 0,
+            old(self).domain() == Some(receipt.unwrap().id()),
         ensures
             final(self).valid(), final(self).has_stamps(), final(self).values_typed(),
-            final(self).has_epoch(id, epoch.number()),
+            issued.1.number() == number,
+            final(self).has_epoch(issued.0, number),
             final(self).domain() == old(self).domain(),
-            final(self).stamps()[epoch.number()].label() == (|allocation: nat| stored_type::<T>(allocation)),
+            !old(self).stamps().contains_key(number),
+            final(self).stamps() == old(self).stamps().insert(number, final(self).stamps()[number]),
+            final(self).stamps()[number]@ == number,
+            final(self).stamps()[number].id() == issued.1.publication().id(),
+            final(self).stamps()[number].label() == (|allocation: nat| stored_type::<T>(allocation)),
+            final(self).value_list()[issued.0 as int].is_none(),
+            if old(self).free_list().len() == 0 {
+                &&& issued.0 as int == old(self).epoch_list().len()
+                &&& final(self).free_list() == old(self).free_list()
+                &&& final(self).epoch_list() == old(self).epoch_list().push(number)
+                &&& final(self).value_list() == old(self).value_list().push(None)
+            } else {
+                &&& issued.0 == old(self).free_list().last()
+                &&& old(self).epoch_list()[issued.0 as int] == 0
+                &&& final(self).free_list() == old(self).free_list().drop_last()
+                &&& final(self).epoch_list() == old(self).epoch_list().update(issued.0 as int, number)
+                &&& final(self).value_list() == old(self).value_list()
+            },
     {
-        let number = epoch.id();
+        let tracked mut receipt = receipt.tracked_unwrap();
+        proof {
+            if self.stamps().contains_key(number) {
+                let tracked previous = self.stamps.borrow().tracked_borrow(number);
+                receipt.distinct_from_publication(previous);
+            }
+        }
+        let epoch = CellEpoch::bind(number, Tracked(receipt));
         let id = self.allocate(number);
         proof {
             let tracked fact = epoch.duplicate();
             self.stamps.borrow_mut().tracked_insert(number, fact);
         }
-        id
+        (id, epoch)
     }
 
     #[inline]
@@ -307,19 +337,23 @@ impl Slots<Value> {
         requires old(self).valid(), old(self).values_typed(), old(self).has_stamps(),
             id < old(self).epoch_list().len(), old(self).epoch_list()[id as int] > 0,
         ensures final(self).valid(), final(self).values_typed(), final(self).has_stamps(),
-            final(self).epoch_list()[id as int] == 0,
+            final(self).domain() == old(self).domain(),
+            final(self).stamps() == old(self).stamps(),
+            final(self).epoch_list() == old(self).epoch_list().update(id as int, 0),
+            final(self).value_list() == old(self).value_list().update(id as int, None),
+            final(self).free_list() == old(self).free_list().push(id),
             owner == old(self).value_list()[id as int],
     {
         self.retire(id)
     }
 
-    /// Installs the typed owner and returns a strong owner for mailbox publication.
+    /// Installs the typed owner and returns the displaced owner.
     pub(super) fn set_typed<T: Send + Sync + 'static>(
         &mut self,
         id: usize,
         _epoch: &CellEpoch<T>,
         value: Option<Arc<T>>,
-    ) -> (owners: (Option<Value>, Option<Value>))
+    ) -> (previous: Option<Value>)
         requires
             old(self).valid(),
             old(self).has_epoch(id, _epoch.number()),
@@ -335,15 +369,10 @@ impl Slots<Value> {
             final(self).domain() == old(self).domain(),
             final(self).epoch_list() == old(self).epoch_list(),
             final(self).free_list() == old(self).free_list(),
-            owners.0 == old(self).value_list()[id as int],
-            owners.1.is_some() ==> final(self).stamps()[_epoch.number()].label()(
-                strong_allocation(&owners.1.unwrap())
-            ),
-            owners.1.is_some() == value.is_some(),
+            previous == old(self).value_list()[id as int],
             final(self).value_list()[id as int].is_some() == value.is_some(),
             value.is_some() ==> {
-                let allocation = strong_allocation(&owners.1.unwrap());
-                &&& final(self).allocation(id) == allocation
+                let allocation = final(self).allocation(id);
                 &&& stored_type::<T>(allocation)
                 &&& stored_value::<T>(allocation) == *value.unwrap()
             },
@@ -356,15 +385,7 @@ impl Slots<Value> {
             let tracked fact = self.stamps.borrow().tracked_borrow(_epoch.number());
             _epoch.matches_publication(fact);
         }
-        let (stored, published) = match value {
-            Some(value) => {
-                let stored = Value::erase(value);
-                let published = clone_strong(&stored);
-                (Some(stored), Some(published))
-            }
-            None => (None, None),
-        };
-        (self.replace(id, stored), published)
+        self.replace(id, value.map(Value::erase))
     }
 
     pub(super) fn project<T: Send + Sync + 'static>(&self, id: usize, epoch: u64)

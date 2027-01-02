@@ -124,7 +124,7 @@ impl Store {
         cell: &Cell<T>,
         value: Option<Arc<T>>,
     ) -> Option<Value> {
-        let (replaced, _published) = self.slots.set_typed(cell.id, &cell.epoch, value);
+        let replaced = self.slots.set_typed(cell.id, &cell.epoch, value);
         self.publish(cell.id);
         replaced
     }
@@ -170,10 +170,11 @@ impl Views {
     /// An id for a new cell, and its globally unique nonzero epoch: a dropped cell's id or a new
     /// slot.
     fn allocate<T>(&self) -> (usize, CellEpoch<T>) {
-        let epoch = CellEpoch::claim(&NEXT_CELL_EPOCH).expect("flow control identities exhausted");
+        let (number, receipt) = NEXT_CELL_EPOCH.try_allocate_with_receipt();
+        let number = number.expect("flow control identities exhausted");
         let _cold = HotScope::leave();
         let mut store = self.store.lock();
-        let id = store.slots.allocate_typed(&epoch);
+        let (id, epoch) = store.slots.allocate_typed(number, receipt);
         store.publish(id);
         (id, epoch)
     }
