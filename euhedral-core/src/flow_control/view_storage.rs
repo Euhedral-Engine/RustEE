@@ -3,8 +3,8 @@
 
 use self::native::CellContents;
 use self::native::{
-    ErasedPtr, Value, WeakValue, clone_strong, data_ptr, downgrade, erased_ptr, project_data,
-    upgrade,
+    ErasedPtr, Value, WeakValue, clone_strong, data_ptr, downgrade, duplicate_weak, erased_ptr,
+    project_data, upgrade,
 };
 use self::native::{
     ManagedRefCell, borrow_contents, borrow_shared_contents, release_shared, return_contents,
@@ -23,7 +23,9 @@ use vstd::prelude::*;
 
 #[path = "view_epoch.rs"]
 pub(super) mod epoch;
-use epoch::CellEpoch;
+use super::identity::IdentityAllocator;
+use epoch::{CellEpoch, EpochFact, EpochLabel};
+use vstd::resource::Loc;
 
 #[path = "view_cold.rs"]
 pub(super) mod cold;
@@ -39,12 +41,35 @@ pub(super) struct Slots<T> {
     values: Vec<Option<T>>,
     epochs: Vec<u64>,
     free: Vec<usize>,
+    #[allow(dead_code, reason = "erased persistent slot type facts")]
+    stamps: Tracked<Map<u64, EpochFact>>,
+    #[allow(dead_code, reason = "erased epoch allocator domain")]
+    domain: Ghost<Option<Loc>>,
 }
 
 impl<T> Slots<T> {
     pub(super) closed spec fn epoch_list(&self) -> Seq<u64> { self.epochs@ }
 
     pub(super) closed spec fn value_list(&self) -> Seq<Option<T>> { self.values@ }
+
+    pub(super) closed spec fn stamps(&self) -> Map<u64, EpochFact> { self.stamps@ }
+
+    pub(super) closed spec fn domain(&self) -> Option<Loc> { self.domain@ }
+
+    pub(super) closed spec fn has_stamps(&self) -> bool {
+        forall|i: int| 0 <= i < self.epoch_list().len()
+            && (#[trigger] self.epoch_list()[i]) > 0
+            ==> self.stamps().contains_key(self.epoch_list()[i])
+                && self.stamps()[self.epoch_list()[i]]@ == self.epoch_list()[i]
+                && self.domain() == Some(self.stamps()[self.epoch_list()[i]].id())
+    }
+
+    proof fn stamp_at(&self, id: usize)
+        requires self.has_stamps(), id < self.epoch_list().len(), self.epoch_list()[id as int] > 0,
+        ensures
+            self.stamps().contains_key(self.epoch_list()[id as int]),
+            self.stamps()[self.epoch_list()[id as int]]@ == self.epoch_list()[id as int],
+    {}
 
     pub(super) closed spec fn free_list(&self) -> Seq<usize> { self.free@ }
 
@@ -66,15 +91,25 @@ impl<T> Slots<T> {
     }
 
     pub(super) const fn new() -> (slots: Self)
-        ensures slots.valid(),
+        ensures slots.valid(), slots.has_stamps(), slots.stamps() == Map::<u64, EpochFact>::empty(),
+            slots.epoch_list().len() == 0, slots.value_list().len() == 0,
+            slots.epoch_list().len() == 0,
     {
-        Self { values: Vec::new(), epochs: Vec::new(), free: Vec::new() }
+        Self {
+            values: Vec::new(),
+            epochs: Vec::new(),
+            free: Vec::new(),
+            stamps: Tracked(Map::tracked_empty()),
+            domain: Ghost(None),
+        }
     }
 
     pub(super) fn allocate(&mut self, epoch: u64) -> (id: usize)
         requires old(self).valid(), epoch > 0,
         ensures
             final(self).valid(),
+            final(self).stamps() == old(self).stamps(),
+            final(self).domain() == old(self).domain(),
             final(self).has_epoch(id, epoch),
             final(self).value_list()[id as int].is_none(),
             if old(self).free_list().len() == 0 {
@@ -154,6 +189,8 @@ impl<T> Slots<T> {
         requires old(self).valid(), id < old(self).epoch_list().len(), old(self).epoch_list()[id as int] > 0,
         ensures
             final(self).valid(),
+            final(self).stamps() == old(self).stamps(),
+            final(self).domain() == old(self).domain(),
             final(self).epoch_list() == old(self).epoch_list(),
             final(self).free_list() == old(self).free_list(),
             final(self).value_list() == old(self).value_list().update(id as int, value),
@@ -168,6 +205,8 @@ impl<T> Slots<T> {
         requires old(self).valid(), id < old(self).epoch_list().len(), old(self).epoch_list()[id as int] > 0,
         ensures
             final(self).valid(),
+            final(self).stamps() == old(self).stamps(),
+            final(self).domain() == old(self).domain(),
             value == old(self).value_list()[id as int],
             final(self).epoch_list() == old(self).epoch_list().update(id as int, 0),
             final(self).value_list() == old(self).value_list().update(id as int, None),
@@ -199,6 +238,61 @@ impl<T> Slots<T> {
 
 
 impl Slots<Value> {
+    pub(super) closed spec fn values_typed(&self) -> bool {
+        forall|i: int| 0 <= i < self.value_list().len()
+            && (#[trigger] self.value_list()[i]).is_some()
+            ==> self.epoch_list()[i] > 0
+                && self.stamps()[self.epoch_list()[i]].label()(strong_allocation(&self.value_list()[i].unwrap()))
+    }
+
+    pub(super) fn new_values(_allocator: &IdentityAllocator<EpochLabel>) -> (slots: Self)
+        ensures slots.valid(), slots.has_stamps(), slots.values_typed(),
+            slots.domain() == Some(_allocator.receipt_domain()),
+    {
+        let mut slots = Self::new();
+        slots.domain = Ghost(Some(_allocator.receipt_domain()));
+        slots
+    }
+
+
+    pub(super) fn allocate_typed<T>(&mut self, epoch: &CellEpoch<T>) -> (id: usize)
+        requires old(self).valid(), old(self).has_stamps(), old(self).values_typed(), epoch.number() > 0,
+            !old(self).stamps().contains_key(epoch.number()),
+            old(self).domain() == Some(epoch.publication().id()),
+        ensures
+            final(self).valid(), final(self).has_stamps(), final(self).values_typed(),
+            final(self).has_epoch(id, epoch.number()),
+            final(self).domain() == old(self).domain(),
+            final(self).stamps()[epoch.number()].label() == (|allocation: nat| stored_type::<T>(allocation)),
+    {
+        let number = epoch.id();
+        let id = self.allocate(number);
+        proof {
+            let tracked fact = epoch.duplicate();
+            self.stamps.borrow_mut().tracked_insert(number, fact);
+        }
+        id
+    }
+
+    #[inline]
+    pub(super) fn epoch_fact(&self, id: usize) -> (stamp: (u64, Tracked<Option<EpochFact>>))
+        requires self.valid(), self.has_stamps(), id < self.epoch_list().len(),
+        ensures stamp.0 == self.epoch_list()[id as int],
+            stamp.1@.is_some() <==> stamp.0 != 0,
+            stamp.1@.is_some() ==> stamp.1@.unwrap()@ == stamp.0,
+            stamp.1@.is_some() ==> stamp.1@.unwrap().label() == self.stamps()[stamp.0].label(),
+            stamp.1@.is_some() ==> stamp.1@.unwrap().id() == self.stamps()[stamp.0].id(),
+    {
+        let epoch = self.epochs[id];
+        let tracked mut fact = None;
+        proof {
+            if epoch != 0 {
+                fact = Some(self.stamps.borrow().tracked_borrow(epoch).duplicate());
+            }
+        }
+        (epoch, Tracked(fact))
+    }
+
     pub(super) closed spec fn typed_at<T>(&self, id: usize, epoch: u64) -> bool {
         &&& self.has_epoch(id, epoch)
         &&& self.value_list()[id as int].is_some()
@@ -207,6 +301,16 @@ impl Slots<Value> {
 
     pub(super) closed spec fn allocation(&self, id: usize) -> nat {
         strong_allocation(&self.value_list()[id as int].unwrap())
+    }
+
+    pub(super) fn retire_typed(&mut self, id: usize) -> (owner: Option<Value>)
+        requires old(self).valid(), old(self).values_typed(), old(self).has_stamps(),
+            id < old(self).epoch_list().len(), old(self).epoch_list()[id as int] > 0,
+        ensures final(self).valid(), final(self).values_typed(), final(self).has_stamps(),
+            final(self).epoch_list()[id as int] == 0,
+            owner == old(self).value_list()[id as int],
+    {
+        self.retire(id)
     }
 
     /// Installs the typed owner and returns a strong owner for mailbox publication.
@@ -219,12 +323,22 @@ impl Slots<Value> {
         requires
             old(self).valid(),
             old(self).has_epoch(id, _epoch.number()),
+            old(self).has_stamps(),
+            old(self).values_typed(),
+            old(self).stamps()[_epoch.number()].id() == _epoch.publication().id(),
         ensures
             final(self).valid(),
             final(self).has_epoch(id, _epoch.number()),
+            final(self).has_stamps(),
+            final(self).values_typed(),
+            final(self).stamps() == old(self).stamps(),
+            final(self).domain() == old(self).domain(),
             final(self).epoch_list() == old(self).epoch_list(),
             final(self).free_list() == old(self).free_list(),
             owners.0 == old(self).value_list()[id as int],
+            owners.1.is_some() ==> final(self).stamps()[_epoch.number()].label()(
+                strong_allocation(&owners.1.unwrap())
+            ),
             owners.1.is_some() == value.is_some(),
             final(self).value_list()[id as int].is_some() == value.is_some(),
             value.is_some() ==> {
@@ -236,6 +350,12 @@ impl Slots<Value> {
             forall|other: int| 0 <= other < old(self).value_list().len() && other != id
                 ==> (#[trigger] final(self).value_list()[other]) == old(self).value_list()[other],
     {
+        proof {
+            self.stamp_at(id);
+            assert(self.epoch_list()[id as int] == _epoch.number());
+            let tracked fact = self.stamps.borrow().tracked_borrow(_epoch.number());
+            _epoch.matches_publication(fact);
+        }
         let (stored, published) = match value {
             Some(value) => {
                 let stored = Value::erase(value);
@@ -274,9 +394,65 @@ pub(super) enum SnapshotSlot {
     Light(WeakValue),
 }
 
+pub(super) struct PublishedSlot {
+    epoch: u64,
+    slot: SnapshotSlot,
+    #[allow(dead_code, reason = "erased published type fact")]
+    fact: Tracked<Option<EpochFact>>,
+}
+
+impl PublishedSlot {
+    pub(super) closed spec fn number(&self) -> u64 { self.epoch }
+
+    pub(super) closed spec fn owner(&self) -> SnapshotSlot { self.slot }
+
+    pub(super) closed spec fn publication(&self) -> Option<EpochFact> { self.fact@ }
+
+    pub(super) closed spec fn well_typed(&self) -> bool {
+        &&& self.fact@.is_some() <==> self.epoch > 0
+        &&& self.fact@.is_some() ==> self.fact@.unwrap()@ == self.epoch
+        &&& match &self.slot {
+            SnapshotSlot::Empty => true,
+            SnapshotSlot::Full(owner) => self.fact@.is_some()
+                && self.fact@.unwrap().label()(strong_allocation(owner)),
+            SnapshotSlot::Light(owner) => self.fact@.is_some()
+                && self.fact@.unwrap().label()(weak_allocation(owner)),
+        }
+    }
+}
+
+impl Slots<Value> {
+    pub(super) fn publish(&self, id: usize, light: bool) -> (published: PublishedSlot)
+        requires
+            self.valid(), self.has_stamps(), self.values_typed(), id < self.epoch_list().len(),
+        ensures
+            published.well_typed(),
+            published.number() == self.epoch_list()[id as int],
+            published.publication().is_some() ==> {
+                &&& published.publication().unwrap().id() == self.stamps()[published.number()].id()
+                &&& published.publication().unwrap().label() == self.stamps()[published.number()].label()
+            },
+            !light ==> !(published.owner() is Light),
+            light ==> !(published.owner() is Full),
+            match self.value_list()[id as int] {
+                None => published.owner() is Empty,
+                Some(owner) if light => published.owner() is Light
+                    && weak_allocation(&published.owner()->Light_0) == strong_allocation(&owner),
+                Some(owner) => published.owner() is Full
+                    && strong_allocation(&published.owner()->Full_0) == strong_allocation(&owner),
+            },
+    {
+        let (epoch, fact) = self.epoch_fact(id);
+        let slot = SnapshotSlot::for_reader(self.values[id].as_ref(), light);
+        PublishedSlot { epoch, slot, fact }
+    }
+}
+
 pub(super) struct EntryValue {
     raw_ptr: *const (),
     pub(super) slot: SnapshotSlot,
+    #[allow(dead_code, reason = "erased snapshot type fact")]
+    fact: Tracked<Option<EpochFact>>,
 }
 
 impl EntryValue {
@@ -292,18 +468,34 @@ impl EntryValue {
     pub(super) const fn empty() -> (entry: Self)
         ensures entry.valid(), entry.owned_slot() is Empty,
     {
-        Self { raw_ptr: core::ptr::null(), slot: SnapshotSlot::Empty }
+        Self { raw_ptr: core::ptr::null(), slot: SnapshotSlot::Empty, fact: Tracked(None) }
     }
 
     #[inline]
-    pub(super) fn new(slot: SnapshotSlot) -> (entry: Self)
-        ensures entry.valid(), entry.owned_slot() == slot,
+    fn new(published: PublishedSlot) -> (entry: Self)
+        requires published.well_typed(),
+        ensures
+            entry.valid(), entry.owned_slot() == published.owner(),
+            entry.publication() == published.publication(),
+            entry.typed_owner(),
     {
-        let raw_ptr = match &slot {
+        let raw_ptr = match &published.slot {
             SnapshotSlot::Full(owner) => data_ptr(owner),
             _ => core::ptr::null(),
         };
-        Self { raw_ptr, slot }
+        Self { raw_ptr, slot: published.slot, fact: published.fact }
+    }
+
+    pub(super) closed spec fn publication(&self) -> Option<EpochFact> { self.fact@ }
+
+    pub(super) closed spec fn typed_owner(&self) -> bool {
+        match &self.slot {
+            SnapshotSlot::Full(owner) => self.fact@.is_some()
+                && self.fact@.unwrap().label()(strong_allocation(owner)),
+            SnapshotSlot::Light(owner) => self.fact@.is_some()
+                && self.fact@.unwrap().label()(weak_allocation(owner)),
+            SnapshotSlot::Empty => true,
+        }
     }
 
     /// Projects an entry whose matching epoch has established the payload type.
@@ -330,24 +522,27 @@ pub(super) enum FullRead<'a, T> {
 }
 
 pub(super) closed spec fn typed_entry<T>(
-    entries: &[SnapshotEntry<EntryValue>], id: usize, epoch: u64,
+    entries: &[SnapshotEntry<EntryValue>], id: usize, cell: &CellEpoch<T>,
 ) -> bool {
-    id < entries@.len() && entries@[id as int].epoch == epoch ==> {
+    id < entries@.len() && entries@[id as int].epoch == cell.number() ==> {
         let entry = entries@[id as int].value;
         &&& entry.valid()
+        &&& entry.typed_owner()
         &&& !(entry.owned_slot() is Light)
-        &&& entry.owned_slot() is Full
-            ==> stored_type::<T>(strong_allocation(&entry.owned_slot()->Full_0))
+        &&& entry.publication().is_some() ==> {
+            &&& entry.publication().unwrap()@ == cell.number()
+            &&& entry.publication().unwrap().id() == cell.publication().id()
+        }
     }
 }
 
 #[inline]
-pub(super) unsafe fn read_full<T: Send + Sync + 'static>(
-    entries: &[SnapshotEntry<EntryValue>], id: usize, epoch: u64,
-) -> (read: FullRead<'_, T>)
-    requires typed_entry::<T>(entries, id, epoch),
+pub(super) unsafe fn read_full<'entries, T: Send + Sync + 'static>(
+    entries: &'entries [SnapshotEntry<EntryValue>], id: usize, cell: &CellEpoch<T>,
+) -> (read: FullRead<'entries, T>)
+    requires typed_entry(entries, id, cell),
     ensures
-        read is Missing <==> !(id < entries@.len() && entries@[id as int].epoch == epoch),
+        read is Missing <==> !(id < entries@.len() && entries@[id as int].epoch == cell.number()),
         read is Present ==> {
             let slot = entries@[id as int].value.owned_slot();
             &&& read->Present_0.is_some() <==> slot is Full
@@ -355,9 +550,17 @@ pub(super) unsafe fn read_full<T: Send + Sync + 'static>(
                 ==> *read->Present_0.unwrap() == stored_value::<T>(strong_allocation(&slot->Full_0))
         },
 {
-    match snapshot_value(entries, id, epoch) {
-        // SAFETY: the epoch identifies the type of the owner installed in the borrowed entry.
-        Some(entry) => FullRead::Present(unsafe { entry.project_full() }),
+    match snapshot_value(entries, id, cell.id()) {
+        Some(entry) => {
+            proof {
+                if entry.publication().is_some() {
+                    let tracked stamp = entry.fact.borrow().tracked_borrow();
+                    cell.matches_publication(stamp);
+                }
+            }
+            // SAFETY: the live cell's type agrees with the persistent type of this entry.
+            FullRead::Present(unsafe { entry.project_full() })
+        }
         None => FullRead::Missing,
     }
 }
@@ -375,7 +578,7 @@ pub(super) closed spec fn published_full(
 }
 
 pub(super) fn promote_snapshot(guard: &mut RefMut<'_, Vec<SnapshotEntry<EntryValue>>>, slots: &Slots<Value>)
-    requires slots.valid(), exclusive_value(old(guard))@.len() >= slots.epoch_list().len(),
+    requires slots.valid(), slots.has_stamps(), slots.values_typed(), exclusive_value(old(guard))@.len() >= slots.epoch_list().len(),
     ensures
         exclusive_owner(final(guard)) == exclusive_owner(old(guard)),
         exclusive_value(final(guard))@.len() == exclusive_value(old(guard))@.len(),
@@ -387,25 +590,23 @@ pub(super) fn promote_snapshot(guard: &mut RefMut<'_, Vec<SnapshotEntry<EntryVal
     let entries = &mut **guard;
     let ghost before = entries@;
     let epochs = slots.epochs();
-    let values = slots.values();
+    let _values = slots.values();
     let mut i = 0;
     while i < epochs.len()
         invariant
             i <= epochs.len(),
+            slots.valid(), slots.has_stamps(), slots.values_typed(),
             epochs@ == slots.epoch_list(),
-            values@ == slots.value_list(),
-            epochs.len() == values.len(),
+            _values@ == slots.value_list(),
+            epochs.len() == _values.len(),
             epochs.len() <= entries@.len(),
             entries@.len() == before.len(),
-            forall|j: int| 0 <= j < i ==> published_full(#[trigger] entries@[j], values@[j], epochs@[j]),
+            forall|j: int| 0 <= j < i ==> published_full(#[trigger] entries@[j], _values@[j], epochs@[j]),
             forall|j: int| i <= j < entries@.len() ==> (#[trigger] entries@[j]) == before[j],
         decreases epochs.len() - i,
     {
-        let entry = SnapshotEntry {
-            epoch: epochs[i],
-            value: EntryValue::new(SnapshotSlot::for_reader(values[i].as_ref(), false)),
-        };
-        proof { assert(published_full(entry, values@[i as int], epochs@[i as int])); }
+        let entry = SnapshotEntry::from_published(slots.publish(i, false));
+        proof { assert(published_full(entry, _values@[i as int], epochs@[i as int])); }
         entries.set(i, entry);
         i += 1;
     }
@@ -488,10 +689,17 @@ pub(super) fn with_snapshot<T, R>(
 
 impl SnapshotEntry<EntryValue> {
     #[inline]
-    pub(super) fn from_slot(epoch: u64, slot: SnapshotSlot) -> (entry: Self)
-        ensures entry.epoch == epoch, entry.value.owned_slot() == slot, entry.value.valid(),
+    pub(super) fn from_published(published: PublishedSlot) -> (entry: Self)
+        requires published.well_typed(),
+        ensures
+            entry.epoch == published.number(),
+            entry.value.owned_slot() == published.owner(),
+            entry.value.publication() == published.publication(),
+            entry.value.valid(), entry.value.typed_owner(),
+            entry.value.publication().is_some() ==> entry.value.publication().unwrap()@ == entry.epoch,
     {
-        Self { epoch, value: EntryValue::new(slot) }
+        let epoch = published.epoch;
+        Self { epoch, value: EntryValue::new(published) }
     }
 }
 
@@ -789,26 +997,29 @@ impl<T> Drop for Held<T> {
     }
 }
 
-#[cfg(not(verus_keep_ghost))]
+verus! {
+
 impl Clone for SnapshotSlot {
     fn clone(&self) -> Self {
         match self {
             Self::Empty => Self::Empty,
-            Self::Full(owner) => Self::Full(owner.clone()),
-            Self::Light(weak) => Self::Light(weak.clone()),
+            Self::Full(owner) => Self::Full(clone_strong(owner)),
+            Self::Light(weak) => Self::Light(duplicate_weak(weak)),
         }
     }
 }
 
-#[cfg(not(verus_keep_ghost))]
 impl Clone for EntryValue {
     fn clone(&self) -> Self {
-        Self {
-            raw_ptr: self.raw_ptr,
-            slot: self.slot.clone(),
-        }
+        let tracked fact = match self.fact.borrow() {
+            Some(fact) => Some(fact.duplicate()),
+            None => None,
+        };
+        Self { raw_ptr: self.raw_ptr, slot: self.slot.clone(), fact: Tracked(fact) }
     }
 }
+
+} // verus!
 
 #[verus_verify]
 impl RetainedCache {
@@ -957,7 +1168,7 @@ impl RetainedCache {
     pub(super) fn read<T: Send + Sync + 'static>(
         &self,
         epoch: u64,
-        fetch: impl FnOnce() -> CacheFetch,
+        fetch: &impl Fn() -> CacheFetch,
     ) -> CacheRead<'_, T> {
         let cached = {
             proof_with! { Tracked(&contents) }

@@ -30,8 +30,8 @@ use super::view_storage::cold::ColdCache;
 use super::view_storage::epoch::{CellEpoch, EpochLabel};
 use super::view_storage::native::{Value, same_weak_allocation, try_exclusive};
 use super::view_storage::{
-    CacheFetch, CacheRead, EntryValue, FullRead, RetainedCache, SlotRead, Slots, SnapshotEntry,
-    SnapshotSlot, install_snapshot, promote_snapshot, read_full, snapshot_value,
+    CacheFetch, CacheRead, EntryValue, FullRead, PublishedSlot, RetainedCache, SlotRead, Slots,
+    SnapshotEntry, SnapshotSlot, install_snapshot, promote_snapshot, read_full, snapshot_value,
     with_retained_cache, with_snapshot,
 };
 use euhedral_data_structures::queues::{Consumer, MpscQueue, Multi, Producer, Single};
@@ -72,8 +72,7 @@ type Slot = SnapshotSlot;
 /// One value sent to a reader.
 struct Update {
     cell: usize,
-    epoch: u64,
-    slot: Slot,
+    published: PublishedSlot,
 }
 
 /// What a view holds for one cell id: the value, a direct data pointer for `Slot::Full` reads,
@@ -113,17 +112,9 @@ struct Store {
 }
 
 impl Store {
-    /// What a reader of the given kind holds for `value`.
-    fn slot(value: &Option<Value>, light: bool) -> Slot {
-        Slot::for_reader(value.as_ref(), light)
-    }
-
     fn slots(&self, light: bool) -> Vec<Entry> {
-        self.slots
-            .values()
-            .iter()
-            .zip(self.slots.epochs())
-            .map(|(value, &epoch)| Entry::from_slot(epoch, Self::slot(value, light)))
+        (0..self.slots.epochs().len())
+            .map(|id| Entry::from_published(self.slots.publish(id, light)))
             .collect()
     }
 
@@ -133,13 +124,12 @@ impl Store {
         cell: &Cell<T>,
         value: Option<Arc<T>>,
     ) -> Option<Value> {
-        let (replaced, published) = self.slots.set_typed(cell.id, &cell.epoch, value);
-        self.publish(cell.id, &published);
+        let (replaced, _published) = self.slots.set_typed(cell.id, &cell.epoch, value);
+        self.publish(cell.id);
         replaced
     }
 
-    fn publish(&mut self, cell: usize, value: &Option<Value>) {
-        let epoch = self.slots.epochs()[cell];
+    fn publish(&mut self, cell: usize) {
         let mut evicted = false;
         for reader in &self.readers {
             if reader.kind.is_evictable() && reader.mailbox.size_long() > LIGHT_BACKLOG {
@@ -150,8 +140,7 @@ impl Store {
             }
             let _ = reader.mailbox.offer(Update {
                 cell,
-                epoch,
-                slot: Self::slot(value, reader.kind.is_light()),
+                published: self.slots.publish(cell, reader.kind.is_light()),
             });
             reader.state.dirty.store(true, Ordering::Release);
         }
@@ -172,7 +161,7 @@ impl Views {
         Self {
             store: LifecycleMutex::new(Store {
                 next_reader: 1,
-                slots: Slots::new(),
+                slots: Slots::new_values(&NEXT_CELL_EPOCH),
                 readers: Vec::new(),
             }),
         }
@@ -184,8 +173,8 @@ impl Views {
         let epoch = CellEpoch::claim(&NEXT_CELL_EPOCH).expect("flow control identities exhausted");
         let _cold = HotScope::leave();
         let mut store = self.store.lock();
-        let id = store.slots.allocate(epoch.id());
-        store.publish(id, &None);
+        let id = store.slots.allocate_typed(&epoch);
+        store.publish(id);
         (id, epoch)
     }
 
@@ -201,8 +190,8 @@ impl Views {
         let _cold = HotScope::leave();
         let replaced = {
             let mut store = self.store.lock();
-            let replaced = store.slots.retire(id);
-            store.publish(id, &None);
+            let replaced = store.slots.retire_typed(id);
+            store.publish(id);
             replaced
         };
         // Outside the lock: dropping the last holder of a generation may take lifecycle locks of its own.
@@ -404,7 +393,7 @@ impl ViewState {
                 if values.len() <= update.cell {
                     values.resize(update.cell + 1, Entry::EMPTY);
                 }
-                let entry = Entry::from_slot(update.epoch, update.slot);
+                let entry = Entry::from_published(update.published);
                 replaced.push(install_snapshot(&mut values, update.cell, entry).value.slot);
             }
             if self.evicted.load(Ordering::Acquire) {
@@ -894,7 +883,7 @@ impl View<'_> {
         match &self.source {
             Source::Full(entries) => {
                 // SAFETY: the matching epoch identifies the Cell<T> that installed the value.
-                match unsafe { read_full(entries, cell.id, cell.epoch.id()) } {
+                match unsafe { read_full(entries, cell.id, &cell.epoch) } {
                     FullRead::Present(value) => value,
                     FullRead::Missing => self.cold_get(cell),
                 }
@@ -911,7 +900,7 @@ impl View<'_> {
         held: &'view RetainedCache,
         cell: &Cell<T>,
     ) -> Option<&'view T> {
-        match held.read(cell.epoch.id(), || Self::upgrade(state, cell)) {
+        match held.read(cell.epoch.id(), &|| Self::upgrade(state, cell)) {
             CacheRead::Answer(value) => value,
             CacheRead::Cold => self.cold_get(cell),
         }
@@ -924,7 +913,7 @@ impl View<'_> {
         if !std::ptr::eq(Arc::as_ptr(&cell.views), self.views) {
             return None;
         }
-        self.cold.read(cell.epoch.id(), || {
+        self.cold.read(cell.epoch.id(), &|| {
             cell.views.value(cell.id, cell.epoch.id())
         })
     }
