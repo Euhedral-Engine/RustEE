@@ -138,6 +138,45 @@ impl ColdCache {
         proof_with! { |= _after }
         projected
     }
+
+    #[inline]
+    #[verus_spec(output =>
+        with Tracked(contents): Tracked<MoveContents<ColdValues>>
+            -> after: Tracked<MoveContents<ColdValues>>
+        requires self.owns(&contents), fetch.requires(()),
+        ensures
+            self.owns(&after@),
+            Self::entries(&after@).take(Self::entries(&contents).len() as int)
+                =~= Self::entries(&contents),
+    )]
+    pub(in crate::flow_control) fn read<T: Send + Sync + 'static>(
+        &self,
+        epoch: u64,
+        fetch: impl FnOnce() -> Option<Value>,
+    ) -> Option<&T> {
+        proof_decl! { let tracked restored; }
+        let cached = {
+            proof_with! { Tracked(contents) => Tracked(restored) }
+            self.get(epoch)
+        };
+        let result = match cached {
+            Some(value) => (value, verus_exec_expr! { Tracked(restored) }),
+            None => match fetch() {
+                Some(owner) => {
+                    proof_decl! { let tracked after; }
+                    let value = {
+                        proof_with! { Tracked(restored) => Tracked(after) }
+                        self.keep(epoch, owner)
+                    };
+                    (value, verus_exec_expr! { Tracked(after) })
+                }
+                None => (None, verus_exec_expr! { Tracked(restored) }),
+            },
+        };
+        let (value, _after) = result;
+        proof_with! { |= _after }
+        value
+    }
 }
 
 #[cfg(test)]
