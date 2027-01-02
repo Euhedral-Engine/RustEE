@@ -251,16 +251,18 @@ pub(super) fn allows_native_item(path: &str, body: &[Token], start: usize) -> bo
         .any(|item| unique_item_start(body, &native_item(item)) == Some(start))
 }
 
+const TEST_MOUNTS: &[&str] = &[
+    r#"#[cfg(test)] #[path = "../../tests/unit/flow_control/testing.rs"] pub(crate) mod testing;"#,
+    r#"#[cfg(test)] #[path = "../../tests/unit/flow_control.rs"] mod tests;"#,
+];
+
 pub(super) fn allows_test_mount(path: &str, body: &[Token], start: usize) -> bool {
     if path != MODULE {
         return false;
     }
-    [
-        r#"#[cfg(test)] #[path = "../../tests/unit/flow_control/testing.rs"] pub(crate) mod testing;"#,
-        r#"#[cfg(test)] #[path = "../../tests/unit/flow_control.rs"] mod tests;"#,
-    ]
-    .iter()
-    .any(|item| unique_item_start(body, &tokens(item)) == Some(start))
+    TEST_MOUNTS
+        .iter()
+        .any(|item| unique_item_start(body, &tokens(item)) == Some(start))
 }
 
 const EPOCH_DECLARATION: &str = r#"pub(in crate::flow_control) struct CellEpoch<T> {
@@ -314,12 +316,12 @@ const SHARED_FLOW_MOUNTS: &[&str] = &[
     r#"#[path = "base/routing_policy.rs"] mod routing_policy;"#,
 ];
 
-pub(super) fn allows_leaf_mount(path: &str, body: &[Token], at: usize) -> bool {
-    let mounts: &[&str] = match path {
+fn leaf_mounts(path: &str) -> &'static [&'static str] {
+    match path {
         EDGE_SLOT => &[
             r#"#[path = "slot/borrow.rs"] mod borrow;"#,
             r#"#[path = "slot/teardown.rs"] mod teardown;"#,
-            r#"#[path = "../verus/edge_order.rs"] mod order;"#,
+            r#"#[cfg(verus_keep_ghost)] #[path = "../verus/edge_order.rs"] mod order;"#,
             r#"#[path = "../verus/edge_publication.rs"] mod publication;"#,
         ],
         "euhedral-core/src/flow_control/placement.rs" => {
@@ -332,17 +334,49 @@ pub(super) fn allows_leaf_mount(path: &str, body: &[Token], at: usize) -> bool {
             r#"#[path = "read.rs"] pub(super) mod read;"#,
         ],
         MODULE => SHARED_FLOW_MOUNTS,
-        "euhedral-core/src/flow_control/base/handoff.rs" => {
-            &[r#"#[path = "../verus/handoff_setup.rs"] mod handoff_setup;"#]
-        }
-        "euhedral-core/src/flow_control/registry/workers.rs" => {
-            &[r#"#[path = "../verus/registry_broadcast.rs"] mod broadcast;"#]
-        }
-        _ => return false,
+        "euhedral-core/src/flow_control/base/handoff.rs" => &[
+            r#"#[cfg(verus_keep_ghost)] #[path = "../verus/handoff_setup.rs"] mod handoff_setup;"#,
+        ],
+        "euhedral-core/src/flow_control/registry/workers.rs" => &[
+            r#"#[cfg(verus_keep_ghost)] #[path = "../verus/registry_broadcast.rs"] mod broadcast;"#,
+        ],
+        _ => &[],
+    }
+}
+
+pub(super) fn allows_leaf_mount(path: &str, body: &[Token], at: usize) -> bool {
+    leaf_mounts(path).iter().any(|item| {
+        let declaration = tokens(item);
+        unique_item_start(body, &declaration).is_some_and(|start| {
+            declaration
+                .iter()
+                .position(|token| token.text == "path")
+                .is_some_and(|offset| start + offset == at)
+        })
+    })
+}
+
+fn reviewed_item(source: &Source, body: &[Token], item: &str) -> bool {
+    let declaration = tokens(item);
+    let Some(start) = unconditional_item_start(body, &declaration) else {
+        return false;
     };
-    mounts
-        .iter()
-        .any(|item| unique_item_start(body, &tokens(item)) == at.checked_sub(2))
+    let Some((_, path)) = item.split_once("#[path = ") else {
+        return true;
+    };
+    let Some((literal, _)) = path.split_once(']') else {
+        return false;
+    };
+    let Some(offset) = declaration.iter().position(|token| token.text == "path") else {
+        return false;
+    };
+    let line = body[start + offset].line;
+    source.text.lines().nth(line - 1).is_some_and(|line| {
+        line.trim()
+            .strip_prefix("#[path = ")
+            .and_then(|attribute| attribute.strip_suffix(']'))
+            == Some(literal)
+    })
 }
 
 pub(super) fn allows_identity_retry(path: &str, body: &[Token], start: usize) -> bool {
@@ -703,10 +737,14 @@ pub(super) fn problems(sources: &[Source]) -> Vec<String> {
             continue;
         };
         let body = tokens(&source.text);
-        if unconditional_item_start(&body, &tokens(shared_item)).is_none()
-            || native_items
-                .iter()
-                .any(|item| unconditional_item_start(&body, &native_item(item)).is_none())
+        if !reviewed_item(source, &body, shared_item)
+            || native_items.iter().any(|item| {
+                !reviewed_item(
+                    source,
+                    &body,
+                    &format!("#[cfg(not(verus_keep_ghost))] {item}"),
+                )
+            })
         {
             problems.push(format!(
                 "{path}:1: flow-control module mount or native adapter differs from the reviewed source"
@@ -728,24 +766,32 @@ pub(super) fn problems(sources: &[Source]) -> Vec<String> {
             "{VIEW_EPOCH}:1: CellEpoch must retain the invariant native marker in its shared declaration"
         ));
     }
-    let view_mounts = [
-        r#"#[path = "cold.rs"] pub(super) mod cold;"#,
-        r#"#[path = "epoch.rs"] pub(super) mod epoch;"#,
-        r#"#[path = "read.rs"] pub(super) mod read;"#,
-    ];
-    if !sources
-        .iter()
-        .find(|source| source.path == VIEW_STORAGE)
-        .is_some_and(|source| {
-            let body = tokens(&source.text);
-            view_mounts
-                .iter()
-                .all(|mount| unconditional_item_start(&body, &tokens(mount)).is_some())
-        })
-    {
-        problems.push(format!(
-            "{VIEW_STORAGE}:1: cold storage and typed epochs must use their shared modules"
-        ));
+    for path in [
+        MODULE,
+        EDGE_SLOT,
+        PLACEMENT,
+        VIEW_STORAGE,
+        "euhedral-core/src/flow_control/base/handoff.rs",
+        "euhedral-core/src/flow_control/registry/workers.rs",
+    ] {
+        if !sources
+            .iter()
+            .find(|source| source.path == path)
+            .is_some_and(|source| {
+                let body = tokens(&source.text);
+                let tests = if path == MODULE { TEST_MOUNTS } else { &[] };
+                leaf_mounts(path).iter().chain(tests).all(|item| {
+                    if path == EDGE_SLOT && NATIVE_EDGE_SLOT.contains(item) {
+                        return true;
+                    }
+                    reviewed_item(source, &body, item)
+                })
+            })
+        {
+            problems.push(format!(
+                "{path}:1: explicit flow-control module paths differ from their reviewed declarations"
+            ));
+        }
     }
     let root = "euhedral-core/src/lib.rs";
     if !sources
@@ -762,13 +808,12 @@ pub(super) fn problems(sources: &[Source]) -> Vec<String> {
         .find(|source| source.path == MODULE)
         .is_some_and(|source| {
             let body = tokens(&source.text);
-            SHARED_FLOW_MOUNTS
-                .iter()
-                .chain([
-                    &"pub mod placement;",
-                    &"pub use routing_policy::RoutingPolicy;",
-                ])
-                .all(|item| unconditional_item_start(&body, &tokens(item)).is_some())
+            [
+                "pub mod placement;",
+                "pub use routing_policy::RoutingPolicy;",
+            ]
+            .iter()
+            .all(|item| reviewed_item(source, &body, item))
         })
     {
         problems.push(format!(
@@ -786,7 +831,7 @@ pub(super) fn problems(sources: &[Source]) -> Vec<String> {
                 "pub use multiply_high::unsigned_multiply_high;",
             ]
             .iter()
-            .all(|item| unconditional_item_start(&body, &tokens(item)).is_some())
+            .all(|item| reviewed_item(source, &body, item))
         })
     {
         problems.push(format!(
