@@ -21,6 +21,9 @@ use std::mem::MaybeUninit;
 use std::sync::Arc;
 use vstd::prelude::*;
 
+#[path = "view_read.rs"]
+pub(super) mod read;
+
 #[path = "view_epoch.rs"]
 pub(super) mod epoch;
 use super::identity::IdentityAllocator;
@@ -446,6 +449,30 @@ impl Slots<Value> {
         let slot = SnapshotSlot::for_reader(self.values[id].as_ref(), light);
         PublishedSlot { epoch, slot, fact }
     }
+
+    pub(super) fn snapshot(&self, light: bool) -> (entries: Vec<SnapshotEntry<EntryValue>>)
+        requires self.valid(), self.has_stamps(), self.values_typed(),
+        ensures
+            snapshot_valid(entries@, self.domain(), !light),
+            entries@.len() == self.epoch_list().len(),
+    {
+        let epochs = self.epochs();
+        let mut entries = Vec::with_capacity(epochs.len());
+        let mut id = 0;
+        while id < epochs.len()
+            invariant
+                self.valid(), self.has_stamps(), self.values_typed(),
+                epochs@ == self.epoch_list(), id <= epochs.len(),
+                entries@.len() == id,
+                snapshot_valid(entries@, self.domain(), !light),
+            decreases epochs.len() - id,
+        {
+            entries.push(SnapshotEntry::from_published(self.publish(id, light)));
+            id += 1;
+        }
+        entries
+    }
+
 }
 
 pub(super) struct EntryValue {
@@ -521,6 +548,25 @@ pub(super) enum FullRead<'a, T> {
     Present(Option<&'a T>),
 }
 
+pub(super) closed spec fn snapshot_entry(
+    entry: SnapshotEntry<EntryValue>, domain: Option<Loc>, full: bool,
+) -> bool {
+    &&& entry.value.valid()
+    &&& entry.value.typed_owner()
+    &&& full ==> !(entry.value.owned_slot() is Light)
+    &&& entry.value.publication().is_some() <==> entry.epoch > 0
+    &&& entry.value.publication().is_some() ==> {
+        &&& entry.value.publication().unwrap()@ == entry.epoch
+        &&& domain == Some(entry.value.publication().unwrap().id())
+    }
+}
+
+pub(super) closed spec fn snapshot_valid(
+    entries: Seq<SnapshotEntry<EntryValue>>, domain: Option<Loc>, full: bool,
+) -> bool {
+    forall|i: int| 0 <= i < entries.len() ==> snapshot_entry(#[trigger] entries[i], domain, full)
+}
+
 pub(super) closed spec fn typed_entry<T>(
     entries: &[SnapshotEntry<EntryValue>], id: usize, cell: &CellEpoch<T>,
 ) -> bool {
@@ -540,7 +586,8 @@ pub(super) closed spec fn typed_entry<T>(
 pub(super) unsafe fn read_full<'entries, T: Send + Sync + 'static>(
     entries: &'entries [SnapshotEntry<EntryValue>], id: usize, cell: &CellEpoch<T>,
 ) -> (read: FullRead<'entries, T>)
-    requires typed_entry(entries, id, cell),
+    requires snapshot_valid(entries@, Some(cell.publication().id()), true),
+
     ensures
         read is Missing <==> !(id < entries@.len() && entries@[id as int].epoch == cell.number()),
         read is Present ==> {
@@ -553,6 +600,7 @@ pub(super) unsafe fn read_full<'entries, T: Send + Sync + 'static>(
     match snapshot_value(entries, id, cell.id()) {
         Some(entry) => {
             proof {
+                assert(typed_entry(entries, id, cell));
                 if entry.publication().is_some() {
                     let tracked stamp = entry.fact.borrow().tracked_borrow();
                     cell.matches_publication(stamp);
@@ -578,8 +626,13 @@ pub(super) closed spec fn published_full(
 }
 
 pub(super) fn promote_snapshot(guard: &mut RefMut<'_, Vec<SnapshotEntry<EntryValue>>>, slots: &Slots<Value>)
-    requires slots.valid(), slots.has_stamps(), slots.values_typed(), exclusive_value(old(guard))@.len() >= slots.epoch_list().len(),
+    requires
+        slots.valid(), slots.has_stamps(), slots.values_typed(),
+        exclusive_value(old(guard))@.len() >= slots.epoch_list().len(),
+        forall|i: int| slots.epoch_list().len() <= i < exclusive_value(old(guard))@.len()
+            ==> snapshot_entry(#[trigger] exclusive_value(old(guard))@[i], slots.domain(), true),
     ensures
+        snapshot_valid(exclusive_value(final(guard))@, slots.domain(), true),
         exclusive_owner(final(guard)) == exclusive_owner(old(guard)),
         exclusive_value(final(guard))@.len() == exclusive_value(old(guard))@.len(),
         forall|i: int| 0 <= i < slots.epoch_list().len()
@@ -601,6 +654,7 @@ pub(super) fn promote_snapshot(guard: &mut RefMut<'_, Vec<SnapshotEntry<EntryVal
             epochs.len() == _values.len(),
             epochs.len() <= entries@.len(),
             entries@.len() == before.len(),
+            forall|j: int| 0 <= j < i ==> snapshot_entry(#[trigger] entries@[j], slots.domain(), true),
             forall|j: int| 0 <= j < i ==> published_full(#[trigger] entries@[j], _values@[j], epochs@[j]),
             forall|j: int| i <= j < entries@.len() ==> (#[trigger] entries@[j]) == before[j],
         decreases epochs.len() - i,
@@ -666,27 +720,6 @@ pub(super) struct SnapshotEntry<T> {
     pub(super) value: T,
 }
 
-#[inline]
-pub(super) fn with_snapshot<T, R>(
-    entries: &RefCell<Vec<SnapshotEntry<T>>>,
-    guarded: impl FnOnce(&[SnapshotEntry<T>]) -> R,
-) -> (result: R)
-    requires forall|guard: Ref<'_, Vec<SnapshotEntry<T>>>, snapshot: &[SnapshotEntry<T>]| {
-        &&& shared_owner(&guard) == entries
-        &&& snapshot@ == shared_value(&guard)@
-    } ==> guarded.requires((snapshot,)),
-    ensures exists|guard: Ref<'_, Vec<SnapshotEntry<T>>>, snapshot: &[SnapshotEntry<T>]| {
-        &&& shared_owner(&guard) == entries
-        &&& snapshot@ == shared_value(&guard)@
-        &&& guarded.ensures((snapshot,), result)
-    },
-{
-    let held = entries.borrow();
-    let snapshot = held.as_slice();
-    proof { assert(snapshot@ == shared_value(&held)@); }
-    guarded(snapshot)
-}
-
 impl SnapshotEntry<EntryValue> {
     #[inline]
     pub(super) fn from_published(published: PublishedSlot) -> (entry: Self)
@@ -696,6 +729,10 @@ impl SnapshotEntry<EntryValue> {
             entry.value.owned_slot() == published.owner(),
             entry.value.publication() == published.publication(),
             entry.value.valid(), entry.value.typed_owner(),
+            forall|domain: Option<Loc>, full: bool|
+                (published.publication().is_some() ==> domain == Some(published.publication().unwrap().id()))
+                && (full ==> !(published.owner() is Light))
+                ==> snapshot_entry(entry, domain, full),
             entry.value.publication().is_some() ==> entry.value.publication().unwrap()@ == entry.epoch,
     {
         let epoch = published.epoch;
@@ -705,19 +742,26 @@ impl SnapshotEntry<EntryValue> {
 
 /// Installs a published entry and returns the displaced owner.
 #[inline]
-pub(super) fn install_snapshot<T>(
-    guard: &mut RefMut<'_, Vec<SnapshotEntry<T>>>,
+pub(super) fn install_snapshot(
+    guard: &mut RefMut<'_, Vec<SnapshotEntry<EntryValue>>>,
     id: usize,
-    entry: SnapshotEntry<T>,
-) -> (previous: SnapshotEntry<T>)
-    requires id < exclusive_value(old(guard))@.len(),
+    publication: PublishedSlot,
+) -> (previous: SnapshotEntry<EntryValue>)
+    requires id < exclusive_value(old(guard))@.len(), publication.well_typed(),
     ensures
         exclusive_owner(final(guard)) == exclusive_owner(old(guard)),
-        exclusive_value(final(guard))@ == exclusive_value(old(guard))@.update(id as int, entry),
+        exclusive_value(final(guard))@.len() == exclusive_value(old(guard))@.len(),
         previous == exclusive_value(old(guard))@[id as int],
+        forall|other: int| 0 <= other < exclusive_value(final(guard))@.len() && other != id
+            ==> (#[trigger] exclusive_value(final(guard))@[other]) == exclusive_value(old(guard))@[other],
+        forall|domain: Option<Loc>, full: bool|
+            snapshot_valid(exclusive_value(old(guard))@, domain, full)
+                && (publication.publication().is_some() ==> domain == Some(publication.publication().unwrap().id()))
+                && (full ==> !(publication.owner() is Light))
+                ==> snapshot_valid(exclusive_value(final(guard))@, domain, full),
 {
     let entries = &mut **guard;
-    let mut previous = entry;
+    let mut previous = SnapshotEntry::from_published(publication);
     entries.set_and_swap(id, &mut previous);
     previous
 }
@@ -861,6 +905,9 @@ impl<T> Held<T> {
     }
 
 }
+
+#[cfg(verus_keep_ghost)]
+pub(super) type LightContents = CellContents<Held<Value>>;
 
 pub(super) enum CacheFetch {
     Value(Value),
@@ -1227,4 +1274,30 @@ pub(super) fn with_retained_cache<R>(
         RetainedCache::new()
     };
     verus_exec_expr! { run(&cache, Tracked(contents)) }
+}
+
+#[verus_verify]
+#[inline]
+#[verus_spec(result =>
+    with Ghost(domain): Ghost<Option<Loc>>
+    requires
+        forall|guard: Ref<'_, Vec<SnapshotEntry<EntryValue>>>| shared_owner(&guard) == entries
+            ==> snapshot_valid(shared_value(&guard)@, domain, true),
+        forall|snapshot: &[SnapshotEntry<EntryValue>]| snapshot_valid(snapshot@, domain, true)
+            ==> guarded.requires((snapshot,)),
+    ensures exists|guard: Ref<'_, Vec<SnapshotEntry<EntryValue>>>, snapshot: &[SnapshotEntry<EntryValue>]| {
+        &&& shared_owner(&guard) == entries
+        &&& snapshot@ == shared_value(&guard)@
+        &&& snapshot_valid(snapshot@, domain, true)
+        &&& guarded.ensures((snapshot,), result)
+    },
+)]
+pub(super) fn with_snapshot<R>(
+    entries: &RefCell<Vec<SnapshotEntry<EntryValue>>>,
+    guarded: impl FnOnce(&[SnapshotEntry<EntryValue>]) -> R,
+) -> R {
+    let held = entries.borrow();
+    let snapshot = held.as_slice();
+    proof! { assert(snapshot@ == shared_value(&held)@); }
+    guarded(snapshot)
 }
