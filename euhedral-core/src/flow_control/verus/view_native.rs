@@ -128,6 +128,14 @@ pub(in crate::flow_control) fn upgrade(weak: &WeakValue) -> (value: Option<Value
 
 #[inline]
 #[verifier::external_body]
+pub(in crate::flow_control) fn duplicate_weak(weak: &WeakValue) -> (copy: WeakValue)
+    ensures weak_allocation(&copy) == weak_allocation(weak),
+{
+    WeakValue(weak.0.clone())
+}
+
+#[inline]
+#[verifier::external_body]
 pub(in crate::flow_control) fn same_weak_allocation(a: &WeakValue, b: &WeakValue) -> (same: bool)
     ensures same <==> weak_allocation(a) == weak_allocation(b),
 {
