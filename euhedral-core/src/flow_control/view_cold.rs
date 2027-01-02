@@ -170,7 +170,7 @@ impl ColdCache {
     pub(in crate::flow_control) fn read<T: Send + Sync + 'static>(
         &self,
         epoch: u64,
-        fetch: impl FnOnce() -> Option<Value>,
+        fetch: &impl Fn() -> Option<Value>,
     ) -> Option<&T> {
         proof_decl! { let tracked restored; }
         let cached = {
