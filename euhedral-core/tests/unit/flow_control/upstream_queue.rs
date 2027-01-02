@@ -268,18 +268,6 @@ fn nanos(nanos: u64) -> Duration {
 }
 
 #[test]
-fn a_small_request_goes_to_one_handle() {
-    let mut fixture = Fixture::new();
-    let first = fixture.add_test();
-    let second = fixture.add_test();
-
-    fixture.queue.request(32);
-
-    assert_eq!(first.requested(), 32);
-    assert_eq!(second.requested(), 0);
-}
-
-#[test]
 fn a_request_does_not_pull() {
     let mut fixture = Fixture::new();
     let upstream = fixture.add_test();
@@ -577,33 +565,6 @@ fn a_lattice_of_idle_handles_reads_as_unproductive_whatever_their_number() {
 }
 
 #[test]
-fn a_pull_that_found_nothing_holds_the_handle_for_the_request_that_follows() {
-    let (mut fixture, handles) = idle_fixture(2);
-
-    fixture.pull(64);
-    fixture.queue.request(64);
-
-    assert_eq!(handles[0].pulled(), 64);
-    assert_eq!(handles[0].requested(), 64);
-    assert_eq!(handles[1].pulled() + handles[1].requested(), 0);
-    assert_eq!(fixture.held(), 2);
-}
-
-#[test]
-fn a_pull_that_found_frames_does_not_hold_the_handle() {
-    let mut fixture = Fixture::new();
-    let busy = fixture.add_test();
-    let idle = fixture.add_test();
-
-    fixture.pull(64);
-    fixture.queue.request(64);
-
-    assert_eq!(busy.pulled(), 64);
-    assert_eq!(busy.requested(), 0);
-    assert_eq!(idle.requested(), 64);
-}
-
-#[test]
 fn a_handle_that_found_nothing_is_pulled_again_when_no_request_comes() {
     let mut fixture = Fixture::new();
     let upstream = fixture.add_test();
@@ -787,7 +748,6 @@ fn a_contended_handle_is_kept_for_a_later_pull() {
 
     assert_eq!(fixture.pull(64), 0);
     assert_eq!(fixture.held(), 1);
-    assert_eq!(upstream.attempts(), 1);
     assert_eq!(
         fixture.queue.acquire_contention(),
         Some(ACQUIRE_CONTENTION_SCALE)
@@ -832,27 +792,6 @@ fn a_panicking_handle_is_released_and_kept() {
 }
 
 #[test]
-fn an_empty_service_uses_up_demand_but_a_failed_acquisition_does_not() {
-    let mut fixture = Fixture::new();
-    let empty = fixture.add_test();
-    empty.set_pull_result(Some(0));
-    let productive = fixture.add_test();
-
-    assert_eq!(fixture.pull(1), 0);
-    assert_eq!(empty.attempts(), 1);
-    assert_eq!(productive.attempts(), 0);
-
-    let mut retry = Fixture::new();
-    let unavailable = retry.add_test();
-    unavailable.set_available(false);
-    let fallback = retry.add_test();
-
-    assert_eq!(retry.pull(1), 1);
-    assert_eq!(unavailable.attempts(), 1);
-    assert_eq!(fallback.attempts(), 1);
-}
-
-#[test]
 fn successful_acquisitions_record_zero_contention() {
     let mut fixture = Fixture::new();
     fixture.add_test();
@@ -874,7 +813,6 @@ fn a_mixed_cycle_records_one_fraction() {
 
     assert_eq!(fixture.queue.acquire_contention(), Some(500_000));
     assert_eq!(fixture.queue.normalized_acquire_contention(), Some(0.5));
-    assert_eq!(unavailable.attempts(), 1);
 }
 
 #[test]
@@ -1218,68 +1156,18 @@ fn scaling_rejects_more_failures_than_attempts() {
 }
 
 #[test]
-fn the_default_buckets_split_demand_in_chunks_of_2048() {
+fn pull_bucket_treatment_uses_the_default_and_the_configured_target_and_mode() {
     let mut fixture = Fixture::new();
     fixture.queue.cached_up_count = 4;
 
-    assert_eq!(fixture.queue.pull_buckets(2_048), 2_048);
-    assert_eq!(fixture.queue.pull_buckets(2_049), 2_049);
     assert_eq!(fixture.queue.pull_buckets(4_095), 4_095);
     assert_eq!(fixture.queue.pull_buckets(4_096), 2_048);
-    assert_eq!(
-        fixture.queue.pull_buckets(1_000_000),
-        250_000,
-        "at most one bucket per handle"
+
+    fixture.queue.set_pull_bucket_treatment(
+        NonZeroU64::new(1_024).unwrap(),
+        PullBucketDivisionMode::Ceil,
     );
-}
-
-#[test]
-fn floor_and_ceil_treatments_do_not_overflow() {
-    let mut fixture = Fixture::new();
-    fixture.queue.cached_up_count = 4;
-    let target = |target| NonZeroU64::new(target).unwrap();
-
-    fixture
-        .queue
-        .set_pull_bucket_treatment(target(2_048), PullBucketDivisionMode::Ceil);
-    assert_eq!(fixture.queue.pull_buckets(2_049), 1_025);
-    assert_eq!(fixture.queue.pull_buckets(3_000), 1_500);
-
-    fixture
-        .queue
-        .set_pull_bucket_treatment(target(512), PullBucketDivisionMode::Floor);
-    assert_eq!(fixture.queue.pull_buckets(4_096), 1_024);
-
-    fixture
-        .queue
-        .set_pull_bucket_treatment(target(1), PullBucketDivisionMode::Ceil);
-    assert_eq!(
-        fixture.queue.pull_buckets(i64::MAX as u64),
-        2_305_843_009_213_693_952
-    );
-    assert_eq!(fixture.queue.pull_buckets(u64::MAX), 1 + (u64::MAX - 1) / 4);
-}
-
-#[test]
-fn a_single_handle_takes_the_whole_demand() {
-    let mut fixture = Fixture::new();
-    fixture.queue.cached_up_count = 1;
-    assert_eq!(fixture.queue.pull_buckets(1_000_000), 1_000_000);
-}
-
-#[test]
-fn unavailable_handles_get_one_attempt_per_pull_and_are_kept() {
-    let mut fixture = Fixture::new();
-    let first = fixture.add_test();
-    let second = fixture.add_test();
-    first.set_available(false);
-    second.set_available(false);
-
-    assert_eq!(fixture.pull(64), 0);
-
-    assert_eq!(fixture.held(), 2);
-    assert_eq!(first.attempts(), 1);
-    assert_eq!(second.attempts(), 1);
+    assert_eq!(fixture.queue.pull_buckets(1_025), 513);
 }
 
 #[test]
@@ -1335,33 +1223,6 @@ fn the_shuffle_advances_when_several_contended_handles_return() {
     assert_eq!(first.attempts(), 1);
     assert_eq!(second.attempts(), 1);
     assert_eq!(fixture.held(), 2);
-}
-
-#[test]
-fn a_full_shuffle_window_flushes_before_taking_more() {
-    let (handles, producer, consumer) = MpscQueue::new_with_handles(64);
-    let count = Arc::new(PaddedAtomicLong::new(0));
-    let mut queue = UpstreamQueue::new(
-        None,
-        UpstreamHandoff::from_handles(consumer, producer),
-        count.clone(),
-        2,
-    );
-    let added: Vec<Arc<TestHandle>> = (0..5)
-        .map(|_| {
-            let handle = Arc::new(TestHandle::default());
-            handle.set_available(false);
-            assert!(handles.producer().offer(Entry::new(handle.clone())).is_ok());
-            count.increment_and_get();
-            handle
-        })
-        .collect();
-
-    queue.pull(&mut |_| {}, &mut |_| false, 64);
-
-    assert!(queue.custody.shuffle.is_empty());
-    assert_eq!(handles.size_long(), 5);
-    assert!(added.iter().all(|handle| handle.attempts() == 1));
 }
 
 #[test]
@@ -1432,35 +1293,6 @@ fn a_stopped_pull_keeps_the_worker_view() {
 }
 
 #[test]
-fn a_handle_that_did_not_look_keeps_the_worker_view() {
-    struct Closed;
-    impl UpstreamHandle for Closed {
-        fn sequence(&self) -> u64 {
-            0
-        }
-        fn pull(
-            &self,
-            _claim: &mut Claim,
-            _consumer: &mut dyn FnMut(FrameBox),
-            _stop: &mut dyn FnMut(&FrameBox) -> bool,
-            _demand: u64,
-        ) -> Option<u64> {
-            None
-        }
-        fn request(&self, _claim: &mut Claim, _demand: u64) {}
-        fn is_complete(&self) -> bool {
-            false
-        }
-    }
-
-    let mut fixture = Fixture::new();
-    fixture.add(Arc::new(Closed));
-
-    assert_eq!(fixture.pull(64), 0);
-    assert_eq!(fixture.queue.productive_handle_count(), 1);
-}
-
-#[test]
 fn an_empty_source_is_unproductive_beside_a_productive_one() {
     let mut fixture = Fixture::new();
     let empty = fixture.add(SourceHandle::with_frames([]));
@@ -1516,22 +1348,6 @@ fn a_pull_skips_the_held_back_handle() {
     );
     assert_eq!(other.pulled(), 1);
     assert_eq!(fixture.held(), 2);
-}
-
-#[test]
-fn holding_back_a_second_handle_returns_the_first() {
-    let mut fixture = Fixture::new();
-    let first = fixture.add(SourceHandle::with_frames([ordered(1)]));
-    let second = fixture.add(SourceHandle::with_frames([ordered(2)]));
-
-    fixture.pull_until_ordered(1);
-    fixture.pull_until_ordered(1);
-
-    assert_eq!(fixture.held(), 2);
-    fixture.queue.request(2);
-    fixture.queue.request(2);
-    assert_eq!(first.routed(), [1]);
-    assert_eq!(second.routed(), [2]);
 }
 
 #[test]

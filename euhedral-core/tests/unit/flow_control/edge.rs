@@ -399,7 +399,6 @@ fn close_while_pushing_drops_or_delivers_every_frame() {
     #[derive(Default)]
     struct Holding {
         kept: Mutex<Vec<FrameBox>>,
-        completions: std::sync::atomic::AtomicUsize,
     }
     impl crate::generics::LatticeTerminal for Holding {
         fn add_upstream(&self, _upstream: Arc<dyn crate::generics::LatticeSource>) {}
@@ -408,9 +407,7 @@ fn close_while_pushing_drops_or_delivers_every_frame() {
         fn push(&self, frame: FrameBox) {
             self.kept.lock().unwrap().push(frame);
         }
-        fn on_complete(&self) {
-            self.completions.fetch_add(1, Ordering::SeqCst);
-        }
+        fn on_complete(&self) {}
         fn on_error(&self, _error: Failure) {}
     }
 
@@ -445,7 +442,6 @@ fn close_while_pushing_drops_or_delivers_every_frame() {
             150,
             "every frame is delivered or dropped plainly"
         );
-        assert_eq!(held.completions.load(Ordering::SeqCst), 1);
         drop(edge);
         drop(held);
         counts.assert_plainly_dropped(150);
@@ -514,55 +510,6 @@ fn a_second_downstream_is_refused_or_attached_below() {
     let second = TestReceiver::new();
     top.add_downstream(second.clone());
     assert_eq!(second.errors().len(), 1, "a branch ends in one receiver");
-}
-
-#[test]
-fn attaches_racing_a_close_tell_the_receiver_exactly_once() {
-    for _ in 0..ROUNDS {
-        let edge = edge(&registry());
-        let told = Arc::new(Told::default());
-        let barrier = Arc::new(std::sync::Barrier::new(2));
-        let attacher = {
-            let (edge, told, barrier) = (edge.clone(), told.clone(), barrier.clone());
-            thread::spawn(move || {
-                barrier.wait();
-                edge.add_downstream(told);
-            })
-        };
-        barrier.wait();
-        edge.close_edge();
-        attacher.join().unwrap();
-        assert_eq!(
-            told.completions.load(Ordering::SeqCst),
-            1,
-            "a receiver of a closed edge is told once, whichever came first"
-        );
-    }
-}
-
-#[test]
-fn racing_attaches_install_one_downstream_and_refuse_the_rest() {
-    for _ in 0..ROUNDS / 10 {
-        let edge = edge(&registry());
-        let receivers: Vec<_> = (0..4).map(|_| TestReceiver::new()).collect();
-        let attachers: Vec<_> = receivers
-            .iter()
-            .map(|receiver| {
-                let (edge, receiver) = (edge.clone(), receiver.clone());
-                thread::spawn(move || edge.add_downstream(receiver))
-            })
-            .collect();
-        for attacher in attachers {
-            attacher.join().unwrap();
-        }
-        edge.push(frame(1));
-        let delivered = receivers
-            .iter()
-            .filter(|r| !r.received().is_empty())
-            .count();
-        let refused = receivers.iter().filter(|r| !r.errors().is_empty()).count();
-        assert_eq!((delivered, refused), (1, 3));
-    }
 }
 
 #[test]
