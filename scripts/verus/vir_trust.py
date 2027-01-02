@@ -809,9 +809,9 @@ def read_proven(root, *, only=None):
             if text.partition("\n")[0] == "// verus: proven" and relative not in listed:
                 raise ValueError(f"{member}/{relative}: proven source missing from {FILE_LIST}")
         rules = {}
-        modules = modules_of(crate, texts, inherited_rules=rules)
+        modules = modules_of(crate, texts, inherited_rules=rules, require_resolved=True)
         native_owners = {}
-        native_modules = modules_of(crate, texts, ghost=False, owners=native_owners)
+        native_modules = modules_of(crate, texts, ghost=False, owners=native_owners, require_resolved=True)
         sourced[crate] = set(modules.values())
         if member == CORE:
             pins = tomllib.loads((member_dir / FILE_LIST).read_text()).get("trusted", {})

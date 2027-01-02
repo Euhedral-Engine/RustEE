@@ -464,7 +464,8 @@ diagnostics about automatic quantifier trigger selection. A run that only compil
 nothing, so the exit status alone proves nothing. The proof actions use the Rust toolchain binaries directly so shell
 wrappers cannot drop the environment variables that tell Verus which crates to check.
 
-The audit resolves ordinary modules from their declarations. A production
+The audit requires active module declarations to resolve to their source files.
+A production
 source with executable definitions keeps its native module identity.
 The audit rejects a proof source that shadows a native module defined by
 another file or an inline declaration. An exception needs review when
