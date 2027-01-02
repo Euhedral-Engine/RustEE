@@ -1313,10 +1313,13 @@ fn open_blocking(path: &CString, flags: i32, mode: libc::mode_t) -> BlockingStep
     };
     if fd < 0 {
         let error = last_error();
+        if flags & libc::O_NONBLOCK != 0 {
+            return BlockingStepResult::Error(error);
+        }
         if error.raw_os_error() == Some(libc::ENXIO) && is_fifo(path) {
             return BlockingStepResult::WouldBlock;
         }
-        if flags & libc::O_NONBLOCK == 0 && would_block(&error) && is_regular(path) {
+        if would_block(&error) && is_regular(path) {
             return BlockingStepResult::WouldBlock;
         }
         return BlockingStepResult::Error(error);
