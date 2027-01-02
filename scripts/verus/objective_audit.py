@@ -22,6 +22,9 @@ import pathlib
 import re
 import sys
 
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+from inventory import workspace_members
+
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 LIST = ROOT / "scripts" / "verus" / "objective-audit.txt"
 NEGATIVES = ROOT / "euhedral-weak-memory" / "src" / "objective_auto.rs"
@@ -145,7 +148,7 @@ def items(path):
 def scan():
     """The (scope/relative file, name) pairs for vstd and every workspace crate."""
     found = set()
-    roots = [("vstd", vstd_dir())] + [(d.name, d) for d in sorted(ROOT.glob("euhedral-*")) if d.is_dir()]
+    roots = [("vstd", vstd_dir())] + [(member, ROOT / member) for member in sorted(workspace_members(ROOT))]
     for scope, root in roots:
         for path in sorted(root.rglob("*.rs")):
             rel = path.relative_to(root)
@@ -171,8 +174,8 @@ def hand_written_impls(text):
 def hand_impls():
     """`file:line` of each hand-written `Objective` impl outside euhedral-weak-memory/src."""
     found = []
-    for crate in sorted(d for d in ROOT.glob("euhedral-*") if d.is_dir()):
-        for path in sorted(crate.rglob("*.rs")):
+    for member in sorted(workspace_members(ROOT)):
+        for path in sorted((ROOT / member).rglob("*.rs")):
             rel = path.relative_to(ROOT)
             if SKIP_DIRS & set(rel.parts) or rel.parts[:2] == ("euhedral-weak-memory", "src"):
                 continue
