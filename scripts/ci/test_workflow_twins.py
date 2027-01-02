@@ -877,7 +877,25 @@ class Gitea(unittest.TestCase):
             output = tree / "archives"
             for folder in ("vendor", ".cargo", "verus"):
                 (output / folder).mkdir(parents=True)
-            proof_workspace(tree)
+            dependencies = {
+                "euhedral-weak-memory": (),
+                "euhedral-data-structures": ("euhedral-weak-memory", "euhedral-hashing"),
+                "euhedral-core": ("euhedral-data-structures", "euhedral-hardware-utils"),
+                "euhedral-hashing": (),
+                "euhedral-hardware-utils": (),
+                "euhedral-gpu": (),
+            }
+            roots = {"euhedral-weak-memory", "euhedral-data-structures", "euhedral-core"}
+            (tree / "Cargo.toml").write_text(f"[workspace]\nmembers = {list(dependencies)!r}\n")
+            for member, paths in dependencies.items():
+                folder = tree / member
+                folder.mkdir()
+                fields = [f'[package]\nname = "{member}"\n', "[dependencies]\n"]
+                fields.extend(f'{dependency} = {{ path = "../{dependency}" }}\n' for dependency in paths)
+                if member in roots:
+                    fields.append("[package.metadata.verus]\nverify = true\n")
+                    (folder / "verus-files.toml").write_text('proven = ["src/lib.rs"]\n')
+                (folder / "Cargo.toml").write_text("".join(fields))
             scripts = tree / "scripts/verus"
             scripts.mkdir(parents=True)
             for name in ("inventory.py", "proofs.bazel.in", "route_vir.py", "check_verified.py"):
