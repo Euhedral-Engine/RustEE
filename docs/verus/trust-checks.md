@@ -37,6 +37,12 @@ check the assumptions and whether each contract states the public behavior.
 The general build switches are `#[cfg(verus_keep_ghost)]` and the
 lint-only `cfg_attr(not(doc), allow(...))`. An ordinary unit test uses
 `#[cfg(test)]` followed by its `#[path]` at the end of its module.
+An ordinary proof module can use a conventional external module declaration
+under `#[cfg(verus_keep_ghost)]`. For a sibling `verus/` directory, follow
+the guard with `#[path = "verus/name.rs"]` and `mod name;` on separate
+lines. The host and leaf both carry the proven label. The leaf contains
+specifications and proofs and must be reachable in the release Verus build.
+
 Two queue modules mount private proof callers under
 `#[cfg(verus_keep_ghost)]`. The [queue core](../../euhedral-data-structures/src/queues/core.rs)
 mounts the [pending publication caller](../../euhedral-data-structures/tests/unit/queues/core/pending.rs).
@@ -367,7 +373,17 @@ differs from what the labels give; run with `VERUS_FILES_UPDATE=1` it rewrites t
 VERUS_FILES_UPDATE=1 mise exec -- bash scripts/ci/workspace_checks.sh
 ```
 
-A changed list is reviewed with the change that caused it.
+The test discovers members from the workspace manifest and inventories
+from their labels. A new crate or module needs its local source and
+inventory changes. A missing, stale, or unexpected inventory fails the
+check. The update command checks the source rules before writing.
+Review an inventory diff with the source changes that produced it.
+
+Labeled native modules must be connected to the crate's library root.
+The check follows ordinary Rust module declarations and explicit paths
+in the native and release Verus configurations. Proven files must be
+reachable in release verification. The audited native leaves under
+`verus/` keep their existing scoped exceptions.
 
 ## Release coverage
 

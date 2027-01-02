@@ -8,13 +8,6 @@ use super::workspace::Source;
 /// The name of a crate's file list.
 pub(super) const FILE_LIST: &str = "verus-files.toml";
 
-pub(super) const COMMITTED: &[&str] = &[
-    "euhedral-core",
-    "euhedral-data-structures",
-    "euhedral-hashing",
-    "euhedral-weak-memory",
-];
-
 /// The list of `member`'s labelled files, from `files` (each with its label), in path order.
 pub(super) fn render(member: &str, files: &[(&Source, Label)]) -> String {
     let relative = |source: &Source| source.path[member.len() + 1..].to_owned();
