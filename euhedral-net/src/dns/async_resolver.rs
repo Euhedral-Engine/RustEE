@@ -559,26 +559,12 @@ impl DnsActor {
 
         let pref = state.config.config().family_preference;
 
-        // Fast path 1: raw normalized host in static hosts (`files dns` precedence).
-        if let Some(static_ips) = state.config.lookup_static(&req.host) {
-            let ordered = filter_and_order_ips(static_ips, pref);
-            let result = if ordered.is_empty() {
-                Err(DnsError::NoRecords)
-            } else {
-                Ok(ordered
-                    .into_iter()
-                    .map(|ip| SocketAddr::new(ip, req.port))
-                    .collect())
-            };
-            let _ = self.station.emit(then(result));
-            return;
-        }
-
+        // Build ordered candidates (placing any bare static host first for `files dns`
+        // precedence), then advance through leading static-host and cache entries uniformly.
         let candidates = state
             .config
             .candidates_for_normalized(take(&mut req.host), req.is_fqdn);
 
-        // Fast path 2: advance through any leading static-hosts or cache hits in candidate order.
         let candidate_idx = match probe_sync_candidates(
             &candidates,
             0,
@@ -1882,10 +1868,10 @@ impl DnsActor {
                     .into_iter()
                     .map(|ip| SocketAddr::new(ip, query.port))
                     .collect())
-            } else if saw_nxdomain {
-                Err(DnsError::NxDomain)
             } else if let Some(err) = first_error {
                 Err(err)
+            } else if saw_nxdomain {
+                Err(DnsError::NxDomain)
             } else {
                 Err(DnsError::NoRecords)
             }

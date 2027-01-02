@@ -140,6 +140,7 @@ pub fn parse_resolv_conf(contents: &str) -> ResolvConf {
 ///   placed first even when its dot count is below `ndots`.
 /// - Otherwise `normalized` is tried first when `dot_count >= ndots` or `search_domains` is
 ///   empty, and last when `dot_count < ndots` and `search_domains` is non-empty.
+/// - Invalid `search_domains` entries are skipped (matching [`parse_resolv_conf`]).
 /// - Expanded candidates longer than `253` bytes (`MAX_DNS_NAME_TEXT_LEN`) are skipped, and
 ///   candidates are deduplicated case-insensitively while preserving order.
 pub fn expand_search_candidates(
