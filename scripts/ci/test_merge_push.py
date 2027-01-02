@@ -7,11 +7,17 @@ Run directly:
 
 from __future__ import annotations
 
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
 import os
+from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
+from threading import Thread
 import unittest
+from urllib.parse import parse_qs, urlsplit
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -209,6 +215,177 @@ class Decide(unittest.TestCase):
 class Fetch(unittest.TestCase):
     def test_an_unreachable_server_answers_status_zero(self):
         self.assertEqual(M.fetch("http://127.0.0.1:1/x", "t"), (0, None))
+
+
+class ForgeHandler(BaseHTTPRequestHandler):
+    def log_message(self, format, *args):
+        pass
+
+    def respond(self, body):
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        url = urlsplit(self.path)
+        key = url.path.removeprefix("/api/v1/repos/euhedral/RustEE")
+        route = self.server.responses.get(key)
+        if key.endswith("/statuses"):
+            revision = key.split("/")[2]
+            route = self.server.published.get(revision, [])
+        elif route is None:
+            self.send_error(404)
+            return
+        if parse_qs(url.query).get("page", ["1"]) != ["1"]:
+            route = []
+        self.respond(route.encode() if isinstance(route, str) else json.dumps(route).encode())
+
+    def do_POST(self):
+        key = urlsplit(self.path).path.removeprefix("/api/v1/repos/euhedral/RustEE/statuses/")
+        status = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        stored = self.server.published.setdefault(key, [])
+        stored.append(status | {"id": len(stored) + 1, "creator": {"login": "gate-rustee"}})
+        self.respond(b"{}")
+
+
+class ProofCarry(unittest.TestCase):
+    def test_verified_merge_attests_proofs_for_the_next_pull_request(self):
+        from pick import REPORT_STEP
+        from selection_wire import TRUSTED_PICK_PATHS, decode
+
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        workspace = Path(temporary.name) / "repo"
+        workspace.mkdir()
+        repo = Repo(workspace)
+        repo.git("checkout", "-q", "topic")
+        source = Path(HERE).parents[1]
+        files = set(TRUSTED_PICK_PATHS) | {"scripts/ci/miri-shards.json"}
+        for name in files:
+            target = workspace / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(source / name, target)
+        repo.write("Cargo.toml", '[workspace]\nmembers = ["proof-example"]\n')
+        (workspace / "proof-example").mkdir()
+        repo.write("proof-example/Cargo.toml", '[package]\nname = "proof-example"\n[package.metadata.verus]\nverify = true\n')
+        repo.write("proof-example/verus-files.toml", 'proven = ["src/lib.rs"]\n')
+        (workspace / "euhedral-io/src").mkdir(parents=True)
+        repo.write("euhedral-io/src/positional.rs", "initial")
+        base = repo.commit("tooling")
+        repo.git("branch", "-f", "main", base)
+        repo.write("euhedral-io/src/positional.rs", "verified")
+        pull_head = repo.commit("verified pull request")
+        repo.git("checkout", "-q", "main")
+        merge = repo.merge()
+        repo.git("update-ref", "refs/remotes/origin/main", merge)
+
+        proof = "verus/proof-example"
+        io_check = "linux-tests/euhedral-io:unit_test"
+        digests = {proof: "a" * 16, io_check: "b" * 16}
+        job = {"run_id": 5, "head_sha": pull_head, "status": "completed", "conclusion": "success"}
+        verify = {"name": "Verify release proofs", "conclusion": "success"}
+        audit = {"name": "Audit release VIR", "conclusion": "success"}
+        proof_job = job | {"id": 10, "name": "verus (proof-example)", "steps": [verify, audit]}
+        gate = job | {"id": 9, "name": "ci-ok", "steps": [{"name": REPORT_STEP, "conclusion": "success"}]}
+        run = job | {"id": 5, "path": "ci.yml", "event": "pull_request"}
+        server = ThreadingHTTPServer(("127.0.0.1", 0), ForgeHandler)
+        server.published = {}
+        server.responses = {
+            f"/commits/{merge}/pull": {"number": 7, "merged": True, "merge_commit_sha": merge,
+                                       "base": {"ref": "main"}, "head": {"sha": pull_head}},
+            "/actions/runs": {"workflow_runs": [run]},
+            "/actions/runs/5/jobs": {"jobs": [gate, proof_job]},
+            "/actions/runs/6/jobs": {"jobs": []},
+            "/actions/jobs/9/logs": (
+                f"rustee-bazel-evidence-v1 {io_check} success\n"
+                f"rustee-bazel-digests-v1 {json.dumps(digests)}\n"
+            ),
+        }
+        thread = Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(thread.join)
+        self.addCleanup(server.shutdown)
+
+        api_url = f"http://127.0.0.1:{server.server_port}/api/v1"
+        output = Path(temporary.name) / "outputs"
+        env = {
+            **os.environ, **ENV, "GITHUB_SHA": merge, "BEFORE": base,
+            "GITHUB_RUN_ID": "6", "GITHUB_API_URL": api_url, "API_URL": api_url,
+            "ATTEST_WRITE_TOKEN": "fixture", "PICK_READ_TOKEN": "fixture",
+            "GITHUB_OUTPUT": str(output), "DEFAULT_BRANCH": "main", "EVENT": "push",
+            "REPOSITORY": "euhedral/RustEE", "DIGEST_RESULT": "success",
+            "DIGESTS": json.dumps(digests), "CATALOG": json.dumps(list(digests)),
+            "TMPDIR": temporary.name,
+        }
+
+        def invoke(arguments, **updates):
+            return subprocess.run(
+                [sys.executable, "-I", "-B", *arguments], check=True, cwd=workspace,
+                env=env | updates, capture_output=True, text=True, timeout=30,
+            )
+
+        def receipt():
+            lines = dict(line.split("=", 1) for line in output.read_text().splitlines())
+            output.unlink()
+            return lines
+
+        invoke(["scripts/ci/merge_push.py", "--github-output", str(output)])
+        merged = receipt()
+        self.assertEqual((merged["skip"], merged["proofs"]), ("true", "false"))
+        env.update(VERUS_MATRIX=merged["verus_matrix"], MIRI_MATRIX=merged["miri_matrix"])
+        invoke(["scripts/ci/pick_workflow.py"])
+        selected = receipt()
+        self.assertFalse(json.loads(selected["verus_run"]))
+        self.assertEqual(decode(selected["selection"])["merged"][proof], pull_head)
+
+        publish = [
+            "-c", 'import runpy, sys; sys.path.insert(0, "scripts/ci"); runpy.run_path("scripts/ci/attest.py", run_name="__main__")',
+            "--run-id", "6", "--before", base, "--selection", selected["selection"],
+            "--groups", selected["groups"], "--digests", selected["digests"],
+        ]
+        for steps in ([verify], [verify, audit | {"conclusion": "failure"}]):
+            server.responses["/actions/runs/5/jobs"] = {"jobs": [gate, proof_job | {"steps": steps}]}
+            invoke(publish, VERIFIED_MERGE="true")
+            self.assertNotIn("rustee/job/" + proof, {status["context"] for status in server.published.get(merge, [])})
+        server.responses["/actions/runs/5/jobs"] = {"jobs": [gate, proof_job]}
+        different = json.dumps(digests | {proof: "d" * 16})
+        invoke([*publish[:-1], different], VERIFIED_MERGE="true")
+        self.assertNotIn("rustee/job/" + proof, {status["context"] for status in server.published.get(merge, [])})
+        invoke(publish, VERIFIED_MERGE="true")
+        self.assertIn("rustee/job/" + proof, {status["context"] for status in server.published[merge]})
+
+        repo.git("checkout", "-q", "-b", "next")
+        repo.write("euhedral-io/src/positional.rs", "next pull request")
+        repo.commit("change I/O")
+        env.update(EVENT="pull_request", GITHUB_REF="refs/pull/8/head", BEFORE="",
+                   DIGESTS=json.dumps(digests | {io_check: "c" * 16}))
+        invoke(["scripts/ci/pick_workflow.py"])
+        later = decode(receipt()["selection"])
+        self.assertEqual(later["carried"], {proof: merge})
+        self.assertEqual(later["selected"], [io_check])
+
+        invoke(["scripts/ci/pick_workflow.py"], VERUS_MATRIX='{"include":[]}')
+        self.assertEqual(receipt(), {})
+        with (workspace / "scripts/ci/pick.py").open("a") as script:
+            script.write("\n# changed trusted code\n")
+        repo.commit("change trusted picker")
+        invoke(["scripts/ci/pick_workflow.py"])
+        self.assertEqual(receipt(), {})
+
+
+        repo.git("checkout", "-q", "-b", "advanced", base)
+        repo.write("main-advanced", "independent change")
+        before = repo.commit("advance main")
+        moved = repo.merge()
+        server.responses[f"/commits/{moved}/pull"] = server.responses[f"/commits/{merge}/pull"] | {"merge_commit_sha": moved}
+        env.update(EVENT="push", GITHUB_REF="refs/heads/main", GITHUB_SHA=moved, BEFORE=before,
+                   DIGESTS=json.dumps(digests))
+        invoke(["scripts/ci/merge_push.py", "--github-output", str(output)])
+        advanced = receipt()
+        self.assertEqual((advanced["skip"], advanced["proofs"]), ("true", "false"))
+        invoke(["scripts/ci/pick_workflow.py"], VERUS_MATRIX=advanced["verus_matrix"])
+        self.assertNotIn(proof, decode(receipt()["selection"])["merged"])
 
 
 class Outputs(unittest.TestCase):
