@@ -1467,6 +1467,28 @@ impl Sys for Sim {
         }
     }
 
+    fn remove_dir(&self, path: &Path) -> io::Result<()> {
+        let mut s = self.s();
+        s.log.push(format!("remove_dir {}", path.display()));
+        let norm = normalize_sim_path(path);
+        if s.fs.contains_key(&norm) {
+            return Err(io::ErrorKind::NotADirectory.into());
+        }
+        if !s.dirs.contains(&norm) {
+            return Err(io::ErrorKind::NotFound.into());
+        }
+        if s.dirs
+            .iter()
+            .chain(s.fs.keys())
+            .chain(s.symlinks.keys())
+            .any(|entry| entry.parent() == Some(norm.as_path()))
+        {
+            return Err(io::ErrorKind::DirectoryNotEmpty.into());
+        }
+        s.dirs.remove(&norm);
+        Ok(())
+    }
+
     fn list_dir(&self, path: &Path) -> io::Result<Vec<DirEntry>> {
         let mut s = self.s();
         s.log.push(format!("list_dir {}", path.display()));

@@ -3849,6 +3849,37 @@ fn rename_durable_uses_pool_without_slab_slot_and_refuses_when_closed() {
 }
 
 #[test]
+fn remove_dir_completes_on_the_pool_and_preserves_nonempty_directories() {
+    let h = Harness::new();
+    let dir = Path::new("/root");
+    let child = dir.join("child");
+    h.sim.put_dir(dir);
+    h.sim.put_dir(&child);
+    let remove = |path: &Path| {
+        h.submit(
+            Request::RemoveDir {
+                path: path.to_owned(),
+            },
+            IoBuf::default(),
+            raw_then(1),
+        )
+        .unwrap();
+        assert_eq!(h.pending(), 1);
+        let result = h.one().raw.take().unwrap();
+        assert_eq!(h.pending(), 0);
+        result
+    };
+    assert_eq!(
+        remove(dir).unwrap_err().kind(),
+        io::ErrorKind::DirectoryNotEmpty
+    );
+    remove(&child).unwrap();
+    remove(dir).unwrap();
+    assert!(!h.sim.dir_exists(dir));
+    assert_eq!(remove(dir).unwrap_err().kind(), io::ErrorKind::NotFound);
+}
+
+#[test]
 fn dir_ops_create_dir_ok_exists_missing_parent_and_empty_path() {
     let h = Harness::new();
     h.sim.put_dir(Path::new("/root"));
@@ -3858,6 +3889,7 @@ fn dir_ops_create_dir_ok_exists_missing_parent_and_empty_path() {
         let store = out.clone();
         h.submit(
             Request::CreateDir {
+                unix_mode: 0o700,
                 path: path.to_owned(),
             },
             IoBuf::default(),
@@ -4042,6 +4074,7 @@ fn dir_ops_refusals_and_pool_failure_keep_pending_exact_and_return_then_uncalled
         ),
         (
             Request::CreateDir {
+                unix_mode: 0o700,
                 path: Path::new("bad\0dir").to_owned(),
             },
             false,

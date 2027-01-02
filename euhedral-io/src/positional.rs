@@ -1,7 +1,7 @@
 //! Linux and Android positional fallback transport implementing [`crate::transport::Transport`].
 //!
 //! Blocking filesystem operations (`pread`, `pwrite`, `open`, `rename`, `fsync`, `ftruncate`,
-//! `fstat`, `unlink`, `mkdir`, `getdents64`) execute directly on lattice workers via
+//! `fstat`, `unlink`, `rmdir`, `mkdir`, `getdents64`) execute directly on lattice workers via
 //! [`Transport::execute_blocking_step`], scheduled by `StageGraph` (`StageError::Yield` for pieces
 //! and `StageError::RetryAt` for FIFO/lease open backoff).
 //!
@@ -2043,10 +2043,10 @@ impl Transport for EpollTransport {
                     BlockingStepResult::Done(StepOutcome::Unit)
                 }
             }
-            PrimitiveOp::Mkdir { path } => match c_path(path) {
+            PrimitiveOp::Mkdir { path, unix_mode } => match c_path(path) {
                 Ok(cstr) => {
                     // SAFETY: `cstr` is a live NUL-terminated path.
-                    if unsafe { libc::mkdir(cstr.as_ptr(), 0o777) } < 0 {
+                    if unsafe { libc::mkdir(cstr.as_ptr(), *unix_mode as libc::mode_t) } < 0 {
                         BlockingStepResult::Error(last_error())
                     } else {
                         BlockingStepResult::Done(StepOutcome::Unit)
@@ -2096,6 +2096,17 @@ impl Transport for EpollTransport {
                     BlockingStepResult::Done(StepOutcome::Unit)
                 }
             }
+            PrimitiveOp::Rmdir { path } => match c_path(path) {
+                Ok(cstr) => {
+                    // SAFETY: `cstr` is a live NUL-terminated path.
+                    if unsafe { libc::rmdir(cstr.as_ptr()) } < 0 {
+                        BlockingStepResult::Error(last_error())
+                    } else {
+                        BlockingStepResult::Done(StepOutcome::Unit)
+                    }
+                }
+                Err(err) => BlockingStepResult::Error(err),
+            },
             PrimitiveOp::Unlink { path } => match c_path(path) {
                 Ok(cstr) => {
                     // SAFETY: `cstr` is a live NUL-terminated path.

@@ -1838,7 +1838,7 @@ fn dir_ops_refuse_interior_nul_and_completed_source_with_then_untouched() {
     let nul_path = Path::new("dir\0entry");
     let expected_path = format!("{nul_path:?}");
     for io in all_backends() {
-        // Interior NUL is refused at entry for all three directory methods.
+        // Interior NUL is refused at entry for directory methods.
         let (then, dropped) = tracked_res_then::<Vec<DirEntry>>(70);
         let refused = io.list(nul_path, then).unwrap_err();
         assert!(!dropped.load(Ordering::Acquire));
@@ -1865,6 +1865,32 @@ fn dir_ops_refuse_interior_nul_and_completed_source_with_then_untouched() {
         assert_eq!(frame.guard_id, 71);
         assert_eq!(frame.error_kind, io::ErrorKind::InvalidInput);
 
+        let (then, dropped) = tracked_res_then::<()>(78);
+        let refused = io.remove_dir(nul_path, then).unwrap_err();
+        assert!(!dropped.load(Ordering::Acquire));
+        assert_eq!(refused.error.kind(), io::ErrorKind::InvalidInput);
+        assert!(
+            refused.error.to_string().contains(&expected_path),
+            "expected error to name rejected path {expected_path}, got: {}",
+            refused.error
+        );
+        let frame = downcast_recovered((refused.then)(Err(refused.error)));
+        assert_eq!(frame.guard_id, 78);
+        assert_eq!(frame.error_kind, io::ErrorKind::InvalidInput);
+
+        let (then, dropped) = tracked_res_then::<()>(76);
+        let refused = io.create_dir_mode(nul_path, 0o700, then).unwrap_err();
+        assert!(!dropped.load(Ordering::Acquire));
+        assert_eq!(refused.error.kind(), io::ErrorKind::InvalidInput);
+        assert!(
+            refused.error.to_string().contains(&expected_path),
+            "expected error to name rejected path {expected_path}, got: {}",
+            refused.error
+        );
+        let frame = downcast_recovered((refused.then)(Err(refused.error)));
+        assert_eq!(frame.guard_id, 76);
+        assert_eq!(frame.error_kind, io::ErrorKind::InvalidInput);
+
         let (then, dropped) = tracked_res_then::<()>(72);
         let refused = io.create_dir_all(nul_path, then).unwrap_err();
         assert!(!dropped.load(Ordering::Acquire));
@@ -1881,7 +1907,7 @@ fn dir_ops_refuse_interior_nul_and_completed_source_with_then_untouched() {
         assert_eq!(io.pending(), 0);
         assert_eq!(io.unreaped_count(), 0);
 
-        // A completed AsyncIo refuses all three methods with `then` untouched.
+        // A completed AsyncIo refuses directory methods with `then` untouched.
         io.complete();
 
         let (then, dropped) = tracked_res_then::<Vec<DirEntry>>(73);
@@ -1895,6 +1921,20 @@ fn dir_ops_refuse_interior_nul_and_completed_source_with_then_untouched() {
         assert!(!dropped.load(Ordering::Acquire));
         let frame = downcast_recovered((refused.then)(Err(refused.error)));
         assert_eq!(frame.guard_id, 74);
+
+        let (then, dropped) = tracked_res_then::<()>(79);
+        let refused = io.remove_dir(Path::new("some_dir"), then).unwrap_err();
+        assert!(!dropped.load(Ordering::Acquire));
+        let frame = downcast_recovered((refused.then)(Err(refused.error)));
+        assert_eq!(frame.guard_id, 79);
+
+        let (then, dropped) = tracked_res_then::<()>(77);
+        let refused = io
+            .create_dir_mode(Path::new("some_dir"), 0o700, then)
+            .unwrap_err();
+        assert!(!dropped.load(Ordering::Acquire));
+        let frame = downcast_recovered((refused.then)(Err(refused.error)));
+        assert_eq!(frame.guard_id, 77);
 
         let (then, dropped) = tracked_res_then::<()>(75);
         let refused = io.create_dir_all(Path::new("some/dir"), then).unwrap_err();

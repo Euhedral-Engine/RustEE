@@ -1033,6 +1033,11 @@ pub(crate) enum Request {
     /// Creates a single directory at `path`.
     CreateDir {
         path: PathBuf,
+        unix_mode: u32,
+    },
+    /// Removes one empty directory.
+    RemoveDir {
+        path: PathBuf,
     },
     /// Creates `path` and any missing parent directories.
     CreateDirAll {
@@ -2371,9 +2376,12 @@ fn submit_uring(
                 ));
             }
         }
+        Request::RemoveDir { path } => (PrimitiveOp::Rmdir { path }, DirectKind::Single),
         Request::Unlink { path } => (PrimitiveOp::Unlink { path }, DirectKind::Single),
         Request::ListDir { path } => return start_staged(IoQuantum::list_dir(path, then)),
-        Request::CreateDir { path } => (PrimitiveOp::Mkdir { path }, DirectKind::Single),
+        Request::CreateDir { path, unix_mode } => {
+            (PrimitiveOp::Mkdir { path, unix_mode }, DirectKind::Single)
+        }
         Request::CreateDirAll { path } => {
             return start_staged(IoQuantum::create_dir_all(path, then));
         }
@@ -2542,6 +2550,19 @@ fn submit_positional(
                 then,
             ));
         }
+        Request::RemoveDir { path } => {
+            if let Err(error) = check_path(&path) {
+                return Err(SubmitRefused { error, buf, then });
+            }
+            return start_staged(IoQuantum::blocking(
+                BlockingOpKind::Single {
+                    op: PrimitiveOp::Rmdir { path },
+                    fills: false,
+                },
+                None,
+                then,
+            ));
+        }
         Request::Unlink { path } => {
             if let Err(error) = check_path(&path) {
                 return Err(SubmitRefused { error, buf, then });
@@ -2561,13 +2582,13 @@ fn submit_positional(
             }
             return start_staged(IoQuantum::list_dir(path, then));
         }
-        Request::CreateDir { path } => {
+        Request::CreateDir { path, unix_mode } => {
             if let Err(error) = check_path(&path) {
                 return Err(SubmitRefused { error, buf, then });
             }
             return start_staged(IoQuantum::blocking(
                 BlockingOpKind::Single {
-                    op: PrimitiveOp::Mkdir { path },
+                    op: PrimitiveOp::Mkdir { path, unix_mode },
                     fills: false,
                 },
                 None,
@@ -3772,6 +3793,20 @@ impl AsyncIo {
         path: &Path,
         then: Continuation<io::Result<()>>,
     ) -> Result<(), Refused<Continuation<io::Result<()>>>> {
+        self.create_dir_mode(path, 0o777, then)
+    }
+
+    /// Creates a single directory with the requested Unix permissions at creation time.
+    ///
+    /// Unix applies the process umask and filesystem defaults. Windows ignores `unix_mode`
+    /// and uses the same security attributes as [`Self::create_dir`]. Completion and refusal
+    /// follow [`Self::create_dir`].
+    pub fn create_dir_mode(
+        &self,
+        path: &Path,
+        unix_mode: u32,
+        then: Continuation<io::Result<()>>,
+    ) -> Result<(), Refused<Continuation<io::Result<()>>>> {
         if let Err(error) = check_path(path) {
             return Err(Refused {
                 error,
@@ -3780,6 +3815,29 @@ impl AsyncIo {
             });
         }
         let request = Request::CreateDir {
+            path: path.to_owned(),
+            unix_mode,
+        };
+        self.submit(request, IoBuf::default().into(), Then::Unit(then))
+            .map_err(refused_unit)
+    }
+
+    /// Removes one empty directory. A missing path, a file, or a nonempty directory
+    /// produces an error in completion. A path containing an interior NUL is refused
+    /// with [`io::ErrorKind::InvalidInput`] and returns `then` uncalled.
+    pub fn remove_dir(
+        &self,
+        path: &Path,
+        then: Continuation<io::Result<()>>,
+    ) -> Result<(), Refused<Continuation<io::Result<()>>>> {
+        if let Err(error) = check_path(path) {
+            return Err(Refused {
+                error,
+                then,
+                buf: (),
+            });
+        }
+        let request = Request::RemoveDir {
             path: path.to_owned(),
         };
         self.submit(request, IoBuf::default().into(), Then::Unit(then))

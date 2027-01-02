@@ -5206,6 +5206,59 @@ fn drive_list(io: &AsyncIo, path: &std::path::Path) -> io::Result<Vec<DirEntry>>
 }
 
 #[test]
+fn create_dir_mode_applies_requested_permissions_with_the_process_umask() {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+
+    for io in linux_backends() {
+        let root = TempDir::new("dir-mode");
+        for mode in [0o700, 0o500] {
+            let expected = root.0.join(format!("reference-{mode:o}"));
+            std::fs::DirBuilder::new()
+                .mode(mode)
+                .create(&expected)
+                .unwrap();
+            let target = root.0.join(format!("private-{mode:o}"));
+            drive_unit(&io, |then| io.create_dir_mode(&target, mode, then).unwrap()).unwrap();
+            let actual = target.metadata().unwrap().permissions().mode() & 0o777;
+            assert_eq!(
+                actual,
+                expected.metadata().unwrap().permissions().mode() & 0o777
+            );
+            assert_eq!(actual & 0o077, 0);
+            drive_unit(&io, |then| io.remove_dir(&target, then).unwrap()).unwrap();
+            std::fs::remove_dir(expected).unwrap();
+        }
+    }
+}
+
+#[test]
+fn remove_dir_removes_only_empty_directories() {
+    for io in linux_backends() {
+        let root = TempDir::new("remove-dir");
+        let dir = root.0.join("stage");
+        let file = dir.join("data");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(&file, b"keep").unwrap();
+        let remove =
+            |path: &std::path::Path| drive_unit(&io, |then| io.remove_dir(path, then).unwrap());
+        assert_eq!(
+            remove(&dir).unwrap_err().kind(),
+            io::ErrorKind::DirectoryNotEmpty
+        );
+        assert_eq!(
+            remove(&file).unwrap_err().kind(),
+            io::ErrorKind::NotADirectory
+        );
+        assert_eq!(std::fs::read(&file).unwrap(), b"keep");
+        drive_unit(&io, |then| io.unlink(&file, then).unwrap()).unwrap();
+        remove(&dir).unwrap();
+        assert!(!dir.try_exists().unwrap());
+        assert_eq!(remove(&dir).unwrap_err().kind(), io::ErrorKind::NotFound);
+        assert_eq!(io.pending(), 0);
+    }
+}
+
+#[test]
 fn create_dir_creates_single_directory_and_reports_exists_and_missing_parent() {
     for io in linux_backends() {
         let root = TempDir::new("create-dir");
